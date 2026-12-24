@@ -195,59 +195,66 @@ export const codesIn = (said: string): Code[] => [
 
 /** Also ordinary words, so it is unclear whether a code starts or ends with one: "a 4567". */
 const LETTER_OR_WORD = /^(?:a|e|o|y|i|be|ce|de|ka|te|u)$/iu;
+/** Said inside a code without being part of it. */
+const PASSED_OVER = /^(?:dash|hyphen|gui[oó]n|u[hm]+|e[hm]+|erm?|m+|hm+)$/iu;
+const SPELLED_BY = /^(?:for|like|de|como)$/u;
 
 /**
  * Every code spoken in `text`, as it would be written: "eme de Madrid, tres, dos ceros" is M300.
- * Where that is unclear it gives both readings.
+ * Where that is unclear it gives each reading.
  */
 export function writtenCodes(text: string): string[] {
-  const matches = tokenize(text, false);
+  // A redacted name ends a code. "[laugh]" does not.
+  const spoken = text.replaceAll("[REDACTED]", ". ").replace(/\[[^\]]*\]/gu, " ");
+  const matches = tokenize(spoken, false);
   const tokens = matches.map(([token]) => token.toLowerCase());
-  const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
+  const joined = (index: number) => /^[\s-]*$/u.test(between(spoken, matches, index));
   const codes: string[] = [];
-  let code = "";
-  let first = false;
-  let last = false;
+  /** `unclear` parts may be words beside the code: "ID 4567", "4567 a nombre de Clara". */
+  let parts: { text: string; unclear?: boolean }[] = [];
   const end = () => {
-    const readings = [code, first && code.slice(1), last && code.slice(0, -1)];
-    for (const reading of readings) {
-      const digits = reading ? reading.replaceAll(/\D/gu, "").length : 0;
-      if (reading && digits >= (/[A-Z]/u.test(reading) ? 3 : 4)) codes.push(reading);
-    }
-    code = "";
-    first = last = false;
+    const first = parts.findIndex(({ unclear }) => !unclear);
+    const last = parts.findLastIndex(({ unclear }) => !unclear);
+    for (let from = 0; from <= first; from += 1)
+      for (let to = parts.length; to > last; to -= 1) {
+        const code = parts
+          .slice(from, to)
+          .map((part) => part.text)
+          .join("");
+        const digits = code.replaceAll(/\D/gu, "").length;
+        if (digits >= (/[A-Z]/u.test(code) ? 3 : 4)) codes.push(code);
+      }
+    parts = [];
   };
   for (let index = 0; index < tokens.length; index += 1) {
     const word = matches[index]![0];
-    const double = tokens[index] === "uve" && tokens[index + 1] === "doble";
+    const pair = `${tokens[index]} ${tokens[index + 1]}`;
+    const double = /^(?:uve doble|doble uve?)$/u.test(pair) ? "W" : SPANISH_LETTERS.get(pair);
     const number = double ? undefined : numberAt(tokens, index, joined);
-    const letter = double
-      ? "W"
-      : (SPANISH_LETTERS.get(tokens[index]!) ?? (CAPITALS.test(word) ? word : undefined));
+    const letters =
+      double ?? SPANISH_LETTERS.get(tokens[index]!) ?? (CAPITALS.test(word) ? word : undefined);
     if (number) {
-      code += number.digits;
-      last = false;
+      parts.push({ text: number.digits });
       index += number.used - 1;
-    } else if (letter) {
+    } else if (letters && (word.length === 1 || !PASSED_OVER.test(word))) {
       if (double) index += 1;
-      const by = /^(?:for|de|como)$/u.test(tokens[index + 1] ?? "")
+      const by = SPELLED_BY.test(tokens[index + 1] ?? "")
         ? 2
         : tokens[index + 1] === "as" && tokens[index + 2] === "in"
           ? 3
           : 0;
       const name = by ? (matches[index + by]?.[0] ?? "") : "";
       // "D for Delta". The recogniser may take the letter for another, but not the word.
-      const named =
-        /^\p{Lu}\p{Ll}/u.test(name) || name.startsWith(letter.toLowerCase())
-          ? name[0]!.toUpperCase()
-          : undefined;
-      last = !named && LETTER_OR_WORD.test(word);
-      first ||= !code && last;
-      code += named ?? letter;
+      const named = /^\p{Lu}\p{Ll}/u.test(name) || name.startsWith(letters.toLowerCase());
+      parts.push(
+        named
+          ? { text: name[0]!.toUpperCase() }
+          : { text: letters, unclear: letters.length > 1 || LETTER_OR_WORD.test(word) },
+      );
       if (named) index += by;
-    } else end();
+    } else if (!PASSED_OVER.test(word)) end();
     // The dots of a hesitation can come inside a code. The end of a sentence cannot.
-    if (/(?<!\.)[.!?](?!\.)/u.test(between(text, matches, index))) end();
+    if (/(?<!\.)[.!?](?!\.)/u.test(between(spoken, matches, index))) end();
   }
   end();
   return [...new Set(codes)];

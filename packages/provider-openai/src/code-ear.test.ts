@@ -39,6 +39,14 @@ test("writes down a code as it was spoken", () => {
     // "A" may be the letter or the start of "a ver".
     ["Ocho, dos, seis, uno. A ver", "8261"],
     ["Ocho, dos, seis, uno a ver", "8261A", "8261"],
+    ["El pedido de 4567 a nombre de Clara", "D4567A", "D4567", "4567A", "4567"],
+    ["Order ID 300055866, OK?", "ID300055866OK", "ID300055866", "300055866OK", "300055866"],
+    ["erre e ese guion cuatro cuatro cero ocho", "RES4408"],
+    ["cinco, be, i griega, dos dos, cero tres", "5BY2203"],
+    ["doble uve uno dos tres", "W123"],
+    ["Three zero zero, uh, zero five five, um, eight six six", "300055866"],
+    ["M like Mike, D as in Delta, 9914", "MD9914"],
+    ["[REDACTED] 4567 [laugh] 8", "45678"],
     ["El 22 de enero a las 9:15, 386,20 €."],
   ] as const)
     expect(writtenCodes(said)).toEqual([...written]);

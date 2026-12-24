@@ -716,13 +716,23 @@ export function conditionCandidates(
 
 /** Every code said on the call, except the ones the owner already had. */
 export function codeCandidates(
-  turns: readonly Pick<TranscriptTurn, "text">[],
+  turns: readonly Pick<TranscriptTurn, "speaker" | "text">[],
   ...known: readonly (string | undefined)[]
 ) {
   const owners = new Set(known.flatMap((text) => writtenCodes(text ?? "")));
-  return [...new Set(turns.flatMap(({ text }) => writtenCodes(text)))].filter(
-    (code) => !owners.has(code),
-  );
+  // A code can be dictated over several turns, with only an "uh-huh" in between.
+  const dictated: string[] = [];
+  let aside = true;
+  for (const { speaker, text } of turns) {
+    if (speaker === "assistant") aside &&= text.split(" ").length <= 3 && !/\d/u.test(text);
+    else {
+      const before = aside ? dictated.pop()?.replace(/[.,;]\s*$/u, "") : undefined;
+      dictated.push([before, text].filter(Boolean).join(" "));
+      aside = true;
+    }
+  }
+  const texts = turns.map(({ text }) => text).concat(dictated);
+  return [...new Set(texts.flatMap(writtenCodes))].filter((code) => !owners.has(code));
 }
 
 const isPiece = (code: string, others: readonly string[]) =>
@@ -974,10 +984,17 @@ export function extractSpeakerAttributedOutcome(
     return undefined;
   };
 
-  const confirmationRefFact = latestAccepted("confirmation_ref");
-  // What the reviewer found also covers corrections and codes read out one digit at a time.
   const { codes, doubtful } = reviewedCodes(review?.codes ?? [], context);
-  const reference = codes.length === 1 ? codes[0] : confirmationRefFact?.value;
+  if (review?.codes) {
+    // The reviewer knows about later corrections, so it can rule out a reference found above.
+    const judged = codeCandidates(turns, context.goal, context.orderOrDetails);
+    for (const fact of facts) {
+      const code = fact.value.toUpperCase().replaceAll(/[^A-Z0-9]/gu, "");
+      if (fact.field === "confirmation_ref" && judged.includes(code) && !codes.includes(code))
+        fact.acceptedByVenue = false;
+    }
+  }
+  const confirmationRefFact = latestAccepted("confirmation_ref");
   const etaFact = latestAccepted("eta_or_time");
   const dateFact = latestAccepted("date");
   const priceFact = latestAccepted("price");
@@ -1009,7 +1026,7 @@ export function extractSpeakerAttributedOutcome(
     date: dateFact?.value,
     price: priceFact?.value,
     etaOrTime: etaFact?.value,
-    confirmationReference: reference ?? codes[0],
+    confirmationReference: confirmationRefFact?.value ?? codes[0],
     partNumber: partNumberFact?.value,
   };
   const missing: string[] = requested
@@ -1079,7 +1096,7 @@ export function extractSpeakerAttributedOutcome(
 
   // Rule 4: Concise natural readback summary built strictly from venue-accepted facts.
   const summaryParts: string[] = [];
-  if (reference) summaryParts.push(`ref ${reference}`);
+  if (confirmationRefFact) summaryParts.push(`ref ${confirmationRefFact.value}`);
   if (dateFact) summaryParts.push(dateFact.value);
   if (etaFact) summaryParts.push(etaFact.value);
   if (priceFact)
@@ -1197,7 +1214,7 @@ export function extractSpeakerAttributedOutcome(
     followupEntry = [
       context.venueName,
       context.goal,
-      reference ? `ref ${reference}` : undefined,
+      confirmationRefFact ? `ref ${confirmationRefFact.value}` : undefined,
       dateFact ? `date: ${dateFact.value}` : undefined,
       etaFact ? `ETA/time: ${etaFact.value}` : undefined,
       priceFact ? `price: ${priceFact.value}` : undefined,
@@ -1359,7 +1376,7 @@ export function extractSpeakerAttributedOutcome(
   })();
 
   const acceptedTerms: PhoneErrandAcceptedTerms = {
-    ...(reference ? { confirmationReference: reference } : {}),
+    ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),
@@ -1391,7 +1408,7 @@ export function extractSpeakerAttributedOutcome(
     missingAnswers: missing,
     facts,
     acceptedTerms,
-    ...(reference ? { confirmationReference: reference } : {}),
+    ...(confirmationRefFact ? { confirmationReference: confirmationRefFact.value } : {}),
     ...(etaFact ? { etaOrTime: etaFact.value } : {}),
     ...(dateFact ? { date: dateFact.value } : {}),
     ...(priceFact ? { price: priceFact.value } : {}),

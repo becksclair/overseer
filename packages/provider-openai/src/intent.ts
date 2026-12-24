@@ -1909,7 +1909,7 @@ export type ErrandReview = {
   objectiveResolved?: boolean;
   acceptedReadback?: boolean;
   price?: ErrandPrice | null;
-  /** The codes the venue gave, each in its final form. `sure` is false where that is in doubt. */
+  /** Of the codes asked about, those the venue gave, in their final form. Without `sure`, in doubt. */
   codes?: { code: string; sure: boolean }[];
 } & (
   | { verdict: ErrandVerdict; evidence: number }
@@ -2360,7 +2360,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         return {
           verdict: "unverified",
           ...(known ? { commitment: known } : {}),
-          ...(given.length ? { codes: given } : {}),
+          ...(codes.length ? { codes: given } : {}),
           ...(supportingTurns.length ? { supportingTurns } : {}),
         };
       }
@@ -2371,7 +2371,7 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
       return {
         verdict: verdict.choice as ErrandVerdict,
         ...(commitment ? { commitment } : {}),
-        ...(given.length ? { codes: given } : {}),
+        ...(codes.length ? { codes: given } : {}),
         ...(kinds.length ? { conditions: selectedConditions } : {}),
         ...(noticeRequired ? { noticeRequired: true } : {}),
         ...(supportingTurns.length ? { supportingTurns } : {}),

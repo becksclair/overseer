@@ -4118,12 +4118,17 @@ export class OpenAiLiveGateway {
         spoken.timer.unref?.();
         return;
       }
-      const fromMs = Math.max(spoken.startMs - SPOKEN_AUDIO_MARGIN_MS, call.spokenUntilMs ?? 0);
+      const cutMs = call.spokenUntilMs ?? 0;
+      const fromMs = Math.max(spoken.startMs - SPOKEN_AUDIO_MARGIN_MS, cutMs);
       // Her next word may already have begun, so the silence belongs to what comes next.
       call.spokenUntilMs = pause && pause.endMs - pause.silentMs;
       call.spoken = undefined;
       if (!spoken.code) return;
-      const pcm = call.spokenAudio.outputSince(fromMs, Math.max(fromMs, spoken.startMs));
+      // Words that came after their audio was cut off cannot be compared with what is left.
+      const late = spoken.startMs + SPOKEN_AUDIO_MARGIN_MS < cutMs;
+      const pcm = late
+        ? undefined
+        : call.spokenAudio.outputSince(fromMs, Math.max(fromMs, spoken.startMs));
       void this.checkSpokenCodes(call, spoken.text, pcm)
         .catch((error) => this.opts.onError?.(error))
         .then((corrected) => {
