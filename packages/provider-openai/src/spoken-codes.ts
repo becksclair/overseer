@@ -65,7 +65,7 @@ const byInitial = (words: string) => new Map(words.split(" ").map((word) => [wor
  * A word for each letter that a phone line turns into another: said bare, GTC came out as GPC and
  * MNF as MNS. With its word beside it, the letter survives even when its own name does not.
  */
-export const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
+const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
   en: byInitial(
     "Bravo Charlie Delta Echo Foxtrot Golf Mike November Papa Sierra Tango Victor Zulu",
   ),

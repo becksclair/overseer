@@ -9,7 +9,7 @@
 import type { VoiceLocale } from "@overseer/protocol";
 import type { CodeJudge } from "./intent.ts";
 import type { UsageObserver } from "./request-usage.ts";
-import { LETTER_WORDS, SPANISH_LETTERS } from "./spoken-codes.ts";
+import { SPANISH_LETTERS } from "./spoken-codes.ts";
 
 const words = (text: string) => text.split(" ");
 const numbered = (text: string, from = 0): [string, number][] =>
@@ -135,13 +135,6 @@ function numberAt(
 }
 
 const SPELLED_BY = /^(?:for|like|de|como)$/u;
-/** The word on its own: a recogniser may write "Bravo" and leave the B out. */
-const ALONE = new Map(
-  Object.values(LETTER_WORDS).flatMap((spelling) =>
-    [...spelling].map(([letter, word]) => [unaccented(word).toLowerCase(), letter] as const),
-  ),
-);
-
 /**
  * The letters a word at `index` stands for: "RES", "uve doble", "eme de Madrid". Then `spelled` is
  * the last of them, by its word: the recogniser may take the letter for another, but not the word.
@@ -149,7 +142,7 @@ const ALONE = new Map(
 function lettersAt(
   matches: RegExpExecArray[],
   index: number,
-): { letters: string; spelled?: string; used: number } | undefined {
+): { letters: string; spelled?: { letter: string; word: string }; used: number } | undefined {
   const token = (at: number) => matches[at]?.[0].toLowerCase() ?? "";
   const word = matches[index]![0];
   const pair = `${token(index)} ${token(index + 1)}`;
@@ -166,8 +159,23 @@ function lettersAt(
   const name = by ? (matches[index + used + by]?.[0] ?? "") : "";
   if (!/^\p{Lu}\p{Ll}/u.test(name) && !name.startsWith(letters.toLowerCase()))
     return { letters, used };
-  const spelled = name[0]!.toUpperCase();
-  return { letters: letters.slice(0, -1) + spelled, spelled, used: used + by + 1 };
+  const letter = name[0]!.toUpperCase();
+  return {
+    letters: letters.slice(0, -1) + letter,
+    spelled: { letter, word: name.toLowerCase() },
+    used: used + by + 1,
+  };
+}
+
+/** The words she spelled letters with: "B for Bravo" has bravo for B. */
+function spellingWords(said: string): Map<string, string> {
+  const matches = tokenize(said, false);
+  return new Map(
+    matches.flatMap((_, index) => {
+      const { spelled } = lettersAt(matches, index) ?? {};
+      return spelled ? [[spelled.word, spelled.letter] as const] : [];
+    }),
+  );
 }
 
 /** What stands between a word and the next one, or the end. */
@@ -179,10 +187,18 @@ function between(text: string, matches: RegExpExecArray[], index: number): strin
 /**
  * The digits and spelled letters in `text`, in order, with a break wherever another word comes
  * between them. With `codes`, the ones that belong to a code or long number are marked. Otherwise
- * this is what a recogniser wrote, and every letter in it is loose. The figures of a price or time
- * count only with `amounts`.
+ * this is what a recogniser wrote, and every letter in it is loose. It may write "Bravo" and leave
+ * the B out, so `spelledBy` has the words she used. The figures of a price or time count only with
+ * `amounts`.
  */
-function signsIn(text: string, { codes = false, amounts = false } = {}): Heard[] {
+function signsIn(
+  text: string,
+  {
+    codes = false,
+    amounts = false,
+    spelledBy,
+  }: { codes?: boolean; amounts?: boolean; spelledBy?: ReadonlyMap<string, string> } = {},
+): Heard[] {
   const matches = tokenize(text, amounts);
   const tokens = matches.map(([token]) => token.toLowerCase());
   const out: Heard[] = [];
@@ -219,7 +235,7 @@ function signsIn(text: string, { codes = false, amounts = false } = {}): Heard[]
     const spelling = lettersAt(matches, index);
     if (codes && spelling?.spelled) {
       include(index, spelling.used);
-      run.push({ sign: spelling.spelled });
+      run.push({ sign: spelling.spelled.letter });
       index += spelling.used - 1;
       continue;
     }
@@ -240,7 +256,7 @@ function signsIn(text: string, { codes = false, amounts = false } = {}): Heard[]
       else end();
       continue;
     }
-    const heard = spelling?.letters ?? ALONE.get(tokens[index]!) ?? "";
+    const heard = spelling?.letters ?? spelledBy?.get(tokens[index]!) ?? "";
     run.push(...[...heard].map((sign) => ({ sign, loose: true })));
     if (spelling) index += spelling.used - 1;
     if (!letters || !match[0].includes("O")) end();
@@ -318,8 +334,9 @@ export function writtenCodes(text: string, least = 4): string[] {
 export function misread(said: string, heard: string): Code[] {
   const meant = signsIn(said, { codes: true });
   // "Seven oh five" may be written 7:05. In "at 7:05, code 4567" those figures only get in the way.
-  const without = differing(meant, signsIn(heard));
-  const within = differing(meant, signsIn(heard, { amounts: true }));
+  const spelledBy = spellingWords(said);
+  const without = differing(meant, signsIn(heard, { spelledBy }));
+  const within = differing(meant, signsIn(heard, { spelledBy, amounts: true }));
   return [...without].filter((code) => within.has(code));
 }
 

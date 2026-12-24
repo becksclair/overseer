@@ -117,6 +117,7 @@ test("hears whether a letter with a word came out, and leaves bare letters alone
   expect(misread("Ge de Granada, ce de Cáceres, nueve cero dos", "Granada Cáceres 902")).toEqual(
     [],
   );
+  expect(misread("B for Bristol, D for Dog, four five six", "Bristol, Dog, 456")).toEqual([]);
   expect(misread("Uve de Valencia, be de Barcelona, tres uno cero", "V310")).toHaveLength(1);
   expect(codes("I'm calling for Kate, D for Delta. Two of us.")).toEqual([]);
 });
