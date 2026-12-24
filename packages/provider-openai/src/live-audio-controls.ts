@@ -304,6 +304,18 @@ function outputRangeAfterClip(
   };
 }
 
+/** Chunk times may be rounded, so a gap this small is none. */
+const CHUNK_ROUNDING_MS = 20;
+/** Between words GPT-Live sends digital silence, or close to it. Speech is ten times as loud. */
+const SILENT_RMS = 64;
+
+function isSilent(pcm: Uint8Array): boolean {
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  let sum = 0;
+  for (let at = 0; at < pcm.byteLength; at += 2) sum += view.getInt16(at, true) ** 2;
+  return Math.sqrt(sum / (pcm.byteLength / 2)) < SILENT_RMS;
+}
+
 export class ReflectedAudioTap {
   private readonly enabledValue: boolean;
   private readonly maxBytesPerChannel: number;
@@ -428,23 +440,24 @@ export class ReflectedAudioTap {
     };
   }
 
-  /** Chunk times may be rounded, so a gap this small is none. */
-  private static readonly ROUNDING_MS = 20;
+  /** When the output ends, and how long it has been silent by then. */
+  outputPause(): { endMs: number; silentMs: number } | undefined {
+    const endMs = this.output.at(-1)?.endMs;
+    if (endMs === undefined) return;
+    const sound = this.output.findLast(({ pcm }) => !isSilent(pcm));
+    return { endMs, silentMs: endMs - (sound?.endMs ?? this.output[0]!.startMs ?? endMs) };
+  }
 
-  /** What was said from `startMs` to `endMs` and just around it, or nothing if any of it is missing. */
-  outputBetween(startMs: number, endMs: number, marginMs: number): Uint8Array | undefined {
-    const chunks = this.output.filter(
-      (chunk) => chunk.endMs! > startMs - marginMs && chunk.startMs! < endMs + marginMs,
-    );
-    let from = Math.max(0, startMs);
+  /** The output from `fromMs` to its end, or nothing if any of it after `neededMs` is missing. */
+  outputSince(fromMs: number, neededMs: number): Uint8Array | undefined {
+    const chunks = this.output.filter((chunk) => chunk.endMs! > fromMs + CHUNK_ROUNDING_MS);
+    let until = neededMs;
     for (const chunk of chunks) {
-      if (chunk.endMs! <= startMs) continue;
-      if (chunk.startMs! > from + ReflectedAudioTap.ROUNDING_MS) break;
-      from = chunk.endMs!;
+      if (chunk.endMs! <= neededMs) continue;
+      if (chunk.startMs! > until + CHUNK_ROUNDING_MS) return;
+      until = chunk.endMs!;
     }
-    return from >= endMs - ReflectedAudioTap.ROUNDING_MS && chunks.length
-      ? concatPcm(chunks)
-      : undefined;
+    return until > neededMs ? concatPcm(chunks) : undefined;
   }
 
   stats(): ReflectedAudioStats {

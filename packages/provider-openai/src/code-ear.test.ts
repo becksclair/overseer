@@ -137,13 +137,13 @@ async function call(codeEar: CodeEar, isPhoneAuthLocked = () => false) {
   });
   await Bun.sleep(5);
   let clock = 0;
-  const says = (text: string, { missing = -1 } = {}) => {
-    const delta = Buffer.alloc(48 * 1_000, 1).toString("base64");
+  // Three seconds of audio, silent in the last one.
+  const says = (text: string, { missing = -1, pauses = true, early = 0 } = {}) => {
     for (let at = 0; at < 3_000; at += 1_000)
       if (at !== missing)
         socket.emit({
           type: "session.output_audio.delta",
-          delta,
+          delta: Buffer.alloc(48 * 1_000, pauses && at === 2_000 ? 0 : 9).toString("base64"),
           start_ms: clock + at,
           end_ms: clock + at + 1_000,
         });
@@ -151,7 +151,7 @@ async function call(codeEar: CodeEar, isPhoneAuthLocked = () => false) {
       type: "session.output_transcript.delta",
       event_id: crypto.randomUUID(),
       delta: text,
-      start_ms: clock + 1_000,
+      start_ms: clock + 1_000 - early,
       end_ms: clock + 2_000,
     });
     clock += 3_000;
@@ -181,6 +181,23 @@ test("has her put a misread code right with what was heard, twice at most", asyn
   expect(clips[0]).toBe(3_000);
   expect(line.corrections()[0]).toContain(`"${SLIP.heard}"`);
   expect(line.corrections()[0]).toContain(`"${SLIP.said}"`);
+  line.gateway.closeAll();
+});
+
+test("listens to a code whole, however late its words come", async () => {
+  const heard: [string, number][] = [];
+  const line = await call(async ({ said, pcm }) => {
+    heard.push([said, pcm.length / 48]);
+    return undefined;
+  });
+  line.says("Okay. ");
+  await Bun.sleep(30);
+  // No new word for a while, but she is still speaking.
+  line.says("Seven ", { pauses: false, early: 1_200 });
+  await Bun.sleep(30);
+  line.says("three three, five two two, zero zero.");
+  await Bun.sleep(150);
+  expect(heard).toEqual([["Seven three three, five two two, zero zero.", 7_000]]);
   line.gateway.closeAll();
 });
 

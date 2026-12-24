@@ -544,8 +544,12 @@ export const DEFAULT_TIMING = {
   workingNudgeMs: [6_000, 20_000, 30_000] as readonly number[],
   /** Minimum silence before speaking an unsolicited idle-beat watch nudge. */
   idleNudgeQuietMs: 2_500,
-  /** A pause this long ends what is listened back to. Between two groups of a code she takes less. */
+  /** Without a new word for this long, she may have paused. */
   codeEarQuietMs: 900,
+  /** What is listened back to ends in a silence this long, never inside a word. */
+  codeEarSilentMs: 600,
+  /** Audio that never goes silent, or stops coming, is not waited for longer than this. */
+  codeEarMaxWaitMs: 5_000,
   /** How long a correction waits for the other person to finish speaking. */
   codeSlipWaitMs: 6_000,
   /** How long after a delegation its spoken acknowledgement may still be coming. */
@@ -1042,8 +1046,10 @@ type ActiveCall = {
   reflectedAudio: ReflectedAudioTap;
   /** Her own voice, briefly in memory and never stored, for `codeEar`. */
   spokenAudio: ReflectedAudioTap;
-  /** What she has said since her last pause. */
-  spoken?: { text: string; startMs: number; endMs: number; code?: boolean; timer?: Timer };
+  /** What was said before this has been listened back to. */
+  spokenUntilMs?: number;
+  /** What she has said since. */
+  spoken?: { text: string; startMs: number; code?: boolean; timer?: Timer };
   /** Codes she was told to put right, once for each time. */
   codeSlips: string[];
   /** Codes still being checked. The call does not end meanwhile, nor right after a correction. */
@@ -1214,7 +1220,7 @@ const REGISTER_AGREE_CONFIDENCE = 0.6;
 const codeHold = (call: ActiveCall) => (call.codeChecks ? Infinity : (call.codeHoldUntil ?? 0));
 /** Long enough for a sentence with a long code in it. */
 const SPOKEN_AUDIO_MS = 30_000;
-/** Audio kept around the words, since the transcript's times are rounded. */
+/** Audio kept before the first word, since the transcript's times are rounded. */
 const SPOKEN_AUDIO_MARGIN_MS = 400;
 const failedAddition = (
   status: unknown,
@@ -4092,40 +4098,52 @@ export class OpenAiLiveGateway {
   /** Once she pauses, check that the codes she said came out as she meant them. */
   private listenBack(call: ActiveCall, event: Record<string, any>): void {
     const startMs = Number(event.start_ms) || 0;
-    const spoken = (call.spoken ??= { text: "", startMs, endMs: startMs });
+    const spoken = (call.spoken ??= { text: "", startMs });
     spoken.text += event.delta;
-    spoken.endMs = Math.max(spoken.endMs, Number(event.end_ms) || 0);
     if (!spoken.code && codesIn(spoken.text).length) {
       spoken.code = true;
       call.codeChecks += 1;
     }
     clearTimeout(spoken.timer);
-    spoken.timer = setTimeout(() => {
+    const deadline = Date.now() + this.timing.codeEarMaxWaitMs;
+    const check = () => {
+      // Words and audio have to end at the same moment, or a digit falls on the wrong side.
+      const pause = call.spokenAudio.outputPause();
+      if (
+        !call.closed &&
+        Date.now() < deadline &&
+        (pause?.silentMs ?? 0) < this.timing.codeEarSilentMs
+      ) {
+        spoken.timer = setTimeout(check, 100);
+        spoken.timer.unref?.();
+        return;
+      }
+      const fromMs = Math.max(spoken.startMs - SPOKEN_AUDIO_MARGIN_MS, call.spokenUntilMs ?? 0);
+      // Her next word may already have begun, so the silence belongs to what comes next.
+      call.spokenUntilMs = pause && pause.endMs - pause.silentMs;
       call.spoken = undefined;
       if (!spoken.code) return;
-      void this.checkSpokenCodes(call, spoken)
+      const pcm = call.spokenAudio.outputSince(fromMs, Math.max(fromMs, spoken.startMs));
+      void this.checkSpokenCodes(call, spoken.text, pcm)
         .catch((error) => this.opts.onError?.(error))
         .then((corrected) => {
           call.codeChecks -= 1;
           if (corrected) call.codeHoldUntil = Date.now() + this.timing.callEndNoSpeechMs;
           this.schedulePendingEndCheck(call);
         });
-    }, this.timing.codeEarQuietMs);
+    };
+    spoken.timer = setTimeout(check, this.timing.codeEarQuietMs);
     spoken.timer.unref?.();
   }
 
   /** True once she has been told about a slip. */
   private async checkSpokenCodes(
     call: ActiveCall,
-    spoken: { text: string; startMs: number; endMs: number },
+    said: string,
+    pcm: Uint8Array | undefined,
   ): Promise<boolean> {
     const allowed = () => this.codeEarAllowed(call);
     if (!allowed()) return false;
-    const pcm = call.spokenAudio.outputBetween(
-      spoken.startMs,
-      spoken.endMs,
-      SPOKEN_AUDIO_MARGIN_MS,
-    );
     if (!pcm) {
       this.diagnose(call, "code_ear", { outcome: "no_audio" });
       return false;
@@ -4134,7 +4152,7 @@ export class OpenAiLiveGateway {
     const startedAt = Date.now();
     const slip = await this.opts.codeEar!({
       pcm,
-      said: spoken.text,
+      said,
       locale: call.locale,
       allowed,
     });
@@ -4151,7 +4169,7 @@ export class OpenAiLiveGateway {
     )
       await new Promise((resolve) => setTimeout(resolve, 200));
     const note = openAiPrompts(call.locale).codeSlip({
-      said: spoken.text.trim(),
+      said: said.trim(),
       code: withSpokenCodes(slip.said, call.locale),
       heard: slip.heard.trim(),
     });
