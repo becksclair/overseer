@@ -16,8 +16,8 @@ function simulate(options: {
   people?: Person[];
   zoom?: number;
   push?: number;
-  /** A cable or a wall stops the head at this pan angle. */
-  wall?: number;
+  /** Something in the way stops the head at this pan angle. */
+  obstacle?: number;
   /** The same for tilt. */
   ceiling?: number;
   /** A person holds the head still from this second on. */
@@ -55,7 +55,7 @@ function simulate(options: {
       const due = sent.findLast(({ at }) => at <= now - delay)![axis];
       if (!held) head[axis] += Math.min(0.06, Math.max(-0.06, (due - head[axis]) / tau));
     }
-    head.pan = Math.min(head.pan, options.wall ?? Infinity);
+    head.pan = Math.min(head.pan, options.obstacle ?? Infinity);
     head.tilt = Math.min(head.tilt, options.ceiling ?? Infinity);
     pushedMs += Number(Math.abs(command.pan - head.pan) > 5 && head.pan === before.pan);
     heads.push({
@@ -101,7 +101,7 @@ function simulate(options: {
       )
         stops.push(goal);
       command = goal;
-      if (search.unexpected(now)) end = "unexpected";
+      if (search.unexpected()) end = "unexpected";
       else if (search.done()) end = "over";
     }
   }
@@ -227,15 +227,15 @@ describe("looking for the owner", () => {
     expect(pushed.seconds).toBeLessThan(10);
   });
 
-  test("goes on with the other views when a cable or a wall stops the head", () => {
+  test("goes on with the other views when something stops the head", () => {
     // Seen on a real PIXY: from 84.6 to 44.6, then sent to 124.6 and stopped at 97.3.
     const start = { pan: 84.6, tilt: 10 };
-    const found = simulate({ start, wall: 97.3, people: [{ pan: 0, tilt: 0, owner: true }] });
+    const found = simulate({ start, obstacle: 97.3, people: [{ pan: 0, tilt: 0, owner: true }] });
     expect(found.end).toBe("found");
     expect(found.seconds).toBeLessThan(12);
 
     for (const from of [start, { pan: 97, tilt: 10 }, { pan: 0, tilt: 0 }]) {
-      const round = simulate({ start: from, wall: 97.3 });
+      const round = simulate({ start: from, obstacle: 97.3 });
       expect(round.end).toBe("over");
       expect(Math.abs(round.head.pan - from.pan)).toBeLessThan(1);
       expect(round.seconds).toBeLessThan(45);
@@ -248,15 +248,22 @@ describe("looking for the owner", () => {
 
   test("somebody behind the place that stops the head is found from there", () => {
     const people = [{ pan: 112, tilt: 0, owner: true }];
-    expect(simulate({ wall: 97.3, people }).end).toBe("found");
+    expect(simulate({ obstacle: 97.3, people }).end).toBe("found");
   });
 
-  test("a wall is noticed with late angles too", () => {
+  test("an obstacle is noticed with late angles too", () => {
     const start = { pan: 84.6, tilt: 10 };
     const people = [{ pan: 0, tilt: 0, owner: true }];
-    const found = simulate({ start, wall: 97.3, readbackMs: 175, people });
+    const found = simulate({ start, obstacle: 97.3, readbackMs: 175, people });
     expect(found.end).toBe("found");
     expect(found.pushedMs).toBeLessThan(2_000);
+  });
+
+  test("an obstacle in the moment the time runs out is not a person", () => {
+    const start = { pan: -120, tilt: 0 };
+    for (let ceiling = 8; ceiling <= 24; ceiling++)
+      for (const readbackMs of [20, 140])
+        expect(simulate({ start, zoom: 2.5, ceiling, readbackMs }).end).toBe("over");
   });
 
   test("a head that cannot look up does not go around twice", () => {

@@ -99,8 +99,10 @@ export function createOwnerSearch(input: {
   const stops = { pan: createHeadStop(start.pan), tilt: createHeadStop(start.tilt) };
   const command = { ...start };
   const rate = { pan: 0, tilt: 0 };
-  const measured: Partial<Record<keyof HeadAngles, { at: number; angle: number; since: number }>> =
-    {};
+  /** The latest angle, and since when the head has not left the one it is `still` at. */
+  const measured: Partial<
+    Record<keyof HeadAngles, { at: number; angle: number; still: number; since: number }>
+  > = {};
   let goal = views.shift() ?? start;
   let home = goal === start;
   const visited: HeadAngles[] = [];
@@ -127,8 +129,7 @@ export function createOwnerSearch(input: {
    * Something holds the head up. It looks around from there instead of pushing on, and the views
    * behind that place are out of reach for this round.
    */
-  function stopAt(axis: keyof HeadAngles, angle: number) {
-    const side = Math.sign(goal[axis] - angle);
+  function stopAt(axis: keyof HeadAngles, angle: number, side: number) {
     const reach = <T extends HeadAngles>(view: T) =>
       side * (view[axis] - angle) > 0 ? { ...view, [axis]: angle } : view;
     goal = reach(goal);
@@ -146,8 +147,9 @@ export function createOwnerSearch(input: {
     for (const axis of ["pan", "tilt"] as const) {
       const seen = measured[axis];
       if (!seen || seen.at < arrivedAt || seen.at - seen.since < STILL_MS) return undefined;
-      const off = Math.abs(seen.angle - command[axis]);
-      if (off > (now - arrivedAt > SETTLE_MS ? OFF_DEGREES : ARRIVED_DEGREES)) return undefined;
+      const late = now - arrivedAt > SETTLE_MS;
+      const off = Math.abs((late ? seen.angle : seen.still) - command[axis]);
+      if (off > (late ? OFF_DEGREES : ARRIVED_DEGREES)) return undefined;
       since = Math.max(since, seen.since);
     }
     return since;
@@ -158,9 +160,9 @@ export function createOwnerSearch(input: {
       const old = measured[axis];
       if (old && at <= old.at) return;
       stops[axis].measured(at, angle);
-      const still = old && Math.abs(angle - old.angle) < STILL_DEGREES;
+      const still = old && Math.abs(angle - old.still) < STILL_DEGREES;
       // Slow creeping is movement too, so a resting angle stays the one it is compared with.
-      measured[axis] = still ? { ...old, at } : { at, angle, since: at };
+      measured[axis] = still ? { ...old, at, angle } : { at, angle, still: angle, since: at };
     },
     /** One picture was checked. `faces` says how many there were, whoever they are. */
     look(capturedAtMs: number, faces: number) {
@@ -196,9 +198,12 @@ export function createOwnerSearch(input: {
           rate[axis] = 0;
         }
         const stuck = stops[axis].stuck();
-        // The way back was free before, so there it is a person who holds the camera.
-        if (stuck && (home || stuck.byHand)) heldByHand = true;
-        else if (stuck) stopAt(axis, stuck.angle);
+        if (stuck) {
+          // The way back was free before, so on it a person holds the camera.
+          const back = home && stuck.side === Math.sign(start[axis] - stuck.angle);
+          if (stuck.byHand || back) heldByHand = true;
+          else stopAt(axis, stuck.angle, stuck.side);
+        }
         stops[axis].sent(now, command[axis]);
       }
       if (command.pan === goal.pan && command.tilt === goal.tilt) arrivedAt ??= now;
@@ -206,20 +211,8 @@ export function createOwnerSearch(input: {
       if (home && restingAt !== undefined) done = true;
       return { ...command };
     },
-    /** The head is somewhere the search did not send it. */
-    unexpected(now: number) {
-      if (heldByHand) return true;
-      if (arrivedAt === undefined || now - arrivedAt < SETTLE_MS) return false;
-      return (["pan", "tilt"] as const).some((axis) => {
-        const seen = measured[axis];
-        return (
-          seen !== undefined &&
-          now - seen.at < 200 &&
-          !stops[axis].short() &&
-          Math.abs(seen.angle - command[axis]) > OFF_DEGREES
-        );
-      });
-    },
+    /** A person holds the camera, or turned it. */
+    unexpected: () => heldByHand,
     /** What the round learned about how far the head can go. */
     reach: { pan: stops.pan.reach, tilt: stops.tilt.reach },
     /** The round is over and the head is back, or its time is up. */

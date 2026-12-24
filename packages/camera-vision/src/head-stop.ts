@@ -12,7 +12,7 @@ export interface HeadReach {
 }
 
 /**
- * Watches one axis for a head that stops on its way because a cable or a wall holds it up. A
+ * Watches one axis for a head that stops on its way because something in the way holds it up. A
  * person's hand is something else: it takes the head back from where it already was, or holds it
  * against both directions.
  */
@@ -26,7 +26,7 @@ export function createHeadStop(start: number, known?: HeadReach) {
   let measuredAt = -Infinity;
   /** The turn it is on: which way, since when, and the furthest it got. */
   let turn = { side: 0, at: -Infinity, best: start };
-  let news: { angle: number; byHand: boolean } | undefined;
+  let news: { angle: number; side: number; byHand: boolean } | undefined;
 
   function update(now: number, before = angle) {
     const side = Math.sign(command - angle);
@@ -35,9 +35,10 @@ export function createHeadStop(start: number, known?: HeadReach) {
       turn = { side, at: now, best: side * Math.max(side * before, side * angle) };
     else turn.best = side * Math.max(side * turn.best, side * angle);
   }
+  const off = () => Math.abs(command - angle) > OFF_DEGREES;
+  const takenBack = () => turn.side * (turn.best - angle) > OFF_DEGREES;
   /** The head is short of its goal and nobody took it back from where it was. */
-  const short = () =>
-    Math.abs(command - angle) > OFF_DEGREES && turn.side * (turn.best - angle) <= OFF_DEGREES;
+  const short = () => off() && !takenBack();
 
   return {
     reach,
@@ -53,11 +54,12 @@ export function createHeadStop(start: number, known?: HeadReach) {
       angle = to;
       if (Math.abs(angle - still.angle) >= STILL_DEGREES) still = { at, angle };
       update(at, before);
-      if (!short() || at - Math.max(still.at, turn.at) < STUCK_MS) return;
-      reach[turn.side > 0 ? "high" : "low"] = angle;
-      news = { angle, byHand: reach.high - reach.low < OFF_DEGREES };
+      if (!off() || at - Math.max(still.at, turn.at) < STUCK_MS) return;
+      const { side } = turn;
+      if (!takenBack()) reach[side > 0 ? "high" : "low"] = angle;
+      news = { angle, side, byHand: takenBack() || reach.high - reach.low < OFF_DEGREES };
     },
-    /** Where something newly held the head up. */
+    /** Where something newly held the head up, and on the way to which side. */
     stuck() {
       const found = news;
       news = undefined;
