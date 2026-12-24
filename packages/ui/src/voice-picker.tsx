@@ -107,7 +107,7 @@ function SelectedVoiceSample({
   picking: boolean;
 }) {
   const button = useRef<HTMLButtonElement>(null);
-  const { playing, failed, loading, loadFailed, player } = useVoiceSample(button);
+  const { playing, failed, loading, loadFailed, problem, player } = useVoiceSample(button);
   const sample = useVoicePreview(provider, personaId, option.value);
   const active = !!playing || !!loading;
   useDismissWhenGone(button, active, () => player.stop());
@@ -146,7 +146,7 @@ function SelectedVoiceSample({
       />
       {(failed || loadFailed) && (
         <span className="ui-voice-failed" role="status">
-          Couldn’t play. Tap to retry.
+          {problem ?? "Couldn’t play. Tap to retry."}
         </span>
       )}
     </span>
@@ -175,7 +175,7 @@ function VoiceDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const panel = useRef<HTMLElement>(null);
   const [sheet, setSheet] = useState(isSheetLayout);
-  const { playing, failed, loading, loadFailed, player } = useVoiceSample(panel);
+  const { playing, failed, loading, loadFailed, problem, player } = useVoiceSample(panel);
   const failedName = options.find((option) => option.value === (failed?.id ?? loadFailed))?.label;
 
   const returnFocus = useEffectEvent(() => anchor.current?.focus({ preventScroll: true }));
@@ -247,9 +247,10 @@ function VoiceDialog({
           ))}
         </ul>
         <p className="ui-voice-note" role="status">
-          {failedName
-            ? `Couldn’t play ${failedName}. Tap to retry.`
-            : "AI samples · New previews use API credit"}
+          {problem ??
+            (failedName
+              ? `Couldn’t play ${failedName}. Tap to retry.`
+              : "AI samples · New previews use API credit")}
         </p>
       </section>
     </dialog>

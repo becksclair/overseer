@@ -221,14 +221,22 @@ public final class WearPhoneService extends WearableListenerService {
                                 );
                 }
             } catch (Exception e) {
-                String problem = e instanceof WristError ? e.getMessage() :
-                    e instanceof SecureCredentialPlugin.HttpStatusException status && status.code == 401
-                        ? "Reconnect Overseer on your phone." : "Phone could not reach this conversation. Try again.";
                 Log.w("OverseerWear", "Request failed on " + path + " (" + e.getClass().getSimpleName() + ")");
-                response = new JSONObject().put("error", problem);
+                response = new JSONObject().put("error", problem(e));
             }
             return bytes(response);
         });
+    }
+
+    static String problem(Exception error) {
+        if (error instanceof WristError) return error.getMessage();
+        if (error instanceof SecureCredentialPlugin.HttpStatusException status) {
+            if (status.code == 401) return "Reconnect Overseer on your phone.";
+            if (status.code == 402) {
+                return "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
+            }
+        }
+        return "Phone could not reach this conversation. Try again.";
     }
 
     static JSONArray threadRows(JSONArray items) throws JSONException {

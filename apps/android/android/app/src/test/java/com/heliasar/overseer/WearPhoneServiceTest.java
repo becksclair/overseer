@@ -27,6 +27,12 @@ public class WearPhoneServiceTest {
         assertEquals("Conversation with Kate", result.getJSONObject(1).getString("title"));
     }
 
+    @Test public void theWatchSaysWhenTheOpenAiAccountIsOutOfCredits() {
+        assertTrue(WearPhoneService.problem(new SecureCredentialPlugin.HttpStatusException(402)).contains("out of credits"));
+        assertEquals("Phone could not reach this conversation. Try again.",
+            WearPhoneService.problem(new SecureCredentialPlugin.HttpStatusException(429)));
+    }
+
     @Test public void resetAndDeletionCannotReplaceTheThreadBeneathAnActiveWatchCall() throws Exception {
         WearCallBinding wrist = new WearCallBinding("w1", "s1", "a", 7);
         JSONObject command = new JSONObject().put("sessionId", "s1");

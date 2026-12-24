@@ -3298,7 +3298,11 @@ const voiceDefaults = createVoiceDefaults({
   },
 });
 voiceDefaults.subscribe(publishSettingsScope);
-configureVoicePreview((input) => Native.previewVoice(input));
+configureVoicePreview((input) =>
+  Native.previewVoice(input).catch((error: unknown) => {
+    throw voiceRefusal(error) ?? error;
+  }),
+);
 
 function showDefaultAssistantName() {
   const personaId = voiceDefaults.view()?.saved.settings.persona_id;

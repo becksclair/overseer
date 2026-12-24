@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { OPENAI_OUT_OF_CREDITS } from "@overseer/protocol";
 import { voiceClip, voiceClipUrl, type VoiceClip } from "./voice-clips.ts";
 import { VoiceSamplePlayer, waveformPath, type VoiceSampleState } from "./voice-sample.tsx";
 
@@ -150,6 +151,14 @@ test("a failure allows another play and a backgrounded document stays quiet", as
   await player.load("marin", async () => clip("marin"));
   expect(latest()).toEqual({ playing: clip("marin") });
   player.stop();
+});
+
+test("an account without credits is named instead of asking for another try", async () => {
+  const { player, latest } = createPlayer();
+  await player.load("marin", async () => {
+    throw Error(OPENAI_OUT_OF_CREDITS);
+  });
+  expect(latest()).toEqual({ loadFailed: "marin", problem: OPENAI_OUT_OF_CREDITS });
 });
 
 test("says which sample failed and lets it be retried", async () => {
