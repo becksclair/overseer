@@ -34,16 +34,8 @@ import {
   type OutgoingMessage,
   type VoiceLocale,
 } from "@overseer/protocol";
-import {
-  isValidWebRtcSdp,
-  LiveCreditsExhausted,
-  LiveSessionRateLimit,
-  sanitizeInstantConnectDetail,
-} from "@overseer/provider-openai";
-import {
-  CallConnectLatencyStore,
-  type BeforeAfterLatencyReport,
-} from "./instant-connect-manager.ts";
+import { LiveCreditsExhausted, LiveSessionRateLimit } from "@overseer/provider-openai";
+import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import { localClock, OwnerClock } from "./owner-clock.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
@@ -454,7 +446,6 @@ export type OpenAiCallRequest = {
 };
 export type OpenAiCallEndRequest = {
   desktopAttemptId?: string;
-  providerSessionId?: string;
   voiceCallId?: string;
   sessionId: string;
   connectionEpoch: number;
@@ -505,80 +496,9 @@ export type GoogleContactsReadBinding = {
   ): OperatorToolBinding | undefined;
 };
 
-export type OpenAiWarmConnectionRequest = {
-  sessionId: string;
-  sdp: string;
-  dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
-  surface: CallConnectSurface;
-  audioOnly?: boolean;
-  videoEnabled?: boolean;
-  voiceCallId?: string;
-  connectionEpoch?: number;
-  principalKey: string;
-  owner?: Extract<SessionOwner, "desktop" | "android">;
-  toolContext?: OpenAiCallRequest["toolContext"];
-};
-
-export type OpenAiWarmConnectionResponse = {
-  ticketId: string;
-  answerSdp: string;
-  expiresAtMs: number;
-  surface: CallConnectSurface;
-  dcid?: number;
-};
-
-export type OpenAiRevokeConnectionRequest = {
-  ticketId: string;
-  principal: AuthPrincipal;
-};
-
-export type OpenAiRevokeConnectionResponse = {
-  ticketId: string;
-  revoked: boolean;
-  invalidatedLocally?: boolean;
-  revokedAtProvider?: boolean;
-  unsupportedByProvider?: boolean;
-  alreadyGone?: boolean;
-  status?: number;
-};
-
-export type OpenAiActivateConnectionRequest = {
-  desktopAttemptId?: string;
-  sessionId: string;
-  connectionEpoch: number;
-  ticketId: string;
-  providerSessionId: string;
-  surface: CallConnectSurface;
-  principalKey: string;
-  audioOnly?: boolean;
-  videoEnabled?: boolean;
-  voiceCallId?: string;
-  supportsAnalysisSwap?: boolean;
-  owner?: Extract<SessionOwner, "desktop" | "android">;
-  toolContext?: OpenAiCallRequest["toolContext"];
-};
-
-export type OpenAiActivateConnectionResponse =
-  | {
-      ok: true;
-      providerSessionId: string;
-      connectMode: "instant_connect";
-      ticketAgeMs: number;
-      refreshedCount: number;
-      briefingDeltaSent: number;
-      outputGainDb?: number;
-    }
-  | {
-      ok: false;
-      connectMode: "instant_connect_fallback";
-      fallbackReason: string;
-      ticketId?: string;
-    };
-
 export type CallConnectLatencyReportResponse = {
   sampleCount: number;
   bySurface: Record<CallConnectSurface, CallConnectLatencySummary>;
-  comparison: BeforeAfterLatencyReport;
 };
 
 export type LiveVideoStatsReport = {
@@ -759,7 +679,6 @@ export type ControlServiceOptions = {
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
   canPeekContext?: (sessionId: string) => boolean;
-  preferRecordedCallback?: (id: string, clientId: string) => boolean;
   recordedTopics?: (
     sessionId: string,
   ) => readonly { pointerId: string; title: string; closedMs: number }[];
@@ -815,15 +734,6 @@ export type ControlServiceOptions = {
   endOpenAiCall?: (
     request: OpenAiCallEndRequest,
   ) => { closed: boolean } | Promise<{ closed: boolean }>;
-  warmOpenAiConnection?: (
-    request: OpenAiWarmConnectionRequest,
-  ) => Promise<OpenAiWarmConnectionResponse>;
-  revokeOpenAiConnection?: (
-    request: OpenAiRevokeConnectionRequest,
-  ) => Promise<OpenAiRevokeConnectionResponse>;
-  activateOpenAiConnection?: (
-    request: OpenAiActivateConnectionRequest,
-  ) => Promise<OpenAiActivateConnectionResponse>;
   recordCallConnectLatency?: (sample: CallConnectLatencySample) => CallConnectLatencySample;
   getCallConnectLatency?: (surface?: CallConnectSurface) => CallConnectLatencyReportResponse;
   onStandingInstructionsChanged?: () => void;
@@ -977,9 +887,7 @@ const errorCode = (error: unknown) =>
     : "invalid_request";
 
 const OPENAI_CALL_BODY_MAX_BYTES = 1_100_000;
-const OPENAI_ACTIVATE_BODY_MAX_BYTES = 64 * 1024;
 const CALL_LATENCY_BODY_MAX_BYTES = 16 * 1024;
-const INSTANT_CONNECT_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
 /** A 640 by 360 JPEG is about 60 KB. The grayscale copy is a quarter of that size each way. */
 const MAX_CAMERA_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_LUMA_BYTES = 256 * 1024;
@@ -4869,242 +4777,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
       }
-      if (url.pathname === "/v1/openai/connections" && request.method === "POST") {
-        if (!options.warmOpenAiConnection)
-          return errorResponse("unavailable", "OpenAI Instant Connect is unavailable", 501);
-        try {
-          const body = JSON.parse(
-            await readBoundedRequestBody(request, OPENAI_CALL_BODY_MAX_BYTES),
-          ) as Record<string, unknown>;
-          const surfaceResult =
-            body.surface !== undefined
-              ? callConnectSurfaceSchema.safeParse(body.surface)
-              : {
-                  success: true as const,
-                  data: (authenticated.kind === "device"
-                    ? "android"
-                    : "desktop") as CallConnectSurface,
-                };
-          if (
-            typeof body.sessionId !== "string" ||
-            !body.sessionId.trim() ||
-            !isValidWebRtcSdp(body.sdp) ||
-            !surfaceResult.success ||
-            (body.dcid !== undefined && body.dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID) ||
-            (body.audioOnly !== undefined && typeof body.audioOnly !== "boolean") ||
-            (body.videoEnabled !== undefined && typeof body.videoEnabled !== "boolean") ||
-            (body.connectionEpoch !== undefined &&
-              (typeof body.connectionEpoch !== "number" ||
-                !Number.isInteger(body.connectionEpoch) ||
-                body.connectionEpoch < 1)) ||
-            (body.voiceCallId !== undefined &&
-              (typeof body.voiceCallId !== "string" ||
-                !body.voiceCallId.trim() ||
-                body.voiceCallId.length > 128))
-          ) {
-            throw new Error("Invalid OpenAI Instant Connect warmup request");
-          }
-          const sessionId = body.sessionId.trim();
-          if (authenticated.kind === "device") {
-            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
-          }
-          let owner: Extract<SessionOwner, "desktop" | "android"> | undefined;
-          try {
-            owner = ledger.sessionOwner(sessionId);
-          } catch {
-            // Runtime validates session existence and authorization cleanly.
-          }
-          const principalKey =
-            authenticated.kind === "device" ? `device:${authenticated.deviceId}` : "admin";
-          const toolContext = daemonToolContext(sessionId, undefined, authenticated);
-          const warmed = await options.warmOpenAiConnection({
-            sessionId,
-            sdp: body.sdp,
-            surface: surfaceResult.data,
-            principalKey,
-            ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
-            ...(body.audioOnly !== undefined ? { audioOnly: body.audioOnly } : {}),
-            ...(body.videoEnabled !== undefined ? { videoEnabled: body.videoEnabled } : {}),
-            ...(typeof body.voiceCallId === "string"
-              ? { voiceCallId: body.voiceCallId.trim() }
-              : {}),
-            ...(typeof body.connectionEpoch === "number"
-              ? { connectionEpoch: body.connectionEpoch }
-              : {}),
-            ...(owner ? { owner } : {}),
-            ...(toolContext &&
-            (body.connectionEpoch === undefined ||
-              toolContext.connectionEpoch === body.connectionEpoch)
-              ? { toolContext }
-              : {}),
-          });
-          return json(warmed, 201);
-        } catch (error) {
-          if (error instanceof RequestBodyTooLarge)
-            return errorResponse(
-              "invalid_request",
-              "OpenAI Instant Connect request is too large",
-              413,
-            );
-          if (error instanceof SessionAuthorizationError)
-            return errorResponse("forbidden", "This session is unavailable", 403);
-          const status =
-            typeof (error as { status?: unknown })?.status === "number"
-              ? (error as { status: number }).status
-              : undefined;
-          const code =
-            typeof (error as { code?: unknown })?.code === "string"
-              ? (error as { code: string }).code
-              : status === 403
-                ? "forbidden"
-                : status === 404
-                  ? "not_found"
-                  : status === 409
-                    ? "conflict"
-                    : "invalid_request";
-          const safeDetail =
-            sanitizeInstantConnectDetail(error instanceof Error ? error.message : String(error)) ||
-            "OpenAI Instant Connect warmup failed";
-          if (status && status >= 400 && status <= 599) {
-            return errorResponse(code, safeDetail, status);
-          }
-          return errorResponse("invalid_request", safeDetail, 400);
-        }
-      }
-      if (url.pathname === "/v1/openai/connections/activate" && request.method === "POST") {
-        if (!options.activateOpenAiConnection)
-          return errorResponse("unavailable", "OpenAI Instant Connect is unavailable", 501);
-        try {
-          const body = JSON.parse(
-            await readBoundedRequestBody(request, OPENAI_ACTIVATE_BODY_MAX_BYTES),
-          ) as Record<string, unknown>;
-          const surfaceResult =
-            body.surface !== undefined
-              ? callConnectSurfaceSchema.safeParse(body.surface)
-              : {
-                  success: true as const,
-                  data: (authenticated.kind === "device"
-                    ? "android"
-                    : "desktop") as CallConnectSurface,
-                };
-          if (
-            typeof body.sessionId !== "string" ||
-            !body.sessionId.trim() ||
-            typeof body.connectionEpoch !== "number" ||
-            !Number.isInteger(body.connectionEpoch) ||
-            body.connectionEpoch < 1 ||
-            typeof body.ticketId !== "string" ||
-            !INSTANT_CONNECT_ID_PATTERN.test(body.ticketId.trim()) ||
-            typeof body.providerSessionId !== "string" ||
-            !INSTANT_CONNECT_ID_PATTERN.test(body.providerSessionId.trim()) ||
-            !surfaceResult.success ||
-            (body.audioOnly !== undefined && typeof body.audioOnly !== "boolean") ||
-            (body.videoEnabled !== undefined && typeof body.videoEnabled !== "boolean") ||
-            (body.supportsAnalysisSwap !== undefined &&
-              typeof body.supportsAnalysisSwap !== "boolean")
-          ) {
-            throw new Error("Invalid OpenAI Instant Connect activation request");
-          }
-          const sessionId = body.sessionId.trim();
-          if (authenticated.kind === "device") {
-            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
-          }
-          const voiceCallId = androidVoiceCallId(body.voiceCallId, authenticated);
-          const principalKey =
-            authenticated.kind === "device" ? `device:${authenticated.deviceId}` : "admin";
-          let owner: Extract<SessionOwner, "desktop" | "android"> | undefined;
-          try {
-            owner = ledger.sessionOwner(sessionId);
-          } catch {
-            // Runtime checks connection ownership against the ledger.
-          }
-          const toolContext = daemonToolContext(sessionId, undefined, authenticated);
-          const activated = await options.activateOpenAiConnection({
-            desktopAttemptId: desktopAttemptId(body.desktopAttemptId, authenticated),
-            sessionId,
-            connectionEpoch: body.connectionEpoch,
-            ticketId: body.ticketId.trim(),
-            providerSessionId: body.providerSessionId.trim(),
-            surface: surfaceResult.data,
-            principalKey,
-            ...(body.audioOnly !== undefined ? { audioOnly: body.audioOnly } : {}),
-            ...(body.videoEnabled !== undefined ? { videoEnabled: body.videoEnabled } : {}),
-            ...(voiceCallId ? { voiceCallId } : {}),
-            ...(body.supportsAnalysisSwap !== undefined
-              ? { supportsAnalysisSwap: body.supportsAnalysisSwap }
-              : {}),
-            ...(owner ? { owner } : {}),
-            ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
-          });
-          return json(activated);
-        } catch (error) {
-          if (error instanceof RequestBodyTooLarge)
-            return errorResponse(
-              "invalid_request",
-              "OpenAI Instant Connect activation request is too large",
-              413,
-            );
-          if (error instanceof SessionAuthorizationError)
-            return errorResponse("forbidden", "This session is unavailable", 403);
-          const status =
-            typeof (error as { status?: unknown })?.status === "number"
-              ? (error as { status: number }).status
-              : undefined;
-          const safeDetail =
-            sanitizeInstantConnectDetail(error instanceof Error ? error.message : String(error)) ||
-            "OpenAI Instant Connect activation failed";
-          if (status && status >= 400 && status <= 599) {
-            return errorResponse(
-              status === 403 ? "forbidden" : status === 409 ? "conflict" : "invalid_request",
-              safeDetail,
-              status,
-            );
-          }
-          return errorResponse("invalid_request", safeDetail, 400);
-        }
-      }
-      const openAiConnectionMatch = url.pathname.match(/^\/v1\/openai\/connections\/([^/]+)$/);
-      if (openAiConnectionMatch && request.method === "DELETE") {
-        if (!options.revokeOpenAiConnection)
-          return errorResponse("unavailable", "OpenAI Instant Connect is unavailable", 501);
-        let ticketId: string;
-        try {
-          ticketId = decodeURIComponent(openAiConnectionMatch[1] ?? "").trim();
-        } catch {
-          return errorResponse("invalid_request", "Invalid ticket ID", 400);
-        }
-        if (!INSTANT_CONNECT_ID_PATTERN.test(ticketId)) {
-          return errorResponse("invalid_request", "Invalid ticket ID", 400);
-        }
-        try {
-          const result = await options.revokeOpenAiConnection({
-            ticketId,
-            principal: authenticated,
-          });
-          if (!result.invalidatedLocally && !result.revoked && result.alreadyGone) {
-            return json(result, 404);
-          }
-          return json(result, 200);
-        } catch (error) {
-          if (error instanceof SessionAuthorizationError)
-            return errorResponse("forbidden", "This ticket is unavailable", 403);
-          const status =
-            typeof (error as { status?: unknown })?.status === "number"
-              ? (error as { status: number }).status
-              : undefined;
-          const safeDetail =
-            sanitizeInstantConnectDetail(error instanceof Error ? error.message : String(error)) ||
-            "Unable to revoke Instant Connect ticket";
-          if (status && status >= 400 && status <= 599) {
-            return errorResponse(
-              status === 403 ? "forbidden" : "invalid_request",
-              safeDetail,
-              status,
-            );
-          }
-          return errorResponse("invalid_request", safeDetail, 400);
-        }
-      }
       if (url.pathname === "/v1/telemetry/call-latency" && request.method === "POST") {
         try {
           const parsedBody = JSON.parse(
@@ -5154,11 +4826,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         const report = options.getCallConnectLatency
           ? options.getCallConnectLatency(surface)
-          : {
-              sampleCount: fallbackLatencyStore.size(surface),
-              bySurface: fallbackLatencyStore.summarizeBySurface(),
-              comparison: fallbackLatencyStore.compareBeforeAfter(surface),
-            };
+          : fallbackLatencyStore.report(surface);
         return json(report);
       }
       if (url.pathname === "/v1/openai/calls" && request.method === "POST") {
@@ -5314,9 +4982,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             typeof body.connectionEpoch !== "number" ||
             !Number.isInteger(body.connectionEpoch) ||
             body.connectionEpoch < 1 ||
-            (body.providerSessionId !== undefined &&
-              (typeof body.providerSessionId !== "string" ||
-                !/^[A-Za-z0-9_-]{1,256}$/.test(body.providerSessionId))) ||
             (body.reason !== undefined && body.reason !== "media-recovery")
           )
             throw new Error("Invalid OpenAI call teardown request");
@@ -5326,9 +4991,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const attemptId = desktopAttemptId(body.desktopAttemptId, authenticated);
           const result = await options.endOpenAiCall({
             desktopAttemptId: attemptId,
-            ...(typeof body.providerSessionId === "string"
-              ? { providerSessionId: body.providerSessionId }
-              : {}),
             ...(voiceCallId ? { voiceCallId } : {}),
             sessionId: body.sessionId,
             connectionEpoch: body.connectionEpoch,
@@ -5648,13 +5310,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   displayName: persona.displayName,
                   ...(persona.language ? { language: persona.language } : {}),
                 },
-                ...(init.provider === "openai" &&
-                init.owner === "desktop" &&
-                data.principal.kind === "admin" &&
-                data.principal.ownedDesktop &&
-                options.preferRecordedCallback?.(init.sessionId, data.clientId)
-                  ? { preferRecordedCallback: true }
-                  : {}),
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
                   : {}),

@@ -132,7 +132,6 @@ final class AssistantVoice {
         opening.acceptCapture(ticket);
         MAIN.postDelayed(opening.deadline, START_TIMEOUT_MS);
         try {
-            NativeOpenAiMediaPlugin.closePrewarmedIfIdle();
             app.startForegroundService(new Intent(app, VoiceCallService.class)
                 .setAction(VoiceCallService.ASSISTANT_START).putExtra("callId", opening.callId));
             status.accept(CONNECTING);

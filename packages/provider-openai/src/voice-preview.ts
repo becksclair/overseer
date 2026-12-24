@@ -1,5 +1,5 @@
 import { defineLocaleCatalog, formatOpenAiLiveVoice, type VoiceLocale } from "@overseer/protocol";
-import { OPENAI_INSTANT_CONNECT_MODEL } from "./instant-connect.ts";
+import { OPENAI_LIVE_MODEL } from "./live-http.ts";
 import {
   isOutOfCredits,
   LiveCreditsExhausted,
@@ -52,7 +52,7 @@ type PreviewTransport = { url?: string; timeoutMs?: number; closeGraceMs?: numbe
 
 function sessionConfig(voice: string, { language, line }: (typeof SAMPLES)[VoiceLocale]) {
   return {
-    model: OPENAI_INSTANT_CONNECT_MODEL,
+    model: OPENAI_LIVE_MODEL,
     instructions: `Give a single short voice sample in ${language}. Sound warm, playful and relaxed, like talking to a close friend. Speak exactly the requested line once. No other words. Then stay silent.`,
     audio: {
       format: { type: "audio/pcm", rate: SAMPLE_RATE_HZ },

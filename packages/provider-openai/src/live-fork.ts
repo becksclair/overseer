@@ -1,14 +1,13 @@
 import type { OPENAI_WEBRTC_DATA_CHANNEL_ID, OpenAiSpeechEagerness } from "@overseer/protocol";
 import { liveSessionRefusal } from "./live-session-rate-limit.ts";
 import {
-  OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL,
-  buildInstantConnectSidebandUrl,
+  LIVE_SESSION_ID_PATTERN,
+  buildLiveSidebandUrl,
   isValidWebRtcSdp,
-  sanitizeInstantConnectDetail,
-  type InstantConnectFetcher,
-} from "./instant-connect.ts";
+  normalizeOpenAiBaseUrl,
+  sanitizeLiveDetail,
+} from "./live-http.ts";
 
-export const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
 export const OPENAI_LIVE_FORK_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 export const DEFAULT_DROP_RECOVERY_MAX_AGE_MS = 30 * 60 * 1_000;
 export const DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH = 3;
@@ -75,7 +74,7 @@ export interface OpenAiLiveForkClientOptions {
   baseUrl?: string;
   organization?: string;
   project?: string;
-  fetch?: InstantConnectFetcher;
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 export interface OpenAiLiveForkDataChannelConfig {
@@ -258,18 +257,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function normalizeBaseUrl(baseUrl?: string): string {
-  const raw = (baseUrl ?? OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL).trim();
-  if (!raw) return OPENAI_INSTANT_CONNECT_DEFAULT_BASE_URL;
-  return raw.replace(/\/+$/, "");
-}
-
 function isRetryableHttpStatus(status: number): boolean {
   return status === 408 || status === 429 || (status >= 500 && status !== 501);
 }
 
 export function isValidLiveSessionId(value: unknown): value is string {
-  return typeof value === "string" && SESSION_ID_PATTERN.test(value);
+  return typeof value === "string" && LIVE_SESSION_ID_PATTERN.test(value);
 }
 
 export function redactLiveForkResultForLog(
@@ -293,7 +286,7 @@ export function redactLiveForkResultForLog(
 
 /**
  * Classifies an HTTP or protocol fork failure into a deterministic fallback reason so
- * drop-recovery callers cleanly fall back to Instant Connect + startup pointer briefing.
+ * drop-recovery callers cleanly fall back to a fresh call with a startup pointer briefing.
  */
 export function classifyLiveForkFailure(input: {
   status?: number;
@@ -365,7 +358,7 @@ export function evaluateDropRecoveryFork(
   if (!input.sourceProviderSessionId || !input.sourceProviderSessionId.trim()) {
     return { allow: false, reason: "missing_source_session" };
   }
-  if (!SESSION_ID_PATTERN.test(input.sourceProviderSessionId)) {
+  if (!LIVE_SESSION_ID_PATTERN.test(input.sourceProviderSessionId)) {
     return { allow: false, reason: "invalid_source_session_id" };
   }
   if (input.storeEnabled !== true) {
@@ -441,14 +434,14 @@ function normalizePermissionsFingerprint(
  * Evaluates whether a stored GPT-Live session is eligible to be forked via
  * `POST /v1/live/sessions/{id}/fork`. Because forked sessions inherit the source session's
  * model, voice, instructions, pacing, persona, and policy, any drift or policy/storage
- * mismatch returns `{ allow: false, reason }` so callers fall back to fresh/warm startup
+ * mismatch returns `{ allow: false, reason }` so callers fall back to fresh startup
  * plus local context pointers.
  */
 export function evaluateForkEligibility(input: ForkEligibilityInput): ForkEligibilityDecision {
   if (!input.sourceProviderSessionId || !input.sourceProviderSessionId.trim()) {
     return { allow: false, reason: "missing_source_session" };
   }
-  if (!SESSION_ID_PATTERN.test(input.sourceProviderSessionId)) {
+  if (!LIVE_SESSION_ID_PATTERN.test(input.sourceProviderSessionId)) {
     return { allow: false, reason: "invalid_source_session_id" };
   }
   if (input.zdrEnabled === true) {
@@ -824,7 +817,7 @@ function parseForkResponsePayload(
       ? { expiresAtSeconds, expiresAtMs: Math.round(expiresAtSeconds * 1000) }
       : {}),
     ...(status !== undefined ? { status } : {}),
-    sidebandUrl: buildInstantConnectSidebandUrl(id, options.baseUrl),
+    sidebandUrl: buildLiveSidebandUrl(id, options.baseUrl),
   };
 }
 
@@ -837,7 +830,7 @@ export class OpenAiLiveForkClient {
   readonly #baseUrl: string;
   readonly #organization?: string;
   readonly #project?: string;
-  readonly #fetcher: InstantConnectFetcher;
+  readonly #fetcher: NonNullable<OpenAiLiveForkClientOptions["fetch"]>;
 
   constructor(options: OpenAiLiveForkClientOptions) {
     const apiKey = options.apiKey.trim();
@@ -850,7 +843,7 @@ export class OpenAiLiveForkClient {
       });
     }
     this.#apiKey = apiKey;
-    this.#baseUrl = normalizeBaseUrl(options.baseUrl);
+    this.#baseUrl = normalizeOpenAiBaseUrl(options.baseUrl);
     this.#organization = options.organization?.trim() || undefined;
     this.#project = options.project?.trim() || undefined;
     this.#fetcher = options.fetch ?? fetch;
@@ -864,7 +857,7 @@ export class OpenAiLiveForkClient {
   /** Forks a finalized `store: true` GPT-Live session via `POST /v1/live/sessions/{id}/fork`. */
   async forkSession(input: LiveForkRequestInput): Promise<LiveForkSessionResult> {
     const rawSourceId = input.sourceProviderSessionId;
-    if (typeof rawSourceId !== "string" || !SESSION_ID_PATTERN.test(rawSourceId)) {
+    if (typeof rawSourceId !== "string" || !LIVE_SESSION_ID_PATTERN.test(rawSourceId)) {
       throw new LiveForkError("Invalid source provider session id for Live fork", {
         code: "invalid_input",
         fallbackReason: "unsupported",
@@ -933,7 +926,7 @@ export class OpenAiLiveForkClient {
 
   /**
    * Attempts to fork a stored session and converts `LiveForkError` into a typed fallback
-   * result so callers can seamlessly fall back to Instant Connect + startup pointer briefing.
+   * result so callers can seamlessly fall back to a fresh call with a startup pointer briefing.
    */
   async tryForkSession(input: LiveForkRequestInput): Promise<TryLiveForkResult> {
     try {
@@ -949,7 +942,7 @@ export class OpenAiLiveForkClient {
         };
       }
       const rawMessage = error instanceof Error ? error.message : String(error);
-      const safeDetail = sanitizeInstantConnectDetail(rawMessage, [this.#apiKey]);
+      const safeDetail = sanitizeLiveDetail(rawMessage, [this.#apiKey]);
       const wrapped = new LiveForkError(
         `Unexpected Live fork error: ${safeDetail || "unknown error"}`,
         {
@@ -1005,7 +998,7 @@ export class OpenAiLiveForkClient {
         });
       }
       const rawMessage = error instanceof Error ? error.message : String(error);
-      const safeDetail = sanitizeInstantConnectDetail(rawMessage, [this.#apiKey]);
+      const safeDetail = sanitizeLiveDetail(rawMessage, [this.#apiKey]);
       throw new LiveForkError(
         `Live fork network error on ${endpoint}: ${safeDetail || "request failed"}`,
         {
@@ -1102,7 +1095,7 @@ export class OpenAiLiveForkClient {
       errorMessage: extractedMessage,
       kind: "http",
     });
-    const safeDetail = sanitizeInstantConnectDetail(extractedMessage, [this.#apiKey]);
+    const safeDetail = sanitizeLiveDetail(extractedMessage, [this.#apiKey]);
     const suffix = safeDetail ? `: ${safeDetail}` : "";
     return new LiveForkError(`Live fork HTTP ${response.status} on ${endpoint}${suffix}`, {
       code: "http_error",

@@ -5,7 +5,6 @@ import {
   LiveForkError,
   OPENAI_LIVE_FORK_RETENTION_MS,
   OpenAiLiveForkClient,
-  SESSION_ID_PATTERN,
   classifyLiveForkFailure,
   evaluateDropRecoveryFork,
   evaluateForkEligibility,
@@ -15,6 +14,7 @@ import {
   type LiveForkFallbackReason,
   type LiveForkRequestInput,
 } from "./live-fork.ts";
+import { LIVE_SESSION_ID_PATTERN } from "./live-http.ts";
 import { SAMPLE_ANSWER_SDP } from "./gateway-fixture.ts";
 
 const SAMPLE_OFFER_SDP = [
@@ -224,7 +224,7 @@ describe("OpenAiLiveForkClient", () => {
     expect(result.transport.sdp).toBe(SAMPLE_ANSWER_SDP);
   });
 
-  test("enforces strict SESSION_ID_PATTERN with no path traversal", async () => {
+  test("enforces strict LIVE_SESSION_ID_PATTERN with no path traversal", async () => {
     let fetchCalled = false;
     const client = new OpenAiLiveForkClient({
       apiKey: "sk-live-test-validation-123456",
@@ -246,7 +246,7 @@ describe("OpenAiLiveForkClient", () => {
     ];
 
     for (const badId of badIds) {
-      expect(SESSION_ID_PATTERN.test(badId)).toBe(false);
+      expect(LIVE_SESSION_ID_PATTERN.test(badId)).toBe(false);
       await expect(
         client.forkSession({ sourceProviderSessionId: badId, sdp: SAMPLE_OFFER_SDP }),
       ).rejects.toThrow(LiveForkError);

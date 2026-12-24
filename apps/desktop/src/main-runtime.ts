@@ -2776,10 +2776,6 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
       sessionId: identity.sessionId,
       connectionEpoch: identity.connectionEpoch,
       desktopAttemptId: identity.desktopAttemptId,
-      ...(identity.providerSessionId !== undefined
-        ? { providerSessionId: identity.providerSessionId }
-        : {}),
-      ...(identity.reason === "media-recovery" ? { reason: identity.reason } : {}),
     }),
   });
 });
@@ -2924,103 +2920,6 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
   if (typeof answerSdp !== "string" || !answerSdp.startsWith("v=0"))
     return { available: false, reason: "invalid call response" };
   return { available: true, answerSdp };
-});
-
-ipcMain.handle("openai-warm-connection", async (_event, request) => {
-  if (
-    !request ||
-    typeof request !== "object" ||
-    typeof request.sessionId !== "string" ||
-    !request.sessionId.trim() ||
-    typeof request.sdp !== "string" ||
-    !request.sdp.startsWith("v=0") ||
-    request.sdp.length > 1_000_000 ||
-    (request.dcid !== undefined && request.dcid !== OPENAI_WEBRTC_DATA_CHANNEL_ID) ||
-    (request.videoEnabled !== undefined && typeof request.videoEnabled !== "boolean")
-  ) {
-    return { available: false, reason: "invalid warm connection request" };
-  }
-  const result = await controlHttpRequest("/v1/openai/connections", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      sessionId: request.sessionId.trim(),
-      sdp: request.sdp,
-      surface: "desktop",
-      ...(request.dcid !== undefined ? { dcid: request.dcid } : {}),
-      ...(request.videoEnabled !== undefined ? { videoEnabled: request.videoEnabled } : {}),
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!result.available) return { available: false, reason: result.reason };
-  const payload = result.body as Record<string, unknown> | undefined;
-  if (
-    !payload ||
-    typeof payload.ticketId !== "string" ||
-    typeof payload.answerSdp !== "string" ||
-    !payload.answerSdp.startsWith("v=0") ||
-    typeof payload.expiresAtMs !== "number"
-  ) {
-    return { available: false, reason: "invalid warm connection response" };
-  }
-  return {
-    available: true,
-    ticketId: payload.ticketId,
-    answerSdp: payload.answerSdp,
-    expiresAtMs: payload.expiresAtMs,
-    surface: typeof payload.surface === "string" ? payload.surface : "desktop",
-    ...(typeof payload.dcid === "number" ? { dcid: payload.dcid } : {}),
-  };
-});
-
-ipcMain.handle("openai-revoke-connection", async (_event, ticketId) => {
-  if (typeof ticketId !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(ticketId.trim())) {
-    return { available: false, reason: "invalid ticket ID" };
-  }
-  return controlHttpRequest(`/v1/openai/connections/${encodeURIComponent(ticketId.trim())}`, {
-    method: "DELETE",
-    signal: AbortSignal.timeout(10_000),
-  });
-});
-
-ipcMain.handle("openai-activate-connection", async (event, request) => {
-  const record = controlSockets.get(event.sender.id);
-  if (!record?.identity || record.socket.readyState !== WebSocketClient.OPEN) {
-    return { available: false, reason: "control session is not ready" };
-  }
-  if (
-    !request ||
-    typeof request !== "object" ||
-    typeof request.ticketId !== "string" ||
-    !/^[A-Za-z0-9_-]{1,256}$/.test(request.ticketId.trim()) ||
-    typeof request.providerSessionId !== "string" ||
-    !/^[A-Za-z0-9_-]{1,256}$/.test(request.providerSessionId.trim()) ||
-    (request.supportsAnalysisSwap !== undefined &&
-      typeof request.supportsAnalysisSwap !== "boolean")
-  ) {
-    return { available: false, reason: "invalid activate connection request" };
-  }
-  const result = await controlHttpRequest("/v1/openai/connections/activate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ...record.identity,
-      ticketId: request.ticketId.trim(),
-      desktopAttemptId: request.desktopAttemptId,
-      providerSessionId: request.providerSessionId.trim(),
-      surface: "desktop",
-      ...(request.supportsAnalysisSwap !== undefined
-        ? { supportsAnalysisSwap: request.supportsAnalysisSwap }
-        : {}),
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!result.available) return { available: false, reason: result.reason, status: result.status };
-  const payload = result.body as Record<string, unknown> | undefined;
-  if (!payload || typeof payload.ok !== "boolean") {
-    return { available: false, reason: "invalid activate connection response" };
-  }
-  return { available: true, ...payload };
 });
 
 ipcMain.handle("telemetry-call-latency", async (_event, sample) => {

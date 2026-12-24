@@ -2398,7 +2398,6 @@ describe("OpenAiLiveGateway", () => {
   for (const [mode, request, response] of [
     ["cold", "Set a test reminder.", "Cancelled as requested."],
     ["reconnect", "Use green instead of blue.", "Corrected."],
-    ["warm", "Mark the test complete.", "Done."],
     ["phone", 'The example says "run the test".', "That's a quote."],
   ] as const) {
     test(`${mode} history cannot supply a request to a speechless delegation`, async () => {
@@ -2419,14 +2418,7 @@ describe("OpenAiLiveGateway", () => {
         },
       };
       try {
-        if (mode === "warm") {
-          await live.gateway.attachInstantConnectCall({
-            voiceSessionId: "voice-1",
-            providerSessionId: "live_1",
-            persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
-            contextSnapshot: snapshot,
-          });
-        } else await live.start(snapshot);
+        await live.start(snapshot);
         live.delegate("stale");
         await Bun.sleep(70);
         expect(live.calls).toEqual([]);

@@ -56,9 +56,6 @@ enum DeviceAPI {
     {
       return (data, http)
     }
-    if http.statusCode == 404 && operation == "revokeOpenAiConnection" {
-      return (data, http)
-    }
     guard (200..<300).contains(http.statusCode) else {
       if operation == "resumeReminder", http.statusCode == 400,
         let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -240,57 +237,9 @@ enum DeviceAPI {
     case "createOpenAiCall", "endOpenAiCall":
       path = "/v1/openai/calls"
       method = call.methodName == "createOpenAiCall" ? "POST" : "DELETE"
-    case "warmOpenAiConnection":
-      let sessionId = try call.required("sessionId").trimmingCharacters(in: .whitespacesAndNewlines)
-      let sdp = try call.required("sdp")
-      let surface = call.getString("surface") ?? "ios"
-      guard !sessionId.isEmpty, sessionId.count <= 128,
-        sdp.hasPrefix("v=0"), sdp.count <= 1_000_000,
-        ["ios", "android"].contains(surface)
-      else {
-        throw DeviceError("Invalid OpenAI Instant Connect warmup request", "INVALID_ARGUMENT")
-      }
-      if let dcid = call.getInt("dcid"), dcid != 4 {
-        throw DeviceError("Unsupported OpenAI data channel ID", "INVALID_ARGUMENT")
-      }
-      path = "/v1/openai/connections"
-      method = "POST"
-      body["sessionId"] = sessionId
-      body["surface"] = surface
-    case "activateOpenAiConnection":
-      let sessionId = try call.required("sessionId").trimmingCharacters(in: .whitespacesAndNewlines)
-      let ticketId = try call.required("ticketId").trimmingCharacters(in: .whitespacesAndNewlines)
-      let providerSessionId = try call.required("providerSessionId")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      let surface = call.getString("surface") ?? "ios"
-      let idPattern = "\\A[A-Za-z0-9_-]{1,256}\\z"
-      guard !sessionId.isEmpty, sessionId.count <= 128,
-        let epoch = call.getInt("connectionEpoch"), epoch >= 1,
-        ticketId.range(of: idPattern, options: .regularExpression) != nil,
-        providerSessionId.range(of: idPattern, options: .regularExpression) != nil,
-        ["ios", "android"].contains(surface)
-      else {
-        throw DeviceError("Invalid OpenAI Instant Connect activation request", "INVALID_ARGUMENT")
-      }
-      path = "/v1/openai/connections/activate"
-      method = "POST"
-      body["sessionId"] = sessionId
-      body["ticketId"] = ticketId
-      body["providerSessionId"] = providerSessionId
-      body["surface"] = surface
-    case "revokeOpenAiConnection":
-      let ticketId = try call.required("ticketId").trimmingCharacters(in: .whitespacesAndNewlines)
-      guard ticketId.range(of: "\\A[A-Za-z0-9_-]{1,256}\\z", options: .regularExpression) != nil
-      else {
-        throw DeviceError("Invalid ticket ID", "INVALID_ARGUMENT")
-      }
-      path = "/v1/openai/connections/" + (try component(ticketId))
-      method = "DELETE"
-      body = [:]
     case "reportCallLatency":
       let surface = call.getString("surface") ?? "ios"
       guard surface != "desktop",
-        let connectMode = call.getString("connectMode"), !connectMode.isEmpty,
         let recordedAt = call.getString("recordedAt"), !recordedAt.isEmpty
       else {
         throw DeviceError("Invalid call connect latency sample", "INVALID_ARGUMENT")

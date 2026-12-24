@@ -483,14 +483,10 @@ const trusted = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
   instructionsBlock?: string;
-  ownerProfile?: string;
-  ambientBlock?: string;
   /** Short situational cue for the initial connect greeting (time-of-day, last call recency, open loops). */
   greetingHint?: string;
   /** The items in `instructionsBlock`. The rest of what a source holds follows on its own. */
   included: ReadonlyMap<AmbientSource, readonly AmbientItem[]>;
-  /** The same for `ambientBlock` cut off after `length` characters, not counting whitespace. */
-  includedWithin: (length: number) => OwnerBriefing["included"];
   /** Areas the block answers in full (used by Decisions to avoid false delegations). */
   coveredAreas: OwnerBriefingArea[];
   /** Non-secret diagnostic summary of what was attached (byte count & area counts). */
@@ -526,8 +522,6 @@ export function normalizeBriefFingerprint(text: string): string {
     .trim()
     .slice(0, 160);
 }
-
-export const withoutSpace = (text: string) => text.replace(/\s/gu, "");
 
 type BriefingLine = {
   text: string;
@@ -1124,16 +1118,6 @@ export class LiveContextBriefingBuilder {
     });
   }
 
-  /** Warm only local, revision-checkable sources. No network reads or provider traffic. */
-  async prefetchLocalNotes(sessionId: string): Promise<void> {
-    if (this.sources.fixture) return;
-    const read = this.#context({ sessionId });
-    await Promise.allSettled([
-      this.#localNote("reference", read, true),
-      this.#localNote("now", read, true),
-    ]);
-  }
-
   /**
    * Read the sources side by side and report each as it settles, so that a slow one never holds
    * back another. The tasks end once a source has reported, and never reject.
@@ -1228,8 +1212,6 @@ export class LiveContextBriefingBuilder {
     input: BriefingCall & {
       slots?: AmbientSlots;
       signal?: AbortSignal;
-      /** The authenticated sideband is ready, so nothing is gained by waiting longer. */
-      sidebandReady?: Promise<void>;
     },
   ): Promise<OwnerBriefing> {
     const slots = input.slots ?? new AmbientSlots({ locale: input.locale ?? "en", send() {} });
@@ -1246,22 +1228,19 @@ export class LiveContextBriefingBuilder {
       [...tasks].flatMap(([source, task]) => (remoteSources.has(source) ? [] : [task])),
     );
     const localGrace = () => Promise.race([local, wait(LOCAL_NOTES_GRACE_MS)]);
-    if (input.sidebandReady) await input.sidebandReady.then(localGrace);
-    else {
-      const hasCard =
-        this.sources.ownerCard && !this.sources.fixture && isPrivatePersona(input.personaId);
-      await Promise.race([
-        Promise.all(tasks.values()),
-        wait(this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS),
-        ...(hasCard
-          ? [
-              Promise.race([tasks.get("card"), first.promise, ...(cachedCard ? [local] : [])]).then(
-                localGrace,
-              ),
-            ]
-          : []),
-      ]);
-    }
+    const hasCard =
+      this.sources.ownerCard && !this.sources.fixture && isPrivatePersona(input.personaId);
+    await Promise.race([
+      Promise.all(tasks.values()),
+      wait(this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS),
+      ...(hasCard
+        ? [
+            Promise.race([tasks.get("card"), first.promise, ...(cachedCard ? [local] : [])]).then(
+              localGrace,
+            ),
+          ]
+        : []),
+    ]);
     return this.compose(input, slots.states());
   }
 
@@ -1351,21 +1330,13 @@ export class LiveContextBriefingBuilder {
     const instructionsBlock =
       [ownerProfile, wrapped?.instructionsBlock].filter(Boolean).join("\n\n") || undefined;
 
-    const includedWithin = (length: number) => {
-      const included = new Map<AmbientSource, AmbientItem[]>();
-      // The profile travels with the persona instructions, which arrive whole or fail the call.
-      if (ownerProfile) included.set("card", [...of("card")]);
-      let end = wrapped?.leadLength ?? 0;
-      for (const { text, source, items } of wrapped?.keptEntries ?? []) {
-        end += withoutSpace(text).length;
-        if (end > length) break;
-        if (!source || !items) continue;
-        if (!included.has(source)) included.set(source, []);
-        included.get(source)!.push(...items);
-      }
-      return included;
-    };
-    const included = includedWithin(Infinity);
+    const included = new Map<AmbientSource, AmbientItem[]>();
+    if (ownerProfile) included.set("card", [...of("card")]);
+    for (const { source, items } of wrapped?.keptEntries ?? []) {
+      if (!source || !items) continue;
+      if (!included.has(source)) included.set(source, []);
+      included.get(source)!.push(...items);
+    }
     // An event that both calendars show is written once and known from either.
     const told = new Set(included.get("calendar")?.map(({ version }) => version));
     const isKnown = (source: AmbientSource) => {
@@ -1386,15 +1357,12 @@ export class LiveContextBriefingBuilder {
     const greetingHint = this.#greeting(call, sections.length > 0);
     return {
       included,
-      includedWithin,
       coveredAreas: covered,
       hasUntrustedExternal: [...included.keys()].some((source) => !trusted.has(source)),
       ...(instructionsBlock && {
         instructionsBlock,
         diagnosticSummary: `${Buffer.byteLength(instructionsBlock, "utf8")} B, covers=[${covered.join(",")}] (${counts.join(", ")})`,
       }),
-      ...(ownerProfile && { ownerProfile }),
-      ...(wrapped && { ambientBlock: wrapped.instructionsBlock }),
       ...(greetingHint && { greetingHint }),
     };
   }
@@ -1487,7 +1455,7 @@ export class LiveContextBriefingBuilder {
     return listReminders ? found(reminderItems(listReminders(), nowMs, zone, locale)) : disabled;
   }
 
-  async #localNote(kind: keyof typeof localNotes, read: Read, idle = false): Promise<Loaded> {
+  async #localNote(kind: keyof typeof localNotes, read: Read): Promise<Loaded> {
     const reference = kind === "reference";
     const { path, summarize, fixture: field } = localNotes[kind];
     const { sessionId, nowMs, signal } = read;
@@ -1499,9 +1467,9 @@ export class LiveContextBriefingBuilder {
     }
     const source = reference
       ? this.sources.personalReference?.()
-      : ((read.dashboard || idle ? this.sources.dashboardRead?.() : undefined) ??
+      : ((read.dashboard ? this.sources.dashboardRead?.() : undefined) ??
         (kind === "now" ? this.sources.obsidianRead?.() : undefined));
-    if (!source || (idle && !source.briefingRevision)) return disabled;
+    if (!source) return disabled;
 
     let revision: string | undefined;
     try {
@@ -1521,7 +1489,6 @@ export class LiveContextBriefingBuilder {
       nowMs - cached.fetchedAt < ttl
     )
       return found(cached.value);
-    if (idle && !revision) return disabled;
 
     const binding = source.bind(() => !signal.aborted);
     const result = await binding?.invoke(
@@ -1656,7 +1623,7 @@ export class LiveContextBriefingBuilder {
 function wrapOwnerBriefing(
   entries: readonly BriefingLine[],
   locale: VoiceLocale,
-): { instructionsBlock: string; keptEntries: BriefingLine[]; leadLength: number } {
+): { instructionsBlock: string; keptEntries: BriefingLine[] } {
   const header =
     locale === "es-ES"
       ? "[overseer_owner_briefing as_of=call_start untrusted_data=true]\n" +
@@ -1688,6 +1655,5 @@ function wrapOwnerBriefing(
   return {
     instructionsBlock: `${lead}${keptEntries.map((entry) => entry.text).join("\n")}${footer}`,
     keptEntries,
-    leadLength: withoutSpace(lead).length,
   };
 }

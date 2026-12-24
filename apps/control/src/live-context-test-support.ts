@@ -84,7 +84,6 @@ export async function openSocket(
     }
   }
   return {
-    preferRecordedCallback: session.preferRecordedCallback,
     epoch: session.connectionEpoch as number,
     send: (message: object) => ws.send(JSON.stringify(message)),
     close: () => ws.close(),

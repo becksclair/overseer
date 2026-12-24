@@ -473,7 +473,7 @@ test("forking rejects recording opt-out and phone controls even without phone_ca
   }
 });
 
-test("only an explicit fork sets the daemon checkpoint and disables instant connect", () => {
+test("only an explicit fork sets the daemon checkpoint", () => {
   const inherited = selftestEnvironment({
     OVERSEER_SELFTEST_FORK_FROM: "ambient",
     OVERSEER_RECORD_CALLS_DIR: "/wrong",
@@ -482,7 +482,6 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
     OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1",
     OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     OVERSEER_DESKTOP_INSTANCE: "unrelated",
-    OVERSEER_INSTANT_CONNECT: "0",
     OVERSEER_OPERATOR_DRIVER: "t3",
     OVERSEER_BACKGROUND_INSTANCE: "codexo",
     OVERSEER_WHATSAPP_UNREAD: "1",
@@ -509,7 +508,6 @@ test("only an explicit fork sets the daemon checkpoint and disables instant conn
   expect(env("--fork-from", "sess_A-1")).toEqual({
     ...inherited,
     OVERSEER_SELFTEST_FORK_FROM: "sess_A-1",
-    OVERSEER_INSTANT_CONNECT: "0",
     OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING: "1",
     OVERSEER_RECORD_CALLS_DIR: "/evidence",
     OVERSEER_DIAGNOSTICS: "1",
@@ -527,8 +525,8 @@ test("only finalized owner checkpoints survive mixed Analysis, failed and unfini
       [
         { type: "call.ready", providerSessionId: "fresh" },
         { type: "call.checkpoint", callMode: "fresh", providerSessionId: "fresh" },
-        { type: "call.ready", providerSessionId: "warm", connectMode: "instant_connect" },
-        { type: "call.failed", connectMode: "instant_connect" },
+        { type: "call.ready", providerSessionId: "failed" },
+        { type: "call.failed" },
         { type: "call.forked", providerSessionId: "unfinished" },
         { type: "call.ready", providerSessionId: "unfinished" },
         { type: "call.ready", providerSessionId: "private", analysisSwap: "enter" },

@@ -56,7 +56,6 @@ final class OverseerViewController: CAPBridgeViewController {
     device.foreground = false
     device.locality.cancel()
     if audio.id == nil {
-      media.closePrewarmedIfIdle()
       device.suspend()
     }
   }
@@ -153,7 +152,6 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getWorkerProfiles", "putWorkerProfiles",
     "getPhoneLineSettings", "putPhoneLineSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
-    "warmOpenAiConnection", "activateOpenAiConnection", "revokeOpenAiConnection",
     "reportCallLatency",
     "uploadChatAttachment",
     "listPlugins", "listPluginEvents", "refreshPluginEvents", "updatePluginEventSubscription",
@@ -319,17 +317,12 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         guard let device = try Enrollment.load() else {
           throw DeviceError("Enroll this iPad first")
         }
-        if call.methodName == "warmOpenAiConnection", !foreground {
-          throw DeviceError("Open Overseer to prepare voice")
-        }
-        if [
-          "createOpenAiCall", "activateOpenAiConnection", "uploadChatAttachment",
-        ].contains(call.methodName),
+        if ["createOpenAiCall", "uploadChatAttachment"].contains(call.methodName),
           control?.owns(call) != true
         {
           throw DeviceError("Control session changed")
         }
-        if ["createOpenAiCall", "activateOpenAiConnection"].contains(call.methodName),
+        if call.methodName == "createOpenAiCall",
           audio?.id != call.getString("voiceCallId")
         {
           throw DeviceError("Voice call ended")
@@ -373,9 +366,6 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func resumeReminder(_ call: CAPPluginCall) { execute(call) }
   @objc func createOpenAiCall(_ call: CAPPluginCall) { execute(call) }
   @objc func endOpenAiCall(_ call: CAPPluginCall) { execute(call) }
-  @objc func warmOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
-  @objc func activateOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
-  @objc func revokeOpenAiConnection(_ call: CAPPluginCall) { execute(call) }
   @objc func reportCallLatency(_ call: CAPPluginCall) { execute(call) }
 
   @objc func uploadChatAttachment(_ call: CAPPluginCall) { execute(call) }

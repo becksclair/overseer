@@ -103,19 +103,6 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
      */
     protected final void open(JavaAudioDeviceModule audio, boolean sendOnly, boolean input, boolean output,
                               boolean enableVideo, Consumer<String> offered) {
-        open(audio, sendOnly, input, output, enableVideo, false, offered);
-    }
-
-    /**
-     * Takes ownership of the supplied ADM, including on partial setup failure.
-     *
-     * <p>When {@code deferAudioTrack} is {@code true} (idle Instant Connect prewarm), adds the
-     * audio transceiver with no attached {@link AudioTrack} and disables ADM recording/playout so
-     * zero microphone capture, OS audio focus, or speaker output occurs until
-     * {@link #ensureAudioTrackAttached(boolean, boolean)} activates the peer.
-     */
-    protected final void open(JavaAudioDeviceModule audio, boolean sendOnly, boolean input, boolean output,
-                              boolean enableVideo, boolean deferAudioTrack, Consumer<String> offered) {
         devices = audio;
         pendingOffer = offered;
         videoEnabled = enableVideo;
@@ -139,15 +126,10 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         if (peer == null) throw new IllegalStateException("Peer creation failed");
         RtpTransceiver.RtpTransceiverInit audioInit = new RtpTransceiver.RtpTransceiverInit(sendOnly
             ? RtpTransceiver.RtpTransceiverDirection.SEND_ONLY : RtpTransceiver.RtpTransceiverDirection.SEND_RECV);
-        if (deferAudioTrack) {
-            setAudio(false, false);
-            transceiver = peer.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, audioInit);
-        } else {
-            source = factory.createAudioSource(new MediaConstraints());
-            microphone = factory.createAudioTrack("microphone", source);
-            setAudio(input, output);
-            transceiver = peer.addTransceiver(microphone, audioInit);
-        }
+        source = factory.createAudioSource(new MediaConstraints());
+        microphone = factory.createAudioTrack("microphone", source);
+        setAudio(input, output);
+        transceiver = peer.addTransceiver(microphone, audioInit);
         if (enableVideo) {
             videoSource = factory.createVideoSource(false);
             videoTrack = factory.createVideoTrack("camera", videoSource);
@@ -172,25 +154,6 @@ public abstract class OpenAiRtcPeer implements PeerConnection.Observer, DataChan
         main.postDelayed(offerTimeout, 10000);
         // libwebrtc creates and sets the offer in one operation while signaling is stable.
         peer.setLocalDescription(new DescriptionObserver(this::finishOffer, "Unable to create native OpenAI offer"));
-    }
-
-    /**
-     * Attaches the local microphone track to a deferred-audio (prewarmed) peer without SDP
-     * renegotiation and applies the requested input/output audio gates.
-     */
-    protected final void ensureAudioTrackAttached(boolean input, boolean output) {
-        if (!attachDeferredMicrophone()) throw new IllegalStateException("Microphone attachment failed");
-        setAudio(input, output);
-    }
-
-    protected boolean attachDeferredMicrophone() {
-        if (closed || peer == null || factory == null || devices == null || transceiver == null) return false;
-        RtpSender audioSender = transceiver.getSender();
-        if (audioSender == null) return false;
-        if (source == null) source = factory.createAudioSource(new MediaConstraints());
-        if (source == null) return false;
-        if (microphone == null) microphone = factory.createAudioTrack("microphone", source);
-        return microphone != null && audioSender.setTrack(microphone, false);
     }
 
     private void preferH264Codec(RtpTransceiver target) {

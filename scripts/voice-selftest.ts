@@ -2289,7 +2289,6 @@ export function selftestEnvironment(inherited: NodeJS.ProcessEnv) {
   env.OVERSEER_FIREWORKS_SERVICE_TIER ||= "priority";
   env.OVERSEER_WHATSAPP_UNREAD = "0";
   env.OVERSEER_WEATHER_SUMMARY = "0";
-  delete env.OVERSEER_INSTANT_CONNECT;
   delete env.OVERSEER_RECORD_CALLS_DIR;
   delete env.OVERSEER_VOICE_SELFTEST_ALLOW_ANALYSIS_RECORDING;
   delete env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING;
@@ -2305,9 +2304,7 @@ export function selftestCallEnv(selected: VoiceSelftestOptions, evidence: string
     ...(selected.sessionChannel === "phone_call"
       ? { OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1" }
       : { OVERSEER_DIAGNOSTICS: "1" }),
-    ...(selected.forkFrom
-      ? { OVERSEER_SELFTEST_FORK_FROM: selected.forkFrom, OVERSEER_INSTANT_CONNECT: "0" }
-      : {}),
+    ...(selected.forkFrom ? { OVERSEER_SELFTEST_FORK_FROM: selected.forkFrom } : {}),
   };
 }
 

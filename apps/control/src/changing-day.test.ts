@@ -7,10 +7,6 @@ import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
-import {
-  InstantConnectManager,
-  type ManagedInstantConnectTicket,
-} from "./instant-connect-manager.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
@@ -29,28 +25,15 @@ afterEach(async () => {
 });
 
 /** One private phone call on the production paths. Only the far ends are synthetic. */
-const ticket = (id: string): ManagedInstantConnectTicket => ({
-  id,
-  expiresAtSeconds: Date.now() / 1_000 + 18_000,
-  expiresAtMs: Date.now() + 18_000_000,
-  createdAtMs: Date.now(),
-  refreshedAtMs: Date.now(),
-  answerSdp: "v=0\r\n",
-  dcid: 4,
-  transportType: "webrtc",
-  startupMode: "auto",
-});
-
 async function startDay(
   options: {
     persona?: "sky" | "marta" | "kate-public";
-    connect?: "direct" | "instant";
     card?: OwnerCardEntries;
     refresh?: () => Promise<OwnerCardRefresh>;
     calendarShared?: boolean;
   } = {},
 ) {
-  const { persona = "sky", connect = "direct", calendarShared = true } = options;
+  const { persona = "sky", calendarShared = true } = options;
   setSystemTime(morning);
   const root = mkdtempSync(join(tmpdir(), "day-"));
   closers.push(() => rmSync(root, { recursive: true, force: true }));
@@ -87,7 +70,6 @@ async function startDay(
 
   const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: persona });
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
-  const warmed: string[] = [];
   const asked: string[] = [];
   const operators = new (class extends IdleOperatorManager {
     override availability() {
@@ -135,11 +117,6 @@ async function startDay(
           if (event === "open") queueMicrotask(() => callback());
           if (event !== "message") return;
           leg.receive = (value) => callback(JSON.stringify(value));
-          const instructions = warmed.at(-1);
-          if (connect === "instant" && instructions)
-            setTimeout(() =>
-              callback(JSON.stringify({ type: "session.started", session: { id, instructions } })),
-            );
         },
         send: (raw) => void leg.frames.push(JSON.parse(raw) as Frame),
         close() {},
@@ -159,25 +136,6 @@ async function startDay(
     operators,
     openAiRealtime: gateway,
     authenticate: () => ({ kind: "device", deviceId: "phone-a" }),
-    instantConnect: new InstantConnectManager({
-      client: {
-        async createTicket({ session }) {
-          warmed.push(String(session?.instructions));
-          return ticket(`ticket_${warmed.length}`);
-        },
-        refreshTicket: async ({ ticketId }) => ({
-          outcome: "extended",
-          status: 200,
-          ticket: ticket(ticketId),
-        }),
-        revokeTicket: async (ticketId) => ({
-          ticketId,
-          revoked: true,
-          alreadyGone: false,
-          status: 204,
-        }),
-      },
-    }),
     dashboardRead: () => vault,
     googleCalendarRead: {
       bind: () => ({
@@ -286,26 +244,13 @@ async function startDay(
   const connectCall = async (again?: "recovery" | "enter" | "exit") => {
     if (again === "enter" || again === "exit")
       expect(gateway.setAnalysisMode("day", again === "enter")).toBe(true);
-    let response;
-    if (connect === "instant" && !again) {
-      const warm = await http("connections", { sdp: "v=0\r\n", dcid: 4, surface: "android" });
-      expect(warm.status).toBe(201);
-      response = await http("connections/activate", {
-        connectionEpoch: socket!.epoch,
-        voiceCallId,
-        ticketId: ((await warm.json()) as { ticketId: string }).ticketId,
-        providerSessionId: `instant_${legs.length + 1}`,
-        surface: "android",
-      });
-    } else
-      response = await http("calls", {
-        connectionEpoch: socket!.epoch,
-        voiceCallId,
-        sdp: "v=0\r\n",
-        ...(again && again !== "recovery" && { analysisSwap: again }),
-      });
+    const response = await http("calls", {
+      connectionEpoch: socket!.epoch,
+      voiceCallId,
+      sdp: "v=0\r\n",
+      ...(again && again !== "recovery" && { analysisSwap: again }),
+    });
     expect(response.status).toBe(200);
-    expect(await response.json()).not.toHaveProperty("fallbackReason");
   };
   const leg = () => legs.at(-1)!;
   const open = async () => {
@@ -421,18 +366,12 @@ const fact = (text: string) => ({ authority: "source_reported" as const, text })
 /** Lets the reads settle that an event started. */
 const settled = () => Bun.sleep(80);
 
-describe.each([
-  ["sky", "direct"],
-  ["sky", "instant"],
-  ["marta", "direct"],
-  ["marta", "instant"],
-] as const)("a day that changes during a call with %s (%s)", (persona, connect) => {
+describe.each(["sky", "marta"] as const)("a day that changes during a call with %s", (persona) => {
   const es = persona === "marta";
 
   test("lunch moves, the milk is bought and a meeting is cancelled, all in silence", async () => {
     const day = await startDay({
       persona,
-      connect,
       card: [fact("Photographs birds")],
     });
     await day.call();
@@ -481,7 +420,7 @@ describe.each([
   });
 
   test("nothing is read, sent or stored while nobody speaks", async () => {
-    const day = await startDay({ persona, connect });
+    const day = await startDay({ persona });
     await day.call();
     await settled();
     await day.speak();
@@ -683,28 +622,24 @@ test("work she hands over hears of no calendar once it is not shared", async () 
 });
 
 describe("the profile card", () => {
-  test.each(["direct", "instant"] as const)(
-    "a cached one opens the call while its refresh runs, and only its changes follow (%s)",
-    async (connect) => {
-      const answer = Promise.withResolvers<OwnerCardRefresh>();
-      const day = await startDay({
-        connect,
-        card: [fact("Photographs birds"), fact("Lives in Vigo")],
-        refresh: () => answer.promise,
-      });
-      await day.call();
-      expect(day.given()).toContain("Photographs birds");
-      await settled();
-      day.take();
-      day.world.card = [fact("Photographs birds"), fact("Lives in Porto")];
-      answer.resolve("fresh");
-      await settled();
-      const update = words(day.take());
-      expect(update).toMatch(/New: .*Lives in Porto/u);
-      expect(update).toMatch(/No longer current: .*Lives in Vigo/u);
-      expect(update).not.toContain("Photographs birds");
-    },
-  );
+  test("a cached one opens the call while its refresh runs, and only its changes follow", async () => {
+    const answer = Promise.withResolvers<OwnerCardRefresh>();
+    const day = await startDay({
+      card: [fact("Photographs birds"), fact("Lives in Vigo")],
+      refresh: () => answer.promise,
+    });
+    await day.call();
+    expect(day.given()).toContain("Photographs birds");
+    await settled();
+    day.take();
+    day.world.card = [fact("Photographs birds"), fact("Lives in Porto")];
+    answer.resolve("fresh");
+    await settled();
+    const update = words(day.take());
+    expect(update).toMatch(/New: .*Lives in Porto/u);
+    expect(update).toMatch(/No longer current: .*Lives in Vigo/u);
+    expect(update).not.toContain("Photographs birds");
+  });
 
   test("a first one arrives by itself, and an unreachable service takes nothing away", async () => {
     const answer = Promise.withResolvers<OwnerCardRefresh>();
@@ -747,71 +682,63 @@ describe("the profile card", () => {
   });
 });
 
-test.each(["direct", "instant"] as const)(
-  "a new media connection starts from what is true now and repeats nothing (%s)",
-  async (connect) => {
-    const day = await startDay({
-      connect,
-      card: [fact("Photographs birds")],
-    });
-    await day.call();
-    await settled();
-    day.write("Groceries.md", "## Need Soon\n- [ ] Eggs\n");
-    await day.speak();
-    expect(day.given()).toContain("Done or removed");
-    await day.hangUp("media-recovery");
-    await day.connectCall("recovery");
-    await settled();
-    const [instructions, ...later] = day.take();
-    for (const known of ["Photographs birds", "Lunch with Nora", "Eggs"])
-      expect(instructions!.content).toContain(known);
-    expect(instructions!.content).not.toContain("Oat milk");
-    expect(words(later)).not.toContain("Eggs");
-    expect(words(later)).not.toContain("Changed since");
-  },
-);
+test("a new media connection starts from what is true now and repeats nothing", async () => {
+  const day = await startDay({
+    card: [fact("Photographs birds")],
+  });
+  await day.call();
+  await settled();
+  day.write("Groceries.md", "## Need Soon\n- [ ] Eggs\n");
+  await day.speak();
+  expect(day.given()).toContain("Done or removed");
+  await day.hangUp("media-recovery");
+  await day.connectCall("recovery");
+  await settled();
+  const [instructions, ...later] = day.take();
+  for (const known of ["Photographs birds", "Lunch with Nora", "Eggs"])
+    expect(instructions!.content).toContain(known);
+  expect(instructions!.content).not.toContain("Oat milk");
+  expect(words(later)).not.toContain("Eggs");
+  expect(words(later)).not.toContain("Changed since");
+});
 
-test.each(["direct", "instant"] as const)(
-  "what changes while she is in Analysis waits until she is back (%s)",
-  async (connect) => {
-    const day = await startDay({ connect, card: [fact("Photographs birds")] });
-    await day.call();
-    await settled();
-    await day.connectCall("enter");
-    await settled();
-    const analysis = day.given();
-    for (const known of ["Photographs birds", "Lunch with Nora", "Oat milk"])
-      expect(analysis).not.toContain(known);
-    day.take();
+test("what changes while she is in Analysis waits until she is back", async () => {
+  const day = await startDay({ card: [fact("Photographs birds")] });
+  await day.call();
+  await settled();
+  await day.connectCall("enter");
+  await settled();
+  const analysis = day.given();
+  for (const known of ["Photographs birds", "Lunch with Nora", "Oat milk"])
+    expect(analysis).not.toContain(known);
+  day.take();
 
-    setSystemTime(morning + 5 * 60_000);
-    const [lunch] = day.world.google;
-    day.world.google = [{ ...lunch!, start: at("15:00"), endExclusive: at("16:00") }];
-    day.shareCalendar(day.world.google);
-    day.write("Groceries.md", "## Need Soon\n- [x] Oat milk\n- [ ] Eggs\n");
-    await day.message("m1", "Running late, see you at three");
-    await day.speak();
-    await settled();
-    expect(words(day.take())).not.toMatch(/Lunch|Oat milk|Running late/u);
+  setSystemTime(morning + 5 * 60_000);
+  const [lunch] = day.world.google;
+  day.world.google = [{ ...lunch!, start: at("15:00"), endExclusive: at("16:00") }];
+  day.shareCalendar(day.world.google);
+  day.write("Groceries.md", "## Need Soon\n- [x] Oat milk\n- [ ] Eggs\n");
+  await day.message("m1", "Running late, see you at three");
+  await day.speak();
+  await settled();
+  expect(words(day.take())).not.toMatch(/Lunch|Oat milk|Running late/u);
 
-    await day.connectCall("exit");
-    await settled();
-    await day.speak();
-    const back = day.given();
-    for (const known of ["Photographs birds", "Running late", "Eggs", "Desk lamp"])
-      expect(back).toContain(known);
-    expect(back).toMatch(/3:00\sPM – 4:00\sPM: Lunch with Nora/u);
-    day.take();
-    await day.speak();
-    expect(day.take()).toEqual([]);
-  },
-);
+  await day.connectCall("exit");
+  await settled();
+  await day.speak();
+  const back = day.given();
+  for (const known of ["Photographs birds", "Running late", "Eggs", "Desk lamp"])
+    expect(back).toContain(known);
+  expect(back).toMatch(/3:00\sPM – 4:00\sPM: Lunch with Nora/u);
+  day.take();
+  await day.speak();
+  expect(day.take()).toEqual([]);
+});
 
-describe.each(["direct", "instant"] as const)("who hears about it (%s)", (connect) => {
+describe("who hears about it", () => {
   test("a public persona learns nothing private", async () => {
     const day = await startDay({
       persona: "kate-public",
-      connect,
       card: [fact("Photographs birds")],
     });
     day.world.memories = ["Lives in Vigo"];
@@ -833,7 +760,7 @@ describe.each(["direct", "instant"] as const)("who hears about it (%s)", (connec
 
   test("a late answer still reaches a phone that reconnected", async () => {
     const answer = Promise.withResolvers<void>();
-    const day = await startDay({ connect, calendarShared: false });
+    const day = await startDay({ calendarShared: false });
     await day.call();
     await settled();
     day.take();
@@ -852,7 +779,7 @@ describe.each(["direct", "instant"] as const)("who hears about it (%s)", (connec
 
   test("a late answer does not reach whoever took the session over", async () => {
     const answer = Promise.withResolvers<void>();
-    const day = await startDay({ connect, calendarShared: false });
+    const day = await startDay({ calendarShared: false });
     await day.call();
     await settled();
     day.take();
@@ -877,7 +804,7 @@ describe.each(["direct", "instant"] as const)("who hears about it (%s)", (connec
   });
 
   test("a message waiting for a quiet moment is only read out to whoever it was for", async () => {
-    const day = await startDay({ connect, calendarShared: false });
+    const day = await startDay({ calendarShared: false });
     await day.call();
     await settled();
     const aloud = () =>
