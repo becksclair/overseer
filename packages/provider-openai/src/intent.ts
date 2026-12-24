@@ -2309,7 +2309,8 @@ export function createErrandJudge(options: DecisionsOptions): ErrandJudge {
         certain &&
         standing.choice === "made" &&
         terms?.choice === "match" &&
-        terms.confidence >= 0.5;
+        // More likely than the other two answers together.
+        terms.confidence >= 0.25;
       const grounded =
         (verdict.confidence >= 0.75 || corroborated) &&
         turns[evidence] &&
