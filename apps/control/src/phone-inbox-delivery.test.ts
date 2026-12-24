@@ -450,11 +450,13 @@ describe("phone inbox notification requests", () => {
   const TOKEN = "/v1/android/devices/self/handoff-token";
 
   test("a saved result wakes the companion phone, which fetches and reports it", async () => {
-    const { ledger, device, other, pushes, call, setCompanion } = start();
+    const { ledger, service, device, other, pushes, call, setCompanion } = start();
     errand(ledger).upsertInboxItem(result("before"));
     await call(device, TOKEN, "PUT", { token: "token-1" });
     expect(pushes).toEqual([]);
+    expect(service.reachesPhone()).toBeFalse();
     await setCompanion(device);
+    expect(service.reachesPhone()).toBeTrue();
     expect(pushes).toEqual(["token-1"]);
 
     errand(ledger).upsertInboxItem(result("after"));

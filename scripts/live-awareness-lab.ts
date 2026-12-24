@@ -301,6 +301,9 @@ export async function openLab(options: {
         OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
         OVERSEER_EVENTS_ORIGIN: origin,
         OVERSEER_EVENTS_ALLOW_LOOPBACK: "1",
+        // She knows that results reach a phone. Without credentials no push can leave the lab.
+        OVERSEER_FCM_PROJECT_ID: "overseer-lab",
+        GOOGLE_APPLICATION_CREDENTIALS: join(home, "no-credentials.json"),
       },
       stdout: log.fd,
       stderr: log.fd,
@@ -355,12 +358,30 @@ export async function openLab(options: {
       origin: "https://live-awareness.invalid/",
       displayName: "Lab phone",
     });
+    const deviceId = crypto.randomUUID();
     await request("/v1/android/enroll", "POST", {
       ticket: (JSON.parse(issued.payload) as { ticket: string }).ticket,
-      deviceId: crypto.randomUUID(),
+      deviceId,
       displayName: "Lab phone",
       credential,
     });
+    const {
+      revision,
+      hasOwnerPassphrase: _hasPassphrase,
+      updatedAt: _updatedAt,
+      ...phoneLine
+    } = await request<Record<string, unknown>>("/v1/settings/phone-line", "GET");
+    await request("/v1/settings/phone-line", "PUT", {
+      ...phoneLine,
+      expectedRevision: revision,
+      outboundCompanionDeviceId: deviceId,
+    });
+    await request(
+      "/v1/android/devices/self/handoff-token",
+      "PUT",
+      { token: "lab-phone", walkingDirections: false },
+      credential,
+    );
 
     const browser = await chromium.launch({
       executablePath: Bun.which("chromium") ?? Bun.which("google-chrome-stable") ?? undefined,

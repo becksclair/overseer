@@ -117,6 +117,11 @@ export class PhoneInboxDelivery {
     return posted.length - late.length;
   }
 
+  /** Whether what is saved here can alert the owner's phone while Overseer is closed there. */
+  get reachesPhone(): boolean {
+    return Boolean(!this.#closed && this.options.push && this.options.recipient()?.token);
+  }
+
   /** Wakes the phone if it has something new to show, or shows something that is settled. */
   wake(): void {
     const recipient = this.options.recipient();

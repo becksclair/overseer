@@ -8490,6 +8490,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
     },
     phoneLineControl,
+    /** Whether results and reminders can alert the owner's phone after a call. */
+    reachesPhone: () => inboxDelivery.reachesPhone,
     async close() {
       if (closed) return;
       closed = true;
