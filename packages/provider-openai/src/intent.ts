@@ -102,6 +102,8 @@ export type TurnIntentRequest = {
   assistantAsked?: string;
   /** Which areas of the owner's startup briefing are already loaded in the voice session's instructions. */
   ownerBriefingCovers?: readonly OwnerBriefingArea[];
+  /** Today's plans settle the whole turn. Returns whether the call holds them as they are now. */
+  onKnownPlans?: () => boolean;
   /** The host can run a simple front-window command itself, so the judge also names one. */
   desktopPhrases?: boolean;
   /** Receives the simple command a `desktop` turn asks for, when the judge is confident. */
@@ -125,6 +127,8 @@ export type TurnAnswer = {
   choice: string;
   confidence: number;
   probabilities: Record<string, number>;
+  /** What the judge found enough to settle the turn, where it was asked. */
+  settledBy?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -135,7 +139,7 @@ export type TurnClassifier = (
 const DECISIONS_MODEL = "gpt-6-luna";
 
 /** Asked beside the intent while no message can go out, so that the caller hears of it in time. */
-const SENDS_MESSAGE = {
+const SENDS_MESSAGE: Question = {
   name: "sends_message",
   instructions:
     "Does the user's last turn ask for a message or an email to go out to somebody, or accept an offer to send one?",
@@ -153,6 +157,29 @@ const SENDS_MESSAGE = {
   ],
 };
 const SENDS_MESSAGE_MIN_CONFIDENCE = 0.75;
+
+/**
+ * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
+ * work whatever it is about, so what would settle it is a question of its own.
+ */
+const SETTLED_BY: Question = {
+  name: "settled_by",
+  instructions:
+    "What is enough to settle everything the user's last turn asks for? Being asked to check, look or confirm does not by itself take more than the assistant already holds.",
+  choices: [
+    {
+      value: "todays_plans",
+      description:
+        "Only the titles and times of today's plans: what is still to come today, when it starts, how long there is until then, or whether a plan for today is still on, has changed or moved, was cancelled, or is still in the calendar or gone from it",
+    },
+    {
+      value: "more",
+      description:
+        "Anything beyond that. Something to do: a reminder, adding, moving, cancelling or marking something, a message, a booking or any other action. Or something else to know: another day, a plan that may not be today, where a plan is, who is in it, its link or notes, how to get there, mail or messages, what somebody said, wrote or decided, notes, files, code or the web",
+    },
+    { value: "nothing", description: "Asks for nothing, or leaves unclear what is asked for" },
+  ],
+};
 
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
@@ -487,6 +514,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       recentDesktopAction,
       assistantAsked,
       ownerBriefingCovers,
+      onKnownPlans,
       analysis,
       desktopPhrases,
       onDesktopPhrase,
@@ -924,6 +952,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
               ]
             : []),
+          ...(hasBriefedCalendar ? [SETTLED_BY] : []),
           ...(onSendsMessage ? [SENDS_MESSAGE] : []),
         ],
         signal,
@@ -931,6 +960,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const sends = onSendsMessage && additional.pop();
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();
+      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
       const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
       const lookup = additional[0];
       if (
@@ -940,7 +970,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
       )
         onLookupMode?.(lookup.choice);
-      onAnswer?.(answer);
+      onAnswer?.(
+        answer && settledBy
+          ? { ...answer, settledBy: { choice: settledBy.choice, confidence: settledBy.confidence } }
+          : answer,
+      );
       if (!answer) return "unsure";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
@@ -963,6 +997,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? "other_work"
             : "delegate"
           : answer.choice;
+      // The operator cannot see a calendar that a phone shares with the call.
+      if (
+        settledBy?.choice === "todays_plans" &&
+        (answer.choice === "none" ||
+          answer.choice === "delegate" ||
+          answer.choice === "other_work") &&
+        (onKnownPlans?.() ?? true)
+      )
+        return "none";
       if (choice === "other_work") {
         // Never downgrade `other_work` to `"unsure"` under `desktopMode`, because
         // `routeScreenIntent` intercepts `"unsure"` as a Mac desktop ambiguity.

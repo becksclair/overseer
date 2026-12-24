@@ -763,6 +763,8 @@ type DialogueTurn = {
   provisionalVisual?: boolean;
   desktopSpeech?: DesktopSpeech;
   lookupMode?: VisualQuestion["lookupMode"];
+  /** Today's plans, which the call holds, settle it. */
+  knownPlans?: boolean;
   desktopPhrase?: DesktopPhrase;
   sceneRouted?: true;
   /** What the assistant had just asked when the caller said this. */
@@ -1078,6 +1080,7 @@ type ActiveCall = {
         content: string;
         redactDiagnostic?: boolean;
         volatile?: boolean;
+        withdraws?: boolean;
         isCurrent?: () => boolean;
         preserveCapture?: boolean;
         onSent?: () => void;
@@ -4282,8 +4285,15 @@ export class OpenAiLiveGateway {
   private async judge(call: ActiveCall, turn: DialogueTurn, request: TurnIntentRequest) {
     let phrase: DesktopPhrase | undefined;
     let choice: string | undefined;
+    turn.knownPlans = false;
     const input: TurnIntentRequest = {
       ...request,
+      onKnownPlans: () => {
+        // What waits to be told may be that a plan moved, or that sharing ended.
+        turn.knownPlans =
+          this.flushFacts(call) && call.ownerBriefingCovers?.includes("calendar") === true;
+        return turn.knownPlans;
+      },
       onLookupMode: (mode) => {
         turn.lookupMode = mode;
       },
@@ -4312,6 +4322,12 @@ export class OpenAiLiveGateway {
     return intent;
   }
 
+  /** What a handoff that needs no work comes back with. */
+  private answerYourself({ locale }: ActiveCall, turn: DialogueTurn) {
+    const { knownPlans, notWork } = openAiPrompts(locale);
+    return turn.knownPlans ? knownPlans : notWork;
+  }
+
   private async judgeOnce(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
     const sink = this.causal.get(turn)?.sink;
     const owner = {
@@ -4331,6 +4347,7 @@ export class OpenAiLiveGateway {
         choice: answer?.choice,
         confidence: answer?.confidence,
         probabilities: answer?.probabilities,
+        settledBy: answer?.settledBy,
         latencyMs: Math.round(performance.now() - started),
         input,
       });
@@ -4748,7 +4765,7 @@ export class OpenAiLiveGateway {
         if (running || inspection.desktopMode === "on") {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           if (intent === "none") {
-            const note = openAiPrompts(call.locale).notWork;
+            const note = this.answerYourself(call, request.turn);
             call.heldBack.set(request.turn, note);
             if (!delegationId) {
               this.recordRoute(request.turn, "no_handoff", "conversation");
@@ -4826,7 +4843,7 @@ export class OpenAiLiveGateway {
           const held =
             intent === "offer"
               ? openAiPrompts(call.locale).notAsked
-              : openAiPrompts(call.locale).notWork;
+              : this.answerYourself(call, request.turn);
           this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
           call.heldBack.set(request.turn, held);
           for (const id of [delegationId, ...folded]) this.tell(call, id, held);
@@ -5119,7 +5136,7 @@ export class OpenAiLiveGateway {
               id,
               intent === "offer"
                 ? openAiPrompts(call.locale).notAsked
-                : openAiPrompts(call.locale).notWork,
+                : this.answerYourself(call, request.turn),
             );
         return;
       }
@@ -6088,6 +6105,8 @@ export class OpenAiLiveGateway {
   addBackground(input: {
     /** Context pointers must decay with the conversation, not become standing instructions. */
     volatile?: boolean;
+    /** Takes back facts she was given, so no answer may rest on them while it waits. */
+    withdraws?: boolean;
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
@@ -6134,6 +6153,7 @@ export class OpenAiLiveGateway {
         content: header + part + end,
         isCurrent: input.isCurrent,
         ...(input.volatile && { volatile: true, redactDiagnostic: true }),
+        ...(input.withdraws && { withdraws: true }),
         preserveCapture,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
       });
@@ -6220,6 +6240,43 @@ export class OpenAiLiveGateway {
         return;
       call.background.shift();
       if (typeof next === "object") next.onSent?.();
+    }
+  }
+
+  /**
+   * Send the silent facts that wait for a pause ahead of an answer that rests on them. False if any
+   * could not be sent, or if some of them are about to be withdrawn.
+   */
+  private flushFacts(call: ActiveCall): boolean {
+    if (call.closed || call.analysis || call.privateExit) return false;
+    // A withdrawal is an instruction, which could cut her short, so it keeps its place.
+    if (
+      call.background.some(
+        (item) => typeof item === "object" && item.withdraws && item.isCurrent?.() !== false,
+      )
+    )
+      return false;
+    for (;;) {
+      const index = call.background.findIndex((item) => typeof item === "object" && item.volatile);
+      const next = call.background[index];
+      if (typeof next !== "object") return true;
+      const { content, redactDiagnostic, preserveCapture } = next;
+      const isCurrent = next.isCurrent?.() !== false;
+      if (
+        isCurrent &&
+        !this.append(
+          call,
+          "thinking",
+          undefined,
+          content,
+          redactDiagnostic,
+          undefined,
+          preserveCapture,
+        )
+      )
+        return false;
+      call.background.splice(index, 1);
+      if (isCurrent) next.onSent?.();
     }
   }
 

@@ -11,6 +11,7 @@ import {
   LiveContextMeter,
   LiveSpeakingState,
   OpenAiLiveGateway,
+  openAiPrompts,
   type FunctionCall,
   type LiveGatewayOptions,
   type LiveTurn,
@@ -55,6 +56,8 @@ function harness(
     callDevice?: { kind: "phone" | "watch" | "desktop"; name?: string };
     intent?: TurnIntent;
     onDecisionUsage?: LiveGatewayOptions["onDecisionUsage"];
+    /** What the Decisions API answers, once this resolves. The real classifier reads it. */
+    answers?: () => Promise<Array<{ choice: string; confidence: number }>>;
     /** Register verdicts, one per user turn, in order; an error is thrown by the judge. */
     registers?: Array<{ register: Register; confidence: number } | Error>;
     onOrdinaryDialogue?: (pair: OrdinaryDialogue) => void;
@@ -119,7 +122,7 @@ function harness(
       if (url.endsWith("/decisions"))
         return Response.json({
           id: "dec_live",
-          answers: [{ choice: "none", confidence: 0.99 }],
+          answers: (await options.answers?.()) ?? [{ choice: "none", confidence: 0.99 }],
           usage: { input_tokens: 480 },
         });
       if (url.endsWith("/content")) return new Response(new Uint8Array([82, 73, 70, 70]));
@@ -158,20 +161,21 @@ function harness(
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     onDecisionUsage: options.onDecisionUsage,
-    classify: options.onDecisionUsage
-      ? undefined
-      : async ({ dialogue, activeTask, waitingTask, allowHangup, onSendsMessage }) => {
-          askedAboutSending.push(!!onSendsMessage);
-          if (state.sendsMessage) onSendsMessage?.();
-          classified.push({
-            ...(activeTask ? { activeTask } : {}),
-            ...(waitingTask ? { waitingTask } : {}),
-            last: dialogue.at(-1)!.text,
-          });
-          classifiedAllowHangup.push(Boolean(allowHangup));
-          await state.classifyGate;
-          return state.intent;
-        },
+    classify:
+      options.onDecisionUsage || options.answers
+        ? undefined
+        : async ({ dialogue, activeTask, waitingTask, allowHangup, onSendsMessage }) => {
+            askedAboutSending.push(!!onSendsMessage);
+            if (state.sendsMessage) onSendsMessage?.();
+            classified.push({
+              ...(activeTask ? { activeTask } : {}),
+              ...(waitingTask ? { waitingTask } : {}),
+              last: dialogue.at(-1)!.text,
+            });
+            classifiedAllowHangup.push(Boolean(allowHangup));
+            await state.classifyGate;
+            return state.intent;
+          },
     ...(options.registers
       ? {
           judgeRegister: async () => {
@@ -2288,6 +2292,66 @@ describe("OpenAiLiveGateway", () => {
       ["item_1", "This needs no work on her "],
       ["item_2", "This needs no work on her "],
     ]);
+  });
+
+  test("she answers a check of today's plans herself, unless sharing ended meanwhile", async () => {
+    let judged = Promise.resolve();
+    const live = harness({
+      answers: async () => {
+        await judged;
+        return [
+          { choice: "delegate", confidence: 0.95 },
+          { choice: "todays_plans", confidence: 0.7 },
+        ];
+      },
+    });
+    await live.start();
+    const call = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    live.gateway.setOwnerBriefingCoverage(call, ["calendar"]);
+    live.say("Can you check whether the printer call is still on?");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.calls).toEqual([]);
+    expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_1", content: openAiPrompts("en").knownPlans },
+    ]);
+
+    const { promise, resolve } = Promise.withResolvers<void>();
+    judged = promise;
+    live.say("And is lunch still on?");
+    live.delegate("item_2");
+    await Bun.sleep(40);
+    live.gateway.setOwnerBriefingCoverage(call, []);
+    resolve();
+    await Bun.sleep(40);
+    expect(live.calls.map(({ name, providerCallId }) => [name, providerCallId])).toEqual([
+      ["delegate_to_operator", "item_2"],
+    ]);
+  });
+
+  test("no answer rests on today's plans while word that they are gone waits", async () => {
+    const live = harness({
+      answers: async () => [
+        { choice: "delegate", confidence: 0.95 },
+        { choice: "todays_plans", confidence: 0.7 },
+      ],
+    });
+    await live.start();
+    const call = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    live.gateway.setOwnerBriefingCoverage(call, ["calendar"]);
+    live.say("Is the printer call still on?");
+    live.push({ type: "session.output_transcript.delta", delta: "Let me see", start_ms: 1 });
+    live.gateway.addBackground({ ...call, brief: "The shop shuts at six." });
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.calls).toEqual([]);
+
+    live.push({ type: "session.output_transcript.delta", delta: "And", start_ms: 2 });
+    live.gateway.addBackground({ ...call, brief: "Gone.", trust: "daemon", withdraws: true });
+    live.say("And is lunch still on?");
+    live.delegate("item_2");
+    await Bun.sleep(40);
+    expect(live.calls.map(({ providerCallId }) => providerCallId)).toEqual(["item_2"]);
   });
 
   test("says so when work could not be started", async () => {

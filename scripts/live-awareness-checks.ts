@@ -64,7 +64,9 @@ export function deliveries({
   return changes.map((change) => {
     const later = appended.filter(
       ({ at, kind, eventId }) =>
-        kind === "thinking" && at >= change.at && acknowledged.has(eventId),
+        kind === (change.withdraws ? "instructions" : "thinking") &&
+        at >= change.at &&
+        acknowledged.has(eventId),
     );
     const carriers = change.reaches.map((fragments) =>
       later.find(({ content }) => states(content, fragments)),

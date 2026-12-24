@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, openAiPrompts } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
@@ -71,6 +71,11 @@ async function startDay(
   const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: persona });
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
   const asked: string[] = [];
+  /** What the voice model's handoffs came to. */
+  const handedOver: string[] = [];
+  let checks = 0;
+  /** Holds the judge's answer back until it settles. */
+  let judged: Promise<void> | undefined;
   const operators = new (class extends IdleOperatorManager {
     override availability() {
       return { status: "available" as const };
@@ -88,13 +93,22 @@ async function startDay(
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     // Her turn ends soon after her words, so that the next ones start another.
-    timing: { userTurnGapMs: 20, idleNudgeQuietMs: 60 },
-    onFunctionCall() {},
+    timing: { userTurnGapMs: 20, delegatedTurnGapMs: 20, idleNudgeQuietMs: 60 },
+    onFunctionCall: ({ name }) => void handedOver.push(name),
     onError() {},
     onContextCompacted: (event) => runtime.handleOpenAiContextCompacted(event),
     onSceneSpeechStarted: (edge) => runtime.sceneSpeechStarted(edge),
     onMemoryRecall: (turn) => runtime.handleOpenAiMemoryRecall(turn),
     fetch: async (url, init) => {
+      if (String(url).endsWith("/decisions") && String(init?.body).includes('"settled_by"')) {
+        await judged;
+        return Response.json({
+          answers: [
+            { choice: "delegate", confidence: 0.95 },
+            { choice: "todays_plans", confidence: 0.8 },
+          ],
+        });
+      }
       if (!String(url).includes("/live/")) return new Response(null, { status: 503 });
       const body = init?.body;
       const session = body instanceof FormData ? String(body.get("session")) : String(body);
@@ -312,6 +326,15 @@ async function startDay(
       expect(response.status).toBe(200);
       if (!reason) socket!.close();
     },
+    /** The assistant ends the call. It closes once her goodbye is out. */
+    endCall: () =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: sessionId,
+        providerSessionId: leg().id,
+        providerCallId: crypto.randomUUID(),
+        name: "end_voice_call",
+        reason: "Goodbye",
+      }),
     /** She starts to speak, which is when an answer is due. Live sends words, not a voice event. */
     async speak() {
       leg().receive({
@@ -337,6 +360,30 @@ async function startDay(
         new Date().toISOString(),
         delivery,
       );
+    },
+    /**
+     * She asks for a check of today's plans and the voice model hands it over. `meanwhile` happens
+     * before the judge answers. Returns what became of it.
+     */
+    async check(text: string, meanwhile: () => void) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      judged = promise;
+      leg().receive({
+        type: "session.input_transcript.delta",
+        delta: text,
+        start_ms: 0,
+        end_ms: 900,
+      });
+      leg().receive({
+        type: "session.delegation.created",
+        delegation: { id: `item_${++checks}`, type: "delegation", target: "client" },
+      });
+      await Bun.sleep(60);
+      meanwhile();
+      await Bun.sleep(60);
+      resolve();
+      await Bun.sleep(60);
+      return handedOver.splice(0);
     },
     /** She hands work over. Returns what the operator is told. */
     async delegate(instruction: string) {
@@ -399,8 +446,8 @@ describe.each(["sky", "marta"] as const)("a day that changes during a call with 
     expect(update.match(/^- .*Lunch with Nora/gmu)).toEqual([
       expect.stringMatching(
         es
-          ? /Ahora: .*15:00 – 16:00: Lunch.*antes: .*14:00/u
-          : /Now: .*3:00\sPM – 4:00\sPM: Lunch.*was: .*2:00\sPM/u,
+          ? /Cambiado a: .*15:00 – 16:00: Lunch.*antes: .*14:00/u
+          : /Changed to: .*3:00\sPM – 4:00\sPM: Lunch.*was: .*2:00\sPM/u,
       ),
     ]);
     expect(update.match(/^- .*Budget review/gmu)).toEqual([
@@ -463,7 +510,7 @@ test("the next call starts from the day as it is and is told what changed since"
   expect(instructions!.content).not.toContain("Budget review");
   const changes = words(later);
   expect(changes).toContain("Changed since Bex's last call:");
-  expect(changes.match(/Now: .*Lunch with Nora/gu)).toHaveLength(1);
+  expect(changes.match(/Changed to: .*Lunch with Nora/gu)).toHaveLength(1);
   expect(changes.match(/Cancelled or taken off the calendar: .*Budget review/gu)).toHaveLength(1);
   expect(changes).toContain("Done or removed: [Groceries · Need Soon] Oat milk");
   expect(changes).not.toContain("Desk lamp");
@@ -472,6 +519,65 @@ test("the next call starts from the day as it is and is told what changed since"
   await day.call();
   await settled();
   expect(words(day.take())).not.toContain("Changed since");
+});
+
+test("the next call knows what moved or was cancelled in the one before, for that day", async () => {
+  const day = await startDay();
+  const [lunch, pottery] = [
+    { title: "Lunch", start: at("14:00"), endExclusive: at("15:00") },
+    { title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") },
+  ];
+  day.world.google = [];
+  await day.call();
+  day.shareCalendar([lunch, pottery]);
+  await until(() => day.given().includes("Pottery class"));
+  const lunchAt3 = { ...lunch, start: at("15:00"), endExclusive: at("16:00") };
+  day.shareCalendar([lunchAt3]);
+  await until(() => day.given().includes("Cancelled"));
+  // Bex still says goodbye after the assistant has ended the call.
+  await day.endCall();
+  await day.speak();
+  expect(day.given()).not.toContain("No longer available");
+  await day.hangUp();
+
+  const again = async (events: (typeof lunch)[]) => {
+    await day.call();
+    day.shareCalendar(events);
+    await until(() => day.given().includes("Lunch"));
+    await Bun.sleep(150);
+    return day.given();
+  };
+  const told =
+    /earlier today, before this call:\n- Changed to: .*15:00.*Lunch.*\n- Cancelled.*Pottery class/u;
+  expect(await again([lunchAt3])).toMatch(told);
+  await day.hangUp();
+  // It goes on to the call after that one, until sharing ends or the day does.
+  expect(await again([lunchAt3])).toMatch(told);
+  await day.hangUp();
+  setSystemTime(Date.parse(at("09:00", "2026-12-24")));
+  expect(await again([lunchAt3])).not.toContain("before this call");
+});
+
+test("sharing that stops while the call is ending leaves nothing for the next one", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  const lunch = { title: "Lunch", start: at("14:00"), endExclusive: at("15:00") };
+  const pottery = { title: "Pottery class", start: at("18:00"), endExclusive: at("19:00") };
+  await day.call();
+  day.shareCalendar([lunch, pottery]);
+  await until(() => day.given().includes("Pottery class"));
+  day.shareCalendar([lunch]);
+  await until(() => day.given().includes("Cancelled"));
+  await day.endCall();
+  day.stopSharing();
+  await until(() => day.given().includes("No longer available"));
+  await day.hangUp();
+
+  await day.call();
+  day.shareCalendar([lunch]);
+  await until(() => day.given().includes("Lunch"));
+  await Bun.sleep(150);
+  expect(day.given()).not.toContain("Pottery class");
 });
 
 test("midnight brings the new day into range and tells her the time", async () => {
@@ -494,7 +600,7 @@ test("midnight brings the new day into range and tells her the time", async () =
   expect(update).not.toContain("Late film");
 });
 
-test("the time she would give is never more than about two minutes old", async () => {
+test("the time she would give is never more than about a minute old", async () => {
   const day = await startDay();
   await day.call();
   await settled();
@@ -505,9 +611,84 @@ test("the time she would give is never more than about two minutes old", async (
   const [clock, ...more] = day.take();
   expect(clock?.content).toMatch(/^Local date and time now: Wednesday.* 9:03/u);
   expect(more).toEqual([]);
-  setSystemTime(Date.parse(at("09:04")));
+  setSystemTime(Date.parse(at("09:03")) + 50_000);
   await day.speak();
   expect(day.take()).toEqual([]);
+  setSystemTime(Date.parse(at("09:04")));
+  await day.speak();
+  expect(words(day.take())).toMatch(/^Local date and time now: Wednesday.* 9:04/u);
+});
+
+test("the clock says how long is left until today's plans, and follows one that moves", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  const clock = () => day.take().find(({ content }) => content?.startsWith("Local date"))?.content;
+  await day.speak();
+  expect(clock()).toContain("Until 14:00 it is 5 h 0 min.");
+
+  setSystemTime(Date.parse(at("09:04")));
+  await day.speak();
+  const before = clock();
+  expect(before).toContain("Until 14:00 it is 4 h 56 min. Until 16:00 it is 6 h 56 min.");
+  expect(before).not.toContain("Nora");
+
+  // The phone may share again after a second.
+  await Bun.sleep(1_050);
+  day.shareCalendar([{ ...day.world.google[0]!, start: at("15:30"), endExclusive: at("16:45") }]);
+  await settled();
+  // Before Bex asks: the change, that it is news to her, and the time that is left now.
+  const told = words(day.take());
+  expect(told).toContain("Bex may not know yet");
+  expect(told).toContain("Until 15:30 it is 6 h 26 min.");
+  expect(told.indexOf("Changed to:")).toBeLessThan(told.indexOf("Until 15:30"));
+  expect(told).not.toContain("Until 14:00");
+
+  day.stopSharing();
+  await settled();
+  expect(clock()).toMatch(/ 9:04(?!.*Until)/u);
+});
+
+test("a time that Google already moved is not counted down to from the phone's older copy", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  day.world.google = [{ ...day.world.google[0]!, start: at("15:30"), endExclusive: at("16:45") }];
+  setSystemTime(Date.parse(at("09:03")));
+  await day.speak();
+  await settled();
+  expect(words(day.take())).toMatch(/Lunch with Nora \(was: /u);
+  setSystemTime(Date.parse(at("09:05")));
+  await day.speak();
+  const told = words(day.take());
+  expect(told).toContain("9:05");
+  expect(told).not.toContain("Until 14:00");
+});
+
+test("whoever takes the session does not get the time left until her plans", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  await Bun.sleep(1_050);
+  day.handOver("operator");
+  day.handOver("android");
+  day.take();
+  day.shareCalendar([{ ...day.world.google[0]!, start: at("18:00"), endExclusive: at("19:00") }]);
+  await settled();
+  expect(words(day.take())).not.toContain("Until");
+});
+
+test("a compacted call hears again how long is left", async () => {
+  const day = await startDay();
+  await day.call();
+  await settled();
+  await day.speak();
+  day.take();
+  day.compact();
+  await settled();
+  setSystemTime(morning + 5_000);
+  await day.speak();
+  expect(words(day.take())).toContain("Until 14:00 it is 5 h 0 min.");
 });
 
 test("a day that begins right after she was told the time is told at once", async () => {
@@ -535,7 +716,7 @@ test("messages that were edited, answered or deleted stop being pending", async 
   day.world.chats = [{ ...day.world.chats[0]!, text: "Lunch at three?" }];
   await day.speak();
   const update = words(day.take());
-  expect(update).toMatch(/Now: .*Lunch at three\? \(was: .*Lunch at two\?\)/u);
+  expect(update).toMatch(/Changed to: .*Lunch at three\? \(was: .*Lunch at two\?\)/u);
   expect(update).toMatch(/Read, answered or deleted: .*blue scarf/u);
 });
 
@@ -553,6 +734,35 @@ test("a calendar that stops being shared is withdrawn at once and forgotten", as
   await day.call();
   await settled();
   expect(day.given()).not.toContain("Pottery class");
+});
+
+test("a check of today's plans rests on what they are when it is answered", async () => {
+  const day = await startDay();
+  day.world.google = [];
+  await day.call();
+  const pottery = (from: string, to: string) =>
+    day.shareCalendar([{ title: "Pottery class", start: at(from), endExclusive: at(to) }]);
+  pottery("18:00", "19:00");
+  await until(() => day.given().includes("Pottery class"));
+  day.take();
+
+  // The daemon passes on one calendar a second.
+  await Bun.sleep(1_050);
+
+  const answer = openAiPrompts("en").knownPlans;
+  expect(await day.check("Is pottery still at six?", () => pottery("19:30", "20:30"))).toEqual([]);
+  const told = words(day.take());
+  expect(told.indexOf("Changed to: 2026-12-23 19:30")).toBeGreaterThan(-1);
+  expect(told.indexOf(answer)).toBeGreaterThan(told.indexOf("Changed to: 2026-12-23 19:30"));
+
+  expect(await day.check("And is it still on?", day.stopSharing)).toEqual(["delegate_to_operator"]);
+  const ended = day.take();
+  expect(words(ended)).not.toContain(answer);
+  // The calendar is in her instructions, so what takes it back has to weigh as much.
+  expect(ended.find(({ content }) => content?.includes("No longer available"))?.type).toBe(
+    "session.instructions.append",
+  );
+  expect(await day.delegate("Is my class still on?")).toContain("stopped sharing its calendar");
 });
 
 test("work she hands over learns that the call has a calendar, not what is in it", async () => {

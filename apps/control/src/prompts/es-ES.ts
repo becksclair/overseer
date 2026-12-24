@@ -26,8 +26,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     ]
       .filter(Boolean)
       .join(""),
-  clockNow: ({ formatted, zone, offset }) =>
-    `Fecha y hora local ahora: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}. Es solo para que lo sepas.`,
+  clockNow: ({ formatted, zone, offset }, until = []) =>
+    `Fecha y hora local ahora: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}.${until.map(({ at, hours, minutes }) => ` Hasta las ${at} quedan ${hours} h ${minutes} min.`).join("")} Es solo para que lo sepas.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Dispositivo de conversación de Overseer: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:
