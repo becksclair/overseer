@@ -49,6 +49,8 @@ const partial = /\.(?:download|crdownload|part)$/iu;
 /** Documents that are folders inside. The owner sees one file. */
 const bundle =
   /\.(?:rtfd|pages|numbers|key|band|logicx|imovielibrary|fcpbundle|graffle|xcodeproj)$/iu;
+/** Photos, Music and TV write to their own libraries all day. Nobody saves a file there. */
+const library = /\.(?:photos|photobooth|music|tv)library$/iu;
 
 /**
  * Notes which files are written in the owner's folders from now on. It is told by the file system,
@@ -76,7 +78,7 @@ export function watchWrittenFiles(home = homedir(), volumes = "/Volumes"): Writt
         const whole = parts.findIndex((part) => partial.test(part) || bundle.test(part));
         const kept = whole < 0 ? parts : parts.slice(0, whole + 1);
         // Hidden files are an app's own, including the one a save is prepared in.
-        if (kept.some((part) => part.startsWith("."))) return;
+        if (kept.some((part) => part.startsWith(".") || library.test(part))) return;
         const path = join(root, ...kept);
         const before = seen.get(path);
         const inside = kept.length < parts.length ? writtenAt(join(root, file)) : 0;

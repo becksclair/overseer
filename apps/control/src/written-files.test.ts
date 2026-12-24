@@ -203,6 +203,15 @@ describe("files written during a request", () => {
     expect(names()).toEqual(["Documents/kept.txt"]);
   });
 
+  test("what an app writes in its own media library is not listed", async () => {
+    const library = join(home, "Pictures/Photos Library.photoslibrary/database");
+    await mkdir(library, { recursive: true });
+    await writeFile(join(library, "Photos.sqlite"), "x");
+    await writeFile(join(home, "Desktop/photo.txt"), "photo");
+    await until(() => !!names()?.length);
+    expect(names()).toEqual(["Desktop/photo.txt"]);
+  });
+
   test("a download still arriving is unfinished, whatever is inside it", async () => {
     const partial = join(home, "Downloads/report.csv.download");
     await mkdir(partial);
