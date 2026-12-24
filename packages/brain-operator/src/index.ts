@@ -2175,7 +2175,9 @@ class BrainOperator implements OperatorContract {
               eventId: idleAbortEventId(commandId),
               threadId: this.target.threadId,
             };
-        const byOwner = this.#piRun && action.stopThread === true;
+        // A desktop run is also stopped when its grant or connection ends, and it leaves its own note.
+        const byOwner =
+          this.#piRun && this.#desktopStart === undefined && action.stopThread === true;
         try {
           // Recorded first, with any cancellation it reports, so both survive a restart together.
           this.#record("abort", {

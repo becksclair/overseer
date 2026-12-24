@@ -3906,6 +3906,21 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  test("a stopped desktop run is not recorded as cancelled by the owner", async () => {
+    const { operator, fixture, transcripts, run } = await desktopSetup();
+    const started = Promise.withResolvers<void>();
+    fixture.inspect(() => {
+      started.resolve();
+      return new Response(new ReadableStream());
+    });
+    const result = run();
+    await started.promise;
+    await operator.dispatch({ kind: "abort", commandId: "stop", stopThread: true });
+    expect((await result).at(-1)?.kind).toBe("cancelled");
+    const stop = transcripts.commits.find(({ record }) => record.kind === "abort");
+    expect(JSON.parse(stop!.record.payload)).toEqual({ commandId: "stop" });
+  });
+
   test("desktop does not resend once an answer has started", async () => {
     const { fixture, calls, run } = await desktopSetup();
     const chunk = {
