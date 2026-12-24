@@ -460,12 +460,10 @@ describe.each(["sky", "marta"] as const)("a day that changes during a call with 
     for (const settledFact of ["Eggs", "Desk lamp", "telescope", "Photographs birds"])
       expect(update).not.toContain(settledFact);
 
-    // The same day, looked at again, is no news. Only the time left until lunch is worked out anew.
+    // The same day, looked at again, is no news.
     await day.speak();
     await day.speak();
-    expect(day.take().map(({ content }) => content)).toEqual([
-      expect.stringMatching(es ? /^Fecha y hora local ahora/u : /^Local date and time now/u),
-    ]);
+    expect(day.take()).toEqual([]);
   });
 
   test("nothing is read, sent or stored while nobody speaks", async () => {
@@ -639,18 +637,14 @@ test("the clock says how long is left until today's plans, and follows one that 
   await Bun.sleep(1_050);
   day.shareCalendar([{ ...day.world.google[0]!, start: at("15:30"), endExclusive: at("16:45") }]);
   await settled();
-  day.take();
-  setSystemTime(Date.parse(at("09:04")) + 5_000);
-  await day.speak();
-  const moved = clock();
-  expect(moved).toContain("Until 15:30 it is 6 h 26 min.");
-  expect(moved).not.toContain("Until 14:00");
+  // Before Bex asks: the change, that it is news to her, and the time that is left now.
+  const told = words(day.take());
+  expect(told).toContain("You have not told Bex this yet.");
+  expect(told).toContain("Until 15:30 it is 6 h 26 min.");
+  expect(told).not.toContain("Until 14:00");
 
   day.stopSharing();
   await settled();
-  day.take();
-  setSystemTime(Date.parse(at("09:04")) + 10_000);
-  await day.speak();
   expect(clock()).toMatch(/ 9:04(?!.*Until)/u);
 });
 

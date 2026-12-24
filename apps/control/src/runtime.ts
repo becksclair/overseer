@@ -5677,6 +5677,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!ambient) return;
               // The time left until each plan goes with the clock.
               ambient.clockAtMs = 0;
+              const listening = connection && !connection.standby && !ambient.slots.held;
               if (timeZone && timeZone !== ambient.timeZone) {
                 ambient.timeZone = timeZone;
                 if (connection?.callDevice)
@@ -5684,10 +5685,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (snapshot) noteDeviceCalendar(ambient);
               else ambient.slots.clear("deviceCalendar");
+              if (listening) noteClock(sessionId, connection);
               // Google mostly holds the same events, and an event stands while either lists it.
               if (!changed) return;
-              if (connection?.standby || ambient.slots.held) ambient.askedAtMs = 0;
-              else readAmbient(ambient, { sources: ["calendar"], fresh: true });
+              if (listening) readAmbient(ambient, { sources: ["calendar"], fresh: true });
+              else ambient.askedAtMs = 0;
             },
       onCallLocation(sessionId, connectionEpoch, enabled) {
         const intent = androidCallIntents.get(sessionId);
@@ -9074,12 +9076,36 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       else lastCall.day.delete(source);
   }
 
+  /** What time it is, and how long is left until each plan of today that the phone shares. */
+  function noteClock(sessionId: string, connection: OpenAiConnection) {
+    const { ambient, providerSessionId } = connection;
+    if (!ambient) return;
+    const now = Date.now();
+    ambient.clockAtMs = now;
+    const timeZone = connection.callDevice?.timeZone;
+    if (!timeZone) return;
+    const locale = resolveSessionLocale(sessionId);
+    const intent = androidCallIntents.get(sessionId);
+    const plans = intent?.ended ? undefined : intent?.calendar;
+    options.openAiRealtime?.addBackground?.({
+      voiceSessionId: sessionId,
+      providerSessionId,
+      brief: controlPrompts(locale).clockNow(
+        localClock(now, { timeZone, locale }),
+        plans && timeUntilPlans(plans, timeZone, now),
+      ),
+      volatile: true,
+      trust: "daemon",
+      isCurrent: () => openAiConnections.get(sessionId) === connection && ambient.clockAtMs === now,
+    });
+  }
+
   /**
    * Bex starts to speak, so an answer is due. Her notes are confirmed each time, which costs a few
    * file stats, and the sources across the network now and then. Nothing runs while nobody talks.
    */
   function confirmAmbient(sessionId: string, connection: OpenAiConnection) {
-    const { ambient, providerSessionId } = connection;
+    const { ambient } = connection;
     if (!ambient || ambient.slots.held || connection.standby) return;
     if (options.backgroundChecksEnabled === false) return;
     if (!ownsSessionSince(ledger.database, sessionId, connection.ownerEventId)) return;
@@ -9091,23 +9117,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       now - ambient.clockAtMs >= CLOCK_MS ||
       localDay(now, timeZone) !== localDay(ambient.clockAtMs, timeZone)
     ) {
-      ambient.clockAtMs = now;
-      const locale = resolveSessionLocale(sessionId);
-      const intent = androidCallIntents.get(sessionId);
-      const plans = intent?.ended ? undefined : intent?.calendar;
-      if (timeZone)
-        options.openAiRealtime?.addBackground?.({
-          voiceSessionId: sessionId,
-          providerSessionId,
-          brief: controlPrompts(locale).clockNow(
-            localClock(now, { timeZone, locale }),
-            plans && timeUntilPlans(plans, timeZone, now),
-          ),
-          volatile: true,
-          trust: "daemon",
-          isCurrent: () =>
-            openAiConnections.get(sessionId) === connection && ambient.clockAtMs === now,
-        });
+      noteClock(sessionId, connection);
       noteDeviceCalendar(ambient);
     }
     const sources: BriefingSource[] = ["now", "groceries", "shopping"];
