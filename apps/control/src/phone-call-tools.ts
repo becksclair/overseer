@@ -17,6 +17,10 @@ export const sendDtmfToolName = "send_dtmf";
 
 export const endPhoneCallArgsSchema = z.strictObject({
   reason: z.string().trim().min(1).max(240),
+  evenIfWaiting: z
+    .boolean()
+    .optional()
+    .describe("Hang up although the other party is still waiting for something."),
 });
 
 export const sendDtmfArgsSchema = z.strictObject({
@@ -93,7 +97,6 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
   const now = options.now ?? (() => new Date());
   let ended = false;
   let ending: Promise<unknown> | undefined;
-  let heldAt: string | undefined;
 
   const emit = (event: Omit<PhoneCallToolEvent, "sessionId" | "at">) => {
     try {
@@ -131,7 +134,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
         });
         return denied("Invalid end_phone_call arguments.");
       }
-      const { reason } = parsed.data;
+      const { reason, evenIfWaiting } = parsed.data;
       // Wait outside the shared hangup promise so a manual hangup can preempt speech.
       if (
         !ended &&
@@ -141,10 +144,13 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
       ) {
         const pending = options.finishSpeech?.();
         const lastWords = pending && (await pending);
-        const heardAt = lastWords?.join("\n");
-        // Asked again with nothing new said, the operator knows and has decided.
-        if (heardAt && heardAt !== heldAt && !ended && !ending) {
-          heldAt = heardAt;
+        if (
+          lastWords?.length &&
+          !evenIfWaiting &&
+          !ended &&
+          !ending &&
+          readPredicate(options.isCallActive)
+        ) {
           emit({ name: endPhoneCallToolName, outcome: "held", reason });
           return {
             kind: "untrusted" as const,
@@ -152,7 +158,7 @@ export function bindPhoneCallTools(options: BindPhoneCallToolsOptions): Operator
             data: {
               ended: false,
               lastWords,
-              note: "The line is still open and the other party is waiting, so nothing was hung up. The voice on the call comes back to them once you answer. Finish what is left, then say what she can tell them. She asks for the hangup again after the goodbye.",
+              note: "The line is still open and the other party is waiting, so nothing was hung up. The voice on the call comes back to them once you answer. Finish what is left, then say what she can tell them. Ask again after the goodbye, or with evenIfWaiting to hang up regardless.",
             },
           };
         }

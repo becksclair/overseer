@@ -8,8 +8,10 @@ import {
   paCalendarCreateEventToolName as saveEvent,
 } from "./phone-calendar-tools.ts";
 import type { PhoneLineControlBridge } from "./phone-line-control.ts";
+import type { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { ControlSocket, openCall, RecordingOperatorManager } from "./phone-runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 
 const venueNumber = "+34900111222";
@@ -18,7 +20,7 @@ const day = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
 const slot = { title: "Mesa para dos", start: `${day}T20:00:00Z`, end: `${day}T21:30:00Z` };
 
 /** An errand on the line in the real runtime, with the tools its operator was given. */
-async function bookingOnTheLine(google?: Promise<void>) {
+async function bookingOnTheLine(google?: Promise<void>, lastWords?: string[]) {
   const sent: { start: { dateTime: string } }[] = [];
   const read: BookingCall[] = [];
   const calendar = paCalendarCreateEvent(
@@ -43,7 +45,12 @@ async function bookingOnTheLine(google?: Promise<void>) {
     ownerPhoneNumbers: [OWNER_SYNTHETIC_NUMBER],
   });
   const operators = new RecordingOperatorManager();
-  const realtime = new FakeRealtime();
+  const realtime = Object.assign(new FakeRealtime(), { finishPhoneSpeech: async () => lastWords });
+  const passphrase: Partial<PhoneLinePassphraseStore> = {
+    hasPassphrase: async () => true,
+    verifySpokenUtterance: async () => false,
+    scrubPassphrase: async (text) => text.replaceAll("abracadabra", REDACTED_PASSPHRASE_MARKER),
+  };
   const line: Partial<PhoneLineControlBridge> = {
     placeCall: async () => ({ ok: true, commandId: "dial", timestamp: new Date().toISOString() }),
     snapshot: () => ({ connected: true, deviceId: "line", callState: null, updatedAt: null }),
@@ -63,6 +70,7 @@ async function bookingOnTheLine(google?: Promise<void>) {
     phoneCalendar: (_session, _settings, isAuthorized) => calendar.bind(isAuthorized),
     phoneCallControl: { endCall: async () => realtime.closeCall(call), async sendDtmf() {} },
     outboundResearchSources: {},
+    phoneLinePassphrase: passphrase as PhoneLinePassphraseStore,
     judgeErrand: async () => ({ verdict: "agreed", commitment: "made", evidence: 0 }),
     readBooking: async (finished) => {
       read.push(finished);
@@ -115,6 +123,7 @@ async function bookingOnTheLine(google?: Promise<void>) {
     operatorGuidance: runtime.externalPhoneOperatorContext(call)!.extraGuidance,
     voiceInstructions: realtime.created[0]!.persona.effectiveLiveInstructions,
     tools: contexts[0]!.tools!,
+    reports,
     async hangUp() {
       said("assistant", "Muchas gracias, hasta mañana.", 2_000);
       const ended = await runtime.invokePhoneCallTool({
@@ -184,4 +193,21 @@ test("the operator is told when a save under way at the hang-up got no answer", 
   await booking.hangUp();
   google.reject(new Error("connection lost"));
   expect(await saving).toMatchObject({ kind: "unavailable", unconfirmed: true });
+});
+
+test("the call and its errand go on while the venue waits, and no passphrase is passed on", async () => {
+  await using booking = await bookingOnTheLine(undefined, ["Caller: Espero. abracadabra"]);
+  const end = (args: object) =>
+    booking.tools.invoke("end_phone_call", { reason: "Booked", ...args }, { toolCallId: "end" });
+  expect(await end({})).toMatchObject({
+    data: { ended: false, lastWords: [`Caller: Espero. ${REDACTED_PASSPHRASE_MARKER}`] },
+  });
+  expect(booking.reports()).toEqual([]);
+  expect(await booking.tools.invoke(saveEvent, slot, { toolCallId: "save" })).toMatchObject({
+    data: { start: slot.start },
+  });
+
+  expect(await end({ evenIfWaiting: true })).toMatchObject({ ok: true, ended: true });
+  expect(await booking.report()).toContain("- Calendar: Event saved");
+  expect(booking.sent).toHaveLength(1);
 });

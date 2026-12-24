@@ -288,19 +288,26 @@ test("a disconnected line cannot be ended after waiting for speech", async () =>
 });
 
 test("a call is not cut while the other party waits, unless the operator insists", async () => {
-  let waiting: string[] | undefined = ["Assistant: Un momentito.", "Caller: Claro."];
-  const { binding, calls, events } = fixture({ finishSpeech: async () => waiting });
-  const end = (toolCallId = "end") =>
-    binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId });
+  // Somebody who keeps talking gives new last words every time.
+  let line = 0;
+  const { binding, calls, events } = fixture({
+    finishSpeech: async () => [`Caller: ¿Y a las ${++line}?`],
+  });
+  const end = (evenIfWaiting?: boolean) =>
+    binding.invoke(
+      endPhoneCallToolName,
+      { reason: "done", ...(evenIfWaiting ? { evenIfWaiting } : {}) },
+      { toolCallId: "end" },
+    );
 
-  expect(await end()).toMatchObject({ data: { ended: false, lastWords: waiting } });
-  expect(events.map(({ outcome }) => outcome)).toEqual(["held"]);
-  // More was said since, so this is news again.
-  waiting = ["Assistant: Un segundito.", "Caller: ¿Sigues ahí?"];
-  expect(await end()).toMatchObject({ data: { ended: false } });
+  // Two requests from one message are both told, so neither passes for insisting.
+  const both = await Promise.all([end(), end()]);
+  expect(both[0]).toMatchObject({ data: { ended: false, lastWords: ["Caller: ¿Y a las 1?"] } });
+  expect(both[1]).toMatchObject({ data: { ended: false } });
+  expect(events.map(({ outcome }) => outcome)).toEqual(["held", "held"]);
   expect(calls).toEqual([]);
 
-  expect(await end()).toMatchObject({ ok: true, ended: true });
+  expect(await end(true)).toMatchObject({ ok: true, ended: true });
   expect(calls).toHaveLength(1);
 });
 
@@ -315,4 +322,17 @@ test("a conversation that is over ends at once, and so does the owner's own hang
   expect(
     await owner.binding.invoke(endPhoneCallToolName, { reason: "done" }, manual),
   ).toMatchObject({ ok: true });
+});
+
+test("a line that drops while the last words are read is not reported as still open", async () => {
+  const { binding, events, setActive } = fixture({
+    finishSpeech: async () => {
+      setActive(false);
+      return ["Caller: Un momento."];
+    },
+  });
+  expect(
+    await binding.invoke(endPhoneCallToolName, { reason: "done" }, { toolCallId: "end" }),
+  ).toMatchObject({ kind: "denied" });
+  expect(events.map(({ outcome }) => outcome)).toEqual(["denied"]);
 });

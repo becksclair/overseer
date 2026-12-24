@@ -1086,6 +1086,7 @@ type ActiveCall = {
   starting?: Promise<void>;
   /** The work in progress: its call id, later delegations folded into it, and its updates. */
   work?: { callId: string; folded: string[]; nudges: number; timer?: Timer };
+  workEndedAt?: number;
   appends: number;
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
   register: {
@@ -1497,6 +1498,13 @@ export type OpenAiLiveStartupSessionInput = {
   greetingHint?: string;
 };
 
+/**
+ * Quiet seconds before a call sleeps. An outbound phone call stays awake: a business that puts it on
+ * hold comes back mid-sentence, and what is said before she wakes is lost.
+ */
+const idleTimeoutSeconds = (sessionChannel?: string, callDirection?: string) =>
+  sessionChannel === "phone_call" && callDirection === "outbound" ? undefined : 12;
+
 function connectGreetingMessages(
   input: Pick<OpenAiLiveStartupSessionInput, "sessionChannel" | "callDirection" | "greetingHint">,
   prompts: ReturnType<typeof openAiPrompts>,
@@ -1558,7 +1566,7 @@ export function buildOpenAiLiveSessionConfig(
     model: OPENAI_LIVE_MODEL,
     ...(effectiveSpeechEagerness ? { speechEagerness: effectiveSpeechEagerness } : {}),
     wakePolicy: { type: "speech", vad_threshold: 0.5 },
-    idleTimeoutSeconds: 12,
+    idleTimeoutSeconds: idleTimeoutSeconds(input.sessionChannel, input.callDirection),
     instructions,
     voice: input.persona.voice,
     delegation: { type: "client" },
@@ -2119,7 +2127,10 @@ export class OpenAiLiveGateway {
               model: OPENAI_LIVE_MODEL,
               ...(effectiveSpeechEagerness ? { speech_eagerness: effectiveSpeechEagerness } : {}),
               wake_policy: { type: "speech", vad_threshold: 0.5 },
-              idle_timeout_s: 12,
+              idle_timeout_s: idleTimeoutSeconds(
+                input.sessionChannel ?? swapFrom?.sessionChannel,
+                input.callDirection,
+              ),
               instructions,
               audio: { output: { voice: formatOpenAiLiveVoice(input.persona.voice) } },
               delegation: { type: "client" },
@@ -4795,8 +4806,21 @@ export class OpenAiLiveGateway {
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
         }
+        // A voicemail says nothing more, so on a phone call what was said since the last work is
+        // news enough. Without this her request to hang up never reaches the operator.
+        const unlessNews = (reply: () => void) => {
+          if (
+            this.isExternalPhone(call) &&
+            !call.work &&
+            (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0)
+          )
+            void this.dispatchPhoneCallDelegation(call, delegationId);
+          else reply();
+        };
         if (!turn)
-          return this.tell(call, delegationId, openAiPrompts(call.locale).noRequestCameThrough);
+          return unlessNews(() =>
+            this.tell(call, delegationId, openAiPrompts(call.locale).noRequestCameThrough),
+          );
         const visual = call.visualTurns.get(turn);
         if (visual) {
           if (visual.cleared) {
@@ -4831,14 +4855,16 @@ export class OpenAiLiveGateway {
           }
           return;
         }
-        if (call.claimed.has(turn)) return this.fold(call, delegationId);
+        if (call.claimed.has(turn)) return unlessNews(() => this.fold(call, delegationId));
         if (
           request?.turn !== turn ||
           turn.finishedAt === undefined ||
           delegatedAt - turn.finishedAt > recencyWindowMs ||
           (this.desktopMode(call) && !turn.provisionalVisual)
         )
-          return this.tell(call, delegationId, openAiPrompts(call.locale).noFreshRequest);
+          return unlessNews(() =>
+            this.tell(call, delegationId, openAiPrompts(call.locale).noFreshRequest),
+          );
         if (request.activeHandoff) {
           request.activeHandoff.push(delegationId);
           return;
@@ -8430,6 +8456,7 @@ export class OpenAiLiveGateway {
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
     call.work = undefined;
+    call.workEndedAt = Date.now();
     for (const folded of work.folded) this.tell(call, folded, openAiPrompts(call.locale).folded);
     // Restart the quiet window before releasing post-work nudges so they never collide with the spoken task result.
     call.lastTranscriptAt = Date.now();
@@ -8739,11 +8766,37 @@ export class OpenAiLiveGateway {
       call.providerSessionId !== target.providerSessionId
     )
       return;
-    const started = Date.now();
-    const deadline = started + this.timing.callEndMaxWaitMs;
+    const deadline = Date.now() + this.timing.callEndMaxWaitMs;
+    for (;;) {
+      await this.drainPhoneSpeech(call, deadline);
+      if (call.closed || !this.opts.judgeHangup) return;
+      const judgedAt = call.lastPhoneWords;
+      // Words still being transcribed are often the ones that matter: "one second", "sure".
+      const { user, assistant } = call.open;
+      const unfinished = [
+        ...(user ? [{ ...user, role: "user" as const }] : []),
+        ...(assistant ? [{ ...assistant, role: "assistant" as const }] : []),
+      ].toSorted((a, b) => a.startMs - b.startMs);
+      const last = [...call.dialogue, ...unfinished]
+        .filter(({ text }) => text.trim())
+        .slice(-8)
+        .map(({ role, text }) => ({ role, text: text.trim() }));
+      const { voiceSessionId, providerSessionId } = call;
+      const waiting = await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId });
+      // Somebody spoke while it was being judged, so there is more to hear.
+      const spoke = call.lastPhoneWords !== judgedAt || call.userSpeechStopped === false;
+      if (spoke && !call.closed && Date.now() < deadline) continue;
+      if (!waiting) return;
+      return last
+        .slice(-3)
+        .map(({ role, text }) => `${role === "user" ? "Caller" : "Assistant"}: ${text}`);
+    }
+  }
+
+  private async drainPhoneSpeech(call: ActiveCall, deadline: number): Promise<void> {
     // Allow a return farewell even when the hangup tool arrives after playout.
     // The remote voice can start before its first transcript delta arrives.
-    while (!call.closed && this.calls.get(target.voiceSessionId) === call) {
+    while (!call.closed && this.calls.get(call.voiceSessionId) === call) {
       // Silence deltas can continue while Live awaits the tool result. They
       // must not postpone hangup. Once the other side replies, drain that reply.
       const last = call.lastPhoneWords;
@@ -8757,25 +8810,9 @@ export class OpenAiLiveGateway {
         call.userSpeechStopped === false ? Date.now() + 100 : 0,
       );
       const remaining = Math.min(deadline, queuedUntil) - Date.now();
-      if (remaining <= 0) break;
+      if (remaining <= 0) return;
       await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100)));
     }
-    if (call.closed || !this.opts.judgeHangup) return;
-    // Words still being transcribed are often the ones that matter: "one second", "sure".
-    const { user, assistant } = call.open;
-    const unfinished = [
-      ...(user ? [{ ...user, role: "user" as const }] : []),
-      ...(assistant ? [{ ...assistant, role: "assistant" as const }] : []),
-    ].toSorted((a, b) => a.startMs - b.startMs);
-    const last = [...call.dialogue, ...unfinished]
-      .filter(({ text }) => text.trim())
-      .slice(-8)
-      .map(({ role, text }) => ({ role, text: text.trim() }));
-    const { voiceSessionId, providerSessionId } = call;
-    if (!(await this.opts.judgeHangup(last, { voiceSessionId, providerSessionId }))) return;
-    return last
-      .slice(-3)
-      .map(({ role, text }) => `${role === "user" ? "Caller" : "Assistant"}: ${text}`);
   }
 
   /** The exact media call still exists, including during a sideband reconnect. */

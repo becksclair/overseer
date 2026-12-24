@@ -3413,6 +3413,75 @@ describe("Decisions judges", () => {
     live.gateway.closeCall(target.voiceSessionId);
   });
 
+  test("words spoken while a hangup is judged are judged too", async () => {
+    const heard: string[] = [];
+    const live = harness({
+      sessionChannel: "phone_call",
+      timing: { callEndPlayoutBufferMs: 10, callEndMaxWaitMs: 2_000, phoneReplyWindowMs: 20 },
+      judgeHangup: async (dialogue) => {
+        heard.push(dialogue.at(-1)!.text);
+        if (heard.length === 1) live.say("Espera, una cosa más.");
+        return heard.length > 1;
+      },
+    });
+    const { providerSessionId } = await live.start();
+    const target = { voiceSessionId: "voice-1", providerSessionId };
+    await live.gateway.waitUntilConnected(target);
+    live.reply("Hasta luego.");
+    expect((await live.gateway.finishPhoneSpeech(target))?.at(-1)).toBe(
+      "Caller: Espera, una cosa más.",
+    );
+    expect(heard).toEqual(["Hasta luego.", "Espera, una cosa más."]);
+    live.gateway.closeCall(target.voiceSessionId);
+  });
+
+  test("on a voicemail her own words are enough to hand the hangup to the operator", async () => {
+    const live = harness({ sessionChannel: "phone_call" });
+    try {
+      const { providerSessionId } = await live.start();
+      live.say("Deje su mensaje después de la señal.");
+      live.delegate("first");
+      await Bun.sleep(80);
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId,
+        providerCallId: "first",
+        output: { status: "completed", summary: "Es un buzón de voz." },
+      });
+      // Handed over again with nothing said since: the same work.
+      live.delegate("repeat");
+      await Bun.sleep(80);
+      expect(live.calls).toHaveLength(1);
+
+      live.reply("Volveré a llamar. Ya cuelgo.");
+      await Bun.sleep(50);
+      live.delegate("hangup");
+      await Bun.sleep(80);
+      expect(live.calls).toHaveLength(2);
+      expect(live.calls[1]).toMatchObject({
+        name: "delegate_to_operator",
+        providerCallId: "hangup",
+        instruction: expect.stringContaining("Assistant: Volveré a llamar. Ya cuelgo."),
+      });
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("only an outbound phone call stays awake through silence", async () => {
+    const phone = { sessionChannel: "phone_call" } as const;
+    for (const [options, idle] of [
+      [{ ...phone, callDirection: "outbound" }, undefined],
+      [{ ...phone, callDirection: "inbound" }, 12],
+      [{}, 12],
+    ] as const) {
+      const live = harness(options);
+      await live.start();
+      expect(live.requests[0]!.body.session.idle_timeout_s).toBe(idle);
+      live.gateway.closeAll();
+    }
+  });
+
   test("requestCallEnd waits for terminal operator result and goodbye playout before ending", async () => {
     const ended: string[] = [];
     const live = harness({

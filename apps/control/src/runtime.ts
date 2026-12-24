@@ -2456,13 +2456,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }) ??
             true),
         adapter: options.phoneCallControl,
-        finishSpeech: () =>
-          phoneCallMeta.get(sessionId)?.callDirection === "outbound"
-            ? options.openAiRealtime?.finishPhoneSpeech?.({
-                voiceSessionId: sessionId,
-                providerSessionId: connection.providerSessionId,
-              })
-            : undefined,
+        finishSpeech: async () => {
+          if (phoneCallMeta.get(sessionId)?.callDirection !== "outbound") return;
+          const lastWords = await options.openAiRealtime?.finishPhoneSpeech?.({
+            voiceSessionId: sessionId,
+            providerSessionId: connection.providerSessionId,
+          });
+          const gate = phoneTrustSessions.get(sessionId)?.gate;
+          return gate && lastWords
+            ? Promise.all(lastWords.map((line) => gate.sanitizeTranscript(line)))
+            : lastWords;
+        },
         onKeypadFailure() {
           const observation = connection.phoneObservation;
           if (
