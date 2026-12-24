@@ -61,6 +61,7 @@ async function mailbox(
     sendMs: 0,
     screen: "ready" as PluginApprovalScreen,
     current: true,
+    ownerStays: true,
   };
   const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
   const build = () => {
@@ -179,6 +180,7 @@ async function mailbox(
     () => state.current,
     () => state.screen,
     () => {},
+    { ownerStays: () => state.ownerStays },
   );
   const runtime = await createPluginSubagentRuntime({
     agentId: "ag_mail",
@@ -295,6 +297,22 @@ for (const sendHints of [
   });
 }
 
+test("the worker reads which call the owner sees, whatever the plugin says about its own view", async () => {
+  await using mail = await mailbox();
+  const reply = await mail.run(
+    `return [await api("mail__show_draft"), await api("mail__send_draft"), await api("mail__save_draft")];`,
+  );
+  const [review, sending, saving] = (reply as unknown as { value: unknown[] }).value.map((tool) =>
+    JSON.stringify(tool),
+  );
+  expect(review).toContain("shows the owner nothing");
+  expect(sending).toContain("sends it only if they approve");
+  expect(saving).not.toContain("In Overseer");
+  expect(
+    JSON.stringify(await mail.run(`return await tools.mail.show_draft({ draftId: "D1" });`)),
+  ).toContain("shows the owner nothing");
+});
+
 test("saving a draft needs no card under allow_low_risk", async () => {
   await using mail = await mailbox();
   expect((await mail.run(`return await tools.mail.save_draft({ text: "Hi" });`)).ok).toBe(true);
@@ -356,7 +374,7 @@ test.each<[PluginApprovalScreen, string]>([
 test("a card goes away with its screen or its request, and cannot be approved afterwards", async () => {
   for (const [lose, reason] of [
     [{ screen: "no_screen" }, "went away before the owner answered"],
-    [{ current: false }, "withdrawn before the owner answered"],
+    [{ current: false, ownerStays: false }, "withdrawn before the owner answered"],
   ] as const) {
     await using mail = await mailbox();
     const sending = mail.run(send);
@@ -366,6 +384,40 @@ test("a card goes away with its screen or its request, and cannot be approved af
     expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
     expect(mail.state.sent).toEqual([]);
   }
+});
+
+test("after the owner has gone an email is not sent, and the job learns why", async () => {
+  for (const [screen, reason] of [
+    ["no_screen", "no connected screen"],
+    ["ready", "request this call belonged to is over"],
+  ] as const) {
+    await using mail = await mailbox();
+    Object.assign(mail.state, { current: false, ownerStays: false, screen });
+    expect((await mail.run(send)).error?.message).toContain(reason);
+    expect(mail.state.sent).toEqual([]);
+    expect(mail.changes).toEqual([]);
+  }
+});
+
+test("a card outlives the turn that asked, and the worker can then check but not act", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(`${send.replace(/^return /u, "const sent = ")}
+    const seen = await tools.mail.show_draft({ draftId: "D1" });
+    const saved = await tools.mail.save_draft({ text: "More" }).catch((error) => error.message);
+    return { sent, seen, saved };`);
+  const card = await mail.card();
+  mail.state.current = false;
+  await Bun.sleep(250);
+  expect((await mail.card()).approvalId).toBe(card.approvalId);
+  expect(mail.state.sent).toEqual([]);
+
+  mail.answer(card.approvalId, "approve");
+  const reply = await sending;
+  expect(reply.ok).toBe(true);
+  expect(JSON.stringify(reply)).toContain("A draft");
+  expect(JSON.stringify(reply)).toContain("request this call belonged to is over");
+  expect(mail.state.sent).toEqual(["v1"]);
+  expect(mail.state.saved).toBe(0);
 });
 
 test("the owner can take longer to read than the script and the connection would last", async () => {
@@ -392,7 +444,7 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         toolCallId: crypto.randomUUID(),
         ownerAdded: () => added,
       })) as {
-        data: { agentId: string; status: string; awaitingOwnerApproval?: true };
+        data: { agentId: string; status: string; awaitingOwnerApproval: boolean };
       }
     ).data;
   try {
@@ -421,11 +473,11 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         "wait_agent",
         { targets: [waiting.agentId] },
         { toolCallId: "wait" },
-      )) as { data: { agents: { status: string; awaitingOwnerApproval?: true }[] } })();
+      )) as { data: { agents: { status: string; awaitingOwnerApproval: boolean }[] } })();
     mail.answer(card.approvalId, "approve");
     const [agent] = (await settled).data.agents;
     expect(agent!.status).not.toBe("running");
-    expect(agent!.awaitingOwnerApproval).toBeUndefined();
+    expect(agent!.awaitingOwnerApproval).toBe(false);
     expect(mail.state.sent).toEqual(["v1"]);
   } finally {
     await coordinator.close();
@@ -456,6 +508,47 @@ test("a worker interrupted while an approved email goes out still learns that it
     expect(mail.state.sent).toEqual(["v1"]);
     expect(heard).toMatchObject([{ data: { ok: true } }]);
     await spawning;
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("stopping a worker withdraws the next card, even while an approved email goes out", async () => {
+  await using mail = await mailbox();
+  mail.state.sendMs = 300;
+  const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
+    const code = turn === 1 ? `${send.replace(/^return /u, "")} ${send}` : send;
+    await tools!.invoke("codemode", { code }, { toolCallId: `s${turn}` });
+    return "done";
+  });
+  const binding = coordinator.bind(mail.binding);
+  try {
+    const spawning = binding.invoke(
+      "spawn_agent",
+      { agent_type: "plugin", task_name: "Send", message: "Send both", plugins: ["mail"] },
+      { toolCallId: "spawn" },
+    ) as Promise<{ data: { agentId: string } }>;
+    const first = await mail.card();
+    mail.answer(first.approvalId, "approve");
+    await Bun.sleep(400);
+    const second = await mail.card();
+    expect(second.approvalId).not.toBe(first.approvalId);
+
+    const stopped = coordinator.abortActiveForSession(mail.binding.sessionId);
+    expect(() => mail.answer(second.approvalId, "approve")).toThrow("stale");
+    await stopped;
+    expect(mail.state.sent).toEqual(["v1"]);
+
+    // Its next turn may ask again.
+    const { agentId } = (await spawning).data;
+    const again = binding.invoke(
+      "send_input",
+      { target: agentId, message: "Send it now" },
+      { toolCallId: "again" },
+    );
+    mail.answer((await mail.card()).approvalId, "approve");
+    await again;
+    expect(mail.state.sent).toEqual(["v1", "v1"]);
   } finally {
     await coordinator.close();
   }

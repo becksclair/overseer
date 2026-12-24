@@ -386,7 +386,11 @@ export function mountActionApprovalCard(
   return {
     show,
     clearPending(taskId: string | undefined) {
-      if (approval?.state === "pending" && (!taskId || approval.taskId === taskId)) show(null);
+      if (approval?.state !== "pending") return;
+      // A message waits for its answer after the task that wrote it has ended. The daemon says when.
+      const outlivesTask = approval.tool === "plugin_mcp_call" && approval.args.message;
+      if (taskId && (approval.taskId !== taskId || outlivesTask)) return;
+      show(null);
     },
   };
 }

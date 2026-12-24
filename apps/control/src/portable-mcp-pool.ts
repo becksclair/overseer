@@ -15,6 +15,7 @@ import { z } from "zod";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { protectText } from "./diagnostic-note.ts";
 import {
+  describeSendReviews,
   MessageReviewError,
   outgoingMessage,
   sendReviewOf,
@@ -113,7 +114,8 @@ export function isModelVisibleMcpTool(tool: Tool): boolean {
   return values.includes("model");
 }
 
-function toCachedTool(tool: Tool): CachedMcpTool {
+function toCachedTool(tool: Tool, note?: string): CachedMcpTool {
+  const description = [tool.description, note].filter(Boolean).join(" ");
   const annotations: CachedMcpToolAnnotations | undefined = tool.annotations
     ? {
         ...(tool.annotations.readOnlyHint !== undefined && {
@@ -133,7 +135,7 @@ function toCachedTool(tool: Tool): CachedMcpTool {
   return {
     name: tool.name,
     ...(tool.title && { title: tool.title }),
-    ...(tool.description && { description: tool.description }),
+    ...(description && { description }),
     inputSchema: tool.inputSchema as Record<string, unknown>,
     ...(tool.outputSchema && { outputSchema: tool.outputSchema as Record<string, unknown> }),
     ...(annotations && Object.keys(annotations).length > 0 && { annotations }),
@@ -1103,7 +1105,13 @@ export class PortableMcpPool {
       ) {
         throw new PortableMcpError("The MCP result did not match the declared output schema.");
       }
-      const text = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
+      const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
+      // The review tool's own answer says that the owner is looking at the message.
+      const unseen =
+        result.isError || sendsMessage(rawTool["_meta"])
+          ? undefined
+          : describeSendReviews([...conn.rawTools.values()]).get(rawTool.name);
+      const text = unseen ? `${unseen}\n\n${said}` : said;
       const data = result.structuredContent !== undefined ? result.structuredContent : text;
       const file = options.includeFile ? extractToolFile(result.content) : undefined;
       return {
@@ -1362,7 +1370,10 @@ export class PortableMcpPool {
         throw new PortableMcpError("The MCP server grant changed.");
       }
 
-      const visibleTools = rawList.filter(isModelVisibleMcpTool).map(toCachedTool);
+      const notes = describeSendReviews(rawList);
+      const visibleTools = rawList
+        .filter(isModelVisibleMcpTool)
+        .map((tool) => toCachedTool(tool, notes.get(tool.name)));
       const rawTools = new Map(
         rawList.filter(isModelVisibleMcpTool).map((tool) => [tool.name, tool]),
       );

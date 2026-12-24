@@ -566,7 +566,7 @@ test("PluginSubagentRuntime gates single-skill init override on firstLoad and is
     expect(fresh.consumeInitSkillOverride()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
     expect(fresh.consumeInitSkillOverride()).toBeUndefined();
 
-    // Interrupted turn: resetTurnSkillOverride increments turnEpoch while load_plugin_skill is in flight,
+    // Interrupted turn: resetTurn increments turnEpoch while load_plugin_skill is in flight,
     // so the late load must NOT leak its override into the next turn.
     const abort = new AbortController();
     const inFlight = fresh.binding.invoke(
@@ -574,19 +574,19 @@ test("PluginSubagentRuntime gates single-skill init override on firstLoad and is
       { plugin: "tuned-plugin", skill: "fast" },
       { toolCallId: "tc-race", signal: abort.signal },
     );
-    fresh.resetTurnSkillOverride();
+    fresh.resetTurn();
     abort.abort();
     await inFlight;
     expect(fresh.binding.getSkillOverride?.()).toBeUndefined();
 
-    // Normal mid-turn load sets activeTurnSkillOverride until resetTurnSkillOverride clears it.
+    // Normal mid-turn load sets activeTurnSkillOverride until resetTurn clears it.
     await fresh.binding.invoke(
       "load_plugin_skill",
       { plugin: "tuned-plugin", skill: "fast" },
       { toolCallId: "tc-ok" },
     );
     expect(fresh.binding.getSkillOverride?.()).toEqual({ model: "gpt-6.2-sol", effort: "low" });
-    fresh.resetTurnSkillOverride();
+    fresh.resetTurn();
     expect(fresh.binding.getSkillOverride?.()).toBeUndefined();
     await fresh.close();
 
