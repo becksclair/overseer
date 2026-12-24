@@ -3388,6 +3388,74 @@ describe("control service", () => {
       ledger.close();
     }
   });
+  test("the iPad has the owner's whole inbox, unlike a phone without a role", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = "11111111-1111-4111-8111-111111111111";
+    enrollTestDevice(ledger, deviceId, "a".repeat(43), "Device");
+    const card = ledger.phoneErrands.createDecisionCard({
+      sessionId: "private",
+      title: "Private offer",
+      question: "Approve?",
+      lockScreenPrompt: "Decision needed",
+      urgency: "high",
+      options: [{ id: "yes", kind: "yes", label: "Yes" }],
+      allowFreeText: false,
+    });
+    const phoneLineControl = new PhoneLineControlBridge({});
+    const service = createControlService({
+      ledger,
+      phoneLineControl,
+      authenticate: () => ({ kind: "device", deviceId }),
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+      answerPhoneDecision: async (reply) => ledger.phoneErrands.answerDecisionCard(reply),
+    });
+    const inboxes: SocketInbox[] = [];
+    const chat = async (kind: "ipad" | "phone") => {
+      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+      inboxes.push(inbox);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: `inbox-${kind}`,
+          provider: "openai",
+          owner: "android",
+          callDevice: { kind },
+        }),
+      );
+      await inbox.next("session");
+      return async (action: string, params: Record<string, unknown> = {}) => {
+        inbox.socket.send(
+          JSON.stringify({ type: "phone_inbox.request", requestId: "test", action, ...params }),
+        );
+        return inbox.next("phone_inbox.response");
+      };
+    };
+    try {
+      const phone = await chat("phone");
+      expect((await phone("get")).snapshot.pendingDecisions).toEqual([]);
+      const iPad = await chat("ipad");
+      expect((await iPad("get")).snapshot.pendingDecisions).toEqual([card]);
+      phoneLineControl.configureDevices({ fullLineDeviceId: deviceId });
+      const refused = await iPad("get");
+      expect(refused.ok).toBe(false);
+      expect(JSON.stringify(refused)).not.toContain("Private offer");
+      phoneLineControl.configureDevices({ fullLineDeviceId: null });
+      const answered = await iPad("reply", {
+        reply: {
+          cardId: card.cardId,
+          revision: card.revision,
+          clientRequestId: "choice",
+          selectedOptionId: "yes",
+          singleUseNonce: card.singleUseNonce,
+        },
+      });
+      expect(answered.result.status).toBe("accepted");
+    } finally {
+      for (const inbox of inboxes) inbox.socket.close();
+      await service.close();
+      ledger.close();
+    }
+  });
   test("private inbox socket requires the active enrolled companion in a current owner chat", async () => {
     const ledger = new Ledger(":memory:");
     const deviceId = "11111111-1111-4111-8111-111111111111";

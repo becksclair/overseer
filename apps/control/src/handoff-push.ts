@@ -66,14 +66,18 @@ export function fcmPhoneLineWakePush(projectId: string): PhoneLineWakePush {
 
 /**
  * Wakes a locked phone to fetch its private inbox notifications. The message holds only an opaque
- * ID. While the phone is offline Firebase keeps the newest one until `ttlSeconds` passes.
+ * ID, and Firebase keeps it for an offline phone until `ttlSeconds` passes.
+ *
+ * Firebase delays collapsible messages after a burst of 20 to one phone, so a wake that alerts the
+ * owner is not one. It drops the messages it holds once more than 100 wait and tells the phone,
+ * which then fetches everything.
  */
 export function fcmPhoneInboxPush(projectId: string): PhoneInboxPush {
   const auth = new GoogleAuth({
     projectId,
     scopes: ["https://www.googleapis.com/auth/firebase.messaging"],
   });
-  return async (token, wakeId, ttlSeconds) => {
+  return async (token, wakeId, { ttlSeconds, urgent }) => {
     const accessToken = await auth.getAccessToken();
     if (!accessToken) throw new Error("FCM phone inbox wake unavailable");
     const response = await fetch(
@@ -85,7 +89,12 @@ export function fcmPhoneInboxPush(projectId: string): PhoneInboxPush {
           message: {
             token,
             data: { phoneInbox: wakeId },
-            android: { priority: "HIGH", ttl: `${ttlSeconds}s`, collapse_key: "phone-inbox" },
+            android: {
+              ttl: `${ttlSeconds}s`,
+              ...(urgent
+                ? { priority: "HIGH" }
+                : { priority: "NORMAL", collapse_key: "phone-inbox" }),
+            },
           },
         }),
         signal: AbortSignal.timeout(8_000),
