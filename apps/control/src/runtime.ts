@@ -1599,7 +1599,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     localityRequest?: ReturnType<typeof requestLocality>;
     surroundings?: CallSurroundings;
     desktopAttemptId?: string;
-    providerSessionId?: string;
     earlySpeech?: string;
     ambient?: CallAmbient;
     owner: { connectionEpoch: number; voiceCallId?: string };
@@ -5590,17 +5589,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }),
       canPeekContext,
       recordedTopics: forkRegistry ? (id) => forkRegistry.topics(id) : undefined,
-      preferRecordedCallback: (id, clientId) => {
-        const previous = openAiConnections.get(id);
-        return !!(
-          forkRegistry &&
-          previous?.state === "closed" &&
-          previous.toolContext?.ownerId === clientId &&
-          !previous.privateStartup &&
-          canPeekContext(id) &&
-          forkRegistry.recent(id, previous.providerSessionId)
-        );
-      },
       ...(t3Inspector && { pointerInspector: t3Inspector }),
       ...(options.phoneCalendar
         ? {

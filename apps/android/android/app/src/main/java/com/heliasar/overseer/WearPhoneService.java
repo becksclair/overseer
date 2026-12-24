@@ -163,6 +163,7 @@ public final class WearPhoneService extends WearableListenerService {
                         : end(app, device, node, session, call);
                 }
             } catch (Exception e) {
+                Log.w("OverseerWear", "Request failed on " + path + " (" + e.getClass().getSimpleName() + ")");
                 response = new JSONObject().put("error", problem(e));
             }
             return bytes(response);

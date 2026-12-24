@@ -59,27 +59,6 @@ export class LiveForkRegistry {
         DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
       );
   }
-  recent(sessionId: string, providerId: string, now = Date.now()) {
-    const parent = this.ledger.contextPointers.getByProviderSessionId(providerId);
-    if (
-      !parent?.forkable ||
-      parent.parentSessionId !== sessionId ||
-      parent.trust !== "owner_memory" ||
-      parent.state !== "completed"
-    )
-      return false;
-    return !!this.ledger.database
-      .query(
-        "SELECT 1 FROM live_fork_checkpoints WHERE session_id=? AND provider_id=? AND closed_ms BETWEEN ? AND ? AND depth<?",
-      )
-      .get(
-        sessionId,
-        providerId,
-        now - DEFAULT_DROP_RECOVERY_MAX_AGE_MS,
-        now,
-        DEFAULT_DROP_RECOVERY_MAX_CHAIN_DEPTH,
-      );
-  }
   select(
     sessionId: string,
     revision: string,

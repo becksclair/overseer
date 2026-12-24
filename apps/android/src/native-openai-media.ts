@@ -61,9 +61,7 @@ export interface NativeOpenAiBridge {
   ): Promise<{ sdp: string }>;
   answer(options: CallId & { sdp: string }): Promise<void>;
   send(options: CallId & { message: string }): Promise<void>;
-  setAudio(
-    options: CallId & { inputEnabled: boolean; outputEnabled: boolean; callId?: string },
-  ): Promise<void>;
+  setAudio(options: CallId & { inputEnabled: boolean; outputEnabled: boolean }): Promise<void>;
   setVideoEnabled?(options: CallId & { enabled: boolean }): Promise<void>;
   stats(options: CallId & { includeVideoStats?: boolean }): Promise<NativeMediaStats>;
   close(options: CallId & { callId?: string }): Promise<void>;

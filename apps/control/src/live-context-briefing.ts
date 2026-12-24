@@ -1118,16 +1118,6 @@ export class LiveContextBriefingBuilder {
     });
   }
 
-  /** Warm only local, revision-checkable sources. No network reads or provider traffic. */
-  async prefetchLocalNotes(sessionId: string): Promise<void> {
-    if (this.sources.fixture) return;
-    const read = this.#context({ sessionId });
-    await Promise.allSettled([
-      this.#localNote("reference", read, true),
-      this.#localNote("now", read, true),
-    ]);
-  }
-
   /**
    * Read the sources side by side and report each as it settles, so that a slow one never holds
    * back another. The tasks end once a source has reported, and never reject.
@@ -1222,8 +1212,6 @@ export class LiveContextBriefingBuilder {
     input: BriefingCall & {
       slots?: AmbientSlots;
       signal?: AbortSignal;
-      /** The authenticated sideband is ready, so nothing is gained by waiting longer. */
-      sidebandReady?: Promise<void>;
     },
   ): Promise<OwnerBriefing> {
     const slots = input.slots ?? new AmbientSlots({ locale: input.locale ?? "en", send() {} });
@@ -1240,22 +1228,19 @@ export class LiveContextBriefingBuilder {
       [...tasks].flatMap(([source, task]) => (remoteSources.has(source) ? [] : [task])),
     );
     const localGrace = () => Promise.race([local, wait(LOCAL_NOTES_GRACE_MS)]);
-    if (input.sidebandReady) await input.sidebandReady.then(localGrace);
-    else {
-      const hasCard =
-        this.sources.ownerCard && !this.sources.fixture && isPrivatePersona(input.personaId);
-      await Promise.race([
-        Promise.all(tasks.values()),
-        wait(this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS),
-        ...(hasCard
-          ? [
-              Promise.race([tasks.get("card"), first.promise, ...(cachedCard ? [local] : [])]).then(
-                localGrace,
-              ),
-            ]
-          : []),
-      ]);
-    }
+    const hasCard =
+      this.sources.ownerCard && !this.sources.fixture && isPrivatePersona(input.personaId);
+    await Promise.race([
+      Promise.all(tasks.values()),
+      wait(this.sources.preconnectBudgetMs ?? DEFAULT_PRECONNECT_BUDGET_MS),
+      ...(hasCard
+        ? [
+            Promise.race([tasks.get("card"), first.promise, ...(cachedCard ? [local] : [])]).then(
+              localGrace,
+            ),
+          ]
+        : []),
+    ]);
     return this.compose(input, slots.states());
   }
 
@@ -1470,7 +1455,7 @@ export class LiveContextBriefingBuilder {
     return listReminders ? found(reminderItems(listReminders(), nowMs, zone, locale)) : disabled;
   }
 
-  async #localNote(kind: keyof typeof localNotes, read: Read, idle = false): Promise<Loaded> {
+  async #localNote(kind: keyof typeof localNotes, read: Read): Promise<Loaded> {
     const reference = kind === "reference";
     const { path, summarize, fixture: field } = localNotes[kind];
     const { sessionId, nowMs, signal } = read;
@@ -1482,9 +1467,9 @@ export class LiveContextBriefingBuilder {
     }
     const source = reference
       ? this.sources.personalReference?.()
-      : ((read.dashboard || idle ? this.sources.dashboardRead?.() : undefined) ??
+      : ((read.dashboard ? this.sources.dashboardRead?.() : undefined) ??
         (kind === "now" ? this.sources.obsidianRead?.() : undefined));
-    if (!source || (idle && !source.briefingRevision)) return disabled;
+    if (!source) return disabled;
 
     let revision: string | undefined;
     try {
@@ -1504,7 +1489,6 @@ export class LiveContextBriefingBuilder {
       nowMs - cached.fetchedAt < ttl
     )
       return found(cached.value);
-    if (idle && !revision) return disabled;
 
     const binding = source.bind(() => !signal.aborted);
     const result = await binding?.invoke(

@@ -269,13 +269,13 @@ profile>>>`,
     expect(coveredAreas).toEqual(["memory"]);
     expect(diagnosticSummary).not.toContain("Fact");
     entries = [{ text: "Updated fact", authority: "generated" }];
-    const kate = await startCall(builder, { sidebandReady: Promise.resolve() });
+    const kate = await startCall(builder);
     expect(kate.briefing.instructionsBlock).toContain("(inferred) Updated fact");
     expect([...marta.sent, ...kate.sent]).toEqual([]);
     expect(reads).toBe(2);
   });
 
-  test("idle preparation only reads local notes, revalidates edits and never crosses session or reset", async () => {
+  test("local notes are read again only after an edit, for another session or after a reset", async () => {
     const root = await mkdtemp(join(tmpdir(), "owner-brief-"));
     const ref = join(root, PERSONAL_REFERENCE_NOTE_PATH),
       now = join(root, NOW_FOLLOWUP_NOTE_PATH);
@@ -286,8 +286,7 @@ profile>>>`,
       await writeFile(now, "## Waiting\n- Check codeword MARZIPAN");
       using personal = await configurePersonalReferenceRead(root, () => {});
       using obsidian = await configureObsidianRead(root, () => {});
-      let reads = 0,
-        remote = 0;
+      let reads = 0;
       const builder = new LiveContextBriefingBuilder({
         personalReference: () => ({
           briefingRevision: () => personal!.briefingRevision(),
@@ -297,23 +296,19 @@ profile>>>`,
           },
         }),
         obsidianRead: () => obsidian,
-        recallHindsight: async () => {
-          remote++;
-          return [];
-        },
       });
-      await builder.prefetchLocalNotes("one");
-      expect([reads, remote]).toEqual([1, 0]);
+      await builder.prepareOwnerBriefing({ sessionId: "one" });
+      expect(reads).toBe(1);
       await writeFile(now, "## Waiting\n- Check codeword TANGERINE");
       const updated = await builder.prepareOwnerBriefing({ sessionId: "one" });
       expect(updated.instructionsBlock).toContain("black coffee");
       expect(updated.instructionsBlock).toContain("TANGERINE");
       expect(updated.instructionsBlock).not.toContain("MARZIPAN");
-      expect([reads, remote]).toEqual([1, 1]);
-      await builder.prefetchLocalNotes("two");
+      expect(reads).toBe(1);
+      await builder.prepareOwnerBriefing({ sessionId: "two" });
       expect(reads).toBe(2);
       builder.invalidateCaches();
-      await builder.prefetchLocalNotes("two");
+      await builder.prepareOwnerBriefing({ sessionId: "two" });
       expect(reads).toBe(3);
       await unlink(ref);
       expect(
@@ -324,24 +319,6 @@ profile>>>`,
     }
   });
 
-  test("verified sideband releases a pending briefing without dropping late memory", async () => {
-    const ready = Promise.withResolvers<void>();
-    const memory = Promise.withResolvers<[{ text: string; domain: "shared" }]>();
-    const builder = new LiveContextBriefingBuilder({
-      preconnectBudgetMs: 60_000,
-      brainRule: "Use the owner's active project.",
-      recallHindsight: () => memory.promise,
-    });
-    const pending = startCall(builder, { sidebandReady: ready.promise });
-    ready.resolve();
-    const { briefing, sent } = await pending;
-    expect(briefing.instructionsBlock).toContain("active project");
-    memory.resolve([{ text: "The project is a garden renovation.", domain: "shared" }]);
-    await settled();
-    expect(sent).toMatchObject([
-      { trust: "owner_memory", brief: expect.stringContaining("garden renovation") },
-    ]);
-  });
   test("scrubs forbidden sections from Personal Reference and parses only open Now.md bullets", () => {
     const refLines = summarizePersonalReference(`
 # Personal Reference

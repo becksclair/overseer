@@ -139,7 +139,6 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       { ...desktop, type: "resume", afterSequence: 0 },
       wsHeaders,
     );
-    expect(socket.preferRecordedCallback).toBe(true);
     expect(JSON.stringify(requests[0])).toContain("PARENT_CITRUS");
     reminders[0]!.title = "CHILD_TANGERINE";
     sent.length = 0;

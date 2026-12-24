@@ -679,7 +679,6 @@ export type ControlServiceOptions = {
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
   sessionPlans?: SessionPlanStore;
   canPeekContext?: (sessionId: string) => boolean;
-  preferRecordedCallback?: (id: string, clientId: string) => boolean;
   recordedTopics?: (
     sessionId: string,
   ) => readonly { pointerId: string; title: string; closedMs: number }[];
@@ -5311,13 +5310,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   displayName: persona.displayName,
                   ...(persona.language ? { language: persona.language } : {}),
                 },
-                ...(init.provider === "openai" &&
-                init.owner === "desktop" &&
-                data.principal.kind === "admin" &&
-                data.principal.ownedDesktop &&
-                options.preferRecordedCallback?.(init.sessionId, data.clientId)
-                  ? { preferRecordedCallback: true }
-                  : {}),
                 ...(init.provider === "openai" && data.useOpenAiNegotiatedChannel
                   ? { openaiDataChannelId: OPENAI_WEBRTC_DATA_CHANNEL_ID }
                   : {}),
