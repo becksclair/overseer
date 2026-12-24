@@ -1,4 +1,5 @@
 import { firstLook, type HeadMotion, nextLook, onward } from "./head-motion.ts";
+import { createHeadStop, type HeadReach, OFF_DEGREES } from "./head-stop.ts";
 import type { OwnerFaceBox } from "./owner-identity.ts";
 
 /** Degrees the motors report and take. A positive pan moves the scene right, a positive tilt moves it down. */
@@ -48,7 +49,6 @@ const LEAVING_SECONDS = 0.25;
 const ANGLE_TTL_MS = 500;
 /** The command rests this long before a difference counts as someone else moving the head. */
 const UNEXPECTED_AFTER_MS = 800;
-const UNEXPECTED_DEGREES = 5;
 
 /** How long after the last fast way down the dip below still applies. */
 const DIP_MS = 500;
@@ -99,7 +99,7 @@ const AXES = {
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const within = (value: number, most: number) => clamp(value, -most, most);
 
-function createAxis(name: AxisName, start: number) {
+function createAxis(name: AxisName, start: number, reach?: HeadReach) {
   const { delayMs, tauMs, limit, view, low, high, dip, going, ramp, urgent } = AXES[name];
   /** Where the model says the head was. It covers the time since the last true angle. */
   const path: { at: number; angle: number }[] = [];
@@ -118,6 +118,8 @@ function createAxis(name: AxisName, start: number) {
   let steppedAt: number | undefined;
   let restingSince: number | undefined;
   let zoom = 1;
+  const stop = createHeadStop(start, reach);
+  let heldByHand = false;
 
   /** 0 for someone who sways, 1 for someone who is going somewhere. In degrees at 1x zoom. */
   const quickness = (speed: number, travelled: number) =>
@@ -148,6 +150,7 @@ function createAxis(name: AxisName, start: number) {
   return {
     measured(at: number, angle: number) {
       if (!measured || at > measured.at) measured = { at, angle };
+      stop.measured(at, angle);
     },
     /** `offset` is how far the face is from its place in the picture, in degrees. */
     see(at: number, now: number, offset: number, magnification: number) {
@@ -228,11 +231,21 @@ function createAxis(name: AxisName, start: number) {
         (CALM.acceleration + urgency * (URGENT_ACCELERATION - CALM.acceleration)) * seconds;
       rate = wanted ? rate + clamp(wanted - rate, -change, change) : 0;
       // A person can leave the head beyond the limits. It stays there until it has to come back.
-      command = clamp(
+      const next = clamp(
         command + rate * seconds,
-        Math.min(-limit, command),
-        Math.max(limit, command),
+        Math.min(Math.max(-limit, stop.reach.low), command),
+        Math.max(Math.min(limit, stop.reach.high), command),
       );
+      if (next === command) rate = 0;
+      command = next;
+      const stuck = stop.stuck();
+      if (stuck) {
+        if (stuck.byHand) heldByHand = true;
+        command = modelled = stuck.angle;
+        rate = 0;
+        coast = face = undefined;
+      }
+      stop.sent(now, command);
       commands.push({ at: now, angle: command });
       if (Math.abs(rate) >= 1) restingSince = undefined;
       else restingSince ??= now;
@@ -240,12 +253,14 @@ function createAxis(name: AxisName, start: number) {
     },
     /** The head is somewhere this controller did not send it. */
     unexpected(now: number) {
+      if (heldByHand) return true;
       return (
         restingSince !== undefined &&
         measured !== undefined &&
         measured.at - restingSince > UNEXPECTED_AFTER_MS &&
         now - measured.at < 200 &&
-        Math.abs(measured.angle - command) > UNEXPECTED_DEGREES
+        !stop.short() &&
+        Math.abs(measured.angle - command) > OFF_DEGREES
       );
     },
   };
@@ -255,9 +270,9 @@ function createAxis(name: AxisName, start: number) {
  * Keeps one face near the middle of the picture. It decides angles only. Whether it may steer at
  * all, and whose face this is, are for the caller. Times are in milliseconds on one clock.
  */
-export function createOwnerFollow(start: HeadAngles) {
-  const pan = createAxis("pan", start.pan);
-  const tilt = createAxis("tilt", start.tilt);
+export function createOwnerFollow(start: HeadAngles, reach?: Record<AxisName, HeadReach>) {
+  const pan = createAxis("pan", start.pan, reach?.pan);
+  const tilt = createAxis("tilt", start.tilt, reach?.tilt);
   /** The height the face had at first, within the comfortable part of the picture. */
   let height: number | undefined;
   let last: OwnerFaceBox | undefined;

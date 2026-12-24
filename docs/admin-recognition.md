@@ -168,7 +168,10 @@ the owner presses Follow. The limits are in `owner-search.ts`.
 - One round takes 30 to 45 s in an empty room, and 60 s at most when other people are in view. The
   camera then returns to where it was, and to Tracking if that was on. A match still starts following
   after that. At 2x zoom the time runs out before the higher row is finished.
-- Everything that ends following ends a search too, wherever the camera points.
+- Something in the way can stop the head, like a cable. The search then looks around from that place, leaves
+  out the views behind it and goes on. Following does the same and keeps to the side it can reach.
+- Everything that ends following ends a search too, wherever the camera points. A hand that takes the
+  head back from where it was, or holds it against both directions, counts as manual control.
 - It looks at each view once. Somebody who has their back turned in that second is missed until they
   press Follow. A face also needs about 43 pixels of width in the picture. Someone 4.5 m away has 23.
 

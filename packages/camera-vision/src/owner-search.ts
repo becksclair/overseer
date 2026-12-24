@@ -1,3 +1,4 @@
+import { createHeadStop, OFF_DEGREES } from "./head-stop.ts";
 import type { HeadAngles } from "./owner-follow.ts";
 
 /** How far and how fast a search turns the head, in degrees and degrees a second. */
@@ -23,7 +24,6 @@ const STILL_DEGREES = 1;
 const ARRIVED_DEGREES = 2;
 /** A motor can settle a little beside its goal. After this long that is good enough. */
 const SETTLE_MS = 1_500;
-const UNEXPECTED_DEGREES = 5;
 /** Looks at an empty view before the head goes on. */
 const EMPTY_LOOKS = 3;
 const EMPTY_MS = 250;
@@ -95,13 +95,17 @@ export function createOwnerSearch(input: {
   magnification: number;
 }) {
   const { start, now: began } = input;
-  const views = plan(start, input.last, input.magnification);
+  let views = plan(start, input.last, input.magnification);
+  const stops = { pan: createHeadStop(start.pan), tilt: createHeadStop(start.tilt) };
   const command = { ...start };
   const rate = { pan: 0, tilt: 0 };
-  const measured: Partial<Record<keyof HeadAngles, { at: number; angle: number; since: number }>> =
-    {};
+  /** The latest angle, and since when the head has not left the one it is `still` at. */
+  const measured: Partial<
+    Record<keyof HeadAngles, { at: number; angle: number; still: number; since: number }>
+  > = {};
   let goal = views.shift() ?? start;
   let home = goal === start;
+  const visited: HeadAngles[] = [];
   let steppedAt = began;
   /** The command has been at its goal since then. */
   let arrivedAt: number | undefined;
@@ -110,13 +114,30 @@ export function createOwnerSearch(input: {
   let faceSeen = false;
   let matchedAt: number | undefined;
   let done = false;
+  let heldByHand = false;
 
   function next(to: HeadAngles | undefined) {
     home = !to;
+    visited.push(goal);
     goal = to ?? start;
     arrivedAt = restingAt = matchedAt = undefined;
     empty = 0;
     faceSeen = false;
+  }
+
+  /**
+   * Something holds the head up. It looks around from there instead of pushing on, and the views
+   * behind that place are out of reach for this round.
+   */
+  function stopAt(axis: keyof HeadAngles, angle: number, side: number) {
+    const reach = <T extends HeadAngles>(view: T) =>
+      side * (view[axis] - angle) > 0 ? { ...view, [axis]: angle } : view;
+    goal = reach(goal);
+    command[axis] = angle;
+    rate[axis] = 0;
+    views = views
+      .map(reach)
+      .filter((view, i, all) => ![goal, ...visited, ...all.slice(0, i)].some((v) => same(v, view)));
   }
 
   /** Since when both motors have been still where they were sent. */
@@ -126,9 +147,9 @@ export function createOwnerSearch(input: {
     for (const axis of ["pan", "tilt"] as const) {
       const seen = measured[axis];
       if (!seen || seen.at < arrivedAt || seen.at - seen.since < STILL_MS) return undefined;
-      const off = Math.abs(seen.angle - command[axis]);
-      if (off > (now - arrivedAt > SETTLE_MS ? UNEXPECTED_DEGREES : ARRIVED_DEGREES))
-        return undefined;
+      const late = now - arrivedAt > SETTLE_MS;
+      const off = Math.abs((late ? seen.angle : seen.still) - command[axis]);
+      if (off > (late ? OFF_DEGREES : ARRIVED_DEGREES)) return undefined;
       since = Math.max(since, seen.since);
     }
     return since;
@@ -138,9 +159,10 @@ export function createOwnerSearch(input: {
     measured(axis: keyof HeadAngles, at: number, angle: number) {
       const old = measured[axis];
       if (old && at <= old.at) return;
-      const still = old && Math.abs(angle - old.angle) < STILL_DEGREES;
+      stops[axis].measured(at, angle);
+      const still = old && Math.abs(angle - old.still) < STILL_DEGREES;
       // Slow creeping is movement too, so a resting angle stays the one it is compared with.
-      measured[axis] = still ? { ...old, at } : { at, angle, since: at };
+      measured[axis] = still ? { ...old, at, angle } : { at, angle, still: angle, since: at };
     },
     /** One picture was checked. `faces` says how many there were, whoever they are. */
     look(capturedAtMs: number, faces: number) {
@@ -175,24 +197,24 @@ export function createOwnerSearch(input: {
           command[axis] = goal[axis];
           rate[axis] = 0;
         }
+        const stuck = stops[axis].stuck();
+        if (stuck) {
+          // The way back was free before, so on it a person holds the camera.
+          const back = home && stuck.side === Math.sign(start[axis] - stuck.angle);
+          if (stuck.byHand || back) heldByHand = true;
+          else stopAt(axis, stuck.angle, stuck.side);
+        }
+        stops[axis].sent(now, command[axis]);
       }
       if (command.pan === goal.pan && command.tilt === goal.tilt) arrivedAt ??= now;
       restingAt ??= rest(now);
       if (home && restingAt !== undefined) done = true;
       return { ...command };
     },
-    /** The head is somewhere the search did not send it. */
-    unexpected(now: number) {
-      if (arrivedAt === undefined || now - arrivedAt < SETTLE_MS) return false;
-      return (["pan", "tilt"] as const).some((axis) => {
-        const seen = measured[axis];
-        return (
-          seen !== undefined &&
-          now - seen.at < 200 &&
-          Math.abs(seen.angle - command[axis]) > UNEXPECTED_DEGREES
-        );
-      });
-    },
+    /** A person holds the camera, or turned it. */
+    unexpected: () => heldByHand,
+    /** What the round learned about how far the head can go. */
+    reach: { pan: stops.pan.reach, tilt: stops.tilt.reach },
     /** The round is over and the head is back, or its time is up. */
     done: () => done,
   };

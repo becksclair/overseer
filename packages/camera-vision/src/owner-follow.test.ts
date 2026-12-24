@@ -15,6 +15,10 @@ function simulate(options: {
   noise?: number;
   visible?: (seconds: number) => boolean;
   push?: (seconds: number) => number;
+  /** Something in the way stops the head at this pan angle. */
+  obstacle?: number;
+  /** While this gives an angle, a hand has the head there. */
+  hand?: (seconds: number, pan: number) => number | undefined;
   /** Every look arrives again a moment later, like a track that is verified after it was drawn. */
   repeatMs?: number;
   neverBack?: boolean;
@@ -42,10 +46,13 @@ function simulate(options: {
     const time = (at - began) / 1000;
     const target = sent.findLast((command) => command.at <= at - delay)!;
     const push = options.push?.(time) ?? 0;
+    const panBefore = head.pan;
     for (const axis of ["pan", "tilt"] as const) {
       const change = ((target[axis] - head[axis]) * 1) / tau;
       head[axis] += Math.min(0.06, Math.max(-0.06, change));
     }
+    head.pan = Math.min(head.pan, options.obstacle ?? Infinity);
+    head.pan = options.hand?.(time, panBefore) ?? head.pan;
     const real = { pan: head.pan + push, tilt: head.tilt };
     history.push({ at, ...real });
     const where = person(time);
@@ -459,5 +466,85 @@ describe("following a person", () => {
     });
     expect(unexpectedAt).toBeGreaterThan(1.9);
     expect(unexpectedAt).toBeLessThan(2.3);
+  });
+
+  test("an obstacle that stops the head is not a person, and following goes on", () => {
+    const { trace, unexpectedAt } = simulate({
+      // They walk out of reach and come back.
+      person: (time) => ({
+        pan: between(12, 70, 1, 2)(time) - between(0, 60, 7, 2)(time),
+        tilt: -4,
+      }),
+      seconds: 12,
+      obstacle: 40,
+    });
+    expect(unexpectedAt).toBeUndefined();
+    // It does not go on pushing.
+    const pushed = trace.filter(
+      ({ head, command }) => command.pan - head.pan > 5 && head.pan === 40,
+    );
+    expect(pushed.length * 30).toBeLessThan(1_500);
+    expect(Math.abs(trace.at(-1)!.x - 0.5)).toBeLessThan(0.15);
+  });
+
+  test("a head that is turned back while it rests is a person, not an obstacle", () => {
+    const { unexpectedAt } = simulate({
+      person: (time) => ({ pan: between(12, 40, 1, 2)(time), tilt: -4 }),
+      seconds: 9,
+      visible: (time) => time < 5,
+      push: (time) => (time > 6 ? -15 : 0),
+    });
+    expect(unexpectedAt).toBeGreaterThan(5.9);
+    expect(unexpectedAt).toBeLessThan(6.5);
+  });
+
+  test("a hand that turns the head back before it has settled is not an obstacle", () => {
+    // 12 to 40 in half a second. The head is still a little short when the hand takes it.
+    for (const from of [2, 2.2, 2.5, 4]) {
+      const { unexpectedAt } = simulate({
+        person: (time) => ({ pan: between(12, 40, 1, 0.5)(time), tilt: -4 }),
+        seconds: 7,
+        visible: (time) => time < 1.7,
+        hand: (time, pan) => (time > from ? Math.max(10, pan - 0.06) : undefined),
+      });
+      expect(unexpectedAt).toBeGreaterThan(from);
+      expect(unexpectedAt).toBeLessThan(from + 1.6);
+    }
+  });
+
+  test("a hand that holds the head against both directions is a person", () => {
+    const { unexpectedAt } = simulate({
+      person: (time) => ({
+        pan: between(12, 26, 1, 1)(time) - between(0, 28, 4, 1)(time),
+        tilt: -4,
+      }),
+      seconds: 9,
+      hand: () => 12,
+    });
+    expect(unexpectedAt).toBeGreaterThan(4);
+    expect(unexpectedAt).toBeLessThan(6.5);
+  });
+
+  test("a hand counts too while the person is out of reach behind an obstacle", () => {
+    const { unexpectedAt } = simulate({
+      person: (time) => ({ pan: between(12, 50, 1, 2)(time), tilt: -4 }),
+      seconds: 10,
+      obstacle: 40,
+      hand: (time, pan) => (time > 6 ? Math.max(28, pan - 0.06) : undefined),
+    });
+    expect(unexpectedAt).toBeGreaterThan(6);
+    expect(unexpectedAt).toBeLessThan(7.5);
+  });
+
+  test("a hand that takes the head back while the person stays in sight is noticed", () => {
+    const { unexpectedAt, trace } = simulate({
+      person: (time) => ({ pan: between(12, 30, 0.5, 0.6)(time), tilt: -4 }),
+      seconds: 4,
+      hand: (time, pan) => (time > 1.4 ? Math.max(14, pan - 0.06) : undefined),
+    });
+    expect(unexpectedAt).toBeGreaterThan(1.4);
+    expect(unexpectedAt).toBeLessThan(2.8);
+    const until = trace.filter(({ at }) => at <= unexpectedAt!);
+    expect(Math.max(...until.map(({ command }) => command.pan))).toBeLessThan(75);
   });
 });

@@ -530,6 +530,43 @@ describe("looking for the owner at the start of a call", () => {
     expect(f.aims()).toBe(sent);
   });
 
+  test("a cable that stops the head on the way does not end it", async () => {
+    const f = fixture();
+    // Seen on a real PIXY: it starts at 84.6, and its head stops at 97.3.
+    let pan = 84.6;
+    Object.defineProperty(f.app, "pan", {
+      get: () => pan,
+      set: (goal: number) => {
+        pan = Math.min(goal, 97.3);
+      },
+    });
+    const owner = sitting(f, 0);
+    f.open();
+    await f.pass(20_000, owner.see, owner.faces);
+    expect(f.states).toEqual(["ready", "searching", "following"]);
+    expect(f.orders()).toEqual(["begin"]);
+  });
+
+  test("following keeps to the side that the search found free", async () => {
+    const f = fixture();
+    let pan = 0;
+    let furthest = 0;
+    Object.defineProperty(f.app, "pan", {
+      get: () => pan,
+      set: (goal: number) => {
+        if (f.states.at(-1) === "following") furthest = Math.max(furthest, goal);
+        pan = Math.min(goal, 97.3);
+      },
+    });
+    const owner = sitting(f, 112);
+    f.open();
+    await f.pass(12_000, owner.see, owner.faces);
+    expect(f.states.at(-1)).toBe("following");
+    await f.pass(2_000, f.at(0.2));
+    expect(f.states.at(-1)).toBe("following");
+    expect(furthest).toBeLessThan(98);
+  });
+
   test("weak matches do not end it", async () => {
     const f = fixture();
     const owner = sitting(f, 80);
