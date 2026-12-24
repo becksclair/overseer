@@ -8,13 +8,16 @@ const TILT_LIMIT = { low: -10, high: 35 };
 const SPEED = 60;
 const ACCELERATION = 300;
 /** The picture is 51 by 40 degrees at 1x zoom. Neighbouring views overlap by more than a face. */
+const PICTURE_TILT = 40;
 const PAN_STEP = 40;
 const TILT_STEP = 25;
-/** A sitting person's face is in a picture at about this height. */
-const SITTING = { low: -10, high: 10 };
+/** The lowest view ends here. A face below that is on the floor. */
+const LOWEST = -25;
+/** This far to each side of the middle it looks up and down before it goes on. */
+const FRONT = 45;
 /**
  * The search turns back after this long, wherever it is, and lets go at the end. At 1x zoom a full
- * round takes 30 to 45 seconds. The rest is for the faces of other people on the way.
+ * round takes 35 to 50 seconds. The rest is for the faces of other people on the way.
  */
 const LOOKING_MS = 54_000;
 const TOTAL_MS = 60_000;
@@ -53,9 +56,9 @@ const NEAR = { pan: 15, tilt: 10 };
 const same = (a: HeadAngles, b: HeadAngles) =>
   Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < 5;
 /** Without the views that look at the same as one before them or one in `seen`. */
-function distinct(views: HeadAngles[], seen: HeadAngles[] = []) {
+function distinct(views: HeadAngles[], seen: HeadAngles[] = [], alike = same) {
   const kept: HeadAngles[] = [];
-  for (const view of views) if (![...seen, ...kept].some((v) => same(v, view))) kept.push(view);
+  for (const view of views) if (![...seen, ...kept].some((v) => alike(v, view))) kept.push(view);
   return kept;
 }
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
@@ -77,12 +80,14 @@ function travelMs(from: HeadAngles, to: HeadAngles) {
 }
 
 /** The nearest view first, but without swinging past everything already seen for every step. */
-function route(views: number[], middle: number, from: number) {
+function route(views: HeadAngles[], middle: number, from: HeadAngles) {
   const left = [...views];
-  const order: number[] = [];
+  const order: HeadAngles[] = [];
   let here = from;
   while (left.length) {
-    const cost = (pan: number) => Math.abs(pan - middle) * 1.01 + Math.abs(pan - here);
+    const cost = (view: HeadAngles) =>
+      Math.abs(view.pan - middle) * 1.01 +
+      Math.max(Math.abs(view.pan - here.pan), Math.abs(view.tilt - here.tilt));
     left.sort((a, b) => cost(a) - cost(b));
     here = left.shift()!;
     order.push(here);
@@ -96,7 +101,8 @@ function plan(start: HeadAngles, last: HeadAngles | undefined, magnification: nu
     tilt: clamp(tilt, TILT_LIMIT.low, TILT_LIMIT.high),
   });
   const known = last && within(last);
-  const { pan: middle, tilt } = within(known ?? start);
+  // Without a place to begin with, people are in front of the camera, wherever it looks now.
+  const middle = known?.pan ?? 0;
   const step = PAN_STEP / magnification;
   const across = [middle];
   for (const side of [-1, 1]) {
@@ -108,17 +114,26 @@ function plan(start: HeadAngles, last: HeadAngles | undefined, magnification: nu
       across.push(side * out);
     }
   }
-  const views = known ? [known] : [];
-  let here = middle;
-  const low = clamp(tilt, SITTING.low, SITTING.high);
-  for (let row = low; row <= TILT_LIMIT.high; row += TILT_STEP / magnification) {
-    // The first row starts where they most likely are. The others start where the last one ended.
-    const pans = route(across, row === low ? middle : here, here);
-    views.push(...pans.map((pan) => ({ pan, tilt: row })));
-    here = pans.at(-1)!;
-  }
+  const rows: number[] = [];
+  const low = Math.max(TILT_LIMIT.low, LOWEST + PICTURE_TILT / 2 / magnification);
+  for (let row = low; row <= TILT_LIMIT.high; row += TILT_STEP / magnification) rows.push(row);
+  const front = across.filter((pan) => Math.abs(pan - middle) <= FRONT);
+  const aside = across.filter((pan) => !front.includes(pan));
+  let here = known ?? { pan: middle, tilt: 0 };
+  // In front of them it looks up and down first. Around the room, sitting people come first.
+  const views = [
+    front.flatMap((pan) => rows.map((tilt) => ({ pan, tilt }))),
+    ...rows
+      .toSorted((a, b) => Math.abs(a) - Math.abs(b))
+      .map((tilt) => aside.map((pan) => ({ pan, tilt }))),
+  ].flatMap((part) => {
+    const order = route(part, middle, here);
+    here = order.at(-1) ?? here;
+    return order;
+  });
   // The view at the start has had its time already, and so has the last known place.
-  return views.filter((view, i) => !same(view, start) && !(known && i > 0 && same(view, known)));
+  const rest = views.filter((view) => !same(view, start) && !(known && same(view, known)));
+  return known && !same(known, start) ? [known, ...rest] : rest;
 }
 
 /** Where they were going, where they sat, and both sides of that. */
@@ -288,7 +303,11 @@ export function createOwnerSearch(input: {
     goal = reach(goal);
     command[axis] = angle;
     rate[axis] = 0;
-    views = distinct(views.map(reach), [goal, ...visited]);
+    // A view that cannot go up as far as planned shows little more than the one below it.
+    const between = TILT_STEP / 2 / magnification;
+    const alike = (a: HeadAngles, b: HeadAngles) =>
+      Math.abs(a.pan - b.pan) < 5 && Math.abs(a.tilt - b.tilt) < between;
+    views = distinct(views.map(reach), [goal, ...visited], alike);
   }
 
   /** Since when both motors have been still where they were sent. */
@@ -321,7 +340,14 @@ export function createOwnerSearch(input: {
     },
     /** One picture was checked. `faces` says how many there were, whoever they are. */
     look(capturedAtMs: number, faces: number, cut?: OwnerFaceBox) {
-      if (home || restingAt === undefined || capturedAtMs < restingAt) return;
+      if (home) return;
+      if (restingAt === undefined || capturedAtMs < restingAt) {
+        // It may be out of the picture where the head comes to rest, so it gets the next look.
+        const whole = cut && towards(headAt(capturedAtMs), cut);
+        if (whole && ![start, goal, ...visited, ...views].some((view) => shows(view, whole)))
+          views.unshift(whole);
+        return;
+      }
       if (faces) faceSeen = true;
       else empty++;
       const spent = capturedAtMs - restingAt;

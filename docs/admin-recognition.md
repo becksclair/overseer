@@ -171,18 +171,20 @@ The camera looks around for its owner when nobody matched for 2 s after it came 
 face in view. That happens once per call, not again when the camera restarts, and once more each time
 the owner presses Follow. The limits are in `owner-search.ts`.
 
-- It first turns to where the owner was last found, then goes outwards at sitting height and once more
-  25° higher for somebody who stands close. It keeps to ±145° sideways and -10° to 35° up, at most
+- It first turns to where the owner was last found. Without such a place it starts straight ahead. There
+  and up to 45° to each side it looks up and down before it goes on. Then it goes around the room, at
+  sitting height first and 25° higher after that. It keeps to ±145° sideways and -10° to 35° up, at most
   60° a second. About 20° right behind the camera stay out of sight.
 - It judges only pictures taken after the motors came to rest. An empty view gets about 0.3 s, a face
   1.5 s. It turns towards a face that has not matched only when the top or bottom of the picture cuts
-  that face off, because half a face hardly ever matches. It then looks at it once as a whole.
+  that face off, because half a face hardly ever matches. It then looks at it once as a whole, also
+  when it saw the face only while it was turning.
 - A match while the head is turning does not count, but the head turns back to look there properly.
 - Two separate matches end the search, both good enough to give someone the mark. Following then goes
   on with the same lease.
-- One round takes 30 to 45 s in an empty room, and 60 s at most when other people are in view. The
+- One round takes 35 to 50 s in an empty room, and 60 s at most when other people are in view. The
   camera then returns to where it was, and to Tracking if that was on. A match still starts following
-  after that. At 2x zoom the time runs out before the higher row is finished.
+  after that. At 1.5x zoom and more the time runs out before the round is finished.
 - Something in the way can stop the head, like a cable. The search then looks around from that place, leaves
   out the views behind it and goes on. Following does the same and keeps to the side it can reach.
 - Everything that ends following ends a search too, wherever the camera points. A hand that takes the

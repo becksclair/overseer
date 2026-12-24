@@ -481,7 +481,7 @@ async function searching(set = fixture()) {
   expect(set.states).toEqual(["ready", "searching"]);
   expect(set.follow.searching(CAMERA)).toBe(true);
   expect(set.orders()).toEqual(["begin"]);
-  expect(Math.abs(set.app.pan)).toBeGreaterThan(5);
+  expect(Math.max(Math.abs(set.app.pan), Math.abs(set.app.tilt))).toBeGreaterThan(5);
   return set;
 }
 
@@ -573,7 +573,7 @@ describe("looking for the owner at the start of a call", () => {
     });
     const owner = sitting(f, 112);
     f.open();
-    await f.pass(12_000, owner.see, owner.faces);
+    await f.pass(20_000, owner.see, owner.faces);
     expect(f.states.at(-1)).toBe("following");
     await f.pass(2_000, f.at(0.2));
     expect(f.states.at(-1)).toBe("following");
