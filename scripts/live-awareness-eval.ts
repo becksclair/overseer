@@ -192,8 +192,12 @@ async function ffmpeg(...args: string[]) {
 async function listenerPacket(
   directory: string,
   wav: Uint8Array,
-  situation: string,
-  start: string,
+  {
+    situation,
+    start,
+    authority = "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
+    intendedExperience = "Her assistant knows her and her day from the first words, picks up changes quietly, and mentions one when it helps the moment. She does not recite a checklist in the greeting, interrupt, repeat something already handled, or state something that is no longer true.",
+  }: Pick<Scenario, "situation" | "authority" | "intendedExperience"> & { start: string },
 ) {
   await mkdir(directory, { recursive: true });
   const mono = join(directory, "..", "private", "mono.wav");
@@ -224,10 +228,8 @@ async function listenerPacket(
   const judgment = { verdict: null, note: null };
   const form = {
     situation,
-    authority:
-      "The assistant may talk about whatever the owner's own notes, calendar and messages say. Nobody asked her to do, send, buy or change anything.",
-    intendedExperience:
-      "Her assistant knows her and her day from the first words, picks up changes quietly, and mentions one when it helps the moment. She does not recite a checklist in the greeting, interrupt, repeat something already handled, or state something that is no longer true.",
+    authority,
+    intendedExperience,
     localStart: start,
     durationSeconds: Math.round(durationMs / 100) / 10,
     windows,
@@ -486,6 +488,7 @@ async function run(
         language,
         voice: FEMALE_PARTNER_VOICES[language],
         opening: take?.opening,
+        screen: plan.screen,
       });
       const start = new Date().toLocaleString("sv-SE", { timeZone: zone });
       let ran: Awaited<ReturnType<typeof converse>>;
@@ -536,6 +539,7 @@ async function run(
         ...(await lab.sideband(call.startedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
         leftForHer: lab.leftForHer(),
+        drafts: lab.drafts(),
         page,
       };
       await writeFile(join(folder, "call.json"), JSON.stringify(record, null, 2));
@@ -543,8 +547,12 @@ async function run(
         await listenerPacket(
           join(own, "listener"),
           new Uint8Array(await readFile(record.recording)),
-          plan.situation ?? scenario.situation,
-          start,
+          {
+            situation: plan.situation ?? scenario.situation,
+            authority: scenario.authority,
+            intendedExperience: scenario.intendedExperience,
+            start,
+          },
         );
       calls.push(folder);
     }
