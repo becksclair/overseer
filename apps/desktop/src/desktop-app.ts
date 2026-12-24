@@ -410,15 +410,29 @@ const analysisMode = createAnalysisModeController(
     onInspectToggle() {
       analysisCompanion.toggleExpanded();
     },
+    onStartCall() {
+      closePanel();
+      const blocker = startButton.disabled
+        ? "This conversation is being deleted. Choose another or start a new one."
+        : running && callLifetime.signal.aborted
+          ? "The last call is still ending. Try Analysis again in a moment."
+          : undefined;
+      if (blocker) {
+        showError(new Error(blocker));
+        return false;
+      }
+      if (!running) startButton.click();
+      return true;
+    },
     async onEnter() {
       if (!identity) throw new Error("No active voice session.");
       const { sessionId, connectionEpoch } = identity;
-      const result = await window.overseer.setAnalysisMode({
-        sessionId,
-        connectionEpoch,
-        active: true,
-      });
       try {
+        const result = await window.overseer.setAnalysisMode({
+          sessionId,
+          connectionEpoch,
+          active: true,
+        });
         if (!result.available) throw new Error(result.reason);
         requireAnalysisState(result.body, true);
       } catch (error) {
@@ -4443,6 +4457,7 @@ async function stopSession() {
   activeSwapGeneration = 0;
   swappingOutgoingEvents = undefined;
   pendingDesktopOutcomeCommentary.length = 0;
+  analysisMode.dropPendingEntry();
   analysisMode.setCallRunning(false);
   analysisCompanion.clear({ resetConnection: true });
   syncDesktopOrb(false);
@@ -4518,7 +4533,10 @@ function showError(error: unknown) {
 
 function queueSessionStop(call = callGeneration, endedEvent?: Record<string, unknown>) {
   // Interrupt capture now; serialized teardown can otherwise sit behind activation.
-  if (running && call === callGeneration) callLifetime.abort();
+  if (running && call === callGeneration) {
+    callLifetime.abort();
+    analysisMode.dropPendingEntry();
+  }
   lifecycleTask = lifecycleTask
     .then(async () => {
       if (!running || call !== callGeneration) return;

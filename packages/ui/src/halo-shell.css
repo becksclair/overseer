@@ -141,6 +141,24 @@
   opacity: 0.72;
   cursor: default;
 }
+/* The ring reads as working even when it holds still. */
+.halo-header .analysis-mode-toggle[aria-busy]:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+.halo-header .analysis-mode-toggle[aria-busy] .analysis-mode-toggle__icon {
+  display: none;
+}
+.halo-header .analysis-mode-toggle[aria-busy]::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 21px;
+  height: 21px;
+  border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+}
 .halo-header .analysis-mode-toggle[aria-pressed="true"] {
   color: #54e4e6;
   background: #050a0d;
@@ -151,7 +169,7 @@
 :root:not([data-shell="wide"]) {
   #halo-navigation > :not(.halo-brand),
   .halo-header .appearance-toggle,
-  .halo-header .analysis-mode-toggle:disabled:not([aria-busy]),
+  .halo-header .analysis-mode-toggle[data-idle],
   .analysis-mode-toggle__text,
   .halo-status[data-healthy="true"] {
     display: none;
@@ -820,6 +838,14 @@
   }
   .halo-header button {
     transition: color 175ms ease;
+  }
+  .halo-header .analysis-mode-toggle[aria-busy]::before {
+    animation: analysis-working 900ms linear infinite;
+  }
+  @keyframes analysis-working {
+    to {
+      transform: rotate(1turn);
+    }
   }
   .appearance-toggle svg {
     animation: appearance-in 175ms cubic-bezier(0.2, 0.8, 0.23, 1);

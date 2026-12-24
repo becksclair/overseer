@@ -9,6 +9,7 @@ import {
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
 } from "../packages/protocol/src/index.ts";
+import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -165,6 +166,7 @@ try {
     return files ? route.fulfill({ path: join(files, url.pathname) }) : route.abort();
   });
   await page.addInitScript(installBridge, responses);
+  await page.addInitScript(installCalls, responses.getSessionCatalogPage.sessions[0]);
   await page.goto("https://mobile.invalid/index.html");
   const shot = (name) =>
     page.screenshot({ path: join(output, engine.name() + "-" + name + ".png") });
@@ -198,7 +200,7 @@ try {
   assert.equal(await background(".page-header"), "rgb(18, 17, 26)");
   assert.equal(await background("#voice-toggle"), "rgb(246, 182, 210)");
   const ipadHeader = await headerControls(page);
-  assert(await button("Analysis").isDisabled());
+  assert(ipadHeader.includes("Analysis"), "Analysis can start a call");
   assert(await page.locator("#call-meter").isHidden());
   assert((await box("#task-form textarea")).x > field.width);
   assert((await box("#resume-last-thread")).x > field.width);
@@ -302,6 +304,9 @@ try {
   await page.waitForFunction(
     () => !document.getAnimations().some((a) => a.id === "workspace-motion"),
   );
+  await page.setViewportSize({ width: 1194, height: 834 });
+  await proveAnalysisStart(page, { shot });
+  await page.reload();
   await page.setViewportSize({ width: 393, height: 852 });
   await page.waitForFunction(() => document.documentElement.dataset.shell === "phone");
   assert.equal(await page.locator("#conversation-panel").getAttribute("data-mode"), "sheet");
