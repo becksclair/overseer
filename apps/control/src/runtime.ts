@@ -3883,7 +3883,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>>;
     try {
       attachments = await service.attachments.resolve(claimed.commandId);
-    } catch {
+    } catch (error) {
+      options.onError?.(error);
       result = {
         kind: "rejected",
         commandId: claimed.commandId,

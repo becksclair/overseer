@@ -1427,6 +1427,16 @@ export class Ledger {
           PRAGMA user_version = 79;
         `);
       });
+    if (version < 80)
+      this.transaction(() => {
+        // Its trigger also sees the rows a deleted session takes with it.
+        this.database.exec(`
+          CREATE TABLE IF NOT EXISTS removed_attachments (id TEXT PRIMARY KEY) STRICT;
+          CREATE TRIGGER IF NOT EXISTS attachment_removed AFTER DELETE ON attachments
+            BEGIN INSERT OR IGNORE INTO removed_attachments (id) VALUES (OLD.id); END;
+          PRAGMA user_version = 80;
+        `);
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -4492,12 +4502,8 @@ export class Ledger {
     return committed;
   }
 
-  /**
-   * Records a ready upload. `publish` runs inside the same IMMEDIATE transaction after the row is
-   * written, so a sweep that lists the published file waits on this write and then sees the row.
-   * It must finish synchronously: an async callback would publish after the commit.
-   */
-  registerAttachment(record: AttachmentRecord, publish?: () => undefined): void {
+  /** Records a ready upload. */
+  registerAttachment(record: AttachmentRecord): void {
     this.transaction(() => {
       this.assertSessionNotFrozenInside(record.sessionId);
       const session = this.session(record.sessionId);
@@ -4530,7 +4536,6 @@ export class Ledger {
           record.sha256,
           record.createdAt,
         );
-      publish?.();
     });
   }
 
@@ -4573,17 +4578,22 @@ export class Ledger {
       .map((row) => this.mapAttachment(row));
   }
 
-  expireAttachmentRecords(now = Date.now()): AttachmentRecord[] {
-    return this.transaction(() => {
-      const rows = this.database
-        .query<AttachmentRow, [number]>(`
-          SELECT * FROM attachments WHERE bound_command_id IS NULL AND created_at < ?
-        `)
-        .all(now - 60 * 60 * 1_000);
-      for (const row of rows)
-        this.database.query("DELETE FROM attachments WHERE id = ?").run(row.id);
-      return rows.map((row) => this.mapAttachment(row));
-    });
+  expireAttachmentRecords(now = Date.now()): void {
+    this.database
+      .query("DELETE FROM attachments WHERE bound_command_id IS NULL AND created_at < ?")
+      .run(now - 60 * 60 * 1_000);
+  }
+
+  /** Files of rows this ledger has deleted, until `forgetRemovedAttachment` confirms each is gone. */
+  removedAttachmentIds(): string[] {
+    return this.database
+      .query<{ id: string }, []>("SELECT id FROM removed_attachments")
+      .all()
+      .map(({ id }) => id);
+  }
+
+  forgetRemovedAttachment(id: string): void {
+    this.database.query("DELETE FROM removed_attachments WHERE id = ?").run(id);
   }
 
   attachmentIds(): string[] {
