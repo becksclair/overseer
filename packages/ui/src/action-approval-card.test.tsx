@@ -1,4 +1,4 @@
-import type { ActionApproval, CodingApproval } from "@overseer/protocol";
+import type { ActionApproval, CodingApproval, OutgoingMessage } from "@overseer/protocol";
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ActionApprovalCard } from "./action-approval-card.tsx";
@@ -191,4 +191,70 @@ test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
   expect(html).toContain("<code>delete_playlist</code>");
   expect(html).toContain(">Deny</button>");
   expect(html).toContain(">Allow once</button>");
+});
+
+const emailApproval = (message: Partial<OutgoingMessage> = {}): ActionApproval => ({
+  state: "pending",
+  taskId: "task-plugin-2",
+  approvalId: "daemon:plugin:22222222-2222-4222-8222-222222222222",
+  expiresAt: Date.now() + 60_000,
+  tool: "plugin_mcp_call",
+  args: {
+    plugin: "fastmail-mcp",
+    server: "fastmail",
+    mcpTool: "send_draft",
+    summary: '{"draftId":"D-1"}',
+    destructive: true,
+    message: {
+      from: [{ name: "Robin", email: "robin@example.com" }],
+      replyTo: [],
+      to: [{ name: "Mara", email: "mara@example.com" }, { email: "theo@example.com" }],
+      cc: [{ email: "cc@example.com" }],
+      bcc: [{ email: "quiet@example.com" }],
+      subject: "Thursday",
+      text: "Hi Mara,\n\n<b>Thursday</b> works.",
+      attachments: [{ name: "plan.pdf", size: 1_234_000 }],
+      hiddenCharacters: false,
+      mayAlreadyBeSent: false,
+      ...message,
+    },
+  },
+  reason: "Synthetic",
+});
+
+test("shows an email exactly as it will be sent", () => {
+  const html = render(emailApproval({ text: `Start${"\nline".repeat(5_000)}\nEnd` }));
+  for (const part of [
+    "Send this email?",
+    "Robin",
+    "&lt;mara@example.com&gt;",
+    "theo@example.com",
+    "cc@example.com",
+    "quiet@example.com",
+    "Thursday",
+    "plan.pdf",
+    "1.2 MB",
+    "\nEnd",
+    ">Send</button>",
+    "t send</button>",
+  ])
+    expect(html).toContain(part);
+  expect(html).not.toContain("send_draft");
+  expect(html).not.toContain("Replies go to");
+  expect(render(emailApproval())).toContain("&lt;b&gt;Thursday&lt;/b&gt; works.");
+});
+
+test("points out what an email's text alone would not show", () => {
+  const html = render(
+    emailApproval({
+      plainText: "Friday works.",
+      hiddenCharacters: true,
+      mayAlreadyBeSent: true,
+      replyTo: [{ email: "elsewhere@example.com" }],
+    }),
+  );
+  expect(html).toContain("Friday works.");
+  expect(html).toContain("invisible characters");
+  expect(html).toContain("could arrive twice");
+  expect(html).toContain("elsewhere@example.com");
 });

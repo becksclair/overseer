@@ -332,6 +332,8 @@ export type OperatorToolBinding = {
     call: {
       toolCallId: string;
       signal?: AbortSignal;
+      /** Whether the owner has added something to the request that the model has not been given yet. */
+      readonly ownerAdded?: () => boolean;
       /** Stable host-generated Google Calendar event ID for replayable phone errands. */
       readonly calendarEventId?: string;
       /** Host-side evidence check repeated at the calendar HTTP boundary. */

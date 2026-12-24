@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { approvalText, approvalLine } from "./approval-text.ts";
+import { approvalText, approvalLine, quotedText } from "./approval-text.ts";
 
 export function isDaemonApprovalId(id: string): boolean {
   return id.startsWith("daemon:");
@@ -83,6 +83,28 @@ const pluginApprovalId = z
     message: "Plugin approval ID must end with a UUID",
   });
 
+const messageAddress = z.strictObject({ name: quotedText.optional(), email: quotedText });
+
+/** The exact message an approved send delivers. Nothing in it may be shortened: a longer one is refused. */
+export const outgoingMessageSchema = z.strictObject({
+  from: z.array(messageAddress),
+  replyTo: z.array(messageAddress),
+  to: z.array(messageAddress),
+  cc: z.array(messageAddress),
+  bcc: z.array(messageAddress),
+  subject: quotedText,
+  text: quotedText,
+  /** The plain-text version, when it says something other than `text`. */
+  plainText: quotedText.optional(),
+  attachments: z.array(
+    z.strictObject({ name: quotedText, size: z.number().nonnegative().optional() }),
+  ),
+  /** Characters a reader cannot see were left out of what is shown. */
+  hiddenCharacters: z.boolean(),
+  /** An earlier attempt to send it may have gone through. */
+  mayAlreadyBeSent: z.boolean(),
+});
+
 export const pluginMcpApprovalSchema = z.strictObject({
   state: z.literal("pending"),
   taskId: z.string().min(1),
@@ -96,6 +118,8 @@ export const pluginMcpApprovalSchema = z.strictObject({
     mcpTool: approvalLine,
     summary: approvalText.max(2_000),
     destructive: z.boolean(),
+    /** Only sent to a client that says it can show it (`messageApprovalCards`). */
+    message: outgoingMessageSchema.optional(),
   }),
 });
 
@@ -110,5 +134,6 @@ export const actionApprovalControlMessageSchema = z.strictObject({
 
 export type CodingApproval = z.infer<typeof codingApproval>;
 export type PluginMcpApproval = z.infer<typeof pluginMcpApprovalSchema>;
+export type OutgoingMessage = z.infer<typeof outgoingMessageSchema>;
 export type ActionApproval = z.infer<typeof actionApproval>;
 export type ActionApprovalControlMessage = z.infer<typeof actionApprovalControlMessageSchema>;

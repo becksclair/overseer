@@ -342,6 +342,8 @@ type LiveSubagent = {
   operator: OperatorContract;
   pluginRuntime?: PluginSubagentRuntime;
   currentAuthorize?: PortableMcpCallAuthorization;
+  /** Its calls that are waiting for the owner to answer an approval card. */
+  awaitingApproval: number;
   activeRun?: Promise<void>;
   activeAbort?: AbortController;
   /** Its results go through `report_result`. */
@@ -428,6 +430,25 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
       : { summary: record.summary }),
     ...(record.lastError && { error: record.lastError }),
     updatedAt: record.updatedAt,
+  };
+}
+
+/** Passes a worker's calls to the turn it works for, and counts the ones waiting for the owner. */
+function authorizeWorker(
+  live: () => LiveSubagent | undefined,
+  spawnedWith: PortableMcpCallAuthorization | undefined,
+): PortableMcpCallAuthorization {
+  return async (invocation) => {
+    const worker = live();
+    const delegate = worker?.currentAuthorize ?? spawnedWith;
+    if (!delegate) return invocation.decision === "allow";
+    if (!worker || invocation.decision === "allow") return delegate(invocation);
+    worker.awaitingApproval += 1;
+    try {
+      return await delegate(invocation);
+    } finally {
+      worker.awaitingApproval -= 1;
+    }
   };
 }
 
@@ -584,7 +605,10 @@ export class BrainSubagentCoordinator {
     }
     const result = this.results.get(record);
     if (result && !unheard) this.#feed.told(result);
-    return summarizeAgent(record, result);
+    return {
+      ...summarizeAgent(record, result),
+      ...(this.#live.get(record.agentId)?.awaitingApproval && { awaitingOwnerApproval: true }),
+    };
   }
 
   #notifyChanged(voiceSessionId: string): void {
@@ -883,12 +907,7 @@ export class BrainSubagentCoordinator {
     if (active.length === 0) return 0;
     await Promise.allSettled(
       active.map(async (entry) => {
-        await entry.operator
-          .dispatch({
-            kind: "abort",
-            commandId: `subagent-abort-${entry.agentId}-${this.#instanceId}-${++entry.commandSeq}`,
-          })
-          .catch(() => undefined);
+        await this.#abortTurn(entry);
         await entry.activeRun?.catch(() => undefined);
       }),
     );
@@ -1019,7 +1038,7 @@ export class BrainSubagentCoordinator {
       {
         name: WAIT_AGENT_TOOL_NAME,
         description:
-          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses.",
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses. One marked awaitingOwnerApproval has a card on the owner's screen: nothing it asks for has happened yet, and only the owner's answer there lets it.",
         inputSchema: waitAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -1189,6 +1208,7 @@ export class BrainSubagentCoordinator {
             params.authorizePluginCall,
             call.signal,
             sessionContext,
+            call.ownerAdded,
           );
         }
 
@@ -1211,6 +1231,7 @@ export class BrainSubagentCoordinator {
             params.authorizePluginCall,
             call.signal,
             sessionContext,
+            call.ownerAdded,
           );
         }
 
@@ -1223,6 +1244,7 @@ export class BrainSubagentCoordinator {
             parsed.data,
             call.signal,
             sessionContext,
+            call.ownerAdded,
           );
         }
 
@@ -1248,6 +1270,7 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    ownerAdded?: () => boolean,
   ) {
     const activeCount = [...this.#live.values()].filter(
       (entry) => entry.voiceSessionId === sessionId && !entry.closing,
@@ -1386,11 +1409,7 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: async (invocation) => {
-            const delegate = liveRef?.currentAuthorize ?? authorizePluginCall;
-            if (delegate) return delegate(invocation);
-            return invocation.decision === "allow";
-          },
+          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
         });
         if (isSpawnInvalidated()) {
           await pluginRuntime.close().catch(() => undefined);
@@ -1433,6 +1452,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        awaitingApproval: 0,
         files,
         turnLock: Promise.resolve(),
         closing: false,
@@ -1476,7 +1496,7 @@ export class BrainSubagentCoordinator {
       }
 
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal);
+      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
       const record = this.#options.store.get(agentId);
       if (!record)
         return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -1518,6 +1538,7 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    ownerAdded?: () => boolean,
   ) {
     const known = this.#options.store.get(input.target);
     const withheld = known?.voiceSessionId === sessionId && this.#withheld(known, sessionContext);
@@ -1589,13 +1610,9 @@ export class BrainSubagentCoordinator {
         }
         // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
         // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
-        await live.operator
-          .dispatch({
-            kind: "abort",
-            commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
-          })
-          .catch(() => undefined);
-        await live.activeRun.catch(() => undefined);
+        const run = live.activeRun;
+        await this.#abortTurn(live);
+        await run.catch(() => undefined);
       }
 
       if (
@@ -1640,7 +1657,7 @@ export class BrainSubagentCoordinator {
     }
 
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal);
+    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal, ownerAdded);
     const record = this.#options.store.get(live.agentId);
     if (!record)
       return { kind: "denied" as const, reason: "Subagent record is no longer present." };
@@ -1796,11 +1813,7 @@ export class BrainSubagentCoordinator {
           pool: this.#options.pool,
           cameraSource: this.#options.cameraSource,
           store: this.#options.store,
-          authorize: async (invocation) => {
-            const delegate = liveRef?.currentAuthorize ?? authorizePluginCall;
-            if (delegate) return delegate(invocation);
-            return invocation.decision === "allow";
-          },
+          authorize: authorizeWorker(() => liveRef, authorizePluginCall),
           initialLoadedSkills: record.loadedSkills,
           initialScratchpad: this.#options.store.getScratchpad(agentId),
         });
@@ -1838,6 +1851,7 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        awaitingApproval: 0,
         files,
         turnLock: Promise.resolve(),
         closing: false,
@@ -1873,6 +1887,7 @@ export class BrainSubagentCoordinator {
     input: z.infer<typeof waitAgentArgsSchema>,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
+    ownerAdded?: () => boolean,
   ) {
     const targets = [...new Set(input.targets)];
     const validIds: string[] = [];
@@ -1902,11 +1917,7 @@ export class BrainSubagentCoordinator {
       .filter((entry): entry is LiveSubagent => !!entry?.activeRun);
 
     if (running.length > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const deadline = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref?.();
-      });
+      const deadline = this.#waitLimit(running, timeoutMs, ownerAdded);
       const aborted = new Promise<void>((resolve) => {
         if (!parentSignal) return;
         if (parentSignal.aborted) return resolve();
@@ -1915,20 +1926,15 @@ export class BrainSubagentCoordinator {
       try {
         await Promise.race([
           Promise.allSettled(running.map((entry) => entry.activeRun!)),
-          deadline,
+          deadline.reached,
           aborted,
         ]);
       } finally {
-        clearTimeout(timer);
+        deadline.clear();
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
-          void entry.operator
-            .dispatch({
-              kind: "abort",
-              commandId: `subagent-abort-${entry.agentId}-${this.#instanceId}-${++entry.commandSeq}`,
-            })
-            .catch(() => undefined);
+          void this.#abortTurn(entry);
         }
       }
     }
@@ -2096,34 +2102,65 @@ export class BrainSubagentCoordinator {
     return run;
   }
 
+  /**
+   * How long to wait for workers. The time the owner takes over an approval card does not count,
+   * but if the owner adds to the request meanwhile, the wait ends so the Brain can act on it. The
+   * card stays up: what was added may not concern it.
+   */
+  #waitLimit(live: readonly LiveSubagent[], timeoutMs: number, ownerAdded = () => false) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    let left = timeoutMs;
+    let last = performance.now();
+    const timer = setInterval(
+      () => {
+        const now = performance.now();
+        const asking = live.some((entry) => entry.awaitingApproval > 0);
+        if (!asking) left -= now - last;
+        last = now;
+        if (left <= 0 || (asking && ownerAdded())) resolve();
+      },
+      Math.min(200, timeoutMs),
+    );
+    timer.unref?.();
+    return { reached: promise, clear: () => clearInterval(timer) };
+  }
+
+  /**
+   * Stops a worker's turn. A message the owner approved finishes sending first, because a worker
+   * stopped halfway could not say whether it went out.
+   */
+  async #abortTurn(live: LiveSubagent): Promise<void> {
+    const run = live.activeRun;
+    await live.pluginRuntime?.approvedSends();
+    if (live.activeRun !== run) return;
+    await live.operator
+      .dispatch({
+        kind: "abort",
+        commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
+      })
+      .catch(() => undefined);
+  }
+
   async #awaitRunWithSignal(
     live: LiveSubagent,
     runPromise: Promise<void>,
     timeoutMs: number,
     parentSignal: AbortSignal | undefined,
+    ownerAdded?: () => boolean,
   ): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), timeoutMs);
-      timer.unref?.();
-    });
+    const deadline = this.#waitLimit([live], timeoutMs, ownerAdded);
     const onParentAbort = () => {
       // Request operator abort without prematurely terminating the event reader so SQLite settles cleanly.
-      void live.operator
-        .dispatch({
-          kind: "abort",
-          commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
-        })
-        .catch(() => undefined);
+      void this.#abortTurn(live);
     };
     if (parentSignal) {
       if (parentSignal.aborted) onParentAbort();
       else parentSignal.addEventListener("abort", onParentAbort, { once: true });
     }
     try {
-      await Promise.race([runPromise, deadline]);
+      await Promise.race([runPromise, deadline.reached]);
     } finally {
-      clearTimeout(timer);
+      deadline.clear();
       parentSignal?.removeEventListener("abort", onParentAbort);
     }
   }
@@ -2134,12 +2171,7 @@ export class BrainSubagentCoordinator {
     const stopped = resumable && live.activeRun;
     live.closingPromise = (async () => {
       try {
-        await live.operator
-          .dispatch({
-            kind: "abort",
-            commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
-          })
-          .catch(() => undefined);
+        await this.#abortTurn(live);
         live.activeAbort?.abort();
         await live.activeRun?.catch(() => undefined);
         await live.pluginRuntime?.close().catch(() => undefined);

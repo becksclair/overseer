@@ -2040,6 +2040,23 @@ describe("brain tools", () => {
     expect(JSON.stringify(transcripts.commits)).not.toMatch(/tail-only|untrustedSources/u);
   });
 
+  test("a tool can tell that the owner added something until the model has been given it", async () => {
+    const { operator } = await setup();
+    const heard: boolean[] = [];
+    const tools = modelTools(async (_name, _args, call) => {
+      heard.push(call.ownerAdded!());
+      if (heard.length === 1) {
+        await operator.dispatch({ ...modelPrompt("steer", "call:other {}"), delivery: "steer" });
+        heard.push(call.ownerAdded!());
+      }
+      return { kind: "denied", reason: "Unavailable" };
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("start"), { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(heard).toEqual([false, true, false]);
+  });
+
   test.each([
     ["google-calendar", { title: "Private event" }, "Private event"],
     ["google-drive", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],

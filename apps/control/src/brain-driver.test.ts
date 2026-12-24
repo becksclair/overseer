@@ -1554,7 +1554,8 @@ describe("brain driver", () => {
         }
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
         expect(JSON.stringify(fixture.requests)).not.toContain("6011");
-        if (!sent) expect(JSON.stringify(fixture.requests)).not.toContain("4271");
+        // The count as a word: random IDs in the same requests may contain its digits.
+        if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b4271\b/);
         expect(invocations()).toBe(0);
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
