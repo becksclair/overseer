@@ -18,6 +18,8 @@ function simulate(options: {
   push?: number;
   /** A cable or a wall stops the head at this pan angle. */
   wall?: number;
+  /** The same for tilt. */
+  ceiling?: number;
   /** A person holds the head still from this second on. */
   heldFrom?: number;
   /** How old the reported angles are when they arrive. */
@@ -54,6 +56,7 @@ function simulate(options: {
       if (!held) head[axis] += Math.min(0.06, Math.max(-0.06, (due - head[axis]) / tau));
     }
     head.pan = Math.min(head.pan, options.wall ?? Infinity);
+    head.tilt = Math.min(head.tilt, options.ceiling ?? Infinity);
     pushedMs += Number(Math.abs(command.pan - head.pan) > 5 && head.pan === before.pan);
     heads.push({
       pan: head.pan + (now > began + 5_000 ? (options.push ?? 0) : 0),
@@ -246,6 +249,30 @@ describe("looking for the owner", () => {
   test("somebody behind the place that stops the head is found from there", () => {
     const people = [{ pan: 112, tilt: 0, owner: true }];
     expect(simulate({ wall: 97.3, people }).end).toBe("found");
+  });
+
+  test("a wall is noticed with late angles too", () => {
+    const start = { pan: 84.6, tilt: 10 };
+    const people = [{ pan: 0, tilt: 0, owner: true }];
+    const found = simulate({ start, wall: 97.3, readbackMs: 175, people });
+    expect(found.end).toBe("found");
+    expect(found.pushedMs).toBeLessThan(2_000);
+  });
+
+  test("a head that cannot look up does not go around twice", () => {
+    const round = simulate({ ceiling: 0 });
+    expect(round.end).toBe("over");
+    expect(round.seconds).toBeLessThan(simulate({}).seconds - 8);
+  });
+
+  test("a person who holds the camera on its way back ends it", () => {
+    for (const zoom of [1, 2.5]) {
+      const free = simulate({ start: { pan: -145, tilt: 0 }, zoom });
+      const heldFrom = free.seconds - 3;
+      const held = simulate({ start: { pan: -145, tilt: 0 }, zoom, heldFrom });
+      expect(held.end).toBe("unexpected");
+      expect(held.pushedMs).toBeLessThan(1_500);
+    }
   });
 
   test("a person who holds the camera still ends it", () => {

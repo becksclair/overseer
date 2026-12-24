@@ -3,40 +3,65 @@ const THERE_DEGREES = 2;
 const STILL_DEGREES = 1;
 /** A motor starts about 0.3 s after its order and then moves until it is there. */
 const STUCK_MS = 600;
-/** Reported angles older than this say nothing about now. */
-const FRESH_MS = 200;
 /** Further from the goal than this is no longer the motor settling. */
 export const OFF_DEGREES = 5;
 
-/**
- * Watches one axis for a head that stops on its way because a cable or a wall holds it up. That is
- * not a person who turns the camera: their hand takes it away from where it was sent.
- */
-export function createHeadStop(start: number) {
-  let seen: { at: number; angle: number; since: number; still: number } | undefined;
-  /** Where the head last was with its order, and when. */
-  let left = { at: -Infinity, angle: start };
+export interface HeadReach {
+  low: number;
+  high: number;
+}
 
-  /** The head is short of `command`, somewhere on the way there. */
-  const short = (command: number) => {
-    if (!seen || Math.abs(command - seen.angle) <= OFF_DEGREES) return false;
-    return Math.sign(command - seen.angle) * (seen.angle - left.angle) >= -THERE_DEGREES;
-  };
+/**
+ * Watches one axis for a head that stops on its way because a cable or a wall holds it up. A
+ * person's hand is something else: it takes the head back from where it already was, or holds it
+ * against both directions.
+ */
+export function createHeadStop(start: number, known?: HeadReach) {
+  /** How far the head can go to each side, as far as that is known. */
+  const reach = { low: -Infinity, high: Infinity, ...known };
+  let command = start;
+  let angle = start;
+  /** The angle the head has not left, and since when. */
+  let still = { at: -Infinity, angle: start };
+  let measuredAt = -Infinity;
+  /** The turn it is on: which way, since when, and the furthest it got. */
+  let turn = { side: 0, at: -Infinity, best: start };
+  let news: { angle: number; byHand: boolean } | undefined;
+
+  function update(now: number, before = angle) {
+    const side = Math.sign(command - angle);
+    if (Math.abs(command - angle) <= THERE_DEGREES) turn = { side, at: now, best: command };
+    else if (side !== turn.side)
+      turn = { side, at: now, best: side * Math.max(side * before, side * angle) };
+    else turn.best = side * Math.max(side * turn.best, side * angle);
+  }
+  /** The head is short of its goal and nobody took it back from where it was. */
+  const short = () =>
+    Math.abs(command - angle) > OFF_DEGREES && turn.side * (turn.best - angle) <= OFF_DEGREES;
 
   return {
-    measured(at: number, angle: number) {
-      if (seen && at <= seen.at) return;
-      const still = seen && Math.abs(angle - seen.still) < STILL_DEGREES;
-      seen = still ? { ...seen!, at, angle } : { at, angle, since: at, still: angle };
-    },
-    /** Where the head is held up and whether it got anywhere. Nothing while it moves or is there. */
-    stuck(now: number, command: number) {
-      if (!seen || Math.abs(command - seen.angle) <= THERE_DEGREES)
-        left = { at: now, angle: seen?.angle ?? left.angle };
-      if (!seen || now - seen.at > FRESH_MS || !short(command)) return undefined;
-      if (seen.at - Math.max(seen.since, left.at) < STUCK_MS) return undefined;
-      return { angle: seen.angle, moved: Math.abs(seen.angle - left.angle) > THERE_DEGREES };
-    },
+    reach,
     short,
+    sent(now: number, to: number) {
+      command = to;
+      update(now);
+    },
+    measured(at: number, to: number) {
+      if (at <= measuredAt) return;
+      measuredAt = at;
+      const before = angle;
+      angle = to;
+      if (Math.abs(angle - still.angle) >= STILL_DEGREES) still = { at, angle };
+      update(at, before);
+      if (!short() || at - Math.max(still.at, turn.at) < STUCK_MS) return;
+      reach[turn.side > 0 ? "high" : "low"] = angle;
+      news = { angle, byHand: reach.high - reach.low < OFF_DEGREES };
+    },
+    /** Where something newly held the head up. */
+    stuck() {
+      const found = news;
+      news = undefined;
+      return found;
+    },
   };
 }

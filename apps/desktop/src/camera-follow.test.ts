@@ -547,6 +547,26 @@ describe("looking for the owner at the start of a call", () => {
     expect(f.orders()).toEqual(["begin"]);
   });
 
+  test("following keeps to the side that the search found free", async () => {
+    const f = fixture();
+    let pan = 0;
+    let furthest = 0;
+    Object.defineProperty(f.app, "pan", {
+      get: () => pan,
+      set: (goal: number) => {
+        if (f.states.at(-1) === "following") furthest = Math.max(furthest, goal);
+        pan = Math.min(goal, 97.3);
+      },
+    });
+    const owner = sitting(f, 112);
+    f.open();
+    await f.pass(12_000, owner.see, owner.faces);
+    expect(f.states.at(-1)).toBe("following");
+    await f.pass(2_000, f.at(0.2));
+    expect(f.states.at(-1)).toBe("following");
+    expect(furthest).toBeLessThan(98);
+  });
+
   test("weak matches do not end it", async () => {
     const f = fixture();
     const owner = sitting(f, 80);

@@ -103,6 +103,7 @@ export function createOwnerSearch(input: {
     {};
   let goal = views.shift() ?? start;
   let home = goal === start;
+  const visited: HeadAngles[] = [];
   let steppedAt = began;
   /** The command has been at its goal since then. */
   let arrivedAt: number | undefined;
@@ -111,13 +112,11 @@ export function createOwnerSearch(input: {
   let faceSeen = false;
   let matchedAt: number | undefined;
   let done = false;
-  /** Whether something held the head up on this turn, and on the one before. */
-  let stuck = { now: false, before: false };
   let heldByHand = false;
 
   function next(to: HeadAngles | undefined) {
     home = !to;
-    stuck = { now: false, before: stuck.now };
+    visited.push(goal);
     goal = to ?? start;
     arrivedAt = restingAt = matchedAt = undefined;
     empty = 0;
@@ -137,7 +136,7 @@ export function createOwnerSearch(input: {
     rate[axis] = 0;
     views = views
       .map(reach)
-      .filter((view, i, all) => !same(view, goal) && !all.slice(0, i).some((v) => same(v, view)));
+      .filter((view, i, all) => ![goal, ...visited, ...all.slice(0, i)].some((v) => same(v, view)));
   }
 
   /** Since when both motors have been still where they were sent. */
@@ -196,13 +195,11 @@ export function createOwnerSearch(input: {
           command[axis] = goal[axis];
           rate[axis] = 0;
         }
-        const at = stops[axis].stuck(now, command[axis]);
+        const stuck = stops[axis].stuck();
         // The way back was free before, so there it is a person who holds the camera.
-        if (!at || home) continue;
-        // An obstacle leaves the other way free. A hand holds the head wherever it should go.
-        if (stuck.before && !at.moved) heldByHand = true;
-        stuck.now = true;
-        stopAt(axis, at.angle);
+        if (stuck && (home || stuck.byHand)) heldByHand = true;
+        else if (stuck) stopAt(axis, stuck.angle);
+        stops[axis].sent(now, command[axis]);
       }
       if (command.pan === goal.pan && command.tilt === goal.tilt) arrivedAt ??= now;
       restingAt ??= rest(now);
@@ -218,11 +215,13 @@ export function createOwnerSearch(input: {
         return (
           seen !== undefined &&
           now - seen.at < 200 &&
-          (home || !stops[axis].short(command[axis])) &&
+          !stops[axis].short() &&
           Math.abs(seen.angle - command[axis]) > OFF_DEGREES
         );
       });
     },
+    /** What the round learned about how far the head can go. */
+    reach: { pan: stops.pan.reach, tilt: stops.tilt.reach },
     /** The round is over and the head is back, or its time is up. */
     done: () => done,
   };

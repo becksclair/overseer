@@ -17,6 +17,8 @@ function simulate(options: {
   push?: (seconds: number) => number;
   /** A cable or a wall stops the head at this pan angle. */
   wall?: number;
+  /** While this gives an angle, a hand has the head there. */
+  hand?: (seconds: number, pan: number) => number | undefined;
   /** Every look arrives again a moment later, like a track that is verified after it was drawn. */
   repeatMs?: number;
   neverBack?: boolean;
@@ -44,11 +46,13 @@ function simulate(options: {
     const time = (at - began) / 1000;
     const target = sent.findLast((command) => command.at <= at - delay)!;
     const push = options.push?.(time) ?? 0;
+    const panBefore = head.pan;
     for (const axis of ["pan", "tilt"] as const) {
       const change = ((target[axis] - head[axis]) * 1) / tau;
       head[axis] += Math.min(0.06, Math.max(-0.06, change));
     }
     head.pan = Math.min(head.pan, options.wall ?? Infinity);
+    head.pan = options.hand?.(time, panBefore) ?? head.pan;
     const real = { pan: head.pan + push, tilt: head.tilt };
     history.push({ at, ...real });
     const where = person(time);
@@ -492,5 +496,43 @@ describe("following a person", () => {
     });
     expect(unexpectedAt).toBeGreaterThan(5.9);
     expect(unexpectedAt).toBeLessThan(6.5);
+  });
+
+  test("a hand that turns the head back before it has settled is not a wall", () => {
+    // 12 to 40 in half a second. The head is still a little short when the hand takes it.
+    for (const from of [2, 2.2, 2.5, 4]) {
+      const { unexpectedAt } = simulate({
+        person: (time) => ({ pan: between(12, 40, 1, 0.5)(time), tilt: -4 }),
+        seconds: 7,
+        visible: (time) => time < 1.7,
+        hand: (time, pan) => (time > from ? Math.max(10, pan - 0.06) : undefined),
+      });
+      expect(unexpectedAt).toBeGreaterThan(from);
+      expect(unexpectedAt).toBeLessThan(from + 1.6);
+    }
+  });
+
+  test("a hand that holds the head against both directions is a person", () => {
+    const { unexpectedAt } = simulate({
+      person: (time) => ({
+        pan: between(12, 26, 1, 1)(time) - between(0, 28, 4, 1)(time),
+        tilt: -4,
+      }),
+      seconds: 9,
+      hand: () => 12,
+    });
+    expect(unexpectedAt).toBeGreaterThan(4);
+    expect(unexpectedAt).toBeLessThan(6.5);
+  });
+
+  test("a hand counts too while the person is out of reach behind a wall", () => {
+    const { unexpectedAt } = simulate({
+      person: (time) => ({ pan: between(12, 50, 1, 2)(time), tilt: -4 }),
+      seconds: 10,
+      wall: 40,
+      hand: (time, pan) => (time > 6 ? Math.max(28, pan - 0.06) : undefined),
+    });
+    expect(unexpectedAt).toBeGreaterThan(6);
+    expect(unexpectedAt).toBeLessThan(7.5);
   });
 });

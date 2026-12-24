@@ -170,8 +170,8 @@ the owner presses Follow. The limits are in `owner-search.ts`.
   after that. At 2x zoom the time runs out before the higher row is finished.
 - A cable or a wall can stop the head on its way. The search then looks around from that place, leaves
   out the views behind it and goes on. Following does the same and keeps to the side it can reach.
-- Everything that ends following ends a search too, wherever the camera points. A hand that turns the
-  camera away from where it was sent, or holds it still for two turns, counts as manual control.
+- Everything that ends following ends a search too, wherever the camera points. A hand that takes the
+  head back from where it was, or holds it against both directions, counts as manual control.
 - It looks at each view once. Somebody who has their back turned in that second is missed until they
   press Follow. A face also needs about 43 pixels of width in the picture. Someone 4.5 m away has 23.
 

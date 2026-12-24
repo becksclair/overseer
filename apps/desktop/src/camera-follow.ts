@@ -428,8 +428,8 @@ export function createCameraFollow(ports: CameraFollowPorts) {
       if (sighting && !lease) settle(current);
       if (lease?.search) {
         if (!sighting || !lease.search.match(sighting.strongAtMs ?? 0)) return;
+        lease.control = createOwnerFollow(lease.aimed, lease.search.reach);
         lease.search = undefined;
-        lease.control = createOwnerFollow(lease.aimed);
         show(current, "following");
       }
       if (lease) {
