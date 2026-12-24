@@ -1430,7 +1430,10 @@ test("--with-brain flag parses cleanly and loadSelftestBrainEnv loads only allow
 
     const loaded = await loadSelftestBrainEnv({
       envPath,
-      currentEnv: { OVERSEER_BRAIN_MODEL: "explicit-override-model" },
+      currentEnv: {
+        OVERSEER_BRAIN_MODEL: "explicit-override-model",
+        OPENAI_API_KEY: "sk-another-project",
+      },
     });
     expect(loaded).toEqual({
       OPENAI_API_KEY: "sk-test-openai",

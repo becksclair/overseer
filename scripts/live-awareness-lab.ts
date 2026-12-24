@@ -28,6 +28,7 @@ import type { VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
+import type { RehearsalLine } from "./voice-rehearsal.ts";
 import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
@@ -208,8 +209,10 @@ export async function openLab(options: {
   personaId: string;
   zone: string;
   day: LabDay;
+  /** Both voices come from here instead of GPT-Live. Such a call has no recording. */
+  rehearsal?: RehearsalLine;
 }) {
-  const { root, evidence, personaId, zone, day } = options;
+  const { root, evidence, personaId, zone, day, rehearsal } = options;
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -270,7 +273,14 @@ export async function openLab(options: {
     closers.push(() => log.close());
     const tap = join(evidence, "appended.jsonl");
     const preload = join(import.meta.dir, "live-awareness-tap.ts");
-    const command = ["bun", "--no-env-file", "--preload", preload, "apps/control/src/main.ts"];
+    const command = [
+      "bun",
+      "--no-env-file",
+      "--preload",
+      preload,
+      ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
+      "apps/control/src/main.ts",
+    ];
     const daemon = Bun.spawn(command, {
       cwd: projectRoot,
       env: {
@@ -284,7 +294,9 @@ export async function openLab(options: {
         OVERSEER_CONTROL_TOKEN: token,
         OVERSEER_AWARENESS_TAP: tap,
         OVERSEER_DIAGNOSTICS: "1",
-        OVERSEER_RECORD_CALLS_DIR: evidence,
+        ...(rehearsal
+          ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
+          : { OVERSEER_RECORD_CALLS_DIR: evidence }),
         OVERSEER_AMBIENT_VAULT_ROOT: vault,
         OVERSEER_OBSIDIAN_VAULT_ROOT: vault,
         OVERSEER_EVENTS_ORIGIN: origin,
@@ -536,7 +548,7 @@ export async function openLab(options: {
             ? true
             : undefined,
         );
-        await startPartner(page, { ...caller, assistantName }, apiKey);
+        await startPartner(page, { ...caller, assistantName }, apiKey, rehearsal?.url("caller"));
 
         const evidenceNow = () => page.evaluate<DeviceCallEvidence>("window.deviceCall.evidence()");
         /** Reaches only the simulated caller. `commentary` also has her speak. */
@@ -561,8 +573,10 @@ export async function openLab(options: {
           pageErrors,
           evidence: evidenceNow,
           tellCaller,
-          muteCaller: (muted: boolean) =>
-            page.evaluate((value) => window.deviceCall!.muteCaller(value), muted),
+          async muteCaller(muted: boolean) {
+            if (rehearsal) rehearsal.callerMuted = muted;
+            await page.evaluate((value) => window.deviceCall!.muteCaller(value), muted);
+          },
           async hangUp() {
             shareCalendar = undefined;
             await page.evaluate("window.__partner?.close()");

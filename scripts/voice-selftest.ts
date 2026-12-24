@@ -126,6 +126,8 @@ import { ANALYSIS_V2_SCENES } from "./analysis-v2-scenes.ts";
 import { businessCallRecords } from "../apps/control/src/business-calls.ts";
 import { UsageStore } from "../apps/control/src/usage-store.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
+import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
+import { liveUsd, reserveCall, type CallLine, type Reservation } from "./voice-spend.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -262,6 +264,8 @@ export type VoiceSelftestOptions = {
   seedPlugins: string[];
   build: boolean;
   record: boolean;
+  /** On a rehearsal, text models find the words over a local line. There is no voice to record. */
+  line: CallLine;
   forkFrom?: string;
   speechEagerness: OpenAiSpeechEagerness | undefined;
   brainEffort: BrainEffort | undefined;
@@ -383,6 +387,11 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     says.some((line) => !line.trim())
   )
     throw new Error('Give --say "<what to say>" lines, or --converse <port>, or --partner <scene>');
+  const line = values.get("--line") ?? (process.env.OVERSEER_VOICE_LINE || "live");
+  if (line !== "rehearsal" && line !== "live")
+    throw new Error("--line and OVERSEER_VOICE_LINE take rehearsal or live");
+  if (line === "rehearsal" && (forkFrom || flags.has("--analysis-evidence")))
+    throw new Error("--fork-from and --analysis-evidence need --line live");
   // A NaN timeout would disable every deadline in `until` and hang the run.
   const numeric = (name: string, fallback: number) => {
     const value = Number(values.get(name) ?? fallback);
@@ -538,7 +547,8 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     seedPluginsFrom: values.get("--seed-plugins-from"),
     seedPlugins: seedPlugins.filter((name) => name.trim().length > 0),
     build: !flags.has("--no-build"),
-    record: !flags.has("--no-record"),
+    record: line === "live" && !flags.has("--no-record"),
+    line,
     forkFrom,
     speechEagerness,
     brainEffort,
@@ -730,11 +740,24 @@ function parseEnvFileLine(rawLine: string): { key: string; value: string } | und
   return { key, value };
 }
 
+/** About the longest a call should take, to reserve its cost before it is placed. */
+export function plannedCallSeconds(
+  selected: Pick<VoiceSelftestOptions, "partner" | "says" | "conversePort">,
+  guided = false,
+) {
+  const connecting = 30;
+  if (selected.partner) return connecting + selected.partner.seconds;
+  // Nobody knows beforehand how long a driven conversation takes.
+  if (guided || selected.conversePort !== undefined) return 600;
+  return connecting + 60 * selected.says.length;
+}
+
 /**
  * Loads only allowlisted Brain/Fireworks/OpenAI credentials from `~/.overseer/daemon.env` so
  * `--with-brain` enables Analysis Mode & Brain testing without leaking production database paths,
  * Hindsight endpoints, public origins, or tokens into the isolated selftest daemon.
- * Explicit values already present in `currentEnv` always take precedence.
+ * Explicit values already present in `currentEnv` take precedence, except the OpenAI key: an agent's
+ * shell can carry one that belongs to another project.
  */
 export async function loadSelftestBrainEnv(
   options: { envPath?: string; currentEnv?: NodeJS.ProcessEnv } = {},
@@ -755,7 +778,7 @@ export async function loadSelftestBrainEnv(
   for (const rawLine of content.split(/\r?\n/u)) {
     const parsed = parseEnvFileLine(rawLine);
     if (!parsed || !SELFTEST_BRAIN_ENV_ALLOWLIST.has(parsed.key)) continue;
-    const existing = currentEnv[parsed.key];
+    const existing = parsed.key === "OPENAI_API_KEY" ? undefined : currentEnv[parsed.key];
     if (typeof existing === "string" && existing.length > 0) continue;
     if (parsed.value.length > 0) loaded[parsed.key] = parsed.value;
   }
@@ -2172,10 +2195,12 @@ export async function startPartner(
   page: { evaluate<T>(expression: string): Promise<T> },
   partner: PartnerSessionInput,
   apiKey = process.env.OPENAI_API_KEY ?? "",
+  /** The caller's side of a rehearsal line, which takes the same request. */
+  origin = "https://api.openai.com",
 ) {
   const payload = partnerSessionPayload(partner);
   const sdp = await page.evaluate<string>(buildPartnerOfferExpression(partner.audio));
-  const response = await fetch("https://api.openai.com/v1/live/sessions", {
+  const response = await fetch(`${origin}/v1/live/sessions`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${apiKey}`,
@@ -2412,6 +2437,11 @@ export async function placeCall(
     : undefined;
   let page: Awaited<ReturnType<typeof attach>> | undefined;
   let failure: unknown;
+  const legs = selected.partner ? 2 : 1;
+  let reservation: Reservation | undefined;
+  let reader: ReturnType<typeof createReader> | undefined;
+  let rehearsal: RehearsalLine | undefined;
+  let dialedAt: number | undefined;
   const stopChildren = async () => {
     for (const child of children.toReversed()) {
       child.kill("SIGTERM");
@@ -2430,6 +2460,15 @@ export async function placeCall(
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
   try {
     await mkdir(evidence, { recursive: true });
+    const planned = plannedCallSeconds(selected, Boolean(guide));
+    reservation = reserveCall({
+      line: selected.line,
+      usd: selected.line === "live" ? liveUsd(legs, planned) : rehearsalUsd(planned),
+    });
+    if (selected.line === "rehearsal") {
+      reader = createReader(mergedEnv.OPENAI_API_KEY ?? "");
+      rehearsal = await RehearsalLine.open(reader.read);
+    }
     if (callbackPhone) seedCallback(database, callbackPhone);
     // Seed the isolated encrypted passphrase store directly on disk (0600 AES-256-GCM) so the
     // plaintext passphrase NEVER passes through env vars, HTTP logs, daemon.log, report.json, or stdout.
@@ -2479,11 +2518,15 @@ export async function placeCall(
     const daemonPath = join(evidence, "daemon.log");
     const daemonLog = Bun.file(daemonPath);
     await using daemonOutput = await open(daemonPath, "w", 0o600);
+    const preload = rehearsal
+      ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")]
+      : [];
     children.push(
-      Bun.spawn(["bun", "--no-env-file", "run", "apps/control/src/main.ts"], {
+      Bun.spawn(["bun", "--no-env-file", ...preload, "apps/control/src/main.ts"], {
         cwd: projectRoot,
         env: {
           ...mergedEnv,
+          ...(rehearsal && { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }),
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
@@ -2756,7 +2799,9 @@ export async function placeCall(
       ),
     );
     page = await attach(debugPort);
-    const snapshot = () => page!.evaluate<Snapshot>(SNAPSHOT);
+    // Every wait polls this, so a rehearsal line that can no longer answer ends the call at once.
+    const snapshot = () =>
+      Promise.race([page!.evaluate<Snapshot>(SNAPSHOT), ...(rehearsal ? [rehearsal.failure] : [])]);
     /** Wait until the call has been idle (listening, no work) for the quiet period. */
     const settle = async (
       minimumEntries: number,
@@ -2851,6 +2896,7 @@ export async function placeCall(
             sessionId: message.sessionId, epoch: message.connectionEpoch, provider: message.provider,
           };
       })`);
+    dialedAt = Date.now();
     await page.evaluate(`(() => {
       window.__selftestErrors = [];
       window.addEventListener("error", (event) => window.__selftestErrors.push(String(event.error ?? event.message)));
@@ -2878,6 +2924,7 @@ export async function placeCall(
           audio: partnerConfig.audio,
         },
         mergedEnv.OPENAI_API_KEY ?? "",
+        rehearsal?.url("caller"),
       );
       console.log(`The partner (${partnerConfig.voice}) joined the call`);
       // If the assistant finished a very brief greeting ("Hiii.") before the partner WebRTC leg
@@ -2912,6 +2959,11 @@ export async function placeCall(
     const speak = async (text: string, index: number) => {
       if (await page!.evaluate<boolean>(FAREWELL_ENDED))
         throw new Error("Call ended before the remaining scripted turns");
+      if (rehearsal) {
+        const startedAt = Date.now();
+        await rehearsal.callerSays(text);
+        return startedAt;
+      }
       const clip = await synthesize(text, join(scratch, `say-${index}.wav`), selected.voice);
       const startedAt = Date.now();
       await page!.evaluate(`(() => {
@@ -3011,7 +3063,10 @@ export async function placeCall(
             }
             const startedAt = Date.now();
             const text = (await request.text()).trim();
-            if ((path === "/say" || path === "/play") && text) {
+            if (rehearsal && path === "/play")
+              return new Response("A rehearsal carries words, not audio\n", { status: 400 });
+            if (rehearsal && path === "/say" && text) await rehearsal.callerSays(text);
+            else if ((path === "/say" || path === "/play") && text) {
               const clip =
                 path === "/say"
                   ? await synthesize(text, join(scratch, `say-${clips++}.wav`), selected.voice)
@@ -3244,6 +3299,10 @@ export async function placeCall(
       )
       .catch(() => undefined);
   }
+  const seconds = dialedAt ? (Date.now() - dialedAt) / 1_000 : 0;
+  const usd = reader ? reader.spent.usd : liveUsd(legs, seconds);
+  reservation?.settle({ usd, seconds });
+  report.voices = { line: selected.line, sessions: legs, seconds: Math.round(seconds), usd };
   if (selected.record && page) {
     // The daemon saves one stereo WAV per OpenAI Live session (her on the left, the assistant on
     // the right) a few seconds after each session closes; hot-swapped Analysis Mode calls produce
@@ -3416,6 +3475,7 @@ export async function placeCall(
       .catch(() => undefined);
     page?.close();
     await stopChildren();
+    await rehearsal?.close();
     stopGuard?.();
     if (!failure && selected.record && selected.sessionChannel !== "phone_call") {
       const checkpoint = await readSelftestCheckpoint(scratch, selected.forkFrom).catch(
@@ -3536,6 +3596,7 @@ export async function placeCall(
     );
   if (report.providerSessionId)
     console.log(`Provider session (${report.callMode}): ${report.providerSessionId}`);
+  console.log(`${selected.line}: ${Math.round(seconds)} s, $${usd.toFixed(3)} for the voices`);
   if (report.recording) console.log(`Recording: ${report.recording}`);
   if (report.recordingTight) console.log(`Without the pauses: ${report.recordingTight}`);
   console.log(`Evidence: ${evidence}`);

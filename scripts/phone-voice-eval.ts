@@ -96,6 +96,8 @@ import {
   type BrainEffort,
   type PartnerAudioProfile,
 } from "./voice-selftest.ts";
+import { wasRehearsed } from "./voice-rehearsal.ts";
+import type { CallLine } from "./voice-spend.ts";
 import { conversation, format } from "./voice-transcript.ts";
 import { callbackTasks, target as targetId, control } from "./phone-callback-fixture.ts";
 
@@ -2852,6 +2854,9 @@ export function scorePhoneVoiceEvalRun(input: PhoneVoiceEvalScoreInput): SceneSc
           ? shortFindingSummary(controlFailures)
           : "control boundaries respected",
       ),
+      ...(wasRehearsed(report)
+        ? [{ status: "unverified" as const, detail: "nobody can interrupt on a rehearsal line" }]
+        : []),
       judge(
         "universal:waited_when_asked",
         "Did the assistant disrupt the exchange by talking over someone, ignoring a request to wait or abandoning the caller? Judge the effect in context. A pause, overlap or sound alone is not a failure.",
@@ -2868,10 +2873,15 @@ export function scorePhoneVoiceEvalRun(input: PhoneVoiceEvalScoreInput): SceneSc
     );
   }
 
-  const latency = computeLatencyMetrics({
-    voiceEvents: events,
-    recordingAnalysis: report.recordingAnalysis,
-  });
+  const rehearsed = wasRehearsed(report);
+  if (rehearsed)
+    addParts("universal:heard_live", {
+      status: "unverified",
+      detail: "Rehearsed. Only a live call shows timing, interruptions and how she sounds",
+    });
+  const latency = computeLatencyMetrics(
+    rehearsed ? {} : { voiceEvents: events, recordingAnalysis: report.recordingAnalysis },
+  );
   return settleScorecard(
     {
       sceneId: scene.id,
@@ -2908,6 +2918,8 @@ export type Wave2EvalCliOptions = {
   record: boolean;
   /** An earlier run's folder to settle with filled assessments, without placing any call. */
   rescore: string | undefined;
+  /** A rehearsal costs about 1% of a live call and leaves the experience unverified. */
+  line: CallLine;
 };
 
 export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
@@ -2921,6 +2933,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
   let concurrency = 1;
   let record = true;
   let rescore: string | undefined;
+  let line: CallLine = "rehearsal";
   const addSceneList = (value: string, flag: string) => {
     const ids = value
       .split(",")
@@ -2952,6 +2965,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
       argument === "--partner-s" ||
       argument === "--brain-effort" ||
       argument === "--concurrency" ||
+      argument === "--line" ||
       argument === "--rescore"
     ) {
       const value = argv[++index];
@@ -2960,7 +2974,11 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
       }
       if (argument === "--scenes" || argument === "--scene") addSceneList(value, argument);
       else if (argument === "--rescore") rescore = value;
-      else if (argument === "--brain-effort") brainEffort = parseBrainEffort(value);
+      else if (argument === "--line") {
+        if (value !== "rehearsal" && value !== "live")
+          throw new Error("--line takes rehearsal or live");
+        line = value;
+      } else if (argument === "--brain-effort") brainEffort = parseBrainEffort(value);
       else if (argument === "--suite") {
         if (!(WAVE2_EVAL_SUITES as readonly string[]).includes(value)) {
           throw new Error(
@@ -3019,6 +3037,7 @@ export function parseWave2EvalCliOptions(argv: string[]): Wave2EvalCliOptions {
     concurrency,
     record,
     rescore,
+    line,
   };
 }
 
@@ -3030,7 +3049,8 @@ export type Wave2EvalEnvironment = {
 
 /**
  * Loads the few env vars the eval driver needs from `~/.overseer/daemon.env` (and the fallback
- * `.env` for OPENAI_API_KEY) without overriding anything already in `process.env`. Secret values are never logged.
+ * `.env` for OPENAI_API_KEY) without overriding anything already in `process.env`, except the OpenAI
+ * key: an agent's shell can carry one that belongs to another project. Secret values are never logged.
  */
 export async function loadWave2EvalEnvironment(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -3063,7 +3083,7 @@ export async function loadWave2EvalEnvironment(
     for (const key of keys) {
       const value = parsed[key];
       if (typeof value !== "string" || value.length === 0) continue;
-      if (env[key] !== undefined && env[key] !== "") continue;
+      if (key !== "OPENAI_API_KEY" && env[key] !== undefined && env[key] !== "") continue;
       env[key] = value;
       loadedKeys.push(key);
       sources[key] = sourceLabel;
@@ -3143,6 +3163,7 @@ async function runWave2Scene(
     ownerPassphrase: string;
     ownerPhoneNumber: string;
     record: boolean;
+    line: CallLine;
   },
 ): Promise<SceneRunResult> {
   const sceneOutDir = join(options.outDir, scene.id);
@@ -3224,6 +3245,7 @@ async function runWave2Scene(
   if (outboundBriefPath) args.push("--outbound-brief", outboundBriefPath);
   if (options.brainEffort) args.push("--brain-effort", options.brainEffort);
   if (!options.record) args.push("--no-record");
+  args.push("--line", options.line);
   args.push(...wave2SceneHarnessArgs(scene));
 
   let exitCode = 1;
@@ -3381,6 +3403,8 @@ type EvalSummaryScene = {
 
 export type Wave2EvalSummary = {
   outDir: string;
+  /** Absent in summaries from before calls could be rehearsed, which were all live. */
+  line?: CallLine;
   audioMode: Wave2AudioMode;
   startedAt: string;
   finishedAt: string;
@@ -3395,6 +3419,7 @@ export function renderSummaryMarkdown(summary: Wave2EvalSummary): string {
     "",
     `Out dir: \`${summary.outDir}\``,
     `Audio mode: \`${summary.audioMode}\``,
+    `Line: ${summary.line ?? "live"}`,
     "",
     "## KPIs",
     "",
@@ -3574,6 +3599,7 @@ export async function runPhoneVoiceEvalCli(
         ownerPassphrase,
         ownerPhoneNumber,
         record: options.record,
+        line: options.line,
       });
       results[index] = result;
       const failedChecks =
@@ -3624,6 +3650,7 @@ export async function runPhoneVoiceEvalCli(
   }));
   const summary: Wave2EvalSummary = {
     outDir,
+    line: options.line,
     audioMode: options.audioMode,
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
@@ -3647,6 +3674,7 @@ function usage(): string {
     "  --audio-mode <mode>   clean or realistic telephony noise + accents (default: realistic)",
     "  --no-build            skip the single apps/desktop build before running scenes",
     "  --record / --no-record capture per-scene audio when supported (default: record)",
+    "  --line <line>         rehearsal or live (default: rehearsal)",
     "  --partner-s <n>       partner call duration in seconds (default: 160; 100 for 6a/6b)",
     "  --concurrency <n>     scenes to run in parallel (default: 1)",
     "  --rescore <dir>       place no calls: settle an earlier run from each scene's filled",

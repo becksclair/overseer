@@ -11,6 +11,37 @@ Overseer: its own daemon port, ledger and control token, and its own Electron pr
 
 For Android, follow [the emulator voice runbook](../../../docs/testing/android-openai-voice.md#emulator-microphone-and-speaker-on-macos). `bun run android:voice:selftest` drives the installed debug APK through the T3 Device panel, injects speech at the virtual microphone, and records the guest speaker. Use its ledger and recording together to verify what the operator did and what the caller heard.
 
+## Rehearse, then go live
+
+Most of a voice test bill is GPT-Live minutes, and a call with a simulated caller pays for two
+sessions. Choose the line by what the call has to show:
+
+| Line        | What it is                                                                                                                                                               | What it settles                                                                                                          |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `rehearsal` | Text models find the words for both sides over a local WebRTC line. The daemon, Brain, tools and deliveries are the real ones. About 1% of the live price for the voices | What reached her, and what the system looked up, saved, agreed to and reported after a handover                          |
+| `live`      | GPT-Live on her side, and on the caller's when it is simulated                                                                                                           | How she sounds, timing, interruptions, mishearing, noise, and what GPT-Live itself chooses to say, disclose or hand over |
+
+1. Iterate in rehearsal until the facts hold. `voice:awareness`, `phone-price-eval.ts`,
+   `phone-voice-eval.ts` and `voice-web-eval.ts` rehearse unless given `--line live`. The other
+   harnesses that place a call through `voice-selftest.ts` take `OVERSEER_VOICE_LINE=rehearsal`,
+   except the camera ones: a text model sees no video.
+2. Then place the few live calls the change needs, and have them heard as described under
+   [GPT Live conversational evaluations](#gpt-live-conversational-evaluations). A rehearsal has no
+   recording and leaves the experience unverified.
+
+A change to timing, interruptions, the voice itself, or to when she delegates or discloses something
+needs a live call to prove it. Compare arms there one scenario at a time, and stop an arm once it has clearly lost.
+
+Every live call placed by those harnesses reserves its estimated cost against a daily limit shared by
+all worktrees on the machine. `voice-desktop-harness.ts` runs in a guest and has its own `--max-usd`;
+pass it. The Android selftest and `camera-eval/cue-probe.ts` count towards nothing, so keep them short.
+`bun scripts/voice-spend.ts` shows the last week and the limit. When a call is refused, go back to
+rehearsal or ask the owner. Only the owner raises `OVERSEER_VOICE_TEST_DAILY_USD`.
+
+With `--with-brain`, and in the harnesses that rehearse by default, calls use the OpenAI key in
+`~/.overseer/daemon.env`. A plain `voice:selftest` takes the one in the shell, which can belong to
+another project.
+
 ## Launch and drive
 
 One command launches everything, drives the call and tears it down:
@@ -41,7 +72,7 @@ bun run voice:selftest --with-brain --say "Which git branch is the overseer proj
 - The daemon is run from source, so daemon, provider and persona changes need no build.
 - The operator has full access to this machine. Keep prompts read-only unless the task is to
   test a change the user asked for.
-- A run costs real OpenAI voice minutes and uses its own temporary ledger.
+- A live run costs real OpenAI voice minutes. Every run uses its own temporary ledger.
 - The call is recorded unless `--no-record` is given. OpenAI keeps a stored call for 30 days.
 
 ### A live conversation
@@ -336,29 +367,30 @@ recording can diagnose a problem but cannot prove a new voice performance.
 
 ### Changing context during a call
 
-`bun run voice:awareness --persona sky|marta --scenario <id>` places a real call while the
+`bun run voice:awareness --persona sky|marta --scenario <id>` rehearses a call while the
 owner's calendar, notes or WhatsApp change (`--list` shows the scenarios, `--file` runs one kept
 outside the repository). It runs on Linux and macOS without the desktop app: an isolated daemon,
-an enrolled synthetic phone in a headless browser and a GPT-Live caller. Each run is one call or
-two, about two minutes each. `past-midnight` picks the time zone in which midnight comes next and
+an enrolled synthetic phone in a headless browser and a simulated caller. Add `--line live` for a
+call that can be heard. Each run is one call or two,
+about two minutes each. `past-midnight` picks the time zone in which midnight comes next and
 waits for it, less than an hour.
 
 `private/report.json` holds what the recorded events settle. A `review` is not a pass, and
-`experience` stays unverified. Give a fresh listener the `listener/` directory and nothing else.
+`experience` stays unverified. After a live call give a fresh listener the `listener/` directory and
+nothing else.
 Its `instructions.md` is the whole brief. After the first verdict send `private/reconcile.md`.
 If a check was wrong, fix it and replay the call with `--recheck <run>/private`.
 
 `contestedTurns` lists the turns she began over the caller's words. One call says little: the same
 build gave 1 to 12. Compare rates over at least four calls per side of the same scenario, run at
-the same time. An `OPENAI_API_KEY` in the shell wins over `~/.overseer/daemon.env`. If it belongs to
-another project, the Spanish caller's voice is not found.
+the same time.
 
 The owner's profile card needs the production scope of the installed Mac app, so it is absent.
 
 ### Phone errand harness
 
 Use `bun scripts/phone-price-eval.ts` with the relevant scene or a withheld
-counterpart brief. Keep the original request and limits fixed when changing
+counterpart brief, and `--line live` once the rehearsal holds. Keep the original request and limits fixed when changing
 the venue. Do not spend or dial a real number on the strength of this procedure.
 
 Save a separate receipt. In T3 locate the native child with `t3_thread_list`
