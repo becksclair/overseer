@@ -276,3 +276,20 @@ test("does not listen to ordinary talk, or to a call that is still locked", asyn
   open.gateway.closeAll();
   locked.gateway.closeAll();
 });
+
+test("reports what each recogniser cost, by the length of the clip", async () => {
+  const paid: [string, number | undefined][] = [];
+  const ear = createCodeEar({
+    apiKey: "test",
+    isCode: async () => true,
+    onUsage: ({ model, reportedCostUsd }) => void paid.push([model, reportedCostUsd]),
+    fetch: async () => Response.json({ text: "three three one, one nine zero, four" }),
+  });
+  const minute = new Uint8Array(24_000 * 2 * 60);
+  const said = "three three one, one nine zero, zero four";
+  await ear({ pcm: minute, said, locale: "en", allowed: () => true });
+  expect(paid).toEqual([
+    ["gpt-transcribe", 0.0045],
+    ["gpt-4o-transcribe", 0.006],
+  ]);
+});

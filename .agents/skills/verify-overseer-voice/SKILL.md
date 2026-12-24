@@ -28,7 +28,32 @@ Most of a voice test bill is GPT-Live minutes. Choose the line by what the call 
    [GPT Live conversational evaluations](#gpt-live-conversational-evaluations). A rehearsal has no
    recording and leaves the experience unverified.
 
-`bun scripts/voice-spend.ts` shows what test calls cost over the last week.
+### Take the cheapest step that can answer
+
+Most of a bill is the same call placed again. Before dialling, ask what changed since the last one:
+
+| What changed                                         | What to run                                                                                           | About          |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | -------------- |
+| How a call is checked, scored or summed up           | A replay of the calls you have (`voice:replay` for spoken codes, and the ones under **Listen again**) | under $0.01    |
+| How she says codes and numbers                       | `voice:probe`: one paid voice, with lines for the other side that were performed once and kept        | $0.15          |
+| What she knows, does, saves or delivers              | A rehearsal                                                                                           | under $0.01    |
+| How she handles a person, while it is still changing | One live call of the beats it concerns: `--beats 1,4-6`                                               | $0.10 a minute |
+| Nothing any more                                     | The whole scenes, once, with `voice:batch`                                                            | $0.30 each     |
+
+- **Probe new wording before calling with it.** One session shows whether she says codes right.
+  `bun run voice:probe --persona <kate-public|marta-public>` draws 15 fresh codes from `--seed`.
+  Listen to its `call.wav` too: correct digits can still sound odd.
+- **Count once, on the wording that will be merged.** A count says nothing about the next wording.
+  `voice:probe --list` shows what was already counted on the current one, and the same codes are not
+  paid for twice. Take a `--seed` that was not used for tuning, and `--sessions 8` for 120 codes.
+- **A probe is not a conversation.** Nothing on it reacts to her. It never replaces a live call
+  between two voices, and neither do short scenes: the report lists the `beats` that were played.
+- **Send one call ahead.** `bun run voice:batch <calls.json> -- <shared options>` dials the rest only
+  once both sides of the first call have been heard. The file holds
+  `{ "<label>": ["--partner", "<scene>", ...] }`.
+- **Say what a run is for:** `OVERSEER_VOICE_PURPOSE="final proof of the new wording"`.
+  `bun run voice:spend --by purpose` (or `thread`, `branch`, `harness`) shows where the money went.
+  `openai` is transcription, text models and clips on top of the voices, `other` is the Brain.
 
 ### Make a live call do more
 
@@ -49,7 +74,10 @@ Most of a voice test bill is GPT-Live minutes. Choose the line by what the call 
   until it is renewed. A scenario whose greeting matters has `fromTheTop` and keeps no small talk.
 - **Fork a finished call.** `--fork-from` continues a recorded call. The fork keeps that call's
   instructions and voice, so use it to vary what happens next, not to compare personas.
-- **Listen again.** `--recheck` and `phone-price-eval.ts --report` judge a kept call for free.
+- **Listen again.** `live-awareness-eval.ts --recheck`, `phone-price-eval.ts --report`,
+  `phone-voice-eval.ts --rescore` and `voice-web-eval.ts --report` judge a kept call for free.
+  `bun run voice:replay <run folder>` hears the codes of a recorded call again with the current
+  check, and keeps each clip. Recordings go when their worktree is removed.
 
 A change to timing, interruptions, the voice itself, or to when she delegates or discloses something
 needs a live call to prove it. Compare arms there one scenario at a time, and stop an arm once it has
@@ -84,7 +112,8 @@ bun run voice:selftest --with-brain --say "Which git branch is the overseer proj
   The most natural voices are pocket-tts: `--voice female` and `--voice male` use the voices in
   `TTS_VOICE_FEMALE` / `TTS_VOICE_MALE` with `POCKET_TTS_API_KEY` from `.env`;
   `--voice pocket:<name>` picks any other. In a scene, introduce yourself by that voice's name. `--turn-timeout-s <n>` (default 120) bounds a turn.
-- `--no-build` reuses `apps/desktop/dist`. Leave it off after changing desktop code.
+- The desktop app is built only when one of its sources changed, and runs started together wait for
+  each other. `--no-build` places no call if the build is out of date.
 - The daemon is run from source, so daemon, provider and persona changes need no build.
 - The operator has full access to this machine. Keep prompts read-only unless the task is to
   test a change the user asked for.
@@ -168,8 +197,9 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
     double meanings, register routing switching to `flirting`, and staying in Peninsular Spanish.
   - `recado-dani.md`: Dani asking Marta a real read-only question that delegates to the operator
     and returns in Peninsular Spanish.
-- The partner hears only her and speaks into her microphone; the run hangs up after
-  `--partner-s` seconds. Its own events are in `voiceEvents` as `partner.*`, and the run keeps
+- The partner hears only her and speaks into her microphone. The run hangs up after `--partner-s`
+  seconds, or once both have been silent for 12 seconds and a model finds that the call is over
+  (`hungUpWhenOver` in the report). A hold or a pending question keeps it up. Its own events are in `voiceEvents` as `partner.*`, and the run keeps
   no `turns[]`: read it with `bun run voice:transcript` (see below).
 - A run starts from a fresh install's settings, so the Brain thinks at `low` effort even if Bex's
   own app is set higher. Pass `--brain-effort high` (also on `phone-voice-eval.ts` and
@@ -208,24 +238,22 @@ recording for her.
    change, so a fix for one register does not break another (for example a flirt fix is checked
    against `thanksgiving.md`). For tone work, run each scene with both testers: the masculine
    and feminine voices draw out different behavior.
-2. **Run them.** One `--partner` run per scene and tester, in parallel. Every run rebuilds the
-   desktop app unless given `--no-build`, and parallel builds race on `apps/desktop/dist`, so
-   build once (`bun run --cwd apps/desktop build`, or one run without the flag) and pass
-   `--no-build` to every parallel run. Daemon, provider and persona changes need no rebuild:
-   each run starts the daemon from source. The report does not record the scene, tester or
-   settings, so keep each run's output under a label and take its folder from the
-   `Evidence:` line:
+2. **Run them.** One `--partner` call per scene and tester, in one batch. While a change is still
+   moving, add `--beats` for the part it concerns. Daemon, provider and persona changes need no
+   build: each run starts the daemon from source. The batch keeps a log for each label:
 
    ```sh
-   logs=.overseer/voice-logs/$(date +%Y%m%d-%H%M%S); mkdir -p "$logs"
-   run() { bun run voice:selftest --no-build --partner ".agents/skills/verify-overseer-voice/scenes/$1.md" \
-             --partner-voice "$2" --partner-name "$3" > "$logs/$1-$3${4:+-$4}.log" 2>&1; }
-   run thanksgiving willow Mary & run thanksgiving vesper Joe &
-   run flirt willow Mary & run flirt vesper Joe & wait
-   grep -H '^Evidence:' "$logs"/*.log
+   scenes=.agents/skills/verify-overseer-voice/scenes
+   cat > calls.json <<JSON
+   {
+     "flirt-mary": ["--partner", "$scenes/flirt.md", "--partner-voice", "willow", "--partner-name", "Mary"],
+     "flirt-joe": ["--partner", "$scenes/flirt.md", "--partner-voice", "vesper", "--partner-name", "Joe"]
+   }
+   JSON
+   bun run voice:batch calls.json -- --with-brain
    ```
 
-   Each run takes four to five minutes (build or startup, three minutes of talk, the recording)
+   A whole scene takes four to five minutes (startup, three minutes of talk, the recording)
    and costs voice minutes on two sessions.
 
 3. **Read it.** `bun run voice:transcript <run folder>` (default: the latest run) prints:

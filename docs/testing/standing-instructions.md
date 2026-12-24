@@ -1,6 +1,6 @@
 # Standing instructions
 
-On a Mac configured for Overseer voice and Brain, run `bun run eval:standing-instructions`. This uses paid voice minutes. The harness launches a disposable daemon, database and Electron profile. It uses macOS speech synthesis, loads the voice and Brain settings allowed by `voice:selftest --with-brain` and leaves real messaging connectors unseeded. It never asks to send a message. Use `--no-build` only if the desktop build is current.
+On a Mac configured for Overseer voice and Brain, run `bun run eval:standing-instructions`. This uses paid voice minutes. The harness launches a disposable daemon, database and Electron profile. It uses macOS speech synthesis, loads the voice and Brain settings allowed by `voice:selftest --with-brain` and leaves real messaging connectors unseeded. It never asks to send a message. With `--no-build` it places no call if the desktop build is out of date.
 
 The script checks the actual Settings response after every utterance. Inspect the printed evidence directory's `report.json`, including `standingInstructions` and the input and output transcripts, plus the recording.
 

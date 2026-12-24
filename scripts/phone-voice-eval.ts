@@ -51,6 +51,7 @@ import {
   type PhoneToolsTelemetryRecord,
   type PhoneToolsTelemetrySummary,
 } from "../apps/control/src/phone-selftest-fixture.ts";
+import { freshDesktop } from "./desktop-freshness.ts";
 import {
   buildSceneKpis,
   clauseIsInterrogative,
@@ -3557,16 +3558,7 @@ export async function runPhoneVoiceEvalCli(
   const selectedScenes = WAVE2_ALL_SCENES.filter((scene) => options.scenes.includes(scene.id));
 
   if (!options.noBuild) {
-    console.log("Building apps/desktop once...");
-    const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
-      cwd: projectRoot,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    if (build.exitCode !== 0) {
-      const output = `${build.stdout.toString()}${build.stderr.toString()}`.trim();
-      throw new Error(`Desktop build failed${output ? `:\n${output}` : ""}`);
-    }
+    freshDesktop();
   }
 
   const { env, loadedKeys } = await loadWave2EvalEnvironment();

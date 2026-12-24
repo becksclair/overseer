@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -45,5 +46,39 @@ test("days and lines are listed apart", () => {
     "2026-12-24 live",
     "2026-12-24 rehearsal",
   ]);
-  expect(spendByDay({ path, since: "2026-12-25" })).toHaveLength(1);
+  expect(spendByDay({ path, since: new Date("2026-12-25T00:00") })).toHaveLength(1);
+});
+
+test("a call is filed under its thread and purpose, with what it spent besides the voices", () => {
+  const path = record();
+  const env = { T3CODE_THREAD_ID: "codes", OVERSEER_VOICE_PURPOSE: "final proof" };
+  noteCall(call(1), { path, now, env }).settle({
+    usd: 0.3,
+    seconds: 180,
+    openaiUsd: 0.04,
+    otherUsd: 0.01,
+  });
+  noteCall(call(1), { path, now, env: {} });
+  const [unnoted, codes] = spendByDay({ path, by: "thread" });
+  expect(unnoted).toMatchObject({ of: "(not noted)", usd: 1 });
+  expect(codes).toMatchObject({ of: "codes", voices: 0.3, openai: 0.04, other: 0.01 });
+  expect(codes!.usd).toBeCloseTo(0.35);
+  expect(spendByDay({ path, by: "purpose" }).map(({ of }) => of)).toContain("final proof");
+});
+
+test("a record from before the columns were added is kept and extended", () => {
+  const path = record();
+  const old = new Database(path);
+  old.run(`CREATE TABLE calls (
+    id TEXT PRIMARY KEY, day TEXT NOT NULL, started_at TEXT NOT NULL, harness TEXT NOT NULL,
+    line TEXT NOT NULL, reserved_usd REAL NOT NULL, usd REAL, seconds REAL) STRICT`);
+  old.run(
+    "INSERT INTO calls VALUES ('a', '2026-12-24', '2026-12-24T11:00:00Z', 'old', 'live', 1, 0.5, 60)",
+  );
+  old.close();
+  noteCall(call(0.2), { path, now });
+  expect(spendByDay({ path }).map(({ of, usd }) => [of, usd])).toEqual([
+    ["old", 0.5],
+    ["test", 0.2],
+  ]);
 });

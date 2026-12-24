@@ -431,7 +431,7 @@ async function decideWithConfidence(
 }
 
 /** Each answer's choice, or undefined when the model was not confident or named no offered one. */
-async function decide(
+export async function decide(
   options: DecisionsOptions,
   input: readonly Message[],
   questions: readonly Question[],

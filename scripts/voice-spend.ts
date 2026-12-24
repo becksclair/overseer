@@ -1,15 +1,19 @@
 /**
  * What test calls cost on this machine.
  *
- *   bun scripts/voice-spend.ts           the last seven days by harness
+ *   bun scripts/voice-spend.ts                    the last seven days by harness
+ *   bun scripts/voice-spend.ts --by thread        or by thread, branch or purpose
+ *   bun scripts/voice-spend.ts --since 2026-12-24T05:35
  *
  * Agents place calls from worktrees that are gone afterwards, so the record lives outside them. A
  * call is noted with an estimate before it dials, and a run that dies keeps that estimate.
+ * `OVERSEER_VOICE_PURPOSE` says what a run is for, e.g. "final proof of the new wording".
  */
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { parseArgs } from "node:util";
 import { priceVoiceUsage } from "../apps/control/src/usage-pricing.ts";
 
 /** Creating a session bills this much even if the call never gets going. */
@@ -28,6 +32,16 @@ export const liveUsd = (sessions: number, seconds: number) =>
 
 const defaultPath = () => join(homedir(), ".overseer", "voice-tests.sqlite");
 
+/** Added after the first version. Worktrees on older code still write rows without them. */
+const LATER_COLUMNS = {
+  thread: "TEXT",
+  branch: "TEXT",
+  purpose: "TEXT",
+  // What the call spent besides the voices.
+  openai_usd: "REAL",
+  other_usd: "REAL",
+};
+
 function openRecord(path: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const database = new Database(path);
@@ -36,51 +50,141 @@ function openRecord(path: string) {
   database.run(`CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY, day TEXT NOT NULL, started_at TEXT NOT NULL, harness TEXT NOT NULL,
     line TEXT NOT NULL, reserved_usd REAL NOT NULL, usd REAL, seconds REAL) STRICT`);
+  const columns = () =>
+    new Set(
+      database
+        .query<{ name: string }, []>("PRAGMA table_info(calls)")
+        .all()
+        .map(({ name }) => name),
+    );
+  const missing = () => {
+    const present = columns();
+    return Object.entries(LATER_COLUMNS).filter(([name]) => !present.has(name));
+  };
+  if (missing().length)
+    // Asked again inside the write lock: another run may be adding them too.
+    database
+      .transaction(() => {
+        for (const [name, type] of missing())
+          database.run(`ALTER TABLE calls ADD COLUMN ${name} ${type}`);
+      })
+      .immediate();
   return database;
 }
 
 const dayOf = (at: Date) => at.toLocaleDateString("sv-SE");
 
-export type CallNote = { settle(actual: { usd: number; seconds: number }): void };
+function currentBranch() {
+  const { success, stdout } = Bun.spawnSync(["git", "branch", "--show-current"], {
+    cwd: import.meta.dir,
+    stderr: "ignore",
+  });
+  return (success && stdout.toString().trim()) || null;
+}
+
+/** `usd` is the voices. The rest is the text, transcription and clips the call also paid for. */
+export type CallCost = { usd: number; seconds: number; openaiUsd?: number; otherUsd?: number };
+export type CallNote = { settle(actual: CallCost): void };
 
 export function noteCall(
   call: { harness?: string; line: CallLine; usd: number },
-  { path = defaultPath(), now = new Date() } = {},
+  { path = defaultPath(), now = new Date(), env = process.env } = {},
 ): CallNote {
   const id = crypto.randomUUID();
   const harness = call.harness ?? basename(Bun.main, ".ts");
+  const day = dayOf(now);
   using database = openRecord(path);
+  const { spent } = database
+    .query<{ spent: number }, [string]>(
+      `SELECT coalesce(sum(${TOTAL}), 0) AS spent FROM calls WHERE day = ?`,
+    )
+    .get(day)!;
   database.run(
-    "INSERT INTO calls (id, day, started_at, harness, line, reserved_usd) VALUES (?, ?, ?, ?, ?, ?)",
-    [id, dayOf(now), now.toISOString(), harness, call.line, call.usd],
+    `INSERT INTO calls (id, day, started_at, harness, line, reserved_usd, thread, branch, purpose)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      day,
+      now.toISOString(),
+      harness,
+      call.line,
+      call.usd,
+      env.T3CODE_THREAD_ID || null,
+      currentBranch(),
+      env.OVERSEER_VOICE_PURPOSE || null,
+    ],
   );
+  // For information. Nothing is refused over it.
+  if (call.line === "live")
+    console.error(
+      `${harness}: up to $${call.usd.toFixed(2)} for the voices. Test calls today: $${spent.toFixed(2)}`,
+    );
   return {
-    settle({ usd, seconds }) {
+    settle({ usd, seconds, openaiUsd, otherUsd }) {
       using record = openRecord(path);
-      record.run("UPDATE calls SET usd = ?, seconds = ? WHERE id = ?", [usd, seconds, id]);
+      record.run(
+        "UPDATE calls SET usd = ?, seconds = ?, openai_usd = ?, other_usd = ? WHERE id = ?",
+        [usd, seconds, openaiUsd ?? null, otherUsd ?? null, id],
+      );
     },
   };
 }
 
-export function spendByDay({ path = defaultPath(), since = "" } = {}) {
+const VOICES = "coalesce(usd, reserved_usd)";
+const TOTAL = `(${VOICES} + coalesce(openai_usd, 0) + coalesce(other_usd, 0))`;
+
+export const GROUPS = ["harness", "thread", "branch", "purpose"] as const;
+export type Group = (typeof GROUPS)[number];
+
+export function spendByDay({
+  path = defaultPath(),
+  since = new Date(0),
+  by = "harness" as Group,
+} = {}) {
   using database = openRecord(path);
   return database
     .query<
-      { day: string; harness: string; line: string; calls: number; minutes: number; usd: number },
+      {
+        day: string;
+        of: string;
+        line: string;
+        calls: number;
+        minutes: number;
+        voices: number;
+        openai: number;
+        other: number;
+        usd: number;
+      },
       [string]
     >(
-      `SELECT day, harness, line, count(*) AS calls, coalesce(sum(seconds), 0) / 60 AS minutes,
-         sum(coalesce(usd, reserved_usd)) AS usd
-       FROM calls WHERE day >= ? GROUP BY day, harness, line ORDER BY day DESC, usd DESC`,
+      `SELECT day, coalesce(${by}, '(not noted)') AS of, line, count(*) AS calls,
+         coalesce(sum(seconds), 0) / 60 AS minutes, sum(${VOICES}) AS voices,
+         coalesce(sum(openai_usd), 0) AS openai, coalesce(sum(other_usd), 0) AS other,
+         sum(${TOTAL}) AS usd
+       FROM calls WHERE started_at >= ? GROUP BY day, of, line ORDER BY day DESC, usd DESC`,
     )
-    .all(since);
+    .all(since.toISOString());
 }
 
 if (import.meta.main) {
-  const since = dayOf(new Date(Date.now() - 6 * 86_400_000));
+  const { values } = parseArgs({
+    options: { by: { type: "string", default: "harness" }, since: { type: "string" } },
+  });
+  const by = GROUPS.find((group) => group === values.by);
+  if (!by) throw new Error(`--by takes ${GROUPS.join(", ")}`);
+  const since = values.since
+    ? new Date(values.since)
+    : new Date(`${dayOf(new Date(Date.now() - 6 * 86_400_000))}T00:00`);
+  if (Number.isNaN(since.getTime())) throw new Error("--since takes a date, or a date and time");
   console.table(
-    spendByDay({ since }).map(({ minutes, usd, ...row }) =>
-      Object.assign(row, { minutes: minutes.toFixed(1), usd: usd.toFixed(3) }),
+    spendByDay({ since, by }).map(({ minutes, voices, openai, other, usd, ...row }) =>
+      Object.assign(row, {
+        minutes: minutes.toFixed(1),
+        voices: voices.toFixed(3),
+        openai: openai.toFixed(3),
+        other: other.toFixed(3),
+        usd: usd.toFixed(3),
+      }),
     ),
   );
 }
