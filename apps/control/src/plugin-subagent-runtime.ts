@@ -31,6 +31,7 @@ import {
 } from "./portable-plugins.ts";
 import type { SessionChannelContext } from "./session-channel.ts";
 import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
+import type { HandedFile } from "./worker-files.ts";
 
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
@@ -268,6 +269,8 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   pool: PortableMcpPool;
   store: BrainSubagentStore;
   authorize?: PortableMcpCallAuthorization;
+  /** Files the worker may pass to a tool by reference. */
+  files?: readonly HandedFile[];
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
   /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
@@ -835,6 +838,7 @@ export async function createPluginSubagentRuntime(
                 {
                   signal: toolCtx.signal,
                   authorize: wrappedAuthorize,
+                  ...(options.files && { files: options.files }),
                 },
               );
             } catch (error) {
