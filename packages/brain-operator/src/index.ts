@@ -298,6 +298,8 @@ export type BrainOperatorOptions = {
    * If it throws, the thread does not open and nothing is recorded.
    */
   foregroundSystemPrompt?: (threadId: string) => string;
+  /** The owner's local time, for each turn whose `deviceContext` does not already give it. */
+  localClock?: () => string;
   /** Per-open foreground index. Dynamic data never becomes part of the system prompt. */
   foregroundPointerIndex?: (threadId: string) => {
     consume(): string | undefined;
@@ -721,6 +723,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         }),
         ...(this.#options.compaction && { compaction: this.#options.compaction }),
         ...(this.#options.onCompacted && { onCompacted: this.#options.onCompacted }),
+        ...(this.#options.localClock && { localClock: this.#options.localClock }),
         ...(this.#options.foregroundPointerIndex &&
           usageSurfaceForThread(threadId) === "brain" &&
           policy.trustTier !== "external_phone" && {
@@ -1235,6 +1238,7 @@ export const COMPACTION_SYSTEM_PROMPT = [
 ].join(" ");
 
 type OperatorDeps = {
+  localClock?: BrainOperatorOptions["localClock"];
   pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   models: MutableModels;
   model: Model<any>;
@@ -2053,7 +2057,9 @@ class BrainOperator implements OperatorContract {
           : action.background;
         const message = userMessage(
           promptText,
-          effectiveTrustTier === "external_phone" ? undefined : action.deviceContext,
+          effectiveTrustTier === "external_phone"
+            ? undefined
+            : (action.deviceContext ?? this.#deps.localClock?.()),
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
           pointerCue,
         );

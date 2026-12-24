@@ -1075,6 +1075,57 @@ describe("control service", () => {
     }
   });
 
+  test("typed chat knows the local time of the device in use and follows it to another zone", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = crypto.randomUUID();
+    enrollTestDevice(ledger, deviceId, "p".repeat(43), "Phone");
+    const service = createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer phone"
+          ? { kind: "device", deviceId }
+          : { kind: "admin" },
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+    });
+    const connect = async (sessionId: string, owner: string, callDevice: object) => {
+      const client = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {
+        Authorization: owner === "android" ? "Bearer phone" : "Bearer admin",
+      });
+      client.socket.send(
+        JSON.stringify({ type: "start", sessionId, owner, provider: "openai", callDevice }),
+      );
+      await client.next("session");
+      return client;
+    };
+    const clock = (sessionId: string) => service.conversationDeviceContext(sessionId, "brain");
+    try {
+      const phone = await connect("phone-chat", "android", {
+        kind: "phone",
+        name: "Phone",
+        timeZone: "America/New_York",
+      });
+      const mac = await connect("mac-chat", "desktop", {
+        kind: "desktop",
+        name: "Mac",
+        timeZone: "Europe/Madrid",
+      });
+      expect(clock("mac-chat")).toContain("Time zone: Europe/Madrid (UTC+0");
+      expect(clock("phone-chat")).toContain("Time zone: America/New_York (UTC-0");
+      expect(clock("phone-chat")).not.toContain("Phone.");
+
+      mac.socket.send(JSON.stringify({ type: "device.time_zone", timeZone: "Not/AZone" }));
+      mac.socket.send(JSON.stringify({ type: "device.time_zone", timeZone: "Asia/Tokyo" }));
+      for (let tries = 0; tries < 100 && !clock("mac-chat").includes("Asia/Tokyo"); tries += 1)
+        await Bun.sleep(5);
+      expect(clock("mac-chat")).toContain("Time zone: Asia/Tokyo (UTC+09:00).");
+      phone.socket.close();
+      mac.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("watch calls receive local context and validated mid-call motion updates", async () => {
     const ledger = new Ledger(":memory:");
     const deviceId = crypto.randomUUID();

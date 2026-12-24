@@ -18,7 +18,7 @@ import {
   type WhatsAppRead,
   type WhatsAppUpdate,
 } from "./whatsapp-awareness.ts";
-import { formatSpokenLocalDateTime } from "./spoken-clock.ts";
+import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
@@ -10168,9 +10168,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
-          brief: controlPrompts(locale).clockNow(
-            formatSpokenLocalDateTime(now, { timeZone, locale, includeYear: true }).formatted,
-          ),
+          brief: controlPrompts(locale).clockNow(localClock(now, { timeZone, locale })),
           volatile: true,
           trust: "daemon",
           isCurrent: () =>

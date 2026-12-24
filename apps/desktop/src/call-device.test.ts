@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { desktopCallDevice } from "./call-device.ts";
+import { desktopCallDevice, systemTimeZone, watchTimeZone } from "./call-device.ts";
 
 type ExecCall = { file: string; args: string[]; opts: { timeout: number } };
 
@@ -92,5 +92,44 @@ describe("desktopCallDevice", () => {
       exec: async () => ({ stdout: "" }),
     });
     expect(result).toEqual({ kind: "desktop", name: undefined });
+  });
+});
+
+describe("the computer's time zone", () => {
+  test("comes from the system's own setting, which Node does not follow", async () => {
+    for (const [link, zone] of [
+      ["/var/db/timezone/zoneinfo/Asia/Tokyo", "Asia/Tokyo"],
+      ["../usr/share/zoneinfo/America/Argentina/Ushuaia", "America/Argentina/Ushuaia"],
+    ] as const)
+      expect(await systemTimeZone(async () => link)).toBe(zone);
+  });
+
+  test("falls back to the zone Node knows", async () => {
+    const known = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    expect(await systemTimeZone(async () => "/etc/somewhere/zoneinfo/Not/AZone")).toBe(known);
+    expect(
+      await systemTimeZone(async () => {
+        throw new Error("ENOENT");
+      }),
+    ).toBe(known);
+  });
+
+  test("a move to another zone is reported once", async () => {
+    let zone: string | undefined = "Europe/Madrid";
+    const moves: string[] = [];
+    const stop = watchTimeZone(
+      "Europe/Madrid",
+      (timeZone) => moves.push(timeZone),
+      async () => zone,
+      5,
+    );
+    await Bun.sleep(20);
+    expect(moves).toEqual([]);
+    zone = "Asia/Tokyo";
+    await Bun.sleep(40);
+    zone = undefined;
+    await Bun.sleep(20);
+    stop();
+    expect(moves).toEqual(["Asia/Tokyo"]);
   });
 });

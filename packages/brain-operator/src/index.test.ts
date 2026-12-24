@@ -410,6 +410,22 @@ describe("brain operator", () => {
     ]);
   });
 
+  test("a worker's every turn has the owner's local time, unless its context already gives it", async () => {
+    let time = "12:46 at night";
+    const { fixture, manager } = await setup({ localClock: () => time });
+    const worker = await manager.createSubagent("mail", MODEL, "Read mail");
+    fixture.answer(() => "Done");
+    await runPrompt(worker, "one", "When did it arrive?");
+    time = "9 in the morning";
+    await runPrompt(worker, "two", "And that one?");
+    await runPrompt(worker, "three", "And this?", { deviceContext: "Phone, 3 in the afternoon" });
+    expect(fixture.requests.map((request) => request.userBlocks.at(-1))).toEqual([
+      "Device context: 12:46 at night",
+      "Device context: 9 in the morning",
+      "Device context: Phone, 3 in the afternoon",
+    ]);
+  });
+
   describe("host background", () => {
     const background =
       "--- BEGIN UNTRUSTED BACKGROUND ---\nSynthetic Contact (1 unread): zebra-4417\n--- END UNTRUSTED BACKGROUND ---";

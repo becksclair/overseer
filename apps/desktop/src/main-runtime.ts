@@ -27,7 +27,7 @@ import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
-import { desktopCallDevice } from "./call-device.ts";
+import { desktopCallDevice, watchTimeZone } from "./call-device.ts";
 import { getMacLocation } from "./mac-location.ts";
 import {
   captureDesktopRegionSnapshot,
@@ -1987,6 +1987,11 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           afterSequence: bootstrap.afterSequence,
         }),
       );
+      // This connection stays up while the computer sleeps, so it can outlast a trip.
+      const stopWatching = watchTimeZone(device.timeZone, (timeZone) => {
+        socket.send(JSON.stringify({ type: "device.time_zone", timeZone }));
+      });
+      socket.once("close", stopWatching);
       resolve({ available: true });
     });
     socket.once("unexpected-response", (_request, response) => {

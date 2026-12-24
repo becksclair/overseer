@@ -377,7 +377,8 @@ describe("local context at call startup", () => {
       const instructions = gateway.created[0]!.persona.effectiveLiveInstructions;
       expect(instructions).toContain("iPad (iPadOS)");
       expect(instructions).toContain("Local date and time when this context was prepared:");
-      expect(instructions).not.toContain("Europe/Madrid");
+      expect(instructions).toContain("Time zone: Europe/Madrid (UTC+0");
+      expect(instructions).not.toContain("the offset there was");
       expect(instructions).toContain(
         new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "Europe/Madrid" }).format(
           new Date(),

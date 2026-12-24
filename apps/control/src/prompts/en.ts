@@ -1,4 +1,5 @@
 import type { MotionActivity } from "../device-tools.ts";
+import type { LocalClock } from "../owner-clock.ts";
 import type { PluginApprovalChange } from "../plugin-approvals.ts";
 
 export interface ControlPrompts {
@@ -13,8 +14,10 @@ export interface ControlPrompts {
   readonly noDeviceName: string;
   readonly deviceDetail: (label: string) => string;
   readonly wristDelivery: string;
-  readonly localClock: (formatted: string, timeZone?: string) => string;
-  readonly clockNow: (formatted: string) => string;
+  readonly localClock: (clock: LocalClock) => string;
+  /** When the zone's offset last changed and next changes, for converting times on the other side. */
+  readonly clockChanges: (clock: LocalClock) => string;
+  readonly clockNow: (clock: LocalClock) => string;
   readonly conversationDeviceIdentity: (
     surface: string,
     detail: string,
@@ -73,11 +76,18 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     ` If asked which device this call comes from, answer directly with the kind and reported name. ${label}`,
   wristDelivery:
     " The caller is speaking through their watch. Make the spoken answer useful by ear. Lead with the takeaway for practical requests and follow their lead on detail and conversation. When an image or other visual helps, put it in the shared chat and give the useful gist aloud. Say it is there once delivery is confirmed.",
-  localClock: (formatted, timeZone) =>
-    timeZone
-      ? ` Local date and time when this context was prepared (${timeZone}): ${formatted}.`
-      : ` Local date and time when this context was prepared: ${formatted}.`,
-  clockNow: (formatted) => `Local date and time now: ${formatted}. This is only for you to know.`,
+  localClock: ({ formatted, zone, offset }) =>
+    ` Local date and time when this context was prepared: ${formatted}.${zone ? ` Time zone: ${zone} (${offset}).` : ""}`,
+  clockChanges: ({ zone, previous, next }) =>
+    [
+      previous && ` Before ${previous.at} the offset there was ${previous.offset}.`,
+      next && ` From ${next.at} it is ${next.offset}.`,
+      zone && " Mail and tools often give times in UTC.",
+    ]
+      .filter(Boolean)
+      .join(""),
+  clockNow: ({ formatted, zone, offset }) =>
+    `Local date and time now: ${formatted}${zone ? ` (${zone}, ${offset})` : ""}. This is only for you to know.`,
   conversationDeviceIdentity: (surface, detail, delivery, clock) =>
     `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`,
   directionsMacMaps:

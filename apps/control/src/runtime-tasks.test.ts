@@ -162,7 +162,9 @@ describe("sending work back to the operator", () => {
       });
       expect(operator.actions[1]).toMatchObject({
         delivery: "steer",
-        deviceContext: "Overseer conversation device: desktop computer.",
+        deviceContext: expect.stringMatching(
+          /^Overseer conversation device: desktop computer\. Local date and time .+ Time zone: /u,
+        ),
       });
       runtime.appendEvent(voiceCall.voiceSessionId, session.connectionEpoch, {
         type: "SessionOwnerChanged",
@@ -175,7 +177,9 @@ describe("sending work back to the operator", () => {
       await until(() => operator.actions.length === 3);
       expect(operator.actions[2]).toMatchObject({
         delivery: "queue",
-        deviceContext: "Overseer has no current conversation device.",
+        deviceContext: expect.stringMatching(
+          /^Overseer has no current conversation device\. Local date and time .+ Time zone: /u,
+        ),
       });
     } finally {
       await close();
