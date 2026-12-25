@@ -706,12 +706,16 @@ function createFollower(
     if (atEnd) lastFollowTop = view.scrollTop;
     setPinned(atEnd);
   }
+  /** The end moves away by itself while the window gets smaller. Only going up leaves it. */
+  function onScroll() {
+    if (!pinned || view.scrollTop < lastFollowTop) settle();
+  }
   function reset() {
     lastFollowTop = 0;
     held = undefined;
     setPinned(true);
   }
-  view.addEventListener("scroll", settle, { passive: true });
+  view.addEventListener("scroll", onScroll, { passive: true });
   return {
     follow,
     settle,
@@ -742,7 +746,7 @@ function createFollower(
       reset();
       follow();
     },
-    dispose: () => view.removeEventListener("scroll", settle),
+    dispose: () => view.removeEventListener("scroll", onScroll),
   };
 }
 
