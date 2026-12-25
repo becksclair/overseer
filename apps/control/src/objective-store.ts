@@ -56,6 +56,7 @@ import {
   objectiveSources,
   objectiveTurns,
   RESULT_CORRECTED,
+  seenByOthers,
   stamper,
   summarize,
   withoutTurns,
@@ -183,7 +184,11 @@ export class ObjectiveStore {
   }
 
   /** Those that go on soonest come first, then those that wait, then the finished ones. */
-  list({ isOpen }: { isOpen?: boolean } = {}): ObjectiveSummary[] {
+  list(which: { isOpen?: boolean } = {}): ObjectiveSummary[] {
+    return this.#all(which).map(summarize);
+  }
+
+  #all({ isOpen }: { isOpen?: boolean }): Objective[] {
     return this.#database
       .query<Row, [number | null]>(`
         SELECT body FROM objectives
@@ -192,7 +197,7 @@ export class ObjectiveStore {
           updated_at DESC, objective_id
       `)
       .all(isOpen === undefined ? null : Number(isOpen))
-      .map(({ body }) => summarize(objectiveSchema.parse(JSON.parse(body))));
+      .map(({ body }) => objectiveSchema.parse(JSON.parse(body)));
   }
 
   /** The words that started it, as the conversation still has them. */
@@ -210,7 +215,7 @@ export class ObjectiveStore {
           reason: "needs_owner",
           message: "An objective starts from something the owner said",
         });
-      const open = this.list({ isOpen: true });
+      const open = this.#all({ isOpen: true }).map((known) => summarize(shownTo(author, known)));
       if (open.some(({ id }) => !seenOpen.includes(id)))
         throw new Refused({ ok: false, reason: "unseen", open });
 
@@ -238,7 +243,7 @@ export class ObjectiveStore {
   update(id: string, input: ObjectiveUpdate, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, (now) => {
       const { expectedRevision, ...changes } = objectiveUpdateSchema.parse(input);
-      const current = this.#current(id, expectedRevision);
+      const current = this.#current(author, id, expectedRevision);
       return { objective: this.#save(this.#apply(current, changes, author, now)) };
     });
   }
@@ -254,7 +259,7 @@ export class ObjectiveStore {
   ): ObjectiveResult<{ evidenceId: string; affected: ObjectiveAffected }> {
     return this.#change(author, (now) => {
       const { expectedRevision, evidenceId, evidence } = objectiveCorrectSchema.parse(input);
-      const current = this.#current(id, expectedRevision, { evenEnded: true });
+      const current = this.#current(author, id, expectedRevision, { evenEnded: true });
       const index = current.evidence.findIndex(({ id: known }) => known === evidenceId);
       const wrong = current.evidence[index];
       if (!wrong) throw new InvalidObjectiveChange(`There is no evidence ${evidenceId}`);
@@ -268,7 +273,8 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       });
-      return { objective, evidenceId: right.id, affected: affectedBy(objective, evidenceId) };
+      const affected = affectedBy(shownTo(author, objective), evidenceId);
+      return { objective, evidenceId: right.id, affected };
     });
   }
 
@@ -278,8 +284,8 @@ export class ObjectiveStore {
       const { from, into } = objectiveMergeSchema.parse(input);
       if (from.id === into.id)
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
-      const source = this.#current(from.id, from.expectedRevision);
-      const target = this.#current(into.id, into.expectedRevision);
+      const source = this.#current(author, from.id, from.expectedRevision);
+      const target = this.#current(author, into.id, into.expectedRevision);
       // Nobody else may see what an unconfirmed one says, and it would come along.
       if (source.isUnconfirmed || target.isUnconfirmed)
         throw new InvalidObjectiveChange("The owner has to say first whether each one goes on");
@@ -301,7 +307,7 @@ export class ObjectiveStore {
     author: ObjectiveAuthor,
   ): ObjectiveResult {
     return this.#change(author, (now) => {
-      const { nextWakeAt: _, ...current } = this.#current(id, expectedRevision);
+      const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision);
       const objective = this.#save({
         ...current,
         state: "waiting",
@@ -317,7 +323,7 @@ export class ObjectiveStore {
   end(id: string, input: ObjectiveEnd, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, (now) => {
       const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
-      const current = this.#current(id, expectedRevision);
+      const current = this.#current(author, id, expectedRevision);
       return {
         objective: this.#save({
           ...ended(current, state, author, now),
@@ -336,7 +342,8 @@ export class ObjectiveStore {
       return inOneTransaction(this.#database, () => {
         if (author.turn && !isReadable(this.#database, author.turn))
           throw new Refused({ ok: false, reason: "source_unavailable" });
-        return { ok: true as const, ...work(this.#now().toISOString()) };
+        const made = work(this.#now().toISOString());
+        return { ok: true as const, ...made, objective: shownTo(author, made.objective) };
       });
     } catch (error) {
       if (error instanceof Refused) return error.refusal;
@@ -352,14 +359,20 @@ export class ObjectiveStore {
     }
   }
 
-  #current(id: string, expectedRevision: number, { evenEnded = false } = {}): Objective {
-    const current = this.read(id);
-    if (!current) throw new Refused({ ok: false, reason: "not_found" });
-    if (current.revision !== expectedRevision)
+  #current(
+    author: ObjectiveAuthor,
+    id: string,
+    expectedRevision: number,
+    { evenEnded = false } = {},
+  ): Objective {
+    const objective = this.read(id);
+    if (!objective) throw new Refused({ ok: false, reason: "not_found" });
+    const current = shownTo(author, objective);
+    if (objective.revision !== expectedRevision)
       throw new Refused({ ok: false, reason: "conflict", current });
-    if (!evenEnded && !isObjectiveOpen(current))
+    if (!evenEnded && !isObjectiveOpen(objective))
       throw new Refused({ ok: false, reason: "ended", current });
-    return current;
+    return objective;
   }
 
   /** Whether the owner asks for this, in the app or in the turn that is answered. */
@@ -463,6 +476,10 @@ export class ObjectiveStore {
   }
 }
 
+/** Kate reads what others read, also when she answers the owner. */
+const shownTo = ({ by }: ObjectiveAuthor, objective: Objective): Objective =>
+  by === "user" ? objective : seenByOthers(objective);
+
 /** In the app the owner writes over what is there, and nobody says what that draws on. */
 const shownInApp = ({ by }: ObjectiveAuthor, objective: Objective) =>
   by === "user" ? objective : undefined;
@@ -508,13 +525,6 @@ function saveObjective(database: Database, changed: Objective): Objective {
 
 /** What the other legs read of it without opening it. */
 function shortForm(objective: Objective) {
-  // Its texts may repeat what was taken back, so nobody else finds them until the owner confirmed it.
-  if (objective.isUnconfirmed)
-    return {
-      title: "Objective",
-      summary: "The owner has to say whether it goes on",
-      openLoops: [],
-    };
   const { latest, waitingFor, mergedInto, isResultCorrected } = summarize(objective);
   return {
     title: objective.title,
@@ -536,7 +546,7 @@ function shortForm(objective: Objective) {
 /** Opening it shows the objective whole. */
 function writePointer(database: Database, objective: Objective): void {
   const { id, state, updatedAt, isUnconfirmed } = objective;
-  const { title, summary, openLoops } = shortForm(objective);
+  const { title, summary, openLoops } = shortForm(seenByOthers(objective));
   const sources = objectiveSources(objective);
   new ContextPointerStore(database, { ensureSchema: false }).upsertPointer({
     parentSessionId: id,

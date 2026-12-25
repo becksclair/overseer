@@ -409,6 +409,36 @@ const listed = (heading: string, lines: string[]) =>
 /** Above a result that nobody changes any more. */
 export const RESULT_CORRECTED = "The result rests on a fact that was corrected later.";
 
+/**
+ * What anyone but the owner reads of it. While they have to confirm it, its texts may repeat what was
+ * taken back, so nothing but its state is left.
+ */
+export function seenByOthers(objective: Objective): Objective {
+  if (!objective.isUnconfirmed) return objective;
+  const { id, revision, state, isPaused, createdAt, updatedAt, updatedBy, endedAt } = objective;
+  const waitingFor = askToGoOn("The owner has to say whether it goes on", updatedAt);
+  const { by, from, sources, at } = waitingFor;
+  return {
+    id,
+    revision,
+    state,
+    title: "Objective",
+    goal: "Something behind it was removed",
+    plan: { by, from, sources, at },
+    limits: [],
+    origin: null,
+    isUnconfirmed: true,
+    steps: [],
+    evidence: [],
+    ...(state === "waiting" && { waitingFor }),
+    ...(isPaused && { isPaused }),
+    createdAt,
+    updatedAt,
+    updatedBy,
+    ...(endedAt && { endedAt }),
+  };
+}
+
 /** All of it in words. */
 export function objectiveText(objective: Objective): string {
   const { goal, state, until, nextWakeAt, waitingFor, latest, result, limits, mergedInto } =

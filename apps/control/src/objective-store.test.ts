@@ -913,6 +913,54 @@ describe("forgetting", () => {
     expect(world.store.read(first.id)!.evidence).toEqual([]);
   });
 
+  test("only the owner reads an unconfirmed plan in an answer to a change", () => {
+    const { world, start, objective } = withTwoTurns();
+    excludeTask(world.ledger, "today", start.turn.id);
+    const { store } = world;
+    const { id, revision: expectedRevision } = store.read(objective.id)!;
+    const asked = world.asked("What about the parcel?");
+    const latest = { text: "Still open" };
+    const result = { text: "It is over" };
+    const evidence = { id: "found", text: "It was found", sources: [] };
+    const answers = (author: ObjectiveAuthor) => {
+      const { revision } = store.read(id)!;
+      return [
+        store.create(
+          { title: "Parcel", goal: "It is here", next: { kind: "wake" }, seenOpen: [] },
+          { ...author, turn: asked.turn },
+        ),
+        store.update(id, { expectedRevision: 1, latest }, author),
+        store.correct(id, { expectedRevision: revision, evidenceId: "sent", evidence }, author),
+        store.update(id, { expectedRevision: revision, latest }, author),
+      ];
+    };
+    // Kate still learns that there is one, and which revision a change has to name.
+    const seen = answers(asked);
+    expect(seen).toMatchObject([
+      { reason: "unseen", open: [{ id, title: "Objective" }] },
+      { reason: "conflict", current: { id, revision: expectedRevision, isUnconfirmed: true } },
+      { reason: "invalid" },
+      { ok: true, objective: { id, revision: expectedRevision + 1 } },
+    ]);
+    for (const text of ["lamp", "parcel"])
+      expect(JSON.stringify(seen).toLowerCase()).not.toContain(text);
+    expect(answers(owner)).toMatchObject([
+      { open: [{ title: "Return the lamp" }] },
+      { current: { title: "Return the lamp" } },
+      { reason: "invalid" },
+      { objective: { title: "Return the lamp" } },
+    ]);
+
+    // They can still say no in the chat.
+    const { revision } = store.read(id)!;
+    const over = store.end(id, { expectedRevision: revision, state: "stopped", result }, asked);
+    expect(over).toMatchObject({ ok: true, objective: { state: "stopped", title: "Objective" } });
+    expect(store.update(id, { expectedRevision: revision + 1, latest }, asked)).toMatchObject({
+      reason: "ended",
+      current: { title: "Objective" },
+    });
+  });
+
   test("a finished one is hidden too once a message behind its plan is taken back", () => {
     const { world, start, objective } = withTwoTurns();
     const input = { expectedRevision: 2, state: "done" as const, result: { text: "It is over" } };
