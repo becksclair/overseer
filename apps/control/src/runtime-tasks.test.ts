@@ -22,7 +22,11 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
-import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import {
+  PortableMcpPool,
+  type AllowedCallOutcome,
+  type PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -473,6 +477,7 @@ describe("sending work back to the operator", () => {
 
   test.each([
     "withdrawn",
+    "approved in vain",
     "answered after its task",
     "lost to a phone call after its task",
     "asked again behind a newer card",
@@ -493,7 +498,7 @@ describe("sending work back to the operator", () => {
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = (action: OperatorAction, context?: OperatorDispatchContext) => {
         if (context?.tools) foreground = context.tools;
-        return dispatch(action);
+        return dispatch(action, context);
       };
       const { pool, brainSubagents } = voicePluginFixture(ledger, dir, []);
       let bound: Parameters<BrainSubagentCoordinator["bind"]>[0] | undefined;
@@ -510,6 +515,7 @@ describe("sending work back to the operator", () => {
         },
       );
       let refusal: string | undefined;
+      const cameTo = Promise.withResolvers<AllowedCallOutcome>();
       const abort = new AbortController();
       try {
         const { authorizePluginCall } = bound!;
@@ -533,6 +539,7 @@ describe("sending work back to the operator", () => {
             mayAlreadyBeSent: false,
           },
           refuse: (reason) => (refusal = reason),
+          outcome: cameTo.promise,
           signal: abort.signal,
         };
         if (chat)
@@ -570,6 +577,27 @@ describe("sending work back to the operator", () => {
           instruction: "Also say hello to Theo",
         });
         expect(openAiRealtime.watched).toHaveLength(1);
+
+        if (ending === "approved in vain") {
+          inbox.socket.send(
+            JSON.stringify({
+              ...ownerCommand("voice-1", session.connectionEpoch, "approve-email"),
+              taskId: shown.taskId,
+              type: "ApprovalRespond",
+              payload: { approvalId: shown.approvalId, decision: "approve" },
+            }),
+          );
+          expect(await asking).toBeTrue();
+          expect(openAiRealtime.watched.at(-1)).not.toHaveProperty("toSay");
+          cameTo.resolve("not_run");
+          await until(() => openAiRealtime.watched.length === 3);
+          const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
+          expect(key).toBe(`approval-card:${shown.approvalId}`);
+          expect(brief).toStartWith("Not sent, although the owner approved it");
+          expect(brief).toContain('"mara@example.com"');
+          expect(toSay).toStartWith(brief);
+          return;
+        }
 
         if (ending !== "withdrawn") {
           operatorReply(operator, "answer", "The email is waiting for you");
@@ -634,8 +662,8 @@ describe("sending work back to the operator", () => {
         expect(await asking).toBeFalse();
         expect(refusal).toContain("withdrawn before the owner answered");
         expect(openAiRealtime.watched.map(({ key }) => key)).toEqual([
-          "approval-card",
-          "approval-card",
+          `approval-card:${shown.approvalId}`,
+          `approval-card:${shown.approvalId}`,
         ]);
         expect(openAiRealtime.watched.at(-1)?.brief).toContain("no longer on screen");
       } finally {

@@ -334,6 +334,12 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
   return Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
 }
 
+/**
+ * What a call came to once it was allowed. `not_run`: nothing reached the server. `refused`: the
+ * server answered with an error. `unknown`: it was asked, and no answer came that says.
+ */
+export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unknown";
+
 export type PortableMcpCallAuthorization = (invocation: {
   plugin: string;
   server: string;
@@ -350,6 +356,8 @@ export type PortableMcpCallAuthorization = (invocation: {
   details?: ActionDetails;
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
+  /** Settles when the call is over, and never rejects. */
+  outcome?: Promise<AllowedCallOutcome>;
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean;
 
@@ -1123,6 +1131,10 @@ export class PortableMcpPool {
       throw new PortableMcpError(`Plugin "${id.plugin}" is not enabled.`);
     }
 
+    const ended = Promise.withResolvers<AllowedCallOutcome>();
+    let cameTo: AllowedCallOutcome = "not_run";
+    using _ = { [Symbol.dispose]: () => ended.resolve(cameTo) };
+
     const epoch = this.#currentEpoch(id);
     const limitMs = Math.min(
       MAX_CALL_TIMEOUT_MS,
@@ -1212,6 +1224,7 @@ export class PortableMcpPool {
             refuse: (reason) => {
               refusal = reason;
             },
+            outcome: ended.promise,
             ...(options.signal && { signal: options.signal }),
           });
           // Calls that got no answer meanwhile may mean that this one would not get one either.
@@ -1244,7 +1257,7 @@ export class PortableMcpPool {
 
     /** For a call that was held back. An approval is good for one try. */
     const notRun = (reason: string) =>
-      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? " Nothing was sent or done. The owner had approved it, but that approval is used up, so they have to be asked again." : ""}`;
+      `MCP tool "${toolName}" did not run. ${reason}${needsApproval ? " Nothing was sent or done. The owner had approved it and does not know yet that it came to nothing. That approval is used up: another try needs their answer on a new card." : ""}`;
     /** Throws unless the owner still allows this plugin, over the connection the call would use. */
     const stillEnabled = async () => {
       const latestGrant = this.#grants.get(id);
@@ -1327,6 +1340,7 @@ export class PortableMcpPool {
     const signal = card.reviewed ? undefined : options.signal;
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
+    cameTo = "unknown";
     try {
       const result = await this.#callOnServer(
         conn,
@@ -1343,6 +1357,7 @@ export class PortableMcpPool {
       ) {
         throw new PortableMcpError("The MCP result did not match the declared output schema.");
       }
+      cameTo = result.isError ? "refused" : "done";
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
       // The review tool's own answer says that the owner is looking at the message.
       const unseen =
@@ -1363,11 +1378,13 @@ export class PortableMcpPool {
       // The server refuses these before it does anything, or was never asked.
       const unauthorized = signInNeeded(id, error);
       if (unauthorized) {
+        cameTo = "not_run";
         throw needsApproval
           ? new PortableMcpAuthRequiredError(id, notRun(unauthorized.message))
           : unauthorized;
       }
       if (error instanceof PortableMcpSignInChangedError) {
+        cameTo = "not_run";
         // Its connection is closed now, and the next one uses the new sign-in.
         if (!needsApproval && !again) return this.#callTool(id, toolName, input, options, true);
         throw new PortableMcpError(notRun(error.message));
@@ -1379,7 +1396,7 @@ export class PortableMcpPool {
       );
       if (card.reviewed) {
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent. Find out which before trying again.`,
+          `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it.`,
         );
       }
       throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}`);

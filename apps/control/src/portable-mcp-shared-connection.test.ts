@@ -12,7 +12,11 @@ import {
   OverseerMcpOAuthProvider,
   PortableMcpAuthRequiredError,
 } from "./portable-mcp-oauth.ts";
-import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import {
+  PortableMcpPool,
+  type AllowedCallOutcome,
+  type PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
 type Message = {
@@ -326,13 +330,20 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     async send(signal?: AbortSignal, tool = "send") {
       const card = Promise.withResolvers<string>();
       const answer = Promise.withResolvers<boolean>();
-      const authorize: PortableMcpCallAuthorization = ({ message }) => {
+      const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+      const authorize: PortableMcpCallAuthorization = ({ message, outcome }) => {
         card.resolve(message?.text ?? "");
+        ended.resolve(outcome);
         return answer.promise;
       };
       const result = pool.callTool(id, tool, { name: "v1" }, { authorize, signal });
       result.catch(card.reject);
-      return { shown: await card.promise, approve: () => answer.resolve(true), result };
+      return {
+        shown: await card.promise,
+        approve: () => answer.resolve(true),
+        result,
+        cameTo: ended.promise,
+      };
     },
     disable: () => ledger.plugins.setEnabled("notes", false),
     evict: () => pool.evict(id),
@@ -578,6 +589,22 @@ describe.each<Transport>(["http", "stdio"])("a card whose %s connection was lost
 });
 
 describe("a card", () => {
+  test("hears that the plugin answered what it allowed with an error", async () => {
+    await using plugin = await connectedPlugin("http");
+    const sending = await plugin.send();
+    plugin.web.instead = ({ id, method }) =>
+      method === "tools/call"
+        ? Response.json({
+            jsonrpc: "2.0",
+            id,
+            result: { content: [{ type: "text", text: "No such chat" }], isError: true },
+          })
+        : undefined;
+    sending.approve();
+    await sending.result.catch(() => {});
+    expect(await sending.cameTo).toBe("refused");
+  });
+
   test("sends nothing when its connection was lost and the message is another one now", async () => {
     await using plugin = await connectedPlugin("http");
     const sending = await plugin.send();
@@ -633,6 +660,7 @@ describe("a card", () => {
     const refused = await sending.result.catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(PortableMcpAuthRequiredError);
     expect(String(refused)).toMatch(nothingSent);
+    expect(await sending.cameTo).toBe("not_run");
     expect(plugin.server.state.sent).toBe(0);
   });
 
@@ -642,6 +670,7 @@ describe("a card", () => {
     plugin.web.accepted = "expired";
     sending.approve();
     await sending.result;
+    expect(await sending.cameTo).toBe("done");
     expect(plugin.web.sentAs).toEqual(["Bearer access-1"]);
   });
 });

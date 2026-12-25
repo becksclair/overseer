@@ -1,3 +1,4 @@
+import { cameToNothing } from "./plugin-approvals.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -862,7 +863,7 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     /**
      * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
-     * rule Overseer enforces, not outside data.
+     * rule Overseer enforces, not outside data. `toSay` is given to her at the next pause.
      */
     noteWatch?(input: {
       voiceSessionId: string;
@@ -872,6 +873,7 @@ export type OperatorRuntimeOptions = Omit<
       sources?: Sources;
       standing?: { whenSending?: string };
       bare?: boolean;
+      toSay?: string;
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -6404,12 +6406,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
+        const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
         options.openAiRealtime?.noteWatch?.({
           voiceSessionId: change.sessionId,
           providerSessionId: connection.providerSessionId,
-          key: "approval-card",
-          brief: controlPrompts(sessionLocale(change.sessionId)).approvalCardBrief(change),
-          sources: [],
+          // A card each, so that what became of one outlasts the next.
+          key: `approval-card:${change.approvalId}`,
+          brief: approvalCardBrief(change),
+          sources: recordedSources(ledger.database, change.sessionId, change.taskId),
+          bare: true,
+          // The owner tapped Send and takes it for done.
+          ...(cameToNothing(change.state) && { toSay: approvalCardBrief(change, true) }),
         });
       },
       onReminderCard: ({ sessionId, taskId: askedIn, approvalId, ...card }) => {

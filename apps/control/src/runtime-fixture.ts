@@ -412,9 +412,14 @@ export const openAiCall = (
 export class FakeOpenAiRealtime {
   waitForTurnEligibility?: () => Promise<void>;
   readonly nudges: string[] = [];
-  readonly watched: { key: string; brief: string; standing?: { whenSending?: string } }[] = [];
-  noteWatch({ key, brief, standing }: (typeof this.watched)[number]) {
-    this.watched.push({ key, brief, ...(standing && { standing }) });
+  readonly watched: {
+    key: string;
+    brief: string;
+    standing?: { whenSending?: string };
+    toSay?: string;
+  }[] = [];
+  noteWatch({ key, brief, standing, toSay }: (typeof this.watched)[number]) {
+    this.watched.push({ key, brief, ...(standing && { standing }), ...(toSay && { toSay }) });
     return true;
   }
   enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {

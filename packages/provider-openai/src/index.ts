@@ -849,6 +849,8 @@ type WatchFact = {
   standing?: StandingRule;
   toldWhenSending?: true;
   bare?: boolean;
+  /** Still to be said at the next pause. */
+  toSay?: string;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -7138,13 +7140,8 @@ export class OpenAiLiveGateway {
     // Work can outlive the connection that started it, and then only the host knows of it.
     const working = call.work || this.opts.activeTask?.(call.voiceSessionId) !== undefined;
     if (!fact || !working || call.closed || call.standby || this.blockedSend(call) !== fact) return;
-    const busy =
-      call.open.user ||
-      call.open.assistant ||
-      call.userSpeechStopped === false ||
-      Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0);
     if (
-      !busy &&
+      !this.isSomeoneSpeaking(call) &&
       this.append(call, "commentary", call.work?.callId, fact.standing!.whenSending!, [])
     ) {
       fact.toldWhenSending = true;
@@ -7153,12 +7150,37 @@ export class OpenAiLiveGateway {
     setTimeout(() => this.tellBlockedSend(call, fact), 100).unref?.();
   }
 
+  private isSomeoneSpeaking(call: ActiveCall): boolean {
+    return (
+      call.open.user !== undefined ||
+      call.open.assistant !== undefined ||
+      call.userSpeechStopped === false ||
+      Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0)
+    );
+  }
+
+  /** She has it silently by now. Unless it was replaced or taken back, she gets to say it too. */
+  private sayFact(call: ActiveCall, key: string, fact: WatchFact): void {
+    if (call.closed || call.analysis || call.privateExit || !fact.toSay) return;
+    if (call.watchFacts.get(key) !== fact) return;
+    if (
+      !call.standby &&
+      !this.isSomeoneSpeaking(call) &&
+      this.append(call, "commentary", undefined, fact.toSay, fact.sources)
+    ) {
+      delete fact.toSay;
+      return;
+    }
+    setTimeout(() => this.sayFact(call, key, fact), 100).unref?.();
+  }
+
   /**
    * Give the voice model the latest silent update about something she watches. `key` names the
    * watched thing: a newer update replaces the older one, and says so, instead of piling up.
    * `standing` is for a rule Overseer itself enforces: she can rely on it, so it is not wrapped as
    * outside data, and it stays through a compaction. `bare` is for a fact Overseer itself states
-   * about what is happening: it goes as it is, with no word on what to do with it.
+   * about what is happening: it goes as it is, with no word on what to do with it. `toSay` is for
+   * one she should not keep to herself: she has it silently at once, and is given this at a pause.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -7169,6 +7191,7 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     standing?: StandingRule;
     bare?: boolean;
+    toSay?: string;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
@@ -7185,6 +7208,7 @@ export class OpenAiLiveGateway {
       sources: input.standing ? [] : (input.sources ?? "unknown"),
       ...(input.standing && { standing: input.standing }),
       ...(input.bare && { bare: true }),
+      ...(input.toSay && { toSay: input.toSay }),
     });
     while (call.watchFacts.size > MAX_WATCH_FACTS) {
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
@@ -8402,6 +8426,7 @@ export class OpenAiLiveGateway {
         )
           break;
         call.watchPending.delete(key);
+        if (fact?.toSay) this.sayFact(call, key, fact);
       }
       if (call.watchPending.size === 0) return;
     }
