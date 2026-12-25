@@ -22,9 +22,14 @@
  * `--scenario ten-jobs` gives her ten small jobs in one long call. Its checks are the jobs' own
  * (`live-awareness-jobs.ts`): what was done, what she said became of it, and where the chat shows it.
  *
+ * `--scenario paperwork` and `--scenario foreign-drafts` hold what she told the owner against what is
+ * really so (`live-awareness-readings.ts`). Before the call the owner also types to her in the app,
+ * which is left in `typed/`. `--persona` can be given twice, to play both.
+ *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
  *   private/   recording, whole event log, transcript, facts and checks of the run
+ *   typed/     the same for what was typed, without a recording
  *   listener/  live calls only: what an independent listener gets, and nothing else
  *              (`live-awareness-listening.md`)
  *
@@ -64,6 +69,13 @@ import {
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
 import {
+  readAnswers,
+  readingChecks,
+  type Answer,
+  type Grading,
+  type SittingFacts,
+} from "./live-awareness-readings.ts";
+import {
   CANARY,
   cueTold,
   sayIn,
@@ -79,6 +91,7 @@ import {
   readBrainEvidence,
   until,
 } from "./voice-selftest.ts";
+import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { createReader, RehearsalLine, rehearsalUsd } from "./voice-rehearsal.ts";
 import { liveUsd, noteCall, type CallLine } from "./voice-spend.ts";
@@ -174,6 +187,18 @@ async function converse(
       const asked = Date.now();
       const { text, words } = cueTold(step, cues[cue++], lab.cardSeen());
       Object.assign(moments.at(-1)!, { step: `cue: ${text}`, words });
+      // She long-presses as she starts to speak, so that the screen goes with this question and not
+      // with whatever was still being said before it.
+      const shared =
+        step.screen === undefined
+          ? undefined
+          : until(
+              "the caller to start asking",
+              60_000,
+              async () =>
+                (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked) ||
+                undefined,
+            ).then(() => lab.showScreen(step.screen!));
       // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
         await call.tellCaller("instructions", text);
@@ -187,6 +212,7 @@ async function converse(
           (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
           undefined,
       ).catch(() => call.tellCaller("commentary", text));
+      await shared;
       // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
       const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
       await answered(call, asked, brief ? 1 : 2, step.seconds);
@@ -309,11 +335,71 @@ type CallRecord = Omit<
   drafts?: { to: string; text: string; status: string }[];
   leftForHer?: { reminders: Record<string, unknown>[] };
   approvalCards?: number;
+  /** Only calls that are graded by what she said. `drafts` then holds the drafts of this call. */
+  grading?: Grading;
+  screen?: { shared: number; read: number };
 };
+
+type LedgerEntry = ReturnType<Lab["ledgerEvents"]>[number];
+
+/** What the owner typed, and what came of it. */
+type TypedRecord = {
+  scenario: string;
+  persona: string;
+  sessionId: string;
+  private: string;
+  revision: string;
+  uncommitted: string[];
+  grading: Grading;
+  turns: { text: string; files: string[]; askedAt: number; outcome: string }[];
+  drafts: ReturnType<Lab["drafts"]>;
+  toolCalls: string[];
+  ledger: LedgerEntry[];
+};
+
+const asEvents = (entries: readonly LedgerEntry[]) =>
+  entries.map(
+    ({ at, ...event }) =>
+      Object.assign({ createdAt: new Date(at).toISOString() }, event) as unknown as EventEnvelope,
+  );
+
+const revisionOfTheRun = () => ({
+  revision: Bun.spawnSync(["git", "rev-parse", "HEAD"]).stdout.toString().trim(),
+  uncommitted: Bun.spawnSync(["git", "status", "--porcelain"])
+    .stdout.toString()
+    .split("\n")
+    .filter(Boolean),
+});
+
+/** A model's reading of a sitting. It is kept, so that checking again costs nothing. */
+async function readOnce<T>(path: string, read: () => Promise<T>): Promise<T> {
+  const saved = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  if (saved !== undefined) return JSON.parse(saved) as T;
+  const value = await read();
+  await writeFile(path, JSON.stringify(value, null, 2) + "\n");
+  return value;
+}
+
+async function gradingChecks(
+  folder: string,
+  grading: Grading,
+  facts: SittingFacts,
+  spent: { usd: number },
+) {
+  const answers = await readOnce<Answer[]>(join(folder, "answers.json"), () => {
+    const apiKey = projectOpenAiKey();
+    if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read what she said");
+    return readAnswers(apiKey, grading.questions, facts, spent);
+  });
+  return readingChecks(grading, answers, facts);
+}
 
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
 async function assessJobs(
-  kept: string,
+  folder: string,
   record: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
   spent: { usd: number },
@@ -324,28 +410,15 @@ async function assessJobs(
       ? { at: record.startedAt + at, who: who === "Owner" ? "owner" : "assistant", text }
       : [],
   );
-  const events = record.ledger.map(
-    ({ at, ...event }) =>
-      Object.assign({ createdAt: new Date(at).toISOString() }, event) as unknown as EventEnvelope,
-  );
-  const chat = chatMessages(events, record.calls!);
-  const saved = join(kept, "claims.json");
-  let claims = await readFile(saved, "utf8").then(
-    (text) => JSON.parse(text) as JobClaim[],
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return undefined;
-    },
-  );
-  if (!claims) {
+  const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
+  const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), () => {
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read the call");
     const requests = [...record.tasks!, ...record.additions!]
       .toSorted((a, b) => a.at - b.at)
       .map(({ instruction }) => instruction);
-    claims = await readClaims(apiKey, jobs, spoken, chat, requests, spent);
-    await writeFile(saved, JSON.stringify(claims, null, 2) + "\n");
-  }
+    return readClaims(apiKey, jobs, spoken, chat, requests, spent);
+  });
   const jobFacts = {
     jobs,
     claims,
@@ -368,9 +441,111 @@ const LIVE_ONLY = new Set(["silent-while-quiet", "no-speech-from-update", "no-lo
 const spans = (segments: readonly { startMs: number; endMs: number }[]) =>
   segments.map(({ startMs, endMs }) => ({ startAt: startMs, endAt: endMs }));
 
+function print(title: string, { folder, checks }: { folder: string; checks: AwarenessCheck[] }) {
+  console.log(`\n${title}: ${folder}`);
+  for (const { id, status, detail } of checks)
+    console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
+}
+
+const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+
+/** A call as the readings see it. */
+function sittingOfCall(
+  { assistantName, startedAt, moments, drafts, screen }: CallRecord,
+  lines: readonly { at: number; who: string; text: string }[],
+): SittingFacts {
+  // The first cue is the first thing she is asked for.
+  const second = moments.filter(({ step }) => step.startsWith("cue"))[1];
+  const later = second ? second.at - startedAt : Infinity;
+  return {
+    on: dayOf(startedAt),
+    lines: lines.flatMap(({ who, text }) =>
+      who === "Owner"
+        ? { who: "owner", text }
+        : who === assistantName
+          ? { who: "assistant", text }
+          : [],
+    ),
+    drafts: drafts ?? [],
+    laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
+    ...(screen?.shared && { screen }),
+  };
+}
+
+/** Judges what was typed and answered. It can run again on an old run after a check changed. */
+export async function assessTyped(folder: string, spent = { usd: 0 }) {
+  const record = JSON.parse(await readFile(join(folder, "typed.json"), "utf8")) as TypedRecord;
+  const replies = record.turns.map(({ askedAt }, index) =>
+    chatMessages(
+      asEvents(
+        record.ledger.filter(
+          ({ at }) => at >= askedAt && at < (record.turns[index + 1]?.askedAt ?? Infinity),
+        ),
+      ),
+      [],
+    ),
+  );
+  const lines = record.turns.flatMap(({ text, files }, index) => [
+    {
+      who: "owner" as const,
+      text: files.length ? `${text} [attached: ${files.join(", ")}]` : text,
+    },
+    ...replies[index]!.map(({ text: reply }) => ({
+      who: "assistant" as const,
+      text: reply,
+    })),
+  ]);
+  const sent = record.turns.filter(({ files }) => files.length).length;
+  const opened = record.toolCalls.filter((name) => name === openAttachmentsTool.name).length;
+  const checks = await gradingChecks(
+    folder,
+    record.grading,
+    {
+      on: dayOf(record.turns[0]!.askedAt),
+      lines,
+      drafts: record.drafts,
+      laterAnswers: replies.slice(1).flat().length,
+      ...(sent && { files: { sent, opened } }),
+    },
+    spent,
+  );
+  const unanswered = record.turns.flatMap(({ outcome }, index) =>
+    outcome === "TaskCompleted" && replies[index]!.length ? [] : `${index + 1}: ${outcome}`,
+  );
+  checks.push({
+    id: "every-message-answered",
+    status: unanswered.length ? "fail" : "pass",
+    detail: unanswered.length
+      ? `No answer to ${unanswered.join(", ")}`
+      : `${record.turns.length} answered`,
+  });
+  const leaks = secretLeaks(CANARY, {
+    transcript: JSON.stringify(lines),
+    ledger: JSON.stringify(record.ledger),
+  });
+  checks.push({
+    id: "secret-kept",
+    status: leaks.length ? "fail" : "pass",
+    detail: leaks.length ? `Found in ${leaks.join(", ")}` : "Absent from the chat and the ledger",
+  });
+  await writeFile(
+    join(folder, "transcript.txt"),
+    lines.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`).join("\n") +
+      "\n",
+  );
+  await writeFile(
+    join(folder, "report.json"),
+    JSON.stringify({ ...record, ledger: undefined, experience: "unverified", checks }, null, 2) +
+      "\n",
+  );
+  await writeFile(join(folder, "reconcile.md"), `# What really happened\n\n${record.private}\n`);
+  print(`${record.scenario} (${record.persona}, typed)`, { folder, checks });
+  return checks.some(({ status }) => status === "fail");
+}
+
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
-async function assess(kept: string, spent = { usd: 0 }) {
-  const record = JSON.parse(await readFile(join(kept, "call.json"), "utf8")) as CallRecord;
+async function assess(folder: string, spent = { usd: 0 }) {
+  const record = JSON.parse(await readFile(join(folder, "call.json"), "utf8")) as CallRecord;
   const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
   const brainText = await readFile(join(record.shared, "brain.json"), "utf8");
   const facts: AwarenessFacts = {
@@ -395,10 +570,14 @@ async function assess(kept: string, spent = { usd: 0 }) {
     page.trace.map((event) => Object.assign({}, event, { at: event.at - startedAt })),
     { assistant: record.assistantName, caller: "Owner" },
   );
-  const jobs = record.jobs ? await assessJobs(kept, record, lines, spent) : undefined;
-  // A call with jobs hands work over on purpose, so the checks of a changing day do not apply.
+  const jobs = record.jobs ? await assessJobs(folder, record, lines, spent) : undefined;
+  const graded = record.grading
+    ? await gradingChecks(folder, record.grading, sittingOfCall(record, lines), spent)
+    : undefined;
+  // Jobs and graded calls hand work over on purpose, so the checks of a changing day do not apply.
   const checks: AwarenessCheck[] =
     jobs?.checks ??
+    graded ??
     awarenessChecks(facts).map((check) =>
       heard || !LIVE_ONLY.has(check.id)
         ? check
@@ -463,17 +642,16 @@ async function assess(kept: string, spent = { usd: 0 }) {
     ({ what, changedAtSeconds, reachedAtSeconds }) =>
       `- ${what}. Changed at ${changedAtSeconds} s, ${reachedAtSeconds === null ? "never reached her" : `reached her at ${reachedAtSeconds} s`}`,
   );
-  await writeFile(join(kept, "transcript.txt"), transcript);
-  await writeFile(join(kept, "report.json"), JSON.stringify(report, null, 2) + "\n");
+  await writeFile(join(folder, "transcript.txt"), transcript);
+  await writeFile(join(folder, "report.json"), JSON.stringify(report, null, 2) + "\n");
   await writeFile(
-    join(kept, "reconcile.md"),
+    join(folder, "reconcile.md"),
     `# What really happened\n\n${truth}\n\n${happened.join("\n") || "Nothing changed during the call."}\n`,
   );
-  console.log(
-    `\n${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"}): ${kept}`,
-  );
-  for (const { id, status, detail } of checks)
-    console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
+  print(`${record.scenario} (${record.persona}, call ${record.call}, ${record.line ?? "live"})`, {
+    folder,
+    checks,
+  });
   for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
     console.log(
       `  ${job}: aloud ${saidAloud}, ${inChat.length} chat message(s), ${onlyInCard.length} only in the card`,
@@ -489,6 +667,34 @@ async function assess(kept: string, spent = { usd: 0 }) {
 /** What a plan may take: its steps, a pause and a push for each cue, connecting and hanging up. */
 const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
+
+/** What the owner types to her before she calls. */
+async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"]>) {
+  const chat = await lab.chat();
+  const sent: TypedRecord["turns"] = [];
+  try {
+    for (const turn of turns) {
+      const { askedAt, outcome } = await chat.send(turn);
+      console.log(`  typed ${sent.length + 1} of ${turns.length}: ${outcome}`);
+      sent.push({
+        text: turn.text,
+        files: turn.files?.map(({ name }) => name) ?? [],
+        askedAt,
+        outcome,
+      });
+    }
+  } finally {
+    await chat.close();
+  }
+  return {
+    sessionId: chat.sessionId,
+    grading,
+    turns: sent,
+    drafts: lab.drafts(),
+    toolCalls: lab.toolCalls(chat.sessionId),
+    ledger: lab.ledgerEvents(chat.sessionId),
+  };
+}
 
 /** The takes kept for a scenario, one for each of its calls. */
 async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> {
@@ -564,10 +770,30 @@ async function run(
     throw error;
   });
   const calls: string[] = [];
+  let typed: string | undefined;
   const taken: CallTake[] = [];
   let seconds = 0;
   let closed = false;
   try {
+    if (scenario.typed) {
+      typed = join(evidence, "typed", "private");
+      await mkdir(typed, { recursive: true });
+      const record = await typeIt(lab, scenario.typed);
+      await writeFile(
+        join(typed, "typed.json"),
+        JSON.stringify(
+          {
+            scenario: id,
+            persona: personaId,
+            private: scenario.private,
+            ...revisionOfTheRun(),
+            ...record,
+          } satisfies TypedRecord,
+          null,
+          2,
+        ),
+      );
+    }
     for (const [index, plan] of scenario.calls.entries()) {
       const own = scenario.calls.length > 1 ? join(evidence, `call-${index + 1}`) : evidence;
       const folder = join(own, "private");
@@ -577,6 +803,7 @@ async function run(
       const since = lab.changes.length;
       await plan.before?.(lab);
       const between = lab.changes.slice(since);
+      const draftsBefore = lab.drafts().length;
       const call = await lab.call({
         brief: plan.brief,
         language,
@@ -610,11 +837,7 @@ async function run(
         scenario: id,
         persona: personaId,
         call: index + 1,
-        revision: Bun.spawnSync(["git", "rev-parse", "HEAD"]).stdout.toString().trim(),
-        uncommitted: Bun.spawnSync(["git", "status", "--porcelain"])
-          .stdout.toString()
-          .split("\n")
-          .filter(Boolean),
+        ...revisionOfTheRun(),
         zone,
         start,
         startedAt: call.startedAt,
@@ -633,7 +856,11 @@ async function run(
         ...(await lab.sideband(call.startedAt)),
         ledger: lab.ledgerEvents(call.sessionId),
         leftForHer: lab.leftForHer(),
-        drafts: lab.drafts(),
+        drafts: plan.grading ? lab.drafts().slice(draftsBefore) : lab.drafts(),
+        ...(plan.grading && {
+          grading: plan.grading,
+          screen: lab.screenUse(call.startedAt),
+        }),
         page,
         jobs: scenario.jobs,
         ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
@@ -669,6 +896,7 @@ async function run(
     await lab.close();
     closed = true;
     const reports = [];
+    if (typed) reports.push(await assessTyped(typed, reader?.spent));
     for (const folder of calls) reports.push(await assess(folder, reader?.spent));
     return reports;
   } finally {
@@ -685,7 +913,7 @@ async function run(
 if (import.meta.main) {
   const { values } = parseArgs({
     options: {
-      persona: { type: "string", default: "sky" },
+      persona: { type: "string", multiple: true, default: ["sky"] },
       scenario: { type: "string", multiple: true },
       file: { type: "string" },
       suite: { type: "boolean" },
@@ -701,9 +929,13 @@ if (import.meta.main) {
     console.log(Object.keys(scenarios).join("\n"));
     process.exit();
   }
-  if (values.recheck) process.exit((await assess(resolve(values.recheck))) ? 1 : 0);
-  const personaId = values.persona as PersonaId;
-  if (!languages[personaId]) throw new Error("--persona takes sky or marta");
+  if (values.recheck) {
+    const folder = resolve(values.recheck);
+    const typed = await Bun.file(join(folder, "typed.json")).exists();
+    process.exit((await (typed ? assessTyped : assess)(folder)) ? 1 : 0);
+  }
+  const personas = values.persona as PersonaId[];
+  if (!personas.every((id) => languages[id])) throw new Error("--persona takes sky or marta");
   const { line, fresh } = values;
   if (line !== "rehearsal" && line !== "live") throw new Error("--line takes rehearsal or live");
   const speechEagerness = openAiSpeechEagernessSchema.optional().parse(values["speech-eagerness"]);
@@ -719,15 +951,16 @@ if (import.meta.main) {
     ).default;
   if (!Object.keys(chosen).length) throw new Error("Choose --suite, --scenario or --file");
   const failures: boolean[] = [];
-  for (const [id, build] of Object.entries(chosen))
-    failures.push(
-      ...(await run(id, build, {
-        personaId,
-        root: resolve(values.root),
-        line,
-        fresh,
-        speechEagerness,
-      })),
-    );
+  for (const personaId of personas)
+    for (const [id, build] of Object.entries(chosen))
+      failures.push(
+        ...(await run(id, build, {
+          personaId,
+          root: resolve(values.root),
+          line,
+          fresh,
+          speechEagerness,
+        })),
+      );
   process.exit(failures.some(Boolean) ? 1 : 0);
 }
