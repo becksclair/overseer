@@ -444,6 +444,29 @@ describe("what keeps it going", () => {
     expect(world.update(paused, { next }, owner)).toMatchObject({ state: "active" });
   });
 
+  test("a question goes on with the owner's words, not with a button", () => {
+    const world = open();
+    const question = {
+      kind: "waiting" as const,
+      for: "owner" as const,
+      text: "Which of the two lamps do you want?",
+    };
+    const first = world.create(world.asked("Find a new lamp"), { next: question });
+    const next = { kind: "wake" as const };
+    const press = (objective: Objective) =>
+      world.store.update(objective.id, { expectedRevision: objective.revision, next }, owner);
+    expect(refused(press(first))).toBe("needs_owner");
+
+    // A pause ends with the button, and the question is still there.
+    const paused = done(world.store.pause(first.id, { expectedRevision: 1 }, owner));
+    const asking = done(press(paused));
+    expect(asking).toMatchObject({ state: "waiting", waitingFor: { text: question.text } });
+    expect(asking.isPaused).toBeUndefined();
+    expect(world.update(asking, { next }, world.asked("The green one"))).toMatchObject({
+      state: "active",
+    });
+  });
+
   test("a paused one stays paused when its reason is forgotten", () => {
     const world = open();
     const first = world.create(world.asked("Follow the return"));
@@ -533,6 +556,23 @@ describe("what keeps it going", () => {
     expect(JSON.stringify(world.store.read(from.id))).not.toContain("brass");
     expect(world.pointer(from)).toMatchObject({ sources: [] });
     expect(world.pointer(from).summary).toStartWith("Another objective has its work now");
+  });
+
+  test("a question to the owner is still one after merging", () => {
+    const world = open();
+    const into = world.create(world.asked("Follow the return"), {
+      next: { kind: "waiting", for: "person", text: "The shop answers" },
+    });
+    const from = world.create(world.asked("Find a new lamp"), {
+      next: { kind: "waiting", for: "owner", text: "Which colour?" },
+    });
+    const both = {
+      from: { id: from.id, expectedRevision: 1 },
+      into: { id: into.id, expectedRevision: 1 },
+    };
+    expect(done(world.store.merge(both, kate))).toMatchObject({
+      waitingFor: { kind: "owner", text: "The shop answers; Which colour?" },
+    });
   });
 
   test("merging does not let a paused one go on", () => {
@@ -778,7 +818,7 @@ describe("forgetting", () => {
       expect(asking).toMatchObject({
         isUnconfirmed: true,
         origin: first.origin,
-        waitingFor: { kind: "owner" },
+        waitingFor: { kind: "owner", isGoOnEnough: true },
       });
       // The plan is still there for its owner.
       expect(asking).toMatchObject({ title: changed.title, goal: changed.goal });

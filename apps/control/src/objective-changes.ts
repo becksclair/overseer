@@ -3,6 +3,7 @@ import {
   isObjectiveOpen,
   isObjectiveResultCorrected,
   joinSources,
+  needsOwnerWords,
   type NewObjectiveEvidence,
   type Objective,
   type ObjectiveAffected,
@@ -244,7 +245,11 @@ export function absorb(into: Objective, from: Objective): Objective {
     into.waitingFor,
     waitingFor && waitingFor !== into.waitingFor ? cited(waitingFor) : undefined,
   ].filter((wait) => !!wait);
-  const [first] = waits;
+  // A question to the owner must not pass for something that happens by itself.
+  const first =
+    waits.find((wait) => needsOwnerWords({ waitingFor: wait })) ??
+    waits.find(({ kind }) => kind === "owner") ??
+    waits[0];
   const until = earliest(into.until, from.until);
   const nextWakeAt = earliest(into.nextWakeAt, otherWake);
   return {
@@ -384,6 +389,7 @@ export function withoutTurns(
     state: "waiting",
     waitingFor: {
       kind: "owner",
+      isGoOnEnough: true,
       text: `${removed} was removed. Should it go on?`,
       evidence: [],
       by: "overseer",

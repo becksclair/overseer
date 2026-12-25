@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   areNamed,
   isObjectiveOpen,
+  needsOwnerWords,
   objectiveCorrectSchema,
   objectiveCreateSchema,
   objectiveEndSchema,
@@ -306,6 +307,7 @@ export class ObjectiveStore {
         waitingFor: current.waitingFor ?? {
           ...learned({ text: "Paused" }, stamper(author, now)),
           kind: "owner",
+          isGoOnEnough: true,
         },
         isPaused: true,
         updatedAt: now,
@@ -409,7 +411,7 @@ export class ObjectiveStore {
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
-    const { waitingFor: _, isPaused: __, isUnconfirmed: ___, nextWakeAt: ____, ...rest } = current;
+    const { waitingFor, isPaused, isUnconfirmed: _, nextWakeAt: __, ...rest } = current;
     if (next.at && next.at <= now)
       throw new InvalidObjectiveChange("The next wake is in the past. Leave the time out for now");
     if (isHeld(current)) {
@@ -417,6 +419,16 @@ export class ObjectiveStore {
       rest.origin ??= author.turn ?? null;
     }
     if (next.kind === "wake") {
+      // The app only says to go on, which does not answer a question.
+      if (needsOwnerWords(current) && author.by === "user" && !author.turn) {
+        if (!isPaused)
+          throw new Refused({
+            ok: false,
+            reason: "needs_owner",
+            message: "It waits for an answer, which belongs in the chat",
+          });
+        return dueBy({ ...rest, state: "waiting", waitingFor }, now);
+      }
       return dueBy({ ...rest, state: "active", nextWakeAt: next.at ?? now }, now);
     }
     return dueBy(
