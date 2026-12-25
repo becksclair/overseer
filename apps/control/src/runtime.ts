@@ -7003,13 +7003,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedContextEpoch: binding.contextEpoch,
             };
             // A call that goes on keeps what it said from a camera or screen. A new one does not get
-            // it from earlier calls.
+            // it from earlier calls. A connection that replaces the media of a call goes on with it
+            // only if nothing names another call.
             const continued = openAiConnections.get(sessionId);
             const later: LaterCall = {
               callId:
-                continued && (analysisSwap || continued.pendingMediaReplacement)
+                continued && analysisSwap
                   ? knownCallId(continued)
-                  : (voiceCallId ?? desktopAttemptId),
+                  : knownCallId({
+                      voiceCallId,
+                      desktopAttemptId,
+                      providerSessionIds: continued?.pendingMediaReplacement
+                        ? continued.providerSessionIds
+                        : undefined,
+                    }),
             };
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
@@ -7334,15 +7341,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const briefing = ownerBriefing?.instructionsBlock;
                 return briefing ? `${base}\n\n${briefing}` : base;
               };
-              const callId = knownCallId({
-                voiceCallId,
-                desktopAttemptId,
-                providerSessionIds: recoveringMediaConnection?.providerSessionIds,
-              });
               /** An earlier connection of this call held what may not be named, or was Reset. */
               const isLimited = () =>
-                callId !== undefined &&
-                callLimit(ledger.database, sessionId, callId).keptOut < Infinity;
+                later.callId !== undefined &&
+                callLimit(ledger.database, sessionId, later.callId).keptOut < Infinity;
               /** The call is given something from before sources were recorded. */
               let isUnrecorded = false;
               /**

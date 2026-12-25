@@ -800,6 +800,19 @@ test.each([
   expect(recordedSources(ledger.database, "voice-1", steer.taskId!)).toEqual(expected);
 });
 
+test("a call that replaces the media of another does not get what that one saw", async () => {
+  const connectionEpoch = await connect("voice-1");
+  const attempt = () => ({ connectionEpoch, desktopAttemptId: crypto.randomUUID() });
+  const first = attempt();
+  await openAiCall(runtime, "POST", first);
+  await say("user", "Look in the shed, please.", 1_000, []);
+  await say("assistant", "There is a marzipan submarine in it.", 1_500, "kept-out");
+  await openAiCall(runtime, "DELETE", { ...first, reason: "media-recovery" });
+  realtime.providerSessionId = "rtc_other";
+  expect((await openAiCall(runtime, "POST", attempt())).ok).toBe(true);
+  expect(JSON.stringify(realtime.created.at(-1)!.contextSnapshot)).not.toContain("marzipan");
+});
+
 test("a verdict that comes while a call is prepared changes its words and their labels alike", async () => {
   const connectionEpoch = await connect("voice-1");
   append(ledger, "voice-1", {
