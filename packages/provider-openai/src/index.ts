@@ -3739,7 +3739,8 @@ export class OpenAiLiveGateway {
   /**
    * The transcriber writes sounds like "[laugh ]" between the words, and a turn can end inside one.
    * What is left of it is closed here and taken off the next turn. After "[laugh Yes, please" the
-   * transcriber may only have forgotten the end, so everything there stays as it is.
+   * transcriber may only have forgotten the end, so everything there stays as it is. A pause inside the
+   * word itself, "[la" and "ugh ]", is not repaired: "ugh" may be a word of its own.
    */
   private withWholeSoundNotes(call: ActiveCall, turn: OpenTurn): string {
     let text = turn.text.trim();
