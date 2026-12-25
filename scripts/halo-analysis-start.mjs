@@ -282,7 +282,9 @@ export async function proveAnalysisStart(page, { shot }) {
 
   await set({ offline: true });
   await toggle.tap();
-  await message.filter({ hasText: "Overseer is unreachable." }).waitFor();
+  // The call asks for 15 seconds where it belongs before it gives up.
+  await label("Connecting");
+  await message.filter({ hasText: "Overseer is out of reach" }).waitFor({ timeout: 25_000 });
   await idle();
   await set({ offline: false });
   await ordinaryCall(0);

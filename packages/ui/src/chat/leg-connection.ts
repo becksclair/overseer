@@ -4,6 +4,12 @@ import { Interrupted } from "./outbox.ts";
 const retryAfter = (failures: number) => Math.min(1_000 * 2 ** (failures - 1), 30_000);
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+function createLife() {
+  const life = Promise.withResolvers<never>();
+  life.promise.catch(() => {});
+  return life;
+}
+
 /** The way for one message. It is only for the leg and the connection that it began on. */
 export type Route = {
   sessionId: string;
@@ -22,8 +28,8 @@ export type Route = {
  * the connection for another leg goes through `visit`, and never while a message is on its way.
  */
 export function createLegConnection(options: {
-  /** Asks the daemon for the leg to go on with. */
-  next(): Promise<ConversationLeg>;
+  /** Asks the daemon for the leg to go on with, until the signal says that nobody waits any more. */
+  next(signal?: AbortSignal): Promise<ConversationLeg>;
   connect(leg: ConversationLeg): Promise<unknown>;
   /** The leg this device is connected to, or on its way back to. */
   current(): string | undefined;
@@ -44,6 +50,8 @@ export function createLegConnection(options: {
   let calls = 0;
   /** Messages and visits, one after the other. */
   let last: Promise<unknown> = Promise.resolve();
+  /** Changes when this device is signed out, and rejects then. */
+  let life = createLife();
   let wake: (() => void) | undefined;
 
   const pause = (failures: number) =>
@@ -154,9 +162,13 @@ export function createLegConnection(options: {
         routeTo(sessionId, () => isOn(sessionId));
         return work();
       }),
-    /** Waits no more for messages that are on their way, because this device was signed out. */
+    /** This device was signed out. What waits, visits too, does not begin any more. */
     forget() {
+      life.reject(new Error("This device was signed out"));
+      life = createLife();
       last = Promise.resolve();
+      visit = undefined;
+      visits = calls = 0;
     },
     /**
      * Uses the connection for another leg, once no message is on its way. The work leaves no
@@ -164,54 +176,62 @@ export function createLegConnection(options: {
      */
     async visit<T>(work: () => Promise<T>): Promise<T> {
       if (calls || options.held() !== undefined) throw new Error("End the call first.");
+      const began = life;
       visits += 1;
       wake?.();
+      const visited = exclusively(async () => {
+        if (began !== life) return began.promise;
+        const own = (visit = {});
+        try {
+          return await work();
+        } finally {
+          if (visit === own) visit = undefined;
+        }
+      });
       try {
-        return await exclusively(async () => {
-          const own = (visit = {});
-          try {
-            return await work();
-          } finally {
-            if (visit === own) visit = undefined;
-          }
-        });
+        return await Promise.race([visited, began.promise]);
       } finally {
-        visits -= 1;
+        if (began === life) visits -= 1;
       }
     },
     /**
      * Starts a call, which makes its own connection to the leg that the daemon names. Asks until it
-     * answers and gives up after this time, because a call in another part of the conversation is
-     * worse than none.
+     * answers, and connects again if the daemon names another leg meanwhile. Gives up when all of it
+     * takes longer than this, because a call in another part of the conversation is worse than none.
      */
     async call<T>(within: number, connect: (leg: ConversationLeg) => Promise<T>): Promise<T> {
+      const began = life;
       calls += 1;
-      let isLate = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          isLate = true;
-          reject(new Error("Overseer is out of reach right now. Try again in a moment."));
-        }, within);
-      });
+      const waiting = new AbortController();
+      const { signal } = waiting;
+      const late = Promise.withResolvers<never>();
+      const timer = setTimeout(() => {
+        const error = new Error("Overseer is out of reach right now. Try again in a moment.");
+        waiting.abort(error);
+        late.reject(error);
+      }, within);
+      const inTime = <R>(work: Promise<R>) => Promise.race([work, late.promise, began.promise]);
       const named = async () => {
         if (visits) await last;
         for (let failures = 1; ; failures++) {
+          signal.throwIfAborted();
           try {
-            return await options.next();
-          } catch (error) {
-            if (isLate) throw error;
+            return await options.next(signal);
+          } catch {
             await sleep(retryAfter(failures));
           }
         }
       };
       try {
-        const leg = await Promise.race([named(), late]);
-        clearTimeout(timer);
-        return await connect(leg);
+        for (;;) {
+          const leg = await inTime(named());
+          const connected = await inTime(connect(leg));
+          if (options.named() === leg.sessionId) return connected;
+        }
       } finally {
         clearTimeout(timer);
-        calls -= 1;
+        waiting.abort();
+        if (began === life) calls -= 1;
       }
     },
   };

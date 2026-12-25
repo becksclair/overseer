@@ -403,8 +403,15 @@ const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="s
 const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
 const composerAttachments = mountComposerAttachments(taskForm, $("#app"), addSelectedFiles);
 const selectedFiles = new Set<File>();
-/** The names of those that were added before the app was closed. They have to be added again. */
-const lostFiles = new Set<string>();
+/**
+ * The names of those that were added before the app was closed, one for each file. Two can be the
+ * same. They have to be added again.
+ */
+let lostFiles: string[] = [];
+function dropLostFile(name: string) {
+  const at = lostFiles.indexOf(name);
+  if (at >= 0) lostFiles.splice(at, 1);
+}
 const pickedFiles = $("#picked-files");
 const approval = $("#approval");
 const approvalPrompt = $("#approval-prompt");
@@ -1225,7 +1232,7 @@ const chat = createConversation({
   },
 });
 const legConnection = createLegConnection({
-  next: () => chat.next(),
+  next: chat.next,
   connect: (leg) => connectThread(leg),
   current: () => (thread.ready || thread.opening ? thread.target?.sessionId : undefined),
   connection: () => (thread.ready ? thread.identity : undefined),
@@ -1307,7 +1314,7 @@ function forgetChat() {
 function forgetUnsent() {
   taskInput.value = "";
   selectedFiles.clear();
-  lostFiles.clear();
+  lostFiles = [];
   sentTables.clear();
   unsentOf = undefined;
   draft.forget();
@@ -3313,12 +3320,12 @@ function renderSelectedFiles() {
     remove.textContent = `${name} is missing ×`;
     remove.setAttribute("aria-label", `Go on without ${name}`);
     remove.addEventListener("click", () => {
-      lostFiles.delete(name);
+      dropLostFile(name);
       renderSelectedFiles();
     });
     pickedFiles.append(remove);
   }
-  pickedFiles.hidden = !selectedFiles.size && !lostFiles.size;
+  pickedFiles.hidden = !selectedFiles.size && !lostFiles.length;
   saveDraft();
   updateComposer();
 }
@@ -3335,7 +3342,7 @@ function addSelectedFiles(added: File[]) {
   }
   for (const file of added) {
     selectedFiles.add(file);
-    lostFiles.delete(file.name);
+    dropLostFile(file.name);
   }
   renderSelectedFiles();
 }
@@ -3383,19 +3390,19 @@ async function restoreUnsent(enrolment: string) {
   unsentOf = enrolment;
   const kept = draft.open(enrolment);
   if (kept.text) taskInput.value = kept.text;
-  for (const name of kept.lostFiles) lostFiles.add(name);
+  lostFiles.push(...kept.lostFiles);
   renderSelectedFiles();
   const stored = await outbox.restore(enrolment, kept);
   if (unsentOf !== enrolment || !draft.dropSent(stored)) return;
   taskInput.value = "";
-  lostFiles.clear();
+  lostFiles = [];
   renderSelectedFiles();
 }
 /** The owner can have begun another message meanwhile. Both stay. */
 function putBackIntoComposer(message: Pick<UnsentMessage, "text" | "files" | "lostFiles">) {
   taskInput.value = [message.text, taskInput.value.trim()].filter(Boolean).join("\n\n");
   for (const file of message.files) selectedFiles.add(file);
-  for (const name of message.lostFiles ?? []) lostFiles.add(name);
+  lostFiles.push(...(message.lostFiles ?? []));
   renderSelectedFiles();
 }
 
@@ -3489,9 +3496,9 @@ async function submitTypedTask() {
     updateComposer();
     return;
   }
-  if (lostFiles.size) {
-    const names = Array.from(lostFiles).join(", ");
-    const them = lostFiles.size > 1 ? "them" : "it";
+  if (lostFiles.length) {
+    const names = lostFiles.join(", ");
+    const them = lostFiles.length > 1 ? "them" : "it";
     return setResult(
       `${names} did not survive closing the app. Add ${them} again or remove ${them}, then send.`,
     );

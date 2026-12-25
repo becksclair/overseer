@@ -77,7 +77,8 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
       );
       return commandOf(message);
     },
-    async deliver(command) {
+    async deliver(command, begin) {
+      begin();
       const { commandId, taskId, payload } = command;
       phone.sent.push(command);
       await Bun.sleep(100);
@@ -586,9 +587,13 @@ test("what is left of an enrolment is deleted once the storage works, also at th
 test("the names of files that were with a text are known after a restart", async () => {
   const texts = new Texts();
   const before = await started(memory(), texts);
-  before.phone.files = ["map.txt"];
+  // Two different files can have the same name.
+  before.phone.files = ["map.txt", "map.txt"];
   before.type("Is this the pier?");
   const draft = createDraft({ storage: texts, key: "draft", text: () => "", files: () => [] });
-  expect(draft.open(OWNER)).toMatchObject({ text: "Is this the pier?", lostFiles: ["map.txt"] });
+  expect(draft.open(OWNER)).toMatchObject({
+    text: "Is this the pier?",
+    lostFiles: ["map.txt", "map.txt"],
+  });
   expect(draft.open("enrolment-2")).toMatchObject({ text: "", lostFiles: [] });
 });

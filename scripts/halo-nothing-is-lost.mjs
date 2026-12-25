@@ -213,7 +213,7 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
     await page.locator("#open-files").evaluate((button) => button.click());
     const file = { name: "map.txt", mimeType: "text/plain", buffer: Buffer.from("Pier 2") };
     await (await picking).setFiles(file);
-    await page.locator("#picked-files").getByText("map.txt ×").waitFor();
+    await page.locator("#picked-files").getByText("map.txt ×").last().waitFor();
   };
   await pick();
   await send("Who are you now?");
@@ -249,6 +249,28 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   assert.equal((await uploads()).at(-1).sessionId, "third-persona");
   await call("release");
 
+  // The conversation moves on while a message waits for the receipt of a Stop.
+  await page.locator("#cancel").click();
+  const stop = () =>
+    page.evaluate(() => window.qaCall.sent.findLast(({ type }) => type === "TaskCancel"));
+  await until(async () => (await stop()) !== undefined, "Stop is sent");
+  await send("Is there a later boat?");
+  await isStored("Is there a later boat?");
+  await page.waitForTimeout(300);
+  daemon.leg = { sessionId: "third-persona-again" };
+  const read = pages();
+  daemon.delete("nobody");
+  await until(() => pages() > read, "It is read again");
+  await page.waitForTimeout(300);
+  assert.equal(worked("Is there a later boat?").length, 0);
+  const { commandId } = await stop();
+  await page.evaluate(
+    (id) => window.qaCall.receive({ type: "command", commandId: id, duplicate: false }),
+    commandId,
+  );
+  await until(() => worked("Is there a later boat?").length === 1, "It goes after the Stop");
+  assert.equal(worked("Is there a later boat?")[0].sessionId, "third-persona-again");
+
   // An earlier part is reset while a message still waits to hear where it belongs.
   const before = (await uploads()).length;
   await holdRead("page 1");
@@ -269,8 +291,8 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   assert.equal(worked("And the tickets?").length, 0);
   await call("finishReset");
   await until(() => worked("And the tickets?").length === 1, "It goes after the visit");
-  assert.equal(worked("And the tickets?")[0].sessionId, "third-persona");
-  assert.equal((await uploads()).at(-1).sessionId, "third-persona");
+  assert.equal(worked("And the tickets?")[0].sessionId, "third-persona-again");
+  assert.equal((await uploads()).at(-1).sessionId, "third-persona-again");
   await page
     .getByRole("button", { name: /^(?:Back|Call)$/ })
     .first()
@@ -278,17 +300,21 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   if (!(await input.isVisible())) await page.locator("#chat-drawer-toggle").click();
 
   // Files that were not sent do not survive closing the app, and nothing goes without them unnoticed.
+  // Two of them have the same name.
   await call("drop");
+  await pick();
   await pick();
   await input.fill("Is this the right pier?");
   await restart({ offline: true });
   await typed("Is this the right pier?");
   const missing = page.locator("#picked-files").getByText("map.txt is missing");
-  await missing.waitFor();
+  await missing.last().waitFor();
+  assert.equal(await missing.count(), 2);
   await online();
   const submit = page.locator('#task-form button[type="submit"]');
   await submit.click();
-  await page.getByText("map.txt did not survive closing the app.").waitFor();
+  const refused = page.getByText("did not survive closing the app.");
+  await refused.waitFor();
   for (const mode of ["light", "dark"]) {
     await theme(mode);
     await page.waitForTimeout(500);
@@ -297,7 +323,13 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   assert.equal(worked("Is this the right pier?").length, 0);
   await page.locator("#dismiss-result").click();
   await pick();
-  await missing.waitFor({ state: "detached" });
+  assert.equal(await missing.count(), 1);
+  await submit.click();
+  await refused.waitFor();
+  assert.equal(worked("Is this the right pier?").length, 0);
+  await page.locator("#dismiss-result").click();
+  await page.getByRole("button", { name: "Go on without map.txt" }).click();
+  assert.equal(await missing.count(), 0);
   await submit.click();
   await until(() => worked("Is this the right pier?").length === 1, "It goes with its file");
   assert.deepEqual(worked("Is this the right pier?")[0].payload.attachmentIds, ["upload-map.txt"]);
