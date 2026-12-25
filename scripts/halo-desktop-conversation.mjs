@@ -82,7 +82,7 @@ export function installDesktop(data) {
   const answers = {
     "app.version": () => "1.2.3",
     "service.health": () => ({ online: !qa.offline }),
-    "service.overseerId": () => localStorage.getItem("qa-overseer") ?? "this-overseer",
+    "service.address": () => localStorage.getItem("qa-overseer") ?? "this-overseer",
     "attachments.remove": () => ({ available: true }),
     "voice.microphoneAccess": () => ({ granted: true, synthetic: true }),
     async createCall(sdp) {
@@ -398,7 +398,7 @@ export async function proveUnsent(page) {
       reason,
     );
   await page.evaluate(() => {
-    localStorage.removeItem("overseer.desktop.unsent");
+    localStorage.removeItem("overseer.desktop.unsent.this-overseer");
     localStorage.setItem("overseer.desktop.draft", "Typed in the earlier version");
   });
   await page.reload();
@@ -468,10 +468,35 @@ export async function proveUnsent(page) {
   await event("TaskCompleted", {});
   await page.locator('#question[data-visible="false"]').waitFor({ state: "attached" });
 
-  await page.evaluate(() => localStorage.setItem("qa-overseer", "another"));
-  await page.reload();
-  await page.waitForFunction(() => window.qaCall.connects.length === 1);
+  // Another Overseer gets nothing of it, and all is there again for the first one.
+  const pointAt = async (overseer, isOffline) => {
+    await page.evaluate(
+      (values) => {
+        for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value);
+      },
+      { "qa-overseer": overseer, "qa-offline": isOffline ? "1" : "" },
+    );
+    await page.reload();
+    if (!isOffline) await page.waitForFunction(() => window.qaCall.connects.length === 1);
+  };
+  const forHome = page.locator("#waiting-messages").getByText("Waits for the first one");
+  await pointAt("this-overseer", true);
+  await input.fill("Waits for the first one");
+  await input.press("Control+Enter");
+  await forHome.waitFor();
+  await input.fill("Typed for the first one");
+  await pointAt("another");
   await holds("");
+  assert.equal(await forHome.count(), 0);
+  await input.fill("Typed for the other one");
+  await pointAt("this-overseer", true);
+  await holds("Typed for the first one");
+  await forHome.waitFor();
+  await pointAt("this-overseer");
+  await forHome.waitFor({ state: "detached" });
+  await page.locator(".chat-timeline").getByText("Waits for the first one").first().waitFor();
+  await pointAt("another");
+  await holds("Typed for the other one");
 }
 
 /** The service is there but takes no connection. The app tries more and more rarely. */

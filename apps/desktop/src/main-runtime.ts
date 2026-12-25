@@ -95,7 +95,6 @@ import {
 } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
-  overseerId,
   type DesktopControlRoute,
   BoundedResponseTooLargeError,
   readBoundedResponseText,
@@ -2162,9 +2161,10 @@ ipcMain.handle("microphone-access", () =>
     : resolveMicrophoneAccess(process.platform, systemPreferences),
 );
 ipcMain.handle("service-health", () => controlHealth());
-ipcMain.handle("service-overseer-id", () => {
+// The control token would not do: a new one would hide all that the window keeps for this Overseer.
+ipcMain.handle("service-address", () => {
   try {
-    return overseerId(controlRoute());
+    return controlUrl();
   } catch {
     return undefined;
   }

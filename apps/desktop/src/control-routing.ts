@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 /** The overseerd on this machine; overridable only to another loopback port. */
 export const DEFAULT_CONTROL_URL = "ws://127.0.0.1:8787/v1/control";
 
@@ -96,16 +94,6 @@ export function resolveDesktopControlRoute(
     ...(token ? { token } : {}),
   };
 }
-
-/**
- * Tells apart what the window keeps for one Overseer and for another. It changes with the address
- * and with the token that each daemon has of its own, and gives neither away.
- */
-export const overseerId = ({ url, token }: DesktopControlRoute) =>
-  createHash("sha256")
-    .update(JSON.stringify([url, token ?? ""]))
-    .digest("hex")
-    .slice(0, 32);
 
 export function controlHttpBaseUrl(route: DesktopControlRoute): URL {
   const url = new URL(route.url);

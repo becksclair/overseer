@@ -7,7 +7,7 @@ The desktop shows the owner's one conversation ([ADR 0005](../adr/0005-one-conti
 - The app opens at the newest message of any device. Typing and Start voice go on from there. Nobody chooses, resumes or starts anything.
 - What waits on another device shows its state and place, without buttons.
 - The chat says when it loads, is offline or cannot reach Overseer. It never looks empty because of that.
-- A message written meanwhile waits in sight, can be taken back and is sent once. A half-written one survives a reload, a restart and an update, which therefore does not wait for it. Files do not survive, so an update waits until they were sent or removed. What was written for one Overseer never goes to another one that the app is pointed at later.
+- A message written meanwhile waits in sight, can be taken back and is sent once. A half-written one survives a reload, a restart and an update, which therefore does not wait for it. Files do not survive, so an update waits until they were sent or removed. What was written for one Overseer never goes to another one that the app is pointed at later, and is there again when the app comes back to the first. The address tells them apart, so a new control token changes nothing.
 - A new voice, persona or model holds from the next message or call on. Running work, files that were added and a call keep theirs until they are over.
 - After a break during a call the chat connects again by itself. The call goes on, and can be ended all the time.
 - A question of hers waits until it is answered or the request ends, whatever she does meanwhile.

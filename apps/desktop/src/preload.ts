@@ -173,7 +173,7 @@ if (regionOverlay) {
     },
     service: {
       health: () => ipcRenderer.invoke("service-health"),
-      overseerId: () => ipcRenderer.invoke("service-overseer-id"),
+      address: () => ipcRenderer.invoke("service-address"),
     },
     bubble: {
       enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),

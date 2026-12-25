@@ -146,6 +146,7 @@ import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
 import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
+import { unsentForEach } from "./unsent-messages.ts";
 import { bubbleCaption, createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
   createOpenAiEventChannel,
@@ -4504,7 +4505,7 @@ async function askElsewhere(command: MessageCommand) {
   }
 }
 const outbox = createOutbox({
-  store: deviceUnsentStore(),
+  store: unsentForEach(deviceUnsentStore()),
   // One that was on its way before can be in the chat already, once that has everything.
   canSend: ({ command }) =>
     !!identity &&
@@ -4526,9 +4527,15 @@ const outbox = createOutbox({
   },
 });
 
-/** What is typed but not sent stays, also when the app is closed. */
+let overseer: string | undefined;
+const draftKey = (key: string) => `${key}.${overseer}`;
+/** What is typed but not sent stays, also when the app is closed. Each Overseer has its own. */
 const draft = createDraft({
-  storage: localStorage,
+  storage: {
+    getItem: (key) => localStorage.getItem(draftKey(key)),
+    setItem: (key, text) => localStorage.setItem(draftKey(key), text),
+    removeItem: (key) => localStorage.removeItem(draftKey(key)),
+  },
   key: "overseer.desktop.unsent",
   text: () => taskInput.value,
 });
@@ -4542,7 +4549,7 @@ const saveDraft = () => void keepDraft(outbox.unstored());
 const EARLIER_DRAFT_KEY = "overseer.desktop.draft";
 /** Brings back what was typed or sent before the app was closed, and did not arrive. */
 async function restoreUnsent() {
-  const overseer = await window.overseer.service.overseerId();
+  overseer = await window.overseer.service.address();
   // The address in the settings cannot be used. The app starts anew with another one.
   if (!overseer) return;
   const left = draft.open(overseer);

@@ -2,25 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   BoundedResponseTooLargeError,
   controlHttpBaseUrl,
-  overseerId,
   readBoundedResponseText,
   DEFAULT_CONTROL_URL,
   resolveDesktopControlRoute,
 } from "./control-routing";
 
 describe("desktop control routing", () => {
-  test("each Overseer has an ID of its own, which does not give its token away", () => {
-    const here = { url: DEFAULT_CONTROL_URL, token: "one" };
-    const others = [
-      { ...here, url: "ws://127.0.0.1:18787/v1/control" },
-      { ...here, token: "two" },
-      { url: here.url },
-    ];
-    expect(overseerId({ ...here })).toBe(overseerId(here));
-    expect(new Set([here, ...others].map(overseerId)).size).toBe(4);
-    expect(overseerId(here)).toMatch(/^[0-9a-f]{32}$/u);
-  });
-
   test("talks to the loopback daemon, packaged or not", () => {
     expect(resolveDesktopControlRoute({}, () => undefined)).toEqual({ url: DEFAULT_CONTROL_URL });
     expect(

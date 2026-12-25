@@ -159,8 +159,8 @@ interface Window {
     };
     service: {
       health(): Promise<{ online: boolean }>;
-      /** Changes when the app is pointed at another Overseer. Undefined if it can reach none. */
-      overseerId(): Promise<string | undefined>;
+      /** The address that the app is pointed at. Undefined if the one in the settings cannot be used. */
+      address(): Promise<string | undefined>;
     };
     bubble: {
       enter(epoch: number): Promise<Availability>;
