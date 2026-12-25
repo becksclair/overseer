@@ -89,7 +89,7 @@ function open() {
   };
 }
 
-const kate: ObjectiveAuthor = { by: "kate" };
+const kate: ObjectiveAuthor = { by: "kate", sources: [] };
 const owner: ObjectiveAuthor = { by: "user" };
 
 function done<T>(result: ObjectiveResult<T>) {
@@ -158,7 +158,7 @@ describe("changes", () => {
       payload: { turnId: "item-2", text: "I will." },
     } as Parameters<typeof append>[2]);
     const spoken = world.create({
-      by: "kate",
+      ...kate,
       turn: { sessionId: "today", id: "voice:call-1:item-1" },
     });
     expect(store.origin(spoken)?.text).toBe("Keep an eye on the parcel.");
@@ -432,7 +432,7 @@ describe("what keeps it going", () => {
     expect(paused).toMatchObject({
       state: "waiting",
       isPaused: true,
-      waitingFor: { kind: "owner" },
+      waitingFor: { kind: "owner", text: "It was active when it was paused" },
     });
     expect(paused.nextWakeAt).toBeUndefined();
 
@@ -603,7 +603,10 @@ describe("what keeps it going", () => {
     };
     expect(refused(world.store.merge(both, kate))).toBe("needs_owner");
     const merged = done(world.store.merge(both, owner));
-    expect(merged).toMatchObject({ isPaused: true, waitingFor: { text: "Paused" } });
+    expect(merged).toMatchObject({
+      isPaused: true,
+      waitingFor: { text: "It was active when it was paused" },
+    });
     expect(merged.nextWakeAt).toBeUndefined();
   });
 });
@@ -676,6 +679,7 @@ test("a correction returns every step and output that rests on the wrong fact", 
       },
     ],
     latest: true,
+    lastCheck: false,
     waitingFor: false,
     result: false,
   });
