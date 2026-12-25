@@ -89,6 +89,21 @@ test("shows a message that the daemon wrote for the owner, without a trace in th
   expect(events.flatMap(feed.rows)).toEqual(live);
 });
 
+test("only a message about a call is labelled as one, and not what the assistant left in writing", () => {
+  const note: EventEnvelope = {
+    ...event("AssistantTurnFinal", {
+      turnId: "voice-note:1",
+      text: "The **code** is on the door.",
+    }),
+    taskId: undefined,
+    source: "system",
+  };
+  const [row] = createChatProjection().rows(note);
+  expect(row).toMatchObject({ role: "assistant", text: "The **code** is on the door." });
+  expect(row!.speaker).toBeUndefined();
+  expect(row!.verbatim).toBeUndefined();
+});
+
 const showQuestion = (text: string) => {
   const question = event(
     "AssistantTurnFinal",
