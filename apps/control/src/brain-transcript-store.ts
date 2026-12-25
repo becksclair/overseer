@@ -119,12 +119,16 @@ export function readSourcesBeforeLabels(database: Database) {
   };
 }
 
-/** Whether the owner has kept out of memory a task that a message belongs to, or anything of it. */
+/**
+ * Whether the owner has kept out of memory a task that a message belongs to, or anything of it. What
+ * a task shows is always marked, for itself alone.
+ */
 const IS_KEPT_OUT = `EXISTS (
   SELECT 1 FROM json_each(payload, '$.requests') request
   JOIN task_dispatches task ON task.command_id = request.value AND task.session_id = voice_session_id
   JOIN session_events hidden INDEXED BY session_events_kept_out
     ON hidden.session_id = voice_session_id AND ${EXCLUDED("hidden")}
+      AND hidden.event_type <> 'TaskDisplay'
       AND ${EVENT_TASK("hidden")} = task.task_id)`;
 
 export class BrainTranscriptStore {
