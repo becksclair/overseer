@@ -1032,6 +1032,63 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
   };
 }
 
+/** Whether the caller's last turn stands on its own, or may be about something on show. */
+export type ScreenJudge = (
+  input: {
+    /** Recent turns, oldest first, ending with the turn being judged. */
+    dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>;
+    cameraOn?: boolean;
+  },
+  owner?: UsageOwner,
+) => Promise<"ordinary" | "screen" | "unsure">;
+
+/** Words wrongly called ordinary leave the screen guard, so this has to be surer than routing. */
+const ORDINARY_MIN_CONFIDENCE = 0.85;
+
+/**
+ * A screen judge backed by the Decisions API. Routing asks what the caller wants, and can be
+ * unsure of that when nothing suggests a screen at all. Throws when there is no answer, so that
+ * a failure is never taken for doubt.
+ */
+export function createScreenJudge(options: DecisionsOptions): ScreenJudge {
+  return async ({ dialogue, cameraOn }, owner) => {
+    const [answer] = await decideWithConfidence(
+      { ...options, owner },
+      [
+        {
+          role: "developer",
+          text: `A voice call between a user and her assistant, who can look at the user's screen when asked.${
+            cameraOn ? " The user's camera is on, and the assistant sees its live video." : ""
+          } Judge only the user's last turn. Earlier turns are context.`,
+        },
+        ...dialogue,
+      ],
+      [
+        {
+          name: "on_show",
+          instructions:
+            "Does the user's last turn concern anything shown on a screen or to a camera?",
+          choices: [
+            {
+              value: "screen",
+              description:
+                "Asks about, points to, reads out, quotes or describes something shown on a screen or to a camera, or asks for something to be done there. Includes unfinished or vague words that could refer to such a thing.",
+            },
+            {
+              value: "ordinary",
+              description:
+                "Makes full sense with nothing on show: conversation, a feeling, a plan, a general question, thanks, a goodbye, or a request for other work such as mail, calendar, reminders or research. Includes words that break off when what was said is plainly about such a thing.",
+            },
+          ],
+        },
+      ],
+    );
+    if (!answer) throw new Error("The screen judge gave no answer");
+    if (answer.choice === "screen") return "screen";
+    return answer.confidence >= ORDINARY_MIN_CONFIDENCE ? "ordinary" : "unsure";
+  };
+}
+
 /** Whether a reply covers what was asked. */
 export type ReplyJudge = (
   input: {

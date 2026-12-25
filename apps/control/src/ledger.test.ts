@@ -496,6 +496,97 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test.each([
+    ["the number of turns", "", 11],
+    ["their size", "é".repeat(500), 11],
+  ])("never cuts between a question and its answer because of %s", (_limit, padding, most) => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const say = (role: "User" | "Assistant", text: string) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${role}-${text}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: `${role}TurnFinal`,
+        payload: { turnId: `${role}-${text}`, text: text + padding },
+      });
+    const roles = (snapshotId: string) => {
+      const { dialogue, metrics } = ledger.captureContextSnapshot(
+        snapshotRequest(epoch, { snapshotId }),
+      ).snapshot;
+      return { roles: dialogue.map(({ role }) => role), metrics: metrics.dialogue };
+    };
+    say("Assistant", "greeting");
+    say("User", "0");
+    // Something she says on her own is kept while nothing before it was cut.
+    expect(roles("start").roles).toEqual(["user", "assistant"]);
+    for (let index = 1; index <= 7; index++) {
+      say("Assistant", `${index}`);
+      say("User", `${index}`);
+    }
+    const cut = roles("cut");
+    expect(cut.roles.at(-1)).toBe("user");
+    expect(cut.roles).toHaveLength(most);
+    expect(cut.metrics).toMatchObject({ includedItems: most, truncatedItems: 16 - most });
+    ledger.close();
+  });
+
+  test.each([
+    // Answers to one question, the text of each, and what is left of them beside the question.
+    { limit: "items", answers: 12, asked: "When?", said: "Soon.", kept: 11 },
+    { limit: "bytes", answers: 4, asked: "¿Cuándo?", said: "x".repeat(3_000), kept: 4 },
+    { limit: "one long answer", answers: 1, asked: "When?", said: "x".repeat(13_000), kept: 1 },
+    { limit: "a long question", answers: 2, asked: "é".repeat(7_000), said: "Soon.", kept: 2 },
+    { limit: "one byte", answers: 1, asked: "¿Cuándo?", said: "x".repeat(11_999), kept: 1 },
+  ])("keeps the question that everything else answers ($limit)", (sample) => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const say = (role: "User" | "Assistant", index: number, text: string) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${role}-${index}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: `${role}TurnFinal`,
+        payload: { turnId: `${role}-${index}`, text },
+      });
+    say("User", 0, sample.asked);
+    for (let index = 0; index < sample.answers; index++) say("Assistant", index, sample.said);
+    const { dialogue, metrics } = ledger.captureContextSnapshot(
+      snapshotRequest(epoch, { snapshotId: "one-question" }),
+    ).snapshot;
+    const [question, ...answers] = dialogue.toReversed();
+    expect(question?.role).toBe("user");
+    expect(question?.text).toBeTruthy();
+    expect(sample.asked.startsWith(question!.text)).toBe(true);
+    expect(answers).toHaveLength(sample.kept);
+    expect(answers.every(({ role, text }) => role === "assistant" && text)).toBe(true);
+    const bytes = dialogue.reduce((total, { text }) => total + Buffer.byteLength(text), 0);
+    expect(bytes).toBeLessThanOrEqual(12_000);
+    const cut = dialogue.filter(({ role, text }) =>
+      role === "user" ? text !== sample.asked : text !== sample.said,
+    );
+    expect(metrics.dialogue).toMatchObject({
+      includedItems: dialogue.length,
+      includedUtf8Bytes: bytes,
+      truncatedItems: sample.answers - sample.kept + cut.length,
+    });
+    ledger.close();
+  });
+
   test("projects failed and cancelled tasks without their unsafe payload text", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
