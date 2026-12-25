@@ -1,7 +1,7 @@
 import { createDecisionsClassifier } from "../../packages/provider-openai/src/index.ts";
 import type { TurnIntent } from "../../packages/provider-openai/src/intent.ts";
 
-// Use the shipped no-screen question, including its developer context and abstention
+// Use the shipped no-screen questions, including their developer context and abstention
 // rules, in both arms. Never issue an extra POST to prepare or score a trigger.
 async function offline(instruction: string, answers: unknown[] = []) {
   let request!: { input: [object]; questions: object[] };
@@ -66,7 +66,7 @@ export async function measure(
       const answer = hit?.answers[0] as
         | { type?: string; name?: string; choice?: string; confidence?: number }
         | undefined;
-      if (!hit || hit.answers.length !== 1 || answer?.type !== "choice" || answer.name !== "intent")
+      if (!hit || answer?.type !== "choice" || answer.name !== "intent")
         return { text: d.text, deltaMs: d.at - end };
       const { intent } = await offline("test", hit.answers);
       return {

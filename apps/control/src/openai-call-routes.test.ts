@@ -291,13 +291,11 @@ for (const mode of [
         closed = 0;
       } else {
         first.socket.close();
-        const other = await connectSession(runtime.port!, {
-          ...desktop,
-          clientId: "other-desktop",
-          resume: true,
-        });
+        const other = { ...desktop, clientId: "other-desktop", resume: true };
+        await expect(connectSession(runtime.port!, other)).rejects.toThrow("call_elsewhere");
+        // The first connection is not the current one any more.
+        ledger.resumeSessionConnection(sessionId, "openai", "desktop");
         expect((await end()).ok).toBe(false);
-        other.socket.close();
         const resumed = await connectSession(runtime.port!, { ...desktop, resume: true });
         expect(resumed.epoch).toBeGreaterThan(first.epoch);
         expect((await end({ desktopAttemptId: crypto.randomUUID() })).ok).toBe(false);

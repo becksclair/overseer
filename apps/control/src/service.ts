@@ -24,6 +24,8 @@ import {
   callConnectSurfaceSchema,
   analysisCompanionRequestSchema,
   type AnalysisActionClientMessage,
+  CONTROL_CALL_ELSEWHERE,
+  CONTROL_TAKEN_OVER,
   computerUseControlSchema,
   desktopSpeechSchema,
   ownerMessageEventId,
@@ -206,9 +208,6 @@ import {
   DaemonReminderPauses,
   isReminderMoveId,
   isReminderPauseId,
-  moveReminderTool,
-  pauseReminderTool,
-  type ReminderCardReport,
 } from "./daemon-reminder-pauses.ts";
 import {
   DaemonReminderCreates,
@@ -302,6 +301,7 @@ import {
   type PluginMcpApproval,
   type AnalysisReadoutControlMessage,
   callBriefRequestSchema,
+  conversationSeenSchema,
   type CallCostUpdatedControlMessage,
   type SessionCall,
   type SessionCallControlMessage,
@@ -337,6 +337,10 @@ import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-so
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
+import { createConversationFeed } from "./conversation-feed.ts";
+import type { ConversationReader, Reader } from "./conversation-reader.ts";
+import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
+import { readableConversation } from "./main-conversation.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -357,7 +361,8 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { saveReminder, saveReminderTool, saveReminderToolName } from "./voice-reminders.ts";
+import { changeReminder, reminderChangeTools } from "./reminder-changes.ts";
+import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -394,6 +399,8 @@ type SocketData = {
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
   clientId: string;
+  /** The app gave its own client ID, so it is the same one after a reconnect. */
+  isNamed: boolean;
   principal: AuthPrincipal;
   actionProvider?: VoiceProvider;
   callLocality?: boolean;
@@ -414,6 +421,8 @@ type SocketData = {
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
+  /** Its camera, video and desktop access were given up, as it closed or was displaced. */
+  isReleased?: boolean;
   owner?: SessionOwner;
   sessionChannel?: SessionChannel;
 };
@@ -430,6 +439,8 @@ export type SessionBootstrap = {
   provider: VoiceProvider;
   owner: SessionOwner;
   afterSequence: number;
+  /** The device resumes this session without going on with it. */
+  visit?: true;
   nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
@@ -648,10 +659,6 @@ export type ControlServiceOptions = {
   onApprovalScreen?: (sessionId: string) => void;
   /** An action of the daemon itself may now wait for the owner's approval. */
   onApprovalWaiting?: (sessionId: string) => void;
-  /** A reminder's card has gone up for a tool that waits on it, or has come to something. */
-  onReminderCard?: (
-    card: ReminderCardReport & { sessionId: string; taskId: string; approvalId: string },
-  ) => void;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
@@ -707,8 +714,12 @@ export type ControlServiceOptions = {
   outboundErrandTool?: OutboundErrandToolBindingFactory;
   /** Async passphrase scrubber for outbound phone escalation / safe personal-data outputs. */
   phoneDataScrubber?: AsyncPersonalDataScrubber;
+  /** Whether a voice call is up, starting or able to recover in this session. */
+  hasLiveCall?: (sessionId: string) => boolean;
   /** The voice calls of a session, for the cards in its chat. */
   sessionCalls?: (sessionId: string) => SessionCall[];
+  /** The owner's one conversation, for all of their devices. */
+  conversation?: ConversationReader;
   /** Writes a missing brief. The changed call is broadcast. */
   retryCallBrief?: (sessionId: string, callId: string) => void;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
@@ -876,6 +887,8 @@ export type ControlServiceOptions = {
   displayAssetRoots?: DisplayAssetRoots;
 };
 
+const readerOf = (auth: AuthPrincipal): Reader =>
+  auth.kind === "device" ? { deviceId: auth.deviceId } : {};
 const sessionCallMessage = (sessionId: string, call: SessionCall) =>
   JSON.stringify({ type: "session.call", sessionId, call } satisfies SessionCallControlMessage);
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -936,6 +949,7 @@ const safeMessage = (error: unknown) => {
 const busy = (error: unknown) =>
   error instanceof SQLiteError &&
   /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "");
+class CallElsewhereError extends Error {}
 const ledgerBusy = () => errorResponse("unavailable", "The ledger is busy; retry the request", 503);
 /** A request that failed: ledger contention is a 503, anything else the given client error. */
 const requestFailure = (error: unknown, code: string, status = 400) =>
@@ -1357,6 +1371,8 @@ function bootstrap(input: unknown): SessionBootstrap {
   const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
+  const visit: unknown = mode === "resume" ? (value.visit ?? payload?.visit) : undefined;
+  if (visit !== undefined && visit !== true) throw new Error("Invalid visit");
   const sessionChannel = parseSessionChannel(value.sessionChannel ?? payload?.sessionChannel);
   const callerNumber = parseOptionalCallerNumber(value.callerNumber ?? payload?.callerNumber);
   const callDirection = parsePhoneCallDirection(value.callDirection ?? payload?.callDirection);
@@ -1367,6 +1383,7 @@ function bootstrap(input: unknown): SessionBootstrap {
     provider: value.provider,
     owner,
     afterSequence: afterSequence as number,
+    ...(visit && { visit }),
     ...(sessionChannel && { sessionChannel }),
     ...(callerNumber !== undefined && { callerNumber }),
     ...(callDirection && { callDirection }),
@@ -1653,13 +1670,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function trackDeviceHttp(auth: AuthPrincipal, method: string, path: string) {
     if (auth.kind !== "device") return;
 
-    // The reminder strip, the iPad's alerts, the usage panel and post-call receipt refresh without user input.
+    // The reminder strip, the iPad's alerts, the usage panel, the post-call receipt and a chat that
+    // catches up refresh without user input.
     // Other reads (including the watch's mid-call enrollment check) still count.
     if (
       method === "GET" &&
       (path === "/v1/reminders" ||
         path === "/v1/alerts" ||
         path === "/v1/usage" ||
+        path === "/v1/conversation/updates" ||
         sessionUsagePath.test(path))
     )
       return;
@@ -2286,6 +2305,76 @@ export function createControlService(options: ControlServiceOptions = {}) {
     notifyDaemonDraftsChanged(ledger.database);
   };
 
+  /** Gives up what belongs to one connection, once, whether it was displaced or closed first. */
+  function releaseConnection(data: SocketData): void {
+    const { sessionId, epoch, isReleased } = data;
+    if (!sessionId || !epoch || isReleased) return;
+    data.isReleased = true;
+    const hadScreen = hasScreenVideoOnEpoch(sessionId, epoch);
+    options.desktopAccess?.close(sessionId, epoch);
+    options.camera?.closeConnection(sessionId, epoch);
+    clearLiveVideoConnection(sessionId, epoch);
+    if (hadScreen && !(options.camera?.isOn(sessionId) ?? false))
+      options.onVideoSenderStopped?.(sessionId);
+  }
+
+  /**
+   * Which app with the control token last connected to each session. While a call is up, no other
+   * one gets in, so it is the app that has the call. A daemon that starts has no calls.
+   */
+  const holders = new Map<string, string>();
+  /** Refuses a connection that would take a session from an app that is still using it. */
+  function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
+    if (socket.data.principal.kind !== "admin") return;
+    if (isOutrun(socket, sessionId))
+      throw new Error("This app has connected again in the meantime");
+    const holder = holders.get(sessionId);
+    if (holder && holder !== socket.data.clientId && options.hasLiveCall?.(sessionId))
+      throw new CallElsewhereError(CONTROL_CALL_ELSEWHERE.message);
+  }
+
+  /**
+   * Whether a desktop gave up this connection while its session was still being prepared. Starting
+   * it now would displace the connection that the same app has made since.
+   */
+  function isOutrun(socket: ServerWebSocket<SocketData>, sessionId: string): boolean {
+    const { clientId } = socket.data;
+    if (!clients.has(socket)) return true;
+    // In the order in which they were opened.
+    const opened = [...clients];
+    return opened
+      .slice(opened.findIndex(([other]) => other === socket) + 1)
+      .some(([, later]) => later.clientId === clientId && later.sessionId === sessionId);
+  }
+
+  /** The device behind a socket, if the session it is connected to opens the shared history to it. */
+  const conversationReader = (data: SocketData) =>
+    data.sessionId &&
+    data.sessionChannel !== "phone_call" &&
+    readableConversation(ledger.database, data.sessionId)
+      ? readerOf(data.principal)
+      : undefined;
+  const conversationFeed =
+    options.conversation &&
+    createConversationFeed({
+      ledger,
+      conversation: options.conversation,
+      *listeners() {
+        for (const [socket, data] of clients) {
+          const { sessionId, epoch } = data;
+          if (!sessionId || socket.readyState !== 1 || data.sessionChannel === "phone_call")
+            continue;
+          if (ledger.currentSessionConnection(sessionId)?.connectionEpoch !== epoch) continue;
+          yield {
+            ...readerOf(data.principal),
+            sessionId,
+            send: (message) => void socket.send(message),
+          };
+        }
+      },
+      onError: options.onError,
+    });
+
   const publish = (event: EventEnvelope) => {
     note("session.event", { session: event.sessionId, event });
     if (event.type === "SessionOwnerChanged") {
@@ -2316,6 +2405,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     }
+    conversationFeed?.event(event);
     try {
       const batch = ledger.voiceUpdateProjectionForEvent(event);
       if (!batch) return;
@@ -2457,17 +2547,36 @@ export function createControlService(options: ControlServiceOptions = {}) {
           store: ledger.objectives,
           readBody: readBoundedRequestBody,
         });
+      const conversationRoute = matchConversationRoute(url.pathname);
+      if (conversationRoute)
+        return handleConversationRoute({
+          request,
+          match: conversationRoute,
+          reader: readerOf(authenticated),
+          conversation: options.conversation,
+        });
       const assetMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/assets\/([a-zA-Z0-9-]+)$/);
       if (assetMatch && request.method === "GET") {
         try {
           const sessionId = decodeURIComponent(assetMatch[1]!);
-          if (authenticated.kind === "device")
-            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
-          return await attachments.assetResponse(
+          const assetId = assetMatch[2]!;
+          const reader = readerOf(authenticated);
+          // A device opens the files of its own sessions, and what the shared history shows it.
+          const assertMayOpen = () => {
+            if (options.conversation?.isOwnersDevice(reader) === false)
+              throw new Error("This device is not enrolled any more");
+            if (!options.conversation?.showsAsset(reader, sessionId, assetId))
+              ledger.assertSessionAuthorized(sessionId, reader.deviceId);
+          };
+          assertMayOpen();
+          const response = await attachments.assetResponse(
             sessionId,
-            assetMatch[2]!,
+            assetId,
             request.headers.get("range"),
           );
+          // That can change while the file is looked for.
+          assertMayOpen();
+          return response;
         } catch (error) {
           if (busy(error)) return ledgerBusy();
           return errorResponse("not_found", "Asset not found", 404);
@@ -5204,7 +5313,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         request.headers.get("X-Overseer-OpenAI-Dcid") === String(OPENAI_WEBRTC_DATA_CHANNEL_ID);
       if (
         !bunServer.upgrade(request, {
-          data: { clientId, principal: authenticated, useOpenAiNegotiatedChannel },
+          data: {
+            clientId,
+            isNamed: authenticated.kind === "device" || !!request.headers.get("x-client-id"),
+            principal: authenticated,
+            useOpenAiNegotiatedChannel,
+          },
         })
       )
         return errorResponse("upgrade_failed", "WebSocket upgrade failed", 400);
@@ -5222,13 +5336,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (state) state.lastHttpAtMs = Date.now();
         }
         if (closedData.sessionId && closedData.epoch) {
-          const hadScreenOnEpoch = hasScreenVideoOnEpoch(closedData.sessionId, closedData.epoch);
-          options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
-          options.camera?.closeConnection(closedData.sessionId, closedData.epoch);
-          clearLiveVideoConnection(closedData.sessionId, closedData.epoch);
-          if (hadScreenOnEpoch && !(options.camera?.isOn(closedData.sessionId) ?? false)) {
-            options.onVideoSenderStopped?.(closedData.sessionId);
-          }
+          releaseConnection(closedData);
           options.onAnalysisCompanionDisconnect?.({
             sessionId: closedData.sessionId,
             connectionEpoch: closedData.epoch,
@@ -5307,6 +5415,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 callId: value.nativePhoneCallId,
               };
             }
+            assertMayTake(socket, init.sessionId);
             const prepared = options.prepareSession
               ? await (mark("session-prepare-start"), options.prepareSession(init))
               : undefined;
@@ -5318,6 +5427,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.isPhoneCallSession?.(init.sessionId) === true;
             let epoch: number;
             try {
+              // A call can have begun, or the app connected again, during the preparation.
+              assertMayTake(socket, init.sessionId);
               // Reject a future cursor before the new epoch can supersede an active call.
               // Read the actual replay after commit so it includes events arriving during setup.
               if (init.mode === "resume" && init.afterSequence > 0) {
@@ -5358,6 +5469,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertCurrentConnection(init.sessionId, init.provider, epoch);
             data.sessionId = init.sessionId;
             data.epoch = epoch;
+            if (data.principal.kind === "admin") {
+              // The sessions that were deleted since.
+              for (const held of holders.keys())
+                if (!ledger.currentSessionConnection(held)) holders.delete(held);
+              // An app that did not name itself could not be told from another one later.
+              if (data.isNamed) holders.set(init.sessionId, data.clientId);
+              else holders.delete(init.sessionId);
+            }
             data.owner = init.owner;
             data.callDevice = readCallDevice(
               value.callDevice,
@@ -5424,17 +5543,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 prior.epoch !== epoch
               ) {
                 prior.androidScreen?.finish();
-                if (prior.epoch) {
-                  const hadScreenOnEpoch = hasScreenVideoOnEpoch(init.sessionId, prior.epoch);
-                  options.desktopAccess?.close(init.sessionId, prior.epoch);
-                  options.camera?.closeConnection(init.sessionId, prior.epoch);
-                  clearLiveVideoConnection(init.sessionId, prior.epoch);
-                  if (hadScreenOnEpoch && !(options.camera?.isOn(init.sessionId) ?? false)) {
-                    options.onVideoSenderStopped?.(init.sessionId);
-                  }
-                }
+                releaseConnection(prior);
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
+                // Older apps of enrolled devices do not know the code and could connect in a loop.
+                if (data.principal.kind === "admin" && prior.principal.kind === "admin")
+                  try {
+                    previous.close(CONTROL_TAKEN_OVER.code, CONTROL_TAKEN_OVER.reason);
+                  } catch {
+                    /* closed concurrently */
+                  }
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
@@ -5561,6 +5679,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 owner: init.owner,
                 resumed: init.mode === "resume",
                 ...(init.mode === "resume" ? { replayFrom: init.afterSequence } : {}),
+                ...(init.visit && { visit: init.visit }),
               },
             });
             if (replay)
@@ -6205,10 +6324,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (value?.type === "session.call.brief") {
             const { sessionId, callId } = callBriefRequestSchema.parse(value);
-            if (sessionId !== data.sessionId || !data.epoch)
+            const reader = conversationReader(data);
+            if (
+              sessionId !== data.sessionId &&
+              !(reader && options.conversation?.call(reader, sessionId, callId))
+            )
               throw new Error("The call belongs to another session");
-            ledger.assertCurrentConnection(sessionId, "openai", data.epoch);
+            if (!data.sessionId || !data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
             options.retryCallBrief?.(sessionId, callId);
+            return;
+          }
+          if (value?.type === "conversation.seen") {
+            const { sessionId, throughSequence } = conversationSeenSchema.parse(value);
+            const reader = conversationReader(data);
+            if (sessionId === data.sessionId || !reader)
+              throw new Error("Only what another leg shows is marked as seen like this");
+            // The leg can have been deleted while the owner read it. Then nothing is left to mark.
+            const through = options.conversation?.readThrough(reader, sessionId, throughSequence);
+            if (through !== undefined) options.onSeen?.(sessionId, through);
             return;
           }
           if (isBtwWsMessage(value)) {
@@ -6570,7 +6704,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               // command recovers by its receipt lookup, a partly opened session by resuming.
               error: busy(error)
                 ? { code: "unavailable", message: "The ledger is busy" }
-                : { code: "invalid_message", message: safeMessage(error) },
+                : error instanceof CallElsewhereError
+                  ? CONTROL_CALL_ELSEWHERE
+                  : { code: "invalid_message", message: safeMessage(error) },
             }),
           );
         }
@@ -7059,20 +7195,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
       // The owner's own voice call: not the phone line, another person's or a sandbox.
       const ownCall = ownerToolsAllowed && allowVoicePlugins;
-      // A typed request from their desktop, or a call from it, may ask to change a reminder.
-      const changesReminders =
-        !ephemeralReplay && (desktopBrain || (ownCall && hasDesktopBrainOwner(sessionId)));
       const localBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId, true);
       const procedures =
         trigger === "user" && hasDesktopBrainOwner(sessionId, true)
           ? options.procedureDiscovery
           : undefined;
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
-      // A pause must be shown to be approved, so only an owner client that renders its card gets it.
-      const ownerShowsReminderPauses = () =>
-        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderPauseCards === true;
-      const pauseTool =
-        changesReminders && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
       // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderCreates = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderCreateCards ===
@@ -7081,11 +7209,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
           ? createReminderTool
           : undefined;
-      // A move is offered alongside creation, and only to an owner client that renders its card.
-      const ownerShowsReminderMoves = () =>
-        ownerShowsReminderCreates() &&
-        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
-      const moveTool = changesReminders && ownerShowsReminderMoves() ? moveReminderTool : undefined;
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
       const desktopBrainTools = desktopBrain
@@ -7160,10 +7283,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === TOOL_SEARCH_TOOL_NAME ||
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
-          name === pauseReminderTool.name ||
           name === createReminderTool.name ||
-          name === moveReminderTool.name ||
-          name === saveReminderToolName ||
+          name === saveReminderTool.name ||
+          reminderChangeTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7187,26 +7309,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
         if (socket) sendApprovalCards(socket);
         options.workGraph?.markDirty(sessionId);
-      }
-      /** Shows a reminder's card and waits for it, reporting when it goes up and what it comes to. */
-      async function awaitReminderCard(
-        changes: DaemonReminderPauses | DaemonReminderMoves,
-        taskId: string,
-        approvalId: string,
-        wait: Parameters<DaemonReminderPauses["awaitDecision"]>[1],
-      ) {
-        const report = () => {
-          const card = changes.report(approvalId);
-          if (card) options.onReminderCard?.({ sessionId, taskId, approvalId, ...card });
-        };
-        refreshCards();
-        report();
-        try {
-          return await changes.awaitDecision(approvalId, wait);
-        } finally {
-          refreshCards();
-          report();
-        }
       }
       // Privileged local Node REPL worker binds ONLY to direct owner desktop Brain turns,
       // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
@@ -7408,18 +7510,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
-      const saveTool = ownCall
-        ? saveReminderTool([
-            ...(pauseTool ? (["paused"] as const) : []),
-            ...(moveTool ? (["moved"] as const) : []),
-          ])
-        : undefined;
+      const saveTool = ownCall ? saveReminderTool : undefined;
+      // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
+      const changeTools =
+        ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
+          ? reminderChangeTools
+          : [];
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
       const outlivesCall = (name: string) =>
         jobContinues() &&
         (name === saveTool?.name ||
+          changeTools.some((tool) => tool.name === name) ||
           [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
             group?.tools.some((tool) => tool.name === name),
           ));
@@ -7442,10 +7545,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...standing.tools,
           ...(draftTool ? [draftTool] : []),
-          ...(pauseTool ? [pauseTool] : []),
           ...(createTool ? [createTool] : []),
-          ...(moveTool ? [moveTool] : []),
           ...(saveTool ? [saveTool] : []),
+          ...changeTools,
           ...(callReminders?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
@@ -7473,6 +7575,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!jobContinues()) return denied;
             return saveReminder(reminders, args, `voice:${dispatchId}:${call.toolCallId}`);
           }
+          const changeTool = changeTools.find((tool) => tool.name === name);
+          if (changeTool)
+            return jobContinues() ? changeReminder(reminders, changeTool.name, args) : denied;
           if (callReminders?.tools.some((tool) => tool.name === name)) {
             if (!jobContinues()) return denied;
             const result = await callReminders.invoke(name, args, call);
@@ -7570,31 +7675,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               refreshCards();
             }
           }
-          if (pauseTool && name === pauseTool.name) {
-            const scope =
-              desktopBrainCurrent() && ownerShowsReminderPauses() && daemonToolScope(sessionId);
-            if (!scope) return denied;
-            const parsed = pauseTool.inputSchema.safeParse(args);
-            if (!parsed.success)
-              return { kind: "denied", reason: "Invalid reminder pause arguments" };
-            const pause = reminderPauses.propose(scope, parsed.data.reminderId);
-            if (pause === "uncertain")
-              return {
-                kind: "denied",
-                reason: "The previous reminder change's outcome is unknown",
-              };
-            if (pause === "unavailable")
-              return {
-                kind: "denied",
-                reason:
-                  "That reminder can't be paused now: it isn't an active reminder, or it is already due",
-              };
-            // The model can't approve its own pause; it hears the owner's outcome.
-            return await awaitReminderCard(reminderPauses, scope.taskId, pause.approvalId, {
-              signal: call.signal,
-              isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
-            });
-          }
           if (createTool && name === createTool.name) {
             const scope =
               desktopBrainCurrent() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
@@ -7620,39 +7700,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } finally {
               refreshCards();
             }
-          }
-          if (moveTool && name === moveTool.name) {
-            const scope =
-              desktopBrainCurrent() && ownerShowsReminderMoves() && daemonToolScope(sessionId);
-            if (!scope) return denied;
-            const parsed = moveTool.inputSchema.safeParse(args);
-            if (!parsed.success)
-              return {
-                kind: "denied",
-                reason: `Invalid reminder move: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
-              };
-            const move = reminderMoves.propose(
-              scope,
-              parsed.data.reminderId,
-              Date.parse(parsed.data.dueAt),
-            );
-            if (move === "uncertain")
-              return {
-                kind: "denied",
-                reason: "The previous reminder change's outcome is unknown",
-              };
-            if (move === "unavailable")
-              return {
-                kind: "denied",
-                reason:
-                  "That reminder can't be moved there: it must be an active one-off reminder that " +
-                  "hasn't fired, and the new time must be a different instant in the future",
-              };
-            // The model can't approve its own move; it hears the owner's outcome.
-            return await awaitReminderCard(reminderMoves, scope.taskId, move.approvalId, {
-              signal: call.signal,
-              isCurrent: () => isCurrent() && ownerShowsReminderMoves(),
-            });
           }
           if (memory?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;
@@ -8036,6 +8083,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }
       }
+      conversationFeed?.call(sessionId, call.callId);
     },
     broadcastCallCostUpdated(voiceSessionId: string, logicalCallId?: string): void {
       const rollup = callUsage(voiceSessionId, logicalCallId);
@@ -8530,6 +8578,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       liveVideoTelemetry.clear();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
+      conversationFeed?.close();
       stopInboxChanges();
       inboxDelivery.close();
       options.desktopAccess?.close();

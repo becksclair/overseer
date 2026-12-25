@@ -417,9 +417,16 @@ export class FakeOpenAiRealtime {
     brief: string;
     standing?: { whenSending?: string };
     toSay?: () => string | undefined;
+    thisConnectionOnly?: boolean;
   }[] = [];
-  noteWatch({ key, brief, standing, toSay }: (typeof this.watched)[number]) {
-    this.watched.push({ key, brief, ...(standing && { standing }), ...(toSay && { toSay }) });
+  noteWatch({ key, brief, standing, toSay, thisConnectionOnly }: (typeof this.watched)[number]) {
+    this.watched.push({
+      key,
+      brief,
+      ...(standing && { standing }),
+      ...(toSay && { toSay }),
+      ...(thisConnectionOnly && { thisConnectionOnly }),
+    });
     return true;
   }
   enqueueIdleNudge({ content }: { content: string | (() => string | undefined) }) {

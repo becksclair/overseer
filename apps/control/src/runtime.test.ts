@@ -5902,7 +5902,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
     const authorization = "Bearer voice-lookup-fixture";
     const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
     const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
-    const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
+    const replacement = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
     const sessionId = "watch-lookup-voice";
     const session = { sessionId, provider: "openai", owner: "desktop" };
     const reconnectSideband = async () => {
@@ -5988,6 +5988,8 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "update_standing_instruction",
         "delete_standing_instruction",
         "save_reminder",
+        "change_reminder",
+        "delete_reminder",
         "list_reminders",
         "show_in_conversation",
         "end_voice_call",
@@ -6940,14 +6942,15 @@ test("the first operator tool call waits for its own foreground admission", asyn
       () => runtime.ledger.taskDispatchForCommand(first.commandId)?.state === "completed",
     );
 
+    // Another connection holds the session, and this one is not closed yet.
+    const takenEpoch = runtime.ledger.resumeSessionConnection(sessionId, "openai", "desktop");
+    original.socket.send(JSON.stringify(taskCommand(sessionId, takenEpoch, "forged-task")));
+    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
+    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
+
     replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    original.socket.send(
-      JSON.stringify(taskCommand(sessionId, resumed.connectionEpoch, "forged-task")),
-    );
-    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
-    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
 
     const next = {
       ...taskCommand(sessionId, resumed.connectionEpoch, "next-tool-task"),
@@ -7169,8 +7172,9 @@ test("a draft card sends only the owner's exact revision through the configured 
       revisionHash: second.revisionHash,
       action: "send",
     };
-    owner.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
-    expect(await answerTo(owner, "send-after-handoff")).toMatchObject({ type: "error" });
+    // Under the connection that had the card.
+    other.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
+    expect(await answerTo(other, "send-after-handoff")).toMatchObject({ type: "error" });
     other.socket.send(
       JSON.stringify({
         ...respond("send-from-other", secondSend),
@@ -7795,8 +7799,10 @@ test("a resumed socket needs a fresh approval, and another client's session sees
       type: "ApprovalRespond",
       payload: { approvalId: proposed.approval.approvalId, decision: "approve" },
     };
-    desktop.socket.send(JSON.stringify(confirm));
-    expect(await desktop.type("error")).toMatchObject({ commandId: confirm.commandId });
+    // Under the connection that had the card.
+    resumed.socket.send(JSON.stringify(confirm));
+    expect(await resumed.type("error")).toMatchObject({ commandId: confirm.commandId });
+    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
     expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
     android.socket.send(
       JSON.stringify({

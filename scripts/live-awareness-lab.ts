@@ -32,6 +32,7 @@ import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
+import type { Standing } from "./live-awareness-readings.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
@@ -67,6 +68,8 @@ export type LabDay = {
   calendar: readonly LabEvent[];
   chats: readonly SyntheticChat[];
   messages: readonly { chat: string; text: string; minutesAgo: number; read?: true }[];
+  /** Saved before she is spoken to: one for today, or one that repeats. */
+  reminders?: readonly ({ title: string; at: string } | { title: string; cron: string })[];
   memories: readonly LabMemory[];
   /** She can also write to these chats. Each send asks for approval on a screen. */
   sends?: true;
@@ -258,6 +261,8 @@ export type TypedTurn = {
   files?: readonly Paper[];
   /** They approve the card that this brings up, if one does. */
   approve?: true;
+  /** Every reminder that stands once she has answered this. */
+  leaves?: readonly Standing[];
 };
 
 export type LabCaller = {
@@ -455,6 +460,13 @@ export async function openLab(options: {
       await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
     }
     await until("the WhatsApp subscription", 90_000, whatsapp.delivery);
+
+    for (const { title, ...due } of day.reminders ?? [])
+      await request("/v1/reminders", "POST", {
+        title,
+        timezone: zone,
+        ...("at" in due ? { dueAt: localIso(zone, due.at) } : due),
+      });
 
     // A phone of the lab's own, enrolled the way the app does it.
     const credential = crypto.randomUUID() + crypto.randomUUID();

@@ -2441,6 +2441,8 @@ export async function readBrainEvidence(scratch: string, database: string) {
     }
   }
   const ledger = new Database(database, { readonly: true });
+  // The daemon still writes. A locked ledger must not cost the evidence of a whole call.
+  ledger.run("PRAGMA busy_timeout = 5000");
   try {
     const messages = ledger
       .query<{ kind: string; payload: string; committed_at: string }, []>(

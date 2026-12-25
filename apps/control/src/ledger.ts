@@ -128,6 +128,7 @@ import {
   rewriteKeptOutArchives,
   settleIngestion,
 } from "./conversation-archive.ts";
+import { connectionTime } from "./conversation-leg.ts";
 import { inOneTransaction, onWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import { settleRecapReads } from "./kept-out-recaps.ts";
@@ -8803,7 +8804,11 @@ export class Ledger {
       taskId: draft.taskId,
       source: draft.source,
       ingestionPolicy: draft.ingestionPolicy,
-      createdAt: draft.createdAt ?? new Date().toISOString(),
+      createdAt:
+        draft.createdAt ??
+        (draft.type === "SessionReady" && this.conversation.id
+          ? connectionTime(this.database, sessionId)
+          : new Date().toISOString()),
       type: draft.type,
       payload: draft.payload,
     });

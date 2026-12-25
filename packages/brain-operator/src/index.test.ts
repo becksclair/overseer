@@ -35,6 +35,7 @@ import {
   cutRecords,
   sourcesBeforeLabels,
   helperSources,
+  keepsDelivery,
   legacyBackground,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
@@ -617,6 +618,8 @@ describe("brain operator", () => {
       fixture.resume();
       await sent;
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Did it go?", "Not sent"]);
+      // So the host does not say it again.
+      expect(keepsDelivery(transcripts.store.load(operator.target.threadId), "c2")).toBeTrue();
     });
 
     test("recognises only a complete background fence that an earlier runtime appended", () => {

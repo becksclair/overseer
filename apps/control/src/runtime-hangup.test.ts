@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import { until } from "@overseer/test-support";
+import { CONTROL_CALL_ELSEWHERE, CONTROL_TAKEN_OVER } from "@overseer/protocol";
+import { arrival, roundTrip, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -7,6 +8,7 @@ import type {
 } from "@overseer/operator-contract";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import type { ScheduledReminder } from "./reminders.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import {
   cancelTask,
@@ -25,6 +27,8 @@ async function delegatedJob(
     lastWordsWaitMs?: number;
     /** What the app that starts the call says about itself. */
     start?: Record<string, unknown>;
+    /** The client ID of that app. */
+    app?: string;
   } = {},
 ) {
   let tools: OperatorToolBinding | undefined;
@@ -54,8 +58,11 @@ async function delegatedJob(
   });
   const inboxes: Inbox[] = [];
   const finished: string[] = [];
-  const connect = async (start: Record<string, unknown> = {}) => {
-    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const ask = async (start: Record<string, unknown> = {}, app?: string) => {
+    const inbox = await Inbox.open(
+      `ws://127.0.0.1:${runtime.port}/v1/control`,
+      app ? { "x-client-id": app } : undefined,
+    );
     inboxes.push(inbox);
     inbox.socket.send(
       JSON.stringify({
@@ -66,10 +73,14 @@ async function delegatedJob(
         ...start,
       }),
     );
+    return inbox;
+  };
+  const connect = async (start?: Record<string, unknown>, app?: string) => {
+    const inbox = await ask(start, app);
     const session = await inbox.type("session");
     return { inbox, connectionEpoch: session.connectionEpoch as number };
   };
-  const { inbox, connectionEpoch } = await connect(options.start);
+  const { inbox, connectionEpoch } = await connect(options.start, options.app);
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBeTrue();
   const delegation = runtime.handleOpenAiFunctionCall({
     voiceSessionId: "voice-1",
@@ -109,6 +120,7 @@ async function delegatedJob(
       ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskAccepted"),
     alerts: () => ledger.phoneErrands.listInboxItems({ kind: "job_result" }),
     inbox,
+    ask,
     connect,
     connectionEpoch,
     given,
@@ -119,27 +131,9 @@ async function delegatedJob(
         dueAt: "2099-01-03T18:00:00+01:00",
         timezone: "Europe/Madrid",
         settledBy: "tomorrow at six in the evening",
+        asksFor: "new",
       }),
     invoke,
-    /** The owner presses a button on a reminder's card. */
-    press(card: { approvalId: string; taskId: string }, decision: "approve" | "deny") {
-      inbox.socket.send(
-        JSON.stringify({
-          protocolVersion: 1,
-          sessionId: "voice-1",
-          provider: "openai",
-          connectionEpoch,
-          eventId: "press",
-          commandId: "press",
-          taskId: card.taskId,
-          source: "desktop",
-          ingestionPolicy: "eligible",
-          createdAt: new Date().toISOString(),
-          type: "ApprovalRespond",
-          payload: { approvalId: card.approvalId, decision },
-        }),
-      );
-    },
     offered: () => tools!.tools.map(({ name }) => name),
     /** One request is worked on at a time. */
     async finish() {
@@ -170,6 +164,7 @@ async function delegatedJob(
       );
     },
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch }),
+    dropMedia: () => openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" }),
     reminders: () => ledger.reminders.scheduled().map(({ title }) => title),
     async [Symbol.asyncDispose]() {
       for (const { socket } of inboxes) socket.close();
@@ -177,14 +172,6 @@ async function delegatedJob(
       ledger.close();
     },
   };
-}
-
-/** The next card of that kind that the app is asked to show. */
-async function pendingCard(inbox: Inbox, action: "pause" | "move") {
-  for (;;) {
-    const card = (await inbox.type(`reminder.${action}`))[action];
-    if (card?.state === "pending") return card as { approvalId: string; taskId: string };
-  }
 }
 
 test("a delegated job keeps the tools it needs after the owner hangs up and leaves", async () => {
@@ -197,6 +184,11 @@ test("a delegated job keeps the tools it needs after the owner hangs up and leav
   expect(await job.recall()).not.toMatchObject({ kind: "denied" });
   expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
   expect(job.reminders()).toEqual(["Book the hotel"]);
+  const [{ id: reminderId, revision }] = job.ledger.reminders.scheduled() as [ScheduledReminder];
+  expect(await job.invoke("delete_reminder", { reminderId, revision })).toMatchObject({
+    deleted: true,
+  });
+  expect(job.reminders()).toEqual([]);
 });
 
 test("what needs a card, a screen or the call itself ends with the call", async () => {
@@ -211,6 +203,8 @@ test("what needs a card, a screen or the call itself ends with the call", async 
     if (!JSON.stringify(result).includes("no longer active")) usable.push(name);
   }
   expect(usable.toSorted()).toEqual([
+    "change_reminder",
+    "delete_reminder",
     "list_reminders",
     "peek_context",
     "save_reminder",
@@ -220,129 +214,23 @@ test("what needs a card, a screen or the call itself ends with the call", async 
   expect(job.offered()).toContain("add_standing_instruction");
 });
 
-test("a reminder is paused from a call only once its card is pressed", async () => {
-  await using job = await delegatedJob({
-    start: { reminderPauseCards: 1, reminderCreateCards: 1, reminderMoveCards: 1 },
-  });
-  const weekly = (title: string) =>
-    job.ledger.reminders.create(
-      { title, cron: "0 20 * * 1", timezone: "Europe/Madrid" },
-      Date.now(),
-    ).reminder.id;
-  const scheduled = () => job.reminders().toSorted();
-  const bins = weekly("Put the bins out");
-  const plants = weekly("Water the plants");
-  /** The card that `asked` waits on. A tool that answers without one fails here. */
-  const card = async (asked: Promise<unknown>) => {
-    const first = await Promise.race([pendingCard(job.inbox, "pause"), asked]);
-    expect(first).toMatchObject({ state: "pending" });
-    return first as { approvalId: string; taskId: string };
-  };
+test("news of a watched thread is kept for a call that waits for new media", async () => {
+  await using job = await delegatedJob();
+  job.runtime.watchRules.addRule({ name: "Synthetic watch", action: "silent" });
 
-  const paused = job.invoke("pause_reminder", { reminderId: bins });
-  const shown = await card(paused);
-  expect(scheduled()).toEqual(["Put the bins out", "Water the plants"]);
-  job.press(shown, "approve");
-  expect(await paused).toMatchObject({ kind: "approval", outcome: "paused" });
-  expect(scheduled()).toEqual(["Water the plants"]);
-
-  // Nobody can press a card for a call that has ended.
-  const unpressed = job.invoke("pause_reminder", { reminderId: plants });
-  await card(unpressed);
+  expect((await job.dropMedia()).ok).toBeTrue();
   const told = job.realtime.watched.length;
-  await job.hangUp();
-  expect(await unpressed).not.toMatchObject({ outcome: "paused" });
-  expect(scheduled()).toEqual(["Water the plants"]);
-  // There is no call left to tell.
-  expect(job.realtime.watched).toHaveLength(told);
+  await job.runtime.watchRules.ingest({
+    eventId: "synthetic-event",
+    source: "t3",
+    subjectId: "thread-1",
+    kind: "completed",
+    title: "Synthetic thread",
+    summary: "The synthetic work is done",
+    observedAt: new Date().toISOString(),
+  });
+  await until(() => job.realtime.watched.slice(told).some(({ key }) => key === "t3:thread-1"));
 });
-
-const changes = {
-  pause: { tool: "pause_reminder", asked: 'pause the reminder titled "Call Ilse"', done: "paused" },
-  move: {
-    tool: "move_reminder",
-    asked:
-      'move the reminder titled "Call Ilse" to Saturday, 3 January 2099 at 19:00 (Europe/Madrid)',
-    done: "moved",
-  },
-} as const;
-const endings = {
-  approved: { heard: "The owner approved and it is done" },
-  declined: { heard: "The owner declined, so nothing changed" },
-  "approved too late": { heard: "Answered, and the change was not made" },
-  // The database refuses to record the decline, so the card is settled as failed.
-  "declined but not recorded": { heard: "Answered, and the change was not made" },
-  // Nothing can be settled, so the card stays claimed by an answer nobody can name.
-  "answered but never settled": { heard: "Answered, but it is not known whether" },
-  "left unanswered": { heard: "Closed without an answer" },
-} as const;
-
-/** Makes the database refuse a card's step, as a full disk would. */
-const refuseStatus = (ledger: Ledger, when: string) =>
-  ledger.database.run(`CREATE TRIGGER refused BEFORE UPDATE OF status ON daemon_reminder_pauses
-    WHEN ${when} BEGIN SELECT RAISE(ABORT, 'full'); END`);
-
-for (const [action, { tool, asked, done }] of Object.entries(changes))
-  for (const [ending, { heard }] of Object.entries(endings))
-    test(`the call hears that a card to ${action} a reminder is waiting, then once that it was ${ending}`, async () => {
-      await using job = await delegatedJob({
-        start: { reminderPauseCards: 1, reminderCreateCards: 1, reminderMoveCards: 1 },
-      });
-      await job.remind("Call Ilse");
-      const [reminder] = job.ledger.reminders.scheduled();
-      const notes = () =>
-        job.realtime.watched.filter(({ key }) => key.startsWith("reminder-card:"));
-
-      const run = new AbortController();
-      const args = {
-        reminderId: reminder!.id,
-        ...(action === "move" && { dueAt: "2099-01-03T19:00:00+01:00" }),
-      };
-      const answer = job.invoke(tool, args, run.signal);
-      const card = await pendingCard(job.inbox, action as keyof typeof changes);
-      // While the card is open she is told that it waits, and not that anything happened.
-      expect(notes().map(({ brief }) => brief)).toEqual([
-        `Waiting for an answer, nothing has changed yet: a card in the Overseer app asks to ${asked}. It is in the conversation there, and while that is closed the app shows "Your answer is needed" instead. Only the card's buttons can approve it, a spoken yes cannot.`,
-      ]);
-
-      if (ending === "approved too late")
-        job.ledger.reminders.update(
-          reminder!.id,
-          { revision: reminder!.revision, title: "Call Ilse back" },
-          Date.now(),
-        );
-      if (ending === "declined but not recorded") refuseStatus(job.ledger, "NEW.status = 'denied'");
-      if (ending === "answered but never settled")
-        refuseStatus(job.ledger, "OLD.status = 'claimed'");
-
-      if (ending !== "left unanswered")
-        job.press(card, ending.startsWith("declined") ? "deny" : "approve");
-      if (ending === "answered but never settled")
-        await until(
-          () =>
-            job.ledger.database
-              .query<{ status: string }, []>("SELECT status FROM daemon_reminder_pauses")
-              .get()?.status === "claimed",
-        );
-      // The job is stopped while the card is still open, or before it could be settled.
-      if (ending === "left unanswered" || ending === "answered but never settled") run.abort();
-
-      expect(await answer).toMatchObject(
-        {
-          approved: { outcome: done },
-          declined: { outcome: "denied" },
-          "approved too late": { outcome: "stale" },
-          "declined but not recorded": { outcome: "failed" },
-          "answered but never settled": { kind: "denied" },
-          "left unanswered": { kind: "denied" },
-        }[ending as keyof typeof endings],
-      );
-      expect(notes()).toHaveLength(2);
-      expect(notes()[1]!.brief).toContain(heard);
-      expect(notes()[1]!.brief).toContain(asked);
-      // One card, so what came of it replaces that it was waiting.
-      expect(notes()[1]!.key).toBe(notes()[0]!.key);
-    });
 
 test("hanging up before the job has started leaves it the same tools", async () => {
   const { promise: opened, resolve: open } = Promise.withResolvers<void>();
@@ -398,6 +286,95 @@ test("reconnecting keeps them, and handing the conversation to another owner end
   await job.connect({ type: "resume", lastEventSequence: 0, owner: "android" });
   expect(await job.remind("Cancel the hotel")).toMatchObject({ kind: "denied" });
   expect(job.reminders()).toEqual(["Book the hotel"]);
+});
+
+test("another desktop goes on with the job and the dropped call of the one it displaced", async () => {
+  await using job = await delegatedJob();
+  const displaced = Promise.withResolvers<{ code: number; reason: string }>();
+  job.inbox.socket.addEventListener("close", ({ code, reason }) =>
+    displaced.resolve({ code, reason }),
+  );
+  await openAiCall(job.runtime, "DELETE", {
+    connectionEpoch: job.connectionEpoch,
+    reason: "media-recovery",
+  });
+
+  const { inbox, connectionEpoch } = await job.connect({ type: "resume", lastEventSequence: 0 });
+  const recovered = await openAiCall(job.runtime, "POST", { connectionEpoch });
+  expect(recovered.ok).toBeTrue();
+  expect(await arrival(displaced.promise, "the close")).toEqual(CONTROL_TAKEN_OVER);
+  await roundTrip(inbox.socket);
+
+  expect(job.ledger.currentSessionConnection("voice-1")).toMatchObject({
+    connectionEpoch,
+    owner: "desktop",
+  });
+  expect(job.ledger.liveCallId("voice-1")).toBeDefined();
+  expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
+  await job.finish();
+  await until(() => job.ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskCompleted"));
+});
+
+test("a call keeps another desktop out until it ended or can no longer recover", async () => {
+  await using job = await delegatedJob({ app: "study" });
+  const refused = async () => {
+    const other = await job.ask({ type: "resume", lastEventSequence: 0 }, "kitchen");
+    expect((await other.type("error")).error).toEqual(CONTROL_CALL_ELSEWHERE);
+    expect(job.ledger.currentSessionConnection("voice-1")).toMatchObject({ connectionEpoch });
+  };
+  let { connectionEpoch } = job;
+  await refused();
+  // It reads the chat all the same.
+  const url = `http://127.0.0.1:${job.runtime.port}/v1/conversation`;
+  const { events, through } = await (await fetch(url)).json();
+  expect(events).not.toEqual([]);
+  expect(await (await fetch(`${url}/updates?after=${through}`)).json()).toMatchObject({
+    state: "current",
+  });
+
+  const drop = () =>
+    openAiCall(job.runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+  expect((await drop()).ok).toBeTrue();
+  await refused();
+  ({ connectionEpoch } = await job.connect({ type: "resume", lastEventSequence: 0 }, "study"));
+  expect((await openAiCall(job.runtime, "POST", { connectionEpoch })).ok).toBeTrue();
+  await refused();
+
+  const timers = spyOn(globalThis, "setTimeout");
+  expect((await drop()).ok).toBeTrue();
+  const giveUp = timers.mock.calls.find(([, delay]) => delay === 60_000);
+  timers.mockRestore();
+  await refused();
+  // The desktop that was in the call never came back.
+  (giveUp![0] as () => void)();
+  await job.connect({ type: "resume", lastEventSequence: 0 }, "kitchen");
+});
+
+test("a refused desktop costs the one in the call nothing, and gets in once it hangs up", async () => {
+  await using job = await delegatedJob({ app: "study" });
+  const other = await job.ask({ type: "resume", lastEventSequence: 0 }, "kitchen");
+  expect((await other.type("error")).error).toEqual(CONTROL_CALL_ELSEWHERE);
+  await job.hangUp();
+  expect(job.ledger.liveCallId("voice-1")).toBeUndefined();
+
+  // The next call counts from when it starts to connect.
+  const started = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<void>();
+  const createCall = job.realtime.createCall.bind(job.realtime);
+  job.realtime.createCall = async (call) => {
+    started.resolve();
+    await answered.promise;
+    return createCall(call);
+  };
+  const { connectionEpoch } = job;
+  const calling = openAiCall(job.runtime, "POST", { connectionEpoch });
+  await arrival(started.promise, "the call");
+  const early = await job.ask({ type: "resume", lastEventSequence: 0 }, "kitchen");
+  expect((await early.type("error")).error).toEqual(CONTROL_CALL_ELSEWHERE);
+  answered.resolve();
+  expect((await calling).ok).toBeTrue();
+  await job.hangUp();
+  await job.connect({ type: "resume", lastEventSequence: 0 }, "kitchen");
 });
 
 test("what she asked for as she hung up reaches her phone if it cannot start", async () => {
