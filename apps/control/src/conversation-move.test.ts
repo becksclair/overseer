@@ -337,6 +337,13 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       expect(await opened()).toContain("bakery");
       excludeTask(ledger, "kate-queued", "task-trampoline");
       expect(reads()).toBe(0);
+
+      // Keeping it out again changes nothing for those who have read the archive since.
+      recordLegReads(ledger.database, thread, [archive]);
+      excludeTask(ledger, "kate-queued", "task-trampoline");
+      expect(reads()).toBe(1);
+      ledger.conversation.withhold("kate-queued");
+      expect(reads()).toBe(0);
     } finally {
       ledger.close();
     }

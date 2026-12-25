@@ -1819,17 +1819,25 @@ export class ContextPointerStore {
     return undefined;
   }
 
-  /** Notes what this session's Brain is about to be told, so that it can be taken back. */
-  recordRead(sessionId: string, read: readonly ContextPointer[]): void {
-    if (read.length === 0 || !tableExists(this.#database, "leg_reads")) return;
+  /** The Brain thread that this session has now. */
+  threadOf(sessionId: string): string | undefined {
+    if (!tableExists(this.#database, "operator_thread_bindings")) return undefined;
     const thread = this.#database
       .query<{ thread_generation: number }, [string]>(`
         SELECT thread_generation FROM operator_thread_bindings
         WHERE voice_session_id = ? AND status = 'active'
       `)
       .get(sessionId);
-    if (!thread) return;
-    const threadId = brainThreadId(sessionId, thread.thread_generation);
+    return thread ? brainThreadId(sessionId, thread.thread_generation) : undefined;
+  }
+
+  /** Notes what a thread of this session is about to be told, so that it can be taken back. */
+  recordRead(
+    sessionId: string,
+    threadId: string | undefined,
+    read: readonly ContextPointer[],
+  ): void {
+    if (!threadId || read.length === 0 || !tableExists(this.#database, "leg_reads")) return;
     recordLegReads(this.#database, { sessionId, threadId }, read);
   }
 

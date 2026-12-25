@@ -1609,7 +1609,7 @@ export function createContextPointerToolBinding(
       },
     ],
 
-    async invoke(name, rawArgs): Promise<unknown> {
+    async invoke(name, rawArgs, call): Promise<unknown> {
       if (isExternalPhone) {
         return {
           kind: "denied",
@@ -1619,6 +1619,12 @@ export function createContextPointerToolBinding(
 
       const nowMs = options.now?.() ?? Date.now();
       const extraSecrets = getSecrets();
+      const threadId = options.store.threadOf(options.currentSessionId);
+      /** Whether nobody waits for the answer any more. It must not count as read then. */
+      const isOver = () =>
+        call.signal?.aborted === true ||
+        options.store.threadOf(options.currentSessionId) !== threadId;
+      const over: ContextPointerDeniedResult = { kind: "denied", reason: "This request is over." };
 
       if (name === PEEK_CONTEXT_TOOL_NAME) {
         const parsed = peekContextArgsSchema.safeParse(rawArgs);
@@ -1655,6 +1661,7 @@ export function createContextPointerToolBinding(
 
         // Nothing is awaited from here on. A Reset, a deletion, an exclusion or a revoked phone may
         // have come before, so the pointer and what it opens to are read as they are now.
+        if (isOver()) return over;
         const pointer = options.store.getVisiblePointer(options.currentSessionId, pointerId);
         if (!pointer) return inaccessible;
         const effectiveTrust = judge(pointer, helper);
@@ -1714,7 +1721,7 @@ export function createContextPointerToolBinding(
           }
         }
 
-        options.store.recordRead(options.currentSessionId, [pointer]);
+        options.store.recordRead(options.currentSessionId, threadId, [pointer]);
         const touched = options.store.touchPointer(pointer.pointerId, nowMs) ?? pointer;
 
         // Secrets go first, so that no cut can leave half of one, and the length is the final one.
@@ -1818,6 +1825,7 @@ export function createContextPointerToolBinding(
 
         // Nothing is awaited from here on. A Reset, a deletion, an exclusion or a revoked phone may
         // have come before, so what matches is asked again. A helper that turns up only now is left out.
+        if (isOver()) return over;
         if (helpers.size > 0)
           matches = search().filter(
             ({ pointer }) => pointer.kind !== "subagent" || helpers.has(pointer.pointerId),
@@ -1876,7 +1884,7 @@ export function createContextPointerToolBinding(
           });
         }
 
-        options.store.recordRead(options.currentSessionId, read);
+        options.store.recordRead(options.currentSessionId, threadId, read);
         if (hasUntrusted) {
           return {
             kind: "untrusted",

@@ -221,15 +221,14 @@ export class WorkerResultStore {
       ]);
     const { lastInsertRowid } = this.#db().run(
       `INSERT INTO brain_worker_runs
-       (agent_id, voice_session_id, thread_generation, state, project, asked_revision, profile,
-        requested_tier, task_id, started_at)
-       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
+       (agent_id, voice_session_id, thread_generation, state, project, profile, requested_tier,
+        task_id, started_at)
+       VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
       [
         agentId,
         voiceSessionId,
         threadGeneration,
         source?.project ?? this.project(agentId) ?? null,
-        source?.revision ?? null,
         profile ?? null,
         requestedTier ?? null,
         taskId ?? null,
@@ -237,6 +236,14 @@ export class WorkerResultStore {
       ],
     );
     return Number(lastInsertRowid);
+  }
+
+  /** Notes the revision to look at. It is part of the instruction, so it counts once that arrives. */
+  ask(seq: number, revision: string): void {
+    this.#db().run("UPDATE brain_worker_runs SET asked_revision = ? WHERE seq = ?", [
+      revision,
+      seq,
+    ]);
   }
 
   /** Files what the worker concluded. Returns why not when it belongs to another project. */

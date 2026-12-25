@@ -149,6 +149,12 @@ export function writeArchive(database: Database, sessionId: string): boolean {
   return true;
 }
 
+/** All that the archive shares, as one text. */
+const readSearchText = (database: Database, sessionId: string) =>
+  database
+    .query<{ text: string }, [string]>("SELECT text FROM archived_transcripts WHERE session_id = ?")
+    .get(sessionId)?.text;
+
 const writeSearchText = (database: Database, sessionId: string, archive: Archive) =>
   database.query("INSERT INTO archived_transcripts (session_id, text) VALUES (?, ?)").run(
     sessionId,
@@ -218,6 +224,9 @@ export function settleIngestion(
     "archived_session",
     sessionId,
   );
+  const before = readSearchText(database, sessionId);
   writeArchive(database, sessionId);
-  if (pointer) withdrawPointer(database, pointer.pointerId);
+  // It can have been without this already. Then nothing that others have read of it changes.
+  if (pointer && readSearchText(database, sessionId) !== before)
+    withdrawPointer(database, pointer.pointerId);
 }

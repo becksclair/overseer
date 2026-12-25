@@ -2164,6 +2164,7 @@ export class BrainSubagentCoordinator {
           () => {
             if (!live.isDeliverable) throw new Error("The instruction was withdrawn");
             this.#options.store.contribute(live, details.taskId);
+            if (runId !== undefined && source?.revision) this.results.ask(runId, source.revision);
             if (input)
               this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "input", input);
           },

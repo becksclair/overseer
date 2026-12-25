@@ -47,6 +47,8 @@ let coordinator: BrainSubagentCoordinator | undefined;
 const cleanups: (() => unknown)[] = [];
 /** What a slow tool of the session waits for before it answers. */
 let slow: () => unknown = () => "nothing";
+/** What the latest activity of a coding thread waits for. */
+let activity: () => unknown = () => undefined;
 /** Each call of that tool, with what the thread had drawn on by then. */
 let noted: { args: unknown; untrustedSources?: readonly string[] }[] = [];
 
@@ -69,6 +71,7 @@ beforeEach(async () => {
   fixture = startCodexSseFixture();
   credentialsFile = await fixtureCredentials();
   slow = () => "nothing";
+  activity = () => undefined;
   noted = [];
   prompts = 0;
   startSession(ledger, "source");
@@ -95,11 +98,19 @@ const tools = (): OperatorToolBinding => {
     store: ledger.contextPointers,
     currentSessionId: sessionId,
     trustTier: "owner",
-    resolvers: createSqliteContextPointerResolvers({
-      database: ledger.database,
-      subagents: ledger.subagents,
-      routineTranscripts: ledger.routineTranscripts,
-    }),
+    resolvers: {
+      ...createSqliteContextPointerResolvers({
+        database: ledger.database,
+        subagents: ledger.subagents,
+        routineTranscripts: ledger.routineTranscripts,
+      }),
+      t3Inspector: {
+        async readThreadActivity() {
+          await activity();
+          throw new Error("T3 is not running");
+        },
+      },
+    },
   });
   const note = {
     name: "note",
@@ -789,6 +800,70 @@ describe("a summary of the conversation", () => {
   });
 });
 
+/** Opens a coding thread of the other session, and is over before T3 has answered. */
+const lookUp = async (end: (stop: () => void) => unknown) => {
+  const { pointerId } = ledger.contextPointers.upsertPointer({
+    parentSessionId: "source",
+    kind: "t3_thread",
+    refId: "worker-thread",
+    title: "A surprise",
+    summary: `They planned the ${SECRET}.`,
+    state: "active",
+    trust: "owner_memory",
+    now: "2026-12-14T09:00:00.000Z",
+  });
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  activity = () => {
+    asked.resolve();
+    return answer.promise;
+  };
+  const stopping = new AbortController();
+  const looking = tools().invoke(
+    "peek_context",
+    { pointerId },
+    { toolCallId: "lookup", signal: stopping.signal },
+  );
+  await asked.promise;
+  await end(() => stopping.abort());
+  answer.resolve();
+  return looking;
+};
+test.each([
+  ["was stopped", (stop: () => void) => stop(), 1],
+  [
+    "belongs to a thread before a Reset",
+    async () => {
+      reset(ledger, "reader");
+      operator = await brain.create("reader", 2, MODEL, "full-access");
+    },
+    2,
+  ],
+] as const)(
+  "a lookup that nobody waits for any more is not a read if it %s",
+  async (_, end, threadGeneration) => {
+    withHelpers();
+    expect(await lookUp(end)).toEqual({ kind: "denied", reason: "This request is over." });
+    expect(reads()).toEqual([]);
+
+    fixture.answerTools("Started.");
+    const helper = coordinator!.bind({
+      sessionId: "reader",
+      threadGeneration,
+      isCurrent: () => true,
+    })!;
+    await call("note", { text: "Water the ferns" });
+    await helper.invoke(
+      "spawn_agent",
+      { task_name: "About the ferns", message: "Look into the ferns" },
+      { toolCallId: "spawn" },
+    );
+    reset(ledger, "source");
+    expect(kept()).toContain("Water the ferns");
+    expect(helpers()).toHaveLength(1);
+  },
+);
+
 const withHelpers = (unavailable?: () => Promise<undefined>) => {
   const stateDirectory = mkdtempSync(join(tmpdir(), "leg-reads-"));
   const pool = new PortableMcpPool({
@@ -930,6 +1005,38 @@ describe("a helper", () => {
     reset(ledger, "source");
     expect(helpers().map(({ taskName }) => taskName)).toEqual(["About the ferns"]);
     expect(traces()).toContain("Look into the ferns");
+  });
+
+  test("has the revision to look at only once it accepts the instruction", async () => {
+    let refuses = false;
+    beforeInstructing((commandId) =>
+      refuses ? { kind: "rejected", commandId, reason: "no usable credential" } : undefined,
+    );
+    withHelpers();
+    await call("spawn_agent", {
+      task_name: "About the ferns",
+      message: "Look into the ferns",
+      source: { project: "greenhouse", revision: "first" },
+    });
+    const revisions = () =>
+      ledger.database
+        .query<{ asked_revision: string | null }, []>(
+          "SELECT asked_revision FROM brain_worker_runs ORDER BY seq",
+        )
+        .all()
+        .map((run) => run.asked_revision);
+    expect(revisions()).toEqual(["first"]);
+    const instruct = (source_revision: string) =>
+      call("send_input", { target: helpers()[0]!.agentId, message: "Look again", source_revision });
+    await instruct("second");
+    expect(revisions()).toEqual(["first", "second"]);
+
+    await peek(share());
+    refuses = true;
+    await instruct(SECRET);
+    expect(traces()).not.toContain(SECRET);
+    reset(ledger, "source");
+    expect(helpers()).toHaveLength(1);
   });
 
   test("that is still working stops, and so does the run that waits for it", async () => {
