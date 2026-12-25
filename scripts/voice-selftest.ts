@@ -1518,33 +1518,46 @@ const SNAPSHOT = `({
 })`;
 
 /**
- * The conversation in the order it appeared, as the page and the ledger show it together: the chat
- * keeps the spoken turns of a call inside its card.
+ * The conversation as the page and the ledger show it together: the chat keeps the spoken turns of a
+ * call inside its card. What is new since the last read follows in the order it was said, and earlier
+ * entries keep their place, so a reader can go on from the number it has seen.
  */
 export function createTimeline(database: string, assistantName: string) {
   const seen = new Map<string, TimelineEntry>();
   return (rows: Snapshot["entries"]): TimelineEntry[] => {
     const ledger = new Database(database, { readonly: true });
+    let events: { id: string; type: string; spoken: string | null }[];
     try {
-      const spoken = ledger
-        .query<{ id: string; type: string; text: string }, []>(`
-          SELECT event_id AS id, event_type AS type, envelope_json ->> '$.payload.text' AS text
+      // The daemon goes on writing during the call.
+      ledger.run("PRAGMA busy_timeout = 5000");
+      events = ledger
+        .query<(typeof events)[number], []>(`
+          SELECT event_id AS id, event_type AS type,
+            CASE WHEN event_type IN ('UserTurnFinal', 'AssistantTurnFinal') AND event_id GLOB 'voice:*'
+              THEN envelope_json ->> '$.payload.text' END AS spoken
           FROM session_events
-          WHERE event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-            AND event_id >= 'voice:' AND event_id < 'voice;'
           ORDER BY created_at, sequence
         `)
         .all();
-      for (const { id, type, text } of spoken)
-        seen.set(id, {
-          label: type === "UserTurnFinal" ? "You" : assistantName,
-          text,
-          kind: "voice",
-        });
     } finally {
       ledger.close();
     }
-    for (const { id, ...row } of rows) seen.set(id, row);
+    const position = new Map<string, number>();
+    const found: { id: string; at: number; entry: TimelineEntry }[] = [];
+    for (const [index, { id, type, spoken }] of events.entries()) {
+      position.set(id, index);
+      if (spoken === null) continue;
+      const label = type === "UserTurnFinal" ? "You" : assistantName;
+      found.push({ id, at: index, entry: { label, text: spoken, kind: "voice" } });
+    }
+    // A row that is no event, such as a call card, stays behind the row above it.
+    let at = -1;
+    for (const { id, ...entry } of rows) {
+      at = position.get(id) ?? at;
+      found.push({ id, at, entry });
+    }
+    for (const { id, entry } of found.toSorted((left, right) => left.at - right.at))
+      seen.set(id, entry);
     return [...seen.values()];
   };
 }
@@ -2542,6 +2555,7 @@ export async function placeCall(
   const legs = selected.partner ? 2 : 1;
   let note: CallNote | undefined;
   let reader: ReturnType<typeof createReader> | undefined;
+  let timeline: ReturnType<typeof createTimeline> | undefined;
   let rehearsal: RehearsalLine | undefined;
   let dialedAt: number | undefined;
   const extras = paidExtras();
@@ -2899,14 +2913,14 @@ export async function placeCall(
       ),
     );
     page = await attach(debugPort);
-    const timeline = createTimeline(database, assistantName);
+    const readTimeline = (timeline = createTimeline(database, assistantName));
     // Every wait polls this, so a rehearsal line that can no longer answer ends the call at once.
     const snapshot = async () => {
       const now = await Promise.race([
         page!.evaluate<Snapshot>(SNAPSHOT),
         ...(rehearsal ? [rehearsal.failure] : []),
       ]);
-      return { ...now, entries: timeline(now.entries) };
+      return { ...now, entries: readTimeline(now.entries) };
     };
     /** Wait until the call has been idle (listening, no work) for the quiet period. */
     const settle = async (
@@ -3427,7 +3441,13 @@ export async function placeCall(
     await page
       ?.evaluate("window.__partnerAudioCleanup?.(); window.__partner?.close()")
       .catch(() => undefined);
-    report.lastSnapshot = await page?.evaluate<Snapshot>(SNAPSHOT).catch(() => undefined);
+    const last = await page?.evaluate<Snapshot>(SNAPSHOT).catch(() => undefined);
+    report.lastSnapshot = last;
+    try {
+      if (last && timeline) report.lastSnapshot = { ...last, entries: timeline(last.entries) };
+    } catch (unreadable) {
+      console.error("The spoken turns are missing from the last snapshot:", unreadable);
+    }
     report.voiceEvents ??= await page?.evaluate(TRACE).catch(() => undefined);
     // Hang up anyway, so the daemon can settle the operator thread before it is stopped.
     await page

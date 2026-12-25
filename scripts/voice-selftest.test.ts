@@ -1663,6 +1663,18 @@ test("a run reads the spoken turns that the chat keeps inside a call card", asyn
         .map(({ text }) => text),
     ).toEqual(["The nine o'clock one.", typed.text]);
     expect(read([typed])).toHaveLength(3);
+
+    // What a poll finds together follows the order it was said, with a card behind the row above it.
+    say("typed-first", "UserTurnFinal", "Typed first.");
+    await Bun.sleep(5);
+    say("voice:leg:user:1800", "UserTurnFinal", "Said second.");
+    const first = { ...typed, id: "typed-first", text: "Typed first." };
+    const card = { id: "call:1", label: "Voice call", text: "", kind: "voice" };
+    expect(
+      read([typed, first, card])
+        .slice(3)
+        .map(({ label, text }) => text || label),
+    ).toEqual(["Typed first.", "Voice call", "Said second."]);
     ledger.close();
   } finally {
     await rm(folder, { recursive: true });
