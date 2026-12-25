@@ -17,6 +17,7 @@ import {
 } from "./brain-learning-tools.ts";
 import { findProceduresToolName } from "./discovery.ts";
 import { sha256 } from "./skill.ts";
+import { isToldTask } from "../source-labels.ts";
 
 const reads = {
   get_daemon_health: "daemon health",
@@ -713,7 +714,8 @@ export function installBrainHistory(db: Database) {
       AND NOT EXISTS (SELECT 1 FROM ledger.delegation_steers x
         WHERE x.session_id = d.session_id AND x.task_id = d.task_id
           AND x.state IN ('dispatching','completed','indeterminate'))
-      AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions x WHERE x.session_id = d.session_id);
+      AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions x WHERE x.session_id = d.session_id)
+      AND ${isToldTask(db)};
 
     CREATE TEMP VIEW brainTasks AS
     SELECT DISTINCT s.source_ref AS sourceRef, s.owner_hash AS ownerId, a.*,

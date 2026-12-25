@@ -11,8 +11,10 @@ import {
 } from "./daemon-tool-approvals.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import type { ActionDetails } from "./action-review.ts";
 import type { Ledger } from "./ledger.ts";
+import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
@@ -204,13 +206,26 @@ export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
   readonly #shutdown = new AbortController();
+  readonly #unsubscribe: () => void;
 
   constructor(
     private readonly ledger: Ledger,
     private readonly onChange?: (change: PluginApprovalChange) => void,
-  ) {}
+  ) {
+    // A thread that was cut may have lost what it heard of a card, so it hears of it again. Not of
+    // one under way: a call of the operator's own stays like that for good.
+    this.#unsubscribe = onLegReadsWithdrawn(ledger.database, ({ threadId }) => {
+      for (const card of [...this.#cards.values()].flat())
+        if (
+          card.state !== "approved" &&
+          brainThreadId(card.sessionId, card.threadGeneration) === threadId
+        )
+          delete card.told;
+    });
+  }
 
   close(): void {
+    this.#unsubscribe();
     this.#shutdown.abort();
   }
 

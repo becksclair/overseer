@@ -15,7 +15,7 @@ import type {
 } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
 import { quotedLabel } from "./prompts/en.ts";
-import { helperWorkSources, parseSources } from "./source-labels.ts";
+import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 export const REPORT_RESULT_TOOL_NAME = "report_result" as const;
 
@@ -96,6 +96,8 @@ export type WorkerResult = {
   cards?: readonly WorkerCard[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
+  /** Its words are kept from this reader. What was asked and how it ended stay. */
+  isHidden?: true;
 };
 
 type RunRow = {
@@ -618,7 +620,8 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   const { outcome, decision, reference, uncertain, source, supersededBy } = result;
   // Ahead of the worker's account, which can only infer what the owner saw.
   const body = (result.cards ?? []).map(w.card);
-  if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
+  if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
+  else if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
   else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
   else {
     if (supersededBy) body.push(w.superseded(supersededBy));
@@ -632,6 +635,28 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   if (result.followUp) body.push(w.followUp[result.followUp.state](result.followUp.number));
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
+
+/**
+ * A result for a model that may not repeat what a camera or a screen showed. Whether something was
+ * sent stays known, but not to whom, because the worker chose those words.
+ */
+export const withoutWords = ({
+  handle,
+  taskName,
+  plugins,
+  number,
+  outcome,
+  cards,
+}: WorkerResult): WorkerResult => ({
+  handle,
+  taskName,
+  plugins,
+  number,
+  outcome,
+  ...(cards && { cards: cards.map(({ to: _, ...card }) => card) }),
+  sources: [],
+  isHidden: true,
+});
 
 export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): AmbientItem {
   const { handle, number, sources } = result;

@@ -179,6 +179,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_1",
         role: "user",
         text: "Still need to decide whether to delete the legacy retry shim tomorrow.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -186,6 +187,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_1",
         role: "assistant",
         text: "Let's sleep on it and nuke it in the morning if tests stay green.",
+        sources: [],
         startMs: 250,
       });
 
@@ -238,12 +240,13 @@ describe("GPT-Live owner context integration", () => {
       await Bun.sleep(20);
       const restored = (text: string) =>
         backgrounds.slice(before).filter((entry) => entry.brief.includes(text));
-      for (const [text, trust] of [
+      // The recap of the first call is also listed among the pointers.
+      for (const [text, ...trusts] of [
         ["Bex builds Overseer", "untrusted"],
-        ["delete the legacy retry shim", "owner_memory"],
+        ["delete the legacy retry shim", "untrusted", "owner_memory"],
         ["Auth middleware cleanup", "untrusted"],
       ] as const)
-        expect(restored(text)).toMatchObject([{ trust, volatile: true }]);
+        expect(restored(text)).toMatchObject(trusts.map((trust) => ({ trust, volatile: true })));
       expect(restored("stressed or drained")).toEqual([]);
       s2.close();
 
@@ -809,6 +812,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: `live_edge_${callCounter}`,
         role: "user",
         text: "Private 1Password secret discussion.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -816,6 +820,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: `live_edge_${callCounter}`,
         role: "assistant",
         text: "Keeping this out of memory.",
+        sources: [],
         startMs: 200,
       });
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -852,6 +857,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: dropProviderId,
         role: "user",
         text: "Remind me tomorrow to check the tunnel disconnect logs.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -859,6 +865,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: dropProviderId,
         role: "assistant",
         text: "Got it, we will look at the tunnel disconnect logs.",
+        sources: [],
         startMs: 200,
       });
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -1255,12 +1262,14 @@ test("a provider context-window drop restores current ambient facts and hot and 
       ...identity,
       role: "user",
       text: "Tell me about the shipping quote again.",
+      sources: [],
       startMs: 120,
     });
     runtime.recordVoiceTurn({
       ...identity,
       role: "assistant",
       text: "The caller requested a shipping quote.",
+      sources: [],
       startMs: 240,
     });
     const end = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -1534,6 +1543,7 @@ test("a new conversation knows what she advised at the start of a long earlier c
         providerSessionId: "live_1",
         role: index % 2 ? "assistant" : "user",
         text,
+        sources: [],
         startMs: index * 100,
       });
     expect((await call("DELETE", "sess-first", first.epoch)).ok).toBe(true);

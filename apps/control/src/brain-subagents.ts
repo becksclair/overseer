@@ -49,7 +49,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
-import { contributedSources } from "./source-labels.ts";
+import { contributedSources, isHelperOfCall, type LaterCall } from "./source-labels.ts";
 import {
   modelUnavailable,
   SPAWN_PROFILE_IDS,
@@ -62,6 +62,7 @@ import {
   WorkerResultFeed,
   WorkerResultStore,
   withReportTool,
+  withoutWords,
   workerResultText,
   workerSourceSchema,
   type WorkerResult,
@@ -648,9 +649,17 @@ export class BrainSubagentCoordinator {
   /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
    * disabled is left out. `undefined` means that the session may hold no results at all.
+   *
+   * With `later`, as a model gets them that was not there: without the words of those that may
+   * repeat what a camera or a screen showed. The call that asked for one keeps it.
    */
-  workerResults(voiceSessionId: string, threadGeneration: number): WorkerResult[] | undefined {
+  workerResults(
+    voiceSessionId: string,
+    threadGeneration: number,
+    later?: LaterCall,
+  ): WorkerResult[] | undefined {
     if (!this.#filesResults(voiceSessionId, {})) return;
+    const { database } = this.#options.store;
     return this.results
       .list(voiceSessionId, threadGeneration)
       .filter(
@@ -658,6 +667,13 @@ export class BrainSubagentCoordinator {
           !this.#isLivePhoneCallOnly(handle) &&
           !plugins.some((name) => this.#phoneCallOnlyPlugins.has(name)) &&
           !this.#revokedPlugin({ plugins: [...plugins] }),
+      )
+      .map((result) =>
+        later &&
+        result.sources === "kept-out" &&
+        !(later.callId && isHelperOfCall(database, voiceSessionId, result.handle, later.callId))
+          ? withoutWords(result)
+          : result,
       );
   }
 
@@ -692,7 +708,8 @@ export class BrainSubagentCoordinator {
 
   /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
   nextResults(voiceSessionId: string, threadGeneration: number) {
-    const results = this.workerResults(voiceSessionId, threadGeneration);
+    // The job that starts is not the one they were for.
+    const results = this.workerResults(voiceSessionId, threadGeneration, {});
     return this.#feed.next(`${voiceSessionId}/${threadGeneration}`, results);
   }
 

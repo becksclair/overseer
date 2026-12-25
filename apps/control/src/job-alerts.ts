@@ -7,6 +7,7 @@ import {
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import { wholeReply } from "./voice-note.ts";
 
@@ -369,10 +370,14 @@ export class JobAlerts {
          FROM session_events
          WHERE session_id = ? AND event_type = ? AND created_at >= ?
            AND envelope_json->>'$.source' = 'openai'
+           AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
          ORDER BY sequence`,
       )
       .all(sessionId, turn, at)
-      .flatMap((said) => (cleared.hides(said) ? [] : said.text));
+      .flatMap((said) => {
+        if (cleared.hides(said)) return [];
+        return isHiddenReply(this.#database, sessionId, said.eventId) ? REPLY_NOT_SHOWN : said.text;
+      });
   }
 
   #seenThrough(taskId: string): number {
