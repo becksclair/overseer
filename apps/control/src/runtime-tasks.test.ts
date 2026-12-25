@@ -20,6 +20,7 @@ import { OperatorUnavailableError } from "@overseer/operator-contract";
 import type { OperatorModelChoice, Sources } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
+import { excludeTask } from "./main-conversation-fixture.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -31,7 +32,7 @@ import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import { recordedSources } from "./source-labels.ts";
+import { recordedSources, recordSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -568,6 +569,7 @@ describe("sending work back to the operator", () => {
   test.each([
     "withdrawn",
     "approved in vain",
+    "approved in vain for a task that is kept out",
     "approved in vain while the answer was written",
     "approved for a call of the operator's own",
     "answered after its task",
@@ -685,6 +687,13 @@ describe("sending work back to the operator", () => {
           approve(shown);
           expect(await asking).toBeTrue();
           expect(openAiRealtime.watched.at(-1)).not.toHaveProperty("toSay");
+          // What came of the card is Overseer's own word, so the mark withholds none of it.
+          const isKeptOut = ending.endsWith("kept out");
+          if (isKeptOut) {
+            recordSources(ledger.database, "voice-1", shown.taskId, "kept-out");
+            excludeTask(ledger, "voice-1", shown.taskId);
+            expect(recordedSources(ledger.database, "voice-1", shown.taskId)).toBe("kept-out");
+          }
           const finish = async (text: string) => {
             operatorReply(operator, "answer", text);
             operator.emit({
@@ -709,7 +718,7 @@ describe("sending work back to the operator", () => {
           expect(brief).toContain('"mara@example.com"');
           expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
 
-          if (ending !== "approved in vain") {
+          if (ending !== "approved in vain" && !isKeptOut) {
             // Its answer says what was true before the tap, and she is to say that answer.
             await finish("The email still waits for your approval");
             expect(openAiRealtime.watched.at(-1)!.brief).toContain(

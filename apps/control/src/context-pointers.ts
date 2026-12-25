@@ -1439,14 +1439,25 @@ function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line:
     .slice(0, 16);
 }
 
+const READ_WITH_PEEK = "Read with peek_context";
+
 /** A pointer without its words. They are read only inside a fence, with peek_context. */
 export const pointerHandle = (pointer: ContextPointer): ContextPointer => ({
   ...pointer,
   title: pointer.kind,
-  summary: "Read with peek_context",
+  summary: READ_WITH_PEEK,
   openLoops: [],
   topics: [],
 });
+
+/**
+ * The pointers that a rendered index, or a later update of it, tells the words of. A line that stands
+ * for a handle tells none, nor does one that only names pointers that left the index.
+ */
+export const pointersToldInIndex = (text: string): string[] =>
+  [...text.matchAll(/^[-+~] \[(ptr_[\w-]+) · (\w+) · [^\]]*\] (?:\[UNTRUSTED [^\]]*\] )?(.*)$/gmu)]
+    .filter(([, , kind, words]) => words !== kind && words !== `${kind} — ${READ_WITH_PEEK}`)
+    .map(([, pointerId]) => pointerId!);
 
 /** A pointer of another leg. What it says is only told where it is opened, which is recorded. */
 const lentPointer = (pointer: ContextPointer): ContextPointer => ({

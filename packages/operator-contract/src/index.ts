@@ -426,6 +426,8 @@ export type LateBackground = {
    * prompt and given back to later reads for as long as the thread has the text.
    */
   told?: unknown;
+  /** The part that stays in a waiting prompt when the rest has to come out again. */
+  kept?: string;
   /** What the text counts as when a tool asks what is behind a call. It is `background` by default. */
   untrusted?: readonly ("background" | "transcript")[];
 };

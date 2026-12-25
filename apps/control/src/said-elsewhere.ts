@@ -779,10 +779,12 @@ export function joinLate(...parts: (LateBackground | undefined)[]): LateBackgrou
   const found = parts.filter((part) => part !== undefined);
   if (found.length < 2) return found[0];
   const told = found.find((part) => part.told !== undefined)?.told;
+  const kept = found.flatMap((part) => part.kept || []).join("\n\n");
   return {
     text: found.flatMap(({ text }) => text || []).join("\n\n"),
     sources: joinSources(found.map(({ sources }) => sources)),
     ...(told !== undefined && { told }),
+    ...(kept && { kept }),
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],
   };
 }

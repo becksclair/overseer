@@ -127,6 +127,7 @@ import {
   computePointerIndexDelta,
   pointerSources,
   saysUnknown,
+  pointersToldInIndex,
   renderLivePointerIndex,
   type ContextPointer,
   type PointerIndexSnapshot,
@@ -4736,6 +4737,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!results && !cards) return;
     return {
       text: [cards?.text, results?.text].filter(Boolean).join("\n"),
+      kept: cards?.text,
       sources: joinSources([
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
@@ -10436,7 +10438,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const sources = joinSources(formatted.map((item) => item.sources ?? []));
     // What someone else claimed is no memory of the owner's.
     const isClaimed = !areNamed(sources) || sources.length > 0;
-    if (isClaimed && connection) connection.privateStartup = true;
     lane.talk.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
     options.openAiRealtime.addBackground({
@@ -10444,7 +10445,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: call.providerSessionId,
       brief,
       onSent,
-      isCurrent: () => current() && isAllowed(),
+      isCurrent: () => {
+        if (!current() || !isAllowed()) return false;
+        if (isClaimed && connection) connection.privateStartup = true;
+        return true;
+      },
       trust: isClaimed ? "untrusted" : "owner_memory",
       sources,
     });
@@ -10495,12 +10500,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           : computePointerIndexDelta(connection.pointerSnapshot, index.snapshot);
       const brief = delta && !delta.truncated ? delta.text : index.text;
       if (brief) {
-        if (index.hasUntrusted) connection.privateStartup = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         const { pointerBinding } = connection;
+        const told = new Set(pointersToldInIndex(brief));
         const worded = named.filter(
-          (pointer) =>
-            pointer.parentSessionId === call.voiceSessionId || index.titled.has(pointer.pointerId),
+          ({ pointerId, parentSessionId }) =>
+            told.has(pointerId) &&
+            (parentSessionId === call.voiceSessionId || index.titled.has(pointerId)),
         );
         options.openAiRealtime.addBackground({
           isCurrent() {
@@ -10512,7 +10518,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
             if (tellable.size === named.length)
-              return noteTold(call, worded) && limitByWords(call, worded);
+              return (
+                noteTold(call, worded) &&
+                noteWords(connection, call, worded, { isPrivate: index.hasUntrusted })
+              );
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
               delete connection.pointerSnapshot;
@@ -10551,13 +10560,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, "unrecorded"));
 
   /**
-   * Asked last before their words are sent, since what is never sent limits nothing. Always true, so
-   * that it can end a check of whether to send.
+   * Asked last before the words of pointers are sent, since what is never sent makes no call private
+   * and limits nothing. Always true, so that it can end a check of whether to send.
    */
-  const limitByWords = (
+  const noteWords = (
+    connection: OpenAiConnection,
     { voiceSessionId, providerSessionId }: CallIdentity,
     pointers: readonly ContextPointer[],
+    { isPrivate }: { isPrivate: boolean },
   ): true => {
+    if (isPrivate) connection.privateStartup = true;
     if (pointers.some(saysUnknown)) limitUnrecorded(voiceSessionId, providerSessionId);
     return true;
   };
@@ -10604,12 +10616,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
-        if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
         const { source, items, isNews } = message;
         const found = ambientSources(ledger.database, sessionId, source, items);
         // A recap that says it is unknown is told as at the start of a call.
-        const isUnrecorded = source === "episodes" && found === "unknown";
+        const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -10641,6 +10652,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 );
               // Only now is it sure to be sent, and a limit holds for the whole call.
               if (isNoted && isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
+              if (isNoted && !withdraws && message.trust !== "owner_memory")
+                connection.privateStartup = true;
               return isNoted;
             }
             // What it was made from is outdated, perhaps only in part.
@@ -10968,7 +10981,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const key = JSON.stringify(hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]));
     if (connection.deliveredPeeks?.has(key)) return;
     const isPrivate = hits.some((hit) => hit.privateContext);
-    if (isPrivate) connection.privateStartup = true;
     const found = hits.map(({ pointer }) => pointer);
     const { pointerBinding } = connection;
     options.openAiRealtime?.addBackground?.({
@@ -10981,7 +10993,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return false;
         const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
         if (tellable.size === found.length)
-          return noteTold(call, found) && limitByWords(call, found);
+          return noteTold(call, found) && noteWords(connection, call, found, { isPrivate });
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
           queueMicrotask(() =>

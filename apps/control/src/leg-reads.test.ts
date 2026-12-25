@@ -1271,11 +1271,15 @@ async function onDisk() {
   return path;
 }
 
-/** As the version before left it: labelled, and nothing on record of what a session read itself. */
-async function upgrade(path: string, { pointer }: Pick<Shared, "pointer">) {
-  ledger.database
-    .query(`UPDATE context_pointers SET sources = '"kept-out"' WHERE pointer_id = ?`)
-    .run(pointer.pointerId);
+/**
+ * As the version before left it: nothing on record of what a session read itself, and the recap
+ * labelled as kept out, if one is given.
+ */
+async function upgrade(path: string, keptOut?: Pick<Shared, "pointer">) {
+  if (keptOut)
+    ledger.database
+      .query(`UPDATE context_pointers SET sources = '"kept-out"' WHERE pointer_id = ?`)
+      .run(keptOut.pointer.pointerId);
   ledger.database.exec(`
     DELETE FROM leg_reads;
     ALTER TABLE conversation_legs DROP COLUMN archived_held_back;
@@ -1320,6 +1324,47 @@ test.each(waysToReadItsOwn)(
     expect(JSON.stringify(lastRequest())).not.toContain(SECRET);
   },
 );
+
+test.each(waysToReadItsOwn)(
+  "a verdict after the upgrade still takes a recap of the session's own out of its thread, %s",
+  async (_, read) => {
+    const path = await onDisk();
+    const recap = ownRecap();
+    await read(recap);
+
+    await upgrade(path);
+    expect(kept()).toContain(SECRET);
+    recordTaskSources(ledger.database, "reader", recap.taskId, "kept-out");
+
+    expect(kept()).not.toContain(SECRET);
+    await ask("Next");
+    expect(JSON.stringify(lastRequest())).not.toContain(SECRET);
+  },
+);
+
+test("the upgrade takes nothing from a thread whose prompt only named a recap by its handle", async () => {
+  const path = await onDisk();
+  // Written from a call that heard others, so the prompt never has its words.
+  const recap = { pointer: saveCall(ledger, "reader", "a surprise", { trusted: false }) };
+  await ask("Morning");
+  withHelpers();
+  await call("spawn_agent", { task_name: "About the ferns", message: "Look into the ferns" });
+  ledger.database
+    .query(`
+      INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+        instance_id, model, thread_id, state, created_at)
+      VALUES ('later', 'reader', 1, 'name', 'project', 'instance', 'model', 'later', 'open', ?)
+    `)
+    .run(Date.now() + 60_000);
+  expect(JSON.stringify(lastRequest())).toContain(recap.pointer.pointerId);
+
+  await upgrade(path, recap);
+
+  expect(helpers().map(({ taskName }) => taskName)).toEqual(["About the ferns"]);
+  expect(
+    ledger.database.query("SELECT 1 FROM work_sources WHERE kind = 't3_thread'").all(),
+  ).toEqual([]);
+});
 
 test("the upgrade removes the helper that was instructed after such a recap was read", async () => {
   const path = await onDisk();

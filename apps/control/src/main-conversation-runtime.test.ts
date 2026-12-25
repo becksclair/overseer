@@ -1135,6 +1135,8 @@ test("a memory of what someone else claimed is told as their claim, never as the
     const found = () =>
       realtime.backgrounds.slice(before).find(({ brief }) => brief.startsWith("Recalled memories"));
     await until(() => found() !== undefined);
+    // As the gateway asks right before it sends it, which is when the call has been told.
+    expect(found()!.isCurrent?.()).toBe(true);
     return found();
   };
   memories = [{ ...own, text: "Bex grows tomatoes." }];
