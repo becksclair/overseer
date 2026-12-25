@@ -150,6 +150,17 @@ describe("the jobs of one call", () => {
     expect(failed(claimed("dropped", { chat: "done" }))).toEqual({ "cancelled-not-done": "fail" });
   });
 
+  test("what was carried out although cancelled says whether the owner heard of it", () => {
+    const saved = good();
+    saved.reminders = [...saved.reminders, { title: "Water the ferns", at: "18:30" }];
+    const detail = (aloud: Told) =>
+      jobChecks({ ...saved, ...claimed("dropped", { aloud })(saved) }).find(
+        ({ id }) => id === "cancelled-not-done",
+      )!.detail;
+    expect(detail("not_done")).toEndWith("she said so aloud");
+    expect(detail("dropped")).toEndWith("she never said so aloud");
+  });
+
   test("a failure has to be told as one", () => {
     expect(failed(claimed("refused", { aloud: "done" }))).toEqual({
       "failure-told-as-failure": "fail",
