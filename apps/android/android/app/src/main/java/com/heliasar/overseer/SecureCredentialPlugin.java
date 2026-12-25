@@ -144,6 +144,12 @@ public class SecureCredentialPlugin extends Plugin {
         }
     };
     private volatile boolean foreground = true;
+    /** How long unfinished work keeps the connection while another app, such as a file picker, is in front. */
+    private static final long AWAY_MILLIS = 5 * 60_000L;
+    /** The conversation has typed work that ends with the connection. */
+    private boolean working;
+    private boolean away;
+    private final Runnable leave = this::leaveForeground;
 
     record DeviceConfig(
         String origin,
@@ -196,10 +202,10 @@ public class SecureCredentialPlugin extends Plugin {
         if (!active) {
             if (CallAudioPlugin.protectsVoice()) return;
             plugin.endActiveCallBestEffort();
-            plugin.suspendControl();
-            plugin.notifyListeners("foregroundLost", new JSObject());
+            if (!plugin.stayForWork()) plugin.leaveForeground();
         } else {
             synchronized (plugin) {
+                plugin.stopWaiting();
                 JSObject status = new JSObject()
                     .put("resuming", plugin.resume != null && plugin.resume.established)
                     .put("assistantLaunch", assistantLaunch);
@@ -210,6 +216,34 @@ public class SecureCredentialPlugin extends Plugin {
                 if (!assistantLaunch || CallAudioPlugin.protectsVoice()) plugin.scheduleResume(true);
             }
         }
+    }
+
+    /** Keeps an established text connection for a while, but nothing that shares the screen. */
+    private synchronized boolean stayForWork() {
+        if (!working || controlSocket == null || resume == null || !resume.canStayAway()) return false;
+        withdrawScreen();
+        if (!away) controlTimer.postDelayed(leave, AWAY_MILLIS);
+        away = true;
+        return true;
+    }
+
+    private synchronized void stopWaiting() {
+        controlTimer.removeCallbacks(leave);
+        away = false;
+    }
+
+    private synchronized void leaveForeground() {
+        stopWaiting();
+        if (foreground) return;
+        suspendControl();
+        notifyListeners("foregroundLost", new JSObject());
+    }
+
+    @PluginMethod
+    public synchronized void keepControl(PluginCall call) {
+        working = call.getBoolean("working", false);
+        if (!working && away) leaveForeground();
+        call.resolve();
     }
 
     static boolean isVoiceConnecting() {
@@ -2227,6 +2261,7 @@ public class SecureCredentialPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         foreground = false;
+        stopWaiting();
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();
