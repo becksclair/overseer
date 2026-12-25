@@ -722,3 +722,36 @@ test("she hears once of a refused addition, wherever the daemon stops", async ()
   }
   expect(stopped).toBeGreaterThan(0);
 });
+
+test("the Brain's answer to a prompt changes nothing once the daemon has closed", async () => {
+  const answer = gate();
+  const parts = await daemonParts();
+  const ledger = parts.openLedger("brain");
+  const { runtime } = await parts.start(ledger, undefined, true, undefined, (manager) => {
+    const create = manager.create.bind(manager);
+    manager.create = async (...args) => {
+      const operator = await create(...args);
+      operator.dispatch = async ({ commandId }) => {
+        await answer.wait();
+        return { kind: "rejected", commandId, reason: "not now" };
+      };
+      return operator;
+    };
+  });
+  const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
+  owner.send(task(SESSION, owner.epoch, "unanswered", FIRST));
+  await answer.reached;
+  owner.close();
+  await runtime.close();
+  answer.open();
+  await Bun.sleep(0);
+  expect(states(ledger)).toEqual(["dispatching"]);
+  ledger.close();
+
+  const next = await restarted(parts, `${parts.directory}/ledger.sqlite`);
+  try {
+    await next.goesOn();
+  } finally {
+    await next.close();
+  }
+});

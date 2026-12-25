@@ -1541,6 +1541,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     | { sessionId: string; attempt?: Promise<void>; retry?: ReturnType<typeof setTimeout> }
     | undefined;
   let closing = false;
+  /** The ledger may be closed from here on, so nothing may be recorded any more. */
+  let hasClosed = false;
   // Each effort choice being made, so a Cancel or close stops its probe or pick at once.
   const effortChoicesInFlight = new Map<string, AbortController>();
   if (subscriptionSessionId) {
@@ -4564,6 +4566,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         }
       }
+      // The next start finds the open reservation and settles the task, as after a crash.
+      if (hasClosed) return;
       if (!result) throw new Error("Operator dispatch produced no result");
       if (result.commandId !== claimed.commandId)
         result = {
@@ -12366,6 +12370,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneTurnQueues.clear();
       activePhoneCalls.clear();
       await service.close();
+      hasClosed = true;
       if (ownsLedger) ledger.close();
     },
   };
