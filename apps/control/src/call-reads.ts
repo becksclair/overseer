@@ -8,25 +8,6 @@ import { isSaidPointer, rangesOf, saidPiece, withdrawSaidOnCall } from "./said-r
 import { callOf, relabelSince } from "./source-labels.ts";
 
 /**
- * Schema 87. Which other sessions each call was told something of. `call_told` took its place.
- */
-export function createCallReads(database: Database): void {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS call_reads (
-      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      -- The connection that was told. It holds for the whole call.
-      provider_session_id TEXT NOT NULL,
-      source_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      PRIMARY KEY (session_id, provider_session_id, source_session_id)
-    ) STRICT, WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS call_reads_source ON call_reads (source_session_id);
-    -- The connections of a call. A session can have thousands of them.
-    CREATE INDEX IF NOT EXISTS voice_call_usage_call
-      ON voice_call_usage (voice_session_id, COALESCE(logical_call_id, provider_session_id));
-  `);
-}
-
-/**
  * Schema 88. What the words that a call was told came from. A call cannot lose what it knows, so
  * once one of these is taken back, less of what it says is told on. The rows are written right
  * before the words go out and stay as they are, whatever is read later. A call that lost its
@@ -50,21 +31,69 @@ export function createCallTold(database: Database): void {
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS call_told_source ON call_told (source_session_id);
     CREATE INDEX IF NOT EXISTS call_told_pointer ON call_told (pointer_id);
+    -- The connections of a call. A session can have thousands of them.
+    CREATE INDEX IF NOT EXISTS voice_call_usage_call
+      ON voice_call_usage (voice_session_id, COALESCE(logical_call_id, provider_session_id));
   `);
-  if (!tableExists(database, "call_reads")) return;
+  if (tableExists(database, "call_reads"))
+    database.exec(`
+      INSERT OR IGNORE INTO call_told
+      SELECT r.session_id, COALESCE(u.logical_call_id, r.provider_session_id), r.source_session_id,
+        '', s.last_event_sequence, 0
+      FROM call_reads r JOIN sessions s USING (session_id) LEFT JOIN voice_call_usage u
+        ON u.voice_session_id = r.session_id AND u.provider_session_id = r.provider_session_id;
+      DROP TABLE call_reads;
+    `);
+  carryWorkTold(database);
+}
+
+/**
+ * The versions before schema 88 did not write down what a call was told by the work that it asked
+ * for. This does, for the calls that can go on after the upgrade. Ask before anything is taken back,
+ * since a thread that loses what it read no longer shows that the call was told of it.
+ */
+export function carryWorkTold(database: Database): void {
+  if (tableExists(database, "call_records"))
+    for (const { threads, ...call } of database
+      .query<Call & { threads: string }, []>(`
+        SELECT r.voice_session_id AS sessionId, r.call_id AS callId,
+          json_group_array(DISTINCT ${THREAD_OF_WORK}) AS threads
+        FROM call_records r JOIN delegations d ON d.session_id = r.voice_session_id
+        LEFT JOIN voice_call_usage u ON u.voice_session_id = d.session_id
+          AND u.provider_session_id = d.provider_session_id
+        WHERE r.call_id = COALESCE(u.logical_call_id, d.provider_session_id)
+          -- A daemon that stops ends its calls too, and they go on with the next one. That can only
+          -- be the last call of a session, and it has no brief: one is written after a hang-up.
+          AND (r.ended_at IS NULL OR r.brief IS NULL AND NOT EXISTS (
+            SELECT 1 FROM call_records later
+            WHERE later.voice_session_id = r.voice_session_id AND later.started_at > r.started_at))
+        GROUP BY r.voice_session_id, r.call_id
+      `)
+      .all())
+      recordCallTold(database, call, [], JSON.parse(threads) as string[]);
+  if (tableExists(database, "objective_sources"))
+    database.exec(`
+      -- An objective repeats what it was made from, also to another objective.
+      WITH RECURSIVE told (session_id, call_id, source_session_id) AS (
+        SELECT session_id, call_id, source_session_id FROM call_told
+        UNION
+        SELECT told.session_id, told.call_id, o.session_id
+        FROM told JOIN objective_sources o ON o.objective_id = told.source_session_id
+      )
+      INSERT OR IGNORE INTO call_told
+      SELECT told.*, '', s.last_event_sequence, 0 FROM told JOIN sessions s USING (session_id)
+      WHERE (told.session_id, told.call_id, told.source_session_id) NOT IN (
+        SELECT session_id, call_id, source_session_id FROM call_told);
+    `);
+  // Nothing says when the call was told, so it can have been before its first words.
   database.exec(`
-    -- An objective repeats what it was made from, also to another objective.
-    WITH RECURSIVE told (session_id, call_id, source_session_id) AS (
-      SELECT r.session_id, COALESCE(u.logical_call_id, r.provider_session_id), r.source_session_id
-      FROM call_reads r LEFT JOIN voice_call_usage u
-        ON u.voice_session_id = r.session_id AND u.provider_session_id = r.provider_session_id
-      UNION
-      SELECT told.session_id, told.call_id, o.session_id
-      FROM told JOIN objective_sources o ON o.objective_id = told.source_session_id
-    )
-    INSERT INTO call_told
-    SELECT told.*, '', s.last_event_sequence, 0 FROM told JOIN sessions s USING (session_id);
-    DROP TABLE call_reads;
+    UPDATE call_told SET after_sequence = coalesce((
+      SELECT min(e.sequence) - 1 FROM voice_call_usage u CROSS JOIN session_events e
+        ON e.event_id > 'voice:' || u.provider_session_id || ':'
+          AND e.event_id < 'voice:' || u.provider_session_id || ';'
+      WHERE u.voice_session_id = call_told.session_id AND e.session_id = call_told.session_id
+        AND COALESCE(u.logical_call_id, u.provider_session_id) = call_told.call_id
+    ), after_sequence);
   `);
 }
 
@@ -79,6 +108,10 @@ function hasCallTold(database: Database): boolean {
 }
 
 export type Call = { sessionId: string; callId: string };
+/** The thread that was active when work was asked for did it. One from before a Reset had no part. */
+const THREAD_OF_WORK = `d.session_id || '/' || (
+  SELECT max(b.thread_generation) FROM operator_thread_bindings b
+  WHERE b.voice_session_id = d.session_id AND b.created_at <= d.created_at)`;
 const isRecap = (kind: string) => kind === "episode" || kind === "live_fork";
 
 /** A recap that was written from no words says only that there was a call. */
@@ -180,10 +213,7 @@ export function recordWorkTold(database: Database, sessionId: string, taskId: st
   if (!hasCallTold(database) || !tableExists(database, "call_records")) return;
   const work = database
     .query<{ callId: string; thread: string }, [string, string]>(`
-      SELECT r.call_id AS callId, d.session_id || '/' || (
-        -- The thread that was active then did the work. One from before a Reset had no part in it.
-        SELECT max(b.thread_generation) FROM operator_thread_bindings b
-        WHERE b.voice_session_id = d.session_id AND b.created_at <= d.created_at) AS thread
+      SELECT r.call_id AS callId, ${THREAD_OF_WORK} AS thread
       FROM delegations d LEFT JOIN voice_call_usage u ON u.voice_session_id = d.session_id
         AND u.provider_session_id = d.provider_session_id
       JOIN call_records r ON r.voice_session_id = d.session_id

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
 import { growth, until } from "@overseer/test-support";
@@ -280,6 +283,147 @@ test.each<[string, (recap: Opened) => void]>([
   told("first", [recapOf(SOURCE)]);
   reset(ledger, SOURCE);
   expect(limited()).toEqual(["first", "second"]);
+});
+
+/** A turn of a call, as the provider records it. */
+const speak = (leg: string, role: "user" | "assistant", at: number, text: string) => {
+  const turnId = `voice:${leg}:${role}:${at}`;
+  append(ledger, CALLER, {
+    eventId: turnId,
+    source: "openai",
+    type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+    payload: { turnId, text },
+  });
+};
+const hangUp = (callId = "call") => calls.end(CALLER, callId, new Date().toISOString(), false);
+
+describe("the upgrade from a version that recorded only what a call was told directly", () => {
+  let path: string;
+  beforeEach(() => {
+    const directory = mkdtempSync(join(tmpdir(), "call-reads-upgrade-"));
+    path = join(directory, "ledger.sqlite");
+    ledger.close();
+    ledger = new Ledger(path);
+    startSession(ledger, SOURCE);
+    startSession(ledger, CALLER);
+    calls = new CallRecords(ledger.database);
+  });
+  afterEach(() => rmSync(path.slice(0, -"/ledger.sqlite".length), { recursive: true }));
+
+  const open = () => {
+    ledger.close();
+    ledger = new Ledger(path);
+    calls = new CallRecords(ledger.database);
+  };
+  /** As the old version left the ledger, and opened by this one. */
+  const upgrade = (direct: readonly { leg: string; source: string }[] = []) => {
+    ledger.database.exec(`
+      DROP TABLE call_told;
+      CREATE TABLE call_reads (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        provider_session_id TEXT NOT NULL,
+        source_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        PRIMARY KEY (session_id, provider_session_id, source_session_id)
+      ) STRICT, WITHOUT ROWID;
+      ALTER TABLE conversation_legs DROP COLUMN archived_held_back;
+      PRAGMA user_version = 87;
+    `);
+    for (const { leg, source } of direct)
+      ledger.database.query("INSERT INTO call_reads VALUES (?, ?, ?)").run(CALLER, leg, source);
+    open();
+  };
+  const ways: Record<string, () => void> = {
+    "the Brain had opened it for the call": () => {
+      opened(recapOf(SOURCE));
+      delegate("first");
+      upgrade();
+    },
+    "the Brain had opened an objective made from it": () => {
+      opened({ ...objective(SOURCE, "Hide the kayak"), kind: "objective" });
+      delegate("first");
+      upgrade();
+    },
+    "the call was told directly": () => upgrade([{ leg: "first", source: SOURCE }]),
+    "the call was told of an objective made from it": () =>
+      upgrade([{ leg: "first", source: objective(SOURCE, "Hide the kayak").refId }]),
+  };
+
+  test.each(Object.keys(ways))("a Reset still reaches an open call if %s", (how) => {
+    connect("first", "call");
+    ways[how]!();
+    // It does not matter how often the ledger was opened since.
+    open();
+    connect("second", "call");
+    expect(limited()).toEqual([]);
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual(["first", "second"]);
+  });
+
+  test("a call that the daemon ended as it stopped can go on, so it counts", () => {
+    connect("first", "call");
+    tick();
+    connect("other", "last-call");
+    opened(recapOf(SOURCE));
+    delegate("first");
+    delegate("other");
+    hangUp();
+    hangUp("last-call");
+    upgrade();
+    reset(ledger, SOURCE);
+    // The call before it cannot: a session has one call at a time.
+    expect(limited()).toEqual(["other"]);
+  });
+
+  test("a call with a brief had hung up, so nothing holds it back", () => {
+    connect("first", "call");
+    ledger.database.query("UPDATE call_records SET private = 0").run();
+    opened(recapOf(SOURCE));
+    delegate("first");
+    hangUp();
+    calls.saveBrief(CALLER, "call", "They talked about the kayak.");
+    upgrade();
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual([]);
+  });
+
+  test("the thread that answered counts, not one from after a Reset", () => {
+    connect("first", "call");
+    delegate("first");
+    tick();
+    reset(ledger, CALLER);
+    recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/2` }, [
+      recapOf(SOURCE),
+    ]);
+    upgrade();
+    ledger.database.query("DELETE FROM hindsight_call_limits").run();
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual([]);
+  });
+
+  // Nothing says when it was told, so every reply on it can repeat it.
+  test.each(["at the upgrade", "later"])(
+    "a recap that is found to be kept out %s holds back all of her replies on the call",
+    (when) => {
+      exchange(ledger, CALLER, "Buy candles", "Added.");
+      const before = ledger.sessionEventSequence(CALLER);
+      connect("first", "call");
+      speak("first", "user", 1, "Where is it?");
+      const recap = recapOf(SOURCE);
+      opened(recap);
+      delegate("first");
+      speak("first", "assistant", 2, "Behind the boathouse.");
+      if (when === "at the upgrade")
+        ledger.database
+          .query(`UPDATE context_pointers SET sources = '"kept-out"' WHERE pointer_id = ?`)
+          .run(recap.pointerId);
+      upgrade();
+      if (when === "later") {
+        expect(heldBackAfter("first")).toBeUndefined();
+        withdrawPointer(ledger.database, recap.pointerId);
+      }
+      expect([limited(), heldBackAfter("first")]).toEqual([[], before]);
+    },
+  );
 });
 
 const saveEpisode = (recap: ReturnType<typeof saveCall>, providerSessionId: string) =>

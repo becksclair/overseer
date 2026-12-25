@@ -121,12 +121,7 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import {
-  createCallReads,
-  createCallTold,
-  recordWorkTold,
-  withdrawFromCalls,
-} from "./call-reads.ts";
+import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
   rewriteClearedArchives,
@@ -1639,12 +1634,14 @@ export class Ledger {
       });
     if (version < 84) this.database.exec("PRAGMA user_version = 84");
     // Steps 85, 87 and 88 write archives, so what that takes is there first: the columns that have
-    // been added since, and a search table that a later start would otherwise restore.
+    // been added since, and a search table that a later start would otherwise restore. That can take
+    // something back, so what calls were told of it is on record before.
     if (version < 88)
       this.transaction(() => {
-        if (tableExists(this.database, "archived_transcripts"))
-          createConversationTables(this.database);
-        else restoreArchiveSearch(this.database);
+        const hasSearch = tableExists(this.database, "archived_transcripts");
+        createConversationTables(this.database);
+        createCallTold(this.database);
+        if (!hasSearch) restoreArchiveSearch(this.database);
       });
     if (version < 85)
       this.transaction(() => {
@@ -1659,12 +1656,10 @@ export class Ledger {
     if (version < 87)
       this.transaction(() => {
         rewriteClearedArchives(this.database);
-        createCallReads(this.database);
         this.database.exec("PRAGMA user_version = 87");
       });
     if (version < 88)
       this.transaction(() => {
-        createCallTold(this.database);
         rewriteKeptOutArchives(this.database);
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
