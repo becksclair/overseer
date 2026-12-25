@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
+import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,6 +30,7 @@ import {
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
   workerResultState,
+  withoutWords,
   workerResultText,
   type WorkerReport,
   type WorkerResult,
@@ -779,6 +781,21 @@ describe("reading files", () => {
     expect(offered.flat()).not.toContain("read_file");
     expect(offered.flat()).not.toContain("find_files");
   });
+
+  test("whoever may write for the owner knows which name goes to others, and no other session does", async () => {
+    for (const allowed of [true, false]) {
+      const { brain, spawn } = session(async () => "done", { allow: () => allowed });
+      const create = brain.createSubagent.bind(brain);
+      const prompts: string[] = [];
+      brain.createSubagent = (id, model, prompt, options) => {
+        prompts.push(prompt);
+        return create(id, model, prompt, options);
+      };
+      await spawn("Write to the plumber", { agent_type: "plugin", plugins: ["notes"] });
+      await spawn("Draft a letter");
+      expect(prompts.map((prompt) => prompt.includes(OWNER_NAME))).toEqual([allowed, allowed]);
+    }
+  });
 });
 
 describe("access", () => {
@@ -988,6 +1005,39 @@ describe("a live call's slot", () => {
     sent.length = 0;
     slots.compacted();
     expect(JSON.stringify(sent)).not.toContain("€342.60");
+  });
+
+  test("says of a card what is known, also when the plugin's answer says nothing", () => {
+    const card = {
+      id: "card-1",
+      plugin: "whatsapp",
+      tool: "confirm_draft",
+      sendsMessage: true,
+      to: "Nora",
+      at: "2026-08-01T10:00:00.000Z",
+    };
+    const said = (state: "unreadable" | "unknown", locale: "en" | "es-ES") =>
+      workerResultText({ ...result, cards: [{ ...card, state }] }, locale);
+    expect(said("unreadable", "en")).toMatch(/The plugin answered,.*nobody knows whether/u);
+    expect(said("unreadable", "es-ES")).toMatch(/El plugin respondió,.*no se sabe si/u);
+    expect(said("unknown", "en")).toMatch(/No answer came back.*nobody knows whether/u);
+    expect(said("unknown", "es-ES")).toMatch(/No llegó respuesta.*no se sabe si/u);
+  });
+
+  test("still says of a card what is known when the words of the work are withheld", () => {
+    const card = {
+      id: "card-1",
+      plugin: "whatsapp",
+      tool: "confirm_draft",
+      sendsMessage: true,
+      to: "Nora",
+      at: "2026-08-01T10:00:00.000Z",
+      state: "not_run" as const,
+    };
+    const text = workerResultText(withoutWords({ ...result, cards: [card] }));
+    expect(text).toContain("came to nothing before it reached the plugin");
+    expect(text).not.toContain("Nora");
+    expect(text).not.toContain(result.decision!);
   });
 
   test("speaks Spanish to Marta", () => {

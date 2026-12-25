@@ -41,6 +41,8 @@ What she says without a call, such as a tip before a lunch, has [scenes of its o
 
 `bun scripts/screen-look-eval.ts` asks the real classifier about invented turns, half of them requests to look, and counts looks that nobody asked for and requests it missed. On a Mac it also counts requests to do something that were missed or only looked at. It places no call. Run it after any change to the choices or context of the turn classifier. Word a change on `--group tuning` alone, and count on `--group held` once it is final.
 
+`bun scripts/told-answers-eval.ts` asks the real question after a call, whether she told an answer, about invented transcripts in English and Spanish. It counts answers taken for told that the owner never heard, which would hide them in the call card, and told ones that the chat repeats. Hiding one is the serious mistake. Run it after any change to that request, also with `--long`, which makes one long call of them. The groups work as above.
+
 ## Shared fixtures
 
 Look here before writing a new fake. Keep a fake in one suite only when that suite is its only user.
