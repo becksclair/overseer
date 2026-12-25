@@ -875,16 +875,10 @@ function createWindow() {
     ...(ownsDaemon
       ? {
           isDaemonIdle: async () => {
-            const [activeCall, deviceActivity] = await Promise.all([
-              controlHttpRequest("/v1/phone-line/active-call", {
-                signal: AbortSignal.timeout(3_000),
-              }),
-              controlHttpRequest("/v1/android/devices/activity", {
-                signal: AbortSignal.timeout(3_000),
-              }),
-            ]);
-            if (!activeCall.available || !deviceActivity.available) return false;
-            return isDaemonActivityIdle(activeCall.body, deviceActivity.body);
+            const activity = await controlHttpRequest("/v1/android/devices/activity", {
+              signal: AbortSignal.timeout(3_000),
+            });
+            return activity.available && isDaemonActivityIdle(activity.body);
           },
         }
       : {}),

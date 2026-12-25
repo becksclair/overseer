@@ -1,5 +1,6 @@
 import {
   activePhoneCallSnapshotSchema,
+  isSignOfLife,
   phoneLineHangupResponseSchema,
   phoneLineTakeOverResponseSchema,
   phoneLineWhisperResponseSchema,
@@ -87,6 +88,15 @@ export function createDesktopPhoneCallLiveApi(
         }
       : {}),
   };
+}
+
+/**
+ * Whether a phone call holds this app's update up. The daemon can miss the end of a call and goes
+ * on showing it, so one in which nobody has spoken for an hour no longer does.
+ */
+export function holdsUpdate(snapshot: ActivePhoneCallSnapshot, now = Date.now()): boolean {
+  const signs = [snapshot.startedAt, snapshot.transcript.at(-1)?.createdAt];
+  return snapshot.active && signs.some((at) => isSignOfLife(at, now));
 }
 
 export function startPhoneCallLivePolling(options: {
