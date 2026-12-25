@@ -238,32 +238,53 @@ export function settleIngestion(
 
 /** Writes an archive again, and takes back what others have read of it if it changed. */
 function rewriteArchive(database: Database, sessionId: string): void {
-  const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
-    sessionId,
-    "archived_session",
-    sessionId,
-  );
-  const before = readSearchText(database, sessionId);
+  const pointers = new ContextPointerStore(database, { ensureSchema: false });
+  const read = () => {
+    const pointer = pointers.getByRef(sessionId, "archived_session", sessionId);
+    return (
+      pointer && {
+        id: pointer.pointerId,
+        text: JSON.stringify([pointer.title, pointer.summary, readSearchText(database, sessionId)]),
+      }
+    );
+  };
+  const before = read();
   writeArchive(database, sessionId);
   // It can have been without this already. Then nothing that others have read of it changes.
-  if (pointer && readSearchText(database, sessionId) !== before)
-    withdrawPointer(database, pointer.pointerId);
+  if (before && read()?.text !== before.text) withdrawPointer(database, before.id);
+}
+
+/** Writes again the archives of the sessions that a query names, of those that share anything. */
+function rewriteArchivesOf(database: Database, sessions: string): void {
+  for (const { sessionId } of database
+    .query<{ sessionId: string }, []>(`
+      SELECT session_id AS sessionId FROM conversation_legs
+      WHERE archived_through_sequence > 0 AND withheld = 0 AND session_id IN (${sessions})
+    `)
+    .all())
+    rewriteArchive(database, sessionId);
 }
 
 /**
  * Schema 87. Takes what was said on a call that had a Reset out of the archives, which quoted it if
  * it was said after the last one. Belongs in a transaction.
  */
-export function rewriteClearedArchives(database: Database): void {
-  for (const { sessionId } of database
-    .query<{ sessionId: string }, []>(`
-      SELECT session_id AS sessionId FROM conversation_legs
-      WHERE archived_through_sequence > 0 AND withheld = 0 AND session_id IN (
-        SELECT session_id FROM hindsight_call_limits WHERE cause = 'reset')
-    `)
-    .all())
-    rewriteArchive(database, sessionId);
-}
+export const rewriteClearedArchives = (database: Database) =>
+  rewriteArchivesOf(database, "SELECT session_id FROM hindsight_call_limits WHERE cause = 'reset'");
+
+/**
+ * Schema 88. Writes again the archives of sessions with words that are kept out. One may quote them
+ * still, where it was written before they were labelled so, or before its readers heeded the label.
+ * Belongs in a transaction.
+ */
+export const rewriteKeptOutArchives = (database: Database) =>
+  rewriteArchivesOf(
+    database,
+    `SELECT session_id FROM source_labels WHERE labels = '"kept-out"'
+      UNION SELECT session_id FROM hindsight_call_limits WHERE cause <> 'unrecorded'
+      UNION SELECT parent_session_id FROM context_pointers
+        WHERE kind IN ('episode', 'live_fork') AND sources IS '"kept-out"'`,
+  );
 
 /**
  * Records what a task drew on. That decides whether a display leaves the rest of the task to be read,

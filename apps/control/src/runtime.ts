@@ -59,8 +59,8 @@ import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { recordTaskSources } from "./conversation-archive.ts";
-import { keepsTaskOutOfRecaps, linkWork, settleSource, unlinkWork } from "./main-conversation.ts";
+import { recordTaskSources, settleIngestion } from "./conversation-archive.ts";
+import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -11945,7 +11945,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       recordSources(ledger.database, turn.voiceSessionId, turnId, sources);
       // A recap written before this was known must not go on repeating it.
       if (ledger.conversation.id && !Array.isArray(sources))
-        settleSource(ledger.database, turn.voiceSessionId, turnId);
+        settleIngestion(ledger.database, turn.voiceSessionId, { eventId: turnId });
     };
     if (ledger.hasEvent(turnId)) {
       if (mustExclude) {

@@ -543,6 +543,36 @@ async function lookAtTheCamera() {
   return connectionEpoch;
 }
 
+test("a reply found late to be kept out leaves the archive that had it", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "What did you see?", 1_000, []);
+  // Words about the screen are excluded until it is clear whether they are about it.
+  const reply = {
+    ...call,
+    role: "assistant" as const,
+    text: "A marzipan submarine.",
+    startMs: 1_500,
+  };
+  await runtime.recordVoiceTurn({ ...reply, visual: true, sources: [] });
+  ledger.database
+    .query(`
+      UPDATE conversation_legs SET joined_at = ?, archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'voice-1')
+      WHERE session_id = 'voice-1'
+    `)
+    .run(new Date(Date.now() + 1_000).toISOString());
+  writeArchive(ledger.database, "voice-1");
+  startSession(ledger, "friday");
+  const listed = () => JSON.stringify(ledger.contextPointers.listPointers("friday"));
+  expect(listed()).not.toContain("marzipan");
+
+  await runtime.recordVoiceTurn({ ...reply, visual: false, sources: "kept-out" });
+
+  expect(listed()).toContain("What did you see?");
+  expect(listed()).not.toContain("marzipan");
+});
+
 /** She hands a job over by voice, with the last words of the call. */
 const handOver = (providerCallId: string, providerSessionId = call.providerSessionId) =>
   runtime.handleOpenAiFunctionCall({

@@ -139,6 +139,8 @@ Spoken turns are saved from the moment of the update: the position of every sess
 
 Schema 87 adds `call_reads` and an index for the connections of a call, and writes the archives of calls that had a Reset again without what it cleared: the title and summary are stored with the pointer, so leaving words out on reading is not enough. A call that is up across this update has no record of what it was told before, so a Reset elsewhere does not reach it.
 
+Schema 88 writes once more the archives of sessions that hold kept-out words or a limit of a call. One written before those words were labelled can still quote them in its title or summary. What other sessions had opened of a changed one is taken back.
+
 Other recaps and pointers that quote what a Reset cleared stay in an existing ledger, but no model is given them, because their call began before the Reset. One gap stays: a call that began after the Reset may have been told such a recap by the old version and repeated it, in its own recap or in memory. Nothing recorded that, so these are not found.
 
 ## Commits

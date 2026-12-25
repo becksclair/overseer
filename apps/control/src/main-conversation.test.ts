@@ -1156,6 +1156,52 @@ describe("showing something", () => {
     }
   });
 
+  test("the upgrade writes an archive again that quotes a reply which is kept out", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-shown-"));
+    const path = join(directory, "ledger.sqlite");
+    ledger.close();
+    ledger = new Ledger(path);
+    try {
+      startSession(ledger, "monday");
+      startSession(ledger, "friday");
+      const turnId = "voice:live-1:assistant:1500";
+      append(ledger, "monday", {
+        type: "UserTurnFinal",
+        payload: { turnId: "asked", text: "What did you see?" },
+      });
+      append(ledger, "monday", {
+        eventId: turnId,
+        type: "AssistantTurnFinal",
+        payload: { turnId, text: "A marzipan submarine." },
+      } as never);
+      ledger.database.run(`
+        UPDATE conversation_legs SET archived_through_sequence =
+          (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
+        WHERE session_id = 'monday'
+      `);
+      writeArchive(ledger.database, "monday");
+      const archive = () =>
+        ledger.database
+          .query<{ id: string; summary: string }, []>(
+            "SELECT pointer_id AS id, summary FROM context_pointers WHERE kind = 'archived_session'",
+          )
+          .get()!;
+      await pointerTools(ledger, "friday").peek(archive().id);
+      expect([archive().summary, reads()]).toEqual([expect.stringContaining("marzipan"), 1]);
+
+      // As the schema before this step left it: labelled, and the archive not written again.
+      recordSources(ledger.database, "monday", turnId, "kept-out");
+      ledger.database.exec("PRAGMA user_version = 87");
+      ledger.close();
+      ledger = new Ledger(path);
+
+      expect([archive().summary, reads()]).toEqual([expect.not.stringContaining("marzipan"), 0]);
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("a task that opening left out for want of room adds nothing to what was read", async () => {
     const { call } = showManual(shown["a file she picked"], {
       sources: "kept-out",
