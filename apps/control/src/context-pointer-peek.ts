@@ -1582,7 +1582,7 @@ export function createSqliteContextPointerResolvers(options: {
       const turns = options.subagents.readTranscriptTurns(record.agentId, newest + 1);
       const sources = options.subagents.sourcesOf(record.agentId);
       // What it said of its work is not for a model that was not there. What was asked stays.
-      const isHidden = joinSources([pointer.sources, sources]) === "kept-out";
+      const isHidden = joinSources([pointer.sources ?? [], sources]) === "kept-out";
       // Explicitly allow reading across threadGeneration boundaries, while still pinning voiceSessionId.
       return {
         sources: isHidden ? [] : sources,

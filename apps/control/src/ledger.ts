@@ -125,6 +125,7 @@ import { createCallReads, limitCallsThatHeard } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
   rewriteClearedArchives,
+  rewriteKeptOutArchives,
   settleIngestion,
 } from "./conversation-archive.ts";
 import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
@@ -1638,6 +1639,11 @@ export class Ledger {
         rewriteClearedArchives(this.database);
         createCallReads(this.database);
         this.database.exec("PRAGMA user_version = 87");
+      });
+    if (version < 88)
+      this.transaction(() => {
+        rewriteKeptOutArchives(this.database);
+        this.database.exec("PRAGMA user_version = 88");
       });
   }
 

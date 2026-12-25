@@ -11,6 +11,7 @@ import { readCleared } from "./call-limits.ts";
 import { mediaMime, safeFilename } from "./display-assets.ts";
 import type { Ledger } from "./ledger.ts";
 import { hiddenReplies, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { isNoteTurn } from "./voice-note.ts";
 
 export type LaunchReport = NonNullable<OperatorManagerContract["launchProblemReport"]>;
 type Boundary = {
@@ -127,7 +128,8 @@ export class ProblemReports {
     const hiddenNow = () => {
       if (!report.sessionId) return () => false;
       const isHidden = hiddenReplies(db, report.sessionId);
-      return (event: (typeof kept)[number]) => isHidden({ ...event, taskId: event.taskId ?? null });
+      return (event: (typeof kept)[number]) =>
+        isNoteTurn(event.eventId) || isHidden({ ...event, taskId: event.taskId ?? null });
     };
     const isHidden = hiddenNow();
     const shown = new Set<(typeof kept)[number]>();

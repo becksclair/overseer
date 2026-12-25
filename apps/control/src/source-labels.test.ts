@@ -254,7 +254,9 @@ test("a ledger from before labels keeps everything, and nothing in it gets one",
     ALTER TABLE context_pointers DROP COLUMN sources;
     PRAGMA user_version = 81;
   `);
-  expect(ledger.contextPointers.getPointer(pointerId)).toEqual(before);
+  // Nothing is left of what was said about it, not even that it is unknown.
+  const { sources: _said, ...rest } = before!;
+  expect(ledger.contextPointers.getPointer(pointerId)).toEqual(rest);
   expect(recordedSources(ledger.database, "today", task)).toBe("unknown");
 
   recordSources(ledger.database, "today", task, [chat]);

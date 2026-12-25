@@ -987,6 +987,37 @@ describe("showing something", () => {
     },
   );
 
+  // As the version before wrote it: with the words, and labelled by a limit of its call, which
+  // none of the turns that it was written from shows.
+  test("an old recap that only its own label keeps out reaches no later call", () => {
+    const { call } = showManual(shown["a file she picked"], { sources: [] });
+    const recap = { episodeId: call.refId, voiceSessionId: "monday", startedAt: call.createdAt };
+    const isShown = () =>
+      ["monday", "friday"].map((viewer) => ledger.conversation.showsRecap(viewer, recap));
+    ledger.database.run(`
+      UPDATE conversation_legs SET joined_at = '2999-01-01T00:00:00.000Z', archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
+      WHERE session_id = 'monday'
+    `);
+    const archived = () => {
+      writeArchive(ledger.database, "monday");
+      return JSON.stringify(
+        ledger.database
+          .query("SELECT summary FROM context_pointers WHERE kind = 'archived_session'")
+          .all(),
+      );
+    };
+    expect(isShown()).toEqual([true, true]);
+    expect(archived()).toContain("They talked about the beekeeping.");
+
+    ledger.database.run(`UPDATE context_pointers SET sources = '"kept-out"' WHERE pointer_id = ?`, [
+      call.pointerId,
+    ]);
+
+    expect(isShown()).toEqual([false, false]);
+    expect(archived()).not.toContain("They talked about the beekeeping.");
+  });
+
   test("a task that turns out to be kept out takes back what was read of it", async () => {
     const { epoch, call } = showManual(shown["a file she picked"]);
     const { peek } = pointerTools(ledger, "friday");
@@ -1120,6 +1151,52 @@ describe("showing something", () => {
       expect(ledger.database.query("SELECT text FROM archived_transcripts").all()).toEqual([
         { text: expect.stringContaining("The manual is on your screen.") },
       ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("the upgrade writes an archive again that quotes a reply which is kept out", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-shown-"));
+    const path = join(directory, "ledger.sqlite");
+    ledger.close();
+    ledger = new Ledger(path);
+    try {
+      startSession(ledger, "monday");
+      startSession(ledger, "friday");
+      const turnId = "voice:live-1:assistant:1500";
+      append(ledger, "monday", {
+        type: "UserTurnFinal",
+        payload: { turnId: "asked", text: "What did you see?" },
+      });
+      append(ledger, "monday", {
+        eventId: turnId,
+        type: "AssistantTurnFinal",
+        payload: { turnId, text: "A marzipan submarine." },
+      } as never);
+      ledger.database.run(`
+        UPDATE conversation_legs SET archived_through_sequence =
+          (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
+        WHERE session_id = 'monday'
+      `);
+      writeArchive(ledger.database, "monday");
+      const archive = () =>
+        ledger.database
+          .query<{ id: string; summary: string }, []>(
+            "SELECT pointer_id AS id, summary FROM context_pointers WHERE kind = 'archived_session'",
+          )
+          .get()!;
+      await pointerTools(ledger, "friday").peek(archive().id);
+      expect([archive().summary, reads()]).toEqual([expect.stringContaining("marzipan"), 1]);
+
+      // As the schema before this step left it: labelled, and the archive not written again.
+      recordSources(ledger.database, "monday", turnId, "kept-out");
+      ledger.database.exec("PRAGMA user_version = 87");
+      ledger.close();
+      ledger = new Ledger(path);
+
+      expect([archive().summary, reads()]).toEqual([expect.not.stringContaining("marzipan"), 0]);
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -1066,6 +1066,49 @@ describe("through the runtime", () => {
     expect(coordinator.workerResults(SESSION, 2, {})).toEqual([]);
   });
 
+  test("a report filed while the media of its call is replaced is not for an attempt that takes its place", async () => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const finish = Promise.withResolvers<void>();
+    const { ledger, coordinator, call } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await finish.promise;
+        await report(tools, answered, "kept-out");
+        return "Filed the bill for €342.60.";
+      },
+      {
+        allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+        onChanged: () => voice?.workerResultsChanged(SESSION),
+      },
+    );
+    ledger.subagents.sourcesOf = () => "kept-out";
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const { heard, realtime } = listening();
+    const job = await voiceTask(operator, {
+      ledger,
+      brainSubagents: coordinator,
+      openAiRealtime: realtime,
+    });
+    cleanups.push(job.close);
+    voice = job.runtime;
+    const asked = ledger.replay(SESSION, 0).events.find(({ type }) => type === "TaskAccepted")!;
+    const args = { task_name: "Oak hire", message: "Reconcile Oak", ...oak, wait: false };
+    await call("spawn_agent", args, 1, asked.taskId);
+
+    const connectionEpoch = job.session.connectionEpoch;
+    await openAiCall(job.runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+    finish.resolve();
+    await until(() => coordinator.workerResults(SESSION, 1, {})?.length);
+    const before = heard.length;
+    realtime.providerSessionId = "rtc_new";
+    await openAiCall(job.runtime, "POST", {
+      connectionEpoch,
+      desktopAttemptId: crypto.randomUUID(),
+    });
+    await until(() => heard.slice(before).some((brief) => brief.includes("Answered")));
+    expect(heard.slice(before).join("\n")).not.toContain("€342.60");
+  });
+
   test("the next Brain turn of an owner's call carries a finished background result once", async () => {
     let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
     const finish = Promise.withResolvers<void>();

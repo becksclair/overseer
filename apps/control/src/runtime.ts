@@ -59,8 +59,8 @@ import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { recordTaskSources } from "./conversation-archive.ts";
-import { keepsTaskOutOfRecaps, linkWork, settleSource, unlinkWork } from "./main-conversation.ts";
+import { recordTaskSources, settleIngestion } from "./conversation-archive.ts";
+import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -116,7 +116,9 @@ import {
 import {
   computePointerIndexDelta,
   pointerSources,
+  saysUnknown,
   renderLivePointerIndex,
+  type ContextPointer,
   type PointerIndexSnapshot,
 } from "./context-pointers.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
@@ -395,6 +397,7 @@ import {
   wholeReply,
   withoutVoiceTags,
   type Reply,
+  noteTurnId,
 } from "./voice-note.ts";
 
 const isEnding = (
@@ -1925,6 +1928,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     voiceCallId ?? desktopAttemptId ?? providerSessionIds?.values().next().value;
   const callIdForUsage = (connection: OpenAiConnection) =>
     knownCallId(connection) ?? connection.providerSessionId;
+
+  /**
+   * Whether a new connection goes on with the call of one whose media is being replaced. It has to
+   * name the same call. One that names none goes on only if nobody else took the session meanwhile.
+   * Anything else is a new call.
+   */
+  const continuesCall = (
+    sessionId: string,
+    previous: OpenAiConnection,
+    next: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId">,
+  ) =>
+    previous.pendingMediaReplacement === true &&
+    previous.voiceCallId === next.voiceCallId &&
+    previous.desktopAttemptId === next.desktopAttemptId &&
+    ((next.voiceCallId ?? next.desktopAttemptId) !== undefined ||
+      ownsSessionSince(ledger.database, sessionId, previous.ownerEventId ?? null));
 
   const registerCallLeg = (sessionId: string, connection: OpenAiConnection) => {
     try {
@@ -3518,7 +3537,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    */
   const showVoiceNote = (sessionId: string, of: string, words: string | undefined) => {
     const current = ledger.currentSessionConnection(sessionId);
-    const turnId = `voice-note:${of}`;
+    const turnId = noteTurnId(of);
     if (!words || !current || ledger.hasEvent(turnId)) return;
     try {
       ledger.appendEvent(
@@ -7203,21 +7222,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
-            // A call that goes on keeps what it said from a camera or screen. A new one does not get
-            // it from earlier calls. A connection that replaces the media of a call goes on with it
-            // only if nothing names another call.
+            // Decided once: whatever a call keeps over new media goes by this, from what it may
+            // read of its own words to what it was already told.
             const continued = openAiConnections.get(sessionId);
+            const recoveringMediaConnection =
+              !analysisSwap &&
+              continued &&
+              continuesCall(sessionId, continued, { voiceCallId, desktopAttemptId })
+                ? continued
+                : undefined;
+            // The call that waited for new media is over once another one takes its place.
+            if (!analysisSwap && continued?.pendingMediaReplacement && !recoveringMediaConnection)
+              closeOpenAiConnection(sessionId, continued, false);
+            // A call that goes on keeps what it said from a camera or screen. A new one does not get
+            // it from earlier calls.
             const later: LaterCall = {
               callId:
                 continued && analysisSwap
                   ? knownCallId(continued)
-                  : knownCallId({
-                      voiceCallId,
-                      desktopAttemptId,
-                      providerSessionIds: continued?.pendingMediaReplacement
-                        ? continued.providerSessionIds
-                        : undefined,
-                    }),
+                  : recoveringMediaConnection
+                    ? callIdForUsage(recoveringMediaConnection)
+                    : knownCallId({ voiceCallId, desktopAttemptId }),
             };
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
@@ -7436,8 +7461,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   }
                 }
               }
-              const recoveringMediaConnection =
-                !analysisSwap && existingConn?.pendingMediaReplacement ? existingConn : undefined;
               const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
               let ambient = analysisSwap
                 ? existingConnection?.ambient
@@ -7763,10 +7786,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ...priorDialogueAge(),
               });
               // Before any reply: what it was given from before labels stays out of memory.
-              if (isUnrecorded)
-                setLimit(() =>
-                  limitCall(ledger.database, sessionId, call.providerSessionId, "unrecorded"),
-                );
+              if (isUnrecorded) limitUnrecorded(sessionId, call.providerSessionId);
               try {
                 const priorProviderSessionIds =
                   existingConnection?.providerSessionIds ??
@@ -10376,6 +10396,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         const { pointerBinding } = connection;
+        const worded = toldPointers(
+          call,
+          named.filter(
+            (pointer) =>
+              pointer.parentSessionId === call.voiceSessionId ||
+              index.titled.has(pointer.pointerId),
+          ),
+        );
         options.openAiRealtime.addBackground({
           isCurrent() {
             if (
@@ -10406,10 +10434,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
           sources: asCarried(
             joinSources(
-              named.map((pointer) => {
+              worded.map((pointer) => {
                 const sources = pointerSources(pointer);
-                if (pointer.parentSessionId === call.voiceSessionId) return sources;
-                return index.titled.has(pointer.pointerId) ? lentSources(sources) : [];
+                return pointer.parentSessionId === call.voiceSessionId
+                  ? sources
+                  : lentSources(sources);
               }),
             ),
           ),
@@ -10419,6 +10448,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     } catch (error) {
       options.onError?.(error);
     }
+  };
+
+  /**
+   * What is from before sources were recorded, or says that it is unknown, is told as before and
+   * names nothing. It only keeps the replies of the call out of memory.
+   */
+  const limitUnrecorded = (sessionId: string, providerSessionId: string) =>
+    setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, "unrecorded"));
+
+  /** The pointers whose words a live call is given, as it is told what they draw on. */
+  const toldPointers = (
+    { voiceSessionId, providerSessionId }: { voiceSessionId: string; providerSessionId: string },
+    pointers: readonly ContextPointer[],
+  ): readonly ContextPointer[] => {
+    if (pointers.some(saysUnknown)) limitUnrecorded(voiceSessionId, providerSessionId);
+    return pointers.map((pointer) =>
+      saysUnknown(pointer) ? { ...pointer, sources: undefined } : pointer,
+    );
   };
 
   /** What a private call knows. Recovered media keeps it, unless the session changed hands. */
@@ -10466,7 +10513,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
         const { source, items, isNews } = message;
-        const sources = ambientSources(ledger.database, sessionId, source, items);
+        const found = ambientSources(ledger.database, sessionId, source, items);
+        // A recap that says it is unknown is told as at the start of a call.
+        const isUnrecorded = source === "episodes" && found === "unknown";
+        if (isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
+        const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
@@ -10824,6 +10875,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.heardOthers = true;
     const found = hits.map(({ pointer }) => pointer);
     const { pointerBinding } = connection;
+    const worded = toldPointers(call, found);
     options.openAiRealtime?.addBackground?.({
       isCurrent() {
         if (
@@ -10855,7 +10907,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",
       sources: joinSources(
-        found.map((pointer) =>
+        worded.map((pointer) =>
           sourcesOfPointer(pointer, pointer.trust, pointer.parentSessionId !== call.voiceSessionId),
         ),
       ),
@@ -11955,7 +12007,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       recordSources(ledger.database, turn.voiceSessionId, turnId, sources);
       // A recap written before this was known must not go on repeating it.
       if (ledger.conversation.id && !Array.isArray(sources))
-        settleSource(ledger.database, turn.voiceSessionId, turnId);
+        settleIngestion(ledger.database, turn.voiceSessionId, { eventId: turnId });
     };
     if (ledger.hasEvent(turnId)) {
       if (mustExclude) {

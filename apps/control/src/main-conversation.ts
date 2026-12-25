@@ -98,7 +98,7 @@ export const isPrivateWork = (
   kind: string,
   refId: string,
   among = "1",
-) => `EXISTS (
+) => `(EXISTS (
   SELECT 1 FROM work_sources w
   WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND ${among} AND (
     w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
@@ -107,7 +107,9 @@ export const isPrivateWork = (
         AND ${EVENT_TASK("hidden")} =
           CASE WHEN w.source GLOB '${TITLE_ONLY}*' THEN substr(w.source, ${TITLE_ONLY.length + 1})
           ELSE w.source END)
-    ${hasSourceLabels(database) ? RECAPPED_WORDS_KEPT_OUT : ""}))`;
+    ${hasSourceLabels(database) ? RECAPPED_WORDS_KEPT_OUT : ""}))${
+      hasSourceLabels(database) ? labelledKeptOut(sessionId, kind, refId) : ""
+    })`;
 
 /**
  * A recap holds words of every task and turn that it names as a source. One that turns out to be
@@ -117,6 +119,15 @@ export const isPrivateWork = (
 const RECAPPED_WORDS_KEPT_OUT = `OR (w.kind = 'episode' AND EXISTS (SELECT 1 FROM source_labels label
       WHERE label.session_id = w.session_id AND label.source = w.source
         AND label.labels = '"kept-out"'))`;
+
+/**
+ * What a recap itself is labelled counts as well. A limit of its call can keep it out, which the
+ * labels of the single turns that it was written from do not show.
+ */
+const labelledKeptOut = (sessionId: string, kind: string, refId: string) => `
+  OR (${kind} = 'episode' AND EXISTS (SELECT 1 FROM context_pointers recap
+    WHERE recap.parent_session_id = ${sessionId} AND recap.ref_id = ${refId}
+      AND recap.kind IN ('episode', 'live_fork') AND recap.sources IS '"kept-out"'))`;
 
 /** The same for a pointer, given its own columns. */
 export const isPrivatePointer = (

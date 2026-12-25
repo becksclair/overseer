@@ -543,6 +543,36 @@ async function lookAtTheCamera() {
   return connectionEpoch;
 }
 
+test("a reply found late to be kept out leaves the archive that had it", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "What did you see?", 1_000, []);
+  // Words about the screen are excluded until it is clear whether they are about it.
+  const reply = {
+    ...call,
+    role: "assistant" as const,
+    text: "A marzipan submarine.",
+    startMs: 1_500,
+  };
+  await runtime.recordVoiceTurn({ ...reply, visual: true, sources: [] });
+  ledger.database
+    .query(`
+      UPDATE conversation_legs SET joined_at = ?, archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'voice-1')
+      WHERE session_id = 'voice-1'
+    `)
+    .run(new Date(Date.now() + 1_000).toISOString());
+  writeArchive(ledger.database, "voice-1");
+  startSession(ledger, "friday");
+  const listed = () => JSON.stringify(ledger.contextPointers.listPointers("friday"));
+  expect(listed()).not.toContain("marzipan");
+
+  await runtime.recordVoiceTurn({ ...reply, visual: false, sources: "kept-out" });
+
+  expect(listed()).toContain("What did you see?");
+  expect(listed()).not.toContain("marzipan");
+});
+
 /** She hands a job over by voice, with the last words of the call. */
 const handOver = (providerCallId: string, providerSessionId = call.providerSessionId) =>
   runtime.handleOpenAiFunctionCall({
@@ -1176,3 +1206,27 @@ test.each(["brain", "t3"] as const)(
     expect(JSON.stringify(operator.actions[0])).not.toContain("submarine");
   },
 );
+
+test("a call that takes the place of another is a new one, also for the media it replaces", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  const replace = () =>
+    openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+  await replace();
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch, desktopAttemptId: crypto.randomUUID() });
+  expect(dialogueOf(1)).toContain(NOT_SHOWN);
+  expect(dialogueOf(1)).not.toContain("A marzipan submarine.");
+  // The call it replaced is over, so it has its recap.
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")).toBeDefined();
+
+  // One that does not say which call it is does not go on with a call that did.
+  await replace();
+  realtime.providerSessionId = "rtc_voice_3";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(dialogueOf(2)).not.toContain("A marzipan submarine.");
+  expect(
+    ledger.database
+      .query("SELECT logical_call_id AS id FROM voice_call_usage WHERE provider_session_id = ?")
+      .get("rtc_voice_3"),
+  ).toEqual({ id: "rtc_voice_3" });
+});

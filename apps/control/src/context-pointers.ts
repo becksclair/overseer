@@ -315,8 +315,8 @@ export const contextPointerSchema = z
     updatedAt: z.string().trim().min(1).max(64),
     lastTouchedAt: z.string().trim().min(1).max(64),
     completedAt: z.string().trim().min(1).max(64).nullable(),
-    /** The outside sources behind it. */
-    sources: sourcesSchema.default("unknown"),
+    /** The outside sources behind it. None at all on one from before labels. */
+    sources: sourcesSchema.optional(),
   })
   .strict();
 
@@ -1136,7 +1136,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     updatedAt: row.updated_at,
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
-    sources: parseSources(row.sources ?? null),
+    ...(row.sources != null && { sources: parseSources(row.sources) }),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -1463,29 +1463,40 @@ const TITLED_KINDS: ReadonlySet<ContextPointerKind> = new Set([
 ]);
 
 /**
- * Whether a call may be told what a pointer of another leg is about. That takes a call or objective
- * whose sources are known, or the owner's own memory, and never what memory must not keep.
+ * What a pointer draws on. One from before labels keeps the rule of its trust. One written since
+ * can say that it is unknown, and then it is.
  */
-const isTitled = ({ kind, trust, sources }: ContextPointer) =>
-  sources !== "kept-out" &&
-  trust !== "fenced_phone_caller" &&
-  (trust === "owner_memory" || (areNamed(sources) && TITLED_KINDS.has(kind)));
-
-/** What a pointer draws on. One from before labels keeps the rule of its trust. */
 export const pointerSources = ({
   sources,
   trust,
 }: Pick<ContextPointer, "sources" | "trust">): Sources =>
-  sources === "unknown" && !isUntrustedPointerTrust(trust) ? [] : sources;
+  sources ?? (isUntrustedPointerTrust(trust) ? "unknown" : []);
+
+/** One of the owner's own that was written as unknown. */
+export const saysUnknown = ({ sources, trust }: ContextPointer) =>
+  sources === "unknown" && !isUntrustedPointerTrust(trust);
+
+/**
+ * Whether a call may be told what a pointer of another leg is about. That takes a call or objective
+ * whose sources are known, or the owner's own memory, and never what memory must not keep.
+ */
+const isTitled = (pointer: ContextPointer) => {
+  const { kind, trust } = pointer;
+  const sources = pointerSources(pointer);
+  return (
+    sources !== "kept-out" &&
+    trust !== "fenced_phone_caller" &&
+    (trust === "owner_memory" || (areNamed(sources) && TITLED_KINDS.has(kind)))
+  );
+};
 
 /** Its lines from the fullest, each with its date and what it drew on. */
 function titledLines(
   { summary, ...pointer }: ContextPointer,
   options: Parameters<typeof formatHotPointerLine>[1],
 ): string[] {
-  const kinds = [
-    ...new Set(areNamed(pointer.sources) ? pointer.sources.map(({ kind }) => kind) : []),
-  ].join(", ");
+  const sources = pointerSources(pointer);
+  const kinds = [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
   const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
   const line = (words: string) =>
     formatHotPointerLine(
