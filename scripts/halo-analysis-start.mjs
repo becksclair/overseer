@@ -22,6 +22,8 @@ export function installCalls(catalogItem) {
     foreground: () => emit("SecureCredential", "foregroundReady", { resuming: true }),
     connects: [],
     uploads: [],
+    /** The enrolment of each request to take the connection down. */
+    disconnects: [],
     sent: [],
     receive: (message) => control(message),
     /** The network goes, and the native side finds it again. */
@@ -129,7 +131,13 @@ export function installCalls(catalogItem) {
       return {};
     },
     getSessionCatalogItem: ({ sessionId }) => ({ ...qa.catalogItem, sessionId }),
-    disconnectControl: () => ({ closed: true }),
+    async disconnectControl() {
+      qa.disconnects.push(localStorage.getItem("qa-device"));
+      const { holdDisconnect } = qa;
+      qa.holdDisconnect = undefined;
+      await holdDisconnect;
+      return { closed: true };
+    },
     uploadChatAttachment({ filename }) {
       qa.uploads.push({ filename, sessionId: session.sessionId });
       return { attachment: { id: `upload-${filename}` } };

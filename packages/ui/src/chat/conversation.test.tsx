@@ -1042,3 +1042,32 @@ test("a leg is not asked for any more once nobody waits for it", async () => {
   await Bun.sleep(100_000);
   expect(asked).toBe(before);
 });
+
+test("nor when the answer that came too late leaves open which one it is", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  const answers: (() => void)[] = [];
+  const { conversation } = setup({
+    daemon,
+    page: async (request) => {
+      const page = await daemon.page(request);
+      if (request.limit !== 1) return page;
+      const isAnswered = new Promise<void>((resolve) => answers.push(resolve));
+      if (answers.length <= 2) await isAnswered;
+      return page;
+    },
+  });
+  await conversation.open();
+  const first = conversation.next();
+  await Bun.sleep(1);
+  daemon.leg = { sessionId: "fresh" };
+  const waiting = new AbortController();
+  const second = conversation.next(waiting.signal);
+  await Bun.sleep(1);
+  waiting.abort(new Error("Too late"));
+  // The questions were open at the same time, and their answers differ.
+  answers[0]!();
+  expect(await first).toMatchObject({ sessionId: "phone" });
+  answers[1]!();
+  await expect(second).rejects.toThrow("Too late");
+  expect(answers).toHaveLength(2);
+});

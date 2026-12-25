@@ -51,10 +51,13 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   const stored = () =>
     page.evaluate(
       () =>
-        new Promise((resolve) => {
+        new Promise((resolve, reject) => {
+          setTimeout(() => reject(new Error("The database does not answer")), 5_000);
           const open = indexedDB.open("overseer-unsent", 1);
+          open.addEventListener("error", () => reject(open.error));
           open.addEventListener("success", () => {
             const all = open.result.transaction("unsent").objectStore("unsent").getAll();
+            all.addEventListener("error", () => reject(all.error));
             all.addEventListener("success", () => {
               open.result.close();
               resolve(all.result.flat().map(({ text }) => text));
@@ -249,6 +252,31 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   assert.equal((await uploads()).at(-1).sessionId, "third-persona");
   await call("release");
 
+  // The conversation moves on while the file is read from the device, before anything is uploaded.
+  await page.evaluate(() => {
+    const { readAsDataURL } = FileReader.prototype;
+    FileReader.prototype.readAsDataURL = function (file) {
+      FileReader.prototype.readAsDataURL = readAsDataURL;
+      window.qaCall.readFile = () => readAsDataURL.call(this, file);
+    };
+  });
+  await pick();
+  await send("Is this the new pier?");
+  await page.waitForFunction(() => window.qaCall.readFile);
+  const sentBefore = (await uploads()).length;
+  daemon.leg = { sessionId: "fourth-persona" };
+  const readBefore = pages();
+  daemon.delete("nobody");
+  await until(() => pages() > readBefore, "It is read again");
+  await page.waitForTimeout(300);
+  await call("readFile");
+  await until(() => worked("Is this the new pier?").length === 1, "It goes");
+  assert.equal(worked("Is this the new pier?")[0].sessionId, "fourth-persona");
+  assert.deepEqual(
+    (await uploads()).slice(sentBefore).map(({ sessionId }) => sessionId),
+    ["fourth-persona"],
+  );
+
   // The conversation moves on while a message waits for the receipt of a Stop.
   await page.locator("#cancel").click();
   const stop = () =>
@@ -298,6 +326,22 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
     .first()
     .click();
   if (!(await input.isVisible())) await page.locator("#chat-drawer-toggle").click();
+
+  // A message with a file is stored and waits for the connection, also in a private window of
+  // WebKit, which cannot store a `File`.
+  await call("drop");
+  await pick();
+  await send("Here is the map");
+  await waiting.getByText("Here is the map").waitFor();
+  await isStored("Here is the map");
+  await call("restore");
+  await until(() => worked("Here is the map").length === 1, "It goes with its file");
+  assert.deepEqual(worked("Here is the map")[0].payload.attachmentIds, ["upload-map.txt"]);
+  await call("drop");
+  await send("And the timetable");
+  await isStored("And the timetable");
+  await call("restore");
+  await until(() => worked("And the timetable").length === 1, "It goes");
 
   // Files that were not sent do not survive closing the app, and nothing goes without them unnoticed.
   // Two of them have the same name.
@@ -406,4 +450,41 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   await page.waitForTimeout(500);
   assert.equal(await input.inputValue(), "Of the new one");
   assert(!(await scan.isVisible()), "The device stays enrolled");
+
+  // The enrolment ends during a Reset, or while its connection is taken down. What is left of that
+  // does not touch the connection of the next enrolment.
+  for (const held of ["holdReset", "holdDisconnect"]) {
+    await connected();
+    await openHistory(page);
+    await page.evaluate((what) => {
+      window.qaCall[what] = new Promise((resolve) => (window.qaCall.goOn = resolve));
+    }, held);
+    await page.locator('[data-opens^="reset-"]').first().click();
+    const ended = await page.evaluate(() => window.qaCall.disconnects.length);
+    await page.getByRole("button", { name: "Reset", exact: true }).last().click();
+    await page.waitForFunction(
+      ([what, count]) =>
+        what === "holdReset"
+          ? window.qaCall.sent.at(-1)?.type === "SessionReset"
+          : window.qaCall.disconnects.length > count,
+      [held, ended],
+    );
+    await call("revoke");
+    await scan.waitFor();
+    await scan.click();
+    await chat.getByText("And answered after the break.").last().waitFor({ state: "attached" });
+    await page.waitForFunction(() => !window.qaCall.connects.at(-1).visit);
+    await page.waitForTimeout(300);
+    await call("goOn");
+    await page.waitForTimeout(300);
+    const text = `After ${held}`;
+    if (!(await input.isVisible())) await page.locator("#chat-drawer-toggle").click();
+    await send(text);
+    await until(() => worked(text).length === 1, "It goes over the connection of this enrolment");
+    const [device, disconnects] = await page.evaluate(() => [
+      localStorage.getItem("qa-device"),
+      window.qaCall.disconnects,
+    ]);
+    assert(!disconnects.includes(device), "Its connection stays");
+  }
 }

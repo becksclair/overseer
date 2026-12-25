@@ -1303,6 +1303,7 @@ function leaveLeg() {
 /** Nothing of the conversation stays on a device that may not see it any more. */
 function forgetChat() {
   thread.forget();
+  visiting = undefined;
   ownWork.clear();
   seenReporter.clear();
   leaveLeg();
@@ -2672,6 +2673,9 @@ async function visit<T>(
   work: () => Promise<T>,
   afterSequence = 0,
 ): Promise<T> {
+  // The next enrolment can have a connection of its own before this one is over.
+  const enrolment = androidDeviceId;
+  const isOver = () => !enrolled || enrolment !== androidDeviceId;
   try {
     if (sessionId !== thread.identity?.sessionId) {
       visiting = sessionId;
@@ -2681,10 +2685,12 @@ async function visit<T>(
     }
     return await work();
   } finally {
-    await Native.disconnectControl().catch(() => undefined);
-    thread.forget();
-    visiting = undefined;
-    setSessionConnection();
+    if (!isOver()) await Native.disconnectControl().catch(() => undefined);
+    if (!isOver()) {
+      thread.forget();
+      visiting = undefined;
+      setSessionConnection();
+    }
   }
 }
 async function sendHistoryChange(change: HistoryChange): Promise<unknown> {

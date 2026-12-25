@@ -5,6 +5,7 @@ import { createDraft } from "./draft.ts";
 import { createLegConnection } from "./leg-connection.ts";
 import {
   createOutbox,
+  deviceUnsentStore,
   Interrupted,
   NeverArrived,
   type MessageCommand,
@@ -38,6 +39,9 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
     warnings: [] as string[],
     /** What the app does with a change. */
     onChange() {},
+    /** The upload of the files, and how many are on their way. */
+    upload: async () => {},
+    uploading: 0,
   };
   const draft = createDraft({
     storage: texts,
@@ -75,6 +79,8 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
         message.taskId,
         message.files.map(({ name }) => name),
       );
+      phone.uploading++;
+      await phone.upload().finally(() => phone.uploading--);
       return commandOf(message);
     },
     async deliver(command, begin) {
@@ -246,6 +252,54 @@ test("a message whose connection breaks waits, and is not sent twice if it arriv
   await outbox.flush();
   expect(phone.arrived).toEqual(["Lost on its way", "Arrived unheard"]);
   expect(phone.settled).toEqual(["Lost on its way", "Arrived unheard"]);
+});
+
+test("a message that cannot go is tried less and less often, and at once when the app calls", async () => {
+  const { phone, outbox } = await started();
+  let isBroken = true;
+  let tries = 0;
+  phone.upload = async () => {
+    tries++;
+    if (isBroken) throw new Interrupted("The daemon has a problem");
+  };
+  const { taskId } = outbox.add("Book the ferry", []);
+  outbox.add("And a cabin", []);
+  await Bun.sleep(10_000);
+  expect(tries).toBe(5);
+  await Bun.sleep(120_000);
+  expect(tries).toBeLessThan(12);
+
+  // The connection is back.
+  let before = tries;
+  void outbox.flush();
+  await Bun.sleep(1);
+  expect(tries).toBe(before + 1);
+
+  // The next message does not have to wait for the one that is taken back.
+  await Bun.sleep(1_000);
+  isBroken = false;
+  before = tries;
+  expect(await outbox.cancel(taskId)).toBe(true);
+  await Bun.sleep(200);
+  expect(tries).toBe(before + 1);
+  expect(phone.arrived).toEqual(["And a cabin"]);
+});
+
+test("a call of the app during an attempt that fails later is not forgotten", async () => {
+  const { phone, outbox } = await started();
+  let isBroken = true;
+  phone.upload = async () => {
+    if (!isBroken) return;
+    await Bun.sleep(1_000);
+    throw new Interrupted("The connection is gone");
+  };
+  outbox.add("Book the ferry", []);
+  await Bun.sleep(120_000);
+  while (phone.uploading === 0) await Bun.sleep(100);
+  isBroken = false;
+  void outbox.flush();
+  await Bun.sleep(2_000);
+  expect(phone.arrived).toEqual(["Book the ferry"]);
 });
 
 test("a refused message is handed back, and the next one still goes", async () => {
@@ -596,4 +650,133 @@ test("the names of files that were with a text are known after a restart", async
     lostFiles: ["map.txt", "map.txt"],
   });
   expect(draft.open("enrolment-2")).toMatchObject({ text: "", lostFiles: [] });
+});
+
+const request = (result: unknown, error?: Error) =>
+  Object.assign(new EventTarget(), { result, error });
+const tell = (target: EventTarget, what: string) =>
+  setTimeout(() => target.dispatchEvent(new Event(what)), 1);
+/** A database of which only the parts that `deviceUnsentStore` uses exist. */
+function fakeDatabase() {
+  const kept = new Map<string, unknown>();
+  const database = {
+    /** Storing fails, and the transaction never ends, as in WebKit. */
+    refusesWrites: false,
+    isSilent: false,
+    /** Connections that nobody closed. One with a transaction that did not end blocks the others. */
+    open: 0,
+    kept,
+  };
+  const connect = () => ({
+    transaction() {
+      const transaction = new EventTarget();
+      const end = (answer: ReturnType<typeof request>) => {
+        tell(answer, answer.error ? "error" : "success");
+        if (!answer.error) tell(transaction, "complete");
+        return answer;
+      };
+      const store = {
+        get: (key: string) => end(request(kept.get(key))),
+        clear: () => end(request(kept.clear())),
+        put(messages: UnsentMessage[], key: string) {
+          if (database.refusesWrites) return end(request(undefined, new Error("Cannot store it")));
+          kept.set(key, messages);
+          return end(request(key));
+        },
+      };
+      return Object.assign(transaction, { objectStore: () => store });
+    },
+    close: () => void database.open--,
+  });
+  const indexedDB = {
+    open() {
+      const opening = request(connect());
+      if (!database.isSilent && database.open === 0) {
+        database.open++;
+        tell(opening, "success");
+      }
+      return opening;
+    },
+  };
+  const before = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", { value: indexedDB, configurable: true });
+  const restore = () => {
+    if (before) Object.defineProperty(globalThis, "indexedDB", before);
+    else Reflect.deleteProperty(globalThis, "indexedDB");
+  };
+  return Object.assign(database, { [Symbol.dispose]: restore });
+}
+
+test("a message that cannot be stored stays with its file, and stops nobody else", async () => {
+  using database = fakeDatabase();
+  database.refusesWrites = true;
+  const { phone, outbox, waiting } = await started(deviceUnsentStore());
+  phone.isConnected = false;
+  outbox.add("Is this the pier?", [new File(["x"], "map.txt")]);
+  await Bun.sleep(100);
+  expect(waiting()).toEqual(["Is this the pier?"]);
+  expect(database.open).toBe(0);
+  phone.isConnected = true;
+  void outbox.flush();
+  await Bun.sleep(4_000);
+  expect(phone.arrived).toEqual(["Is this the pier? + map.txt"]);
+  phone.isConnected = false;
+  database.refusesWrites = false;
+  outbox.add("And after it", []);
+  await Bun.sleep(100);
+  expect(database.kept.get(OWNER)).toMatchObject([{ text: "And after it" }]);
+  outbox.clear();
+  await Bun.sleep(100);
+  expect(database.kept.size).toBe(0);
+});
+
+test("a database that does not answer counts as broken, and works again later", async () => {
+  using database = fakeDatabase();
+  database.isSilent = true;
+  const store = deviceUnsentStore();
+  await expect(store.save(OWNER, [])).rejects.toThrow("does not answer");
+  await expect(store.load("enrolment-2")).rejects.toThrow("does not answer");
+  database.isSilent = false;
+  await store.save("enrolment-2", []);
+  expect(await store.load("enrolment-2")).toEqual([]);
+  expect(database.open).toBe(0);
+});
+
+test("files are stored as bytes, read once, and named as lost if that fails", async () => {
+  using database = fakeDatabase();
+  const store = deviceUnsentStore();
+  const map = new File(["Pier 2"], "map.txt", { type: "text/plain", lastModified: 5 });
+  const readMap = spyOn(map, "arrayBuffer");
+  const gone = new File(["x"], "gone.txt");
+  spyOn(gone, "arrayBuffer").mockRejectedValue(new Error("Moved away"));
+  const message = { taskId: "task", commandId: "command", text: "Look", files: [map, gone] };
+  await store.save(OWNER, [message]);
+  await store.save(OWNER, [message]);
+  expect(readMap).toHaveBeenCalledTimes(1);
+  const [kept] = database.kept.get(OWNER) as { files: unknown[] }[];
+  expect(kept!.files.some((file) => file instanceof File)).toBe(false);
+
+  const [found] = await store.load(OWNER);
+  expect(found).toMatchObject({ text: "Look", lostFiles: ["gone.txt"] });
+  expect(found!.files).toHaveLength(1);
+  const [file] = found!.files;
+  expect(file).toMatchObject({ name: "map.txt", lastModified: 5 });
+  expect(file!.type).toStartWith("text/plain");
+  expect(await file!.text()).toBe("Pier 2");
+});
+
+test("an empty file with a type of its own comes back exactly as it was", async () => {
+  using database = fakeDatabase();
+  const store = deviceUnsentStore();
+  // The Mac app knows a picked file by this type, and has its content elsewhere.
+  const type = "picked:0b9c1f7e-2f0e-4d51-9d59-1f7a3f9a0c11 #2";
+  const files = [new File([], "Über den Fluss.txt", { type, lastModified: 5 })];
+  await store.save(OWNER, [{ taskId: "task", commandId: "command", text: "Look", files }]);
+  expect(database.kept.size).toBe(1);
+
+  const [found] = await store.load(OWNER);
+  expect(found!.lostFiles).toEqual([]);
+  expect(found!.files).toHaveLength(1);
+  const [file] = found!.files;
+  expect(file).toMatchObject({ name: "Über den Fluss.txt", type, size: 0, lastModified: 5 });
 });
