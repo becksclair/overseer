@@ -148,7 +148,8 @@ public class SecureCredentialPlugin extends Plugin {
     private static final long AWAY_MILLIS = 5 * 60_000L;
     /** The conversation has typed work that ends with the connection. */
     private boolean working;
-    private boolean away;
+    /** When the app left the front with its connection, by a clock that also runs in deep sleep. */
+    private long awaySince;
     private final Runnable leave = this::leaveForeground;
 
     record DeviceConfig(
@@ -198,7 +199,11 @@ public class SecureCredentialPlugin extends Plugin {
     public static void foregroundChanged(boolean active, boolean assistantLaunch, long assistantLaunchId) {
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
-        plugin.foreground = active;
+        synchronized (plugin) {
+            if (plugin.awaySince != 0 && SystemClock.elapsedRealtime() - plugin.awaySince >= AWAY_MILLIS)
+                plugin.leaveForeground();
+            plugin.foreground = active;
+        }
         if (!active) {
             if (CallAudioPlugin.protectsVoice()) return;
             plugin.endActiveCallBestEffort();
@@ -222,14 +227,16 @@ public class SecureCredentialPlugin extends Plugin {
     private synchronized boolean stayForWork() {
         if (!working || controlSocket == null || resume == null || !resume.canStayAway()) return false;
         withdrawScreen();
-        if (!away) controlTimer.postDelayed(leave, AWAY_MILLIS);
-        away = true;
+        if (awaySince == 0) {
+            awaySince = SystemClock.elapsedRealtime();
+            controlTimer.postDelayed(leave, AWAY_MILLIS);
+        }
         return true;
     }
 
     private synchronized void stopWaiting() {
         controlTimer.removeCallbacks(leave);
-        away = false;
+        awaySince = 0;
     }
 
     private synchronized void leaveForeground() {
@@ -242,7 +249,7 @@ public class SecureCredentialPlugin extends Plugin {
     @PluginMethod
     public synchronized void keepControl(PluginCall call) {
         working = call.getBoolean("working", false);
-        if (!working && away) leaveForeground();
+        if (!working && awaySince != 0) leaveForeground();
         call.resolve();
     }
 
