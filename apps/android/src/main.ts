@@ -101,6 +101,7 @@ import {
 import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, ThreadRefused, type AndroidThread } from "./thread-connection.ts";
+import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
@@ -115,6 +116,7 @@ import { createCallAudioControls } from "./call-audio.ts";
 import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
 import type { ControlMessage } from "./control-messages.ts";
+import { createSurfacedOutcomes } from "./surfaced-outcomes.ts";
 import { createSignOut } from "./sign-out.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import {
@@ -261,6 +263,8 @@ type NativeBridge = {
     provider: VoiceProvider;
     voiceCallId?: string;
     captureId?: string;
+    /** Only looks after something in this leg. The device goes on with the one from before. */
+    visit?: boolean;
   }): Promise<{ state: string }>;
   uploadChatAttachment(options: {
     sessionId: string;
@@ -666,7 +670,7 @@ const renderWaitingMessages = createWaitingMessages($("#waiting-messages"), asyn
   try {
     if (!outbox.has(taskId))
       await sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId);
-    else if (!outbox.cancel(taskId)) throw new Error("This message is on its way already.");
+    else if (!(await outbox.cancel(taskId))) throw new Error("This message is on its way already.");
     settleTable(taskId, new Error("This was not sent."));
   } catch (error) {
     showError(error);
@@ -976,7 +980,7 @@ const liveCamera = createLiveCameraControls({
   },
   onError: showError,
 });
-const renderedLateOutcomeDeliveries = new Set<string>();
+const surfacedOutcomes = createSurfacedOutcomes(localStorage);
 const spokenLateOutcomeDeliveries = new Set<string>();
 const pendingOutcomeSpeech = new Map<string, string>();
 let outcomeSpeechDrain = Promise.resolve();
@@ -1035,21 +1039,8 @@ const deliveryController = createOwningClientDeliveryController({
   onPresentationError: showError,
   onLateOutcome: (delivery) => {
     const information = delivery.payload.outcome.information;
-    const storageKey = `overseer.lateOutcomeDelivery:${delivery.deliveryId}`;
-    const previouslySurfaced = localStorage.getItem(storageKey) !== null;
-    localStorage.setItem(
-      storageKey,
-      JSON.stringify({
-        sessionId: delivery.voiceSessionId,
-        threadGeneration: delivery.threadGeneration,
-        contextEpoch: delivery.contextEpoch,
-        information,
-      }),
-    );
-    if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
-      renderedLateOutcomeDeliveries.add(delivery.deliveryId);
+    if (surfacedOutcomes.add(delivery.deliveryId))
       chatTimeline.append({ role: "assistant", text: information });
-    }
     const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     return {
       requestId,
@@ -1191,6 +1182,10 @@ const chatTimeline = mountChatTimeline(conversation, {
     if (pinned) seenReporter.check();
   },
   onSubmitEditableTable: submitEditedTable,
+  onLostTable(markdown, because) {
+    putBackIntoComposer({ text: markdown, files: [] });
+    setResult(because);
+  },
   onRetryBrief: async (callId, sessionId) => {
     const { sent } = await sendControl({ type: "session.call.brief", sessionId, callId });
     if (!sent) throw new Error("Control is disconnected");
@@ -1198,11 +1193,13 @@ const chatTimeline = mountChatTimeline(conversation, {
 });
 /** Reads the shared conversation. A device that was removed keeps nothing of it. */
 async function readConversation<T>(read: Promise<unknown>, schema: { parse(input: unknown): T }) {
+  // The answer can come when this device is paired anew already.
+  const enrolment = androidDeviceId;
   try {
     return schema.parse(await read);
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;
-    if (code === "HTTP_401" || code === "HTTP_403") removed();
+    if (code === "HTTP_401" || code === "HTTP_403") removed(enrolment);
     throw error;
   }
 }
@@ -1303,35 +1300,38 @@ function forgetChat() {
 }
 /** Nor does what the owner wrote and it did not send. */
 function forgetUnsent() {
-  const cleared = outbox.clear();
-  sentTables.clear();
-  composerAttachments.reset();
-  selectedFiles.clear();
   taskInput.value = "";
-  saveDraft();
+  selectedFiles.clear();
+  sentTables.clear();
+  unsentOf = undefined;
+  draft.forget();
+  outbox.clear();
+  composerAttachments.reset();
   renderSelectedFiles();
-  return cleared;
 }
 const signOut = createSignOut({
   storage: localStorage,
-  forget() {
+  forget: [
     // From here on nothing connects and nothing more can be typed.
-    enrolled = false;
-    setResult(
-      `This ${isIPad ? "iPad" : "phone"} was removed from Overseer. Pair it again to go on.`,
-    );
-    closePanel();
-    deactivatePhoneInbox("This device was removed.", { clearNotifications: true });
-    forgetChat();
-    return forgetUnsent();
-  },
+    () => (enrolled = false),
+    forgetUnsent,
+    forgetChat,
+    surfacedOutcomes.clear,
+    () =>
+      setResult(
+        `This ${isIPad ? "iPad" : "phone"} was removed from Overseer. Pair it again to go on.`,
+      ),
+    closePanel,
+    () => deactivatePhoneInbox("This device was removed.", { clearNotifications: true }),
+  ],
   endCall,
   unenroll: () => Native.revoke({ local: true }),
   show: showApp,
 });
-/** The daemon does not know this device any more. */
-function removed() {
-  if (enrolled) void signOut.leave(androidDeviceId).catch(showError);
+/** The daemon does not know this enrolment any more. */
+function removed(enrolment: string | undefined) {
+  if (enrolled && enrolment === androidDeviceId)
+    void signOut.leave(androidDeviceId).catch(showError);
 }
 
 const chatDrawerController = mountChatDrawer(
@@ -2371,6 +2371,12 @@ function onConnected(session: OwningClientSession) {
   });
 }
 
+/** The enrolment that made the connection. */
+let connectedAs: string | undefined;
+function connectControl(options: Parameters<typeof Native.connectControl>[0]) {
+  connectedAs = androidDeviceId;
+  return Native.connectControl(options);
+}
 async function connectThread(leg: ConversationLeg, voiceCallId?: string, captureId?: string) {
   const { sessionId, provider, mode } = leg;
   const isSameLeg = thread.target?.sessionId === sessionId;
@@ -2386,7 +2392,7 @@ async function connectThread(leg: ConversationLeg, voiceCallId?: string, capture
   commands.rejectAll("Control connection changed before acknowledgement");
   try {
     const session = await thread.connect({ sessionId, provider, mode, afterSequence }, (request) =>
-      Native.connectControl({ ...request, provider, voiceCallId, captureId }),
+      connectControl({ ...request, provider, voiceCallId, captureId }),
     );
     setSessionConnection(voiceCallId === undefined ? connectedVoiceLabel() : "Connecting voice");
     void phoneInboxHost?.sync().then(phoneInboxOpener.run);
@@ -2650,7 +2656,10 @@ async function changeHistory(change: HistoryChange): Promise<unknown> {
   if (!thread.ready) await soon(legConnection.check());
   return whileHistoryChanges(() => sendHistoryChange(change));
 }
-/** Does the work over a connection to this leg, of which nothing shows. It ends afterwards. */
+/**
+ * Does the work over a connection to this leg, of which nothing shows. It ends afterwards, and the
+ * daemon goes on with the leg from before.
+ */
 async function visit<T>(
   { sessionId, provider }: AndroidThread,
   work: () => Promise<T>,
@@ -2660,7 +2669,7 @@ async function visit<T>(
     if (sessionId !== thread.identity?.sessionId) {
       visiting = sessionId;
       await thread.connect({ sessionId, provider, mode: "resume", afterSequence }, (request) =>
-        Native.connectControl({ ...request, provider }),
+        connectControl({ ...request, provider, visit: true }),
       );
     }
     return await work();
@@ -3143,10 +3152,7 @@ async function displayApp(status: EnrollmentStatus) {
     void phoneLineController?.stop().catch(() => undefined);
   }
   syncHealthPolling();
-  if (enrolled) {
-    restoreDraft();
-    void outbox.restore();
-  }
+  if (status.enrolled && status.deviceId) void restoreUnsent(status.deviceId).catch(showError);
   if (isIPad) {
     if (enrolled) openChat();
     finishInitialScreen();
@@ -3237,9 +3243,10 @@ scanButton.addEventListener("click", () => {
   setResult("");
   void Native.scanEnrollment()
     .then(
-      async () => {
+      () => {
         // Nothing of an earlier enrolment goes on in the new one.
-        await forgetUnsent();
+        forgetUnsent();
+        surfacedOutcomes.clear();
         return showApp();
       },
       (error) => {
@@ -3340,35 +3347,47 @@ taskForm.addEventListener("submit", (event) => {
   chatDrawerController.open();
   void submitTypedTask().catch(showError);
 });
-const DRAFT_KEY = "overseer:android:draft";
+const draft = createDraft({
+  storage: localStorage,
+  key: "overseer:android:draft",
+  text: () => taskInput.value,
+});
 /** What is typed but not sent stays, also when the app is closed. */
-function saveDraft() {
-  const draft = [...outbox.unstored().map(({ text }) => text), taskInput.value]
-    .filter(Boolean)
-    .join("\n\n");
-  if (draft) localStorage.setItem(DRAFT_KEY, draft);
-  else localStorage.removeItem(DRAFT_KEY);
-}
-function restoreDraft() {
-  if (!taskInput.value) taskInput.value = localStorage.getItem(DRAFT_KEY) ?? "";
+const saveDraft = () => draft.save(outbox.unstored());
+/** The enrolment that `outbox` and `draft` belong to. */
+let unsentOf: string | undefined;
+/** Brings back what this enrolment typed and did not send. */
+async function restoreUnsent(enrolment: string) {
+  if (unsentOf === enrolment) return;
+  if (unsentOf !== undefined) forgetUnsent();
+  unsentOf = enrolment;
+  const kept = draft.open(enrolment);
+  if (kept.text) taskInput.value = kept.text;
+  updateComposer();
+  const stored = await outbox.restore(enrolment, kept);
+  if (unsentOf !== enrolment || !draft.dropSent(stored)) return;
+  taskInput.value = "";
+  saveDraft();
   updateComposer();
 }
 /** The owner can have begun another message meanwhile. Both stay. */
-function putBackIntoComposer({ text, files }: UnsentMessage) {
+function putBackIntoComposer({ text, files }: Pick<UnsentMessage, "text" | "files">) {
   taskInput.value = [text, taskInput.value.trim()].filter(Boolean).join("\n\n");
   for (const file of files) selectedFiles.add(file);
   renderSelectedFiles();
+  saveDraft();
+  updateComposer();
 }
 
-/** What the cards of tables that are on their way wait for. */
+/** What the edited tables that are on their way wait for. */
 const sentTables = new Map<string, { resolve(): void; reject(error: unknown): void }>();
-/** Returns whether a card shows what became of it. */
+/** Returns whether it was a table of the chat, which then says itself what became of it. */
 function settleTable(taskId: string, error?: unknown) {
-  const card = sentTables.get(taskId);
+  const table = sentTables.get(taskId);
   sentTables.delete(taskId);
-  if (error === undefined) card?.resolve();
-  else card?.reject(error);
-  return card !== undefined;
+  if (error === undefined) table?.resolve();
+  else table?.reject(error);
+  return table !== undefined;
 }
 
 const ASK_AGAIN_MS = 60_000;
@@ -3396,6 +3415,8 @@ async function askElsewhere(command: MessageCommand) {
 }
 const outbox = createOutbox({
   store: deviceUnsentStore(),
+  keep: draft.save,
+  warn: setResult,
   // One that was on its way before can be in the chat already, once that has everything.
   canSend: ({ command }) =>
     thread.ready &&
@@ -3408,14 +3429,10 @@ const outbox = createOutbox({
     if (command.sessionId === thread.identity?.sessionId) return commands.deliver(command);
     return askElsewhere(command);
   },
-  onChange() {
-    saveDraft();
-    updateComposer();
-  },
+  onChange: updateComposer,
   onSettled(message, error) {
     if (settleTable(message.taskId, error) || error === undefined) return;
     putBackIntoComposer(message);
-    saveDraft();
     showError(error);
   },
 });
@@ -3424,7 +3441,10 @@ const OTHER_LEG =
   "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
 
 /** Files belong to one connection, so each new command brings them again. */
-async function prepareMessage({ taskId, text, files, sessionId }: UnsentMessage) {
+async function prepareMessage({ taskId, commandId, text, files, sessionId }: UnsentMessage) {
+  // Another device can have changed the persona or the Brain, and then the daemon goes on in another
+  // leg. Nothing tells this device, so it asks now. Without an answer the last one still works.
+  await soon(legConnection.check()).catch(() => {});
   const session = thread.identity;
   try {
     if (!session) throw new Error("Not connected");
@@ -3437,6 +3457,7 @@ async function prepareMessage({ taskId, text, files, sessionId }: UnsentMessage)
       "TaskSteer",
       { instruction: text, ...(attachmentIds.length ? { attachmentIds } : {}) },
       taskId,
+      commandId,
     );
   } catch (error) {
     if (session && thread.identity === session) throw error;
@@ -3457,9 +3478,10 @@ async function submitTypedTask() {
     return;
   }
   const files = [...selectedFiles];
+  const ids = draft.take(instruction);
   taskInput.value = "";
   selectedFiles.clear();
-  outbox.add(instruction, files);
+  outbox.add(instruction, files, { ids });
   renderSelectedFiles();
 }
 async function submitEditedTable(markdown: string, sessionId?: string) {
@@ -3467,7 +3489,7 @@ async function submitEditedTable(markdown: string, sessionId?: string) {
     throw new Error("Not connected right now. Your changes stay here, so try again in a moment.");
   if (sessionId !== thread.identity?.sessionId) throw new Error(OTHER_LEG);
   if (ownWork.running) throw new Error("The operator is already handling a task.");
-  const { taskId } = outbox.add(markdown, [], sessionId);
+  const { taskId } = outbox.add(markdown, [], { sessionId });
   await new Promise<void>((resolve, reject) => sentTables.set(taskId, { resolve, reject }));
 }
 taskInput.addEventListener("input", () => {
@@ -3598,7 +3620,7 @@ void Native.addListener("controlStatus", (event) => {
   analysisCompanion.clear({ resetConnection: true });
   thread.disconnect(message);
   if (event.terminal) {
-    if (event.code === 4003 || event.code === 401) return removed();
+    if (event.code === 4003 || event.code === 401) return removed(connectedAs);
     liveCamera.invalidateOwnerProfile();
     thread.forget();
     commands.rejectAll("The connection was refused");

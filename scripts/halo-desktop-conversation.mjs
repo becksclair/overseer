@@ -115,7 +115,8 @@ export function installDesktop(data) {
       }
       isUp = true;
       connected = sessionId;
-      await window.goOnIn(sessionId, visit);
+      // The daemon goes on with the leg that was connected last, but not with one that was visited.
+      if (!visit) await window.followLeg(sessionId);
       qa.receive({
         type: "session",
         sessionId,
@@ -423,6 +424,32 @@ export async function proveUnsent(page) {
   await page.evaluate(() => window.fillStorage(false));
   await input.fill("For this Overseer only");
   await isIdle(undefined);
+
+  // The database takes nothing. The draft keeps the message, which waits also after a restart.
+  await page.addInitScript(() => {
+    if (localStorage.getItem("qa-offline")) window.qaCall.offline = true;
+  });
+  await page.evaluate(() => {
+    localStorage.setItem("qa-offline", "1");
+    IDBObjectStore.prototype.put = function () {
+      this.transaction.abort();
+      return this.count();
+    };
+    window.qaCall.drop();
+  });
+  const waiting = page.locator("#waiting-messages").getByText("Kept by the draft");
+  await input.fill("Kept by the draft");
+  await input.press("Control+Enter");
+  await waiting.waitFor();
+  await page.reload();
+  await waiting.waitFor();
+  await holds("");
+  await page.evaluate(() => {
+    localStorage.removeItem("qa-offline");
+    window.qaCall.offline = false;
+  });
+  await waiting.waitFor({ state: "detached" });
+  await page.locator(".chat-timeline").getByText("Kept by the draft").first().waitFor();
 
   // A question still waits after a restart, whatever she did since.
   const event = (type, payload) =>

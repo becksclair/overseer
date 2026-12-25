@@ -61,8 +61,8 @@ export function createAndroidCommand<T extends AndroidCommand["type"]>(
   type: T,
   payload: unknown,
   taskId?: string,
+  commandId: string = crypto.randomUUID(),
 ): Extract<AndroidCommand, { type: T }> {
-  const commandId = crypto.randomUUID();
   return parseCommandEnvelope({
     protocolVersion: 1,
     sessionId: identity.sessionId,
@@ -199,6 +199,9 @@ export function createCommandSender(options: {
           throw new Interrupted("The connection was lost. Try again in a moment.", {
             cause: error,
           });
+        // Sent again after the app was closed, the message can have another command around it. The
+        // daemon has one with this ID, so it arrived.
+        if (error.message === `command_id_reuse: ${command.commandId}`) return undefined;
         if (isEarlier(command)) throw new NeverArrived(error.message, { cause: error });
         throw error;
       }

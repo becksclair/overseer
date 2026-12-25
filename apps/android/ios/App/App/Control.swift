@@ -25,6 +25,8 @@ import Foundation
   private let provider: String
   private var callId: String?
   private let name: String
+  /// Only looks after something in this thread, so that it does not become the one to go on with.
+  private let isVisit: Bool
   private var cursor: Int
   private var epoch = 0
   private var established = false
@@ -41,6 +43,7 @@ import Foundation
     provider = try call.required("provider")
     callId = call.getString("voiceCallId")
     name = device.displayName
+    isVisit = call.getBool("visit") ?? false
     cursor = call.getInt("afterSequence") ?? 0
     guard provider == "openai", cursor >= 0 else {
       throw DeviceError("Invalid control session")
@@ -115,6 +118,7 @@ import Foundation
             "chatApprovalCards": 1, "approvalFilePreviews": 2, "draftCards": 1,
             "callDevice": ["kind": "ipad", "name": name, "timeZone": TimeZone.current.identifier],
           ]
+          if isVisit { first["visit"] = true }
           if let callId {
             first["voiceCallId"] = callId
             if provider == "openai" {

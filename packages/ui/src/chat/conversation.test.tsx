@@ -214,6 +214,38 @@ test("what arrived right before its part was deleted does not come back", async 
   expect(Array.from(received.keys())).toEqual(["phone-2"]);
 });
 
+test("what the daemon took back does not come back with what waited for a full read", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  let answer!: () => void;
+  let isSlow = false;
+  const { conversation } = setup({
+    daemon,
+    async page(request) {
+      const page = await daemon.page(request);
+      if (isSlow) await new Promise<void>((resolve) => (answer = resolve));
+      return page;
+    },
+  });
+  daemon.listen(conversation.message);
+  daemon.ask("phone", "First", "One");
+  daemon.ask("phone-2", "Second", "Two");
+  await conversation.open();
+  await conversation.connected("phone");
+  // The daemon goes on with another leg already, so the page says nothing about this one.
+  daemon.leg = { sessionId: "phone-2" };
+  isSlow = true;
+  daemon.delete("nobody");
+  await calm();
+  for (const event of daemon.ask("phone", "Taken back here")) conversation.event(event);
+  daemon.ask("watch", "Taken back elsewhere");
+  daemon.takeBack("Taken back here");
+  isSlow = false;
+  daemon.takeBack("Taken back elsewhere");
+  answer();
+  await calm();
+  expect(lines()).toEqual(["First", "One", "Second", "Two"]);
+});
+
 test("a message that arrives while the chat is read anew is not lost", async () => {
   const { daemon, conversation } = setup();
   daemon.listen(conversation.message);
@@ -898,6 +930,23 @@ test("a daemon that is too old is asked to be updated, and the chat goes on by i
   await Bun.sleep(31_000);
   expect(lines().slice(0, 2)).toEqual(["First", "One"]);
   expect(reaches.slice(0, 3)).toEqual(["fine", "outdated", "fine"]);
+});
+
+test("nobody waits for an answer from before the device was signed out", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  daemon.ask("phone", "First", "One");
+  let isStuck = false;
+  const { conversation } = setup({
+    daemon,
+    page: (request) => (isStuck ? new Promise(() => {}) : daemon.page(request)),
+  });
+  await conversation.open();
+  isStuck = true;
+  const next = conversation.next();
+  conversation.clear();
+  await expect(next).rejects.toThrow("signed out");
+  isStuck = false;
+  expect(await conversation.next()).toMatchObject({ sessionId: "phone" });
 });
 
 test("an answer from before the device was signed out says nothing about the next one", async () => {

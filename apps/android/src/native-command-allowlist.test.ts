@@ -22,10 +22,17 @@ test("the app sends nothing past the list", async () => {
 
 test("revoking tells the daemon, unless it does not know this device any more", async () => {
   const source = await read(android);
-  expect(source).toContain(
-    'clearEnrollment(config(), !Boolean.TRUE.equals(call.getBoolean("local")))',
+  expect(source).toMatch(
+    /getBoolean\("local"\)\)\) \{[\s\S]*?\} else revokeEnrollment\(config\(\)\);/u,
   );
   expect(source).toContain('execute(device, "/v1/android/devices/self", "DELETE", null)');
+});
+
+test("both bridges pass on that a connection is only a visit", async () => {
+  expect(await read(android)).toContain('Boolean.TRUE.equals(call.getBoolean("visit"))');
+  const control = await read("../ios/App/App/Control.swift");
+  expect(control).toContain('isVisit = call.getBool("visit") ?? false');
+  expect(control).toContain('if isVisit { first["visit"] = true }');
 });
 
 test("the iPadOS bridge keeps the status of a refused page, which the chat decides by", async () => {

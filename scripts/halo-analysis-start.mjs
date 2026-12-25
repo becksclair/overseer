@@ -8,6 +8,8 @@ export function installCalls(catalogItem) {
     for (const item of listeners)
       if (item.plugin === plugin && item.event === event) item.callback(structuredClone(data));
   };
+  /** Tests can make the storage of the page fail. */
+  const keep = localStorage.setItem.bind(localStorage);
   let epoch = 0;
   const qa = (window.qaCall = {
     microphone: "granted",
@@ -36,6 +38,9 @@ export function installCalls(catalogItem) {
       qa.inbox = snapshot;
       control({ type: "phone_inbox.changed" });
     },
+    /** The connection cannot come back, for example because its leg is gone. */
+    refuseConnection: () =>
+      emit("SecureCredential", "controlStatus", { state: "closed", code: 1008, terminal: true }),
     /** The computer took the enrolment of this device back. */
     revoke() {
       qa.revoked = true;
@@ -55,6 +60,14 @@ export function installCalls(catalogItem) {
   /** What the daemon answers, or the code of its refusal. */
   const read = async (kind, request) => {
     reach();
+    const { holdRead } = qa;
+    if (holdRead) {
+      qa.holdRead = undefined;
+      await holdRead;
+      throw Object.assign(new Error("Unauthorized"), { code: "HTTP_401" });
+    }
+    if (kind === "updates" && qa.refusesUpdates)
+      throw Object.assign(new Error("Gone"), { code: "HTTP_409" });
     if (qa.outdated) throw Object.assign(new Error("Not found"), { code: "HTTP_404" });
     const { code, answer } = await window.readConversation(kind, request);
     if (code) throw Object.assign(new Error("Refused"), { code });
@@ -77,7 +90,7 @@ export function installCalls(catalogItem) {
     },
     scanEnrollment() {
       localStorage.removeItem("qa-unenrolled");
-      localStorage.setItem("qa-device", "device-" + Date.now());
+      keep("qa-device", "device-" + Date.now());
       qa.revoked = false;
       return {};
     },
@@ -90,9 +103,15 @@ export function installCalls(catalogItem) {
     getConversationUpdates: ({ after }) => read("updates", after),
     checkPermissions: () => ({ microphone: qa.microphone }),
     requestPermissions: () => ({ microphone: qa.microphone }),
-    async connectControl({ sessionId, provider, mode, afterSequence }) {
+    async connectControl({ sessionId, provider, mode, afterSequence, visit }) {
       reach();
-      qa.connects.push({ sessionId, mode, afterSequence });
+      qa.connects.push({ sessionId, mode, afterSequence, ...(visit && { visit }) });
+      if (qa.goneLeg === sessionId) {
+        control({ type: "error", error: { code: "invalid_session", message: "It is gone." } });
+        return {};
+      }
+      // The daemon goes on with the leg that was connected last, but not with one that was visited.
+      if (!visit) await window.followLeg(sessionId);
       session = {
         type: "session",
         sessionId,
@@ -109,6 +128,7 @@ export function installCalls(catalogItem) {
     },
     getSessionCatalogItem: ({ sessionId }) => ({ ...qa.catalogItem, sessionId }),
     disconnectControl: () => ({ closed: true }),
+    uploadChatAttachment: ({ filename }) => ({ attachment: { id: `upload-${filename}` } }),
     async sendControl({ message }) {
       const request = JSON.parse(message);
       qa.sent.push(request);
@@ -172,7 +192,7 @@ export function installCalls(catalogItem) {
     /** Only what the app holds is gone afterwards, whatever the daemon can be told. */
     revoke({ local } = {}) {
       if (!local) reach();
-      localStorage.setItem("qa-unenrolled", "1");
+      keep("qa-unenrolled", "1");
       return { revoked: true };
     },
     setAudio: () => ({}),

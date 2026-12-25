@@ -108,12 +108,18 @@ export async function serveConversation(page, daemon) {
   await page.exposeFunction("addToConversation", (sessionId, type, payload, extra) =>
     served.daemon.add(sessionId, type, payload, { source: "system", ...extra }),
   );
+  await page.exposeFunction("followLeg", (sessionId) => {
+    served.daemon.leg = { sessionId };
+  });
   // Takes each command once, and knows it again only over its own leg and as it was.
   await page.exposeFunction("takeCommand", (command, sessionId, isLookup) => {
     const { commands } = served;
     const known = commands.get(command.commandId);
     if (command.sessionId !== sessionId) return refuse("Session mismatch");
-    if (known) return known === JSON.stringify(command) ? { duplicate: true } : refuse("Reused");
+    if (known)
+      return known === JSON.stringify(command)
+        ? { duplicate: true }
+        : refuse(`command_id_reuse: ${command.commandId}`);
     if (isLookup) return refuse("No committed receipt yet");
     commands.set(command.commandId, JSON.stringify(command));
     return { duplicate: false };
@@ -294,7 +300,7 @@ export async function proveOneConversation(
   });
   await page.evaluate(() => localStorage.setItem("qa-outdated", "1"));
   await page.reload();
-  await says("before your conversation can appear here");
+  await says("needs an update on the computer it runs on");
   await headerSays("Needs update");
   await input.fill("Written before the update");
   await input.press("Control+Enter");
@@ -352,31 +358,6 @@ export async function proveOneConversation(
   if (await dismiss.isVisible()) await dismiss.click();
   await input.fill("");
 
-  // Storage fails. The draft keeps the message until it is stored.
-  await page.evaluate(() => {
-    localStorage.setItem("qa-offline", "1");
-    Object.assign(IDBObjectStore.prototype, {
-      put() {
-        this.transaction.abort();
-        return this.count();
-      },
-    });
-    window.qaCall.drop();
-  });
-  await input.fill("Kept by the draft");
-  await input.press("Control+Enter");
-  await page.locator("#waiting-messages").getByText("Kept by the draft").waitFor();
-  await page.reload();
-  await page.locator("#waiting-messages").getByText("Kept by the draft").waitFor();
-  assert.equal(await input.inputValue(), "");
-  await page.evaluate(() => localStorage.removeItem("qa-offline"));
-  await set({ offline: false });
-  await page
-    .locator("#waiting-messages")
-    .getByText("Kept by the draft")
-    .waitFor({ state: "detached" });
-  await says("Kept by the draft");
-
   // The answer to a message is lost, the app is closed, and the conversation goes on elsewhere and
   // then in another leg. The message is not worked on twice.
   const once = "Book two seats on the bus";
@@ -400,6 +381,10 @@ export async function proveOneConversation(
   const legs = async () => (await connects()).map(({ sessionId }) => sessionId);
   await page.waitForFunction(() => window.qaCall.connects.length === 3);
   assert.deepEqual(await legs(), [NEXT, OWN, NEXT]);
+  assert.deepEqual(
+    (await connects()).map(({ visit }) => visit),
+    [undefined, true, undefined],
+  );
   await page.locator("#waiting-messages").getByText(once).waitFor({ state: "detached" });
   assert.equal(worked().length, 1);
 
@@ -463,7 +448,7 @@ export async function proveRemoval(page, look) {
     await page.getByText("was removed from Overseer").waitFor();
     await page.locator("#scan").waitFor();
     for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
-      assert(!(await hidden.isVisible()));
+      await hidden.waitFor({ state: "hidden" });
     assert.equal(await input.inputValue(), "");
     for (const gone of ["Private and", "The road follows"])
       assert.equal(await page.getByText(gone).count(), 0);

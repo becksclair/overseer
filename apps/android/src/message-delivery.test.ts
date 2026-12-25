@@ -34,7 +34,7 @@ function createDaemon() {
       const hash = JSON.stringify(command);
       const known = receipts.get(command.commandId);
       if (known !== undefined) {
-        if (known !== hash) throw new Error("command_id_reuse");
+        if (known !== hash) throw new Error(`command_id_reuse: ${command.commandId}`);
         return { duplicate: true };
       }
       if (isLookup) throw new Error("No committed receipt yet");
@@ -48,12 +48,18 @@ function createDaemon() {
   return daemon;
 }
 
-function memory(): UnsentStore {
+function memory() {
   let saved: UnsentMessage[] = [];
-  return {
+  const store = {
+    /** The storage refuses everything. */
+    isBroken: false,
     load: async () => saved,
-    save: async (messages) => void (saved = messages.map((message) => ({ ...message }))),
+    async save(_owner: string, messages: readonly UnsentMessage[]) {
+      if (store.isBroken) throw new Error("Aborted");
+      saved = messages.map((message) => Object.assign({}, message));
+    },
   };
+  return store satisfies UnsentStore;
 }
 
 /** The app from its start on, until it is killed. */
@@ -88,11 +94,14 @@ function startApp(daemon: ReturnType<typeof createDaemon>, store: UnsentStore, l
   });
   const outbox = createOutbox({
     store,
+    keep: () => false,
+    warn() {},
     canSend: () => isAlive && connection !== undefined,
     hasArrived: () => false,
-    async prepare({ taskId, text }) {
+    async prepare({ taskId, commandId, text }) {
       if (!connection) throw new Interrupted("gone");
-      return createAndroidCommand(connection, "TaskSteer", { instruction: text }, taskId);
+      const payload = { instruction: text };
+      return createAndroidCommand(connection, "TaskSteer", payload, taskId, commandId);
     },
     send: (command) => sender.deliver(command),
     onSettled: ({ text }, error) => settled.push(error ? `${text}: ${error}` : text),
@@ -117,9 +126,9 @@ function startApp(daemon: ReturnType<typeof createDaemon>, store: UnsentStore, l
     },
   };
 }
-async function started(daemon = createDaemon(), store = memory()) {
-  const app = startApp(daemon, store);
-  await app.outbox.restore();
+async function started(daemon = createDaemon(), store = memory(), leg?: string) {
+  const app = startApp(daemon, store, leg);
+  await app.outbox.restore("enrolment");
   return { daemon, store, app };
 }
 
@@ -179,6 +188,26 @@ test("an app that was killed before the receipt does not start the same work aga
   await Bun.sleep(5_000);
   expect(restarted.app.settled).toEqual(["Book the ferry"]);
   expect(daemon.dispatched).toEqual([taskId]);
+});
+
+test("a text that is sent again after the app was killed with a broken storage is the same work", async () => {
+  const { daemon, store, app } = await started();
+  store.isBroken = true;
+  daemon.answers = ["lost"];
+  // The draft had these IDs already while it was typed.
+  const ids = { taskId: "task", commandId: "command" };
+  app.outbox.add("Book the ferry", [], { ids });
+  await Bun.sleep(1_000);
+  expect(daemon.dispatched).toEqual(["task"]);
+  app.kill();
+
+  for (const leg of ["phone", "next leg"]) {
+    const { app: restarted } = await started(daemon, memory(), leg);
+    restarted.outbox.add("Book the ferry", [], { ids });
+    await Bun.sleep(5_000);
+    expect(restarted.settled).toEqual(["Book the ferry"]);
+    expect(daemon.dispatched).toEqual(["task"]);
+  }
 });
 
 test("a refused message is handed back at once", async () => {

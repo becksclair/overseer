@@ -83,10 +83,9 @@ describe("Android T3 Chat theme", () => {
     expect(androidCss).not.toContain("appearance: none");
   });
 
-  test("shows a recovered late result once, also after a restart", async () => {
+  test("asks for late results, and stops waiting for them without a connection", async () => {
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
     expect(source).toContain('type: "client.late_outcome.retrieve"');
-    expect(source).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain(
       'rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed")',
     );
