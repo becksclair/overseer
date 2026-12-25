@@ -299,6 +299,24 @@ test("a reply that waits for a verdict is told once it is known not to be about 
   expect(mac.ask()).toBeUndefined();
 });
 
+test("a note left for the voice, which the owner reads instead, is told and opened nowhere", async () => {
+  exchange(PHONE, "What does the label say?", "I left it for the call.");
+  append(ledger, PHONE, {
+    eventId: "voice-note:look",
+    source: "system",
+    ingestionPolicy: "exclude",
+    type: "AssistantTurnFinal",
+    payload: { turnId: "voice-note:look", text: "Say that the walrus jar is half full." },
+  });
+  const { text } = threadOf(MAC).ask()!;
+  expect(text).toContain("I left it for the call.");
+  expect(text).not.toContain("walrus");
+  const handle = `said_0_${Date.now().toString(36)}`;
+  const opened = JSON.stringify(await pointerTools(ledger, MAC).peek(handle));
+  expect(opened).toContain("I left it for the call.");
+  expect(opened).not.toContain("walrus");
+});
+
 /** The threads that have to give something back from now on. */
 const withdrawn = () => {
   const threads: string[] = [];
