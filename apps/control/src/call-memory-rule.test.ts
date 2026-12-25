@@ -87,37 +87,27 @@ class Model {
 
   /** Another connection goes on with the call. It counts what is still open as a limit. */
   takeOver() {
-    this.#connect(
-      this.call.limits.some(
-        ({ cause }) => typeof cause === "string" || cause.verdict !== "ordinary",
-      ),
-    );
-  }
-
-  startCall() {
-    this.call = { limits: [] };
-    this.#connect(false);
-  }
-
-  /** A connection starts with the last turns, and with what they drew on. No recaps here. */
-  #connect(isLimited: boolean) {
     this.#asked = undefined;
-    const history = this.turns
-      .map((turn, at) => ({ ...turn, at }))
-      .filter((turn) => !this.isClosed(turn) && (!turn.asked || turn.asked.verdict === "ordinary"));
-    let last = history.slice(-12);
-    // It never starts with an answer to a question it leaves out. If all of them answer that one,
-    // it makes room for it.
-    const wasAsked = history.slice(0, -12).some(({ isOwner }) => isOwner);
-    if (wasAsked && !last[0]!.isOwner)
-      last = last.slice(
-        Math.max(
-          1,
-          last.findIndex(({ isOwner }) => isOwner),
-        ),
-      );
-    if (isLimited || last.some((turn) => !turn.isOwner && !this.isKept(turn, turn.at)))
-      this.limit("source");
+    const isLimited = this.call.limits.some(
+      ({ cause }) => typeof cause === "string" || cause.verdict !== "ordinary",
+    );
+    if (isLimited) this.limit("source");
+  }
+
+  /** A new call gets the last turns, without what was cleared or is kept out. */
+  startCall() {
+    this.#asked = undefined;
+    this.call = { limits: [] };
+  }
+
+  /**
+   * What the call that is up must not be given: what the owner cleared, all of a call that had a
+   * Reset, and the replies of other calls that memory would not keep. No recaps here.
+   */
+  isWithheld(turn: Spoken, at: number): boolean {
+    return (
+      this.isClosed(turn) || (turn.call !== this.call && !turn.isOwner && !this.isKept(turn, at))
+    );
   }
 }
 
@@ -177,21 +167,23 @@ async function run(seed: number) {
     judged.settle();
     await timers.pass(80);
   };
-  /** Looks for what a Reset closed in all that a connection was started with. */
+  /** Looks for what is withheld from it in all that a connection was started with. */
   const checkGiven = () => {
     const told = host.created.at(-1)!;
-    for (const turn of model.turns)
+    model.turns.forEach((turn, at) => {
       if (
-        model.isClosed(turn) &&
+        model.isWithheld(turn, at) &&
         new RegExp(`${turn.text.replace(MORE_WORDS, "")}(?!\\d)`, "u").test(told)
       )
-        failures.push(`given after a Reset: ${turn.text}`);
+        failures.push(`given to a later connection: ${turn.text}`);
+    });
   };
   const undecided = () => [...open].filter(([, { verdict }]) => verdict === "open");
   const startCall = async () => {
     attempt = { desktopAttemptId: crypto.randomUUID() };
     model.startCall();
     await call("POST");
+    // Checked now, as a verdict that comes later does not change what this call was given.
     checkGiven();
   };
 

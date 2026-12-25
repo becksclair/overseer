@@ -2212,7 +2212,7 @@ class BrainOperator implements OperatorContract {
             userMessage(
               promptText,
               deviceContext,
-              joined(action.background, listed),
+              joined(action.background, late.kept, listed),
               action.hostNote,
               cancelled,
             ),

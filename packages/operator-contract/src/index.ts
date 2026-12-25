@@ -428,9 +428,10 @@ export type OperatorDispatchContext = {
   isChat?: true;
   /**
    * Background read when the prompt is admitted, after the credential check, and added to the
-   * action's own. What was withdrawn during that wait stays out.
+   * action's own. What was withdrawn during that wait stays out. `kept` is the part that the host
+   * says of itself: it stays in a waiting prompt when the rest has to come out again.
    */
-  background?: () => { text: string; sources: Sources } | undefined;
+  background?: () => { text: string; sources: Sources; kept?: string } | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   /** The owner's call that is up now. What was read during it stays in the context until it ends. */

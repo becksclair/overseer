@@ -53,11 +53,13 @@ export type CallEpisodeTurnInput = {
   role: "user" | "assistant";
   text: string;
   createdAt?: string;
-  /** Something was said that the recap does not get to see. The recap then says so. */
+  /** Something was said that the recap does not get to see. A reply hidden from it says so in its text. */
   isHidden?: boolean;
 };
 
 export type CallEpisodeTaskInput = {
+  /** What it said is kept from the recap, which has its title and status only. */
+  isHidden?: boolean;
   status: string;
   title?: string;
   summary?: string;
@@ -99,10 +101,17 @@ function cleanLine(value: string, maxChars = Infinity): string {
 /** A recap of a call of which not all could be read says so, and keeps room for saying it. */
 function markPartial(
   summary: string,
-  turns: readonly CallEpisodeTurnInput[],
-  locale: VoiceLocale,
+  {
+    turns,
+    tasks = [],
+    locale,
+  }: {
+    turns: readonly CallEpisodeTurnInput[];
+    tasks?: readonly CallEpisodeTaskInput[] | undefined;
+    locale: VoiceLocale;
+  },
 ): string {
-  if (!turns.some((turn) => turn.isHidden)) return summary;
+  if (![...turns, ...tasks].some((said) => said.isHidden)) return summary;
   const note =
     locale === "es-ES"
       ? "Parte de esta llamada no se muestra aquí."
@@ -223,9 +232,11 @@ export function buildDeterministicCallEpisode(input: {
     if (!isEligibleEpisodeText(turn.text)) continue;
     const text = cleanLine(turn.text, 240);
     if (!text) continue;
-    cleanTurns.push({ role: turn.role, text, createdAt: turn.createdAt });
+    cleanTurns.push({ ...turn, text });
   }
-  const userTurns = cleanTurns.filter((turn) => turn.role === "user");
+  /** What can be quoted. A hidden reply still counts as something that was said. */
+  const heard = cleanTurns.filter((turn) => !turn.isHidden);
+  const userTurns = heard.filter((turn) => turn.role === "user");
   const tasks = sanitizeEpisodeTasks(input.tasks);
   const isCleared = input.turns.some((turn) => turn.isHidden && turn.role === "user");
   if (userTurns.length === 0 && !isCleared) return undefined;
@@ -233,13 +244,13 @@ export function buildDeterministicCallEpisode(input: {
 
   const isSubstantial = (turn: CallEpisodeTurnInput) => turn.text.split(/\s+/u).length >= 4;
   const opener = userTurns.find(isSubstantial) ?? userTurns[0];
-  const firstAnswer = cleanTurns
-    .slice(opener && cleanTurns.indexOf(opener))
+  const firstAnswer = heard
+    .slice(opener && heard.indexOf(opener))
     .find((turn) => turn.role === "assistant" && isSubstantial(turn))?.text;
   const lastUser = userTurns.length > 1 ? userTurns[userTurns.length - 1]!.text : undefined;
   const lastAssistant =
-    cleanTurns.findLast((turn) => turn.role === "assistant" && isSubstantial(turn))?.text ??
-    cleanTurns.findLast((turn) => turn.role === "assistant")?.text;
+    heard.findLast((turn) => turn.role === "assistant" && isSubstantial(turn))?.text ??
+    heard.findLast((turn) => turn.role === "assistant")?.text;
   const replied = (text: string) =>
     `${assistantName} ${locale === "es-ES" ? "respondió" : "replied"}: "${text}".`;
 
@@ -271,11 +282,11 @@ export function buildDeterministicCallEpisode(input: {
     parts.push(replied(cleanLine(lastAssistant, 110)));
   }
 
-  const summary = markPartial(
-    cleanLine(parts.join(" "), CALL_EPISODE_MAX_SUMMARY_CHARS),
-    input.turns,
+  const summary = markPartial(cleanLine(parts.join(" "), CALL_EPISODE_MAX_SUMMARY_CHARS), {
+    turns: input.turns,
+    tasks: input.tasks,
     locale,
-  );
+  });
 
   return callEpisodeSummarySchema.parse({
     episodeId: input.episodeId ?? `ep_${randomUUID()}`,
@@ -650,7 +661,11 @@ export async function refineCallEpisodeWithBrain(input: {
     const advised = `${locale === "es-ES" ? `Consejo de ${assistantName}` : `${assistantName}'s advice`}: ${advice}.`;
     const episode = callEpisodeSummarySchema.parse({
       ...input.baseline,
-      summary: advice ? `${recap} ${cleanLine(advised, MAX_ADVICE_CHARS)}` : recap,
+      summary: markPartial(advice ? `${recap} ${cleanLine(advised, MAX_ADVICE_CHARS)}` : recap, {
+        turns: input.turns,
+        tasks: input.tasks,
+        locale,
+      }),
       openLoops: cleanLines(
         parsed.data.openLoops,
         CALL_EPISODE_MAX_OPEN_LOOPS,

@@ -10,6 +10,8 @@ import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { recordLegReads, withdrawPointer } from "./leg-reads.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -293,6 +295,7 @@ async function mailbox(
   return {
     state,
     changes,
+    ledger,
     coordinator(worker: Parameters<typeof makeFakeBrainFactory>[0]) {
       return new BrainSubagentCoordinator({
         brain: makeFakeBrainFactory(worker),
@@ -866,6 +869,25 @@ test("a card that is up hears what becomes of an earlier one whose call was stil
   ]);
   mail.answer(second.approvalId, "deny");
   await again;
+});
+
+test("an operator whose thread was cut hears again of a message that did not go out", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(send);
+  const card = await mail.card();
+  await mail.disconnect();
+  mail.state.draft = { ...syntheticDraft(), text: "Something else" };
+  mail.answer(card.approvalId, "approve");
+  await sending;
+  mail.news()!.accepted();
+  expect(mail.news()).toBeUndefined();
+
+  const thread = { sessionId: "session-mail", threadId: brainThreadId("session-mail", 1) };
+  recordLegReads(mail.ledger.database, thread, [
+    { pointerId: "ptr_elsewhere", parentSessionId: "elsewhere", kind: "episode", refId: "recap" },
+  ]);
+  withdrawPointer(mail.ledger.database, "ptr_elsewhere");
+  expect(mail.news()!.text).toMatch(/approved the message to "Mara".*came to nothing/u);
 });
 
 test("only what was written before the operator could know of a card is older than it", async () => {
