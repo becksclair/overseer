@@ -74,8 +74,8 @@ export interface ChatTimelineOptions {
   /** Opens the search. It is hidden while there is nothing to find. */
   searchButton?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;
-  /** Submit an edited `editable-table` card back into the conversation. */
-  onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
+  /** Submit an edited `editable-table` card back into the conversation, to the leg it came from. */
+  onSubmitEditableTable?: (markdown: string, sessionId?: string) => void | Promise<void>;
   /** Shows what was said without a way to change it or to send it again. */
   readOnly?: boolean;
   assistantName?: string;
@@ -87,9 +87,11 @@ export interface ChatTimelineOptions {
    */
   onOlder?: (all: boolean) => void;
   /**
-   * Says where a leg is if this device does not write to it, like "on your Mac". Tables of that leg
-   * can only be read here.
+   * Whether this device writes to this leg now. Tables of any other can only be read, also of an
+   * earlier one of the same device. The timeline knows it from `setLegs`.
    */
+  writesTo?: (sessionId: string | undefined) => boolean;
+  /** Says where a leg is if another device holds it, like "on your Mac". */
   elsewhere?: (sessionId: string | undefined) => string | undefined;
 }
 
@@ -288,6 +290,12 @@ export function readable(rows: readonly IdentifiedRow[]): readonly IdentifiedRow
 const entryTime = (entry: IdentifiedRow | CallCard | OutsideCallCard) =>
   "role" in entry ? (rowTime(entry) ?? entry.seenAt) : Date.parse(entry.call.startedAt);
 
+/** What is said on such a call now is in its card, wherever that is. */
+const lastsBeyond = (entry: IdentifiedRow | CallCard | OutsideCallCard, time: number) =>
+  "kind" in entry &&
+  entry.kind === "call" &&
+  (entry.call.endedAt === null || Date.parse(entry.call.endedAt) > time);
+
 /**
  * Leaves out what is not later than `since`. A request that began long ago and moved just now is
  * known from the start, but what happened around its beginning is not loaded yet.
@@ -298,7 +306,9 @@ export function entriesSince<T extends IdentifiedRow | CallCard | OutsideCallCar
 ): readonly T[] {
   if (since === Number.NEGATIVE_INFINITY) return entries;
   const first = entries.findIndex((entry) => (entryTime(entry) ?? Infinity) > since);
-  return first < 0 ? [] : entries.slice(first);
+  return entries.filter(
+    (entry, index) => (first >= 0 && index >= first) || lastsBeyond(entry, since),
+  );
 }
 
 /**

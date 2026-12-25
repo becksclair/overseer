@@ -8,6 +8,8 @@ export type UnsentMessage = {
   taskId: string;
   text: string;
   files: File[];
+  /** The only leg that may get it, because it changes something that came from there. */
+  sessionId?: string;
   /**
    * The command it was sent with. It can have arrived although nobody said so, and the daemon
    * recognizes only exactly this one.
@@ -176,8 +178,9 @@ export function createOutbox(options: {
       changed();
       void flush();
     },
-    add(text: string, files: File[]): UnsentMessage {
-      const message: UnsentMessage = { taskId: crypto.randomUUID(), text, files };
+    /** With a `sessionId` no other leg may get it. */
+    add(text: string, files: File[], sessionId?: string): UnsentMessage {
+      const message: UnsentMessage = { taskId: crypto.randomUUID(), text, files, sessionId };
       messages.push(message);
       void save();
       void flush();

@@ -52,3 +52,25 @@ test("a search result is laid out with what is around it", () => {
   expect(ends(range.apply(all))).toEqual(["1", "10"]);
   expect(range.older()).toBe(false);
 });
+
+test("what a reader sees stays laid out, however much arrives and also if its first item goes", () => {
+  const range = createRange<string>((item) => item);
+  range.apply(count(1, 300));
+  expect(ends(range.apply(count(1, 360), true, 120))).toEqual(["261", "360"]);
+  // Only so many are laid out at once. The rest comes on the way to the end.
+  expect(ends(range.apply(count(1, 900), true, 120))).toEqual(["261", "380"]);
+  expect(range.reachesEnd()).toBe(false);
+  const deleted = count(1, 900).filter((item) => Number(item) < 255 || Number(item) > 270);
+  expect(range.apply(deleted, true, 120)).toContain("271");
+  expect(range.apply(deleted, true, 120)).toContain("380");
+});
+
+test("a chat that was read anew and was empty in between begins at its end again", () => {
+  const range = createRange<string>((item) => item);
+  range.apply(count(1, 300));
+  range.older();
+  range.apply(count(1, 300));
+  range.apply([]);
+  expect(range.apply(count(1, 300)).at(-1)).toBe("300");
+  expect(range.shown().length).toBeGreaterThan(40);
+});

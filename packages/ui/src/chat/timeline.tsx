@@ -524,7 +524,7 @@ function Feed({
     const entries = entriesSince(withCallCards(rows, calls, outsideCalls), since);
     return groupRows(preferences.timestamps ? withTimeDividers(entries) : entries);
   }, [rows, calls, outsideCalls, since, preferences.timestamps, dayKey]);
-  const items = range ? range.apply(all) : all;
+  const items = range ? range.apply(all, !pinned, MOST_ITEMS) : all;
   const atEnd = !range || range.reachesEnd();
   const isEmpty = items.length === 0 && elsewhere.length === 0;
   const message = (row: IdentifiedRow) => (
@@ -814,6 +814,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   let assistantName = options.assistantName?.trim() || "Kate";
   const baseOptions: ChatTimelineOptions = {
     ...options,
+    writesTo: isOwn,
     onRetryBrief:
       options.onRetryBrief && ((callId) => options.onRetryBrief!(callId, callLegs.get(callId))),
   };
@@ -1022,10 +1023,17 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     opened.host.remove();
     opened = undefined;
   }
+  /** Nothing can be read in a transcript whose call was deleted, so the chat is back at once. */
+  function leaveGoneCall() {
+    if (!opened || findCall(opened.callId)) return;
+    const hadFocus = opened.host.contains(document.activeElement);
+    closeCall();
+    removeCallView();
+    if (hadFocus) focusChat();
+  }
   function render() {
     if (scheduled || disposed) return;
     scheduled = true;
-    if (options.searchButton) options.searchButton.hidden = !canSearch();
     queueMicrotask(() => {
       if (scheduled) draw();
     });
@@ -1038,6 +1046,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     scheduled = false;
     if (disposed) return;
     hydrated = true;
+    if (options.searchButton) options.searchButton.hidden = !canSearch();
+    leaveGoneCall();
     const rows = records.rows();
     cards ??= Array.from(calls.values());
     const marks = {
@@ -1140,6 +1150,16 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         : { ...baseOptions, assistantName };
     render();
   }
+  /** When the first row that the reader sees in the chat was said, unless they are at its end. */
+  function topSince(): number | undefined {
+    const key = chat.pinned() ? undefined : place.first();
+    const item = range.shown().find((candidate) => itemKey(candidate) === key);
+    if (!item) return;
+    if (item.kind === "time") return item.at;
+    if ("call" in item) return Date.parse(item.call.startedAt);
+    const row = item.kind === "row" ? item.row : item.rows[0]!;
+    return Date.parse(row.firstCreatedAt ?? "") || row.seenAt;
+  }
   const ownCalls = () =>
     Array.from(calls.values()).filter(({ callId }) => isOwn(callLegs.get(callId)));
   function markEntering(id: string) {
@@ -1241,15 +1261,14 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       render();
     },
     hasCall: (callId: string) => calls.has(callId),
-    /** When the row at the top of the view was said, unless the reader is at the end. */
+    /**
+     * When the row at the top of the view was said, unless the reader is at the end. A transcript
+     * they read can be of a call that is further back than the chat behind it.
+     */
     readingSince(): number | undefined {
-      const key = chat.pinned() ? undefined : place.first();
-      const item = range.shown().find((candidate) => itemKey(candidate) === key);
-      if (!item) return;
-      if (item.kind === "time") return item.at;
-      if ("call" in item) return Date.parse(item.call.startedAt);
-      const row = item.kind === "row" ? item.row : item.rows[0]!;
-      return Date.parse(row.firstCreatedAt ?? "") || row.seenAt;
+      const reader = reading();
+      const call = reader && findCall(reader.callId);
+      return call ? Math.min(Date.parse(call.startedAt), topSince() ?? Infinity) : topSince();
     },
     /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
     show(id: string): boolean {
@@ -1287,15 +1306,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
      * among them any more goes at once, also from an open transcript.
      */
     setOutsideCalls(next: readonly OutsideCall[]) {
-      const focused = document.activeElement;
-      const callId = opened?.host.contains(focused)
-        ? opened.callId
-        : focused?.closest<HTMLElement>("[data-call-id]")?.dataset.callId;
+      const callId = document.activeElement?.closest<HTMLElement>("[data-call-id]")?.dataset.callId;
       outsideCalls = next;
-      if (opened && !findCall(opened.callId)) {
-        closeCall();
-        removeCallView();
-      }
+      leaveGoneCall();
       if (callId && !findCall(callId)) focusChat();
       render();
     },
