@@ -8441,7 +8441,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!isActive(task)) return;
     // More was sent while this reply was judged: the reply to that ends the task instead,
     // unless the operator refuses it (see dispatchSteer).
-    if ((task.round ?? 0) !== round) {
+    if ((task.round ?? 0) > round) {
       task.heldCompletion = { base, round };
       return;
     }
@@ -8754,7 +8754,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!isActive(task)) return;
               // More was sent meanwhile: the reply to that ends the task instead, unless the
               // operator refuses it (see dispatchSteer).
-              if ((task.round ?? 0) !== round) {
+              if ((task.round ?? 0) > round) {
                 task.heldCompletion = { base, round };
                 return;
               }
