@@ -207,9 +207,21 @@ test.each(["desktop", "android"] as const)(
 );
 
 test.each([
-  ["the desktop app", "desktop", cards, ["move_reminder", "pause_reminder"], "paused or moved"],
-  ["a desktop app that shows no cards", "desktop", {}, [], "only be looked at"],
-  ["Android", "android", cards, [], "only be looked at"],
+  [
+    "the desktop app",
+    "desktop",
+    cards,
+    ["move_reminder", "pause_reminder"],
+    ["paused or moved once they press", "press a card to have it paused or moved"],
+  ],
+  [
+    "a desktop app that shows no cards",
+    "desktop",
+    {},
+    [],
+    ["only be looked at", "nothing on this call can change it"],
+  ],
+  ["Android", "android", cards, [], ["only be looked at", "nothing on this call can change it"]],
 ] as const)(
   "a call from %s reads reminders, and asks only for changes it can show",
   async (_name, owner, start, changes, says) => {
@@ -232,9 +244,9 @@ test.each([
         .filter((name) => name.includes("reminder"))
         .toSorted(),
     ).toEqual(["list_reminders", ...changes, saveReminderToolName].toSorted());
-    expect(tools.tools.find(({ name }) => name === saveReminderToolName)!.description).toContain(
-      says,
-    );
+    // Both halves of the description agree on what can be done about a reminder.
+    const { description } = tools.tools.find(({ name }) => name === saveReminderToolName)!;
+    for (const said of says) expect(description).toContain(said);
     expect(await tools.invoke("list_reminders", {}, { toolCallId: "list" })).toMatchObject({
       kind: "untrusted",
       source: "reminders",
