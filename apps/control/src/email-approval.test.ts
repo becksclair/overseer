@@ -322,6 +322,8 @@ async function mailbox(
       sessions.clear();
       await pool.callTool(id, "show_draft", { draftId: "D1" }).catch(() => {});
     },
+    /** The connection ends, and what was asked over it gets no answer. */
+    lose: () => pool.evict(id),
     connections: () => sessions.size,
     card: () => until(() => approvals.currentCard(scope), "an approval card"),
     file: (approvalId: string, index: number) => approvals.file(scope, approvalId, index),
@@ -836,6 +838,33 @@ test("a second card says what became of the one the owner had approved", async (
   } finally {
     await coordinator.close();
   }
+});
+
+test("a card that is up hears what becomes of an earlier one whose call was still under way", async () => {
+  await using mail = await mailbox();
+  const started = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  mail.state.sending = { started: started.resolve, delivered: delivered.promise };
+  const sending = mail.run(send);
+  const first = await mail.card();
+  mail.answer(first.approvalId, "approve");
+  await started.promise;
+
+  const again = mail.run(send);
+  const second = await mail.card();
+  expect(mail.changes.at(-1)).toMatchObject({ approvalId: second.approvalId, state: "waiting" });
+  expect(mail.changes.at(-1)).not.toHaveProperty("earlier");
+
+  await mail.lose();
+  await sending;
+  delivered.resolve();
+  // This one could send it a second time, so the voice must not hear of the first one alone.
+  expect(mail.changes.slice(-2)).toMatchObject([
+    { approvalId: first.approvalId, state: "unknown" },
+    { approvalId: second.approvalId, state: "waiting", earlier: "unknown" },
+  ]);
+  mail.answer(second.approvalId, "deny");
+  await again;
 });
 
 test("characters a reader cannot see are left out and pointed out", async () => {

@@ -120,9 +120,12 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
 
 export type OwnerCardNews = { text: string; taskIds: string[]; accepted: () => void };
 
-/** Whether two cards ask for the same thing, as far as the owner can tell them apart by name. */
-const isSame = (one: OwnerCard, other: Pick<OwnerCard, "plugin" | "tool" | "to">) =>
-  one.plugin === other.plugin && one.tool === other.tool && one.to === other.to;
+/** Whether two cards of a conversation ask for the same, as far as names tell them apart. */
+const isSame = (one: OwnerCard, other: OwnerCard) =>
+  one.threadGeneration === other.threadGeneration &&
+  one.plugin === other.plugin &&
+  one.tool === other.tool &&
+  one.to === other.to;
 
 function recipients(message: OutgoingMessage): string | undefined {
   const names =
@@ -138,6 +141,9 @@ type Pending = {
   owner: DaemonToolOwner;
   card: PluginMcpApproval;
   files: ReviewedFiles | undefined;
+  shown: OwnerCard;
+  /** Says again that this card waits, with what has become of an earlier one by now. */
+  retell(): void;
   current(): boolean;
   finish(outcome: PluginApprovalOutcome): void;
 };
@@ -398,10 +404,13 @@ export class PluginApprovals {
       };
       const { threadGeneration } = scope;
       const others = this.cards(session, threadGeneration);
-      const before = others.findLast((other) => isSame(other, about))?.state;
       const shown: OwnerCard = { ...about, threadGeneration, at: Date.now(), state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
+        // One that is still under way says nothing yet, and may end while this card is up.
+        const before = others.findLast(
+          (other) => other.state !== "approved" && isSame(other, shown),
+        )?.state;
         const earlier = before && cameToNothing(before) && { earlier: before };
         this.onChange?.({ ...about, state, ...earlier });
       };
@@ -436,6 +445,8 @@ export class PluginApprovals {
           void callOutcome?.then((cameTo) => {
             shown.state = cameTo;
             report(cameTo);
+            const up = this.#pending.get(session);
+            if (cameToNothing(cameTo) && up && isSame(up.shown, shown)) up.retell();
           });
         };
         const withdraw = () => finish("withdrawn");
@@ -448,6 +459,8 @@ export class PluginApprovals {
           owner: scope,
           card,
           files,
+          shown,
+          retell: () => report("waiting"),
           current: () => lost() === undefined,
           finish,
         });
