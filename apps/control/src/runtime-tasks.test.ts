@@ -1552,6 +1552,33 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("a run that lost what it was using ends once, and the owner hears why", async () => {
+    const operator = new FakeOperator();
+    const { openAiRealtime, types, close } = await voiceTask(operator);
+    try {
+      operator.emit({
+        kind: "cancelled",
+        eventId: "run-1:cancelled",
+        threadId: "operator-session",
+        reason: "source-withdrawn",
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      const { sourceWithdrawn } = controlPrompts("en");
+      expect(openAiRealtime.outputs[0]).toMatchObject({
+        providerCallId: "delegate-call",
+        output: { status: "cancelled" },
+      });
+      expect(JSON.stringify(openAiRealtime.outputs[0])).toContain(sourceWithdrawn);
+      expect(types().filter((type) => type.startsWith("Task"))).toEqual([
+        "TaskAccepted",
+        "TaskCancelled",
+      ]);
+      expect(operator.actions).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
   test("Cancel reads the voice steer's own receipt after uncertain delivery", async () => {
     const operator = new UnknownSteerOperator();
     const { runtime, voiceCall, session, inbox, close } = await voiceTask(operator);

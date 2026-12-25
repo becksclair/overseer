@@ -10,12 +10,14 @@ import {
   type CodingWorkerTarget,
 } from "@overseer/t3-operator";
 import { z } from "zod";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import type { CodingConsent } from "./coding-approvals.ts";
 import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
-import { linkWork, withdrawLinks } from "./main-conversation.ts";
+import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
+import { linkWork, settleDelivery } from "./main-conversation.ts";
 import { handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
@@ -89,6 +91,8 @@ const jobTarget = (current: CodingWorkerBinding) => ({
 });
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
+const threadOf = (job: JobRow) =>
+  ({ sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! }) as const;
 function sameTarget(expected: ReturnType<typeof jobTarget>, current: CodingWorkerBinding) {
   return (
     expected.namespace === jobNamespace(current) &&
@@ -214,11 +218,14 @@ export function createCodingWorkerLane(options: {
   }
   /** Dropping a pending send prevents replay but cannot establish whether T3 received it. */
   function discardPending(job: JobRow, state: "manual" | "cancelling") {
-    update(job.job_id, {
-      state,
-      send_id: null,
-      send_text: null,
-      ...(job.send_id !== null ? { delivery_unknown: 1 } : {}),
+    inOneTransaction(database, () => {
+      update(job.job_id, {
+        state,
+        send_id: null,
+        send_text: null,
+        ...(job.send_id !== null ? { delivery_unknown: 1 } : {}),
+      });
+      if (job.send_id !== null) settleDelivery(database, threadOf(job), true);
     });
   }
   /** The job can no longer be sent to or stopped from here; the owner resolves it in T3. */
@@ -250,25 +257,27 @@ export function createCodingWorkerLane(options: {
     const authorized = () => !disposed && isCurrent(job) && (!fresh || fresh.authorized());
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
-    const thread = { sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! } as const;
-    let linked: string[] = [];
+    const thread = threadOf(job);
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
           if (!authorized()) throw new StaleInstruction();
           // From here on the thread may know what the task asked, and show it in all it says later.
           if (fresh)
-            database.transaction(() => {
-              linked = linkWork(database, thread, [fresh.taskId]);
+            inOneTransaction(database, () => {
+              const { session_id: sessionId, thread_generation: generation } = job;
+              const threadId = brainThreadId(sessionId, generation);
+              linkWork(database, thread, [fresh.taskId], true);
+              lendLegReads(database, { sessionId, threadId }, thread, true);
               update(job.job_id, { state: "open", send_id: fresh.id, send_text: fresh.text });
-            })();
+            });
         }),
       );
     } catch (error) {
       if (error instanceof LaneClosed) throw error;
       if (error instanceof StaleInstruction) return "stale";
       if (error instanceof CodingThreadChanged) {
-        withdrawLinks(database, thread, linked);
+        if (fresh) settleDelivery(database, thread, false);
         if (job.state !== "launching") unreachable(job);
         return fresh ? "stale" : "unknown";
       }
@@ -281,10 +290,10 @@ export function createCodingWorkerLane(options: {
         outcome = "stale";
       } else outcome = "refused";
     }
-    database.transaction(() => {
-      if (outcome !== "sent") withdrawLinks(database, thread, linked);
+    inOneTransaction(database, () => {
+      settleDelivery(database, thread, outcome === "sent");
       update(job.job_id, { send_id: null, send_text: null });
-    })();
+    });
     return outcome;
   }
 
@@ -529,14 +538,14 @@ export function createCodingWorkerLane(options: {
             }
             // Still launching: the thread has no instructions until deliver records them. It is
             // there because of this task, so it is as private from the start.
-            database.transaction(() => {
+            inOneTransaction(database, () => {
               linkWork(
                 database,
                 { sessionId: expected.sessionId, kind: "t3_thread", refId: threadId },
                 [expected.taskId],
               );
               update(jobId, { thread_id: threadId });
-            })();
+            });
             const delivered = await deliver(row(jobId)!, {
               id: `${launchId}:task`,
               text: input.data.task,

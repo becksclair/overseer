@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { createLegReads, withdrawDeletedLegs, withdrawLeg, withdrawPointer } from "./leg-reads.ts";
+import {
+  createLegReads,
+  inOneTransaction,
+  settleLentReads,
+  withdrawDeletedLegs,
+  withdrawLeg,
+  withdrawPointer,
+} from "./leg-reads.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -36,11 +43,19 @@ export type WorkKind = "subagent" | "t3_thread" | "routine_run" | "episode";
 
 const WORK_KIND = (kind: string) => `CASE ${kind} WHEN 'live_fork' THEN 'episode' ELSE ${kind} END`;
 
-/** Whether a task or turn that is kept out of memory contributed to a piece of work. */
-export const isPrivateWork = (sessionId: string, kind: string, refId: string) => `EXISTS (
+/**
+ * Whether a task or turn that is kept out of memory contributed to a piece of work, or something
+ * that another leg has taken back, which an empty source stands for.
+ */
+export const isPrivateWork = (
+  sessionId: string,
+  kind: string,
+  refId: string,
+  among = "1",
+) => `EXISTS (
   SELECT 1 FROM work_sources w
-  WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND (
-    EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
+  WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND ${among} AND (
+    w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
     OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
       WHERE hidden.session_id = w.session_id AND ${EXCLUDED("hidden")}
         AND ${EVENT_TASK("hidden")} = w.source)))`;
@@ -101,6 +116,8 @@ export function createConversationTables(database: Database): void {
       kind TEXT NOT NULL,
       ref_id TEXT NOT NULL,
       source TEXT NOT NULL,
+      -- 1 while it is not known whether the work received the instruction of that task.
+      uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0, 1)),
       PRIMARY KEY (session_id, kind, ref_id, source)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS work_sources_source ON work_sources (session_id, source);
@@ -183,37 +200,45 @@ type Work = { sessionId: string; kind: WorkKind; refId: string };
 
 /**
  * Hides the pointer of a piece of work from the other legs while one of its sources is kept out of
- * memory. The answer is stored with the pointer, because a call reads many of them.
+ * memory. The answer is stored with the pointer, because a call reads many of them. What the others
+ * have read of it goes as well, unless it is uncertain whether the source reached the work.
  */
 export function settleWork(database: Database, { sessionId, kind, refId }: Work): void {
   if (!tableExists(database, "work_sources")) return;
-  const pointers = database
-    .query<{ pointer_id: string; kept_out: number }, [string, string, string]>(`
-      UPDATE context_pointers AS p
-      SET kept_out = ${isPrivatePointer("p.parent_session_id", "p.kind", "p.ref_id")}
-      WHERE p.parent_session_id = ? AND ${WORK_KIND("p.kind")} = ? AND p.ref_id = ?
-      RETURNING pointer_id, kept_out
-    `)
-    .all(sessionId, kind, refId);
-  for (const { pointer_id, kept_out } of pointers)
-    if (kept_out) withdrawPointer(database, pointer_id);
+  inOneTransaction(database, () => {
+    const pointers = database
+      .query<{ pointer_id: string; reached: number }, [string, string, string]>(`
+        UPDATE context_pointers AS p SET kept_out = ${isPrivateWork("?1", "?2", "?3")}
+        WHERE p.parent_session_id = ?1 AND ${WORK_KIND("p.kind")} = ?2 AND p.ref_id = ?3
+        RETURNING pointer_id, ${isPrivateWork("?1", "?2", "?3", "w.uncertain = 0 AND w.source <> ''")} AS reached
+      `)
+      .all(sessionId, kind, refId);
+    for (const { pointer_id, reached } of pointers)
+      if (reached) withdrawPointer(database, pointer_id);
+  });
 }
 
 /**
- * Records that tasks or voice turns contribute to a piece of work, and returns those that were new.
- * Belongs before the work can use them. Does nothing until the main conversation exists: the move
- * then infers what came before.
+ * Records that tasks or voice turns contribute to a piece of work. Belongs before the work can use
+ * them. When it is uncertain whether they reach it, `settleDelivery` has to follow. Does nothing
+ * until the main conversation exists: the move then infers what came before.
  */
-export function linkWork(database: Database, work: Work, sources: Iterable<string>): string[] {
-  if (!tableExists(database, "work_sources")) return [];
+export function linkWork(
+  database: Database,
+  work: Work,
+  sources: Iterable<string>,
+  uncertain = false,
+): void {
+  if (!tableExists(database, "work_sources")) return;
   const link = database.query(`
-    INSERT OR IGNORE INTO work_sources (session_id, kind, ref_id, source) VALUES (?, ?, ?, ?)
+    INSERT INTO work_sources (session_id, kind, ref_id, source, uncertain) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
   `);
-  const added = [...sources].filter(
-    (source) => link.run(work.sessionId, work.kind, work.refId, source).changes > 0,
-  );
-  settleWork(database, work);
-  return added;
+  inOneTransaction(database, () => {
+    for (const source of sources)
+      link.run(work.sessionId, work.kind, work.refId, source, Number(uncertain));
+    settleWork(database, work);
+  });
 }
 
 /** Forgets what a recap was written from. Belongs in the transaction that writes it again. */
@@ -225,16 +250,26 @@ export function unlinkWork(database: Database, { sessionId, kind, refId }: Work)
 }
 
 /**
- * Takes back links that `linkWork` just added, because what the tasks sent certainly never reached
- * the work. When that is not certain, the links stay.
+ * Settles what a coding job was linked to while it was uncertain whether it received an instruction.
+ * One that certainly never arrived leaves nothing behind. One that may have arrived counts.
  */
-export function withdrawLinks(database: Database, work: Work, added: readonly string[]): void {
-  if (added.length === 0) return;
-  const unlink = database.query(
-    "DELETE FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ? AND source = ?",
-  );
-  for (const source of added) unlink.run(work.sessionId, work.kind, work.refId, source);
-  settleWork(database, work);
+export function settleDelivery(
+  database: Database,
+  work: Work & { kind: "t3_thread" },
+  arrived: boolean,
+): void {
+  if (!tableExists(database, "work_sources")) return;
+  inOneTransaction(database, () => {
+    database
+      .query(
+        arrived
+          ? "UPDATE work_sources SET uncertain = 0 WHERE session_id = ? AND kind = ? AND ref_id = ? AND uncertain = 1"
+          : "DELETE FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ? AND uncertain = 1",
+      )
+      .run(work.sessionId, work.kind, work.refId);
+    settleLentReads(database, work, arrived);
+    settleWork(database, work);
+  });
 }
 
 /** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
@@ -285,9 +320,11 @@ export class MainConversation {
   /** For a session that turns out to be the phone line. It does not come back. */
   leave(sessionId: string): void {
     if (!this.id || !this.has(sessionId)) return;
-    this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
-    purgeArchivedTranscripts(this.#database, [sessionId]);
-    withdrawLeg(this.#database, sessionId);
+    inOneTransaction(this.#database, () => {
+      this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
+      purgeArchivedTranscripts(this.#database, [sessionId]);
+      withdrawLeg(this.#database, sessionId);
+    });
   }
 
   has(sessionId: string): boolean {
@@ -339,8 +376,10 @@ export class MainConversation {
   /** The session left memory. Only Reset ends that. */
   withhold(sessionId: string): void {
     if (!this.id) return;
-    this.#withhold(sessionId);
-    withdrawLeg(this.#database, sessionId);
+    inOneTransaction(this.#database, () => {
+      this.#withhold(sessionId);
+      withdrawLeg(this.#database, sessionId);
+    });
   }
 
   /** Deletion of these sessions begins. Nothing ends that. */

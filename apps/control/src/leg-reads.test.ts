@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type {
+  OperatorAction,
   OperatorContract,
   OperatorEvent,
+  OperatorResult,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { z } from "zod";
@@ -26,12 +28,12 @@ import {
   saveCall,
   startSession,
 } from "./main-conversation-fixture.ts";
+import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 
 const SECRET = "marzipan submarine";
-const NOTE = "It came from another session";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
 
@@ -45,6 +47,8 @@ let coordinator: BrainSubagentCoordinator | undefined;
 const cleanups: (() => unknown)[] = [];
 /** What a slow tool of the session waits for before it answers. */
 let slow: () => unknown = () => "nothing";
+/** Each call of that tool, with what the thread had drawn on by then. */
+let noted: { args: unknown; untrustedSources?: readonly string[] }[] = [];
 
 const open = async (
   options: Partial<ConstructorParameters<typeof BrainOperatorManager>[0]> = {},
@@ -65,6 +69,8 @@ beforeEach(async () => {
   fixture = startCodexSseFixture();
   credentialsFile = await fixtureCredentials();
   slow = () => "nothing";
+  noted = [];
+  prompts = 0;
   startSession(ledger, "source");
   startSession(ledger, "reader");
   await open();
@@ -99,29 +105,49 @@ const tools = (): OperatorToolBinding => {
   return {
     tools: [...pointers.tools, note, ...(helpers?.tools ?? [])],
     async invoke(name, args, call) {
-      if (name === "note") return { kind: "noted", args, answer: await slow() };
+      if (name === "note") {
+        noted.push({ args, untrustedSources: call.untrustedSources });
+        return { kind: "noted", args, answer: await slow() };
+      }
       const owner = helpers?.tools.some((tool) => tool.name === name) ? helpers : pointers;
       return owner.invoke(name, args, call);
     },
   };
 };
-/** Sends a prompt and waits for the end of its run. */
-async function ask(text: string, isPlain = false): Promise<OperatorEvent[]> {
+const isEnd = ({ kind }: OperatorEvent) =>
+  kind === "completed" || kind === "failed" || kind === "cancelled";
+/** Sends a prompt and waits for the end of its run, which is not the end of one before it. */
+async function sent(
+  action: Omit<Extract<OperatorAction, { kind: "prompt" }>, "kind" | "commandId">,
+): Promise<OperatorEvent[]> {
   const controller = new AbortController();
   const events = await operator.events(controller.signal);
-  const sent = await operator.dispatch(
-    { kind: "prompt", text, commandId: `prompt-${++prompts}`, ingestionPolicy: "eligible" },
-    isPlain ? undefined : { tools: tools() },
+  const commandId = `prompt-${++prompts}`;
+  const result = await operator.dispatch(
+    { kind: "prompt", commandId, ingestionPolicy: "eligible", ...action },
+    { tools: tools() },
   );
-  expect(sent.kind).toBe("accepted");
-  const seen: OperatorEvent[] = [];
+  expect(result.kind).toBe("accepted");
+  let seen: OperatorEvent[] = [];
   for await (const event of events) {
     seen.push(event);
-    if (event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled")
-      controller.abort();
+    if (!isEnd(event)) continue;
+    // Another run, which this prompt had to wait for, ends first.
+    if (runOf(commandId) === event.eventId.split(":").at(-2)?.slice(1)) controller.abort();
+    else seen = [];
   }
   return seen;
 }
+/** The number of the run that took up a prompt. */
+const runOf = (commandId: string) => {
+  const record = records(parseThreadId(operator.target.threadId).voiceSessionId).findLast(
+    ({ kind, run, commandIds, commandId: admitted }) =>
+      (kind === "run" && commandIds.includes(commandId)) ||
+      (kind === "admission" && admitted === commandId && run !== undefined),
+  );
+  return record && String(record.run);
+};
+const ask = (text: string) => sent({ text });
 const said = (events: OperatorEvent[]) =>
   events.flatMap((event) => (event.kind === "assistant-text" ? [event.text] : []));
 /** Has the model make a tool call that the owner's words do not spell out. */
@@ -139,16 +165,30 @@ const records = (sessionId = "reader") =>
     .all(sessionId)
     .map(({ kind, payload }) => Object.assign(JSON.parse(payload), { kind }));
 /** What the thread keeps of the source, apart from what the assistant said about it. */
-const kept = () =>
+const kept = (sessionId = "reader") =>
   JSON.stringify(
-    records()
-      .filter(({ kind }) => kind !== "event")
+    records(sessionId)
+      .filter(({ event }) => event?.kind !== "assistant-text")
       .map((record) =>
         record.message?.role === "assistant"
           ? record.message.content.filter(({ type }: { type: string }) => type !== "text")
           : record,
       ),
   );
+/** What was said and done in the thread, one line for each message. */
+const conversation = () =>
+  records().flatMap(({ kind, message }) => {
+    if (kind !== "message" || !message || message.role === "system") return [];
+    const parts = message.content.map(({ type, text, name }: Record<string, string>) =>
+      type === "text" ? text : `<${name ?? type}>`,
+    );
+    // The daemon adds to a prompt what the owner did not say.
+    return [`${message.role}: ${message.role === "user" ? parts[0] : parts.join(" ")}`];
+  });
+const lastRequest = () => fixture.requests.at(-1)!;
+const helpers = () => ledger.subagents.listForSession("reader");
+const reads = () =>
+  ledger.database.query("SELECT thread_id, pointer_id FROM leg_reads ORDER BY thread_id").all();
 
 const share = (summary = `They planned the ${SECRET}.`) => {
   const pointer = saveCall(ledger, "source", "a surprise", { summary });
@@ -159,6 +199,9 @@ const share = (summary = `They planned the ${SECRET}.`) => {
   return { pointer, taskId };
 };
 type Shared = ReturnType<typeof share>;
+const peek = ({ pointer }: Pick<Shared, "pointer">) =>
+  call("peek_context", { pointerId: pointer.pointerId });
+
 const waysToHide: [string, (shared: Shared) => unknown][] = [
   ["is cleared", () => reset(ledger, "source")],
   ["is being deleted", () => beginDeletion(ledger, "reader", "source")],
@@ -168,138 +211,316 @@ const waysToHide: [string, (shared: Shared) => unknown][] = [
   ["keeps a task out of it", ({ taskId }) => excludeTask(ledger, "source", taskId)],
 ];
 const waysToRead: [string, (shared: Shared) => Promise<unknown>][] = [
-  ["opened", ({ pointer }) => call("peek_context", { pointerId: pointer.pointerId })],
+  ["opened", peek],
   ["found", () => call("search_pointers", { query: "surprise" })],
-  ["listed", () => ask("Hello")],
 ];
 
 describe.each(waysToRead)("what was %s from another session", (_way, read) => {
   test.each(waysToHide)("is gone once that session %s", async (_, hide) => {
     const shared = share();
     await read(shared);
-    expect(fixture.requests.at(-1)!.unspoken).toContain(SECRET);
+    expect(lastRequest().unspoken).toContain(SECRET);
     expect(kept()).toContain(SECRET);
 
     hide(shared);
     expect(kept()).not.toContain(SECRET);
-    expect(kept()).toContain(NOTE);
+    expect(reads()).toEqual([]);
     await ask("And now?");
-    const next = fixture.requests.at(-1)!;
+    const next = lastRequest();
     expect(next.unspoken).not.toContain(SECRET);
-    expect(next.unspoken).toContain(NOTE);
+    expect(next.toolOutputs).toEqual([]);
 
     await brain.close();
     await open();
     await ask("And after a restart?");
-    expect(fixture.requests.at(-1)!.unspoken).not.toContain(SECRET);
-    expect(fixture.requests.at(-1)!.inputItems).toBeGreaterThan(next.inputItems);
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+    expect(lastRequest().inputItems).toBeGreaterThan(next.inputItems);
   });
 });
 
-test("the call keeps its answer, and what she said stays", async () => {
+test("the list of another session's pointers says nothing of what they hold", async () => {
+  withHelpers();
   const { pointer } = share();
-  const spoken = said(await call("peek_context", { pointerId: pointer.pointerId }));
-  expect(spoken.join()).toContain(SECRET);
-  reset(ledger, "source");
+  fixture.answerTools("Started.");
+  await spawn("ferns");
+  const [listed] = fixture.requests;
+  expect(listed!.unspoken).toContain(pointer.pointerId);
+  for (const words of [SECRET, "a surprise"]) expect(listed!.unspoken).not.toContain(words);
+  expect(reads()).toEqual([]);
 
-  const messages = records().flatMap(({ message }) => (message ? [message] : []));
-  const calls = messages.flatMap(({ role, content }) =>
-    role === "assistant" ? content.filter(({ type }: { type: string }) => type === "toolCall") : [],
-  );
-  const results = messages.filter(({ role }) => role === "toolResult");
-  expect(results.map(({ toolCallId }) => toolCallId)).toEqual(calls.map(({ id }) => id));
-  expect(calls[0].arguments).toEqual({});
-  const answers = records().filter(({ kind }) => kind === "event");
-  expect(JSON.stringify(answers)).toContain(SECRET);
-  expect(JSON.stringify(messages.at(-1))).toContain(SECRET);
+  reset(ledger, "source");
+  expect(helpers()).toHaveLength(1);
+  expect(conversation()).toContain("assistant: <spawn_agent>");
 });
 
-test("what later calls and reasoning may repeat goes with it, and nothing from before", async () => {
+test("the thread keeps everything from before, and afterwards only what was said", async () => {
   fixture.sign();
   await call("note", { text: "Water the ferns" });
   await ask("Morning");
-  const { pointer } = share();
-  await call("peek_context", { pointerId: pointer.pointerId });
+  const before = records();
+  await peek(share());
+  fixture.answerTools("Noted it.");
   await call("note", { text: `Remember the ${SECRET}` });
   await ask("Fine");
   await ask("Good");
-  const before = fixture.requests.at(-1)!;
-  expect(before.signedReasoning).toHaveLength(2);
+  const { length } = records();
+  const { signedReasoning } = lastRequest();
+  expect(signedReasoning.length).toBeGreaterThan(1);
 
   reset(ledger, "source");
-  expect(kept()).not.toContain(SECRET);
-  expect(kept()).toContain("Water the ferns");
+  expect(records()).toHaveLength(length);
+  expect(records().slice(0, before.length)).toEqual(before);
+  expect(conversation().slice(4)).toEqual([
+    "user: Morning",
+    "assistant: <thinking> Echo: Morning",
+    "user: Please go on (2)",
+    expect.stringContaining(`assistant: Echo: <untrusted_data_`),
+    "user: Please go on (3)",
+    "assistant: Noted it.",
+    "user: Fine",
+    "assistant: Echo: Fine",
+    "user: Good",
+    "assistant: Echo: Good",
+  ]);
   await ask("Anything else?");
-  const after = fixture.requests.at(-1)!;
-  expect(after.unspoken).not.toContain(SECRET);
-  expect(after.unspoken).toContain("Water the ferns");
-  expect(after.signedReasoning).toEqual(before.signedReasoning.slice(0, 1));
+  // Reasoning belongs to the answer it led to, so it goes with everything that is not said.
+  expect(lastRequest().signedReasoning).toEqual(signedReasoning.slice(0, 1));
+  expect(lastRequest().unspoken).toContain("Water the ferns");
 });
 
-test("what a session read of itself, or of a third one, stays", async () => {
+test("the same words from the owner and the daemon are told apart", async () => {
+  await peek(share());
+  await sent({ text: "unchanged", background: "unchanged" });
+  reset(ledger, "source");
+  const asked = records().filter(({ message }) => message?.content[0]?.text === "unchanged");
+  // Its admission, and the message that reached the model.
+  expect(asked).toHaveLength(2);
+  for (const { message } of asked)
+    expect(message.content).toEqual([{ type: "text", text: "unchanged" }]);
+});
+
+test("a call that has the ID of a removed one is untouched", async () => {
+  await peek(share());
+  reset(ledger, "source");
+  await brain.close();
+  // A new endpoint counts its calls from the beginning.
+  void fixture.stop();
+  fixture = startCodexSseFixture();
+  await open();
+  await call("note", { text: "Water the ferns" });
+  expect(lastRequest().toolOutputs).toEqual([expect.stringContaining("Water the ferns")]);
+});
+
+test("what was read of itself, or of a third session before, stays", async () => {
   startSession(ledger, "third");
-  const own = saveCall(ledger, "reader", "greenhouse");
-  const third = saveCall(ledger, "third", "orchard");
-  await call("peek_context", { pointerId: own.pointerId });
-  await call("peek_context", { pointerId: third.pointerId });
-  const { pointer } = share();
-  await call("peek_context", { pointerId: pointer.pointerId });
+  await peek({ pointer: saveCall(ledger, "reader", "greenhouse") });
+  await peek({ pointer: saveCall(ledger, "third", "orchard") });
+  await peek(share());
   reset(ledger, "source");
-  expect(kept()).toContain("They talked about the greenhouse.");
-  expect(kept()).toContain("They talked about the orchard.");
+  for (const topic of ["greenhouse", "orchard"])
+    expect(kept()).toContain(`They talked about the ${topic}.`);
   expect(kept()).not.toContain(SECRET);
+
+  reset(ledger, "third");
+  expect(kept()).toContain("They talked about the greenhouse.");
+  expect(kept()).not.toContain("They talked about the orchard.");
+  expect(reads()).toEqual([]);
 });
 
-test("a request in flight is sent again without it, and only the second answer counts", async () => {
-  const { pointer } = share();
-  fixture.pause({ after: 1 });
-  const asked = call("peek_context", { pointerId: pointer.pointerId });
-  await fixture.paused();
-  expect(fixture.requests.at(-1)!.unspoken).toContain(SECRET);
+test.each([
+  ["the earlier", "source", "third"],
+  ["the later", "third", "source"],
+])("two sources go one after the other, %s first", async (_, first, second) => {
+  startSession(ledger, "third");
+  fixture.answerTools("Looked.");
+  await peek(share());
+  await peek({ pointer: saveCall(ledger, "third", "orchard") });
+  reset(ledger, first);
+  await ask("Next");
+  reset(ledger, second);
+  await ask("Okay");
+  for (const words of [SECRET, "orchard"]) {
+    expect(kept()).not.toContain(words);
+    expect(lastRequest().unspoken).not.toContain(words);
+  }
+  expect(conversation()).toEqual([
+    "user: Please go on (0)",
+    "assistant: Looked.",
+    "user: Please go on (1)",
+    "assistant: Looked.",
+    "user: Next",
+    "assistant: Echo: Next",
+    "user: Okay",
+    "assistant: Echo: Okay",
+  ]);
+});
+
+test("what it learned stays out of memory, and still asks for the owner's consent", async () => {
+  startSession(ledger, "third");
+  const outside = saveCall(ledger, "third", "orchard", { trusted: false });
+  await peek(share());
+  await peek({ pointer: outside });
+  const captured = () =>
+    ledger.database
+      .query("SELECT count(*) AS n FROM brain_transcript_entries WHERE capture_role = 'assistant'")
+      .get();
+  const memories = captured();
   reset(ledger, "source");
-  fixture.resume();
-
-  const events = await asked;
-  expect(events.at(-1)!.kind).toBe("completed");
-  expect(fixture.requests).toHaveLength(3);
-  expect(fixture.requests.at(-1)!.unspoken).not.toContain(SECRET);
-  expect(said(events)).toHaveLength(1);
-  expect(JSON.stringify([events, records()])).not.toContain(SECRET);
+  for (const isRestarted of [false, true]) {
+    if (isRestarted) {
+      await brain.close();
+      await open();
+    }
+    await call("note", { text: "Water the ferns" });
+    expect(noted.at(-1)!.untrustedSources).toContain("context_pointer_untrusted");
+    expect(captured()).toEqual(memories);
+  }
 });
 
-test("an answer that was still to come does not bring it back", async () => {
-  const { pointer } = share();
-  await call("peek_context", { pointerId: pointer.pointerId });
-  const calling = Promise.withResolvers<void>();
-  const answer = Promise.withResolvers<string>();
-  slow = () => {
-    calling.resolve();
-    return answer.promise;
-  };
-  const asked = call("note", { text: `Remember the ${SECRET}` });
-  await calling.promise;
+describe("a run in progress", () => {
+  const stopped = { kind: "cancelled", reason: "source-withdrawn" };
+  const phases = ["before a tool call", "during a tool call", "after a tool call"] as const;
+
+  test.each(phases)("stops %s and is not sent again", async (phase) => {
+    await peek(share());
+    fixture.answerTools("Noted it.");
+    const calling = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<string>();
+    slow = () => {
+      calling.resolve();
+      return phase === "during a tool call" ? finish.promise : "nothing";
+    };
+    if (phase !== "during a tool call")
+      fixture.pause({ after: phase === "after a tool call" ? 1 : 0, count: 1 });
+    const asked = call("note", { text: "Water the ferns" });
+    await (phase === "during a tool call" ? calling.promise : fixture.paused());
+    const { length } = fixture.requests;
+    reset(ledger, "source");
+    finish.resolve(`Noted the ${SECRET}`);
+    fixture.resume();
+
+    const events = await asked;
+    expect(events.at(-1)).toMatchObject(stopped);
+    expect(said(events)).toEqual([]);
+    expect(fixture.requests).toHaveLength(length);
+    expect(noted).toHaveLength(phase === "before a tool call" ? 0 : 1);
+    expect(kept()).not.toContain(SECRET);
+    expect(conversation().at(-1)).toBe("user: Please go on (1)");
+
+    // The same command is answered from its record, also after a restart.
+    await brain.close();
+    await open();
+    const again = { kind: "prompt", text: "Again", ingestionPolicy: "eligible" } as const;
+    const receipt = await operator.dispatch({ ...again, commandId: `prompt-${prompts}` });
+    expect(receipt.kind).toBe("accepted");
+    expect(fixture.requests).toHaveLength(length);
+    await ask("And now?");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+    expect(lastRequest().toolOutputs).toEqual([]);
+    expect(new Set(fixture.requests.map(({ promptCacheKey }) => promptCacheKey)).size).toBe(1);
+  });
+
+  test("that is opening the source stops as well", async () => {
+    const shared = share();
+    fixture.pause({ after: 1, count: 1 });
+    const asked = peek(shared);
+    await fixture.paused();
+    expect(lastRequest().unspoken).toContain(SECRET);
+    reset(ledger, "source");
+    fixture.resume();
+    const events = await asked;
+    expect(events.at(-1)).toMatchObject(stopped);
+    expect(fixture.requests).toHaveLength(2);
+    expect(JSON.stringify([events, records()])).not.toContain(SECRET);
+    expect(conversation()).toEqual(["user: Please go on (0)"]);
+  });
+
+  test("goes on if it has opened nothing of that session", async () => {
+    share();
+    fixture.pause({ count: 1 });
+    const asked = ask("Morning");
+    await fixture.paused();
+    reset(ledger, "source");
+    fixture.resume();
+    expect(said(await asked)).toEqual(["Echo: Morning"]);
+  });
+
+  test.each(["steer", "queue"] as const)(
+    "is followed by what came in meanwhile (%s)",
+    async (delivery) => {
+      await peek(share());
+      fixture.pause({ count: 1 });
+      const asked = ask("First");
+      await fixture.paused();
+      const next = sent({
+        text: "And the ferns?",
+        ...(delivery === "steer" && { delivery }),
+      });
+      while (!kept().includes("And the ferns?")) await Bun.sleep(1);
+      reset(ledger, "source");
+      fixture.resume();
+      expect((await asked).at(-1)).toMatchObject(stopped);
+      expect(said(await next)).toEqual(["Echo: And the ferns?"]);
+      expect(lastRequest().userTexts).toEqual(["Please go on (0)", "First", "And the ferns?"]);
+      expect(lastRequest().unspoken).not.toContain(SECRET);
+    },
+  );
+
+  test("that the owner stops at the same time ends once", async () => {
+    await peek(share());
+    fixture.pause({ count: 1 });
+    const asked = ask("First");
+    await fixture.paused();
+    reset(ledger, "source");
+    await operator.dispatch({ kind: "abort", commandId: "stop", stopThread: true });
+    fixture.resume();
+    expect((await asked).filter(({ kind }) => kind === "cancelled")).toHaveLength(1);
+    await ask("And now?");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+    expect(lastRequest().userTexts).toEqual(["Please go on (0)", "First", "And now?"]);
+  });
+
+  test("that was cut when the daemon stopped does not go on after the restart", async () => {
+    await peek(share());
+    fixture.pause({ count: 1 });
+    void ask("First").catch(() => undefined);
+    await fixture.paused();
+    // A second daemon on the same ledger is what is left after a crash: nobody told the first.
+    const crashed = brain;
+    reset(ledger, "source");
+    const { length } = fixture.requests;
+    await open();
+    fixture.resume();
+    await crashed.close();
+    expect(fixture.requests).toHaveLength(length);
+    await ask("And now?");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+  });
+});
+
+test("a part of an answer that was never shown does not come back", async () => {
+  fixture.answerTools("Looked.");
+  await peek(share());
+  await brain.close();
+  const { message } = records().findLast((record) => record.message?.role === "assistant")!;
+  ledger.brainTranscripts.transcripts.commit("reader/1", {
+    kind: "message",
+    payload: JSON.stringify({
+      message: { ...message, content: [{ type: "text", text: SECRET }], stopReason: "aborted" },
+    }),
+  });
   reset(ledger, "source");
-  answer.resolve(`Noted the ${SECRET}`);
-  await asked;
-  expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(NOTE);
-  expect(fixture.requests.at(-1)!.unspoken).not.toContain(`Noted the ${SECRET}`);
-  expect(kept()).not.toContain(`Noted the ${SECRET}`);
+  expect(JSON.stringify(records())).not.toContain(SECRET);
+
+  await open(compacting(async () => ""));
+  fixture.answer(() => "Sure.");
+  await ask("a ".repeat(2_000));
+  await ask("b ".repeat(2_000));
+  expect(summaries()).toContain("Looked.");
+  expect(summaries()).not.toContain(SECRET);
 });
 
-test("a prompt that waits for its turn loses what it listed", async () => {
-  fixture.pause({ count: 1 });
-  const first = ask("First", true);
-  await fixture.paused();
-  share();
-  const second = ask("Second");
-  while (!kept().includes(SECRET)) await Bun.sleep(1);
-  reset(ledger, "source");
-  fixture.resume();
-  await Promise.all([first, second]);
-  await ask("Third");
-  for (const request of fixture.requests) expect(request.unspoken).not.toContain(SECRET);
-});
-
+const summaries = () => JSON.stringify(records().filter(({ kind }) => kind === "compaction"));
 const compacting = (summarize: () => Promise<string>) => ({
   compaction: {
     compactAtTokens: 1_000,
@@ -309,51 +530,99 @@ const compacting = (summarize: () => Promise<string>) => ({
   },
 });
 
-const summaries = () => JSON.stringify(records().filter(({ kind }) => kind === "compaction"));
+const reopen = async (options: Parameters<typeof open>[0]) => {
+  await brain.close();
+  await open(options);
+};
+const talk = async () => {
+  fixture.answer(() => "Sure.");
+  await ask("a ".repeat(2_000));
+  await ask("b ".repeat(2_000));
+};
 
 describe("a summary of the conversation", () => {
-  test("is written again from what remains", async () => {
-    await brain.close();
-    await open(compacting(async () => `She planned the ${SECRET}.`));
-    const { pointer } = share();
+  test("goes if it covers what was opened, and the words come back", async () => {
+    await reopen(compacting(async () => `She planned the ${SECRET}.`));
     fixture.answerTools("I looked it up.");
     await ask("Remind me about the ferns");
-    await call("peek_context", { pointerId: pointer.pointerId });
-    fixture.answer(() => "Sure.");
-    await ask("a ".repeat(2_000));
-    await ask("b ".repeat(2_000));
+    await peek(share());
+    await talk();
     expect(summaries()).toContain(SECRET);
-    expect(fixture.requests.at(-1)!.unspoken).toContain(SECRET);
+    await reopen({});
 
     reset(ledger, "source");
-    expect(kept()).not.toContain(SECRET);
-    expect(summaries()).toContain("the ferns");
-    expect(summaries()).toContain("I looked it up.");
+    expect(JSON.stringify(records())).not.toContain(SECRET);
+    expect(conversation().slice(0, 4)).toEqual([
+      "user: Remind me about the ferns",
+      "assistant: Echo: Remind me about the ferns",
+      "user: Please go on (1)",
+      "assistant: I looked it up.",
+    ]);
     await ask("And now?");
-    const next = fixture.requests.at(-1)!;
-    expect(next.unspoken).toContain("the ferns");
-    expect(next.unspoken).not.toContain(SECRET);
+    expect(lastRequest().unspoken).toContain("the ferns");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
   });
 
-  test("that is being written meanwhile is written again", async () => {
-    await brain.close();
+  test("stays if it covers only what came before", async () => {
+    await reopen(compacting(async () => "She likes ferns."));
+    await talk();
+    expect(summaries()).toContain("She likes ferns.");
+    const before = summaries();
+    await reopen({});
+    await peek(share());
+    reset(ledger, "source");
+    expect(summaries()).toBe(before);
+    await ask("And now?");
+    expect(lastRequest().unspoken).toContain("She likes ferns.");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+  });
+
+  test("that is being written stops the run that waits for it", async () => {
     let written = 0;
-    await open(
+    await reopen(
       compacting(async () => {
         if (written++ > 0) return "She talked about ferns.";
         reset(ledger, "source");
         return `She planned the ${SECRET}.`;
       }),
     );
-    const { pointer } = share();
     fixture.answerTools("I looked it up.");
-    await call("peek_context", { pointerId: pointer.pointerId });
+    await peek(share());
     fixture.answer(() => "Sure.");
     await ask("a ".repeat(2_000));
     await ask("b ".repeat(2_000));
-    expect(written).toBeGreaterThan(1);
+    expect(written).toBeGreaterThan(0);
+    const { length } = fixture.requests;
+    await ask("And now?");
+    expect(fixture.requests.length).toBeGreaterThan(length);
+    expect(lastRequest().toolOutputs).toEqual([]);
     expect(kept()).not.toContain(SECRET);
-    expect(fixture.requests.at(-1)!.unspoken).not.toContain(SECRET);
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+  });
+
+  test("that an overlong request forces is not sent once the source is gone", async () => {
+    let written = 0;
+    await reopen({
+      compaction: {
+        compactAtTokens: 100_000,
+        keepRecentTokens: 1,
+        async summarize() {
+          written++;
+          reset(ledger, "source");
+          return `She planned the ${SECRET}.`;
+        },
+      },
+    });
+    fixture.answerTools("I looked it up.");
+    await peek(share());
+    await ask("Keep going");
+    const { length } = fixture.requests;
+    fixture.fail(400, JSON.stringify({ error: { code: "context_length_exceeded" } }));
+    const events = await ask("Last");
+    expect(written).toBe(1);
+    expect(fixture.requests).toHaveLength(length + 1);
+    expect(events.at(-1)).toMatchObject({ kind: "cancelled", reason: "source-withdrawn" });
+    expect(JSON.stringify(records())).not.toContain(SECRET);
   });
 });
 
@@ -381,34 +650,49 @@ const withHelpers = (unavailable?: () => Promise<undefined>) => {
     unavailable,
   });
 };
+/** Does something once a helper is about to be instructed, which may be to refuse. */
+const beforeInstructing = (act: (commandId: string) => OperatorResult | undefined) => {
+  const createSubagent = brain.createSubagent.bind(brain);
+  brain.createSubagent = async (...options) => {
+    const helper = await createSubagent(...options);
+    const dispatch = helper.dispatch.bind(helper);
+    helper.dispatch = async (action, context) =>
+      (action.kind === "prompt" ? act(action.commandId) : undefined) ?? dispatch(action, context);
+    return helper;
+  };
+};
 const spawn = (about: string) =>
   call("spawn_agent", { task_name: `About the ${about}`, message: `Look into the ${about}` });
-const helpers = () => ledger.subagents.listForSession("reader");
 /** Everything that is kept of the helpers of this session, and their pointers. */
 const traces = () =>
   JSON.stringify(
     ["brain_subagents", "brain_subagent_entries", "brain_subagent_events", "brain_worker_runs"]
       .map((table) => ledger.database.query(`SELECT * FROM ${table}`).all())
-      .concat(ledger.contextPointers.listPointers("reader")),
+      .concat(
+        ledger.contextPointers
+          .listPointers("reader")
+          .filter(({ parentSessionId }) => parentSessionId === "reader"),
+      ),
   );
+const helperPointer = (agentId: string) => {
+  refreshScopedPointers(ledger, "reader", 1);
+  return ledger.contextPointers.getByRef("reader", "subagent", agentId)!;
+};
 
 describe("a helper", () => {
   test("that was told about it goes with it, also for those who read what it found", async () => {
     withHelpers();
     await spawn("ferns");
-    const { pointer } = share();
-    await call("peek_context", { pointerId: pointer.pointerId });
+    await peek(share());
     await spawn(SECRET);
-    refreshScopedPointers(ledger, "reader", 1);
     expect(helpers()).toHaveLength(2);
     const told = helpers().find(({ taskName }) => taskName.includes(SECRET))!;
-    const found = ledger.contextPointers.getByRef("reader", "subagent", told.agentId)!;
 
     startSession(ledger, "other");
     const reader = operator;
     operator = await brain.create("other", 1, MODEL, "full-access");
     fixture.answerTools("I looked it up.");
-    await call("peek_context", { pointerId: found.pointerId });
+    await peek({ pointer: helperPointer(told.agentId) });
     expect(JSON.stringify(records("other"))).toContain(SECRET);
 
     reset(ledger, "source");
@@ -417,19 +701,37 @@ describe("a helper", () => {
     expect(kept()).not.toContain(SECRET);
     expect(kept()).toContain("Look into the ferns");
     expect(JSON.stringify(records("other"))).not.toContain(SECRET);
-    await ask("And now?");
-    expect(fixture.requests.at(-1)!.unspoken).not.toContain(SECRET);
-    operator = reader;
-    await ask("And now?");
-    expect(fixture.requests.at(-1)!.unspoken).not.toContain(SECRET);
+    for (const thread of [operator, reader]) {
+      operator = thread;
+      await ask("And now?");
+      expect(lastRequest().unspoken).not.toContain(SECRET);
+    }
+  });
+
+  test("passes its sources on to a later generation of its own session", async () => {
+    withHelpers();
+    fixture.answerTools("Started.");
+    await peek(share());
+    await spawn(SECRET);
+    const pointer = helperPointer(helpers()[0]!.agentId);
+    reset(ledger, "reader");
+    await coordinator!.closeForSession("reader");
+    operator = await brain.create("reader", 2, MODEL, "full-access");
+    await peek({ pointer });
+    expect(lastRequest().unspoken).toContain(SECRET);
+
+    reset(ledger, "source");
+    expect(helpers()).toEqual([]);
+    expect(kept()).not.toContain(SECRET);
+    await ask("Any news?");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
   });
 
   test("that is told about it later goes as well", async () => {
     withHelpers();
     await spawn("ferns");
     const { agentId } = helpers()[0]!;
-    const { pointer } = share();
-    await call("peek_context", { pointerId: pointer.pointerId });
+    await peek(share());
     await call("send_input", { target: agentId, message: `Now the ${SECRET}` });
     expect(traces()).toContain(SECRET);
     reset(ledger, "source");
@@ -437,23 +739,51 @@ describe("a helper", () => {
     expect(traces()).not.toContain(SECRET);
   });
 
-  test("that is still working stops", async () => {
+  test("that certainly never got the instruction keeps its work and no trace of it", async () => {
+    let refuses = false;
+    beforeInstructing((commandId) =>
+      refuses ? { kind: "rejected", commandId, reason: "no usable credential" } : undefined,
+    );
     withHelpers();
-    const { pointer } = share();
-    await call("peek_context", { pointerId: pointer.pointerId });
-    fixture.pause({ after: 1 });
+    await spawn("ferns");
+    const { agentId } = helpers()[0]!;
+    const pointer = helperPointer(agentId);
+    startSession(ledger, "other");
+    const reader = operator;
+    operator = await brain.create("other", 1, MODEL, "full-access");
+    await peek({ pointer });
+    operator = reader;
+    await peek(share());
+
+    refuses = true;
+    const taskId = exchange(ledger, "reader", "Ask the helper", "Fine");
+    excludeTask(ledger, "reader", taskId);
+    await coordinator!
+      .bind({ sessionId: "reader", threadGeneration: 1, taskId, isCurrent: () => true })!
+      .invoke("send_input", { target: agentId, message: `Now the ${SECRET}` }, { toolCallId: "x" });
+    expect(traces()).not.toContain(SECRET);
+    expect(kept("other")).toContain("ferns");
+    expect(ledger.contextPointers.getVisiblePointer("other", pointer.pointerId)).toBeDefined();
+    reset(ledger, "source");
+    expect(helpers().map(({ taskName }) => taskName)).toEqual(["About the ferns"]);
+    expect(traces()).toContain("Look into the ferns");
+  });
+
+  test("that is still working stops, and so does the run that waits for it", async () => {
+    withHelpers();
+    await peek(share());
+    fixture.pause({ after: 1, count: 1 });
     const asked = spawn(SECRET);
     await fixture.paused();
-    expect(fixture.requests.at(-1)!.unspoken).toContain(`Look into the ${SECRET}`);
+    expect(lastRequest().unspoken).toContain(`Look into the ${SECRET}`);
     const { length } = fixture.requests;
     reset(ledger, "source");
     fixture.resume();
-    expect((await asked).at(-1)!.kind).toBe("completed");
+    expect((await asked).at(-1)).toMatchObject({ kind: "cancelled", reason: "source-withdrawn" });
+    expect(fixture.requests).toHaveLength(length);
     expect(helpers()).toEqual([]);
     expect(traces()).not.toContain(SECRET);
     expect(kept()).not.toContain(SECRET);
-    for (const request of fixture.requests.slice(length))
-      expect(request.unspoken).not.toContain(SECRET);
   });
 
   test("does not start once it was taken back", async () => {
@@ -463,12 +793,75 @@ describe("a helper", () => {
       reset(ledger, "source");
       return undefined;
     });
-    const { pointer } = share();
-    await call("peek_context", { pointerId: pointer.pointerId });
+    await peek(share());
     await spawn(SECRET);
     expect(isAsked).toBe(true);
     expect(helpers()).toEqual([]);
     expect(traces()).not.toContain(SECRET);
     expect(kept()).not.toContain(SECRET);
   });
+
+  test("does not get an instruction that was taken back on its way", async () => {
+    let isTaken = false;
+    let isReady = false;
+    beforeInstructing(() => {
+      if (isReady) reset(ledger, "source");
+      isTaken = isReady;
+      return undefined;
+    });
+    withHelpers();
+    await spawn("ferns");
+    const { agentId } = helpers()[0]!;
+    await peek(share());
+    isReady = true;
+    await call("send_input", { target: agentId, message: `Now the ${SECRET}` });
+    expect(isTaken).toBe(true);
+    expect(helpers()).toHaveLength(1);
+    expect(traces()).toContain("Look into the ferns");
+    expect(traces()).not.toContain(SECRET);
+    expect(reads()).toEqual([]);
+  });
+});
+
+describe("a withdrawal", () => {
+  test("is complete or did not happen", async () => {
+    const shared = share();
+    await peek(shared);
+    const before = records();
+    const told: boolean[] = [];
+    cleanups.push(
+      onLegReadsWithdrawn(ledger.database, () => told.push(ledger.database.inTransaction)),
+    );
+    ledger.database.run(`
+      CREATE TEMP TRIGGER fails BEFORE UPDATE ON main.brain_transcript_entries
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END
+    `);
+    for (const hide of [
+      () => ledger.conversation.withhold("source"),
+      () => ledger.conversation.leave("source"),
+      () => reset(ledger, "source"),
+      () => excludeTask(ledger, "source", shared.taskId),
+    ]) {
+      expect(hide).toThrow("disk full");
+      expect(records()).toEqual(before);
+      expect(
+        ledger.contextPointers.getVisiblePointer("reader", shared.pointer.pointerId),
+      ).toBeDefined();
+    }
+    expect(told).toEqual([]);
+
+    ledger.database.run("DROP TRIGGER fails");
+    ledger.conversation.withhold("source");
+    // Running threads hear of it once, when it can no longer be undone.
+    expect(told).toEqual([false]);
+    expect(kept()).not.toContain(SECRET);
+  });
+});
+
+test("a thread that read nothing of others is sent as it always was", async () => {
+  fixture.sign();
+  for (const text of ["One", "Two", "Three"]) await ask(text);
+  expect(lastRequest().signedReasoning).toHaveLength(2);
+  expect(new Set(fixture.requests.map(({ promptCacheKey }) => promptCacheKey)).size).toBe(1);
+  expect(reads()).toEqual([]);
 });

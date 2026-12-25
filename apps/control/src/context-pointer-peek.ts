@@ -1602,7 +1602,7 @@ export function createContextPointerToolBinding(
       },
     ],
 
-    async invoke(name, rawArgs, call): Promise<unknown> {
+    async invoke(name, rawArgs): Promise<unknown> {
       if (isExternalPhone) {
         return {
           kind: "denied",
@@ -1706,7 +1706,7 @@ export function createContextPointerToolBinding(
           }
         }
 
-        options.store.recordRead(options.currentSessionId, call.toolCallId, [pointer]);
+        options.store.recordRead(options.currentSessionId, [pointer]);
         const touched = options.store.touchPointer(pointer.pointerId, nowMs) ?? pointer;
 
         // Secrets go first, so that no cut can leave half of one, and the length is the final one.
@@ -1869,7 +1869,7 @@ export function createContextPointerToolBinding(
           });
         }
 
-        options.store.recordRead(options.currentSessionId, call.toolCallId, read);
+        options.store.recordRead(options.currentSessionId, read);
         if (hasUntrusted) {
           return {
             kind: "untrusted",

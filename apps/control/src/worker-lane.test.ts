@@ -15,7 +15,14 @@ import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
-import { append, excludeTask, startSession } from "./main-conversation-fixture.ts";
+import { onLegReadsWithdrawn, recordLegReads } from "./leg-reads.ts";
+import {
+  append,
+  excludeTask,
+  reset as clearSession,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
@@ -1473,4 +1480,108 @@ test("only a task that may have reached a coding thread is linked to it", async 
   expect(unclear).toMatchObject({ status: "unconfirmed" });
   excludeTask(ledger, "voice-1", "unclear");
   expect(states()).toEqual([]);
+});
+
+/** A coding job whose thread another session has opened, and which gets one more instruction. */
+async function readJob(local: ReturnType<typeof fixture>) {
+  const { ledger } = local;
+  startSession(ledger, "friday");
+  startSession(ledger, "source");
+  const lane = await local.lane();
+  const during = (taskId: string) => {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+    return lane.bind({ ...local.scope(), taskId }, () => true)!;
+  };
+  const { jobId } = (await during("first").invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  const withdrawn: string[] = [];
+  onLegReadsWithdrawn(ledger.database, ({ threadId }) => void withdrawn.push(threadId));
+  const shown = () => ledger.contextPointers.listPointers("friday", { kinds: ["t3_thread"] });
+  const read = (sessionId: string, pointers: ReturnType<typeof shown>) =>
+    recordLegReads(ledger.database, { sessionId, threadId: `${sessionId}/1` }, pointers);
+  const open = () => read("friday", shown());
+  open();
+
+  return {
+    lane,
+    open,
+    /** The threads that lost what they had read. */
+    withdrawn,
+    isShown: () => shown().length === 1,
+    steer: (taskId: string) =>
+      during(taskId).invoke("coding_steer", { jobId, message: "Go on" }, call(taskId)),
+    stop: () => during("stop").invoke("coding_cancel", { jobId }, call("stop")),
+    /** The session of the job reads something that another session can take back. */
+    readSource: () => read("voice-1", [saveCall(ledger, "source", "a surprise")]),
+    traces: () =>
+      ledger.database
+        .query(`
+          SELECT source AS name FROM work_sources WHERE source <> 'first'
+          UNION ALL SELECT source_session_id FROM leg_reads WHERE thread_id LIKE 't3_thread:%'
+        `)
+        .all(),
+  };
+}
+
+test("an instruction that a coding thread refuses changes nothing that others read of it", async () => {
+  using local = fixture();
+  const job = await readJob(local);
+  job.readSource();
+  local.fail.send = "definite";
+  // While it is on its way the thread may already know what the task is about.
+  local.during.send = () => {
+    excludeTask(local.ledger, "voice-1", "private");
+    expect(job.isShown()).toBe(false);
+    expect(job.withdrawn).toEqual([]);
+  };
+  await job.steer("private");
+  expect(job.isShown()).toBe(true);
+  expect(job.withdrawn).toEqual([]);
+  expect(job.traces()).toEqual([]);
+
+  clearSession(local.ledger, "source");
+  expect(job.isShown()).toBe(true);
+  expect(job.withdrawn).toEqual(["voice-1/1"]);
+});
+
+test("an instruction that may have arrived takes nothing back until that is known", async () => {
+  for (const settled of ["arrived", "refused", "never known"] as const) {
+    using local = fixture();
+    const job = await readJob(local);
+    local.fail.send = "ambiguous";
+    await job.steer("private");
+    excludeTask(local.ledger, "voice-1", "private");
+    expect(job.isShown()).toBe(false);
+    expect(job.withdrawn).toEqual([]);
+
+    if (settled === "never known") {
+      delete local.fail.send;
+      await job.stop();
+    } else {
+      if (settled === "refused") local.fail.send = "definite";
+      else delete local.fail.send;
+      job.lane[Symbol.dispose]();
+      await local.lane();
+    }
+    expect([settled, job.isShown()]).toEqual([settled, settled === "refused"]);
+    expect([settled, job.withdrawn]).toEqual([settled, settled === "refused" ? [] : ["friday/1"]]);
+  }
+});
+
+test("a coding thread that was told something of another session is withheld once that is gone", async () => {
+  using local = fixture();
+  const job = await readJob(local);
+  job.readSource();
+  await job.steer("second");
+  expect(job.isShown()).toBe(true);
+  // What it says from now on can repeat the source, for whoever opens it.
+  job.open();
+  clearSession(local.ledger, "source");
+  expect(job.isShown()).toBe(false);
+  expect(job.withdrawn.toSorted()).toEqual(["friday/1", "t3_thread:worker-thread", "voice-1/1"]);
+  refreshScopedPointers(local.ledger, "voice-1", 1);
+  expect(job.isShown()).toBe(false);
 });

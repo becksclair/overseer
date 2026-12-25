@@ -6,7 +6,7 @@ import {
   type UpsertContextPointerInput,
 } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
-import { recordLegReads } from "./leg-reads.ts";
+import { inOneTransaction } from "./leg-reads.ts";
 import { linkWork, type WorkKind } from "./main-conversation.ts";
 
 const agentStates = {
@@ -171,16 +171,14 @@ export function refreshOpenPointers(ledger: Ledger) {
   const legs = ledger.database.query<{ session_id: string }, []>(LAGGING_LEGS).all();
   if (legs.length === 0) return;
   // The first start after an update can find thousands of them. One commit writes them all.
-  ledger.database
-    .transaction(() => {
-      for (const { session_id: sessionId } of legs)
-        refreshScopedPointers(
-          ledger,
-          sessionId,
-          ledger.operatorGeneration(sessionId)!.threadGeneration,
-        );
-    })
-    .immediate();
+  inOneTransaction(ledger.database, () => {
+    for (const { session_id: sessionId } of legs)
+      refreshScopedPointers(
+        ledger,
+        sessionId,
+        ledger.operatorGeneration(sessionId)!.threadGeneration,
+      );
+  });
 }
 
 /** A fresh tracker per open operator: never reuse a snapshot after a rebind or a failed write. */
@@ -192,7 +190,7 @@ export function brainPointerIndex(
   const tracker = new PointerDeltaTracker();
   return {
     reset: () => tracker.reset(threadId),
-    consume(commandId: string) {
+    consume() {
       const { voiceSessionId: id, threadGeneration } = parseThreadId(threadId);
       if (!allowed(id) || ledger.operatorGeneration(id)?.threadGeneration !== threadGeneration) {
         tracker.reset(threadId);
@@ -200,20 +198,13 @@ export function brainPointerIndex(
       }
       refreshScopedPointers(ledger, id, threadGeneration);
       // Raw untrusted text belongs only in an explicit nonce-fenced, capture-excluding peek.
-      const pointers = ledger.contextPointers.listPointers(id);
-      const cue = tracker.consumePointerDeltaCue(
+      return tracker.consumePointerDeltaCue(
         threadId,
-        pointers.map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
+        ledger.contextPointers
+          .listPointers(id)
+          .map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
         { viewerSessionId: id },
       );
-      if (cue)
-        recordLegReads(
-          ledger.database,
-          { sessionId: id, threadId, part: commandId },
-          "listed",
-          pointers.filter((p) => p.trust === "owner_memory" && cue.includes(p.pointerId)),
-        );
-      return cue;
     },
   };
 }

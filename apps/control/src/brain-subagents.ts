@@ -19,6 +19,7 @@ import type {
   BrainSubagentTranscriptTurn,
   BrainSubagentType,
 } from "./brain-subagent-store.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
@@ -383,6 +384,8 @@ type LiveSubagent = {
   awaitingApproval: number;
   activeRun?: Promise<void>;
   activeAbort?: AbortController;
+  /** Whether an instruction that has not reached it yet may still do so. */
+  isDeliverable?: boolean;
   /** Its results go through `report_result`. */
   files: boolean;
   turnLock: Promise<void>;
@@ -574,16 +577,21 @@ export class BrainSubagentCoordinator {
       options.brainSpeed,
     );
     this.#unsubscribe = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
-      // The transaction that removed it is still open.
-      queueMicrotask(() => this.#forgetWithdrawn(withdrawn)),
+      this.#forgetWithdrawn(withdrawn),
     );
   }
 
   /** Stops a worker that was removed, because the session that it was told about took that back. */
   #forgetWithdrawn({ sessionId, threadId, helper }: WithdrawnRead) {
     if (this.#closed) return;
-    this.forgetTold(threadId);
-    if (helper === undefined) return;
+    if (helper === undefined) {
+      this.forgetTold(threadId);
+      // An instruction from this thread that is still on its way may repeat it.
+      for (const live of this.#live.values())
+        if (brainThreadId(live.voiceSessionId, live.threadGeneration) === threadId)
+          live.isDeliverable = false;
+      return;
+    }
     const live = this.#live.get(helper);
     if (live) void this.#closeLive(live).catch(() => undefined);
     this.#notifyChanged(sessionId);
@@ -1179,9 +1187,6 @@ export class BrainSubagentCoordinator {
         if (this.#closed || call.signal?.aborted || !isCurrent()) {
           return REQUEST_OVER;
         }
-        /** The instructions in this call may repeat something that was withdrawn since. */
-        const isWithdrawn = () =>
-          this.#options.store.isWithdrawn(sessionId, threadGeneration, call.toolCallId);
         if (ephemeralReplay && mutatingSubagentToolNames.has(name)) {
           return {
             kind: "denied",
@@ -1322,7 +1327,6 @@ export class BrainSubagentCoordinator {
             call.signal,
             sessionContext,
             params.taskId,
-            isWithdrawn,
             call.ownerAdded,
           );
         }
@@ -1347,7 +1351,6 @@ export class BrainSubagentCoordinator {
             call.signal,
             sessionContext,
             params.taskId,
-            isWithdrawn,
             call.ownerAdded,
           );
         }
@@ -1388,7 +1391,6 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
-    isWithdrawn: () => boolean,
     ownerAdded?: () => boolean,
   ) {
     const activeCount = [...this.#live.values()].filter(
@@ -1448,7 +1450,6 @@ export class BrainSubagentCoordinator {
     );
     const isSpawnInvalidated = () =>
       this.#closed ||
-      isWithdrawn() ||
       parentSignal?.aborted === true ||
       (this.#sessionCloseEpoch.get(sessionId) ?? 0) !== sessionEpoch ||
       (requestedPlugins.length > 0 && this.#allPluginsCloseEpoch !== allPluginsEpoch) ||
@@ -1527,6 +1528,8 @@ export class BrainSubagentCoordinator {
         if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
       }
 
+      if (isSpawnInvalidated())
+        return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       this.#options.store.create({
         agentId,
@@ -1692,7 +1695,6 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
-    isWithdrawn: () => boolean,
     ownerAdded?: () => boolean,
   ) {
     const known = this.#options.store.get(input.target);
@@ -1785,24 +1787,23 @@ export class BrainSubagentCoordinator {
         };
       }
 
-      if (isWithdrawn())
-        return { kind: "denied" as const, reason: "Not delivered. The request was withdrawn." };
-
       live.currentAuthorize = authorizePluginCall;
-      this.#options.store.lend(live);
-      this.#options.store.appendEvent(live.agentId, sessionId, "input", {
-        interrupt: input.interrupt === true,
-        messagePreview: sanitizeText(input.message.slice(0, 240)),
-      });
-
       const project = this.results.project(live.agentId);
-      runPromise = this.#startTurn(live, input.message, {
-        ...(project &&
-          input.source_revision && { source: { project, revision: input.source_revision } }),
-        profile: last?.profile ?? undefined,
-        requestedTier: last?.requestedTier ?? undefined,
-        taskId,
-      });
+      runPromise = this.#startTurn(
+        live,
+        input.message,
+        {
+          ...(project &&
+            input.source_revision && { source: { project, revision: input.source_revision } }),
+          profile: last?.profile ?? undefined,
+          requestedTier: last?.requestedTier ?? undefined,
+          taskId,
+        },
+        {
+          interrupt: input.interrupt === true,
+          messagePreview: sanitizeText(input.message.slice(0, 240)),
+        },
+      );
     } finally {
       release.resolve();
     }
@@ -2127,10 +2128,12 @@ export class BrainSubagentCoordinator {
     live: LiveSubagent,
     request: string,
     details: Parameters<WorkerResultStore["begin"]>[1] = {},
+    input?: { interrupt: boolean; messagePreview: string },
   ): Promise<void> {
     const { source } = details;
     const abort = new AbortController();
     live.activeAbort = abort;
+    live.isDeliverable = true;
     const message =
       live.files && source
         ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
@@ -2156,24 +2159,32 @@ export class BrainSubagentCoordinator {
         const events = await live.operator.events(abort.signal);
         iterator = events[Symbol.asyncIterator]();
         const initialSkillOverride = live.pluginRuntime?.consumeInitSkillOverride();
-        const withdraw = details.taskId && this.#options.store.contribute(live, details.taskId);
-        const dispatch = await live.operator.dispatch(
-          {
-            kind: "prompt",
-            text: message,
-            commandId,
-            ingestionPolicy: "exclude",
+        const dispatch = await this.#options.store.admitting(
+          live.agentId,
+          () => {
+            if (!live.isDeliverable) throw new Error("The instruction was withdrawn");
+            this.#options.store.contribute(live, details.taskId);
+            if (input)
+              this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "input", input);
           },
-          tools
-            ? {
-                tools,
-                ...(initialSkillOverride && { skillOverride: initialSkillOverride }),
-              }
-            : undefined,
+          () =>
+            live.operator.dispatch(
+              {
+                kind: "prompt",
+                text: message,
+                commandId,
+                ingestionPolicy: "exclude",
+              },
+              tools
+                ? {
+                    tools,
+                    ...(initialSkillOverride && { skillOverride: initialSkillOverride }),
+                  }
+                : undefined,
+            ),
         );
         if (dispatch.kind !== "accepted") {
           settled = true;
-          if (withdraw) withdraw();
           const reason = sanitizeText(`Subagent dispatch rejected: ${dispatch.reason}`);
           this.#options.store.updateStatus(live.agentId, "failed", { lastError: reason });
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {

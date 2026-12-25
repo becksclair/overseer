@@ -120,6 +120,7 @@ import {
   type HistoryReader,
 } from "./conversation-history.ts";
 import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
+import { inOneTransaction } from "./leg-reads.ts";
 import { moveToMainConversation } from "./conversation-move.ts";
 import {
   hasMainConversation,
@@ -2778,15 +2779,7 @@ export class Ledger {
   }
 
   private transaction<T>(operation: () => T): T {
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const result = operation();
-      this.database.exec("COMMIT");
-      return result;
-    } catch (error) {
-      this.database.exec("ROLLBACK");
-      throw error;
-    }
+    return inOneTransaction(this.database, operation);
   }
 
   defaultSettings(): DefaultSettingsRecord {

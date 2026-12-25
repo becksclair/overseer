@@ -137,8 +137,6 @@ import { providerModelEfforts } from "./model-efforts.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
-import { withdrawResult } from "./withdrawal.ts";
-export { withdrawFromRecords, type Withdrawal } from "./withdrawal.ts";
 import { RoutineBudget } from "./routine-budget.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
@@ -306,8 +304,7 @@ export type BrainOperatorOptions = {
   localClock?: () => string;
   /** Per-open foreground index. Dynamic data never becomes part of the system prompt. */
   foregroundPointerIndex?: (threadId: string) => {
-    /** What the prompt of this command is told. */
-    consume(commandId: string): string | undefined;
+    consume(): string | undefined;
     reset(): void;
   };
   /** Project id that marks brain targets. */
@@ -369,13 +366,11 @@ export interface BrainTranscripts {
   load(threadId: string): BrainTranscriptRecord[];
   /** Commits one record after the previous ones; throws if it could not be made durable. */
   commit(threadId: string, record: BrainTranscriptRecord): void;
-  /** Whether the result of this tool call must not reach the thread, as its source is withdrawn. */
-  isWithdrawn?(threadId: string, toolCallId: string): boolean;
   /**
-   * Announces that `withdrawFromRecords` took something out of a thread's records, so that its open
-   * operator forgets it at once. Returns a function that ends that.
+   * Announces that `cutRecords` was applied to a thread, after that was committed, so that its open
+   * operator goes on from there. Returns a function that ends the announcements.
    */
-  onWithdrawn?(listener: (threadId: string) => void): () => void;
+  onCut?(listener: (threadId: string) => void): () => void;
 }
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
@@ -453,9 +448,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly #claude = new Map<string, ReturnType<typeof claudeBrainRoute>>();
   readonly #operators = new Map<string, BrainOperator>();
   readonly #created = new WeakSet<BrainOperator>();
+  readonly #unsubscribe: (() => void) | undefined;
   #availability: OperatorAvailability = { status: "connecting" };
   #closed = false;
-  readonly #unsubscribe: (() => void) | undefined;
 
   constructor(options: BrainOperatorOptions) {
     // ADR 0001: a compiled binary cannot resolve Pi's lazy OAuth import without this.
@@ -475,8 +470,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
         : {},
     );
     this.#models.setProvider(openaiCodexProvider());
-    this.#unsubscribe = options.transcripts?.onWithdrawn?.((threadId) =>
-      this.#operators.get(threadId)?.withdrawn(),
+    this.#unsubscribe = options.transcripts?.onCut?.((threadId) =>
+      this.#operators.get(threadId)?.cut(),
     );
   }
 
@@ -1243,26 +1238,6 @@ const EMPTY_USAGE: Usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-type Answer = ReturnType<MutableModels["streamSimple"]>;
-
-/** Ends an answer that could not be streamed. */
-function failAnswer(answer: Answer, model: Model<any>, error: unknown, signal?: AbortSignal) {
-  const reason = signal?.aborted ? "aborted" : "error";
-  const failed: AssistantMessage = {
-    role: "assistant",
-    content: [],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: EMPTY_USAGE,
-    stopReason: reason,
-    errorMessage: error instanceof Error ? error.message : String(error),
-    timestamp: Date.now(),
-  };
-  answer.push({ type: "error", reason, error: failed });
-  answer.end(failed);
-}
-
 export const COMPACTION_SYSTEM_PROMPT = [
   "Summarize the earlier conversation turns for continuity in the same session.",
   "Keep factual decisions, user goals, constraints, tool outcomes, file paths, IDs, and open next steps.",
@@ -1371,6 +1346,10 @@ class BrainOperator implements OperatorContract {
    * next run.
    */
   #storageLost = false;
+  /** Set while the records were cut and the context still has to follow. Until then nothing is kept. */
+  #isCut = false;
+  /** Each prompt as it was before it was told of helpers that had finished. */
+  readonly #withoutResults = new WeakMap<AgentMessage, AgentMessage>();
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
@@ -1402,11 +1381,6 @@ class BrainOperator implements OperatorContract {
   #closing: Promise<void> | undefined;
   /** The command that admitted each user message, so the transcript records what it consumed. */
   readonly #commands = new WeakMap<AgentMessage, string>();
-  /** Admitted prompts that no record of the context holds yet, by command. */
-  readonly #admitted = new Map<string, AgentMessage>();
-  /** Cancels the request in flight, so that it is sent again without what was withdrawn. */
-  #request: AbortController | undefined;
-  #withdrawals = 0;
   readonly #usageCalls = new WeakMap<AgentMessage, UsageCall>();
   #reportedCostUsd?: number;
   #served: Served = {};
@@ -1605,122 +1579,120 @@ class BrainOperator implements OperatorContract {
         return { ...override, context: { ...context, messages: compacted } };
       },
       // SSE until the live WebSocket gate passes.
-      streamFn: (m, ctx, streamed) =>
-        this.#whileShared(m, streamed, (options) => {
-          if (deps.budget) options?.signal?.throwIfAborted();
-          // Read once, so a speed saved while this request streams changes neither it nor its price.
-          const serviceTier = deps.serviceTier?.();
-          this.#requestTier = serviceTier;
-          return requestTier.run(serviceTier, () => {
-            const streamOptions = {
-              ...options,
-              transport: "sse",
-              ...(deps.fetch && { fetch: deps.fetch }),
-              ...deps.streamOptions,
-              // The Fireworks route applies its own tier, together with the model it must name.
-              ...(serviceTier &&
-                this.target.model.instanceId === BRAIN_PROVIDER && {
-                  onPayload: async (body: unknown, requested: typeof m) => ({
-                    ...(((await options?.onPayload?.(body, requested)) ?? body) as object),
-                    service_tier: serviceTier,
-                  }),
+      streamFn: (m, ctx, options) => {
+        if (deps.budget || this.#isCut) options?.signal?.throwIfAborted();
+        // Read once, so a speed saved while this request streams changes neither it nor its price.
+        const serviceTier = deps.serviceTier?.();
+        this.#requestTier = serviceTier;
+        return requestTier.run(serviceTier, () => {
+          const streamOptions = {
+            ...options,
+            transport: "sse",
+            ...(deps.fetch && { fetch: deps.fetch }),
+            ...deps.streamOptions,
+            // The Fireworks route applies its own tier, together with the model it must name.
+            ...(serviceTier &&
+              this.target.model.instanceId === BRAIN_PROVIDER && {
+                onPayload: async (body: unknown, requested: typeof m) => ({
+                  ...(((await options?.onPayload?.(body, requested)) ?? body) as object),
+                  service_tier: serviceTier,
                 }),
-              ...deps.budget?.request(m.maxTokens, options?.maxTokens),
-            } as typeof options;
-            this.#reportedCostUsd = undefined;
-            this.#served = {};
-            if (streamOptions)
-              observeFee(
-                streamOptions,
-                (usd) => {
-                  this.#reportedCostUsd = usd;
-                },
-                (served) => {
-                  Object.assign(this.#served, served);
-                },
-              );
-            if (this.#observation) {
-              if (this.#desktopStart !== undefined)
-                ctx = {
-                  ...ctx,
-                  messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
-                };
-              this.#observation.onUsage = (answer) => {
-                this.#emitUsage(
-                  answer,
-                  usageSurfaceForThread(this.target.threadId),
-                  this.#reportedCostUsd,
-                  this.#requestTier,
-                );
-                this.#reportedCostUsd = undefined;
+              }),
+            ...deps.budget?.request(m.maxTokens, options?.maxTokens),
+          } as typeof options;
+          this.#reportedCostUsd = undefined;
+          this.#served = {};
+          if (streamOptions)
+            observeFee(
+              streamOptions,
+              (usd) => {
+                this.#reportedCostUsd = usd;
+              },
+              (served) => {
+                Object.assign(this.#served, served);
+              },
+            );
+          if (this.#observation) {
+            if (this.#desktopStart !== undefined)
+              ctx = {
+                ...ctx,
+                messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
               };
-              const { gracefulTurnWrapUp, maxTurns = Infinity } = deps;
-              const last =
-                gracefulTurnWrapUp &&
-                this.#desktopStart !== undefined &&
-                this.#turns > 0 &&
-                maxTurns - this.#turns <= 1;
-              if (last)
-                deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
-              return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
-            }
-            if (this.#attachments) {
-              const { blocks, tokens, images } = this.#attachments;
-              const context = this.#withDialogue(ctx);
-              // A call to a tool this turn does not have leaves its refusal after the owner's message.
-              const at = context.messages.findLastIndex((message) => message.role === "user");
-              const asked = context.messages[at];
-              const available = Math.min(
-                this.#compactionThresholds(m).compactAtTokens,
-                m.contextWindow - m.maxTokens,
+            this.#observation.onUsage = (answer) => {
+              this.#emitUsage(
+                answer,
+                usageSurfaceForThread(this.target.threadId),
+                this.#reportedCostUsd,
+                this.#requestTier,
               );
-              if (
-                asked?.role !== "user" ||
-                !deps.computerRoute ||
-                estimateMessagesTokens(context.messages) + tokens > available
-              ) {
-                throw new Error(ATTACHMENT_OVERFLOW);
-              }
-              const content =
-                typeof asked.content === "string"
-                  ? [{ type: "text" as const, text: asked.content }]
-                  : asked.content;
-              return deps.models.streamSimple(
-                m,
-                {
-                  ...context,
-                  messages: context.messages.with(at, {
-                    ...asked,
-                    content: [...content, ...blocks],
-                  }),
-                },
-                {
-                  ...streamOptions,
-                  fetch: deps.computerRoute.fetchFor({
-                    image: images.length > 0,
-                    admit: () => !options?.signal?.aborted,
-                    validate(body) {
-                      const messages = body.messages as { role: string; content: unknown }[];
-                      const owner = messages.findLast(({ role }) => role === "user");
-                      const sent = Array.isArray(owner?.content)
-                        ? owner.content.filter((part) => part.type === "image_url")
-                        : [];
-                      if (
-                        sent.length !== images.length ||
-                        sent.some((part, i) => part.image_url?.url !== images[i])
-                      )
-                        throw new Error("Unexpected attachment image");
-                    },
-                  }),
-                },
-              );
+              this.#reportedCostUsd = undefined;
+            };
+            const { gracefulTurnWrapUp, maxTurns = Infinity } = deps;
+            const last =
+              gracefulTurnWrapUp &&
+              this.#desktopStart !== undefined &&
+              this.#turns > 0 &&
+              maxTurns - this.#turns <= 1;
+            if (last) deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
+            return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
+          }
+          if (this.#attachments) {
+            const { blocks, tokens, images } = this.#attachments;
+            const context = this.#withDialogue(ctx);
+            // A call to a tool this turn does not have leaves its refusal after the owner's message.
+            const at = context.messages.findLastIndex((message) => message.role === "user");
+            const asked = context.messages[at];
+            const available = Math.min(
+              this.#compactionThresholds(m).compactAtTokens,
+              m.contextWindow - m.maxTokens,
+            );
+            if (
+              asked?.role !== "user" ||
+              !deps.computerRoute ||
+              estimateMessagesTokens(context.messages) + tokens > available
+            ) {
+              throw new Error(ATTACHMENT_OVERFLOW);
             }
-            if (deps.budget || !this.#compactionEnabled()) {
-              return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
-            }
-            return this.#streamWithOverflowRetry(m, ctx, streamOptions);
-          });
-        }),
+            const content =
+              typeof asked.content === "string"
+                ? [{ type: "text" as const, text: asked.content }]
+                : asked.content;
+            return deps.models.streamSimple(
+              m,
+              {
+                ...context,
+                messages: context.messages.with(at, {
+                  ...asked,
+                  content: [...content, ...blocks],
+                }),
+              },
+              {
+                ...streamOptions,
+                fetch: deps.computerRoute.fetchFor({
+                  image: images.length > 0,
+                  admit: () => !options?.signal?.aborted,
+                  validate(body) {
+                    const messages = body.messages as { role: string; content: unknown }[];
+                    const owner = messages.findLast(({ role }) => role === "user");
+                    const sent = Array.isArray(owner?.content)
+                      ? owner.content.filter((part) => part.type === "image_url")
+                      : [];
+                    if (
+                      sent.length !== images.length ||
+                      sent.some((part, i) => part.image_url?.url !== images[i])
+                    )
+                      throw new Error("Unexpected attachment image");
+                  },
+                }),
+              },
+            );
+          }
+          if (deps.budget || !this.#compactionEnabled()) {
+            return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
+          }
+          return this.#streamWithOverflowRetry(m, ctx, streamOptions);
+        });
+      },
     });
     this.#defaultModel = deps.model;
     this.#defaultEffort = this.#agent.state.thinkingLevel;
@@ -1745,7 +1717,10 @@ class BrainOperator implements OperatorContract {
         }
       }
     }
-    if (restored) this.#recover(restored);
+    if (restored) {
+      this.#rememberSources(restored);
+      this.#recover(restored);
+    }
     acquireSessionRef(this.#sessionId);
   }
 
@@ -2123,7 +2098,7 @@ class BrainOperator implements OperatorContract {
           tools?.tools.some((tool) => tool.name === "peek_context")
         ) {
           try {
-            pointerCue = this.#deps.pointerIndex?.consume(commandId);
+            pointerCue = this.#deps.pointerIndex?.consume();
           } catch {
             this.#deps.pointerIndex?.reset();
           }
@@ -2134,22 +2109,31 @@ class BrainOperator implements OperatorContract {
             ? `${UPLOADS_NOTE}\n${fence(this.#nonce, "attachment", uploads.files)}`
             : undefined;
         const hostBackground =
-          late || listed
-            ? [action.background, late, listed].filter(Boolean).join("\n\n")
-            : action.background;
-        const message = userMessage(
-          promptText,
+          late || listed ? joined(action.background, late, listed) : action.background;
+        const deviceContext =
           effectiveTrustTier === "external_phone"
             ? undefined
-            : (action.deviceContext ?? this.#deps.localClock?.()),
+            : (action.deviceContext ?? this.#deps.localClock?.());
+        const cancelled =
+          effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined;
+        const message = userMessage(
+          promptText,
+          deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
           pointerCue,
-          effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined,
+          cancelled,
         );
-        /** The blocks that can hold what other sessions or workers found. */
-        const added = [hostBackground, pointerCue].flatMap((text) =>
-          text ? [(message.content as { text?: string }[]).findIndex((b) => b.text === text)] : [],
-        );
+        if (late)
+          this.#withoutResults.set(
+            message,
+            userMessage(
+              promptText,
+              deviceContext,
+              joined(action.background, listed),
+              undefined,
+              cancelled,
+            ),
+          );
         const tail =
           effectiveTrustTier === "owner" &&
           !tools?.desktop &&
@@ -2175,7 +2159,6 @@ class BrainOperator implements OperatorContract {
             ...(tail && { transcript: true }),
             // Rebuild task boundaries after a restart without persisting the tool binding.
             ...(runTools?.observation?.binding.desktop && { desktop: true }),
-            ...(added.length > 0 && { added }),
             message,
             ...(idle && { run: this.#runs + 1 }),
           });
@@ -2185,7 +2168,6 @@ class BrainOperator implements OperatorContract {
         }
         this.#cancelledByOwner = false;
         this.#commands.set(message, commandId);
-        this.#admitted.set(commandId, message);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
@@ -2455,6 +2437,8 @@ class BrainOperator implements OperatorContract {
   /** Pi is idle: report the run, then start whatever arrived too late for it. */
   async #finish() {
     this.#piRun = false;
+    if (this.#isCut && this.#terminal?.kind !== "completed")
+      this.#terminal = { kind: "cancelled", ...this.#ids(), reason: "source-withdrawn" };
     this.#deps.tap?.note("brain.run_end", {
       outcome: this.#terminal?.kind,
       ...(this.#terminal?.kind === "failed" && { message: this.#terminal.message }),
@@ -2483,7 +2467,7 @@ class BrainOperator implements OperatorContract {
     this.#standingInstructions = undefined;
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
-      const transcript = new Set(this.#agent.state.messages);
+      const transcript = new Set(this.#isCut ? [] : this.#agent.state.messages);
       const missed = [...this.#steered.keys()].filter((message) => !transcript.has(message));
       this.#agent.clearAllQueues();
       // Steers that missed the last turn go first, at their run's effort; queued prompts follow
@@ -2496,7 +2480,8 @@ class BrainOperator implements OperatorContract {
           standingInstructions,
         });
       this.#steered.clear();
-      if (this.#terminal)
+      this.#settleCut();
+      if (this.#terminal && !this.#storageLost)
         this.#emit(
           this.#terminal.kind === "cancelled"
             ? this.#terminal
@@ -2506,6 +2491,8 @@ class BrainOperator implements OperatorContract {
     // Still "running" while the credential is checked, so new prompts queue behind this work.
     while (this.#queued.length && !this.#closed && !this.#storageLost) {
       const unavailable = await this.#deps.checkAuth();
+      this.#settleCut();
+      if (this.#storageLost) break;
       // Taken only now: an abort or close during the check has already emptied the queue.
       const next = this.#queued.shift();
       if (!next || this.#closed) break;
@@ -2527,7 +2514,6 @@ class BrainOperator implements OperatorContract {
     } else if (!this.#closed) {
       this.#maybeStartBackgroundCompaction();
     }
-    this.#admitted.clear();
     this.#running = false;
     this.#idle.splice(0).forEach((settle) => settle());
   }
@@ -2615,12 +2601,12 @@ class BrainOperator implements OperatorContract {
               this.#requestTier,
             );
         }
-        // Its source was withdrawn while the call ran.
-        if (
-          message.role === "toolResult" &&
-          this.#deps.transcripts?.isWithdrawn?.(this.target.threadId, message.toolCallId)
-        )
-          withdrawResult(message);
+        if (this.#isCut) {
+          // What a cut run still says or does never reaches the thread. The prompt that began it
+          // does, and a steer that it did not record becomes a run of its own.
+          if (message.role !== "user" || this.#steered.has(message)) return;
+          Object.assign(message, this.#withoutResults.get(message));
+        }
         // Every message is kept, aborted ones included; only finalized text is offered for capture.
         // Pi awaits this before it sends a user turn, and a throw fails the run before anything is
         // sent, so a turn reaches the provider only once it is durable.
@@ -2651,7 +2637,6 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#trackMessage(message);
-        if (commandId !== undefined) this.#admitted.delete(commandId);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
           this.#excluded = true;
@@ -2703,6 +2688,7 @@ class BrainOperator implements OperatorContract {
         return;
       }
       case "agent_end": {
+        if (this.#isCut) return;
         // Emitted once Pi is idle, in #finish.
         const last = event.messages.findLast((m) => m.role === "assistant");
         const messageID = last?.role === "assistant" ? last.responseId : undefined;
@@ -2962,6 +2948,7 @@ class BrainOperator implements OperatorContract {
       model?: Model<any>;
     },
   ): Promise<AgentMessage[] | undefined> {
+    if (this.#isCut) return undefined;
     const thresholds = this.#compactionThresholds(options.model);
     const tokensBefore = estimateMessagesTokens(messages);
 
@@ -3009,16 +2996,12 @@ class BrainOperator implements OperatorContract {
       toKeep = cut.toKeep;
       firstKeptSequence = this.#firstKeptSequenceFor(toKeep);
       const previousSummary = extractPreviousCompactionSummary(messages);
-      const withdrawals = this.#withdrawals;
       summary = await this.#summarizeForCompaction(
         cut.toSummarize,
         previousSummary,
         options.signal,
       );
-      if (withdrawals !== this.#withdrawals)
-        // The summary can hold what was withdrawn meanwhile. The messages do not any more. A request
-        // that overflowed was cancelled with it, and the next one starts over by itself.
-        return options.reason === "overflow" ? undefined : this.#compactMessages(messages, options);
+      if (this.#isCut) return undefined;
     }
 
     const prefixSystem = getCurrentSystemMessage(messages.slice(0, cutIndex));
@@ -3201,7 +3184,23 @@ class BrainOperator implements OperatorContract {
         this.#pendingCompactedMessages = compacted;
         activeContext = normalizeContext({ messages: compacted });
       }
-    })().catch((error: unknown) => failAnswer(wrapper, model, error, streamOptions?.signal));
+    })().catch((error: unknown) => {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const reason: "aborted" | "error" = streamOptions?.signal?.aborted ? "aborted" : "error";
+      const failed: AssistantMessage = {
+        role: "assistant",
+        content: [],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: EMPTY_USAGE,
+        stopReason: reason,
+        errorMessage,
+        timestamp: Date.now(),
+      };
+      wrapper.push({ type: "error", reason, error: failed });
+      wrapper.end(failed);
+    });
     return wrapper;
   }
 
@@ -3258,6 +3257,7 @@ class BrainOperator implements OperatorContract {
    * would, under the same stable ID.
    */
   #emit(event: OperatorEvent, options: { commandIds?: string[] } = {}) {
+    if (this.#isCut) return;
     try {
       this.#record("event", {
         event,
@@ -3288,91 +3288,35 @@ class BrainOperator implements OperatorContract {
   }
 
   /**
-   * Takes over what the host removed from this thread's records. Pi and a run in progress hold the
-   * same message objects, so they are changed in place. What this thread said to the owner is its
-   * own and stays, in the records as here.
+   * The records were cut, because something that the thread had read was taken back. A run in
+   * progress may be using it, so it ends here and is not sent again.
    */
-  withdrawn(): void {
-    this.#withdrawals++;
-    this.#preparedCompaction = undefined;
-    this.#backgroundCompactionAbort?.abort();
+  cut() {
+    this.#isCut = true;
     this.#deps.pointerIndex?.reset();
-    try {
-      const restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
-      const summary = restored.messages.find(isCompactionSummaryMessage);
-      const live = [...this.#agent.state.messages, ...(this.#pendingCompactedMessages ?? [])];
-      for (const message of live) {
-        const sequence = this.#messageSequences.get(message);
-        const kept =
-          sequence !== undefined
-            ? restored.allMessages[sequence - 1]
-            : isCompactionSummaryMessage(message)
-              ? summary
-              : undefined;
-        if (kept) Object.assign(message, kept, { timestamp: message.timestamp });
-      }
-      for (const [commandId, message] of this.#admitted) {
-        const kept = restored.prompts.get(commandId);
-        if (kept) Object.assign(message, kept);
-      }
-    } catch {
-      // The run stops, and nothing is sent before the records can be read again.
-      this.#lose();
-      if (!this.#running) this.#retryRecovery();
-      return;
-    }
-    // A request about a window or a screen holds an image that is sent only once.
-    if (this.#observation) this.#agent.abort();
-    else this.#request?.abort();
+    this.#backgroundCompactionAbort?.abort();
+    if (this.#piRun) this.#agent.abort();
+    if (this.#running) return;
+    this.#settleCut();
+    if (this.#storageLost) this.#retryRecovery();
   }
 
-  /**
-   * Streams one request. If something it holds is withdrawn before it is answered, it is cancelled
-   * and sent again without that. Nobody has heard any of the first answer by then.
-   */
-  #whileShared(
-    model: Model<any>,
-    options: SimpleStreamOptions | undefined,
-    send: (options: SimpleStreamOptions | undefined) => Answer | Promise<Answer>,
-  ): Answer | Promise<Answer> {
-    if (!this.#deps.transcripts?.isWithdrawn || this.#observation) return send(options);
-    const begin = () => {
-      const request = new AbortController();
-      this.#request = request;
-      const signals = options?.signal ? [options.signal, request.signal] : [request.signal];
-      return { request, answer: send({ ...options, signal: AbortSignal.any(signals) }) };
-    };
-    const stream = createAssistantMessageEventStream();
-    let { request, answer } = begin();
-    const isWithdrawn = () => request.signal.aborted && !options?.signal?.aborted;
-    void (async () => {
-      let hasStarted = false;
-      for (;;) {
-        for await (const event of await answer) {
-          if (isWithdrawn()) break;
-          // Pi adds a message for each start. The second answer replaces the first.
-          if (event.type !== "start" || !hasStarted) stream.push(event);
-          if (event.type === "start") hasStarted = true;
-          if (event.type === "done" || event.type === "error") return;
-        }
-        if (!isWithdrawn()) return stream.end(await (await answer).result());
-        ({ request, answer } = begin());
-      }
-    })()
-      .catch((error: unknown) => failAnswer(stream, model, error, options?.signal))
-      .finally(() => {
-        if (this.#request === request) this.#request = undefined;
-      });
-    return stream;
+  /** Goes on from the cut records. A helper may have told a waiting prompt what was taken back. */
+  #settleCut() {
+    if (!this.#isCut) return;
+    for (const message of this.#queued.flatMap(({ messages }) => messages))
+      Object.assign(message, this.#withoutResults.get(message));
+    if (!this.#restoreContext()) this.#storageLost = true;
   }
 
-  /** Resets this thread to its committed records, as a restart would; false if unreadable. */
-  #reload(): boolean {
+  /** Takes over what the committed records say; undefined if they are unreadable. */
+  #restoreContext(): ReturnType<typeof restore> | undefined {
+    this.#isCut = false;
     let restored: ReturnType<typeof restore>;
     try {
       restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
     } catch {
-      return false;
+      return undefined;
     }
     this.#agent.state.messages = restored.messages;
     this.#runs = restored.runs;
@@ -3388,6 +3332,14 @@ class BrainOperator implements OperatorContract {
         this.#results.set(commandId, Promise.resolve({ kind: "accepted", commandId }));
       }
     }
+    this.#rememberSources(restored);
+    return restored;
+  }
+
+  /** Resets this thread to its committed records, as a restart would; false if unreadable. */
+  #reload(): boolean {
+    const restored = this.#restoreContext();
+    if (!restored) return false;
     this.#storageLost = false;
     this.#recover(restored);
     return !this.#storageLost;
@@ -3408,12 +3360,7 @@ class BrainOperator implements OperatorContract {
     (this.#recovery as { unref?: () => void }).unref?.();
   }
 
-  /**
-   * Closes work the records leave open: a run with no outcome, or prompts admitted that no run
-   * took up. It fails, durably and with a stable ID, and nothing is sent again. Prompts accepted
-   * but never in the context join it in the same record, so a later retry sees them.
-   */
-  #recover(restored: ReturnType<typeof restore>) {
+  #rememberSources(restored: ReturnType<typeof restore>) {
     for (const message of restored.abandonedDesktop) this.#abandonedDesktop.add(message);
     this.#sources.clear();
     if (this.#trustTier === "external_phone") {
@@ -3421,7 +3368,16 @@ class BrainOperator implements OperatorContract {
       this.#excluded = true;
     }
     if (restored.hasBackground) this.#sources.add("background");
+    for (const source of restored.removedSources) addSource(this.#sources, source);
     for (const message of restored.allMessages) rememberSource(this.#sources, message, this.#nonce);
+  }
+
+  /**
+   * Closes work the records leave open: a run with no outcome, or prompts admitted that no run
+   * took up. It fails, durably and with a stable ID, and nothing is sent again. Prompts accepted
+   * but never in the context join it in the same record, so a later retry sees them.
+   */
+  #recover(restored: ReturnType<typeof restore>) {
     if (!restored.open) return;
     const failed: OperatorEvent = {
       kind: "failed",
@@ -3704,9 +3660,12 @@ function rememberSource(sources: Set<string>, message: AgentMessage, nonce?: str
       // An unreadable payload is not a trusted receipt.
     }
   }
-  // At most 32 labels, reserving room for unknown, background, transcript and batch.
-  sources.add(source.length <= 64 && sources.size < 28 ? source : "unknown");
+  addSource(sources, source);
 }
+
+/** At most 32 labels, reserving room for unknown, background, transcript and batch. */
+const addSource = (sources: Set<string>, source: string) =>
+  void sources.add(source.length <= 64 && sources.size < 28 ? source : "unknown");
 
 function personalRead(message: AgentMessage) {
   if (message.role === "user") {
@@ -3734,6 +3693,10 @@ export function firstPrivateRead(
     try {
       const parsed = JSON.parse(payload);
       if (kind === "compaction") continue;
+      if (parsed.removed) {
+        if (parsed.removed.personal) return sequence;
+        continue;
+      }
       const messages: AgentMessage[] =
         kind === "interrupted"
           ? ((parsed.messages as Array<{ message: AgentMessage }> | undefined) ?? []).map(
@@ -4104,6 +4067,9 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
 const CANCELLED_BY_OWNER =
   "[System update: the owner cancelled the request before this one while it was under way, so they already know that it was stopped. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]";
 
+const joined = (...parts: (string | undefined)[]) =>
+  parts.filter(Boolean).join("\n\n") || undefined;
+
 function userMessage(
   text: string,
   deviceContext?: string,
@@ -4175,6 +4141,97 @@ export function brainRunReceipt(records: BrainTranscriptRecord[]): BrainRunRecei
   };
 }
 
+/** Stands in a record for what a cut took out. It says only what later answers must respect. */
+type Removed = { personal?: true; sources?: string[] };
+
+/** A message as it was said, without what was added to it or done for it; undefined if nothing was. */
+function spoken(message: AgentMessage): AgentMessage | undefined {
+  if (message.role === "system") return message;
+  const { timestamp } = message;
+  if (message.role === "user")
+    return { role: "user", content: [{ type: "text", text: userText(message) }], timestamp };
+  if (message.role !== "assistant") return undefined;
+  const { api, provider, model, stopReason } = message;
+  const text = textOf(message);
+  if (!text.trim() || stopReason === "aborted" || stopReason === "error") return undefined;
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api,
+    provider,
+    model,
+    usage: EMPTY_USAGE,
+    stopReason: "stop",
+    timestamp,
+  };
+}
+
+/**
+ * Cuts a thread where it first read something that was taken back. The records before stay as they
+ * are. After it only what was said stays: the owner's words and the finished answers. `count` is how
+ * many records there were at that read. Returns the index of the cut and the payloads to write.
+ */
+export function cutRecords(records: readonly BrainTranscriptRecord[], count: number) {
+  let from = count;
+  // The answer that asked for it is the last one before, with at most other results in between.
+  for (let index = count - 1; index >= 0; index--) {
+    if (records[index]!.kind !== "message") continue;
+    const message: AgentMessage | undefined = JSON.parse(records[index]!.payload).message;
+    if (message?.role === "toolResult") continue;
+    if (message?.role === "assistant" && message.content.some(({ type }) => type === "toolCall"))
+      from = index;
+    break;
+  }
+  const before = restore(records.slice(0, from)).allMessages;
+  const nonce = recordedNonce(before[0]);
+
+  const cut = (kind: string, record: Record<string, unknown>): unknown => {
+    if (record.removed) return record;
+    switch (kind as RecordKind) {
+      case "message": {
+        const message = record.message as AgentMessage;
+        const said = spoken(message);
+        if (said) return { ...record, message: said };
+        const sources = new Set<string>();
+        rememberSource(sources, message, nonce);
+        const removed: Removed = {
+          ...(personalRead(message) && { personal: true }),
+          ...(sources.size && { sources: [...sources] }),
+        };
+        return { removed };
+      }
+      case "admission":
+        return record.message
+          ? { ...record, message: spoken(record.message as AgentMessage) }
+          : record;
+      case "interrupted":
+        return {
+          ...record,
+          messages: ((record.messages ?? []) as { message?: AgentMessage }[]).map((item) =>
+            Object.assign(item, { message: item.message && spoken(item.message) }),
+          ),
+        };
+      case "event": {
+        const { kind: event } = record.event as OperatorEvent;
+        return event === "assistant-text" || TERMINAL_KINDS.has(event) ? record : { removed: {} };
+      }
+      case "compaction":
+        // One that covers only what came before the cut still holds.
+        return (record.firstKeptSequence as number) <= before.length + 1 ? record : { removed: {} };
+      default:
+        return record;
+    }
+  };
+
+  const changed = new Map<number, string>();
+  for (let index = from; index < records.length; index++) {
+    const { kind, payload } = records[index]!;
+    const written = JSON.stringify(cut(kind, JSON.parse(payload)));
+    if (written !== payload) changed.set(index, written);
+  }
+  return { from, changed };
+}
+
 /** Rebuilds a thread's state from its records. */
 function restore(records: BrainTranscriptRecord[]) {
   const allMessages: AgentMessage[] = [];
@@ -4194,6 +4251,7 @@ function restore(records: BrainTranscriptRecord[]) {
   let providerSessionId: string | undefined;
   let latestCompaction: CompactionRecordPayload | undefined;
   let excluded = false;
+  const removedSources: string[] = [];
   let cancelledByOwner = false;
   let runs = 0;
   let run: OperatorEvent[] = [];
@@ -4233,6 +4291,12 @@ function restore(records: BrainTranscriptRecord[]) {
   };
   records.forEach((record, index) => {
     const payload = JSON.parse(record.payload) as Record<string, unknown>;
+    const removed = payload.removed as Removed | undefined;
+    if (removed) {
+      if (removed.personal) excluded = true;
+      removedSources.push(...(removed.sources ?? []));
+      return;
+    }
     switch (record.kind as RecordKind) {
       case "message":
         if (
@@ -4343,12 +4407,12 @@ function restore(records: BrainTranscriptRecord[]) {
     lastCompactedMs,
     providerSessionId,
     admitted: [...admitted.keys(), ...aborts],
-    prompts: new Map([...admitted].map(([id, { message }]) => [id, message])),
     desktop,
     abandonedDesktop,
     eligible,
     background,
     hasBackground: [...background].some((id) => delivered.has(id)),
+    removedSources,
     excluded,
     cancelledByOwner,
     runs,

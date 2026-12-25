@@ -154,7 +154,9 @@ This is a separate decision with its own tests, because it changes the rule that
 
 Reset disappears from the ordinary interface. The owner can delete a message, a call or a period. Deletion also removes the matching transcript, brief and pointers, and rebuilds every summary that included them. If a saved Hindsight memory cannot be matched or removed, she says so.
 
-**What another session read of it goes too.** Every read across sessions is recorded with its source. When the source is cleared, deleted or kept out of memory, a short note takes its place in the Brain thread that read it. The same happens to whatever may repeat it there: later tool calls with their results, and compaction summaries, which are written again from what remains. A subagent that was started or instructed after such a read is removed with its findings. A request in progress is cancelled and sent again without the text.
+**What another session read of it goes too.** The list of another session's pointers names only their kind, date, state and ID. What is opened or found is recorded with its source, together with the sources that this work itself had been given. When a source is cleared, deleted or kept out of memory, each Brain thread that read it is cut at the first such read. Everything before stays as it was. Everything after it, compaction summaries included, becomes what was said: the owner's words and the finished answers.
+
+A request that is using the source at that moment stops and is not sent again. The owner hears that something it was using was removed, and can ask again. A subagent that was started or instructed after such a read is removed with its findings. The thread of a coding job belongs to T3 Code, so it stays there, and the other sessions no longer see it. While it is uncertain whether such a job received an instruction, its thread is only hidden. All of this is one transaction, and running requests hear of it once it is saved.
 
 **What she told the owner stays where she said it.** It belongs to that session and goes when that session does.
 

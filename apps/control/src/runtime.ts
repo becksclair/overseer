@@ -58,6 +58,7 @@ import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { inOneTransaction } from "./leg-reads.ts";
 import { linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
@@ -2073,8 +2074,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const lastCall = { day: new Map<AmbientSource, AmbientMemory>(), device: "" };
 
   /** Saves a recap with the tasks and turns it was written from. They decide who else may read it. */
-  const saveIndexedEpisode = ledger.database.transaction(
-    (episode: CallEpisodeSummary, connection: OpenAiConnection, sources: readonly string[]) => {
+  const saveIndexedEpisode = (
+    episode: CallEpisodeSummary,
+    connection: OpenAiConnection,
+    sources: readonly string[],
+  ) =>
+    inOneTransaction(ledger.database, () => {
       const recap = {
         sessionId: episode.voiceSessionId,
         kind: "episode",
@@ -2104,8 +2109,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } catch (error) {
         options.onError?.(error);
       }
-    },
-  );
+    });
   /** What was said and worked on in one call. Work that began in it is followed past its end. */
   const callConversation = (
     sessionId: string,
@@ -8745,7 +8749,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             type: "TaskCancelled",
             payload: ledger.taskCancelRequested(task.sessionId, task.taskId)
               ? {}
-              : { reason: STOPPED_BY_ITSELF },
+              : {
+                  reason:
+                    event.reason === "source-withdrawn"
+                      ? controlPrompts(sessionLocale(task.sessionId)).sourceWithdrawn
+                      : STOPPED_BY_ITSELF,
+                },
           },
           "cancelled",
         );

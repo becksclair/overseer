@@ -161,7 +161,14 @@ export type OperatorEvent =
       verbatim?: unknown;
       lastPromptId?: string;
     }
-  | { kind: "cancelled"; eventId: string; threadId: string; messageID?: string }
+  | {
+      kind: "cancelled";
+      eventId: string;
+      threadId: string;
+      messageID?: string;
+      /** The run stopped by itself, because something it had read was taken back meanwhile. */
+      reason?: "source-withdrawn";
+    }
   | {
       kind: "assistant-text";
       eventId: string;

@@ -275,7 +275,8 @@ describe("pointers across legs", () => {
     start("early", "Read marzipan messages", "private");
     expect(await seen("early", "marzipan messages")).toEqual([onRequest, everywhere]);
 
-    ledger.subagents.contribute({ agentId: "reused", voiceSessionId: "monday" }, "private");
+    const reused = { agentId: "reused", voiceSessionId: "monday", threadGeneration: 1 };
+    ledger.subagents.contribute(reused, "private");
     ledger.subagents.updateStatus("reused", "completed", { summary: "Marzipan gloves" });
     refreshScopedPointers(ledger, "monday", 1);
     excludeTask(ledger, "monday", "private");
@@ -610,7 +611,7 @@ describe("the prompt index", () => {
     expect(index("monday").text).toContain("beekeeping");
     expect(index("monday").hasUntrusted).toBe(true);
 
-    const brain = brainPointerIndex(ledger, "friday/1", () => true).consume("prompt");
+    const brain = brainPointerIndex(ledger, "friday/1", () => true).consume();
     expect(brain).toContain(fenced.pointerId);
     expect(brain).not.toContain("beekeeping");
   });

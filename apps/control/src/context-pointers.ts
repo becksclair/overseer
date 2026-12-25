@@ -1429,9 +1429,10 @@ export const pointerHandle = (pointer: ContextPointer): ContextPointer => ({
   topics: [],
 });
 
-/** A pointer of another leg. Only the call's own session can fork it. */
+/** A pointer of another leg. What it says is only told where it is opened, which is recorded. */
 const lentPointer = (pointer: ContextPointer): ContextPointer => ({
-  ...(isUntrustedPointerTrust(pointer.trust) ? pointerHandle(pointer) : pointer),
+  ...pointerHandle(pointer),
+  title: `${pointer.kind} of ${pointer.updatedAt.slice(0, 10)}`,
   forkable: false,
 });
 
@@ -1818,9 +1819,9 @@ export class ContextPointerStore {
     return undefined;
   }
 
-  /** Notes what a tool call of this session's Brain is about to answer with, so it can be undone. */
-  recordRead(sessionId: string, toolCallId: string, read: readonly ContextPointer[]): void {
-    if (read.every((pointer) => pointer.parentSessionId === sessionId)) return;
+  /** Notes what this session's Brain is about to be told, so that it can be taken back. */
+  recordRead(sessionId: string, read: readonly ContextPointer[]): void {
+    if (read.length === 0 || !tableExists(this.#database, "leg_reads")) return;
     const thread = this.#database
       .query<{ thread_generation: number }, [string]>(`
         SELECT thread_generation FROM operator_thread_bindings
@@ -1829,7 +1830,7 @@ export class ContextPointerStore {
       .get(sessionId);
     if (!thread) return;
     const threadId = brainThreadId(sessionId, thread.thread_generation);
-    recordLegReads(this.#database, { sessionId, threadId, part: toolCallId }, "opened", read);
+    recordLegReads(this.#database, { sessionId, threadId }, read);
   }
 
   /**

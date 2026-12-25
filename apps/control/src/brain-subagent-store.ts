@@ -4,8 +4,8 @@ import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
-import { isWithdrawnRead, lendToHelper } from "./leg-reads.ts";
-import { linkWork, withdrawLinks } from "./main-conversation.ts";
+import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
+import { linkWork } from "./main-conversation.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -306,7 +306,8 @@ export class BrainSubagentStore {
     commit: (threadId, record) => {
       const agentId = parseSubagentThreadId(threadId);
       const committedAt = new Date().toISOString();
-      this.#ready().transaction(() => {
+      inOneTransaction(this.#ready(), () => {
+        if (record.kind === "admission") this.#onAdmission.get(agentId)?.();
         const next =
           (this.database
             .query<{ last: number | null }, [string]>(
@@ -327,9 +328,35 @@ export class BrainSubagentStore {
             committedAt,
           ],
         );
-      })();
+      });
     },
   };
+
+  readonly #onAdmission = new Map<string, () => void>();
+
+  /**
+   * Dispatches a prompt to a subagent and does `work` in the commit that admits it. A prompt that
+   * was refused leaves nothing behind.
+   */
+  async admitting<T extends { kind: string }>(
+    agentId: string,
+    work: () => void,
+    dispatch: () => Promise<T>,
+  ): Promise<T> {
+    let isDone = false;
+    this.#onAdmission.set(agentId, () => {
+      work();
+      isDone = true;
+    });
+    try {
+      const outcome = await dispatch();
+      // An operator without a transcript says only now that it took the prompt.
+      if (outcome.kind === "accepted" && !isDone) inOneTransaction(this.#ready(), work);
+      return outcome;
+    } finally {
+      this.#onAdmission.delete(agentId);
+    }
+  }
 
   create(input: {
     agentId: string;
@@ -345,8 +372,7 @@ export class BrainSubagentStore {
     now?: string;
   }): BrainSubagentRecord {
     const now = input.now ?? new Date().toISOString();
-    if (input.taskId) this.contribute(input, input.taskId);
-    this.lend(input);
+    this.contribute(input, input.taskId);
     this.#ready().run(
       `INSERT INTO brain_subagents
        (agent_id, voice_session_id, thread_generation, agent_type, task_name, plugins_json,
@@ -369,38 +395,22 @@ export class BrainSubagentStore {
   }
 
   /**
-   * Records a task before the subagent works for it, so that it is as private as each of them. The
-   * returned call takes that back, for a request that certainly never reached the subagent.
+   * Records what a subagent is instructed with: the task, so that it is as private as each of them,
+   * and what other sessions told the thread that instructs it. Once one of those takes that back,
+   * the subagent is removed.
    */
   contribute(
-    { agentId, voiceSessionId }: { agentId: string; voiceSessionId: string },
-    taskId: string,
-  ): () => void {
-    const work = { sessionId: voiceSessionId, kind: "subagent", refId: agentId } as const;
-    const added = linkWork(this.#ready(), work, [taskId]);
-    return () => withdrawLinks(this.database, work, added);
-  }
-
-  /**
-   * Records what other sessions told the thread that instructs this subagent, before it is given
-   * more. Once one of them takes that back, the subagent is removed.
-   */
-  lend({
-    agentId,
-    voiceSessionId: sessionId,
-    threadGeneration,
-  }: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">): void {
+    {
+      agentId: refId,
+      voiceSessionId: sessionId,
+      threadGeneration,
+    }: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">,
+    taskId?: string,
+  ): void {
+    const work = { sessionId, kind: "subagent", refId } as const;
+    if (taskId) linkWork(this.#ready(), work, [taskId]);
     const threadId = brainThreadId(sessionId, threadGeneration);
-    lendToHelper(this.#ready(), { sessionId, threadId, agentId });
-  }
-
-  /** Whether that was taken back while the tool call that carries the instructions ran. */
-  isWithdrawn(voiceSessionId: string, threadGeneration: number, toolCallId: string): boolean {
-    return isWithdrawnRead(
-      this.#ready(),
-      brainThreadId(voiceSessionId, threadGeneration),
-      toolCallId,
-    );
+    lendLegReads(this.#ready(), { sessionId, threadId }, work);
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {

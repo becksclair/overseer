@@ -45,7 +45,7 @@ test("foreground index follows scoped durable sources, hides external text and r
     );
     let allow = true;
     const tracker = brainPointerIndex(ledger, "mine/1", () => allow);
-    const initial = tracker.consume("prompt");
+    const initial = tracker.consume();
     expect(initial).toContain("Context Pointers");
     expect(initial).not.toContain("UNTRUSTED_CANARY");
     expect(initial).toContain("T3 coding job job");
@@ -55,18 +55,18 @@ test("foreground index follows scoped durable sources, hides external text and r
         .map((p) => p.refId)
         .toSorted(),
     ).toEqual(["allowed", "my-thread", "run"]);
-    expect(tracker.consume("prompt")).toBeUndefined();
+    expect(tracker.consume()).toBeUndefined();
     ledger.subagents.updateStatus("allowed", "running");
-    const delta = tracker.consume("prompt");
+    const delta = tracker.consume();
     expect(delta).toContain("active");
     expect(delta).not.toContain("Context Pointers (");
     tracker.reset();
-    expect(tracker.consume("prompt")).toContain("Context Pointers");
+    expect(tracker.consume()).toContain("Context Pointers");
     allow = false;
-    expect(tracker.consume("prompt")).toBeUndefined();
+    expect(tracker.consume()).toBeUndefined();
     allow = true;
-    expect(tracker.consume("prompt")).toContain("Context Pointers");
-    expect(brainPointerIndex(ledger, "mine/2", () => true).consume("prompt")).toBeUndefined();
+    expect(tracker.consume()).toContain("Context Pointers");
+    expect(brainPointerIndex(ledger, "mine/2", () => true).consume()).toBeUndefined();
   } finally {
     ledger.close();
   }
@@ -81,7 +81,7 @@ test("first-party T3 jobs preserve capture on both peek paths and compaction; st
       [Date.now()],
     );
     const index = brainPointerIndex(ledger, "mine/1", () => true);
-    expect(index.consume("prompt")).toContain("violet");
+    expect(index.consume()).toContain("violet");
     const store = ledger.contextPointers;
     const pointer = store.getByRef("mine", "t3_thread", "thread")!;
     expect(pointer.trust).toBe("owner_memory");
@@ -115,7 +115,7 @@ test("first-party T3 jobs preserve capture on both peek paths and compaction; st
       state: "waiting",
       trust: "untrusted_external",
     });
-    index.consume("prompt");
+    index.consume();
     expect(store.getPointer(pointer.pointerId)?.trust).toBe("untrusted_external");
   } finally {
     ledger.close();
