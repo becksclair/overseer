@@ -2143,7 +2143,8 @@ class StepHistory {
       emptyChild = false,
       listedWindow = false,
       refusedDrag = false,
-      repeatedRoute = false;
+      repeatedRoute = false,
+      menu: "listed" | "empty" | undefined;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       const step = frame.fileStep;
@@ -2156,6 +2157,8 @@ class StepHistory {
       completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
       listedWindow ||= kind === "windows" && Array.isArray(row?.windows) && row.windows.length > 0;
+      if (row?.kind === "menu")
+        menu = Array.isArray(row.commands) && row.commands.length > 0 ? "listed" : "empty";
       checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
       repeatedPage ||= step?.repeatedPage === true;
       // An empty search, a later page and a hidden or skipped entry say
@@ -2205,13 +2208,17 @@ class StepHistory {
         ));
     // Only the app name survives a read without pixels. A refresh still goes
     // through the host's current window selection and normal target checks.
-    const refresh =
-      previousApp &&
-      !frames.some((frame) => frame.image) &&
-      !verified &&
-      !performed &&
-      !failure &&
-      frames.every((frame) => desktopRead(frame.original.name))
+    // A menu list belongs to the window she already has. Looking again ends it.
+    const refresh = menu
+      ? menu === "listed"
+        ? " A listed menu command can be pressed now, with this list's observationId. A new look at the window ends the list."
+        : ""
+      : previousApp &&
+          !frames.some((frame) => frame.image) &&
+          !verified &&
+          !performed &&
+          !failure &&
+          frames.every((frame) => desktopRead(frame.original.name))
         ? " If you need the same window again, use desktop_observe({}) for a fresh view and check its identity. A document title is not an app name."
         : "";
     const notice = (text: string) => ({
@@ -2426,7 +2433,9 @@ class StepHistory {
           " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",
       );
     }
-    return refresh ? notice("Use the checked facts. Answer now if complete.") : change;
+    return refresh
+      ? notice(menu ? "Use the checked facts." : "Use the checked facts. Answer now if complete.")
+      : change;
   }
 
   add(step: PriorStep, single: boolean, capturedApp?: string) {

@@ -4151,6 +4151,27 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify(history)).not.toContain("private-find");
   });
 
+  test("desktop offers the listed menu commands instead of another look", async () => {
+    const menu = { kind: "menu", observationId: "o1", commands: [] as object[], remaining: 0 };
+    const { wire } = await actionSequence([
+      ["observe", {}, observedView("Draft")],
+      ["list_menu_commands", { observation: "o1", find: "Send" }, menu],
+      [
+        "list_menu_commands",
+        { observation: "o1", find: "PDF" },
+        { ...menu, commands: [{ id: 31, command: "File > Export as PDF…" }] },
+      ],
+      ["press_menu_command", { observation: "o1", command: 31 }],
+    ]);
+    const note = (at: number) => {
+      const last = JSON.parse(wire[at]!).at(-1);
+      return last.role === "system" ? last.content : "";
+    };
+    expect(note(2)).not.toContain("desktop_observe");
+    expect(note(3)).toContain("A listed menu command can be pressed now");
+    expect(note(3)).not.toContain("desktop_observe");
+  });
+
   test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {
     const selected = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
