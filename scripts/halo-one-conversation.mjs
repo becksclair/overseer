@@ -430,7 +430,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     await page.getByText("was removed from Overseer").waitFor();
     await page.locator("#scan").waitFor();
     for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
-      assert(!(await hidden.isVisible()));
+      await hidden.waitFor({ state: "hidden" });
     assert.equal(await input.inputValue(), "");
     for (const gone of ["Private and", "The road follows"])
       assert.equal(await page.getByText(gone).count(), 0);
