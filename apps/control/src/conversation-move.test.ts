@@ -620,7 +620,7 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       "just before the last step",
       `const exec = Database.prototype.exec;
        Database.prototype.exec = function (sql) {
-         if (sql === "PRAGMA user_version = ${SCHEMA_VERSION}") die();
+         if (sql === "PRAGMA user_version = 81") die();
          return exec.call(this, sql);
        };`,
     ],

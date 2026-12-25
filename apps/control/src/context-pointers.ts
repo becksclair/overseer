@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
+import {
+  REDACTED_PASSPHRASE_MARKER,
+  sourceLabelsSchema,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
@@ -12,6 +16,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
+import { labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -303,6 +308,8 @@ export const contextPointerSchema = z
     updatedAt: z.string().trim().min(1).max(64),
     lastTouchedAt: z.string().trim().min(1).max(64),
     completedAt: z.string().trim().min(1).max(64).nullable(),
+    /** The outside sources behind it. Missing if one is unknown, and null if one is kept out. */
+    sources: sourceLabelsSchema.nullable().optional(),
   })
   .strict();
 
@@ -509,6 +516,8 @@ type ContextPointerRow = {
   updated_at: string;
   last_touched_at: string;
   completed_at: string | null;
+  /** Not there on a ledger whose move to the main conversation failed. */
+  sources?: string | null;
 };
 
 export function isUntrustedPointerTrust(trust: ContextPointerTrust): boolean {
@@ -1118,6 +1127,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     updatedAt: row.updated_at,
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
+    ...(row.sources && { sources: parseSources(row.sources) ?? null }),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -2001,6 +2011,12 @@ export class ContextPointerStore {
         validated.completedAt,
       );
 
+    labelPointer(
+      this.#database,
+      validated.parentSessionId,
+      validated.kind === "live_fork" ? "episode" : validated.kind,
+      validated.refId,
+    );
     return this.getByRef(validated.parentSessionId, validated.kind, validated.refId) ?? validated;
   }
 

@@ -47,7 +47,7 @@ export function makeFakeBrainFactory(
       // Like Pi: a reopened thread restores its transcript and the command IDs it admitted, and
       // answers a repeated command ID as accepted without running it.
       const history = options?.transcripts?.load(threadId) ?? [];
-      restored.set(agentId, history.length);
+      restored.set(agentId, history.filter(({ kind }) => kind === "message").length);
       const admitted = new Set(
         history.flatMap((record) => {
           const commandId = (JSON.parse(record.payload) as { commandId?: string }).commandId;
@@ -82,13 +82,13 @@ export function makeFakeBrainFactory(
           commandIds.push(action.commandId);
           turn += 1;
           const currentTurn = turn;
-          options?.transcripts?.commit(threadId, {
-            kind: "message",
-            payload: JSON.stringify({
-              commandId: action.commandId,
-              message: { role: "user", content: action.text },
-            }),
-          });
+          const { commandId } = action;
+          const message = { role: "user", content: action.text };
+          for (const [kind, payload] of [
+            ["admission", { commandId, eligible: false, message }],
+            ["message", { commandId, message }],
+          ] as const)
+            options?.transcripts?.commit(threadId, { kind, payload: JSON.stringify(payload) });
           queueMicrotask(async () => {
             try {
               const reply = await handler(agentId, action.text, currentTurn, context?.tools);

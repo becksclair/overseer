@@ -333,6 +333,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
+import { pluginSources, resultLabel } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -483,7 +484,7 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
   invoke(
     ...args: Parameters<OperatorToolBinding["invoke"]>
   ): Promise<
-    | { kind: "result"; value: { trust: "untrusted"; data: unknown } }
+    | { kind: "result"; value: { trust: "untrusted"; plugin: string; data: unknown } }
     | { kind: "denied" | "unavailable"; reason: string }
   >;
 };
@@ -7688,7 +7689,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !stillBound()) return denied;
             if (result.kind === "result") {
               turnTainted = true;
-              return { kind: "untrusted", source: "portable-mcp", data: result.value.data };
+              const { plugin, data } = result.value;
+              return {
+                kind: "untrusted",
+                source: "portable-mcp",
+                ...resultLabel(pluginSources(plugin)),
+                data,
+              };
             }
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;

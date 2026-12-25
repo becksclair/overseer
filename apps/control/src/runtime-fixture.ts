@@ -80,7 +80,7 @@ export class FakeOperator implements OperatorContract {
     const late = context?.background?.();
     this.actions.push(
       late && action.kind === "prompt"
-        ? { ...action, background: [action.background, late].filter(Boolean).join("\n\n") }
+        ? { ...action, background: [action.background, late.text].filter(Boolean).join("\n\n") }
         : action,
     );
     return { kind: "accepted", commandId: action.commandId };

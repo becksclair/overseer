@@ -885,6 +885,9 @@ test("a tool call ID is immutable within its scope and an uncertain retain canno
   }
 });
 
+/** Leaves the ledger as a daemon from before source labels wrote it. */
+const withoutLabels = (ledger: Ledger) => ledger.database.exec("DELETE FROM source_labels");
+
 function daemonCaptureFixture(ledger: Ledger, initialize = true) {
   if (initialize) {
     ledger.operatorDriver = "brain";
@@ -953,7 +956,10 @@ test("schema 41 preserves the current brain transcript and starts with capture o
       ...source,
     });
     expect(ledger.brainTranscripts.readPage(source, 0, 10)).toEqual([
-      { sequence: 1, capture: { role: "user", text: "Already in the brain before migration" } },
+      {
+        sequence: 1,
+        capture: { role: "user", text: "Already in the brain before migration", sources: [] },
+      },
     ]);
     const receipts = new HindsightReceipts(ledger.database);
     expect(receipts.captureDestination()).toBeNull();
@@ -1013,6 +1019,7 @@ test.each([
     // Simulate a queued answer marked eligible even after a private read.
     answer("Private");
     feed.commit("Next request");
+    withoutLabels(original);
     original.close();
 
     const ledger = new Ledger(path);
@@ -1082,6 +1089,7 @@ test.each([
     for (let index = 0; index < cursor; index++) {
       expect(receipts.accountCapture(scope, index, index + 1)).toBe(true);
     }
+    withoutLabels(original);
     original.close();
 
     const ledger = new Ledger(path);
@@ -1150,6 +1158,7 @@ test.each([
     turn("user", "Next request");
     turn("assistant", "Again: zebra-4417");
     expect(new HindsightReceipts(original.database).accountCapture(scope, 0, 2)).toBe(true);
+    withoutLabels(original);
     original.close();
 
     const ledger = new Ledger(path);

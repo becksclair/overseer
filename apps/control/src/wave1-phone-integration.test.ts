@@ -528,7 +528,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
           counters.portableReadInvocations += 1;
           return {
             kind: "result" as const,
-            value: { trust: "untrusted" as const, data: {} },
+            value: { trust: "untrusted" as const, plugin: "fixture", data: {} },
           };
         },
       }),

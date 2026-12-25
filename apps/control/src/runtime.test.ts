@@ -6670,7 +6670,10 @@ test.each([
             async invoke() {
               expect(isCurrent()).toBe(true);
               portableCalls++;
-              return { kind: "result", value: { trust: "untrusted", data } };
+              return {
+                kind: "result",
+                value: { trust: "untrusted", plugin: "fixture", data },
+              };
             },
           };
         },
@@ -6716,7 +6719,12 @@ test.each([
       const call = { toolCallId: "fixture-read-call" };
       const result = await foregroundTools.invoke(name, {}, call);
       if (name === "fixture_read_status") {
-        expect(result).toEqual({ kind: "untrusted", source: "portable-mcp", data });
+        expect(result).toEqual({
+          kind: "untrusted",
+          source: "portable-mcp",
+          sourceLabels: [{ kind: "connector", ref: "fixture" }],
+          data,
+        });
         expect(portableCalls).toBe(1);
       } else {
         expect(portableCalls).toBe(0);

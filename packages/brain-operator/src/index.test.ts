@@ -32,6 +32,7 @@ import {
   OllamaCloudChildManager,
   brainRunReceipt,
   firstPrivateRead,
+  helperSources,
   legacyBackground,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
@@ -513,7 +514,7 @@ describe("brain operator", () => {
       const sent = fixture.nextRequest();
       const dispatched = operator.dispatch(
         { kind: "prompt", commandId: "late", text: "Can I pay it?", background },
-        { background: () => late },
+        { background: () => (late ? { text: late, sources: [] } : undefined) },
       );
       await hold.reached;
       late = "Still allowed";
@@ -2229,17 +2230,18 @@ describe("brain tools", () => {
   });
 
   test.each([
-    ["google-calendar", { title: "Private event" }, "Private event"],
-    ["google-drive", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
-    ["gmail", { messagesTotal: 5193, messagesUnread: 4271 }, "4271"],
+    ["google-calendar", "calendar", { title: "Private event" }, "Private event"],
+    ["google-drive", "files", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
+    ["gmail", "mail", { messagesTotal: 5193, messagesUnread: 4271 }, "4271"],
     [
       "coding-worker",
+      "coding",
       { status: "idle", latest: "Synthetic worker reply" },
       "Synthetic worker reply",
     ],
   ] as const)(
-    "a %s read stays in chat but keeps later answers out of memory across restart",
-    async (source, data, value) => {
+    "answers after a %s read are kept with the label %s, and later ones across a restart as well",
+    async (source, kind, data, value) => {
       const fixture = startCodexSseFixture();
       const transcripts = memoryTranscripts(fixture);
       const before = await setup({ fixture, transcripts: transcripts.store });
@@ -2257,16 +2259,17 @@ describe("brain tools", () => {
         );
         return texts(await untilTerminal(events));
       };
-      const roles = () => transcripts.commits.flatMap(({ record }) => record.capture?.role ?? []);
-      for (const id of ["denied", "unavailable", "weather"]) {
-        const start = roles().length;
-        await run(before.operator, id, CALL);
-        expect(roles().slice(start)).toEqual(["user", "assistant"]);
-      }
+      const labels = () =>
+        captures(transcripts).flatMap(({ role, sources }) =>
+          role === "assistant" ? [sources ?? []] : [],
+        );
+      const weather = [{ kind: "location" as const }, { kind: "web" as const }];
+      const carried = weather.map((label) => ({ ...label, isCarried: true as const }));
+      for (const id of ["denied", "unavailable", "weather"]) await run(before.operator, id, CALL);
+      expect(labels()).toEqual([[], [], weather]);
 
-      const readStart = roles().length;
       expect((await run(before.operator, "read", CALL)).join("")).toContain(value);
-      expect(toolResults(transcripts).at(-1)?.details).toBe("exclude-from-memory");
+      expect(labels().at(-1)).toEqual([...carried, { kind }]);
       const result = fixture.requests.at(-1)?.toolOutputs.at(-1);
       expect(result).toContain(value);
       const target = before.operator.target;
@@ -2277,14 +2280,138 @@ describe("brain tools", () => {
       const reply = await run(await manager.bind(target), "follow-up", "Repeat the result");
       expect(reply.join("")).toBe(value);
       expect(fixture.requests.at(-1)?.toolOutputs).toContain(result);
-      expect(roles().slice(readStart)).toEqual(["user", "user"]);
+      expect(labels().at(-1)).toEqual([...carried, { kind, isCarried: true }]);
+      expect(captures(transcripts).filter(({ role }) => role === "user")).toEqual(
+        [CALL, CALL, CALL, CALL, "Repeat the result"].map((text) => ({ role: "user", text })),
+      );
 
-      const resetStart = roles().length;
       fixture.answer(() => "Clean");
       await run(await manager.create("voice-1", 2, MODEL), "clean", "Hello");
-      expect(roles().slice(resetStart)).toEqual(["user", "assistant"]);
+      expect(captures(transcripts).at(-1)).toEqual({ role: "assistant", text: "Clean" });
     },
   );
+
+  test.each([
+    ["1Password", { kind: "untrusted", source: "onepassword", data: { note: "zebra-4417" } }],
+    ["arbitrary code", { kind: "untrusted", source: "node-repl", data: "zebra-4417" }],
+    ["someone else's call", { kind: "untrusted", source: "phone_caller", data: "zebra-4417" }],
+    ["an unnamed source", { kind: "untrusted", source: "Not a name", data: "zebra-4417" }],
+    ["private context", { kind: "result", note: "zebra-4417", privateContext: true }],
+    [
+      "a kept-out source that claims a label",
+      { kind: "untrusted", source: "onepassword", data: "zebra-4417", sourceLabels: [] },
+    ],
+    [
+      "an unreadable label",
+      { kind: "untrusted", source: "a-plugin", data: "zebra-4417", sourceLabels: [{ kind: "x" }] },
+    ],
+  ])("answers after %s stay out of memory until a Reset", async (_, read) => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    const { binding } = lookupTool(() => read);
+    const events = await subscribe(before.operator);
+    await before.operator.dispatch(
+      { kind: "prompt", text: CALL, commandId: "read", ingestionPolicy: "eligible" },
+      { tools: binding },
+    );
+    const steps = await untilTerminal(events);
+    expect(texts(steps).join("")).toContain("zebra-4417");
+    expect(steps.some((step) => step.kind === "assistant-text" && "sources" in step)).toBe(false);
+    const target = before.operator.target;
+    await before.manager.close();
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    fixture.answer(() => "zebra-4417 again");
+    await runPrompt(await manager.bind(target), "next", "Repeat it");
+    expect(captures(transcripts)).toEqual([
+      { role: "user", text: CALL },
+      { role: "user", text: "Repeat it" },
+    ]);
+  });
+
+  test("a tool names its own sources, and the model never sees the labels", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const chat = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" } as const;
+    const { binding } = lookupTool(
+      () => ({ kind: "untrusted", source: "whatsapp", data: "Tuesday", sourceLabels: [chat] }),
+      () => ({ kind: "result", helpers: 2, sourceLabels: [{ kind: "mail" }] }),
+      // What a service returns is data. A label in it is not one.
+      () => ({ kind: "untrusted", source: "gmail", data: { sourceLabels: [{ kind: "notes" }] } }),
+    );
+    const replies = [];
+    for (const commandId of ["chat", "helper", "mail"]) {
+      const events = await subscribe(operator);
+      await operator.dispatch(
+        { kind: "prompt", text: CALL, commandId, ingestionPolicy: "eligible" },
+        { tools: binding },
+      );
+      replies.push(
+        ...(await untilTerminal(events)).flatMap((step) =>
+          step.kind === "assistant-text" ? [step.sources] : [],
+        ),
+      );
+    }
+    expect(replies).toEqual([
+      [chat],
+      [{ ...chat, isCarried: true }, { kind: "mail" }],
+      [{ ...chat, isCarried: true }, { kind: "mail" }],
+    ]);
+    const outputs = fixture.requests.at(-1)!.toolOutputs;
+    expect(outputs[0]).not.toContain("Climbing club");
+    expect(outputs[1]).toContain('"helpers":2');
+    expect(outputs[1]).not.toContain("sourceLabels");
+  });
+
+  test("a helper names what it read itself, and nothing of it is offered to memory", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { manager } = await setup({ fixture });
+    const helper = await manager.createSubagent("club", MODEL, "Read messages", {
+      transcripts: transcripts.store,
+    });
+    const { binding } = lookupTool(() => ({ kind: "untrusted", source: "whatsapp", data: "Hi" }));
+    const events = await subscribe(helper);
+    await helper.dispatch(
+      { kind: "prompt", text: CALL, commandId: "read", ingestionPolicy: "exclude" },
+      { tools: binding },
+    );
+    const said = (await untilTerminal(events)).flatMap((step) =>
+      step.kind === "assistant-text" ? [step.sources] : [],
+    );
+    expect(said).toEqual([[{ kind: "whatsapp" }]]);
+    expect(captures(transcripts)).toEqual([]);
+    expect(helperSources(transcripts.threads.get("subagent:club")!)).toEqual([
+      { kind: "whatsapp" },
+    ]);
+  });
+
+  test("background and a call's dialogue bring their own labels, across a restart too", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const before = await setup({ fixture, transcripts: transcripts.store });
+    fixture.answer(() => "Answer");
+    await runPrompt(before.operator, "one", "What is waiting?", {
+      background: "Two unread messages",
+      backgroundSources: [{ kind: "whatsapp" }],
+    });
+    const target = before.operator.target;
+    await before.manager.close();
+
+    const { manager } = await setup({ fixture, transcripts: transcripts.store });
+    const operator = await manager.bind(target);
+    await runPrompt(operator, "two", "And then?");
+    await runPrompt(operator, "three", "And now?", { background: "Something unnamed" });
+    expect(captures(transcripts)).toEqual([
+      { role: "user", text: "What is waiting?" },
+      { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp" }] },
+      { role: "user", text: "And then?" },
+      { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp", isCarried: true }] },
+      { role: "user", text: "And now?" },
+    ]);
+  });
 
   test("a prompt's tools serve its run, fence untrusted output, and end with it", async () => {
     const fixture = startCodexSseFixture();
@@ -14175,13 +14302,13 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect((await untilTerminal(e1)).at(-1)?.kind).toBe("completed");
 
     // Turn 2 adds enough tokens to exceed compactAtTokens=120 before turn 3.
-    await runOnce(operator, "Second turn ".repeat(30));
+    await runPrompt(operator, "t2", "Second turn ".repeat(30));
     const rawCountBefore = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
       (r) => r.kind === "message",
     ).length;
 
     // Turn 3 triggers blocking compaction before sending to provider.
-    await runOnce(operator, "Third turn final question ".repeat(25));
+    await runPrompt(operator, "t3", "Third turn final question ".repeat(25));
 
     const allRecords = transcripts.threads.get(operator.target.threadId) ?? [];
     const compactions = allRecords.filter((r) => r.kind === "compaction");
@@ -14231,7 +14358,6 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
         return { ok: true };
       },
     };
-    const capturesBefore = transcripts.commits.filter((c) => c.record.capture).length;
     const e4 = await subscribe(resumed);
     await resumed.dispatch(
       {
@@ -14245,11 +14371,8 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     expect((await untilTerminal(e4)).at(-1)?.kind).toBe("completed");
     // Pre-compaction `obsidian` source is still tracked after restart!
     expect(seenSources).toEqual([["obsidian"]]);
-    // Pre-compaction personal read still prevents assistant answer capture after restart!
-    const newCaptures = transcripts.commits
-      .slice(capturesBefore)
-      .flatMap((c) => (c.record.capture ? [c.record.capture] : []));
-    expect(newCaptures.some((c) => c.role === "assistant")).toBe(false);
+    // The label of the pre-compaction read still marks answers after restart.
+    expect(captures(transcripts).at(-1)?.sources).toEqual([{ kind: "notes", isCarried: true }]);
     // Compacted summary message is present in the restored provider request.
     expect(
       fixture.requests

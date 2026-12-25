@@ -209,8 +209,12 @@ export function startHindsightCapture({
               ((row.capture?.role === "user" && legacyBackground(text)) ||
                 text.includes(REDACTED_PASSPHRASE_MARKER) ||
                 phoneCaller.test(text));
-            return excludedCapture ||
-              (first !== undefined && row.sequence > first && row.capture?.role === "assistant")
+            // One without labels is from before them. What it drew on has to be looked up.
+            const sources = row.capture?.sources;
+            const drewOnOthers = sources
+              ? sources.length > 0
+              : first !== undefined && row.sequence > first && row.capture?.role === "assistant";
+            return excludedCapture || drewOnOthers
               ? { sequence: row.sequence, capture: null }
               : row;
           });

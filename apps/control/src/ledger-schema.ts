@@ -1,2 +1,2 @@
 // Offline readers need the supported version without loading the migration code.
-export const SCHEMA_VERSION = 81;
+export const SCHEMA_VERSION = 82;

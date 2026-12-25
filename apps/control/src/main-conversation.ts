@@ -7,6 +7,7 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
+import { labelPointer } from "./source-labels.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -200,8 +201,9 @@ type Work = { sessionId: string; kind: WorkKind; refId: string };
 
 /**
  * Hides the pointer of a piece of work from the other legs while one of its sources is kept out of
- * memory. The answer is stored with the pointer, because a call reads many of them. What the others
- * have read of it goes as well, unless it is uncertain whether the source reached the work.
+ * memory, and labels it with what the work drew on. The answer is stored with the pointer, because a
+ * call reads many of them. What the others have read of it goes as well, unless it is uncertain
+ * whether the source reached the work.
  */
 export function settleWork(database: Database, { sessionId, kind, refId }: Work): void {
   if (!tableExists(database, "work_sources")) return;
@@ -215,6 +217,7 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
       .all(sessionId, kind, refId);
     for (const { pointer_id, reached } of pointers)
       if (reached) withdrawPointer(database, pointer_id);
+    labelPointer(database, sessionId, kind, refId);
   });
 }
 

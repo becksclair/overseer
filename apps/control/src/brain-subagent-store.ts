@@ -1,11 +1,17 @@
 import type { Database } from "bun:sqlite";
-import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+import {
+  helperSources,
+  type BrainTranscriptRecord,
+  type BrainTranscripts,
+} from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
+import type { Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
+import { helperSource, recordSources } from "./source-labels.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -411,6 +417,28 @@ export class BrainSubagentStore {
     if (taskId) linkWork(this.#ready(), work, [taskId]);
     const threadId = brainThreadId(sessionId, threadGeneration);
     lendLegReads(this.#ready(), { sessionId, threadId }, work);
+    this.settleSources(refId);
+  }
+
+  /** The outside sources this subagent has read until now, by its own records. */
+  sourcesOf(agentId: string): Sources {
+    try {
+      return helperSources(this.transcripts.load(`subagent:${agentId}`));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Labels its pointer with what it has read. */
+  settleSources(agentId: string): void {
+    const record = this.get(agentId);
+    if (record)
+      recordSources(
+        this.#ready(),
+        record.voiceSessionId,
+        helperSource(agentId),
+        this.sourcesOf(agentId),
+      );
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {

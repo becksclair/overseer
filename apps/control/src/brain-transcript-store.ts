@@ -1,6 +1,13 @@
 import type { Database } from "bun:sqlite";
 import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+import type { Sources } from "@overseer/protocol";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
+import {
+  brainMessageSource,
+  hasSourceLabels,
+  parseSources,
+  recordSources,
+} from "./source-labels.ts";
 
 type Transaction = <T>(operation: () => T) => T;
 
@@ -14,7 +21,8 @@ export type BrainCaptureScope = { voiceSessionId: string; threadGeneration: numb
 export type BrainCaptureRow = {
   /** Order within the generation, from 1, without gaps. */
   sequence: number;
-  capture: { role: "user" | "assistant"; text: string } | null;
+  /** Without `sources` it is from before labels, so what it drew on has to be looked up. */
+  capture: { role: "user" | "assistant"; text: string; sources?: Sources } | null;
 };
 
 /** A committed turn that memory may keep, announced once its row commits. */
@@ -113,12 +121,17 @@ export class BrainTranscriptStore {
   /** Up to `limit` rows of one generation after `afterSequence`, in sequence order. */
   readPage(scope: BrainCaptureScope, afterSequence: number, limit: number): BrainCaptureRow[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error(`Invalid page limit ${limit}`);
+    const labels = hasSourceLabels(this.#database)
+      ? `(SELECT labels FROM source_labels WHERE session_id = voice_session_id
+          AND source = 'brain:' || thread_generation || ':' || sequence)`
+      : "NULL";
     return this.#database
       .query<
-        Pick<Row, "sequence" | "capture_role" | "capture_text">,
+        Pick<Row, "sequence" | "capture_role" | "capture_text"> & { labels: string | null },
         [string, number, number, number]
       >(`
-        SELECT sequence, capture_role, capture_text FROM brain_transcript_entries
+        SELECT sequence, capture_role, capture_text, ${labels} AS labels
+        FROM brain_transcript_entries
         WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ?
         ORDER BY sequence
         LIMIT ?
@@ -129,7 +142,11 @@ export class BrainTranscriptStore {
         capture:
           row.capture_role === null || row.capture_text === null
             ? null
-            : { role: row.capture_role, text: row.capture_text },
+            : {
+                role: row.capture_role,
+                text: row.capture_text,
+                ...(row.labels !== null && { sources: parseSources(row.labels) }),
+              },
       }));
   }
 
@@ -153,6 +170,10 @@ export class BrainTranscriptStore {
 
   #commit(threadId: string, record: BrainTranscriptRecord): void {
     const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
+    const sources = record.capture?.sources ?? [];
+    // Without its label, memory would take what someone else said for the assistant's own knowledge.
+    const capture =
+      sources.length > 0 && !hasSourceLabels(this.#database) ? undefined : record.capture;
     const sequence = this.#transaction(() => {
       const next =
         (this.#database
@@ -175,19 +196,26 @@ export class BrainTranscriptStore {
           next,
           record.kind,
           record.payload,
-          record.capture?.role ?? null,
-          record.capture?.text ?? null,
+          capture?.role ?? null,
+          capture?.text ?? null,
           new Date().toISOString(),
+        );
+      if (capture)
+        recordSources(
+          this.#database,
+          voiceSessionId,
+          brainMessageSource(threadGeneration, next),
+          sources,
         );
       return next;
     });
-    if (record.capture === undefined) return;
+    if (capture === undefined) return;
     const turn: BrainTurn = {
       voiceSessionId,
       threadGeneration,
       sequence,
-      role: record.capture.role,
-      text: record.capture.text,
+      role: capture.role,
+      text: capture.text,
     };
     for (const listener of this.#listeners) {
       try {

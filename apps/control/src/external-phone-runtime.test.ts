@@ -127,7 +127,7 @@ function portableBinding(toolNames: readonly string[], onInvoke: () => void) {
       onInvoke();
       return {
         kind: "result" as const,
-        value: { trust: "untrusted" as const, data: {} },
+        value: { trust: "untrusted" as const, plugin: "fixture", data: {} },
       };
     },
   };

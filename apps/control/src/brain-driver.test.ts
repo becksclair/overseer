@@ -385,7 +385,9 @@ describe("brain driver", () => {
       ]);
       // The answer may draw on the private turn still in the context, so only the eligible
       // request itself is offered until a Reset starts a clean generation.
-      expect(captured(ledger, "voice-1")).toEqual([{ role: "user", text: "Public follow-up" }]);
+      expect(captured(ledger, "voice-1")).toEqual([
+        { role: "user", text: "Public follow-up", sources: [] },
+      ]);
       expect(JSON.stringify(captured(ledger, "voice-1"))).not.toContain("7731");
     } finally {
       await runtime.close();
@@ -550,7 +552,10 @@ describe("brain driver", () => {
           ]);
           expect(requests).toEqual(["GET https://api.fastmail.com/jmap/session", `POST ${apiUrl}`]);
           expect(tokenReads).toBe(1);
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
+          expect(captured(ledger, sessionId).map((turn) => turn.sources)).toEqual([
+            [],
+            [{ kind: "mail" }],
+          ]);
         } else {
           expect(tokenReads).toBe(0);
           expect(requests).toEqual([]);
@@ -685,7 +690,10 @@ describe("brain driver", () => {
           expect(output).not.toContain("Synthetic description");
           expect(sent).toEqual(["initialize", "notifications/initialized", "tools/call"]);
           expect(tokenReads).toBe(1);
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
+          expect(captured(ledger, sessionId).map((turn) => turn.sources)).toEqual([
+            [],
+            [{ kind: "calendar" }],
+          ]);
         } else {
           expect(tokenReads).toBe(0);
           expect(sent).toEqual([]);
@@ -1551,7 +1559,10 @@ describe("brain driver", () => {
           expect(fixture.requests[1]!.toolOutputs).toEqual([
             `<${fence} source="gmail">${JSON.stringify(expected)}</${fence}>`,
           ]);
-          expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+          expect(captured(ledger, sessionId)).toMatchObject([
+            { role: "user", text: instruction, sources: [] },
+            { role: "assistant", sources: [{ kind: "mail" }] },
+          ]);
         }
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
         expect(JSON.stringify(fixture.requests)).not.toContain("6011");
@@ -1567,7 +1578,7 @@ describe("brain driver", () => {
       }
 
       // The connector is gone on restart, but its result stays in this generation's chat, so
-      // later answers that repeat it stay out of automatic memory capture.
+      // later answers that repeat it still have its label.
       if (scenario !== "admin") return;
       const prior = fixture.requests[1]!.toolOutputs[0]!;
       for (const turn of [1, 2]) {
@@ -1582,12 +1593,12 @@ describe("brain driver", () => {
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
           expect(request.toolOutputs).toContain(prior);
-          expect(captured(reopened, sessionId)).not.toContainEqual(
-            expect.objectContaining({ text: expect.stringContaining("4271") }),
-          );
-          expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
-            Array(turn + 1).fill("user"),
-          );
+          expect(captured(reopened, sessionId)).toHaveLength(2 * (turn + 1));
+          expect(captured(reopened, sessionId).at(-1)).toEqual({
+            role: "assistant",
+            text: "4271 unread",
+            sources: [{ kind: "mail", isCarried: true }],
+          });
           expect([tokens, requests.length]).toEqual([1, 1]);
           expect(next.t3.created).toEqual([]);
           expect(next.t3.actions).toEqual([]);
@@ -1670,7 +1681,10 @@ describe("brain driver", () => {
       // The note's text never appears outside the fence, so it cannot close it early.
       expect(fixture.requests[1]!.toolOutputs[0]!.match(/<\/untrusted_data_/g)).toHaveLength(1);
       expect(fixture.requests[1]!.instructions.join("\n")).not.toContain("marker-7d1c");
-      expect(captured(ledger, "voice-1").map((turn) => turn.role)).toEqual(["user"]);
+      expect(captured(ledger, "voice-1").map((turn) => turn.sources)).toEqual([
+        [],
+        [{ kind: "notes" }],
+      ]);
       expect(t3.created).toEqual([]);
     } finally {
       socket.close();

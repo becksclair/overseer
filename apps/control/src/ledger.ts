@@ -195,6 +195,7 @@ import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
+import { createSourceLabels } from "./source-labels.ts";
 
 export { SCHEMA_VERSION };
 
@@ -1498,6 +1499,11 @@ export class Ledger {
       });
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
+    if (version < 82)
+      this.transaction(() => {
+        createSourceLabels(this.database);
+        this.database.exec("PRAGMA user_version = 82");
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */

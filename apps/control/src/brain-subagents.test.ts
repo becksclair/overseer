@@ -13,6 +13,7 @@ import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { append, excludeTask, startSession } from "./main-conversation-fixture.ts";
+import { recordSources } from "./source-labels.ts";
 import { PLUGIN_DISCOVERY_PROMPT } from "./operator-drivers.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -1298,6 +1299,86 @@ test("a helper is hidden from other sessions once any task that used it is kept 
     expect(lent()).toEqual([kept, reused].toSorted());
     excludeTask(ledger, "monday", "private-too");
     expect(lent()).toEqual([kept]);
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("what a helper found reaches the Brain and its pointer with what the helper read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-sources-"));
+  const ledger = new Ledger(":memory:");
+  startSession(ledger, "monday");
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: dir,
+    roots: [],
+  });
+  const reads = (agentId: string, source: string, details?: object) =>
+    ledger.subagents.transcripts.commit(`subagent:${agentId}`, {
+      kind: "message",
+      payload: JSON.stringify({
+        message: {
+          role: "toolResult",
+          content: [
+            { type: "text", text: `<untrusted_data_${"a".repeat(32)} source="${source}">"Found"` },
+          ],
+          ...details,
+        },
+      }),
+    });
+  const club = { kind: "whatsapp", ref: "whatsapp-mcp" } as const;
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory((agentId, prompt) => {
+      if (prompt === "club") reads(agentId, "portable-mcp", { details: { sourceLabels: [club] } });
+      if (prompt === "screen") reads(agentId, "sky-cua");
+      return "They meet on Tuesday";
+    }),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: dir,
+    pluginsRoots: [],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    append(ledger, "monday", { type: "TaskAccepted", payload: { title: "Ask" }, taskId: "ask" });
+    recordSources(ledger.database, "monday", "ask", [{ kind: "calendar" }]);
+    const tools = coordinator.bind({
+      sessionId: "monday",
+      threadGeneration: 1,
+      taskId: "ask",
+      isCurrent: () => true,
+    });
+    const invoke = (name: string, args: object) => tools.invoke(name, args, { toolCallId: name });
+    const spawn = async (message: string) =>
+      (await invoke("spawn_agent", { task_name: message, message })) as {
+        data: { agentId: string };
+      };
+    const pointerOf = (agentId: string) => {
+      refreshScopedPointers(ledger, "monday", 1);
+      return ledger.contextPointers.getByRef("monday", "subagent", agentId);
+    };
+
+    const plain = await spawn("sums");
+    expect(plain).toMatchObject({ sourceLabels: [] });
+    expect(pointerOf(plain.data.agentId)?.sources).toEqual([{ kind: "calendar" }]);
+
+    const asked = await spawn("club");
+    expect(asked).toMatchObject({ sourceLabels: [club] });
+    expect(pointerOf(asked.data.agentId)?.sources).toEqual([{ kind: "calendar" }, club]);
+    expect(await invoke("list_agents", {})).toMatchObject({ sourceLabels: [club] });
+
+    const saw = await spawn("screen");
+    expect(saw).toMatchObject({ privateContext: true });
+    expect(pointerOf(saw.data.agentId)?.sources).toBeNull();
+    expect(await invoke("list_agents", {})).toMatchObject({ privateContext: true });
+    expect(await invoke("close_agent", { target: saw.data.agentId })).toMatchObject({
+      sourceLabels: [],
+    });
   } finally {
     await coordinator.close();
     await pool.close();

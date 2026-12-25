@@ -6,7 +6,7 @@ import type {
   OperatorToolBinding,
   TrustTier,
 } from "@overseer/operator-contract";
-import type { BrainChoice } from "@overseer/protocol";
+import { joinSources, type BrainChoice } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -47,6 +47,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
+import { resultLabel } from "./source-labels.ts";
 import {
   modelUnavailable,
   SPAWN_PROFILE_IDS,
@@ -686,9 +687,15 @@ export class BrainSubagentCoordinator {
 
   /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
   nextResults(voiceSessionId: string, threadGeneration: number) {
-    return this.#feed.next(
-      `${voiceSessionId}/${threadGeneration}`,
-      this.workerResults(voiceSessionId, threadGeneration),
+    const results = this.workerResults(voiceSessionId, threadGeneration);
+    const next = this.#feed.next(`${voiceSessionId}/${threadGeneration}`, results);
+    return (
+      next && {
+        ...next,
+        sources: joinSources(
+          results?.map(({ handle }) => this.#options.store.sourcesOf(handle)) ?? [],
+        ),
+      }
     );
   }
 
@@ -718,6 +725,13 @@ export class BrainSubagentCoordinator {
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
     };
+  }
+
+  /** Labels a tool result that repeats what these workers found. */
+  #label(records: readonly Pick<BrainSubagentRecord, "agentId">[]) {
+    return resultLabel(
+      joinSources(records.map(({ agentId }) => this.#options.store.sourcesOf(agentId))),
+    );
   }
 
   #notifyChanged(voiceSessionId: string): void {
@@ -1204,6 +1218,7 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
+            sourceLabels: [],
             data: {
               plugins,
               // Read right before a worker is briefed, and "let me see it first" is easily taken
@@ -1235,6 +1250,7 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
+            ...this.#label(records),
             data: {
               agents: records.map((record) =>
                 this.#summary(record, sessionContext, ephemeralReplay || call.signal?.aborted),
@@ -1275,6 +1291,7 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
+            ...this.#label([inspected.agent]),
             data: inspected,
           };
         }
@@ -1307,6 +1324,7 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
+            sourceLabels: [],
             data: { agentId: record.agentId, status: "closed" },
           };
         }
@@ -1647,6 +1665,7 @@ export class BrainSubagentCoordinator {
         return {
           kind: "untrusted" as const,
           source: "portable-mcp",
+          ...this.#label([record]),
           data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
         };
       }
@@ -1659,6 +1678,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
+        ...this.#label([record]),
         data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
       };
     } catch (error) {
@@ -1815,6 +1835,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
+        ...this.#label([record]),
         data: this.#summary(record, sessionContext, parentSignal?.aborted),
       };
     }
@@ -1827,6 +1848,7 @@ export class BrainSubagentCoordinator {
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
+      ...this.#label([record]),
       data: this.#summary(record, sessionContext, parentSignal?.aborted),
     };
   }
@@ -2102,14 +2124,18 @@ export class BrainSubagentCoordinator {
       }
     }
 
-    const agents = validIds
+    const records = validIds
       .map((id) => this.#options.store.get(id))
-      .filter((rec): rec is BrainSubagentRecord => rec !== undefined)
-      .map((record) => this.#summary(record, sessionContext, parentSignal?.aborted));
+      .filter((rec): rec is BrainSubagentRecord => rec !== undefined);
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      data: { agents },
+      ...this.#label(records),
+      data: {
+        agents: records.map((record) =>
+          this.#summary(record, sessionContext, parentSignal?.aborted),
+        ),
+      },
     };
   }
 
@@ -2268,6 +2294,7 @@ export class BrainSubagentCoordinator {
         live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
         if (runId !== undefined) this.#settleRun(live.agentId, runId);
+        this.#options.store.settleSources(live.agentId);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
         this.#notifyChanged(live.voiceSessionId);

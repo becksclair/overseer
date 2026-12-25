@@ -7,10 +7,20 @@ import {
   type OperatorModelChoice,
   type OperatorSettings,
   type OperatorSubagent,
+  type SourceLabel,
+  type Sources,
   type TaskSteerTranscriptTail,
   type TrustTier,
 } from "@overseer/protocol";
 export { REDACTED_PASSPHRASE_MARKER, type TrustTier };
+export {
+  ContextSources,
+  joinSources,
+  sourceLabelsSchema,
+  type SourceKind,
+  type SourceLabel,
+  type Sources,
+} from "@overseer/protocol";
 
 /** Backends can omit options when a model uses its defaults. */
 export const operatorModelSelectionSchema = z.object({
@@ -72,9 +82,11 @@ export type OperatorAction =
       /**
        * Untrusted facts the host found for this request, set only by Overseer and never part of
        * what the owner said. An operator that keeps memory keeps the owner's words capturable, but
-       * neither this nor any later answer that could draw on it.
+       * never this.
        */
       background?: string;
+      /** What the background drew on. Without it, no later answer that could use it is kept either. */
+      backgroundSources?: Sources;
       commandId: string;
       /** Policy on the task's original receipt, including for steers and retries. */
       ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
@@ -181,6 +193,8 @@ export type OperatorEvent =
       text: string;
       finalized: true;
       displayed?: true;
+      /** What it may draw on. Missing if that is unknown or memory must not keep it. */
+      sources?: readonly SourceLabel[];
       /** A generic spoken summary depends on at least one of these displays reaching the chat. */
       displayEventIds?: string[];
     };
@@ -373,6 +387,8 @@ export type OperatorToolBinding = {
       readonly calendarStillAuthorized?: () => boolean;
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
+      /** Host-only: what the arguments may draw on. Missing if memory must not keep it. */
+      readonly sources?: readonly SourceLabel[];
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
       readonly desktopBatch?: {
         readonly index: number;
@@ -400,7 +416,7 @@ export type OperatorDispatchContext = {
    * Background read when the prompt is admitted, after the credential check, and added to the
    * action's own. What was withdrawn during that wait stays out.
    */
-  background?: () => string | undefined;
+  background?: () => { text: string; sources: Sources } | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   tools?: OperatorToolBinding;

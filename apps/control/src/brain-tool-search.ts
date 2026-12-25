@@ -281,6 +281,7 @@ export class DeferredToolRegistry {
             return {
               kind: "untrusted",
               source: "portable-mcp",
+              sourceLabels: [],
               data: {
                 loaded: loadedEntries,
                 totalDeferredRemaining,

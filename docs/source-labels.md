@@ -6,13 +6,13 @@ Design for the rest of the Foundation stage of [ADR 0005](adr/0005-one-continuou
 
 `{ kind, ref?, name?, isCarried? }`
 
-- `kind`: `calendar`, `notes`, `whatsapp`, `mail`, `contacts`, `location`, `web`, `files`, `coding`, `memory`, `session` (another session) or `connector` (any other plugin).
+- `kind`: `calendar`, `notes`, `whatsapp`, `mail`, `contacts`, `location`, `web`, `files`, `coding`, `memory`, `session` (another session), `phone` (what an errand brought back) or `connector` (any other plugin).
 - `ref`: a stable ID, such as a chat or thread. It never leaves the daemon. `name` says whose chat it is. It is outside text, so it is scrubbed and fenced.
 - `isCarried`: not read in this turn, but the context still holds something drawn from it. Otherwise "so, one o'clock" a turn after a message would pass as the assistant's own knowledge.
 
-The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. A helper's report carries the helper's labels. No text is inspected.
+The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. A helper's report carries the helper's labels, and a helper that read something kept out keeps out what the thread says after it. No text is inspected.
 
-**Storage.** `source_labels (session_id, owner_kind, owner_id, kind, ref, name, carried)` covers voice turns, Brain records and recaps, and goes with the session. Kind `none` means known to have no outside source. No row means unknown. Pointers keep a copy in a new column, written by `settleWork` like `kept_out`, so listing needs no join.
+**Storage.** `source_labels (session_id, source, labels)` has one row for each task, spoken turn, helper and saved Brain message, and goes with the session. `labels` is JSON: an empty list means known to have no outside source, null means kept out of memory. No row means unknown. A pointer keeps the union of what it was written from in a new column, written by `settleWork` like `kept_out`, so listing needs no join.
 
 | Carrier            | How labels reach it                                                                                                                        |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -61,16 +61,15 @@ The source does not contain the `/ext/overseer/v1` extension that Overseer talks
 
 ## Migration
 
-One additive step after the existing backup. Old pointers and recaps stay unknown: `owner_memory` ones behave as today, the rest stay handles. Only old Brain records and helpers whose tool results name their source get labels. A call does not qualify, because what its voice was told was never recorded. Replies skipped earlier are not saved afterwards.
+One additive step after the existing backup. Old pointers and recaps stay unknown: `owner_memory` ones behave as today, the rest stay handles. Only old Brain records and helpers whose tool results name their source get labels, read from those records when they are needed. A call does not qualify, because what its voice was told was never recorded. Replies skipped earlier are not saved afterwards.
 
 ## Commits
 
 1. Measure listing, automatic peek and end of turn.
-2. Label type, table and migration.
-3. Labels on Brain records, tools and helpers.
-4. Labels on voice turns, recaps, briefs and pointers.
-5. Memory: the rule, the claim line, recall.
-6. Titles on calls.
-7. A check for a development memory bank.
-8. Raw outside text becomes a pointer, once each provider has been shown to accept such a thread.
-9. Measure again. Update the ADR and README.
+2. Label type, table and migration. Labels on Brain records, tools, helpers and pointers.
+3. Labels on voice turns, recaps and briefs.
+4. Memory: the rule, the claim line, recall.
+5. Titles on calls.
+6. A check for a development memory bank.
+7. Raw outside text becomes a pointer, once each provider has been shown to accept such a thread.
+8. Measure again. Update the ADR and README.

@@ -102,14 +102,14 @@ describe("brain transcript store", () => {
     // Pages are bounded, stay within one generation, and carry null for rows memory skips.
     const first = { voiceSessionId: "voice-1", threadGeneration: 1 };
     expect(store.readPage(first, 1, 2)).toEqual([
-      { sequence: 2, capture: { role: "user", text: "hello" } },
+      { sequence: 2, capture: { role: "user", text: "hello", sources: [] } },
       { sequence: 3, capture: null },
     ]);
     expect(store.readPage(first, 3, 10)).toEqual([
-      { sequence: 4, capture: { role: "assistant", text: "hi" } },
+      { sequence: 4, capture: { role: "assistant", text: "hi", sources: [] } },
     ]);
     expect(store.readPage({ voiceSessionId: "voice-1", threadGeneration: 2 }, 0, 10)).toEqual([
-      { sequence: 1, capture: { role: "user", text: "missed" } },
+      { sequence: 1, capture: { role: "user", text: "missed", sources: [] } },
     ]);
     expect(() => store.readPage(first, 0, 0)).toThrow("Invalid page limit");
   });

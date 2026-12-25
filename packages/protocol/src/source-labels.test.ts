@@ -1,0 +1,38 @@
+import { expect, test } from "bun:test";
+import { ContextSources, joinSources, type SourceLabel } from "./source-labels.ts";
+
+const chat: SourceLabel = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" };
+const mail: SourceLabel = { kind: "mail" };
+
+test("a source read for an earlier turn stays, marked as carried, until it is read again", () => {
+  const context = new ContextSources();
+  expect(context.current).toEqual([]);
+  context.add([chat]);
+  context.carry();
+  context.add([mail]);
+  expect(context.current).toEqual([{ ...chat, isCarried: true }, mail]);
+
+  context.add([{ ...chat, name: "Climbing club (Tuesday)" }]);
+  expect(context.current).toEqual([mail, { ...chat, name: "Climbing club (Tuesday)" }]);
+  // Something drawn from it later does not make it older.
+  context.add([{ ...chat, isCarried: true }]);
+  expect(context.current).toHaveLength(2);
+  expect(context.current?.some((label) => label.isCarried)).toBe(false);
+});
+
+test("chats are told apart by their ID, and by name only without one", () => {
+  expect(joinSources([[chat], [{ ...chat, ref: "chat-2" }], [chat]])).toHaveLength(2);
+  expect(
+    joinSources([
+      [{ kind: "notes", name: "Garden" }],
+      [{ kind: "notes", name: "Boat" }],
+      [{ kind: "notes", name: "Boat" }],
+    ]),
+  ).toHaveLength(2);
+});
+
+test("one text that must be kept out keeps out everything written from it", () => {
+  expect(joinSources([])).toEqual([]);
+  expect(joinSources([[], [mail]])).toEqual([mail]);
+  expect(joinSources([[mail], undefined, []])).toBeUndefined();
+});

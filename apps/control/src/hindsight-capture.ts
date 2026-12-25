@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightLiveQueue } from "./hindsight-live.ts";
@@ -13,7 +14,7 @@ import {
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
 
-type CaptureText = { role: "user" | "assistant"; text: string };
+type CaptureText = { role: "user" | "assistant"; text: string; sources?: Sources };
 export type HindsightCaptureRow = { sequence: number; capture: CaptureText | null };
 export type ReadHindsightCapture = (
   scope: HindsightScope,
