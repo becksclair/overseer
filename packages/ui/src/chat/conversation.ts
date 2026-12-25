@@ -64,7 +64,7 @@ const OUT_OF_REACH =
   "Overseer is out of reach right now. Your conversation is safe and appears as soon as the connection is back.";
 const OFFLINE = "Offline. New messages appear as soon as the connection is back.";
 const OUTDATED =
-  "Overseer on your computer needs an update before your conversation can appear here. It appears by itself after that, and what you write until then waits.";
+  "Overseer needs an update on the computer it runs on before your conversation can appear here. It appears by itself after that, and what you write until then waits.";
 const REACH = new Map<string | undefined, Reach>([
   [OUT_OF_REACH, "offline"],
   [OFFLINE, "offline"],
@@ -156,6 +156,8 @@ export function createConversation(options: ConversationOptions) {
   let leg: ConversationLeg | undefined;
   /** The leg this device writes to: the one it is connected to, or else the one it was given. */
   let own: string | undefined;
+  /** All that it wrote to since the app was opened. */
+  const mine = new Set<string>();
   /** The leg whose events the app got last. */
   let told: string | undefined;
   let connected = false;
@@ -182,6 +184,8 @@ export function createConversation(options: ConversationOptions) {
   let isRefused = false;
   /** It refused two after another, and the second is never asked for again either. */
   let isStale = false;
+  /** So often in a row it did not take the position after which updates were asked for. */
+  let refusals = 0;
   let again: (() => void) | undefined;
   let notice: string | undefined;
   let isOutdated = false;
@@ -191,13 +195,14 @@ export function createConversation(options: ConversationOptions) {
 
   /** Every question to the daemon goes through here. */
   async function ask<T>(question: Promise<T>): Promise<T> {
+    const life = lives;
     try {
       const answer = await question;
-      isOutdated = false;
+      if (life === lives) isOutdated = false;
       return answer;
     } catch (error) {
       // It is reachable and does not know the conversation at all.
-      isOutdated = codeOf(error) === "HTTP_404";
+      if (life === lives) isOutdated = codeOf(error) === "HTTP_404";
       throw error;
     }
   }
@@ -218,12 +223,12 @@ export function createConversation(options: ConversationOptions) {
     if (next) tasks.set(event.taskId, next);
     else tasks.delete(event.taskId);
   }
-  /** An earlier leg of this device is not elsewhere. */
+  /** An earlier leg of this device is not elsewhere, as far as its name can tell. */
   function isHere(sessionId: string) {
-    if (sessionId === own) return true;
+    if (mine.has(sessionId)) return true;
     const device = devices.get(sessionId);
-    const mine = own === undefined ? undefined : devices.get(own);
-    return Boolean(device?.name) && device?.name === mine?.name && device?.kind === mine?.kind;
+    const here = own === undefined ? undefined : devices.get(own);
+    return Boolean(device?.name) && device?.name === here?.name && device?.kind === here?.kind;
   }
   function elsewhere(sessionId: string | undefined): string | undefined {
     if (sessionId === undefined || own === undefined || isHere(sessionId)) return;
@@ -237,12 +242,14 @@ export function createConversation(options: ConversationOptions) {
           taskId,
           state,
           text,
-          place: elsewhere(sessionId) ?? "on this device",
+          // Another device can have the same name.
+          place: mine.has(sessionId) ? "on this device" : placeOf(devices.get(sessionId)),
         })),
     );
   }
   function setOwn(sessionId: string | undefined) {
     own = sessionId;
+    if (own !== undefined) mine.add(own);
     timeline.setLegs(own);
     showElsewhere();
   }
@@ -384,7 +391,7 @@ export function createConversation(options: ConversationOptions) {
       const timer = setTimeout(done, retryAfter(failures));
       function done() {
         clearTimeout(timer);
-        again = undefined;
+        if (again === done) again = undefined;
         resolve();
       }
       again = done;
@@ -450,8 +457,11 @@ export function createConversation(options: ConversationOptions) {
     return reachesNamed(page) ? page : askPage({ limit });
   }
 
-  /** Reads the conversation anew, back to where the reader is. Tries until it works. */
-  function load(): Promise<void> {
+  /**
+   * Reads the conversation anew, back to where the reader is, and at first waits as after so many
+   * failures. Tries until it works. Until then the chat keeps what it has.
+   */
+  function load(failed = 0): Promise<void> {
     const run = ++reading;
     isBehind = true;
     readingOlder = undefined;
@@ -460,6 +470,8 @@ export function createConversation(options: ConversationOptions) {
     keepOwnWaiting();
     loading = (async () => {
       if (through === undefined) say(LOADING);
+      if (failed) await pause(failed);
+      if (run !== reading) return;
       for (let failures = 1; ; failures++) {
         const asked = accounts;
         try {
@@ -495,12 +507,15 @@ export function createConversation(options: ConversationOptions) {
     return loading;
   }
 
+  /** Reading anew does not help if the position it gives is refused again, so that gets rarer. */
+  const refused = () => void load(refusals++);
   async function readUpdates(run: number) {
     for (;;) {
       const asked = accounts;
       const updates = await ask(options.updates(through!));
       if (run !== reading) return;
-      if (updates.state === "reload") return void load();
+      if (updates.state === "reload") return refused();
+      refusals = 0;
       if (learnDevices(updates.devices)) setOwn(own);
       // The connection sends its own leg itself, also what the shared history leaves out.
       for (const event of updates.events) {
@@ -539,7 +554,7 @@ export function createConversation(options: ConversationOptions) {
           return await readUpdates(run);
         } catch (error) {
           if (run !== reading) return;
-          if (isGone(error)) return void load();
+          if (isGone(error)) return refused();
           outOfReach();
           if (!wasConnected) throw error;
           if (!connected) return;
@@ -590,7 +605,7 @@ export function createConversation(options: ConversationOptions) {
 
   return {
     /** Shows the conversation, once it can be read. Call it when the app opens. */
-    open: load,
+    open: () => load(),
     /** The chat needs what is older, for the reader or with `all` for a search. */
     older,
     /** Where a leg is if this device does not write to it. For `elsewhere` of the timeline. */
@@ -742,6 +757,8 @@ export function createConversation(options: ConversationOptions) {
       devices.clear();
       requests.clear();
       heard.clear();
+      mine.clear();
+      refusals = 0;
       isOutdated = isRefused = isStale = false;
       leg = named = through = own = told = undefined;
       before = null;

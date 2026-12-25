@@ -27,6 +27,7 @@
     "./chat": "./src/chat/timeline.tsx",
     "./conversation": "./src/chat/conversation.ts",
     "./leg-connection": "./src/chat/leg-connection.ts",
+    "./draft": "./src/chat/draft.ts",
     "./outbox": "./src/chat/outbox.ts",
     "./own-work": "./src/chat/own-work.ts",
     "./seen-reporter": "./src/chat/seen-reporter.ts",

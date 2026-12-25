@@ -1,4 +1,5 @@
 import type { OperatorSubagent, SessionCall } from "@overseer/protocol";
+import type { TableEdits } from "../table-edits.ts";
 
 export function activeSubagent(agent: OperatorSubagent) {
   return agent.status === "pending" || agent.status === "running" || agent.status === "waiting";
@@ -76,6 +77,13 @@ export interface ChatTimelineOptions {
   onPinnedChange?: (pinned: boolean) => void;
   /** Submit an edited `editable-table` card back into the conversation, to the leg it came from. */
   onSubmitEditableTable?: (markdown: string, sessionId?: string) => void | Promise<void>;
+  /**
+   * An edited table that the chat cannot show or send any more, with a sentence for the owner. The
+   * app puts it where they can go on with it.
+   */
+  onLostTable?: (markdown: string, because: string) => void;
+  /** What is edited in tables now. The timeline keeps it. */
+  tableEdits?: TableEdits;
   /** Shows what was said without a way to change it or to send it again. */
   readOnly?: boolean;
   assistantName?: string;

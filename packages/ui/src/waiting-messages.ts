@@ -10,11 +10,11 @@ export function createWaitingMessages(
 ) {
   let shown = "";
 
-  function row({ taskId, title }: HeldTask) {
+  function row({ taskId, title, isEnding }: HeldTask) {
     const item = document.createElement("li");
     const label = document.createElement("span");
     label.className = "waiting-messages__label";
-    label.textContent = "Waiting";
+    label.textContent = isEnding ? "Cancelling" : "Waiting";
     const text = document.createElement("bdi");
     text.className = "waiting-messages__text";
     text.textContent = title;
@@ -22,6 +22,7 @@ export function createWaitingMessages(
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "Cancel";
+    button.disabled = isEnding ?? false;
     button.setAttribute("aria-label", `Cancel waiting message: ${title}`);
     button.addEventListener("click", () => {
       button.disabled = true;
@@ -35,7 +36,7 @@ export function createWaitingMessages(
 
   return (held: readonly HeldTask[]) => {
     // Typing redraws the composer often. The same rows stay, with their focus.
-    const next = held.map(({ taskId }) => taskId).join();
+    const next = held.map(({ taskId, isEnding }) => `${taskId} ${isEnding === true}`).join();
     if (next === shown) return;
     shown = next;
     list.replaceChildren(...held.map(row));
