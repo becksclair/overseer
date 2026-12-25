@@ -589,20 +589,43 @@ describe.each<Transport>(["http", "stdio"])("a card whose %s connection was lost
 });
 
 describe("a card", () => {
-  test("hears that the plugin answered what it allowed with an error", async () => {
+  // A server may send the very codes with which the client reports its own trouble.
+  test.each<[string, object]>([
+    ["a result", { result: { content: [{ type: "text", text: "No such chat" }], isError: true } }],
+    ["a protocol error", { error: { code: -32603, message: "No such chat" } }],
+    ["a timeout of its own", { error: { code: -32001, message: "No such chat" } }],
+    ["a lost connection of its own", { error: { code: -32000, message: "No such chat" } }],
+  ])("hears that the plugin answered what it allowed with an error: %s", async (_name, answer) => {
     await using plugin = await connectedPlugin("http");
     const sending = await plugin.send();
     plugin.web.instead = ({ id, method }) =>
-      method === "tools/call"
-        ? Response.json({
-            jsonrpc: "2.0",
-            id,
-            result: { content: [{ type: "text", text: "No such chat" }], isError: true },
-          })
-        : undefined;
+      method === "tools/call" ? Response.json({ jsonrpc: "2.0", id, ...answer }) : undefined;
     sending.approve();
-    await sending.result.catch(() => {});
+    const said = await sending.result.then(({ text }) => text, String);
+    expect(said).toContain("No such chat");
+    expect(said).not.toContain("no answer");
     expect(await sending.cameTo).toBe("refused");
+  });
+
+  test("does not take a lost connection or a call that ran out of time for an answer", async () => {
+    for (const ending of ["lost", "late"] as const) {
+      await using plugin = await connectedPlugin("http");
+      const sending = await plugin.send();
+      using timers = stoppedClock();
+      const asked = Promise.withResolvers<void>();
+      plugin.web.instead = ({ method }) => {
+        if (method !== "tools/call") return undefined;
+        asked.resolve();
+        return new Promise<Response>(() => {});
+      };
+      sending.approve();
+      sending.result.catch(() => {});
+      await asked.promise;
+      if (ending === "lost") await plugin.evict();
+      else await timers.pass(120_000);
+      await expect(sending.result).rejects.toThrow("may or may not have been sent");
+      expect(await sending.cameTo).toBe("unknown");
+    }
   });
 
   test("sends nothing when its connection was lost and the message is another one now", async () => {

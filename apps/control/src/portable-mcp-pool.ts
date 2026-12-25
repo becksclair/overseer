@@ -38,7 +38,7 @@ import type {
   PluginPermissionTier,
   PluginStateStore,
 } from "./plugin-state-store.ts";
-import { CallHttpTransport, makeCall } from "./portable-mcp-call.ts";
+import { answerBehind, CallHttpTransport, makeCall, noteAnswers } from "./portable-mcp-call.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   attachStdioEventsCapabilitySniffer,
@@ -1394,6 +1394,12 @@ export class PortableMcpPool {
         error instanceof Error ? error.message : String(error),
         files,
       );
+      if (answerBehind(error) === "error") {
+        cameTo = "refused";
+        throw new PortableMcpError(
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? " The owner approved this message and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice." : ""}`,
+        );
+      }
       if (card.reviewed) {
         throw new PortableMcpError(
           `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it.`,
@@ -1754,6 +1760,7 @@ export class PortableMcpPool {
         });
       }
 
+      noteAnswers(transport);
       await client.connect(transport, {
         timeout: LIST_TOOLS_TIMEOUT_MS,
       });
