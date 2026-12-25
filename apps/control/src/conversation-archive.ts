@@ -1,0 +1,170 @@
+import type { Database } from "bun:sqlite";
+import type { SessionChatMessage } from "@overseer/protocol";
+import {
+  CONTEXT_POINTER_MAX_SUMMARY_CHARS,
+  CONTEXT_POINTER_MAX_TITLE_CHARS,
+  ContextPointerStore,
+  scrubPointerText,
+} from "./context-pointers.ts";
+import { readSharedMessages } from "./conversation-history.ts";
+import {
+  EVENT_TASK,
+  isPrivateWork,
+  MainConversation,
+  purgeArchivedTranscript,
+  settleSource,
+  tableExists,
+} from "./main-conversation.ts";
+
+type Recap = { summary: string; openLoops: string[]; topics: string[] };
+type Archive = { recaps: Recap[]; messages: SessionChatMessage[] };
+
+const listOf = (json: string): string[] => {
+  const parsed: unknown = JSON.parse(json);
+  return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
+};
+
+/** Newest first. A call that began before the Reset belongs to what was cleared. */
+function readSharedRecaps(database: Database, sessionId: string, endedBy: string): Recap[] {
+  if (!tableExists(database, "call_episode_summaries")) return [];
+  return database
+    .query<{ summary: string; open_loops_json: string; topics_json: string }, [string, string]>(`
+      SELECT e.summary, e.open_loops_json, e.topics_json FROM call_episode_summaries e
+      JOIN conversation_legs leg ON leg.session_id = e.voice_session_id
+      WHERE e.voice_session_id = ? AND e.ended_at <= ?
+        AND leg.withheld = 0 AND e.started_at > leg.cleared_at
+        AND NOT ${isPrivateWork("e.voice_session_id", "'episode'", "e.episode_id")}
+      ORDER BY e.ended_at DESC
+    `)
+    .all(sessionId, endedBy)
+    .map((row) => ({
+      summary: row.summary,
+      openLoops: listOf(row.open_loops_json),
+      topics: listOf(row.topics_json),
+    }));
+}
+
+const readArchive = (
+  database: Database,
+  sessionId: string,
+  { through, endedBy }: { through?: number; endedBy?: string } = {},
+): Archive => ({
+  recaps: readSharedRecaps(database, sessionId, endedBy ?? "~"),
+  messages: readSharedMessages(database, sessionId, through),
+});
+
+/** Every text of an archive in reading order. What is searched and what is opened both come from here. */
+const passages = ({ recaps, messages }: Archive): { label: string; text: string }[] => [
+  ...recaps.flatMap(({ summary, openLoops, topics }) => [
+    { label: "Recap", text: summary },
+    ...(openLoops.length > 0 ? [{ label: "Open loops", text: openLoops.join("; ") }] : []),
+    ...(topics.length > 0 ? [{ label: "Topics", text: topics.join(", ") }] : []),
+  ]),
+  ...messages.map(({ role, text }) => ({ label: role, text })),
+];
+
+/** An archived session as another leg may read it now, whole and without its secrets. */
+export const readArchivedText = (database: Database, sessionId: string): string =>
+  scrubPointerText(
+    passages(readArchive(database, sessionId))
+      .map(({ label, text }) => `${label}: ${text}`)
+      .join("\n"),
+    { preserveNewlines: true },
+  );
+
+/**
+ * Writes the pointer and the search text of an archived session from what it shares up to its last
+ * archived event, and removes both if that is nothing. Belongs in a transaction. Returns false if
+ * the events cannot be read. The session is then withheld.
+ */
+export function writeArchive(database: Database, sessionId: string): boolean {
+  const leg = database
+    .query<{ through: number; joined_at: string; assistant: string | null }, [string]>(`
+      SELECT leg.archived_through_sequence AS through, leg.joined_at,
+        json_extract(persona.snapshot_json, '$.displayName') AS assistant
+      FROM conversation_legs leg JOIN session_persona_snapshots persona USING (session_id)
+      WHERE leg.session_id = ? AND leg.archived_through_sequence > 0
+    `)
+    .get(sessionId);
+  if (!leg) return true;
+
+  const pointers = new ContextPointerStore(database, { ensureSchema: false });
+  const existing = pointers.getByRef(sessionId, "archived_session", sessionId);
+  // Looking for a transcript reads all of them. Without a pointer there is none.
+  if (existing) purgeArchivedTranscript(database, sessionId);
+  const remove = () => existing && pointers.deletePointer(existing.pointerId);
+  let archive: Archive;
+  try {
+    archive = readArchive(database, sessionId, { through: leg.through, endedBy: leg.joined_at });
+  } catch {
+    remove();
+    new MainConversation(database).withhold(sessionId);
+    return false;
+  }
+  const { messages, recaps } = archive;
+  const first = messages[0];
+  const last = messages.at(-1);
+  if (!first || !last) {
+    remove();
+    return true;
+  }
+
+  const opening = messages.find((message) => message.role === "user") ?? first;
+  const [from, to] = [first.createdAt.slice(0, 10), last.createdAt.slice(0, 10)];
+  const summary = [
+    `Earlier conversation with ${leg.assistant?.trim() || "Overseer"}, ${from === to ? from : `${from} to ${to}`}.`,
+    ...(recaps.length > 0 ? recaps.map((recap) => recap.summary) : [last.text]),
+  ].join(" ");
+  pointers.upsertPointer({
+    parentSessionId: sessionId,
+    kind: "archived_session",
+    refId: sessionId,
+    title: opening.text.slice(0, CONTEXT_POINTER_MAX_TITLE_CHARS * 2),
+    summary: summary.slice(0, CONTEXT_POINTER_MAX_SUMMARY_CHARS * 2),
+    topics: [...new Set(recaps.flatMap((recap) => recap.topics))].slice(0, 24),
+    state: "completed",
+    // Nothing recorded which outside sources an old reply drew on, so it is read inside a fence.
+    trust: "untrusted_external",
+    // Later than any Reset before the move. The next one hides it.
+    createdAt: leg.joined_at,
+    now: last.createdAt,
+    ...(existing && { lastTouchedAt: existing.lastTouchedAt }),
+  });
+  // The pointer has room for the first words and the recaps. A search still finds the rest.
+  database.query("INSERT INTO archived_transcripts (session_id, text) VALUES (?, ?)").run(
+    sessionId,
+    scrubPointerText(
+      passages(archive)
+        .map(({ text }) => text)
+        .join("\n"),
+      { preserveNewlines: true },
+    ),
+  );
+  return true;
+}
+
+/**
+ * Applies a changed ingestion policy to everything written from that event: the work its task
+ * contributed to, and the archive of its session. Belongs in the transaction that changes it.
+ */
+export function settleIngestion(
+  database: Database,
+  sessionId: string,
+  { eventId, taskId }: { eventId: string; taskId?: string | null },
+): void {
+  settleSource(database, sessionId, eventId);
+  if (taskId) settleSource(database, sessionId, taskId);
+
+  const isArchived = database
+    .query(`
+      SELECT 1 FROM conversation_legs leg
+      WHERE leg.session_id = ?1 AND (
+        EXISTS (SELECT 1 FROM session_events e
+          WHERE e.event_id = ?2 AND e.sequence <= leg.archived_through_sequence)
+        OR EXISTS (SELECT 1 FROM session_events e INDEXED BY session_events_task_projection
+          WHERE e.session_id = ?1 AND e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?3
+            AND e.sequence <= leg.archived_through_sequence))
+    `)
+    .get(sessionId, eventId, taskId ?? null);
+  if (isArchived) writeArchive(database, sessionId);
+}

@@ -14,6 +14,7 @@ import type { CodingConsent } from "./coding-approvals.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
+import { linkWork } from "./main-conversation.ts";
 import { handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
@@ -369,6 +370,11 @@ export function createCodingWorkerLane(options: {
           ? job
           : undefined;
       };
+      /** What the thread is told may show in all it says later, so the task is linked first. */
+      const contribute = (threadId: string) =>
+        linkWork(database, { sessionId: expected.sessionId, kind: "t3_thread", refId: threadId }, [
+          expected.taskId,
+        ]);
       return {
         tools: available,
         async invoke(name, args, call) {
@@ -493,7 +499,10 @@ export function createCodingWorkerLane(options: {
               return denied("The coding worker could not be started");
             }
             // Still launching: the thread has no task until deliver records one.
-            update(jobId, { thread_id: threadId });
+            database.transaction(() => {
+              contribute(threadId);
+              update(jobId, { thread_id: threadId });
+            })();
             const delivered = await deliver(row(jobId)!, {
               id: `${launchId}:task`,
               text: input.data.task,
@@ -567,6 +576,7 @@ export function createCodingWorkerLane(options: {
             const previous = await deliver(job);
             if (previous !== "sent" && previous !== "refused")
               return denied("The previous instruction is not confirmed");
+            contribute(job.thread_id!);
             const delivered = await deliver(row(job.job_id)!, {
               id: `overseer-worker:${job.job_id}:${toolCallId}`,
               text: input.data.message,

@@ -90,6 +90,15 @@ export function exchange(
   return taskId;
 }
 
+/** Finds out that a task has to stay out of memory, after it was accepted. */
+export const excludeTask = (ledger: Ledger, sessionId: string, taskId: string) =>
+  append(ledger, sessionId, {
+    type: "TaskProgress",
+    payload: { message: "Looking" },
+    taskId,
+    ingestionPolicy: "exclude",
+  } as Event);
+
 const command = (ledger: Ledger, sessionId: string) => ({
   protocolVersion: 1,
   sessionId,
@@ -164,8 +173,12 @@ export function pointerTools(ledger: Ledger, sessionId: string, isPhoneCallSessi
   });
   const invoke = (name: string, args: object) => binding.invoke(name, args, { toolCallId: name });
   return {
-    peek: (pointerId: string, focus?: string) =>
-      invoke("peek_context", { pointerId, ...(focus && { focus }) }),
+    peek: (pointerId: string, focus?: string, from?: number) =>
+      invoke("peek_context", {
+        pointerId,
+        ...(focus !== undefined && { focus }),
+        ...(from !== undefined && { from }),
+      }),
     search: (query: string) => invoke("search_pointers", { query }),
   };
 }

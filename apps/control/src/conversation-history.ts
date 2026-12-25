@@ -124,17 +124,21 @@ export function readConversationHistory(
   };
 }
 
-/** Everything one leg shares with the others, oldest first. */
-export function readSharedMessages(database: Database, sessionId: string): SessionChatMessage[] {
+/** What one leg shares with the others up to an event, oldest first. */
+export function readSharedMessages(
+  database: Database,
+  sessionId: string,
+  through = Number.MAX_SAFE_INTEGER,
+): SessionChatMessage[] {
   const events = database
-    .query<Pick<EventRow, "sequence" | "begun">, [string]>(`
+    .query<Pick<EventRow, "sequence" | "begun">, [string, number]>(`
       SELECT e.sequence, ${BEGUN} AS begun
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
-      WHERE e.session_id = ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
+      WHERE e.session_id = ? AND e.sequence <= ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
         AND ${isSharedEvent("e", "leg")}
       ORDER BY e.sequence
     `)
-    .all(sessionId);
+    .all(sessionId, through);
   if (events.length === 0) return [];
   const messages = projectEvents(database, sessionId, events);
   return events.flatMap(({ sequence }) => messages.get(sequence) ?? []);

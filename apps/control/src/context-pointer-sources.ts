@@ -6,7 +6,7 @@ import {
   type UpsertContextPointerInput,
 } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
-import { keepOutPrivateWork } from "./main-conversation.ts";
+import { linkWork, settleWork, type WorkKind } from "./main-conversation.ts";
 
 const agentStates = {
   idle: "parked",
@@ -30,10 +30,9 @@ const workerStates = {
 export function refreshScopedPointers(ledger: Ledger, sessionId: string, generation: number) {
   const db = ledger.database;
   const store = ledger.contextPointers;
-  let began: string | undefined;
   const project = (
-    input: Pick<UpsertContextPointerInput, "kind" | "refId" | "title" | "summary"> & {
-      createdAt: string;
+    input: Pick<UpsertContextPointerInput, "refId" | "title" | "summary" | "createdAt"> & {
+      kind: WorkKind;
     },
     state: ContextPointerState,
     changedAt?: string,
@@ -51,7 +50,7 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
       now,
       completedAt: ["completed", "failed", "cancelled"].includes(state) ? now : null,
     });
-    if (!old && (!began || input.createdAt < began)) began = input.createdAt;
+    if (!old) settleWork(db, { ...input, sessionId });
   };
   for (const row of db
     .query<
@@ -105,11 +104,19 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
   }
   for (const row of db
     .query<
-      { run_id: string; claimed_at: number; completed_at: number | null },
+      {
+        run_id: string;
+        claimed_at: number;
+        completed_at: number | null;
+        task_id: string | null;
+      },
       [string, number]
-    >(`SELECT r.run_id,r.claimed_at,r.completed_at FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id=c.reminder_id
+    >(`SELECT r.run_id,r.claimed_at,r.completed_at,json_extract(c.scope_key,'$[1]') AS task_id
+    FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id=c.reminder_id
     WHERE c.session_id=? AND c.status='created' AND json_extract(c.scope_key,'$[3]')=?`)
     .iterate(sessionId, generation)) {
+    if (row.task_id && !store.getByRef(sessionId, "routine_run", row.run_id))
+      linkWork(db, { sessionId, kind: "routine_run", refId: row.run_id }, [row.task_id]);
     project(
       {
         kind: "routine_run",
@@ -122,7 +129,6 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
       new Date(row.completed_at ?? row.claimed_at).toISOString(),
     );
   }
-  if (began && ledger.conversation.has(sessionId)) keepOutPrivateWork(db, sessionId, began);
 }
 
 /** Work that stopped with the last daemon would still look open to the other legs. */

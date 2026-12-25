@@ -15,12 +15,19 @@ import { join } from "node:path";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { pointerTools, reset, saveCall, startSession } from "./main-conversation-fixture.ts";
+import {
+  excludeTask,
+  pointerTools,
+  reset,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
 
 /**
  * Written by the ledger, stores and pointer sources of v15.25.1 with invented content. It holds
  * private, public and phone-line sessions, a Reset, turns and calls kept out of memory, a secret,
- * an enrolled phone and a deleted pointer that leaves a gap in the row numbers.
+ * an enrolled phone, requests that still wait, helpers that two tasks used, a long session, and a
+ * deleted pointer that leaves a gap in the row numbers.
  */
 const OLD_LEDGER = Bun.gunzipSync(
   readFileSync(new URL("./ledger-v15.25.1.sqlite.gz", import.meta.url)),
@@ -134,10 +141,17 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       expect(legs).toEqual(
         [
           ["kate-desktop", 0],
+          ["kate-helpers", 0],
+          ["kate-long", 0],
+          ["kate-only-queued", 0],
+          ["kate-pending", 0],
           ["kate-phone", 0],
           ["kate-private-call", 1],
+          ["kate-queued", 0],
           ["kate-secret", 1],
           ["kate-unused", 0],
+          // She only showed things in this call. All of it is kept out, and it is still hers.
+          ["kate-visual", 0],
           ["marta-reset", 0],
         ].map(([session_id, withheld]) => ({
           session_id: session_id as string,
@@ -182,6 +196,8 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
             "lanterns",
             "harpsichord",
             "saffron",
+            "accordion",
+            "trombone",
           ].map(async (word) => {
             const found = (await search(word)) as Record<string, any>;
             return (found.matches ?? found.data.matches).map((match: object) => match);
@@ -196,6 +212,8 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         "origami",
         "harpsichord",
         "saffron",
+        "accordion",
+        "trombone",
       ])
         expect(all).not.toContain(absent);
       for (const id of ["ptr_telescopio01"])
@@ -206,6 +224,85 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         "ptr_telescopio01",
       );
       expect(existsSync(backup)).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("a task that is kept out after the move takes every copy of its words along", async () => {
+    const { path } = oldLedger();
+    const ledger = new Ledger(path);
+    try {
+      startSession(ledger, "today");
+      const { peek, search } = pointerTools(ledger, "today");
+      const mentions = async (query: string, word: string) => {
+        const { data, matches } = (await search(query)) as Record<string, any>;
+        const found = (matches ?? data.matches) as { pointerId: string }[];
+        const opened = await Promise.all(found.map(({ pointerId }) => peek(pointerId, query)));
+        return JSON.stringify([
+          found,
+          opened,
+          ledger.contextPointers.listPointers("today", { limit: 500 }),
+          ledger.database.query("SELECT text FROM archived_transcripts").all(),
+        ]).includes(word);
+      };
+      const cases = [
+        ["kate-queued", "task-trampoline", "trampoline"],
+        ["kate-only-queued", "task-periscope", "periscopes"],
+        ["kate-pending", "task-kayak", "Order the crimson kayak"],
+      ] as const;
+      for (const [, , words] of cases) expect(await mentions(words, words)).toBe(true);
+      for (const [sessionId, taskId, words] of cases) {
+        excludeTask(ledger, sessionId, taskId);
+        if (sessionId !== "kate-pending") expect(await mentions(words, words)).toBe(false);
+      }
+
+      const archive = (id: string) => ledger.contextPointers.getByRef(id, "archived_session", id);
+      expect(archive("kate-queued")?.title).toBe("Which bakery opens on Sunday?");
+      expect(archive("kate-only-queued")).toBeUndefined();
+      expect(await mentions("bakery Sunday", "The corner bakery opens")).toBe(true);
+      // She also said it aloud. Those words are hers to share, but the recap names the task.
+      expect(await peek("ptr_kayak0000001")).toMatchObject({ kind: "denied" });
+      expect(archive("kate-pending")?.summary).not.toContain("lake");
+      expect(
+        ledger.database
+          .query("SELECT 1 FROM archived_transcripts WHERE archived_transcripts MATCH 'lake'")
+          .get(),
+      ).toBeNull();
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("work that a later task went on with is as private as that task", async () => {
+    const { path } = oldLedger();
+    const ledger = new Ledger(path);
+    try {
+      startSession(ledger, "today");
+      const { peek } = pointerTools(ledger, "today");
+      const open = async (kind: "subagent" | "t3_thread" | "routine_run", refId: string) => {
+        const { pointerId } = ledger.contextPointers.getByRef("kate-helpers", kind, refId)!;
+        return ((await peek(pointerId)) as { kind: string }).kind !== "denied";
+      };
+      const all = async () => ({
+        reused: await open("subagent", "agent-reused"),
+        thread: await open("t3_thread", "thread-1"),
+        later: await open("routine_run", "run-routine-later"),
+        once: await open("subagent", "agent-once"),
+        named: await open("subagent", "agent-named"),
+        early: await open("routine_run", "run-routine-early"),
+      });
+      const shared = { reused: true, thread: true, later: true, once: true, named: true };
+      expect(await all()).toEqual({ ...shared, early: true });
+      excludeTask(ledger, "kate-helpers", "task-later");
+      expect(await all()).toEqual({
+        reused: false,
+        thread: false,
+        later: false,
+        once: true,
+        named: true,
+        early: true,
+      });
     } finally {
       ledger.close();
     }
@@ -376,7 +473,8 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       expect(ledger.conversationMove).toEqual({ unreadableSessions: ["kate-phone"] });
       const history = ledger.conversationHistory({ kind: "admin" }, { limit: 200 });
       const sessions = new Set(history.messages.map((message) => message.sessionId));
-      expect([...sessions].toSorted()).toEqual(["kate-desktop", "marta-reset"]);
+      expect(sessions.has("kate-phone")).toBe(false);
+      expect(sessions.has("marta-reset")).toBe(true);
     });
   });
 });

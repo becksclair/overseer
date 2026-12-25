@@ -11,9 +11,11 @@ import {
   type CodingWorkerHost,
 } from "@overseer/t3-operator";
 import { z } from "zod";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
+import { append, excludeTask, startSession } from "./main-conversation-fixture.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { shadowingPlugin, toolService } from "./control-service-fixture.ts";
@@ -1393,4 +1395,35 @@ test("schema 52 adds coding worker jobs to an existing ledger", () => {
   } finally {
     upgraded.close();
   }
+});
+
+test("a coding thread is hidden from other sessions once any task that instructed it is private", async () => {
+  using local = fixture();
+  const { ledger } = local;
+  startSession(ledger, "friday");
+  const lane = await local.lane();
+  const during = (taskId: string) => {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+    return lane.bind({ ...local.scope(), taskId }, () => true)!;
+  };
+  const isLent = () => {
+    refreshScopedPointers(ledger, "voice-1", 1);
+    return ledger.contextPointers.listPointers("friday", { kinds: ["t3_thread"] }).length === 1;
+  };
+  const { jobId } = (await during("first").invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  await Bun.sleep(2);
+  const later = during("private");
+  const onlyLooks = during("unrelated");
+  await later.invoke("coding_steer", { jobId, message: "Read the diary" }, call("steer"));
+  await onlyLooks.invoke("coding_status", { jobId }, call("status"));
+  expect(isLent()).toBe(true);
+
+  excludeTask(ledger, "voice-1", "unrelated");
+  expect(isLent()).toBe(true);
+  excludeTask(ledger, "voice-1", "private");
+  expect(isLent()).toBe(false);
 });

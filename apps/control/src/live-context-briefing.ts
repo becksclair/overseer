@@ -419,6 +419,8 @@ export type OwnerBriefingSources = {
     limit?: number;
     sessionId?: string;
   }) => readonly CallEpisodeSummary[];
+  /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
+  isEpisodeShown?: (sessionId: string, episode: CallEpisodeSummary) => boolean;
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
   recallHindsight?: (
     query: string,
@@ -1415,16 +1417,23 @@ export class LiveContextBriefingBuilder {
 
   #episodes({ sessionId, nowMs, locale }: Read): Loaded {
     if (!this.sources.listRecentEpisodes && !this.sources.fixture) return disabled;
-    return found(
-      this.#recentEpisodes(sessionId).flatMap((episode) =>
-        formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
-          key: episode.episodeId,
-          text: line.replace(/^- /u, ""),
-          // Its age is part of the line and changes by itself.
-          version: "episode:" + episode.episodeId,
-        })),
+    const episodes = this.#recentEpisodes(sessionId);
+    const isShown = this.sources.fixture ? undefined : this.sources.isEpisodeShown;
+    return {
+      ...found(
+        episodes.flatMap((episode) =>
+          formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
+            key: episode.episodeId,
+            text: line.replace(/^- /u, ""),
+            // Its age is part of the line and changes by itself.
+            version: "episode:" + episode.episodeId,
+          })),
+        ),
       ),
-    );
+      ...(isShown && {
+        isCurrent: () => episodes.every((episode) => isShown(sessionId, episode)),
+      }),
+    };
   }
 
   #rules({ locale }: Read): Loaded {

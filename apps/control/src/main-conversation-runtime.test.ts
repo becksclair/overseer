@@ -6,7 +6,14 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { Ledger } from "./ledger.ts";
-import { exchange, reset, saveCall, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  excludeTask,
+  exchange,
+  reset,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import type { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -37,6 +44,7 @@ let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
 let realtime: FakeOpenAiRealtime;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
+let captured: (readonly string[])[];
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
@@ -44,6 +52,7 @@ beforeEach(async () => {
   ledger.operatorDriver = "brain";
   realtime = new FakeOpenAiRealtime();
   tools = undefined;
+  captured = [];
   const excluded = new Set<string>();
   const operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -58,6 +67,10 @@ beforeEach(async () => {
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin" }),
     onePassword: secrets,
+    hindsight: {
+      bind: () => undefined,
+      beginLiveCapture: () => (ids: readonly string[]) => void captured.push(ids),
+    } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
     isSessionExcludedFromHindsight: (id, generation) => excluded.has(`${id}/${generation}`),
     workGraph: {
@@ -124,8 +137,9 @@ test("opening a secret takes the session out of the others' sight", async () => 
   ).toEqual({ withheld: 1 });
 });
 
-test("a new call hears about earlier ones, except what was cleared or left memory", async () => {
-  for (const id of ["monday", "tuesday", "wednesday"]) startSession(ledger, id);
+test("a new call hears about earlier ones, except what was cleared, left memory or is no leg", async () => {
+  for (const id of ["monday", "tuesday", "wednesday", "thursday"]) startSession(ledger, id);
+  startSession(ledger, "public", { persona: "kate-public" });
   const recap = (sessionId: string, summary: string) => {
     const at = new Date(Date.now() - 60_000).toISOString();
     runtime.callEpisodes.save({
@@ -147,6 +161,9 @@ test("a new call hears about earlier ones, except what was cleared or left memor
   recap("wednesday", "The safe code was read aloud.");
   reset(ledger, "tuesday");
   ledger.conversation.withhold("wednesday");
+  recap("public", "A stranger asked about origami lanterns.");
+  recap("thursday", "The harpsichord shop called.");
+  ledger.conversation.leave("thursday");
 
   const connectionEpoch = await connect("voice-1");
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
@@ -154,6 +171,39 @@ test("a new call hears about earlier ones, except what was cleared or left memor
   expect(instructions).toContain(BEES);
   expect(instructions).not.toContain("marzipan");
   expect(instructions).not.toContain("safe code");
+  expect(instructions).not.toContain("origami");
+  expect(instructions).not.toContain("harpsichord");
+});
+
+const call = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
+const talk = (startMs: number, user: string, reply: string) => {
+  runtime.recordVoiceTurn({ ...call, role: "user", text: user, startMs });
+  runtime.recordVoiceTurn({ ...call, role: "assistant", text: reply, startMs: startMs + 500 });
+};
+
+test("a recap is told to nobody once a task in it is kept out of memory", async () => {
+  startSession(ledger, "friday");
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  talk(1_000, "Please look after the kayak today.", "I will take care of it right away.");
+  for (const [taskId, title] of [
+    ["kayak", "Order the crimson kayak"],
+    ["paddle", "Compare paddles"],
+  ] as const)
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title }, taskId });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  const briefed = async () => {
+    connectionEpoch = await connect("voice-1", { type: "resume" });
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    return realtime.created.at(-1)!.persona.effectiveLiveInstructions.includes("crimson kayak");
+  };
+  const shared = () =>
+    JSON.stringify(ledger.contextPointers.listPointers("friday")).includes("crimson kayak");
+  expect([await briefed(), shared()]).toEqual([true, true]);
+  excludeTask(ledger, "voice-1", "kayak");
+  expect([await briefed(), shared()]).toEqual([false, false]);
 });
 
 test("work is recorded for the other legs when it changes, not when they ask", async () => {

@@ -119,6 +119,7 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
+import { settleIngestion } from "./conversation-archive.ts";
 import { moveToMainConversation } from "./conversation-move.ts";
 import {
   hasMainConversation,
@@ -2759,15 +2760,17 @@ export class Ledger {
 
   /** Update a recorded event's ingestion policy once async routing settles visual vs non-visual. */
   setEventIngestionPolicy(eventId: string, policy: "eligible" | "exclude"): void {
-    const changed = this.database
-      .query<{ session_id: string; task_id: string | null }, [string, string]>(`
-        UPDATE session_events
-        SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?
-        RETURNING session_id, json_extract(envelope_json, '$.taskId') AS task_id
-      `)
-      .get(policy, eventId);
-    if (policy === "exclude" && changed?.task_id)
-      this.conversation.keepOutTask(changed.session_id, changed.task_id);
+    this.transaction(() => {
+      const changed = this.database
+        .query<{ session_id: string; task_id: string | null }, [string, string]>(`
+          UPDATE session_events
+          SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?
+          RETURNING session_id, json_extract(envelope_json, '$.taskId') AS task_id
+        `)
+        .get(policy, eventId);
+      if (changed && this.conversation.id)
+        settleIngestion(this.database, changed.session_id, { eventId, taskId: changed.task_id });
+    });
   }
 
   /** Retroactively mark a persisted voice turn as excluded once async routing classifies it visual. */
@@ -8461,8 +8464,8 @@ export class Ledger {
         JSON.stringify(event),
         event.createdAt,
       );
-    if (event.ingestionPolicy === "exclude" && event.taskId)
-      this.conversation.keepOutTask(sessionId, event.taskId);
+    if (event.ingestionPolicy === "exclude" && this.conversation.id)
+      settleIngestion(this.database, sessionId, event);
     return event;
   }
 

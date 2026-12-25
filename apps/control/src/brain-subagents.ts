@@ -1511,6 +1511,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         plugins: requestedPlugins,
         model,
+        taskId,
       });
       this.#notifyChanged(sessionId);
 
@@ -1759,6 +1760,7 @@ export class BrainSubagentCoordinator {
       }
 
       live.currentAuthorize = authorizePluginCall;
+      if (taskId) this.#options.store.contribute(live, taskId);
       this.#options.store.appendEvent(live.agentId, sessionId, "input", {
         interrupt: input.interrupt === true,
         messagePreview: sanitizeText(input.message.slice(0, 240)),

@@ -13,6 +13,7 @@ import { Ledger, SessionAuthorizationError } from "./ledger.ts";
 import {
   append,
   beginDeletion,
+  excludeTask,
   enrollPhone,
   exchange,
   pointerTools,
@@ -146,6 +147,18 @@ describe("pointers across legs", () => {
     });
   });
 
+  test("the phone line is known by the IDs it makes, whatever else is said about a session", () => {
+    const bridge = `phone-line-${crypto.randomUUID()}`;
+    const native = `phone-line-native-${crypto.randomUUID()}`;
+    startSession(ledger, bridge);
+    ledger.beginConnection(native, "openai", "desktop");
+    ledger.resumeSessionConnection(bridge, "openai", "desktop");
+    startSession(ledger, "a-phone-line-of-words");
+    expect(
+      [bridge, native, "a-phone-line-of-words"].map((id) => ledger.conversation.has(id)),
+    ).toEqual([false, false, true]);
+  });
+
   test("a session that turns out to be the phone line leaves for good", async () => {
     startSession(ledger, "monday");
     startSession(ledger, "ringing");
@@ -201,10 +214,12 @@ describe("pointers across legs", () => {
     expect(await reach("friday", later.pointerId, "glassblowing")).toEqual(everywhere);
   });
 
-  test("work started by a turn that is kept out of memory stays in its session", async () => {
+  test("a helper is as private as every task that used it", async () => {
     startSession(ledger, "monday");
     startSession(ledger, "friday");
-    const helper = (agentId: string, taskName: string) =>
+    const accept = (taskId: string) =>
+      append(ledger, "monday", { type: "TaskAccepted", payload: { title: "Job" }, taskId });
+    const helper = (agentId: string, taskName: string, taskId: string) => {
       ledger.subagents.create({
         agentId,
         voiceSessionId: "monday",
@@ -213,38 +228,67 @@ describe("pointers across legs", () => {
         taskName,
         plugins: [],
         model: { instanceId: "brain", model: "test", options: [] },
-      });
-    const task = (taskId: string, type: "TaskAccepted" | "TaskCompleted", hidden = false) =>
-      append(ledger, "monday", {
-        type,
-        payload: type === "TaskAccepted" ? { title: "Job" } : { summary: "Done" },
         taskId,
-        ingestionPolicy: hidden ? "exclude" : "eligible",
-      } as Parameters<typeof append>[2]);
-    const pointerOf = (agentId: string) =>
-      ledger.contextPointers.getByRef("monday", "subagent", agentId)!.pointerId;
+      });
+      refreshScopedPointers(ledger, "monday", 1);
+    };
+    const seen = async (agentId: string, words: string) => {
+      const { pointerId } = ledger.contextPointers.getByRef("monday", "subagent", agentId)!;
+      return [await reach("friday", pointerId, words), await reach("monday", pointerId, words)];
+    };
 
-    task("open", "TaskAccepted");
-    helper("shared", "Compare beekeeping suits");
-    task("open", "TaskCompleted");
-    await Bun.sleep(2);
-    task("private", "TaskAccepted");
-    helper("early", "Read marzipan messages");
-    refreshScopedPointers(ledger, "monday", 1);
-    // The turn is found to be private only after its helper was already recorded.
-    task("private", "TaskCompleted", true);
-    helper("late", "Sort marzipan messages");
-    ledger.database.run(
-      `UPDATE brain_subagents SET created_at = (SELECT created_at FROM brain_subagents
-        WHERE agent_id = 'early') WHERE agent_id = 'late'`,
-    );
-    refreshScopedPointers(ledger, "monday", 1);
+    accept("open");
+    accept("private");
+    helper("shared", "Compare beekeeping suits", "open");
+    helper("reused", "Compare gloves", "open");
+    helper("early", "Read marzipan messages", "private");
+    expect(await seen("early", "marzipan messages")).toEqual([everywhere, everywhere]);
 
-    expect(await reach("friday", pointerOf("shared"), "beekeeping suits")).toEqual(everywhere);
-    for (const agent of ["early", "late"]) {
-      expect(await reach("friday", pointerOf(agent), "marzipan messages")).toEqual(nowhere);
-      expect(await reach("monday", pointerOf(agent), "marzipan messages")).toEqual(everywhere);
-    }
+    ledger.subagents.contribute({ agentId: "reused", voiceSessionId: "monday" }, "private");
+    ledger.subagents.updateStatus("reused", "completed", { summary: "Marzipan gloves" });
+    refreshScopedPointers(ledger, "monday", 1);
+    excludeTask(ledger, "monday", "private");
+    helper("late", "Sort marzipan messages", "private");
+
+    // Both tasks were open at the same time. Only what they did counts.
+    expect(await seen("shared", "beekeeping suits")).toEqual([everywhere, everywhere]);
+    expect(await seen("reused", "gloves")).toEqual([nowhere, everywhere]);
+    for (const agent of ["early", "late"])
+      expect(await seen(agent, "marzipan messages")).toEqual([nowhere, everywhere]);
+  });
+
+  test("a routine run is as private as the task that scheduled it", () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const schedule = (taskId: string) => {
+      ledger.database.run(
+        `INSERT INTO routines (routine_id, kind, title, timezone, run_at, created_at)
+         VALUES (?, 'once', 'Air the tent', 'UTC', 1, 1)`,
+        [taskId],
+      );
+      ledger.database.run(
+        `INSERT INTO daemon_reminder_creates (approval_id, dispatch_id, session_id, owner_id,
+           scope_key, title, run_at, timezone, created_at, expires_at, status, reminder_id)
+         VALUES (?1, 'dispatch', 'monday', 'owner', ?2, 'Air the tent', 1, 'UTC', 1, 1, 'created', ?1)`,
+        [taskId, JSON.stringify(["monday", taskId, "dispatch", 1])],
+      );
+      // The run comes long after the task, while others are open.
+      ledger.database.run(
+        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
+         VALUES (?1, ?1, 'once', 1, 'claimed', ?2)`,
+        [taskId, Date.now()],
+      );
+    };
+    append(ledger, "monday", { type: "TaskAccepted", payload: { title: "a" }, taskId: "open" });
+    append(ledger, "monday", { type: "TaskAccepted", payload: { title: "b" }, taskId: "private" });
+    schedule("open");
+    schedule("private");
+    refreshScopedPointers(ledger, "monday", 1);
+    const runs = () =>
+      ledger.contextPointers.listPointers("friday").map((pointer) => pointer.refId);
+    expect(runs().toSorted()).toEqual(["open", "private"]);
+    excludeTask(ledger, "monday", "private");
+    expect(runs()).toEqual(["open"]);
   });
 
   test("a call opened from another leg leaves out the whole task of an excluded turn", async () => {

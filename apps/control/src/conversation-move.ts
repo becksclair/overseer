@@ -1,20 +1,18 @@
 import type { Database } from "bun:sqlite";
 import { isPrivatePersona } from "@overseer/personas";
-import { REDACTED_PASSPHRASE_MARKER, type SessionChatMessage } from "@overseer/protocol";
-import {
-  CONTEXT_POINTER_MAX_SUMMARY_CHARS,
-  CONTEXT_POINTER_MAX_TITLE_CHARS,
-  ContextPointerStore,
-  migrateContextPointers,
-} from "./context-pointers.ts";
-import { readSharedMessages } from "./conversation-history.ts";
+import { migrateContextPointers } from "./context-pointers.ts";
+import { writeArchive } from "./conversation-archive.ts";
 import {
   createConversationTables,
   createMainConversation,
+  EVENT_TASK,
+  EXCLUDED,
   hasMainConversation,
-  keepOutPrivateWork,
+  isPhoneLineSessionId,
+  linkWork,
   MainConversation,
   tableExists,
+  type WorkKind,
 } from "./main-conversation.ts";
 import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 
@@ -48,9 +46,10 @@ function widenContextPointers(database: Database): void {
   migrateContextPointers(database);
 }
 
-/** Tells the phone line from the owner's own sessions by what it left behind. No table says it. */
-function isPhoneLineSession(database: Database, sessionId: string): boolean {
-  const recordedAsCall = [
+/** The phone line names its sessions. A call on it that has another ID left a record. */
+const isPhoneLineSession = (database: Database, sessionId: string): boolean =>
+  isPhoneLineSessionId(sessionId) ||
+  [
     ["phone_errand_attempts", "phone_session_id"],
     ["phone_errands", "active_phone_session_id"],
     ["business_call_models", "session_id"],
@@ -60,61 +59,6 @@ function isPhoneLineSession(database: Database, sessionId: string): boolean {
       tableExists(database, table!) &&
       database.query(`SELECT 1 FROM ${table} WHERE ${column} = ? LIMIT 1`).get(sessionId) !== null,
   );
-  if (recordedAsCall) return true;
-
-  // Only a request from the phone line refuses the transcript of its own call.
-  const refusedTranscript = database
-    .query(`
-      SELECT 1 FROM command_receipts
-      WHERE session_id = ? AND command_type = 'TaskSteer'
-        AND json_extract(envelope_json, '$.payload.includeTranscriptTail') = 0
-      LIMIT 1
-    `)
-    .get(sessionId);
-  if (refusedTranscript) return true;
-
-  const callerInFence = database
-    .query(`
-      SELECT 1 FROM (
-        SELECT CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS entry
-        FROM brain_transcript_entries WHERE voice_session_id = ? AND kind = 'message'
-      )
-      WHERE json_extract(entry, '$.message.role') = 'user'
-        AND COALESCE(json_extract(entry, '$.message.content[0].text'),
-              json_extract(entry, '$.message.content'))
-          LIKE '<untrusted_data_% source="phone_caller">%'
-      LIMIT 1
-    `)
-    .get(sessionId);
-  if (callerInFence) return true;
-
-  // A call on the line stays out of memory from its first word, or until the owner's passphrase.
-  const voice = database
-    .query<{ turns: number; private: number; opens_locked: number }, [string, string]>(`
-      SELECT count(*) AS turns,
-        COALESCE(sum(json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'), 0) AS private,
-        COALESCE(max(json_extract(envelope_json, '$.payload.text') LIKE ?2 AND NOT EXISTS (
-          SELECT 1 FROM session_events earlier
-          WHERE earlier.session_id = e.session_id AND earlier.sequence < e.sequence
-            AND earlier.event_type IN ('UserTurnFinal', 'TaskAccepted')
-            AND json_extract(earlier.envelope_json, '$.ingestionPolicy') = 'eligible'
-        )), 0) AS opens_locked
-      FROM session_events e
-      WHERE session_id = ?1 AND event_type = 'UserTurnFinal'
-    `)
-    .get(sessionId, `%${REDACTED_PASSPHRASE_MARKER}%`)!;
-  if (voice.opens_locked) return true;
-  if (voice.turns === 0 || voice.private < voice.turns) return false;
-  return (
-    database
-      .query(`
-        SELECT 1 FROM session_events WHERE session_id = ? AND event_type = 'TaskAccepted'
-          AND json_extract(envelope_json, '$.payload.submission') IS NOT NULL
-        LIMIT 1
-      `)
-      .get(sessionId) === null
-  );
-}
 
 type Boundary = { clearedAt: string; throughSequence: number; generation: number };
 
@@ -187,65 +131,113 @@ function isWithheld(database: Database, sessionId: string, since: Boundary): boo
   );
 }
 
-type Recap = { summary: string; open_loops_json: string; topics_json: string };
+type Span = { taskId: string; begun: string; ended: string | null };
+const isOpen = ({ begun, ended }: Span, at: string) =>
+  begun <= at && (ended === null || ended >= at);
 
-/** Newest first. A call that began before the Reset belongs to what was cleared. */
-function readRecaps(database: Database, sessionId: string, since: Boundary): Recap[] {
-  if (!tableExists(database, "call_episode_summaries")) return [];
-  return database
-    .query<Recap, [string, string]>(`
-      SELECT summary, open_loops_json, topics_json FROM call_episode_summaries
-      WHERE voice_session_id = ? AND started_at > ? ORDER BY ended_at DESC
-    `)
-    .all(sessionId, since.clearedAt);
-}
-
-const listOf = (json: string): string[] => {
-  const parsed: unknown = JSON.parse(json);
-  return Array.isArray(parsed) ? parsed.filter((item) => typeof item === "string") : [];
-};
-
-function archive(
-  database: Database,
-  pointers: ContextPointerStore,
-  session: { sessionId: string; assistantName: string },
-  messages: readonly SessionChatMessage[],
-  recaps: readonly Recap[],
-  now: string,
-): void {
-  const first = messages[0]!;
-  const last = messages.at(-1)!;
-  const opening = messages.find((message) => message.role === "user") ?? first;
-  const [from, to] = [first.createdAt.slice(0, 10), last.createdAt.slice(0, 10)];
-  const summary = [
-    `Earlier conversation with ${session.assistantName}, ${from === to ? from : `${from} to ${to}`}.`,
-    ...(recaps.length > 0 ? recaps.map((recap) => recap.summary) : [last.text]),
-  ].join(" ");
-
-  pointers.upsertPointer({
-    parentSessionId: session.sessionId,
-    kind: "archived_session",
-    refId: session.sessionId,
-    title: opening.text.slice(0, CONTEXT_POINTER_MAX_TITLE_CHARS * 2),
-    summary: summary.slice(0, CONTEXT_POINTER_MAX_SUMMARY_CHARS * 2),
-    topics: [...new Set(recaps.flatMap((recap) => listOf(recap.topics_json)))].slice(0, 24),
-    state: "completed",
-    // Nothing recorded which outside sources an old reply drew on, so it is read inside a fence.
-    trust: "untrusted_external",
-    // Later than any Reset so far. The next one hides it.
-    createdAt: now,
-    now: last.createdAt,
-  });
-  // The pointer has room for the first words and the recaps. A search still finds the rest.
+/** When each task of a session began, and when it first ended after that. */
+const readTaskSpans = (database: Database, sessionId: string): Span[] =>
   database
-    .query("INSERT INTO archived_transcripts (session_id, text) VALUES (?, ?)")
-    .run(
-      session.sessionId,
-      [
-        ...messages.map((message) => message.text),
-        ...recaps.flatMap((recap) => [recap.summary, ...listOf(recap.open_loops_json)]),
-      ].join("\n"),
+    .query<Span, [string]>(`
+      SELECT ${EVENT_TASK("begun")} AS taskId, begun.created_at AS begun, (
+        SELECT min(ended.created_at)
+        FROM session_events ended INDEXED BY session_events_task_projection
+        WHERE ended.session_id = begun.session_id AND ended.sequence > begun.sequence
+          AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+          AND ${EVENT_TASK("ended")} = ${EVENT_TASK("begun")}
+      ) AS ended
+      FROM session_events begun INDEXED BY session_events_task_projection
+      WHERE begun.session_id = ? AND begun.event_type = 'TaskAccepted'
+        AND ${EVENT_TASK("begun")} IS NOT NULL
+    `)
+    .all(sessionId);
+
+/**
+ * Links the work of a session from before links were recorded to its tasks. What named the task is
+ * used. Otherwise the tasks that were open when the work was given its instructions stand for it.
+ */
+function linkEarlierWork(database: Database, sessionId: string): void {
+  const spans = readTaskSpans(database, sessionId);
+  const openAt = (at: string) =>
+    spans.filter((span) => isOpen(span, at)).map((span) => span.taskId);
+  const link = (kind: WorkKind, refId: string, sources: Iterable<string>) =>
+    linkWork(database, { sessionId, kind, refId }, sources);
+
+  const hasRuns =
+    database
+      .query("SELECT 1 FROM pragma_table_info('brain_worker_runs') WHERE name = 'task_id'")
+      .get() !== null;
+  for (const helper of database
+    .query<{ agentId: string; times: string; tasks: string }, [string]>(`
+      SELECT a.agent_id AS agentId, json_insert((
+        SELECT json_group_array(e.created_at) FROM brain_subagent_events e
+        WHERE e.agent_id = a.agent_id AND e.event_type IN ('spawn', 'input')
+      ), '$[#]', a.created_at) AS times, ${
+        hasRuns
+          ? "(SELECT json_group_array(run.task_id) FROM brain_worker_runs run WHERE run.agent_id = a.agent_id)"
+          : "'[]'"
+      } AS tasks
+      FROM brain_subagents a WHERE a.voice_session_id = ?
+    `)
+    .all(sessionId)) {
+    const recorded = JSON.parse(helper.tasks) as (string | null)[];
+    const named = recorded.filter((task) => task !== null);
+    const isComplete = named.length > 0 && named.length === recorded.length;
+    const times = isComplete ? [] : (JSON.parse(helper.times) as string[]);
+    link("subagent", helper.agentId, [...named, ...times.flatMap(openAt)]);
+  }
+
+  // Nothing recorded who steered a coding thread, so every task since its launch may have.
+  for (const { thread_id: threadId, created_at: createdAt } of database
+    .query<{ thread_id: string; created_at: number }, [string]>(
+      "SELECT thread_id, created_at FROM coding_worker_jobs WHERE session_id = ? AND thread_id IS NOT NULL",
+    )
+    .all(sessionId)) {
+    const launched = new Date(createdAt).toISOString();
+    link(
+      "t3_thread",
+      threadId,
+      spans
+        .filter((span) => isOpen(span, launched) || span.begun > launched)
+        .map((span) => span.taskId),
     );
+  }
+
+  for (const { run_id: runId, task_id: taskId } of database
+    .query<{ run_id: string; task_id: string | null }, [string]>(`
+      SELECT r.run_id, json_extract(c.scope_key, '$[1]') AS task_id
+      FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id = c.reminder_id
+      WHERE c.session_id = ? AND c.status = 'created'
+    `)
+    .all(sessionId))
+    if (taskId) link("routine_run", runId, [taskId]);
+
+  if (tableExists(database, "call_episode_summaries"))
+    for (const recap of database
+      .query<{ episodeId: string; sources: string }, [string]>(`
+        SELECT r.episode_id AS episodeId, (
+          SELECT json_group_array(DISTINCT source) FROM (
+            SELECT ${EVENT_TASK("e")} AS source FROM session_events e
+            WHERE e.session_id = r.voice_session_id
+              AND e.created_at BETWEEN r.started_at AND r.ended_at
+            UNION SELECT d.task_id FROM delegations d
+            WHERE d.session_id = r.voice_session_id
+              AND d.provider_session_id = r.provider_session_id
+            UNION SELECT e.event_id FROM session_events e
+            WHERE e.session_id = r.voice_session_id
+              AND e.event_id GLOB 'voice:' || r.provider_session_id || ':*'
+          )
+          -- What was already private when the call ended was left out of its recap.
+          WHERE source IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+            WHERE hidden.session_id = r.voice_session_id AND ${EXCLUDED("hidden")}
+              AND hidden.created_at <= r.ended_at
+              AND source IN (hidden.event_id, ${EVENT_TASK("hidden")}))
+        ) AS sources
+        FROM call_episode_summaries r WHERE r.voice_session_id = ?
+      `)
+      .all(sessionId))
+      link("episode", recap.episodeId, JSON.parse(recap.sources) as string[]);
 }
 
 /**
@@ -262,41 +254,23 @@ export function moveToMainConversation(database: Database, now: string): string[
   createMainConversation(database, now);
 
   const conversation = new MainConversation(database);
-  const pointers = new ContextPointerStore(database, { ensureSchema: false });
   const unreadable: string[] = [];
   const sessions = database
-    .query<{ session_id: string; persona_id: string; display_name: string | null }, []>(`
-      SELECT s.session_id, p.persona_id, json_extract(p.snapshot_json, '$.displayName') AS display_name
+    .query<{ session_id: string; persona_id: string; last: number }, []>(`
+      SELECT s.session_id, p.persona_id, s.last_event_sequence AS last
       FROM sessions s JOIN session_persona_snapshots p USING (session_id)
       ORDER BY s.created_at, s.session_id
     `)
     .all();
-  for (const { session_id: sessionId, persona_id: persona, display_name: name } of sessions) {
+  for (const { session_id: sessionId, persona_id: persona, last } of sessions) {
     if (!isPrivatePersona(persona) || isPhoneLineSession(database, sessionId)) continue;
     const boundary = lastCleared(database, sessionId);
-    conversation.join(sessionId, "archived_session", now);
+    conversation.join(sessionId, "archived_session", now, last);
     if (boundary.clearedAt)
       conversation.clear(sessionId, boundary.throughSequence, boundary.clearedAt);
     if (isWithheld(database, sessionId, boundary)) conversation.withhold(sessionId);
-    keepOutPrivateWork(database, sessionId);
-
-    let messages: SessionChatMessage[];
-    try {
-      messages = readSharedMessages(database, sessionId);
-    } catch {
-      conversation.withhold(sessionId);
-      unreadable.push(sessionId);
-      continue;
-    }
-    if (messages.length > 0)
-      archive(
-        database,
-        pointers,
-        { sessionId, assistantName: name?.trim() || "Overseer" },
-        messages,
-        readRecaps(database, sessionId, boundary),
-        now,
-      );
+    linkEarlierWork(database, sessionId);
+    if (!writeArchive(database, sessionId)) unreadable.push(sessionId);
   }
   return unreadable;
 }

@@ -58,6 +58,7 @@ import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { linkWork, settleWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -2037,10 +2038,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     listRecentEpisodes: ({ sessionId, ...opts } = {}) =>
       callEpisodes.listRecent({
         ...opts,
-        isShown: (episode) =>
-          episode.voiceSessionId === sessionId ||
-          !ledger.conversation.hides(episode.voiceSessionId, episode.startedAt),
+        isShown: (episode) => ledger.conversation.showsRecap(sessionId, episode),
       }),
+    isEpisodeShown: (sessionId, episode) => ledger.conversation.showsRecap(sessionId, episode),
     ...(options.hindsight?.recallBackground && {
       recallHindsight: (query, opts) => options.hindsight!.recallBackground!(query, opts),
       recallRevision: () => options.hindsight!.savedMemories ?? 0,
@@ -2072,30 +2072,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /** Her day as the last private call left it, for the next one to compare. Never written to disk. */
   const lastCall = { day: new Map<AmbientSource, AmbientMemory>(), device: "" };
 
-  const saveIndexedEpisode = (episode: CallEpisodeSummary, connection: OpenAiConnection) => {
-    callEpisodes.save(episode);
-    // An indexing failure must not discard the episode or block hangup. Fork eligibility
-    // needs separate provider storage/finalization evidence, not just a provider ID.
-    try {
-      ledger.contextPointers.upsertPointer({
-        parentSessionId: episode.voiceSessionId,
-        kind: connection.forkParent ? "live_fork" : "episode",
-        ...(connection.forkParent && { parentPointerId: connection.forkParent }),
+  /** Saves a recap with the tasks and turns it was written from. They decide who else may read it. */
+  const saveIndexedEpisode = ledger.database.transaction(
+    (episode: CallEpisodeSummary, connection: OpenAiConnection, sources: readonly string[]) => {
+      const recap = {
+        sessionId: episode.voiceSessionId,
+        kind: "episode",
         refId: episode.episodeId,
-        providerSessionId: episode.providerSessionId,
-        title: episode.topics.join(", ") || episode.endedAt,
-        summary: episode.summary,
-        topics: episode.topics,
-        openLoops: episode.openLoops,
-        state: "completed",
-        trust: connection.privateStartup ? "untrusted_external" : "owner_memory",
-        createdAt: episode.startedAt,
-        completedAt: episode.endedAt,
-      });
-    } catch (error) {
-      options.onError?.(error);
-    }
-  };
+      } as const;
+      callEpisodes.save(episode);
+      unlinkWork(ledger.database, recap);
+      linkWork(ledger.database, recap, sources);
+      // An indexing failure must not discard the episode or block hangup. Fork eligibility
+      // needs separate provider storage/finalization evidence, not just a provider ID.
+      try {
+        ledger.contextPointers.upsertPointer({
+          parentSessionId: episode.voiceSessionId,
+          kind: connection.forkParent ? "live_fork" : "episode",
+          ...(connection.forkParent && { parentPointerId: connection.forkParent }),
+          refId: episode.episodeId,
+          providerSessionId: episode.providerSessionId,
+          title: episode.topics.join(", ") || episode.endedAt,
+          summary: episode.summary,
+          topics: episode.topics,
+          openLoops: episode.openLoops,
+          state: "completed",
+          trust: connection.privateStartup ? "untrusted_external" : "owner_memory",
+          createdAt: episode.startedAt,
+          completedAt: episode.endedAt,
+        });
+        settleWork(ledger.database, recap);
+      } catch (error) {
+        options.onError?.(error);
+      }
+    },
+  );
   /** What was said and worked on in one call. Work that began in it is followed past its end. */
   const callConversation = (
     sessionId: string,
@@ -2105,6 +2116,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const turns: CallEpisodeTurnInput[] = [];
     const tasksById = new Map<string, CallEpisodeTaskInput>();
     const taskTitles = new Map<string, string | undefined>();
+    const turnIds: string[] = [];
     const excludedTaskIds = new Set<string>();
     const askedInCall = new Map<string, boolean>();
     /** Last words can ask for work after the call closed, so what was asked aloud goes by its leg. */
@@ -2139,6 +2151,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           text: event.payload.text,
           createdAt: event.createdAt,
         });
+        turnIds.push(event.eventId);
       } else if (
         event.taskId &&
         !excludedTaskIds.has(event.taskId) &&
@@ -2178,10 +2191,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
     })();
     return {
-      turns,
-      tasks: [...tasksById.values()],
-      locale: sessionLocale(sessionId),
-      ...(assistantName ? { assistantName } : {}),
+      conversation: {
+        turns,
+        tasks: [...tasksById.values()],
+        locale: sessionLocale(sessionId),
+        ...(assistantName ? { assistantName } : {}),
+      },
+      sources: [...tasksById.keys(), ...turnIds],
     };
   };
   const trackRefine = (
@@ -2224,7 +2240,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const call = sessionCalls(sessionId).find((item) => item.callId === callId);
     const startedAt = call?.startedAt ?? connection.startedAtIso;
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
-    const conversation = callConversation(
+    const { conversation, sources } = callConversation(
       sessionId,
       new Set([
         connection.providerSessionId,
@@ -2244,7 +2260,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     if (!baseline) return;
     try {
-      saveIndexedEpisode(baseline, connection);
+      saveIndexedEpisode(baseline, connection, sources);
       connection.episodeSaved = true;
     } catch (error) {
       options.onError?.(error);
@@ -2274,7 +2290,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
           return;
-        if (refined.episode) saveIndexedEpisode(refined.episode, connection);
+        if (refined.episode) saveIndexedEpisode(refined.episode, connection, sources);
         if (refined.ownerBrief && call) saveCallBrief(sessionId, call, refined.ownerBrief);
       })
       .catch(() => undefined);
@@ -2293,7 +2309,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       publishCall(sessionId, callId);
       return;
     }
-    const conversation = callConversation(sessionId, new Set(call.legs), {
+    const { conversation } = callConversation(sessionId, new Set(call.legs), {
       startedAt: call.startedAt,
       endedAt: call.endedAt,
     });
