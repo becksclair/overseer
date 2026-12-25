@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { closeSync, fsyncSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, renameSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 function sync(path: string): void {
   const descriptor = openSync(path, "r");
@@ -22,12 +22,15 @@ const userVersion = (database: Database) =>
  * holds on it.
  */
 export function backupLedger(database: Database, target: string): void {
-  const partial = `${target}.partial`;
+  const folder = `${target}.partial`;
+  const partial = join(folder, "ledger.sqlite");
   try {
-    rmSync(partial, { force: true });
-    // SQLite accepts an empty file, and this one is private from the start.
-    writeFileSync(partial, "", { mode: 0o600, flag: "wx" });
+    rmSync(folder, { recursive: true, force: true });
+    // The folder keeps the copy private while SQLite makes it. The SQLite of macOS refuses to write
+    // to a file that exists, even an empty one.
+    mkdirSync(folder, { mode: 0o700 });
     database.query("VACUUM INTO ?").run(partial);
+    chmodSync(partial, 0o600);
 
     const copy = new Database(partial, { readonly: true });
     try {
@@ -43,8 +46,7 @@ export function backupLedger(database: Database, target: string): void {
     sync(partial);
     renameSync(partial, target);
     sync(dirname(target));
-  } catch (error) {
-    rmSync(partial, { force: true });
-    throw error;
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 }
