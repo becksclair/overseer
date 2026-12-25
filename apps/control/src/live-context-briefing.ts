@@ -801,10 +801,19 @@ export function formatHindsightMemories(
           : "memory"
         : item.domain || (isEs ? "recuerdo" : "memory");
     const { sources } = item;
-    const kinds = [...new Set(sources?.map(({ kind }) => kind))].join(", ");
-    const claims = kinds && (isEs ? `; según ${kinds}` : `; as claimed in ${kinds}`);
-    const text = `(${domainTag}${claims}) ${body}`;
-    bytes += Buffer.byteLength(`- ${text}`) + (kept.length > 0 ? 1 : 0);
+    const kinds = (isCarried: boolean) => [
+      ...new Set(sources?.flatMap((label) => (!!label.isCarried === isCarried ? label.kind : []))),
+    ];
+    const read = kinds(false);
+    const held = kinds(true).filter((kind) => !read.includes(kind));
+    const tags = [
+      domainTag,
+      read.length && `${isEs ? "según" : "as claimed in"} ${read.join(", ")}`,
+      held.length && `${isEs ? "puede venir de" : "may go back to"} ${held.join(", ")}`,
+    ];
+    const text = `(${tags.filter(Boolean).join("; ")}) ${body}`;
+    // The room is for memories. What a tag adds must not push one out.
+    bytes += Buffer.byteLength(`- (${domainTag}) ${body}`) + (kept.length > 0 ? 1 : 0);
     if (bytes > maxBytes) break;
     kept.push({ key: text, text, ...(sources && { sources }) });
     if (kept.length >= maxItems) break;

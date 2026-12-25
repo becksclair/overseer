@@ -42,6 +42,7 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
 import {
   consumeComputerObservation,
+  asCarried,
   ContextSources,
   currentModelToolName,
   idleAbortEventId,
@@ -2192,10 +2193,10 @@ class BrainOperator implements OperatorContract {
             : undefined;
         const background = hostBackground !== undefined || !!attachments;
         const promptSources = joinSources([
-          ...(action.background === undefined ? [] : [action.backgroundSources]),
+          ...(action.background === undefined ? [] : [asCarried(action.backgroundSources)]),
           ...(late ? [late.sources] : []),
           ...(listed || attachments ? [[{ kind: "files" as const }]] : []),
-          ...(tail ? [action.transcriptTail?.sources] : []),
+          ...(tail ? [asCarried(action.transcriptTail?.sources)] : []),
         ]);
         if (effectiveTrustTier === "external_phone") {
           this.#sources.add(PHONE_CALLER_SOURCE);

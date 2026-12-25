@@ -14,6 +14,7 @@ import {
 } from "@overseer/protocol";
 export { REDACTED_PASSPHRASE_MARKER, type TrustTier };
 export {
+  asCarried,
   ContextSources,
   joinSources,
   sourceLabelsSchema,

@@ -157,7 +157,10 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[0]!.instructions).toContain("cursed plans");
       expect(createdCalls[0]!.instructions).toContain("Auth middleware cleanup");
       // Notes and coding threads are in her instructions, so what she says may draw on them.
-      expect(createdCalls[0]!.startup?.sources).toEqual([{ kind: "notes" }, { kind: "coding" }]);
+      expect(createdCalls[0]!.startup?.sources).toEqual([
+        { kind: "notes", isCarried: true },
+        { kind: "coding", isCarried: true },
+      ]);
 
       const endpoint = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
       const rule =
@@ -727,7 +730,7 @@ describe("GPT-Live owner context integration", () => {
           sdp: "v=0\r\n",
         }),
       });
-      expect(createdCalls[3]!.startup?.sources).toEqual([{ kind: "mail" }]);
+      expect(createdCalls[3]!.startup?.sources).toEqual([{ kind: "mail", isCarried: true }]);
       expect(createdCalls[3]!.instructions).toContain("pre-swap retry shim");
       expect(createdCalls[3]!.instructions).not.toContain("private banking screen details");
       expect(createdCalls[3]!.instructions).not.toContain("Inspect sensitive desktop window");

@@ -20,6 +20,19 @@ test("a source read for an earlier turn stays, marked as carried, until it is re
   expect(context.current?.some((label) => label.isCarried)).toBe(false);
 });
 
+test("of what an earlier turn read only the kind stays, apart from the turn just before", () => {
+  const context = new ContextSources();
+  context.add([chat, { ...chat, ref: "chat-2" }, { kind: "connector", ref: "orchard" }]);
+  context.carry();
+  expect(context.current).toHaveLength(3);
+  expect(context.current?.every((label) => label.isCarried)).toBe(true);
+  context.carry();
+  expect(context.current).toEqual([
+    { kind: "whatsapp", isCarried: true },
+    { kind: "connector", ref: "orchard", isCarried: true },
+  ]);
+});
+
 test("chats are told apart by their ID, and by name only without one", () => {
   expect(joinSources([[chat], [{ ...chat, ref: "chat-2" }], [chat]])).toHaveLength(2);
   expect(

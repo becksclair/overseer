@@ -28,7 +28,7 @@ export const sourceLabelSchema = z.strictObject({
   ref: z.string().min(1).optional(),
   /** Whose or which it is, in the source's own words, so it is outside text. */
   name: z.string().min(1).optional(),
-  /** Not read for this turn, but the context still held something drawn from it. */
+  /** Not read for this turn. An earlier one read it, or it came unasked, as in a briefing. */
   isCarried: z.literal(true).optional(),
 });
 export type SourceLabel = z.infer<typeof sourceLabelSchema>;
@@ -41,6 +41,17 @@ export const sourceLabelsSchema = z.array(sourceLabelSchema);
 export type Sources = readonly SourceLabel[] | undefined;
 
 const identity = ({ kind, ref, name }: SourceLabel) => JSON.stringify([kind, ref ?? name]);
+
+/** For what the context holds without this turn having read it. */
+export const asCarried = (sources: Sources): Sources =>
+  sources?.map((label) => (label.isCarried ? label : { ...label, isCarried: true }));
+
+/** The ID of a plugin says what kind of source it is. */
+const aged = ({ kind, ref }: SourceLabel): SourceLabel => ({
+  kind,
+  ...(kind === "connector" && ref && { ref }),
+  isCarried: true,
+});
 
 /** The sources that a context holds something of, for as long as it holds it. */
 export class ContextSources {
@@ -59,10 +70,15 @@ export class ContextSources {
     }
   }
 
-  /** What was read until now was read for an earlier turn. */
+  /**
+   * A new turn begins. What the last one read keeps its name, since talk goes on about it. Of what
+   * is older only the kind stays, or a long conversation would name every chat it ever saw.
+   */
   carry(): void {
-    for (const [key, label] of this.#labels)
-      if (!label.isCarried) this.#labels.set(key, { ...label, isCarried: true });
+    const labels = [...this.#labels.values()];
+    this.#labels.clear();
+    for (const label of labels)
+      this.add([label.isCarried ? aged(label) : { ...label, isCarried: true }]);
   }
 
   /** What a reply given now may draw on. */

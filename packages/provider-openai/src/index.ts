@@ -32,6 +32,7 @@ export {
   type CausalSink,
 } from "./analysis-causal.ts";
 import {
+  asCarried,
   ContextSources,
   contextSnapshotSchema,
   formatOpenAiLiveVoice,
@@ -6635,7 +6636,7 @@ export class OpenAiLiveGateway {
           ? next.sources
           : joinSources([
               call.sources.current,
-              ...[...call.watchFacts.values()].map((fact) => fact.sources),
+              ...[...call.watchFacts.values()].map((fact) => asCarried(fact.sources)),
             ]);
       const volatile = typeof next === "object" && next.volatile;
       if (volatile && call.ackDueUntil && call.ackDueUntil > Date.now()) {

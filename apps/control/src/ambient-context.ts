@@ -186,6 +186,8 @@ export type AmbientMessage = {
   texts: readonly string[];
   /** Everything that the source has, whether this repeats it or not. */
   items: readonly AmbientItem[];
+  /** Tells what changed since the model was first told of this source. */
+  isNews: boolean;
   /** Puts back what compaction dropped. */
   restores: boolean;
   /** Takes the source away. It quotes nothing, and outweighs the copy in her instructions. */
@@ -830,6 +832,7 @@ export class AmbientSlots implements AmbientContext {
       trust: slot.state.trust,
       texts,
       items: [...next.contents.values()],
+      isNews: slot.metrics.deliveries > 0 && !slot.lost,
       restores: slot.lost,
       withdraws: next.withdraws,
       isCurrent: () =>

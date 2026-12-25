@@ -2357,7 +2357,7 @@ describe("brain tools", () => {
     expect(replies).toEqual([
       [chat],
       [{ ...chat, isCarried: true }, { kind: "mail" }],
-      [{ ...chat, isCarried: true }, { kind: "mail" }],
+      [{ kind: "whatsapp", isCarried: true }, { kind: "mail" }],
     ]);
     const outputs = fixture.requests.at(-1)!.toolOutputs;
     expect(outputs[0]).not.toContain("Climbing club");
@@ -2406,7 +2406,8 @@ describe("brain tools", () => {
     await runPrompt(operator, "three", "And now?", { background: "Something unnamed" });
     expect(captures(transcripts)).toEqual([
       { role: "user", text: "What is waiting?" },
-      { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp" }] },
+      // It came unasked, so no answer has read it.
+      { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp", isCarried: true }] },
       { role: "user", text: "And then?" },
       { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp", isCarried: true }] },
       { role: "user", text: "And now?" },

@@ -1043,7 +1043,7 @@ test.each([
           : ["Before the read", "Next request", "With labels"],
       );
       expect(fixture.calls.map(({ arguments: args }) => String(args.context)).at(-1)).toMatch(
-        /capture \(assistant\)\. OVERSEER SOURCES v1 \[\{"kind":"notes"\}\] /u,
+        /capture \(assistant\)\. OVERSEER SOURCES v1 \{"read":\[\{"kind":"notes"\}\],/u,
       );
       expect(new HindsightReceipts(ledger.database).cursor(scope)).toBe(5);
       expect(ledger.brainTranscripts.transcripts.load(thread)[2]?.capture?.text).toBe("Private");

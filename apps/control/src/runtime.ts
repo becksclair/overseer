@@ -189,6 +189,7 @@ import {
   voiceTurnLeg,
   type VoiceSettings,
   type SessionCall,
+  asCarried,
   ContextSources,
   joinSources,
   type SourceKind,
@@ -1166,6 +1167,8 @@ export async function fitImageAttachments(attachments: OperatorAttachment[], bra
 
 /** Labels without anything more exact. */
 const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ kind }));
+/** The same for what a call is told without a turn having asked for it. */
+const given = (...kinds: SourceKind[]) => asCarried(from(...kinds));
 
 const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
   from(source === "connector" ? "connector" : "coding");
@@ -5810,7 +5813,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: sessionId,
         providerSessionId: voice.providerSessionId,
         brief: controlPrompts(sessionLocale(sessionId)).motionClearedBrief,
-        sources: from("location"),
+        sources: given("location"),
       });
       return;
     }
@@ -5827,7 +5830,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: sessionId,
       providerSessionId: voice.providerSessionId,
       brief: motionBrief(motion, sessionLocale(sessionId)),
-      sources: from("location"),
+      sources: given("location"),
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
@@ -7227,15 +7230,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 startup: {
                   sources:
                     isOwnerSession && !analysisSwap
-                      ? joinSources([
-                          snapshotSources(ledger.database, sessionId, initialContext),
-                          surroundings.location ? from("location") : [],
-                          surroundings.weather ? from("location", "web") : [],
-                          surroundings.motion ? from("location") : [],
-                          ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
-                            ambientSources(ledger.database, sessionId, about, items),
-                          ),
-                        ])
+                      ? asCarried(
+                          joinSources([
+                            snapshotSources(ledger.database, sessionId, initialContext),
+                            surroundings.location ? from("location") : [],
+                            surroundings.weather ? from("location", "web") : [],
+                            surroundings.motion ? from("location") : [],
+                            ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
+                              ambientSources(ledger.database, sessionId, about, items),
+                            ),
+                          ]),
+                        )
                       : undefined,
                 },
                 ...(Number.isFinite(newestAt)
@@ -9806,14 +9811,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           brief,
           volatile: true,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
-          sources: joinSources(
-            named.map(({ pointerId, parentSessionId, sources, trust }) => {
-              if (parentSessionId === call.voiceSessionId)
-                return sources ?? (isUntrustedPointerTrust(trust) ? undefined : []);
-              // Nobody asked for these now. A session without outside sources adds none.
-              if (!index.titled.has(pointerId) || !sources) return [];
-              return lentSources(sources.map((label) => ({ ...label, isCarried: true })));
-            }),
+          sources: asCarried(
+            joinSources(
+              named.map(({ pointerId, parentSessionId, sources, trust }) => {
+                if (parentSessionId === call.voiceSessionId)
+                  return sources ?? (isUntrustedPointerTrust(trust) ? undefined : []);
+                // A session without outside sources adds none.
+                return index.titled.has(pointerId) && sources ? lentSources(sources) : [];
+              }),
+            ),
           ),
         });
       }
@@ -9867,13 +9873,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const { providerSessionId } = connection;
         if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
-        const { source, items } = message;
+        const { source, items, isNews } = message;
+        const sources = ambientSources(ledger.database, sessionId, source, items);
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
           brief: message.brief,
           trust: withdraws ? "daemon" : message.trust,
-          sources: withdraws ? [] : ambientSources(ledger.database, sessionId, source, items),
+          sources: withdraws ? [] : isNews ? sources : asCarried(sources),
           volatile: !withdraws,
           withdraws,
           isCurrent: () => {
@@ -10134,11 +10141,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       [],
     );
     if (location && hasLocation())
-      sendFact(locationBrief(location, locale), hasLocation, "untrusted", from("location"));
+      sendFact(locationBrief(location, locale), hasLocation, "untrusted", given("location"));
     if (weather && hasWeather())
-      sendFact(weather.brief, hasWeather, "untrusted", from("location", "web"));
+      sendFact(weather.brief, hasWeather, "untrusted", given("location", "web"));
     if (motion && hasMotion())
-      sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", from("location"));
+      sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", given("location"));
   };
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
     sendPointerIndex(call, true);
@@ -10379,8 +10386,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           text: result.brief,
           sources: joinSources([
             result.sources,
-            spoken,
-            ...[...lane.briefs, ...lane.memoryBriefs].map(({ sources }) => sources),
+            asCarried(spoken),
+            ...[...lane.briefs, ...lane.memoryBriefs].map(({ sources }) => asCarried(sources)),
           ]),
         });
       } else if (request.current()) {
@@ -10409,7 +10416,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.openAiRealtime?.addBackground?.({
         ...call,
         brief,
-        sources: from("location", ...more),
+        sources: given("location", ...more),
       });
     const locale = sessionLocale(sessionId);
     const location = localContextLocation(context);
