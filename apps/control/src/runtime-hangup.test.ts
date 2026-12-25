@@ -18,7 +18,14 @@ import {
 } from "./runtime-fixture.ts";
 
 /** A job the owner delegated by voice, with the tools it was given and the call still up. */
-async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?: number } = {}) {
+async function delegatedJob(
+  options: {
+    opened?: Promise<void>;
+    lastWordsWaitMs?: number;
+    /** What the app that starts the call says about itself. */
+    start?: Record<string, unknown>;
+  } = {},
+) {
   let tools: OperatorToolBinding | undefined;
   const operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -61,7 +68,7 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
     const session = await inbox.type("session");
     return { inbox, connectionEpoch: session.connectionEpoch as number };
   };
-  const { inbox, connectionEpoch } = await connect();
+  const { inbox, connectionEpoch } = await connect(options.start);
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBeTrue();
   const delegation = runtime.handleOpenAiFunctionCall({
     voiceSessionId: "voice-1",
@@ -152,6 +159,14 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
   };
 }
 
+/** The next pause card that the app is asked to show. */
+async function pendingPause(inbox: Inbox) {
+  for (;;) {
+    const { pause } = await inbox.type("reminder.pause");
+    if (pause?.state === "pending") return pause;
+  }
+}
+
 test("a delegated job keeps the tools it needs after the owner hangs up and leaves", async () => {
   await using job = await delegatedJob();
   expect(await job.recall()).not.toMatchObject({ kind: "denied" });
@@ -175,9 +190,63 @@ test("what needs a card, a screen or the call itself ends with the call", async 
     const result = await job.invoke(name, {}).catch(() => "reached");
     if (!JSON.stringify(result).includes("no longer active")) usable.push(name);
   }
-  expect(usable.toSorted()).toEqual(["peek_context", "save_reminder", "search_pointers"]);
+  expect(usable.toSorted()).toEqual([
+    "list_reminders",
+    "peek_context",
+    "save_reminder",
+    "search_pointers",
+  ]);
   expect(job.offered()).toContain("end_voice_call");
   expect(job.offered()).toContain("add_standing_instruction");
+});
+
+test("a reminder is paused from a call only once its card is pressed", async () => {
+  await using job = await delegatedJob({
+    start: { reminderPauseCards: 1, reminderCreateCards: 1, reminderMoveCards: 1 },
+  });
+  const weekly = (title: string) =>
+    job.ledger.reminders.create(
+      { title, cron: "0 20 * * 1", timezone: "Europe/Madrid" },
+      Date.now(),
+    ).reminder.id;
+  const scheduled = () => job.reminders().toSorted();
+  const bins = weekly("Put the bins out");
+  const plants = weekly("Water the plants");
+  /** The card that `asked` waits on. A tool that answers without one fails here. */
+  const card = async (asked: Promise<unknown>) => {
+    const first = await Promise.race([pendingPause(job.inbox), asked]);
+    expect(first).toMatchObject({ state: "pending" });
+    return first as { approvalId: string; taskId: string };
+  };
+
+  const paused = job.invoke("pause_reminder", { reminderId: bins });
+  const { approvalId, taskId } = await card(paused);
+  expect(scheduled()).toEqual(["Put the bins out", "Water the plants"]);
+  job.inbox.socket.send(
+    JSON.stringify({
+      protocolVersion: 1,
+      sessionId: "voice-1",
+      provider: "openai",
+      connectionEpoch: job.connectionEpoch,
+      eventId: "press",
+      commandId: "press",
+      taskId,
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "ApprovalRespond",
+      payload: { approvalId, decision: "approve" },
+    }),
+  );
+  expect(await paused).toMatchObject({ kind: "approval", outcome: "paused" });
+  expect(scheduled()).toEqual(["Water the plants"]);
+
+  // Nobody can press a card for a call that has ended.
+  const unpressed = job.invoke("pause_reminder", { reminderId: plants });
+  await card(unpressed);
+  await job.hangUp();
+  expect(await unpressed).not.toMatchObject({ outcome: "paused" });
+  expect(scheduled()).toEqual(["Water the plants"]);
 });
 
 test("hanging up before the job has started leaves it the same tools", async () => {

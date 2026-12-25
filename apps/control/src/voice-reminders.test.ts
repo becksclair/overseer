@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { toolService } from "./control-service-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { ReminderClock } from "./reminders.ts";
-import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
+import { saveReminder, saveReminderToolName } from "./voice-reminders.ts";
 
 const cleanups: Array<() => unknown> = [];
 afterEach(() => {
@@ -148,6 +148,9 @@ test("comes due once at the saved instant, after a restart and in another time z
   expect(ledger.reminders.scheduled()).toEqual([]);
 });
 
+/** What the desktop app says it can show. */
+const cards = { reminderPauseCards: 1, reminderCreateCards: 1, reminderMoveCards: 1 };
+
 test.each(["desktop", "android"] as const)(
   "only the owner's own voice call on %s is offered it, and it needs no card",
   async (owner) => {
@@ -157,7 +160,7 @@ test.each(["desktop", "android"] as const)(
       "Remind me tomorrow to call the vet",
     );
     const { ledger, service } = fixture;
-    await fixture.connect("owner", owner);
+    await fixture.connect("owner", owner, cards);
     const bind = (trigger: "user" | "read-only", voice: boolean, outside = false) =>
       service.bindOperatorTools(
         fixture.scope("owner"),
@@ -178,8 +181,8 @@ test.each(["desktop", "android"] as const)(
       settledBy: "tomorrow at this time",
     };
     const tryIt = async (tools: ReturnType<typeof bind>) => ({
-      offered: tools.tools.some(({ name }) => name === saveReminderTool.name),
-      result: await tools.invoke(saveReminderTool.name, args, { toolCallId: "save" }),
+      offered: tools.tools.some(({ name }) => name === saveReminderToolName),
+      result: await tools.invoke(saveReminderToolName, args, { toolCallId: "save" }),
     });
 
     // A typed request keeps its card. A wake, an outside caller and a phone line get nothing.
@@ -190,11 +193,50 @@ test.each(["desktop", "android"] as const)(
     for (const tools of refused)
       expect(await tryIt(tools)).toMatchObject({ offered: false, result: { kind: "denied" } });
     expect(ledger.reminders.scheduled()).toEqual([]);
+    // Nothing about reminders reaches a wake, an outside caller or a phone line.
+    for (const tools of refused.slice(1))
+      expect(tools.tools.filter(({ name }) => name.includes("reminder"))).toEqual([]);
 
     expect(await tryIt(bind("read-only", true))).toMatchObject({
       offered: true,
       result: { saved: true, title: "Call the vet" },
     });
     expect(ledger.reminders.scheduled()).toHaveLength(1);
+  },
+);
+
+test.each([
+  ["the desktop app", "desktop", cards, ["move_reminder", "pause_reminder"], "paused or moved"],
+  ["a desktop app that shows no cards", "desktop", {}, [], "only be looked at"],
+  ["Android", "android", cards, [], "only be looked at"],
+] as const)(
+  "a call from %s reads reminders, and asks only for changes it can show",
+  async (_name, owner, start, changes, says) => {
+    await using fixture = toolService({}, "What am I being reminded of?");
+    await fixture.connect("owner", owner, start);
+    const tools = fixture.service.bindOperatorTools(
+      fixture.scope("owner"),
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+      undefined,
+      undefined,
+      false,
+      true,
+    )!;
+
+    expect(
+      tools.tools
+        .map(({ name }) => name)
+        .filter((name) => name.includes("reminder"))
+        .toSorted(),
+    ).toEqual(["list_reminders", ...changes, saveReminderToolName].toSorted());
+    expect(tools.tools.find(({ name }) => name === saveReminderToolName)!.description).toContain(
+      says,
+    );
+    expect(await tools.invoke("list_reminders", {}, { toolCallId: "list" })).toMatchObject({
+      kind: "untrusted",
+      source: "reminders",
+    });
   },
 );

@@ -356,7 +356,7 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
+import { saveReminder, saveReminderTool, saveReminderToolName } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -7052,6 +7052,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId);
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
+      // The owner's own voice call: not the phone line, another person's or a sandbox.
+      const ownCall = ownerToolsAllowed && allowVoicePlugins;
+      // A typed request from their desktop, or a call from it, may ask to change a reminder.
+      const changesReminders =
+        !ephemeralReplay && (desktopBrain || (ownCall && hasDesktopBrainOwner(sessionId)));
       const localBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId, true);
       const procedures =
         trigger === "user" && hasDesktopBrainOwner(sessionId, true)
@@ -7062,9 +7067,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const ownerShowsReminderPauses = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderPauseCards === true;
       const pauseTool =
-        !ephemeralReplay && desktopBrain && ownerShowsReminderPauses()
-          ? pauseReminderTool
-          : undefined;
+        changesReminders && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
       // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderCreates = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderCreateCards ===
@@ -7077,10 +7080,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const ownerShowsReminderMoves = () =>
         ownerShowsReminderCreates() &&
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
-      const moveTool =
-        !ephemeralReplay && desktopBrain && ownerShowsReminderMoves()
-          ? moveReminderTool
-          : undefined;
+      const moveTool = changesReminders && ownerShowsReminderMoves() ? moveReminderTool : undefined;
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
       const desktopBrainTools = desktopBrain
@@ -7158,7 +7158,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||
           name === moveReminderTool.name ||
-          name === saveReminderTool.name ||
+          name === saveReminderToolName ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7382,12 +7382,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
-      const saveTool = ownerToolsAllowed && allowVoicePlugins ? saveReminderTool : undefined;
+      const saveTool = ownCall
+        ? saveReminderTool([
+            ...(pauseTool ? (["paused"] as const) : []),
+            ...(moveTool ? (["moved"] as const) : []),
+          ])
+        : undefined;
+      const callReminders =
+        ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
       const outlivesCall = (name: string) =>
         jobContinues() &&
         (name === saveTool?.name ||
-          [ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
+          [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
             group?.tools.some((tool) => tool.name === name),
           ));
       const registry: OperatorToolBinding = {
@@ -7413,6 +7420,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(createTool ? [createTool] : []),
           ...(moveTool ? [moveTool] : []),
           ...(saveTool ? [saveTool] : []),
+          ...(callReminders?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -7438,6 +7446,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (saveTool && name === saveTool.name) {
             if (!jobContinues()) return denied;
             return saveReminder(reminders, args, `voice:${dispatchId}:${call.toolCallId}`);
+          }
+          if (callReminders?.tools.some((tool) => tool.name === name)) {
+            if (!jobContinues()) return denied;
+            const result = await callReminders.invoke(name, args, call);
+            if (isUntrustedToolResult(result)) turnTainted = true;
+            return result;
           }
           if (actions.tools.some((tool) => tool.name === name))
             return actions.invoke(name, args, call);

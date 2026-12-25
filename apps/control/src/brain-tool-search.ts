@@ -10,7 +10,7 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
-import { saveReminderTool } from "./voice-reminders.ts";
+import { saveReminderToolName } from "./voice-reminders.ts";
 import { showInConversation } from "./show-files.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
@@ -18,7 +18,7 @@ export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 /** Everyday and subagent tools stay always-on so normal turns need zero extra search calls. */
 export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   ...standingTools.map((tool) => tool.name),
-  saveReminderTool.name,
+  saveReminderToolName,
   "memory_recall",
   "peek_context",
   "search_pointers",
