@@ -93,12 +93,15 @@ async function startDaemon() {
   ({ port } = JSON.parse(line));
   assert(Number.isInteger(port) && port > 0);
   lines.on("line", (entry) => {
-    const { seen } = JSON.parse(entry);
+    const { seen, booked } = JSON.parse(entry);
     if (seen) seenLegs.add(seen);
+    if (booked !== undefined) bookings.push(booked);
   });
 }
 /** The legs that the daemon knows the owner has read in the app. */
 const seenLegs = new Set();
+/** What came of the car that the phone asked for. */
+const bookings = [];
 async function stopDaemon() {
   if (!fixture) return;
   if (fixture.exitCode === null && fixture.signalCode === null) fixture.kill("SIGTERM");
@@ -1420,6 +1423,7 @@ try {
         stop: stopDaemon,
         toggleCall: () => fixture.kill("SIGUSR2"),
         seenLegs,
+        bookings,
       },
     });
     const video = page.video();

@@ -127,16 +127,36 @@ if (conversation && !isRestart) {
     ledger.appendEvent("qa-earlier-leg", earlierEpoch, draft);
   for (let day = 1; day <= 60; day++)
     ask(day % 2 === 0, `When does the ferry go on day ${day}?`, `On day ${day} it goes at nine.`);
-  const taskId = crypto.randomUUID();
-  ledger.appendEvent("qa-phone-leg", phoneEpoch, answered(taskId, "Book the car", "")[0]!);
+  // The phone asks for a car and leaves. Its card opens once the service runs.
   ledger.appendEvent("qa-phone-leg", phoneEpoch, {
     eventId: crypto.randomUUID(),
-    source: "operator",
+    source: "system",
     ingestionPolicy: "eligible",
-    taskId,
-    type: "TaskApprovalRequired",
-    payload: { approvalId: "qa-pay", prompt: "Pay 38 pounds for the car?" },
+    type: "SessionReady",
+    payload: { owner: "android", resumed: false },
   });
+  ledger.commitCommand(
+    {
+      protocolVersion: 1,
+      sessionId: "qa-phone-leg",
+      provider: "openai",
+      connectionEpoch: phoneEpoch,
+      eventId: crypto.randomUUID(),
+      commandId: "qa-car",
+      taskId: "qa-car",
+      source: "android",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: "Book the car", attachmentIds: [] },
+    },
+    (command) => [
+      {
+        ...event(command, "TaskAccepted", { title: "Book the car" }),
+        eventId: `accepted:${command.commandId}`,
+      },
+    ],
+  );
   ask(false, "Which ferry is the last one?", `The last one goes at eleven. Run ${marker}.`);
 }
 if (apparition) {
@@ -348,7 +368,7 @@ const service = createControlService({
   brainChoices: () => brains,
   brainSubagents: process.argv.includes("--workers")
     ? ({ profiles } as BrainSubagentCoordinator)
-    : media
+    : media || conversation
       ? ({
           bind(context) {
             authorizeSend = context.authorizePluginCall;
@@ -419,7 +439,7 @@ const service = createControlService({
         },
       }
     : undefined,
-  activeToolDispatch: () => active,
+  activeToolDispatch: (sessionId) => (active?.sessionId === sessionId ? active : undefined),
   draftTransport: permissions
     ? {
         channel: "Local fixture",
@@ -528,6 +548,27 @@ const service = createControlService({
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
 });
 console.log(JSON.stringify({ port: service.port }));
+if (conversation && !isRestart) {
+  const car = { taskId: "qa-car", dispatchId: "qa-car" };
+  const scope = service.daemonToolScopeForDispatch("qa-phone-leg", car)!;
+  active = scope;
+  service.bindOperatorTools(scope, "user", Promise.resolve(true), () => active === scope);
+  const allowed = await authorizeSend!({
+    plugin: "city-cars",
+    server: "bookings",
+    tool: { name: "book_car", inputSchema: {}, annotations: { destructiveHint: true } },
+    arguments: { car: "Small estate", days: 2, total: "38.00 GBP" },
+    permissionTier: "ask",
+    decision: "require_approval",
+  });
+  const text = allowed ? "The car is booked." : "The car was not booked.";
+  const [, ...ended] = answered(car.taskId, "Book the car", text);
+  for (const draft of ended)
+    service.publish(ledger.appendEvent(scope.sessionId, scope.connectionEpoch, draft));
+  ledger.transitionTaskDispatch(car.dispatchId, "pending", "completed");
+  active = undefined;
+  console.log(JSON.stringify({ booked: allowed }));
+}
 process.once("SIGTERM", async () => {
   codingWorkers?.[Symbol.dispose]();
   await service.close();
