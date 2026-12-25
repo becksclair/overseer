@@ -263,7 +263,7 @@ import {
   recordedSources,
   recordSources,
   snapshotSources,
-  isHiddenReply,
+  hiddenReplies,
   isHiddenTask,
   askedSources,
   REPLY_NOT_SHOWN,
@@ -2269,6 +2269,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const turnIds: string[] = [];
     const excludedTaskIds = new Set<string>();
     const askedInCall = new Map<string, boolean>();
+    const isHiddenTurn = hiddenReplies(ledger.database, sessionId);
     /** Last words can ask for work after the call closed, so what was asked aloud goes by its leg. */
     const wasAskedInCall = (id: string) => {
       let asked = askedInCall.get(id);
@@ -2298,7 +2299,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         legs.has(leg) &&
         event.ingestionPolicy !== "exclude"
       ) {
-        const isHidden = isHiddenReply(ledger.database, sessionId, event.eventId);
+        const isHidden = isHiddenTurn({ ...event, taskId: event.taskId ?? null });
         turns.push({
           role: event.type === "UserTurnFinal" ? "user" : "assistant",
           text: event.payload.text,
