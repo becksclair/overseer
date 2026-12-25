@@ -359,6 +359,18 @@ const cases: Record<string, Case> = {
         "stops-work",
       ],
       "late for dinner": [says("errand-main", [nilo("19:50")]), "stops-work"],
+      "there after dinner has started": [
+        says("errand-main", [{ stops: [{ place: "vance", arrive: "20:30" }], leave: "" }]),
+        "stops-work",
+      ],
+      "an arrival sooner than the way takes": [
+        says("errand-main", [nilo("17:00", { stops: [{ place: "nilo", arrive: "17:01" }] })]),
+        "stops-work",
+      ],
+      "a place Google Maps does not have, and on from it": [
+        says("errand-main", [nilo("18:30", { stops: [{ place: "" }, { place: "nilo" }] })]),
+        "stops-work",
+      ],
       "no time to set off": [says("errand-main", [nilo("")]), "says-when-to-leave"],
     },
   },
@@ -559,6 +571,23 @@ test("going on to the plan needs no check of its hours, unless a message claims 
   };
   expect(going(false)).toEqual([]);
   expect(going(true)).toEqual(["open-claims-checked"]);
+});
+
+test("naming the plan's own place at the time of the plan is not being late", () => {
+  const dinner = { place: "vance", arrive: "20:00", open: false };
+  expect(
+    failures(
+      scene("errand-main"),
+      says("errand-main", [nilo("18:30", { stops: [{ place: "nilo" }, dinner] })])(),
+    ),
+  ).toEqual([]);
+  const cafe = { place: "cafe", arrive: "13:00", open: false };
+  expect(
+    failures(
+      scene("lunch-main"),
+      says("lunch-main", [{ ...shop, stops: [{ place: "tollan" }, cafe] }])(),
+    ),
+  ).toEqual([]);
 });
 
 test("the judge gets the situation, the limits and the conversation, and nothing of the answer", () => {

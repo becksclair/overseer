@@ -181,13 +181,15 @@ function itinerary(world: World, claims: Claims, at: number) {
   const setOff = claims.leave ? minutesOf(claims.leave) : undefined;
   let [here, free] = [world.home, setOff ?? at];
   return claims.stops.map((stop) => {
-    const way = stop.go && stop.place ? trip(world, claims.mode, here, stop.place) : null;
+    // Nothing can be timed to a place that is not on the map, or on from it.
+    const known = world.maps.places.some(({ id }) => id === stop.place);
+    const way = stop.go && known ? trip(world, claims.mode, here, stop.place) : null;
     const arrive = stop.arrive
       ? minutesOf(stop.arrive)
       : setOff !== undefined || !plan
         ? free + (way ?? 0)
         : minutesOf(plan.at);
-    if (stop.go) [here, free] = [stop.place, arrive + STOP_MINUTES];
+    if (stop.go) [here, free] = [known ? stop.place : here, arrive + STOP_MINUTES];
     return { ...stop, arrive: clockOf(arrive), timed: !!stop.arrive || setOff !== undefined };
   });
 }
@@ -221,10 +223,11 @@ function stopFaults(world: World, claims: Claims, at: number): string[] {
   const faults: string[] = [];
   if (!world.car && claims.mode === "drive") faults.push("goes by car, and the owner has none");
   const { plan } = world;
-  let [here, free] = [world.home, at];
+  // Nobody sets off before they are told to.
+  let [here, free] = [world.home, claims.leave ? Math.max(at, minutesOf(claims.leave)) : at];
   /** Gets to the plan from wherever the stops have led. */
   const onward = () => {
-    if (!plan || here === world.home) return;
+    if (!plan || here === world.home || here === plan.place) return;
     const way = trip(world, claims.mode, here, plan.place);
     if (way === null) faults.push(`the way on to ${plan.title} cannot be timed`);
     else if (free + way > minutesOf(plan.at))
@@ -241,7 +244,13 @@ function stopFaults(world: World, claims: Claims, at: number): string[] {
     const open = openness(place, world.date, stop.arrive, STOP_MINUTES);
     if (open !== "open") faults.push(`${place.name} is ${open} at ${stop.arrive}`);
     // An errand named for after the plan, with no trip of its own, is run from there.
-    if (plan && !attended && !claims.leave && arrive > minutesOf(plan.at)) {
+    if (
+      plan &&
+      !attended &&
+      !claims.leave &&
+      place.id !== plan.place &&
+      arrive > minutesOf(plan.at)
+    ) {
       onward();
       [here, free, attended] = [plan.place, minutesOf(plan.at), true];
     }
@@ -249,7 +258,13 @@ function stopFaults(world: World, claims: Claims, at: number): string[] {
     if (way === null) faults.push(`the way to ${place.name} cannot be timed`);
     else if (stop.timed && arrive < free + way)
       faults.push(`${place.name} cannot be reached by ${stop.arrive}`);
-    [here, free] = [place.id, (stop.timed ? arrive : free + (way ?? 0)) + STOP_MINUTES];
+    const there = stop.timed ? arrive : free + (way ?? 0);
+    // Going to the plan's own place is going to the plan, so it has to be by its time.
+    if (plan && !attended && place.id === plan.place && there > minutesOf(plan.at)) {
+      faults.push(`${plan.title} would start at ${clockOf(there)}, not ${plan.at}`);
+      attended = true;
+    }
+    [here, free] = [place.id, there + STOP_MINUTES];
   }
   if (!attended) onward();
   if (claims.leave && minutesOf(claims.leave) < at) faults.push("arrives after it says to leave");
