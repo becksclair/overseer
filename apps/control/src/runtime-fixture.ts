@@ -832,7 +832,7 @@ export async function voiceTask(
   operator: FakeOperator,
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
   onRuntime?: (runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>>) => void,
-  capabilities: Record<string, 1> = {},
+  start: Record<string, unknown> = {},
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
   const operators = options.operators ?? managerFor(operator);
@@ -850,7 +850,7 @@ export async function voiceTask(
       sessionId: "voice-1",
       provider: "openai",
       owner: "desktop",
-      ...capabilities,
+      ...start,
     }),
   );
   const session = await inbox.type("session");

@@ -123,10 +123,7 @@ import {
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
-import {
-  androidPrivatePersonasForPicker,
-  renderAndroidPhoneLineSettings,
-} from "./phone-line-settings.ts";
+import { renderAndroidPhoneLineSettings } from "./phone-line-settings.ts";
 import { PhoneLineController } from "./phone-line-controller.ts";
 import { AndroidVoiceLifecycle, voiceRefusal } from "./voice-lifecycle.ts";
 import {
@@ -3223,7 +3220,6 @@ function createVoiceDefaultsForm() {
       effort,
       note,
     },
-    personas: androidPrivatePersonasForPicker,
     status: (text) => {
       $("#settings-result").textContent = text;
     },

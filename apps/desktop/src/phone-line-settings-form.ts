@@ -64,16 +64,6 @@ export function phoneLinePersonasForPicker(
   return publicOnes;
 }
 
-export function privatePersonasForPicker(
-  personas: readonly PhoneLinePersonaOption[],
-  selectedId?: string,
-): PhoneLinePersonaOption[] {
-  const privateOnes = personas.filter(
-    (item) => item.audience !== "public" || item.id === selectedId,
-  );
-  return privateOnes.length > 0 ? privateOnes : [...personas];
-}
-
 /**
  * Preserves an already-selected Phone Line persona/voice draft when the persona catalog reloads
  * after the form is interactive, falling back to the server snapshot when the control has not

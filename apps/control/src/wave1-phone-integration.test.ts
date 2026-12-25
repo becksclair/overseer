@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
   type PhoneAuthState,
   type TrustTier,
@@ -209,11 +208,12 @@ async function expectOnlyHangUpAllowed(
   ).toMatchObject({ kind: "denied" });
 }
 
-function setDefaultPersona(ledger: Ledger, personaId: string): void {
-  const current = ledger.defaultSettings();
-  ledger.updateDefaultSettings(current.revision, {
-    ...current.settings,
-    persona_id: personaId,
+function setPhoneLinePersona(ledger: Ledger, personaId: string): void {
+  const { revision, ...line } = ledger.phoneLineSettings();
+  ledger.setPhoneLineSettings(revision, {
+    ...line,
+    inboundPersonaId: personaId,
+    outboundPersonaId: personaId,
   });
 }
 
@@ -273,7 +273,7 @@ function makePhoneToolsFixture(): PhoneToolsFixture {
 
 type Wave1FixtureOptions = {
   ledgerPath?: string;
-  personaId?: string;
+  phoneLinePersona?: string;
   extraRuntime?: Partial<OperatorRuntimeOptions>;
 };
 
@@ -396,10 +396,8 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     }) as unknown as typeof globalThis.fetch,
   });
 
-  const ledger = new Ledger(options.ledgerPath ?? ":memory:", {
-    ...DEFAULT_VOICE_SETTINGS,
-    persona_id: options.personaId ?? "sky",
-  });
+  const ledger = new Ledger(options.ledgerPath ?? ":memory:");
+  if (options.phoneLinePersona) setPhoneLinePersona(ledger, options.phoneLinePersona);
   const operators = new RecordingOperatorManager();
   const realtime = new FakeRealtime();
   const counters = {
@@ -689,7 +687,7 @@ function inspectOperatorBinding(
 
 describe("Wave 1 phone end-to-end integration", () => {
   test("external_public inbound call wires Track 1D/1C tools, enforces the allowlist, scrubs passphrases, and controls the call", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-inbound-public";
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -968,7 +966,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("external_public outbound call exposes escalate_to_owner, injects outboundBrief, and scrubs passphrase/IBAN", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-outbound-public";
     const outboundBrief =
       "Call Restaurante Menta at +34 910 555 123 to confirm Bex's dinner booking for 2 at 21:00.";
@@ -1075,7 +1073,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("public persona surnames and skyphone skills apply on phone_call sessions for marta-public/kate-public and never on standard sessions", async () => {
-    const fixture = await createWave1Fixture({ personaId: "marta-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
     try {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],
@@ -1134,7 +1132,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         const rawSnapshot = fixture.ledger.personaSnapshot(standardSessionId);
         const effectiveSnapshot = fixture.runtime.operatorPersonaSnapshot(standardSessionId);
         expect(effectiveSnapshot).toEqual(rawSnapshot);
-        expect(effectiveSnapshot.displayName).toBe("Marta (Public)");
+        expect(effectiveSnapshot.displayName).toBe("Kate");
         expect(effectiveSnapshot.effective.operator).not.toContain("## SkyPhone Call Playbooks");
         for (const skill of SKYPHONE_SKILLS) {
           expect(effectiveSnapshot.effective.operator).not.toContain(skill);
@@ -1144,7 +1142,7 @@ describe("Wave 1 phone end-to-end integration", () => {
       }
 
       // 3. Kate (en) phone-call external_public session.
-      setDefaultPersona(fixture.ledger, "kate-public");
+      setPhoneLinePersona(fixture.ledger, "kate-public");
       const kateSessionId = "wave1-kate-public";
       const kate = await openPhoneSession(fixture, kateSessionId, {
         sessionChannel: "phone_call",
@@ -1251,7 +1249,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   test("inbound couriers get a scoped delivery check, never mailbox access", async () => {
     const searches: unknown[] = [];
     const fixture = await createWave1Fixture({
-      personaId: "kate-public",
+      phoneLinePersona: "kate-public",
       extraRuntime: {
         courierReceiptMail: {
           bind: () => ({
@@ -1399,7 +1397,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("production gates share the failed-attempt budget across distinct incoming calls", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     try {
       await requireOwnerPassphrase(fixture);
       for (const [index, attempts] of [3, 2, 0, 0].entries()) {
@@ -1450,7 +1448,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("owner_locked lockout rejects wrong spoken passphrases, redacts transcripts, emits safe lockout events, and keeps a 4th correct attempt locked", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-lockout";
     try {
       await requireOwnerPassphrase(fixture);
@@ -1705,7 +1703,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   ])(
     "owner_locked unlocks live to owner_unlocked with owner persona hot-swap, safe events, scrubbed transcripts, and owner tools ($label)",
     async (testCase) => {
-      const fixture = await createWave1Fixture({ personaId: testCase.publicPersona });
+      const fixture = await createWave1Fixture({ phoneLinePersona: testCase.publicPersona });
       const sessionId = `wave1-unlock-${testCase.locale}`;
       try {
         await requireOwnerPassphrase(fixture);
@@ -1911,7 +1909,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   );
 
   test("closing a live owner_locked phone call scrubs a synchronously flushed open utterance", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-close-flush-locked";
     try {
       await requireOwnerPassphrase(fixture);
@@ -1974,7 +1972,7 @@ describe("Wave 1 phone end-to-end integration", () => {
     const ended: Array<{ sessionId: string; reason: string }> = [];
     let fixture!: Awaited<ReturnType<typeof createWave1Fixture>>;
     fixture = await createWave1Fixture({
-      personaId: "kate-public",
+      phoneLinePersona: "kate-public",
       extraRuntime: {
         phoneCallControl: {
           endCall(input) {
@@ -2027,7 +2025,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("duplicate recordVoiceTurn calls for one utterance evaluate PhoneTrustGate once", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-duplicate-turn";
     try {
       await requireOwnerPassphrase(fixture);
@@ -2067,7 +2065,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("mid-call WS resume with sessionChannel standard keeps the active phone gate", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-standard-resume-phone";
     try {
       await requireOwnerPassphrase(fixture);
@@ -2120,7 +2118,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("unlocking owner_locked rotates a pre-bound operator thread to a fresh owner generation", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-unlock-rotate-thread";
     try {
       await requireOwnerPassphrase(fixture);
@@ -2189,7 +2187,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("external_phone brainForegroundPrompt omits owner-only Brain blocks and includes phone context", async () => {
-    const fixture = await createWave1Fixture({ personaId: "kate-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "kate-public" });
     const sessionId = "wave1-external-phone-brain-prompt";
     const outboundBrief = "Call Restaurante Menta to confirm Bex's dinner booking for 2 at 21:00.";
     try {
@@ -2276,7 +2274,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("phone_line paCalendarName/paCalendarId are read live from ledger settings on each phone dispatch", async () => {
-    const fixture = await createWave1Fixture({ personaId: "marta-public" });
+    const fixture = await createWave1Fixture({ phoneLinePersona: "marta-public" });
     const sessionId = "wave1-live-calendar-settings";
     try {
       await putPhoneLineSettings(fixture.runtime, {
@@ -2407,7 +2405,7 @@ describe("Wave 1 phone end-to-end integration", () => {
   });
 
   test("resolves private default desktop persona to configured public phone-line persona and returns authoritative outputGainDb", async () => {
-    const fixture = await createWave1Fixture({ personaId: "sky" });
+    const fixture = await createWave1Fixture();
     try {
       await putPhoneLineSettings(fixture.runtime, {
         ownerPhoneNumbers: [OWNER_NUMBER],

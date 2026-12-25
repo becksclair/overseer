@@ -905,6 +905,45 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test.each([
+    // Kate's own voices include the one that was saved. Marta's do not include Kate's.
+    ["kate-public", "voice_6b268b111f54819186c1060a73ff5165", "sky", undefined],
+    ["marta-public", "voice_6b268b111f54819186c1060a73ff5165", "marta", "senda"],
+  ])(
+    "reads a saved %s as the owner's own persona and keeps its old sessions",
+    (saved, voice, own, ownVoice) => {
+      const path = databasePath();
+      let ledger = t3Ledger(path);
+      const settings = {
+        ...DEFAULT_VOICE_SETTINGS,
+        persona_id: saved,
+        realtime: { ...DEFAULT_VOICE_SETTINGS.realtime, voice },
+      };
+      ledger.startSessionConnection("before", "openai", "desktop", settings);
+      ledger.database
+        .query("UPDATE voice_settings_defaults SET settings_json = ?")
+        .run(JSON.stringify(settings));
+      ledger.close();
+
+      ledger = t3Ledger(path);
+      const defaults = ledger.defaultSettings();
+      expect(defaults.settings).toEqual({
+        ...settings,
+        persona_id: own,
+        realtime: { ...settings.realtime, voice: ownVoice ?? voice },
+      });
+      ledger.startSessionConnection("after", "openai", "desktop");
+      expect(ledger.personaSnapshot("after").id).toBe(own);
+      // What a client was given can be saved again.
+      ledger.updateDefaultSettings(defaults.revision, defaults.settings);
+
+      expect(ledger.personaSnapshot("before").id).toBe(saved);
+      expect(ledger.sessionSettings("before").desired.persona_id).toBe(saved);
+      ledger.resumeSessionConnection("before", "openai", "desktop");
+      ledger.close();
+    },
+  );
+
   test("accepts Marta's alternate voice in settings and resolves it for DaemonToolPolicy", async () => {
     const ledger = t3Ledger(":memory:");
     try {
