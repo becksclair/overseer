@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { ContextSnapshot } from "@overseer/protocol";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { readCleared } from "./call-limits.ts";
@@ -11,6 +11,7 @@ import {
   reset,
   saveCall,
   startSession,
+  tick,
 } from "./main-conversation-fixture.ts";
 
 const HOME = "home";
@@ -21,7 +22,10 @@ beforeEach(() => {
   ledger.operatorDriver = "brain";
   epoch = startSession(ledger, HOME);
 });
-afterEach(() => ledger.close());
+afterEach(() => {
+  ledger.close();
+  setSystemTime();
+});
 
 const connect = (leg: string, callId: string) =>
   ledger.usage.upsertVoiceUsage({
@@ -41,16 +45,16 @@ const say = (leg: string, role: "user" | "assistant", text: string) => {
   });
 };
 /** Lets the clock move on, so that nothing falls into the instant of the Reset. */
-const clear = async () => {
-  await Bun.sleep(2);
+const clear = () => {
+  tick();
   reset(ledger, HOME);
-  await Bun.sleep(2);
+  tick();
 };
 /** A call that a Reset interrupts, on a connection that is then replaced. */
 const interruptedCall = async () => {
   connect("first", "call-1");
   say("first", "user", "The surprise is a kayak.");
-  await clear();
+  clear();
   say("first", "user", "And now the garden.");
   connect("second", "call-1");
   say("second", "assistant", "Beside the kayak, then.");
@@ -116,7 +120,7 @@ describe("what a model is given of a call that had a Reset", () => {
     say("greeted", "assistant", "Good morning, sunshine.");
     // The question before it belongs to the call that had the Reset, so it is not put back in.
     expect(started("call-3")).toEqual(["Good morning, sunshine."]);
-    await clear();
+    clear();
     connect("third", "call-2");
     say("third", "user", "Good morning");
     expect(started("call-3")).toEqual(["Good morning"]);
@@ -124,7 +128,7 @@ describe("what a model is given of a call that had a Reset", () => {
     exchange(ledger, HOME, "Water the ferns", "Watered.");
     connect("long", "call-4");
     for (let turn = 0; turn < 40; turn++) say("long", "user", `Kayak number ${turn}`);
-    await clear();
+    clear();
     expect(started("call-5")).toEqual([]);
     exchange(ledger, HOME, "Feed the cat", "Fed.");
     for (let turn = 0; turn < 40; turn++) say("long", "user", `Kayak number ${turn}`);
@@ -134,7 +138,7 @@ describe("what a model is given of a call that had a Reset", () => {
 
   test("a task from before the Reset stays out when it ends after it", async () => {
     accept("before", "Order the kayak");
-    await clear();
+    clear();
     accept("after", "Order the tulips");
     complete("before", "The kayak is ordered.");
     complete("after", "The tulips are ordered.");
@@ -155,6 +159,7 @@ describe("what a model is given of a call that had a Reset", () => {
     ledger.liveCallId = () => "call-1";
     expect(tail("openai")).toEqual(SINCE);
     expect(tail("desktop")).toEqual([]);
+    tick();
     connect("third", "call-2");
     // It can hand over work before anything said in it is saved.
     ledger.liveCallId = () => "call-2";
@@ -181,7 +186,7 @@ const reached = async (pointerId: string, words: string) => {
 test("what was typed, or said on a connection without usage, is cleared by its place alone", async () => {
   say("unmetered", "user", "The surprise is a kayak.");
   exchange(ledger, HOME, "Hide the kayak", "Hidden.");
-  await clear();
+  clear();
   say("unmetered", "user", "And now the garden.");
   exchange(ledger, HOME, "Water the garden", "Watered.");
   const { hides, legs } = readCleared(ledger.database, HOME);
@@ -275,14 +280,14 @@ describe("pointers of the session that had the Reset", () => {
   test("it does not find what it cleared, and what came later as always", async () => {
     const before = saveCall(ledger, HOME, "kayak");
     expect(await reached(before.pointerId, "kayak")).toEqual([4, "ok"]);
-    await clear();
+    clear();
     // An older daemon may have written this one from a call that the Reset interrupted.
     const late = saveCall(ledger, HOME, "paddles", { at: before.createdAt });
     const after = saveCall(ledger, HOME, "tulips");
     expect(await reached(before.pointerId, "kayak")).toEqual([0, "denied"]);
     expect(await reached(late.pointerId, "paddles")).toEqual([0, "denied"]);
     expect(await reached(after.pointerId, "tulips")).toEqual([4, "ok"]);
-    await clear();
+    clear();
     expect(await reached(after.pointerId, "tulips")).toEqual([0, "denied"]);
   });
 
@@ -304,7 +309,7 @@ describe("pointers of the session that had the Reset", () => {
       taskId: "before",
       payload: { summary: "The kayak is ordered." },
     });
-    await Bun.sleep(2);
+    tick();
     const recap = ledger.contextPointers.upsertPointer({
       parentSessionId: HOME,
       kind: "episode",
@@ -329,6 +334,7 @@ describe("pointers of the session that had the Reset", () => {
   test("no quote comes from a call that had a Reset", async () => {
     await interruptedCall();
     expect(quotes("second", "lighthouse mural")).toEqual([]);
+    tick();
     connect("third", "call-2");
     expect(quotes("third", "kitchen wall")).toEqual(["The kitchen wall paint is in locker lilac."]);
   });
@@ -368,7 +374,7 @@ describe("pointers of the session that had the Reset", () => {
 
       connect("first", "call-1");
       say("first", "user", "The surprise is a kayak.");
-      await clear();
+      clear();
       connect("second", "call-1");
       if (hasSpoken) say("second", "user", "Thanks for the kayak.");
       const recap = brainRead("second", "Hide the kayak.", threadGeneration + 1);

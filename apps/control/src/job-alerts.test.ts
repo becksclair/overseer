@@ -138,26 +138,28 @@ describe("a delegated job", () => {
   });
 
   test("asks no judge after a Reset, who would read what was cleared", async () => {
+    using timers = stoppedClock();
     const job = await delegated(() => ({ told: true }));
     await job.finish();
     await until(() => job.openAiRealtime.outputs.length > 0);
     job.says("Take Hotel Sol, it costs 90 euros.");
-    await Bun.sleep(2);
+    await timers.pass(1);
     reset(job.runtime.ledger, "voice-1");
     await job.hangUp();
-    await job.settled();
+    await timers.until(() => open(job.runtime.ledger) === 0);
     expect(job.judged).toEqual([]);
     expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: RESULT }]);
   });
 
   test("the judge of a later job gets no words of a call that had a Reset", async () => {
+    using timers = stoppedClock();
     const job = await delegated();
     await job.finish();
     await until(() => job.openAiRealtime.outputs.length > 0);
-    await Bun.sleep(2);
+    await timers.pass(1);
     job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.session.connectionEpoch)));
     await until(() => job.runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
-    await Bun.sleep(2);
+    await timers.pass(1);
     await job.runtime.handleOpenAiFunctionCall({
       voiceSessionId: "voice-1",
       providerSessionId: "rtc_voice_1",
@@ -175,7 +177,7 @@ describe("a delegated job", () => {
     operatorFinish(thread(), "tulips-done");
     await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
     await job.hangUp();
-    await job.settled();
+    await timers.until(() => open(job.runtime.ledger) === 0);
     expect(job.judged).toMatchObject([{ request: "Order tulips", said: [], asked: [] }]);
   });
 

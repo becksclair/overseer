@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
 import type { EventEnvelope, SessionCall } from "@overseer/protocol";
 import type { MemoryObserver } from "@overseer/provider-openai";
@@ -7,8 +7,10 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-import { append, reset } from "./main-conversation-fixture.ts";
+import { append, reset, tick } from "./main-conversation-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+
+afterEach(() => void setSystemTime());
 
 const SESSION = "sess-cards";
 const RECAP = "They settled the ferry and left the hotel open.";
@@ -774,10 +776,10 @@ const FERRY = /ferry|Port Ellen/iu;
 const said = (host: Daemon) =>
   host.ledger.sessionChatMessages(SESSION).messages.map(({ text }) => text);
 /** Lets the clock move on, so that nothing falls into the instant of the Reset. */
-const clear = async (host: Daemon, sessionId = SESSION) => {
-  await Bun.sleep(2);
+const clear = (host: Daemon, sessionId = SESSION) => {
+  tick();
   reset(host.ledger, sessionId);
-  await Bun.sleep(2);
+  tick();
 };
 const finish = (host: Daemon, title: string, summary: string) =>
   append(host.ledger, SESSION, {
@@ -807,7 +809,7 @@ describe("after a Reset", () => {
       talk(host);
       typedTask(host.ledger, owner.epoch, "Compare the ferry times");
       typedTask(host.ledger, owner.epoch, "Ask the ferry office");
-      await clear(host);
+      clear(host);
       host.say("user", "Then let us talk about the garden.");
       host.say("assistant", "Gladly, after your trip to Port Ellen.");
       typedTask(host.ledger, owner.epoch, "Order the tulips");
@@ -840,9 +842,9 @@ describe("after a Reset", () => {
       const owner = await host.connect();
       await owner.call("POST");
       talk(host);
-      await clear(host);
+      clear(host);
       talk(host);
-      await clear(host);
+      clear(host);
       talk(host);
       await owner.call("DELETE");
       await until(() => ended(owner.card()));
@@ -866,7 +868,7 @@ describe("after a Reset", () => {
       talk(host);
       await owner.call("DELETE");
       await until(() => owner.card()?.endedAt);
-      await clear(host);
+      clear(host);
       // The last words were said before the Reset and arrive after it.
       host.say("user", "And the ferry back?");
       settled.resolve();
@@ -900,7 +902,7 @@ describe("after a Reset", () => {
           gate.resolve();
           await until(() => owner.card()?.brief.state === "ready");
         }
-        await clear(host);
+        clear(host);
         gate.resolve();
         await until(() => owner.card()?.brief.state === "ready");
         expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
@@ -929,7 +931,7 @@ describe("after a Reset", () => {
       talk(host);
       await owner.call("DELETE");
       await until(() => owner.card()?.brief.state === "writing");
-      await clear(host);
+      clear(host);
       ready.resolve();
       await until(() => ended(owner.card()));
       expect(host.requests).toEqual([]);
@@ -947,7 +949,7 @@ describe("after a Reset", () => {
       talk(host);
       await owner.call("DELETE");
       await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
-      await clear(host);
+      clear(host);
       const before = owner.cards().length;
       const { callId } = owner.card()!;
       owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
@@ -966,7 +968,7 @@ describe("after a Reset", () => {
     const owner = await host.connect();
     await owner.call("POST", { desktopAttemptId });
     talk(host);
-    await clear(host);
+    clear(host);
     host.say("user", "Now for the garden.");
     host.say("assistant", "Tulips, as you like them.");
     await host.runtime.close();
@@ -1003,7 +1005,7 @@ describe("after a Reset", () => {
       const owner = await host.connect();
       await owner.call("POST");
       talk(host);
-      await clear(host);
+      clear(host);
       await owner.call("DELETE");
       await until(() => ended(owner.card()));
       const again = await host.connect("resume");
@@ -1030,14 +1032,14 @@ describe("after a Reset", () => {
 describe("after a Reset of another session", () => {
   const OTHER = "sess-other";
   /** A call in the main session was recapped, and one in another session is up. */
-  const twoCalls = async (firstCall?: (host: Daemon) => Promise<void>) => {
+  const twoCalls = async (firstCall?: (host: Daemon) => void) => {
     const host = await daemon();
     const owner = await host.connect();
     await owner.call("POST");
     talk(host);
     await owner.call("DELETE");
     await until(() => owner.card()?.brief.state === "ready");
-    await firstCall?.(host);
+    firstCall?.(host);
     const other = await host.connect("start", OTHER);
     await other.call("POST");
     return { host, other };
@@ -1052,7 +1054,7 @@ describe("after a Reset of another session", () => {
     try {
       expect(toldAtStart(host)).toMatch(FERRY);
       const asked = host.requests.length;
-      await clear(host);
+      clear(host);
       repeat(host);
       await other.call("DELETE");
       await until(() => ended(other.card()));
@@ -1070,7 +1072,7 @@ describe("after a Reset of another session", () => {
     const { host, other } = await twoCalls(clear);
     try {
       expect(toldAtStart(host)).not.toMatch(FERRY);
-      await clear(host);
+      clear(host);
       host.say("user", "Which tulips should I plant?", OTHER);
       host.say("assistant", "The striped ones.", OTHER);
       host.replyWith(async () => ({ summary: "They chose tulips.", ownerBrief: "Tulips." }));
@@ -1086,7 +1088,7 @@ describe("after a Reset of another session", () => {
       host.replyWith(async () => ({ summary: "They chose gravel.", ownerBrief: "Gravel." }));
       await owner.call("DELETE");
       await until(() => owner.card()?.brief.state === "ready");
-      await clear(host, OTHER);
+      clear(host, OTHER);
       expect(await nextCall(host, OTHER)).toContain("They chose gravel.");
     } finally {
       await stop(host);
