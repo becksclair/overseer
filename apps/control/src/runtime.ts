@@ -1,3 +1,4 @@
+import { cameToNothing } from "./plugin-approvals.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -862,7 +863,8 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     /**
      * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
-     * rule Overseer enforces, not outside data.
+     * rule Overseer enforces, not outside data. `toSay` is asked for at the next
+     * pause, for her to say.
      */
     noteWatch?(input: {
       voiceSessionId: string;
@@ -872,6 +874,7 @@ export type OperatorRuntimeOptions = Omit<
       sources?: Sources;
       standing?: { whenSending?: string };
       bare?: boolean;
+      toSay?: () => string | undefined;
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -3530,6 +3533,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       event.type === "TaskFailed" && event.payload.code === "operator_unavailable"
         ? ledger.taskDispatchForCommand(delegation.commandId)?.instruction
         : undefined;
+    // What she is given to say would otherwise count for more than what she knows about the card.
+    const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
+    if (generation && service.ownerCardNews(claimed.sessionId, generation))
+      realtime.noteWatch?.({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+        key: `older-than-card:${claimed.taskId}`,
+        brief: controlPrompts(sessionLocale(claimed.sessionId)).olderThanCardBrief,
+        sources: [],
+        bare: true,
+      });
     try {
       await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
@@ -4526,6 +4540,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return delivery;
   };
 
+  /**
+   * What the operator has not heard yet: what its workers have finished and, for the owner, how it
+   * stands with the cards on their screen, which it cannot see.
+   */
+  const newsForOperator = (sessionId: string, forOwner: boolean) => {
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!generation) return;
+    const results = options.brainSubagents?.nextResults(sessionId, generation);
+    const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
+    if (!results && !cards) return;
+    return {
+      text: [cards?.text, results?.text].filter(Boolean).join("\n"),
+      sources: joinSources([
+        ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
+        ...(results ? [results.sources] : []),
+      ]),
+      accepted() {
+        cards?.accepted();
+        results?.accepted();
+      },
+    };
+  };
+
   /** `background` reaches only the operator, never the task. */
   const dispatchPending = async (
     pending: TaskDispatch,
@@ -4745,17 +4782,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ? { ...baseAction, hostNote: pluginDeltaCue }
               : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
-          const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
-          let workerResults: ReturnType<NonNullable<typeof options.brainSubagents>["nextResults"]>;
-          const readResults =
-            driverOf(operator.target) === "brain" && foregroundTools && !lookup && generation
-              ? () => {
-                  workerResults = options.brainSubagents?.nextResults(
-                    claimed.sessionId,
-                    generation,
-                  );
-                  return workerResults;
-                }
+          let news: ReturnType<typeof newsForOperator>;
+          const readNews =
+            driverOf(operator.target) === "brain" && foregroundTools && !lookup
+              ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
               : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -4849,7 +4879,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 claimed.voiceTools = binding;
               result = await operator.dispatch(cued, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...(readResults && { background: readResults }),
+                ...(readNews && { background: readNews }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
                   !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
@@ -4861,7 +4891,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
                 }),
               });
-              if (result.kind === "accepted") workerResults?.accepted();
+              if (result.kind === "accepted") news?.accepted();
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
@@ -5231,6 +5261,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
     const voiceSteerTools = action.delivery === "steer" ? task.voiceTools : undefined;
+    let news: ReturnType<typeof newsForOperator>;
     if (!voiceSteerTools) task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
@@ -5249,6 +5280,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : action;
           result = await operator.dispatch(safeAction, {
             ...taskContext(task, operator, followupTrustTier),
+            ...(followupTrustTier === "owner" &&
+              driverOf(operator.target) === "brain" && {
+                background: () => (news = newsForOperator(task.sessionId, true)),
+              }),
             ...(voiceSteerTools && { voiceSteerTools }),
             ...(voiceSteerTools &&
               followupTrustTier === "owner" && {
@@ -5283,6 +5318,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
+          news?.accepted();
           (task.acceptedFollowups ??= []).push(action.commandId);
           if (voiceSteerTools) task.foregroundToolsClosed = false;
         }
@@ -6405,12 +6441,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
+        const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
         options.openAiRealtime?.noteWatch?.({
           voiceSessionId: change.sessionId,
           providerSessionId: connection.providerSessionId,
-          key: "approval-card",
-          brief: controlPrompts(sessionLocale(change.sessionId)).approvalCardBrief(change),
-          sources: [],
+          // A card each, so that what became of one outlasts the next.
+          key: `approval-card:${change.approvalId}`,
+          brief: approvalCardBrief(change),
+          sources: recordedSources(ledger.database, change.sessionId, change.taskId),
+          bare: true,
+          // The owner tapped Send and takes it for done.
+          ...(cameToNothing(change.state) && {
+            toSay: () => {
+              const since = service.cardSince(change);
+              if (!since) return approvalCardBrief(change, "no card");
+              // What becomes of a newer one is told with that one.
+              if (since.state === "waiting") return approvalCardBrief(change, "new card");
+            },
+          }),
         });
       },
       onReminderCard: ({ sessionId, taskId: askedIn, approvalId, ...card }) => {
@@ -12839,6 +12887,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
     analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
+    ownerCardNews: service.ownerCardNews,
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,

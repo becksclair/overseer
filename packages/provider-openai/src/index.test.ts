@@ -1,5 +1,6 @@
 import { describe, expect, jest, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import type { ContextSnapshot, OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
@@ -1514,6 +1515,44 @@ describe("OpenAiLiveGateway", () => {
     // Two tool calls waiting on one card report it twice over.
     note(long);
     expect(live.appends("thinking")).toHaveLength(2);
+  });
+
+  test("a fact to say is hers at once, and goes to her to say once nobody speaks", async () => {
+    const live = harness();
+    await live.start();
+    const note = (key: string, brief: string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief,
+        bare: true,
+        toSay: () => (outdated ? undefined : `${brief} ${since}`),
+      });
+    let since = "No card waits.";
+    let outdated = false;
+    const said = () => live.appends("commentary").map(({ content }) => content);
+    live.say("I tapped Send.");
+    note("card:1", "Not sent.");
+    note("card:2", "Under way.");
+    note("card:2", "Not known.");
+    expect(live.appends("thinking").map(({ content }) => content)).toEqual([
+      "Not sent.",
+      "Under way.",
+      "Not known.",
+    ]);
+    expect(said()).toEqual([]);
+
+    // It is worded when she can say it, not when it happened.
+    since = "A new card is up.";
+    await until(() => said().length === 2);
+    await pastTurnGap();
+    expect(said()).toEqual(["Not sent. A new card is up.", "Not known. A new card is up."]);
+
+    outdated = true;
+    note("card:3", "Nor this.");
+    await pastTurnGap();
+    expect(said()).toHaveLength(2);
   });
 
   test("a card's state survives a compaction, and the cut is marked", async () => {

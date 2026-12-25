@@ -1,4 +1,4 @@
-import { quotedNames, withQuotedTitle, type ControlPrompts } from "./en.ts";
+import { quotedLabel, quotedNames, withQuotedTitle, type ControlPrompts } from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -98,24 +98,48 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "La entrada es estado estructurado fiable, no una petición de la usuaria. Cuéntale qué ha salido como lo harías en conversación: en español peninsular natural, breve, en primera persona y empezando por la respuesta en sí. No anuncies etiquetas de estado como «tarea completada» o «verificación superada», y menciona comprobaciones solo cuando la entrada las incluya. No menciones ni lo atribuyas a un backend, operador, traspaso, delegación, herramienta, componente, agente ni rol interno. No añadas ningún dato que no venga en la entrada.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, state }) => {
-    const subject = sendsMessage
-      ? `el mensaje completo que ${plugin} va a enviar`
-      : `la acción «${tool}» de ${plugin}`;
-    const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
-    switch (state) {
-      case "waiting":
-        return `Tiene en pantalla una tarjeta de aprobación con ${subject}, a la espera de que responda ahí. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.`;
-      case "approved":
-        return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien: lo dirá la tarea.`;
-      case "declined":
-        return `Ha rechazado la tarjeta con ${subject}. ${undone}`;
-      case "unanswered":
-        return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${undone}`;
-      default:
-        return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
-    }
-  },
+  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier }, toSay) =>
+    withQuotedTitle(to ?? "", (quoted) => {
+      const subject = sendsMessage
+        ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
+        : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
+      const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
+      const unseen = `Si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, es esta misma vez y no otro intento: la tarjeta no le mostró nada de esto.`;
+      const say = toSay
+        ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
+        : "";
+      // What came of it goes first, so that a shortened restatement still says it.
+      switch (state) {
+        case "waiting": {
+          const before =
+            earlier &&
+            {
+              not_run: "se quedó en nada antes de llegar al plugin",
+              refused: "el plugin respondió con un error",
+              unknown: "no se sabe si llegó a hacerse, así que esta podría hacerlo dos veces",
+            }[earlier];
+          return `A la espera de su respuesta: tiene en pantalla una tarjeta de aprobación con ${subject}, completo. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}. Esta es una pregunta nueva, aún sin responder: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
+        }
+        case "approved":
+          return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.`;
+        case "done":
+          return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.`;
+        case "not_run":
+          return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. No llegó al plugin. ${unseen} Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.${say}`;
+        case "refused":
+          return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}. ${unseen} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
+        case "unknown":
+          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. Se le pidió al plugin y no respondió. ${unseen} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
+        case "declined":
+          return `Ha rechazado la tarjeta con ${subject}. ${undone}`;
+        case "unanswered":
+          return `La tarjeta con ${subject} se ha cerrado sin respuesta. ${undone}`;
+        default:
+          return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
+      }
+    }),
+  olderThanCardBrief:
+    "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   reminderCardBrief: ({ action, title, timezone, toDueAt, state }) =>
     withQuotedTitle(title, (quoted) => {
       const change =

@@ -22,7 +22,11 @@ import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
-import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import {
+  PortableMcpPool,
+  type AllowedCallOutcome,
+  type PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -473,6 +477,8 @@ describe("sending work back to the operator", () => {
 
   test.each([
     "withdrawn",
+    "approved in vain",
+    "approved in vain while the answer was written",
     "answered after its task",
     "lost to a phone call after its task",
     "asked again behind a newer card",
@@ -493,7 +499,7 @@ describe("sending work back to the operator", () => {
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = (action: OperatorAction, context?: OperatorDispatchContext) => {
         if (context?.tools) foreground = context.tools;
-        return dispatch(action);
+        return dispatch(action, context);
       };
       const { pool, brainSubagents } = voicePluginFixture(ledger, dir, []);
       let bound: Parameters<BrainSubagentCoordinator["bind"]>[0] | undefined;
@@ -510,6 +516,7 @@ describe("sending work back to the operator", () => {
         },
       );
       let refusal: string | undefined;
+      const cameTo = Promise.withResolvers<AllowedCallOutcome>();
       const abort = new AbortController();
       try {
         const { authorizePluginCall } = bound!;
@@ -533,6 +540,7 @@ describe("sending work back to the operator", () => {
             mayAlreadyBeSent: false,
           },
           refuse: (reason) => (refusal = reason),
+          outcome: cameTo.promise,
           signal: abort.signal,
         };
         if (chat)
@@ -570,6 +578,67 @@ describe("sending work back to the operator", () => {
           instruction: "Also say hello to Theo",
         });
         expect(openAiRealtime.watched).toHaveLength(1);
+
+        if (ending.startsWith("approved in vain")) {
+          const approve = ({ approvalId, taskId }: typeof shown) =>
+            inbox.socket.send(
+              JSON.stringify({
+                ...ownerCommand("voice-1", session.connectionEpoch, `approve-${approvalId}`),
+                taskId,
+                type: "ApprovalRespond",
+                payload: { approvalId, decision: "approve" },
+              }),
+            );
+          approve(shown);
+          expect(await asking).toBeTrue();
+          expect(openAiRealtime.watched.at(-1)).not.toHaveProperty("toSay");
+          cameTo.resolve("not_run");
+          await until(() => openAiRealtime.watched.length === 3);
+          const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
+          expect(key).toBe(`approval-card:${shown.approvalId}`);
+          expect(brief).toStartWith("Not sent, although the owner approved it");
+          expect(brief).toContain('"mara@example.com"');
+          expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
+
+          if (ending !== "approved in vain") {
+            // Its answer says what was true before the tap, and she is to say that answer.
+            operatorReply(operator, "answer", "The email still waits for your approval");
+            operator.emit({
+              kind: "completed",
+              eventId: "done",
+              threadId: operator.target.threadId,
+              lastPromptId: operator.actions.at(-1)!.commandId,
+            });
+            await until(() => JSON.stringify(openAiRealtime.outputs).includes("still waits"));
+            expect(openAiRealtime.watched.at(-1)!.brief).toContain(
+              "written before its author knew",
+            );
+            return;
+          }
+
+          // The operator wrote to its worker before the tap, so it hears of it with what comes next.
+          await runtime.handleOpenAiFunctionCall({
+            ...voiceCall,
+            providerCallId: "steer-after",
+            name: "steer_operator",
+            instruction: "I tapped Send",
+          });
+          expect(operator.actions.at(-1)).toMatchObject({
+            text: "I tapped Send",
+            background: expect.stringMatching(/approved the message to "mara.*came to nothing/u),
+          });
+
+          // A second card before she could say it: the owner's tap was not on that one.
+          const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
+          await until(() => openAiRealtime.watched.length === 4);
+          expect(toSay!()).toMatch(/^Not sent.*this same tap.*new card.*not answered yet/u);
+          let again = await card();
+          while (again.approvalId === shown.approvalId) again = await card();
+          approve(again);
+          expect(await askingAgain).toBeTrue();
+          expect(toSay!()).toBeUndefined();
+          return;
+        }
 
         if (ending !== "withdrawn") {
           operatorReply(operator, "answer", "The email is waiting for you");
@@ -627,6 +696,20 @@ describe("sending work back to the operator", () => {
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
+
+          // The task that asked is over, so the next one carries what came of it.
+          cameTo.resolve("unknown");
+          await until(() => openAiRealtime.watched.at(-1)?.toSay !== undefined);
+          inbox.socket.send(
+            JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "I sent it")),
+          );
+          await until(() => {
+            const action = operator.actions.at(-1);
+            return action?.kind === "prompt" && action.text === "I sent it";
+          });
+          expect(operator.actions.at(-1)).toMatchObject({
+            background: expect.stringMatching(/approved the message to "mara.*nobody knows/u),
+          });
           return;
         }
 
@@ -634,8 +717,8 @@ describe("sending work back to the operator", () => {
         expect(await asking).toBeFalse();
         expect(refusal).toContain("withdrawn before the owner answered");
         expect(openAiRealtime.watched.map(({ key }) => key)).toEqual([
-          "approval-card",
-          "approval-card",
+          `approval-card:${shown.approvalId}`,
+          `approval-card:${shown.approvalId}`,
         ]);
         expect(openAiRealtime.watched.at(-1)?.brief).toContain("no longer on screen");
       } finally {

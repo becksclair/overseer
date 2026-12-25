@@ -52,8 +52,17 @@ export interface ControlPrompts {
   readonly whatsappUnreadBrief: (isoTimestamp: string, summary: string) => string;
   readonly terminalResultResponseInstructions: string;
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
-  /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
-  readonly approvalCardBrief: (change: PluginApprovalChange) => string;
+  /**
+   * State of the approval card on the owner's screen, for a voice model that cannot see it. `toSay`:
+   * worded for her to say at the next pause, when what the owner approved did not come about. With
+   * "new card", another one for the same is up by then.
+   */
+  readonly approvalCardBrief: (
+    change: PluginApprovalChange,
+    toSay?: "no card" | "new card",
+  ) => string;
+  /** Goes ahead of a result whose author did not know yet what came of a card. */
+  readonly olderThanCardBrief: string;
   /** A card to move or pause a reminder, as told to the voice, which cannot see it. */
   readonly reminderCardBrief: (card: ReminderCardReport) => string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -91,7 +100,7 @@ export const quotedNames = (locale: string, senders: readonly ApprovedSender[]) 
     senders.map(({ name }) => JSON.stringify(name)),
   );
 
-const quotedLabel = (text: string) =>
+export const quotedLabel = (text: string) =>
   JSON.stringify(text).replace(
     /[«»“”„‟″＂]/gu,
     (mark) => `\\u${mark.charCodeAt(0).toString(16).padStart(4, "0")}`,
@@ -208,24 +217,49 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   terminalResultResponseInstructions:
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, state }) => {
-    const subject = sendsMessage
-      ? `the message ${plugin} is about to send, in full`
-      : `the ${plugin} action "${tool}"`;
-    const undone = sendsMessage ? "It has not been sent." : "It has not run.";
-    switch (state) {
-      case "waiting":
-        return `An approval card with ${subject} is on the owner's screen, waiting for an answer there. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.`;
-      case "approved":
-        return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet: the task reports that.`;
-      case "declined":
-        return `The owner declined the card with ${subject}. ${undone}`;
-      case "unanswered":
-        return `The card with ${subject} closed without an answer. ${undone}`;
-      default:
-        return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
-    }
-  },
+  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier }, toSay) =>
+    withQuotedTitle(to ?? "", (quoted) => {
+      const subject = sendsMessage
+        ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
+        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+      const undone = sendsMessage ? "It has not been sent." : "It has not run.";
+      const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap and not another try: the card showed them nothing of this.`;
+      const say = toSay
+        ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard it from you, it is of use to them now, with what could be done, in your own words.`
+        : "";
+      // What came of it goes first, so that a shortened restatement still says it.
+      switch (state) {
+        case "waiting": {
+          const before =
+            earlier &&
+            {
+              not_run: "that came to nothing before it reached the plugin",
+              refused: "the plugin answered with an error",
+              unknown:
+                "nobody knows whether that went through, so this one could do it a second time",
+            }[earlier];
+          return `Waiting for an answer: an approval card with ${subject}, in full, is on the owner's screen. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}. This is a new question, still unanswered: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
+        }
+        case "approved":
+          return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.`;
+        case "done":
+          return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.`;
+        case "not_run":
+          return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It never reached the plugin. ${unseen} That approval is used up. If they want another try, you can have a new card put up for it.${say}`;
+        case "refused":
+          return `The owner approved it and the plugin answered with an error: ${subject}. ${unseen} What the plugin said is in the task's result.${say}`;
+        case "unknown":
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. The plugin was asked and never answered. ${unseen} It is not tried again by itself, it could happen twice.${say}`;
+        case "declined":
+          return `The owner declined the card with ${subject}. ${undone}`;
+        case "unanswered":
+          return `The card with ${subject} closed without an answer. ${undone}`;
+        default:
+          return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
+      }
+    }),
+  olderThanCardBrief:
+    "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   reminderCardBrief: ({ action, title, timezone, toDueAt, state }) =>
     withQuotedTitle(title, (quoted) => {
       const change =

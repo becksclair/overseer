@@ -71,6 +71,7 @@ import {
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
 import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
+import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
 import {
@@ -85,7 +86,7 @@ import {
   CANARY,
   cueTold,
   sayIn,
-  scenarios,
+  scenarios as awarenessScenarios,
   suite,
   type Scenario,
   type ScenarioBuilder,
@@ -106,6 +107,7 @@ import { conversation, format } from "./voice-transcript.ts";
 
 const languages = { sky: "en", marta: "es-ES" } as const satisfies Record<string, VoiceLocale>;
 type PersonaId = keyof typeof languages;
+const scenarios: Record<string, ScenarioBuilder> = { ...awarenessScenarios, ...failedSends };
 
 const windowSeconds = 25;
 const windowStep = 20;

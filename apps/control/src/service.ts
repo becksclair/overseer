@@ -8067,6 +8067,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!card || card.state !== "pending") return;
       return { ...card, away: ownerAway(sessionId, dispatchId) };
     },
+    ownerCardNews: (sessionId: string, threadGeneration: number) =>
+      pluginApprovals.news(sessionId, threadGeneration),
+    cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);
