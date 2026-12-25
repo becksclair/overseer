@@ -1,159 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { OpenAiLiveGateway, type LiveGatewayOptions } from "@overseer/provider-openai";
 import { stoppedClock } from "@overseer/test-support/clock";
-import { HindsightSpeech } from "./hindsight-live.ts";
-import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
-import { Ledger } from "./ledger.ts";
-import { createOperatorRuntime } from "./runtime.ts";
-import { resetCommand } from "./runtime-fixture.ts";
-import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-
-/** A call through the real gateway, runtime and ledger, with made-up verdicts. */
-async function conversation({
-  judgeScreen,
-  classify = async () => "unsure",
-  camera,
-  goesOn,
-}: {
-  judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
-  classify?: LiveGatewayOptions["classify"];
-  camera?: { on: boolean };
-  /** The device was on a call when the daemon stopped, and comes back to it. */
-  goesOn?: { ledger: Ledger; created: string[] };
-}) {
-  const ledger = goesOn?.ledger ?? new Ledger(":memory:");
-  const created = goesOn?.created ?? [];
-  let receive!: (data: string) => void;
-  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
-    apiKey: "fixture",
-    onFunctionCall() {},
-    onVisualQuestion() {},
-    canInspectScreen: () => !camera,
-    cameraOn: () => camera?.on ?? false,
-    classify,
-    judgeScreen,
-    onTurn: (turn) => runtime.recordVoiceTurn(turn),
-    fetch: async (_url, init) => {
-      created.push(String(init?.body));
-      return Response.json({
-        session: { id: `live-${created.length}` },
-        transport: { sdp: "v=0\r\nanswer" },
-      });
-    },
-    socketFactory: async () => ({
-      on(event, callback) {
-        if (event === "open") queueMicrotask(callback);
-        if (event === "message") receive = callback;
-      },
-      send() {},
-      close() {},
-    }),
-    timing: { userTurnGapMs: 20, assistantTurnGapMs: 20, missedDelegationMs: 20 },
-  });
-  const runtime = await createOperatorRuntime({
-    ledger,
-    port: 0,
-    openAiRealtime: gateway,
-    operators: new IdleOperatorManager(),
-    ...(camera && {
-      camera: {
-        isOn: () => camera.on,
-        closeSession: () => void (camera.on = false),
-        closeConnection() {},
-        closeAll() {},
-        recentLog: () => [],
-      } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["camera"]>,
-    }),
-  });
-  const sessionId = "sess-ordinary";
-  const socket = await openSocket(runtime.port!, {
-    type: goesOn ? "resume" : "start",
-    ...(goesOn && { afterSequence: 0 }),
-    provider: "openai",
-    sessionId,
-    owner: "desktop",
-  });
-  const call = (method: "POST" | "DELETE", extra: object = {}) =>
-    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-      method,
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        sessionId,
-        connectionEpoch: socket.epoch,
-        ...(method === "POST" && { sdp: "v=0\r\n" }),
-        ...extra,
-      }),
-    });
-  const say = (role: "input" | "output", delta: string, start_ms: number) =>
-    receive(
-      JSON.stringify({
-        type: `session.${role}_transcript.delta`,
-        event_id: `${role}-${start_ms}`,
-        delta,
-        start_ms,
-        end_ms: start_ms + 50,
-      }),
-    );
-  /** The provider ends the call, before the app does. */
-  const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
-  /** What the ledger holds of the conversation, oldest first. */
-  const kept = () =>
-    ledger
-      .replay(sessionId, 0)
-      .events.flatMap((event) =>
-        (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-        event.ingestionPolicy === "eligible"
-          ? [event.payload.text]
-          : [],
-      );
-  /** Saves for memory what is complete by now, as the daemon does. */
-  const remember = () => {
-    const receipts = new HindsightReceipts(ledger.database);
-    const speech = new HindsightSpeech(receipts);
-    const saved: string[] = [];
-    for (;;) {
-      const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
-      const scope = { sessionId, threadGeneration };
-      const next = speech.next(scope, runtime.openCall(sessionId));
-      if (!next) return saved;
-      const request = hindsightRetainRequest(
-        scope,
-        "capture",
-        `${threadGeneration}:${next.id}`,
-        "synthetic",
-        next.text,
-      );
-      expect(speech.reserve(request, next, runtime.openCall(sessionId))).toBe(true);
-      saved.push(...next.text.split("\n"));
-    }
-  };
-  const reset = () => {
-    socket.send(resetCommand(sessionId, socket.epoch));
-    return () => ledger.operatorGeneration(sessionId)?.threadGeneration === 2;
-  };
-  const stop = async () => {
-    socket.close();
-    await runtime.close();
-  };
-  const close = async () => {
-    await stop();
-    ledger.close();
-  };
-  return {
-    call,
-    say,
-    end,
-    kept,
-    created,
-    close,
-    stop,
-    remember,
-    reset,
-    ledger,
-    gateway,
-    ids: () => ({ voiceSessionId: sessionId, providerSessionId: `live-${created.length}` }),
-  };
-}
+import { conversation } from "./spoken-conversation-fixture.ts";
 
 test("a new call remembers ordinary speech from one that could see the screen, never half an exchange", async () => {
   using timers = stoppedClock();
@@ -365,7 +212,9 @@ test.each(["ordinary", "screen", "unsure"] as const)(
   async (verdict) => {
     using timers = stoppedClock();
     const judged = Promise.withResolvers<void>();
+    let wakes = 0;
     const { call, say, remember, close } = await conversation({
+      onSpoke: () => void wakes++,
       judgeScreen: async ({ dialogue }) => {
         if (dialogue.at(-1)!.text !== "What about COBALT?") return "ordinary";
         await judged.promise;
@@ -386,8 +235,11 @@ test.each(["ordinary", "screen", "unsure"] as const)(
         await timers.pass(80);
       }
       expect(remember()).toEqual([]);
+      wakes = 0;
       judged.resolve();
       await timers.pass(80);
+      // Saving goes on without waiting for new words.
+      expect(wakes).toBeGreaterThan(0);
       say("input", "Thanks.", 900);
       await timers.pass(80);
       say("output", "Any time.", 1_000);

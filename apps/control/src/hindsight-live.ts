@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { areNamed, eventEnvelopeSchema, joinSources, voiceTurnLeg } from "@overseer/protocol";
+import { createCallLimits, legLimit, type CallLimit } from "./call-limits.ts";
 import type {
   HindsightReceipts,
   HindsightRetainRequest,
@@ -8,10 +9,8 @@ import type {
 import { tableExists } from "./main-conversation.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 import { hasSourceLabels, parseSources } from "./source-labels.ts";
-import { UsageStore } from "./usage-store.ts";
 
 const POSITIONS = "hindsight_speech_positions";
-const LIMITS = "hindsight_call_limits";
 
 /** Speech is saved from here on. What was said before the update is not. */
 export function migrateHindsightLive(database: Database) {
@@ -26,36 +25,13 @@ export function migrateHindsightLive(database: Database) {
       user_through INTEGER NOT NULL,
       assistant_through INTEGER NOT NULL CHECK (assistant_through <= user_through)
     ) STRICT;
-    -- What memory may still keep of a call until it is hung up. Every connection that takes over
-    -- finds here what the ones before it knew.
-    CREATE TABLE IF NOT EXISTS ${LIMITS} (
-      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      -- The connection on which it came up. It holds for the whole call.
-      provider_session_id TEXT NOT NULL,
-      -- The last event before it did.
-      after_sequence INTEGER NOT NULL,
-      -- The owner's words, or nothing. While it is undecided whether a turn was about the screen,
-      -- the row stands for the owner's words, and an ordinary verdict removes it.
-      keeps TEXT NOT NULL CHECK (keeps IN ('undecided', 'owner', 'nothing')),
-      PRIMARY KEY (session_id, provider_session_id)
-    ) STRICT;
   `);
   const hasEpoch = database
     .query("SELECT 1 FROM pragma_table_info('hindsight_capture_policy') WHERE name = 'epoch'")
     .get();
   if (hasEpoch) database.exec("ALTER TABLE hindsight_capture_policy DROP COLUMN epoch");
   skipSpeech(database);
-  // Nothing says what the calls from before the update have seen, and one of them may go on.
-  database.exec(`
-    INSERT OR IGNORE INTO ${LIMITS}
-    SELECT s.session_id, u.provider_session_id, s.last_event_sequence,
-      CASE WHEN EXISTS (
-        SELECT 1 FROM operator_thread_bindings b
-        WHERE b.voice_session_id = s.session_id AND b.status = 'active'
-          AND b.thread_generation > 1 AND b.created_at >= u.first_seen_at
-      ) THEN 'nothing' ELSE 'owner' END
-    FROM voice_call_usage u JOIN sessions s ON s.session_id = u.voice_session_id
-  `);
+  createCallLimits(database);
 }
 
 /** Passes everything said so far without saving it, in one session or in all. */
@@ -70,66 +46,6 @@ export function skipSpeech(database: Database, sessionId: string | null = null) 
         assistant_through = excluded.assistant_through
     `)
     .run(sessionId);
-}
-
-/** A Reset: a call that goes on still knows what was cleared, so memory keeps nothing more of it. */
-export function keepCallsOut(database: Database, sessionId: string) {
-  if (!tableExists(database, LIMITS)) return;
-  database
-    .query(`
-      INSERT INTO ${LIMITS}
-      SELECT s.session_id, u.provider_session_id, s.last_event_sequence, 'nothing'
-      FROM voice_call_usage u JOIN sessions s ON s.session_id = u.voice_session_id
-      WHERE s.session_id = ?
-      ON CONFLICT DO UPDATE SET keeps = excluded.keeps
-    `)
-    .run(sessionId);
-}
-
-/**
- * The call holds something without a name, so memory keeps only the owner's words from here on. It
- * is `undecided` while nobody knows whether a turn was about the screen.
- */
-export function keepRepliesOut(
-  database: Database,
-  sessionId: string,
-  providerSessionId: string,
-  keeps: "undecided" | "owner" = "owner",
-) {
-  if (!tableExists(database, LIMITS)) return;
-  database
-    .query(`
-      INSERT INTO ${LIMITS}
-      SELECT session_id, ?, last_event_sequence, ? FROM sessions WHERE session_id = ?
-      ON CONFLICT DO UPDATE SET keeps = excluded.keeps WHERE keeps = 'undecided'
-    `)
-    .run(providerSessionId, keeps, sessionId);
-}
-
-/** Every turn of the connection is decided. One that was about the screen has left its limit. */
-export function settleReplies(database: Database, sessionId: string, providerSessionId: string) {
-  if (!tableExists(database, LIMITS)) return;
-  database
-    .query(`
-      DELETE FROM ${LIMITS}
-      WHERE session_id = ? AND provider_session_id = ? AND keeps = 'undecided'
-    `)
-    .run(sessionId, providerSessionId);
-}
-
-type CallLimit = { leg: string; after: number; keeps: "undecided" | "owner" | "nothing" };
-
-/** What came up on any connection of a call. One from before logical calls has only itself. */
-export function callLimits(database: Database, sessionId: string, callId: string): CallLimit[] {
-  if (!tableExists(database, LIMITS)) return [];
-  return database
-    .query<CallLimit, [string, string]>(`
-      SELECT l.provider_session_id AS leg, l.after_sequence AS after, l.keeps
-      FROM ${LIMITS} l LEFT JOIN voice_call_usage u
-        ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
-      WHERE l.session_id = ? AND COALESCE(u.logical_call_id, l.provider_session_id) = ?
-    `)
-    .all(sessionId, callId);
 }
 
 /**
@@ -279,18 +195,13 @@ export class HindsightSpeech {
         ORDER BY sequence
       `)
       .iterate(sessionId, from, Math.min(through, Number.MAX_SAFE_INTEGER));
-    const usage = new UsageStore(database);
-    const limits = new Map<string, CallLimit[]>();
+    const limits = new Map<string, CallLimit>();
     for (const row of rows) {
       const event = eventEnvelopeSchema.safeParse(JSON.parse(row.envelope)).data;
       if (event?.type !== "UserTurnFinal" && event?.type !== "AssistantTurnFinal") continue;
       const leg = voiceTurnLeg(event.eventId);
       if (leg === undefined) continue;
-      if (!limits.has(leg))
-        limits.set(
-          leg,
-          callLimits(database, sessionId, usage.logicalCallForLeg(sessionId, leg) ?? leg),
-        );
+      if (!limits.has(leg)) limits.set(leg, legLimit(database, sessionId, leg));
 
       const isUser = event.type === "UserTurnFinal";
       const turn: Turn & { occurredAt: string } = {
@@ -305,17 +216,7 @@ export class HindsightSpeech {
         event.ingestionPolicy === "eligible" &&
         !event.taskId &&
         !(event.type === "AssistantTurnFinal" && event.payload.displayed) &&
-        // Replies on the connection where it came up have a label of their own that says so, unless
-        // the daemon stopped before it was decided.
-        !limits
-          .get(leg)!
-          .some(
-            (limit) =>
-              limit.keeps === "nothing" ||
-              (!isUser &&
-                (limit.leg !== leg || limit.keeps === "undecided") &&
-                limit.after < row.sequence),
-          );
+        row.sequence <= limits.get(leg)![turn.role];
       yield { sequence: row.sequence, leg, kept: mayKeep && isMemorable(turn) ? turn : undefined };
     }
   }

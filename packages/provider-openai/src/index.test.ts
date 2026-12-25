@@ -334,6 +334,7 @@ describe("what memory may keep of a call", () => {
     r.gateway.setMemoryObserver({
       contextUnnamed() {},
       turnUndecided() {},
+      turnOrdinary() {},
       lastWords() {},
       turnsSettled: () => settled.push(!r.gateway.hasUnsettledTurns(ids)),
     });
@@ -350,6 +351,41 @@ describe("what memory may keep of a call", () => {
     r.gateway.closeCall("voice-1");
     expect(r.turns.filter((t) => t.role === "user").map((t) => t.visual)).toEqual([true, false]);
     expect(memorable(r.turns).toSorted()).toEqual([100, 155]);
+  });
+
+  test("words that nobody can judge count as about the screen for all that the call does next", async () => {
+    // Without an answer about the screen, being unsure what the owner wants settles nothing.
+    const r = dialogueHarness({
+      inspection: true,
+      intent: "unsure",
+      timing: { screenRetryMs: [] },
+    });
+    const heard: string[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed: () => heard.push("context"),
+      turnUndecided: (_, startMs) => heard.push(`undecided ${startMs}`),
+      turnOrdinary: (_, startMs) => heard.push(`ordinary ${startMs}`),
+      turnsSettled() {},
+      lastWords() {},
+    });
+    await r.start();
+    r.pair();
+    await Bun.sleep(100);
+    r.state.intent = "none";
+    r.pair(400);
+    await Bun.sleep(100);
+    r.pair(700);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    expect(heard).toEqual([
+      "undecided 100",
+      "context",
+      "undecided 400",
+      "ordinary 400",
+      "undecided 700",
+      "ordinary 700",
+    ]);
+    expect(r.turns.at(-1)).toMatchObject({ role: "assistant", sources: "kept-out" });
   });
 
   test("words about the screen stay out, and so does what she says from then on", async () => {
@@ -389,6 +425,7 @@ describe("what memory may keep of a call", () => {
       contextUnnamed: (call) => void unnamed.push(call),
       turnsSettled() {},
       turnUndecided() {},
+      turnOrdinary() {},
       lastWords() {},
     });
     await r.start();

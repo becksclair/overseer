@@ -4,10 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SourceLabel } from "@overseer/protocol";
 import type { AmbientSource } from "./ambient-context.ts";
+import { limitCall } from "./call-limits.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
-import { ambientSources, pluginSources, recordedSources, recordSources } from "./source-labels.ts";
+import {
+  ambientSources,
+  clearTurn,
+  pluginSources,
+  recordedSources,
+  recordSources,
+} from "./source-labels.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -74,6 +81,39 @@ test("a recap has the sources of everything it was written from, also of what is
   expect(other.sources).toBe("unknown");
   recordSources(database, "today", club, "kept-out");
   expect(other.sources).toBe("kept-out");
+});
+
+test("a reply and its recap are kept out from the limit of the call on, and only as long as it holds", () => {
+  const { ledger } = openLedger();
+  const { database } = ledger;
+  const epoch = ledger.startSessionConnection("today", "openai", "desktop");
+  const reply = (startMs: number) => {
+    const eventId = `voice:live-1:assistant:${startMs}`;
+    ledger.appendEvent("today", epoch, {
+      eventId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type: "AssistantTurnFinal",
+      payload: { turnId: eventId, text: "On Tuesday" },
+    });
+    recordSources(database, "today", eventId, [chat]);
+    return eventId;
+  };
+  const before = reply(100);
+  const turnId = "voice:live-1:user:200";
+  limitCall(database, "today", "live-1", { turnId });
+  const since = reply(300);
+  const recap = recapOf(ledger, "today", "climbing", [before, since]);
+  const kept = () => [
+    recordedSources(database, "today", before),
+    recordedSources(database, "today", since),
+    recap.sources,
+  ];
+  expect(kept()).toEqual([[chat], "kept-out", "kept-out"]);
+  // What is recorded meanwhile does not make it last.
+  recordSources(database, "today", since, [chat]);
+  clearTurn(database, "today", "live-1", turnId);
+  expect(kept()).toEqual([[chat], [chat], [chat]]);
 });
 
 test("what a pointer opens to brings its labels, and another session's only their kinds", async () => {

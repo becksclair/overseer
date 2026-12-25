@@ -5,13 +5,14 @@ import { join } from "node:path";
 import type { Sources } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
+import { limitCall } from "./call-limits.ts";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
-import { HindsightSpeech, keepRepliesOut, settleReplies, type OpenCall } from "./hindsight-live.ts";
+import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION, type EventDraft } from "./ledger.ts";
-import { recordSources } from "./source-labels.ts";
+import { clearTurn, recordSources } from "./source-labels.ts";
 
 const sessionId = "synthetic-live";
 const scope = { sessionId, threadGeneration: 1 };
@@ -581,8 +582,8 @@ test("what a connection may not name keeps out the replies on those that take ov
   f.connect("first", "attempt-1");
   f.turn("user", "Is the fair on?", { call: "first" });
   f.turn("assistant", "It opens at ten.", { call: "first" });
-  keepRepliesOut(f.ledger.database, sessionId, "first");
-  // It answers a question from before, and its own label says that it may be kept.
+  limitCall(f.ledger.database, sessionId, "first", "context");
+  // Whatever its own label says.
   f.turn("assistant", "On both days.", { call: "first" });
   f.connect("second", "attempt-1");
   f.turn("user", "And the market?", { call: "second" });
@@ -593,7 +594,7 @@ test("what a connection may not name keeps out the replies on those that take ov
   await save(memory);
   expect(f.saved).toEqual([
     ["user", "Is the fair on?"],
-    ["assistant", "It opens at ten.\nOn both days."],
+    ["assistant", "It opens at ten."],
     ["user", "And the market?"],
     ["user", "Good morning"],
     ["assistant", "Morning!"],
@@ -601,27 +602,35 @@ test("what a connection may not name keeps out the replies on those that take ov
   await memory.close();
 });
 
-test("replies since a turn that nobody could judge stay out, and one verdict ends no other limit", async () => {
+test("the earliest limit of a call counts, and an ordinary verdict lifts only its own", async () => {
   using f = fixture();
   const memory = f.configure();
   const { database } = f.ledger;
-  for (const call of ["ordinary", "stopped", "seen"]) {
+  const judge = (call: string, turnId: string) => limitCall(database, sessionId, call, { turnId });
+  for (const [call, lifted] of [
+    ["both ordinary", ["first", "second"]],
+    ["second ordinary", ["second"]],
+    ["first ordinary", ["first"]],
+  ] as const) {
     f.connect(call, call);
-    f.turn("assistant", `Before on ${call}`, { call });
-    if (call === "seen") keepRepliesOut(database, sessionId, call);
-    keepRepliesOut(database, sessionId, call, "undecided");
-    f.turn("assistant", `Since on ${call}`, { call });
-    if (call !== "stopped") settleReplies(database, sessionId, call);
+    f.turn("assistant", `Start of ${call}`, { call });
+    judge(call, "first");
+    f.turn("assistant", `Middle of ${call}`, { call });
+    judge(call, "second");
+    f.turn("assistant", `Rest of ${call}`, { call });
+    // What came later neither moves a limit nor stands in for one.
+    if (call === "second ordinary") limitCall(database, sessionId, call, "context");
+    judge(call, "first");
+    for (const turnId of lifted) clearTurn(database, sessionId, call, turnId);
     f.connect(`${call} again`, call);
-    f.turn("assistant", `After on ${call}`, { call: `${call} again` });
+    f.turn("assistant", `After ${call}`, { call: `${call} again` });
   }
   await save(memory);
   expect(f.saved.map(([, text]) => text)).toEqual([
-    "Before on ordinary\nSince on ordinary",
-    "After on ordinary",
-    "Before on stopped",
-    // Its label says whether a reply on this connection may be kept.
-    "Before on seen\nSince on seen",
+    "Start of both ordinary\nMiddle of both ordinary\nRest of both ordinary",
+    "After both ordinary",
+    "Start of second ordinary",
+    "Start of first ordinary\nMiddle of first ordinary",
   ]);
   await memory.close();
 });

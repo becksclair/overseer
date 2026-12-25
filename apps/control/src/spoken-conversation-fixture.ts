@@ -1,0 +1,172 @@
+import { OpenAiLiveGateway, type LiveGatewayOptions } from "@overseer/provider-openai";
+import type { HindsightIntegration } from "./hindsight-capture.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
+import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
+import { Ledger } from "./ledger.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+import { resetCommand } from "./runtime-fixture.ts";
+import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
+
+/** A call through the real gateway, runtime and ledger, with made-up verdicts. */
+export async function conversation({
+  judgeScreen,
+  classify = async () => "unsure",
+  camera,
+  goesOn,
+  onSpoke,
+  isBriefed = true,
+}: {
+  judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
+  classify?: LiveGatewayOptions["classify"];
+  camera?: { on: boolean };
+  /** Called where the daemon starts to save what was said. */
+  onSpoke?: () => void;
+  /** Whether a call starts with recaps of earlier ones, beside the history. */
+  isBriefed?: boolean;
+  /** The device was on a call when the daemon stopped, and comes back to it. */
+  goesOn?: { ledger: Ledger; created: string[] };
+}) {
+  const ledger = goesOn?.ledger ?? new Ledger(":memory:");
+  const created = goesOn?.created ?? [];
+  let receive!: (data: string) => void;
+  const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
+    apiKey: "fixture",
+    onFunctionCall() {},
+    onVisualQuestion() {},
+    canInspectScreen: () => !camera,
+    cameraOn: () => camera?.on ?? false,
+    classify,
+    judgeScreen,
+    onTurn: (turn) => runtime.recordVoiceTurn(turn),
+    fetch: async (_url, init) => {
+      created.push(String(init?.body));
+      return Response.json({
+        session: { id: `live-${created.length}` },
+        transport: { sdp: "v=0\r\nanswer" },
+      });
+    },
+    socketFactory: async () => ({
+      on(event, callback) {
+        if (event === "open") queueMicrotask(callback);
+        if (event === "message") receive = callback;
+      },
+      send() {},
+      close() {},
+    }),
+    timing: {
+      userTurnGapMs: 20,
+      assistantTurnGapMs: 20,
+      missedDelegationMs: 20,
+      screenRetryMs: [5, 5],
+    },
+  });
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    openAiRealtime: gateway,
+    operators: new IdleOperatorManager(),
+    liveContextEnabled: isBriefed,
+    ...(onSpoke && {
+      hindsight: { spoke: onSpoke } as unknown as HindsightIntegration,
+    }),
+    ...(camera && {
+      camera: {
+        isOn: () => camera.on,
+        closeSession: () => void (camera.on = false),
+        closeConnection() {},
+        closeAll() {},
+        recentLog: () => [],
+      } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["camera"]>,
+    }),
+  });
+  const sessionId = "sess-ordinary";
+  const socket = await openSocket(runtime.port!, {
+    type: goesOn ? "resume" : "start",
+    ...(goesOn && { afterSequence: 0 }),
+    provider: "openai",
+    sessionId,
+    owner: "desktop",
+  });
+  const call = (method: "POST" | "DELETE", extra: object = {}) =>
+    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch: socket.epoch,
+        ...(method === "POST" && { sdp: "v=0\r\n" }),
+        ...extra,
+      }),
+    });
+  const say = (role: "input" | "output", delta: string, start_ms: number) =>
+    receive(
+      JSON.stringify({
+        type: `session.${role}_transcript.delta`,
+        event_id: `${role}-${start_ms}`,
+        delta,
+        start_ms,
+        end_ms: start_ms + 50,
+      }),
+    );
+  /** The provider ends the call, before the app does. */
+  const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
+  /** What the ledger holds of the conversation, oldest first. */
+  const kept = () =>
+    ledger
+      .replay(sessionId, 0)
+      .events.flatMap((event) =>
+        (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+        event.ingestionPolicy === "eligible"
+          ? [event.payload.text]
+          : [],
+      );
+  const speech = new HindsightSpeech(new HindsightReceipts(ledger.database));
+  /** Saves for memory what is complete by now, as the daemon does. */
+  const remember = () => {
+    const saved: string[] = [];
+    for (;;) {
+      const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
+      const scope = { sessionId, threadGeneration };
+      const next = speech.next(scope, runtime.openCall(sessionId));
+      if (!next) return saved;
+      const request = hindsightRetainRequest(
+        scope,
+        "capture",
+        `${threadGeneration}:${next.id}`,
+        "synthetic",
+        next.text,
+      );
+      if (!speech.reserve(request, next, runtime.openCall(sessionId)))
+        throw new Error("What was just read could not be saved");
+      saved.push(...next.text.split("\n"));
+    }
+  };
+  const reset = () => {
+    const { threadGeneration, contextEpoch } = ledger.operatorGeneration(sessionId)!;
+    const id = `reset-${threadGeneration}`;
+    socket.send(resetCommand(sessionId, socket.epoch, id, threadGeneration, contextEpoch));
+    return () => ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration + 1;
+  };
+  const stop = async () => {
+    socket.close();
+    await runtime.close();
+  };
+  const close = async () => {
+    await stop();
+    ledger.close();
+  };
+  return {
+    call,
+    say,
+    end,
+    kept,
+    created,
+    close,
+    stop,
+    remember,
+    reset,
+    ledger,
+    gateway,
+    ids: () => ({ voiceSessionId: sessionId, providerSessionId: `live-${created.length}` }),
+  };
+}

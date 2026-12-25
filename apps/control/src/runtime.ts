@@ -93,7 +93,8 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { callLimits, keepRepliesOut, settleReplies, type OpenCall } from "./hindsight-live.ts";
+import { callLimit, limitCall } from "./call-limits.ts";
+import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
   buildDeterministicCallEpisode,
@@ -251,6 +252,7 @@ import { SnapshotStore } from "./snapshot-store.ts";
 import {
   ambientSources,
   lentSources,
+  clearTurn,
   recordedSources,
   recordSources,
   snapshotSources,
@@ -1943,29 +1945,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.camera?.pauseProviderLeg?.(sessionId);
     }
   });
+  const setLimit = (write: () => void) => {
+    try {
+      write();
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   options.openAiRealtime?.setMemoryObserver?.({
     contextUnnamed({ voiceSessionId, providerSessionId }) {
-      try {
-        keepRepliesOut(ledger.database, voiceSessionId, providerSessionId);
-      } catch (error) {
-        options.onError?.(error);
-      }
+      setLimit(() => limitCall(ledger.database, voiceSessionId, providerSessionId, "context"));
     },
-    turnUndecided({ voiceSessionId, providerSessionId }) {
-      try {
-        keepRepliesOut(ledger.database, voiceSessionId, providerSessionId, "undecided");
-      } catch (error) {
-        options.onError?.(error);
-      }
+    turnUndecided({ voiceSessionId, providerSessionId }, startMs) {
+      const turnId = voiceTurnId(providerSessionId, "user", startMs);
+      setLimit(() => limitCall(ledger.database, voiceSessionId, providerSessionId, { turnId }));
     },
-    turnsSettled({ voiceSessionId, providerSessionId }) {
-      try {
-        settleReplies(ledger.database, voiceSessionId, providerSessionId);
-      } catch (error) {
-        options.onError?.(error);
-      }
-      options.hindsight?.spoke(voiceSessionId);
+    turnOrdinary({ voiceSessionId, providerSessionId }, startMs) {
+      const turnId = voiceTurnId(providerSessionId, "user", startMs);
+      setLimit(() => clearTurn(ledger.database, voiceSessionId, providerSessionId, turnId));
     },
+    turnsSettled: ({ voiceSessionId }) => options.hindsight?.spoke(voiceSessionId),
     lastWords({ voiceSessionId }, settled) {
       if (!closing) awaitLastWords(voiceSessionId, settled);
     },
@@ -7104,7 +7103,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               });
               /** An earlier connection of this call held what may not be named, or was Reset. */
               const isLimited = () =>
-                callId !== undefined && callLimits(ledger.database, sessionId, callId).length > 0;
+                callId !== undefined &&
+                callLimit(ledger.database, sessionId, callId).assistant < Infinity;
               const startContext = () => ({
                 greetingHint: analysisSwap ? undefined : ownerBriefing?.greetingHint,
                 ownerBriefingCovers: ownerBriefing?.coveredAreas,

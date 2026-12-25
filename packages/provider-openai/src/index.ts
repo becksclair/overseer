@@ -32,7 +32,6 @@ export {
   type CausalSink,
 } from "./analysis-causal.ts";
 import {
-  areNamed,
   asCarried,
   ContextSources,
   contextSnapshotSchema,
@@ -1604,12 +1603,11 @@ export type LiveCallStart = {
 export type MemoryObserver = {
   /** The call now holds something that may not be named, so none of her replies may be kept. */
   contextUnnamed(call: SessionIds): void;
-  /** A turn may be about the screen. If nobody can decide that any more, it was. */
-  turnUndecided(call: SessionIds): void;
-  /**
-   * Nothing is open any more about whether a turn belongs in the conversation. If one was about the
-   * screen, `contextUnnamed` came first.
-   */
+  /** This turn of the owner may be about the screen. Until somebody finds that it was not, it is. */
+  turnUndecided(call: SessionIds, startMs: number): void;
+  /** It was not. */
+  turnOrdinary(call: SessionIds, startMs: number): void;
+  /** Nothing is open any more about whether a turn belongs in the conversation. */
   turnsSettled(call: SessionIds): void;
   /** The provider ended the call before its last turns were settled. */
   lastWords(call: SessionIds, settled: Promise<void>): void;
@@ -1657,20 +1655,9 @@ export class OpenAiLiveGateway {
     if (!call.closed && !this.hasUnsettledTurns(call)) this.settleTurns(call);
   }
 
-  /**
-   * A turn that nobody found to be ordinary counts as one about the screen. What she said since may
-   * draw on it, and was labelled before that was known.
-   */
+  /** A turn that nobody found to be ordinary counts as one about the screen. */
   private settleTurns(call: ActiveCall) {
-    const visual = call.provisional.find((turn) => turn.visual);
-    if (visual) {
-      call.sources.add("kept-out");
-      for (const reply of call.dialogue.slice(call.dialogue.indexOf(visual) + 1)) {
-        if (reply.role !== "assistant" || !areNamed(reply.sources ?? "unknown")) continue;
-        reply.sources = "kept-out";
-        if (reply.recorded) this.publish(call, reply, !!reply.withheld);
-      }
-    }
+    if (call.provisional.some((turn) => turn.visual)) call.sources.add("kept-out");
     this.memoryObserver?.turnsSettled(call);
   }
 
@@ -3879,7 +3866,7 @@ export class OpenAiLiveGateway {
     if (role === "assistant") call.sources.carry();
     if (provisionalVisual) {
       call.provisional.push(finished);
-      this.memoryObserver?.turnUndecided(call);
+      this.memoryObserver?.turnUndecided(call, turn.startMs);
     }
     const exchanges =
       role === "user" || !(isVisualAssistant || isAnalysisTurn || turn.analysisForgotten)
@@ -5885,6 +5872,7 @@ export class OpenAiLiveGateway {
     }
     if (isPlaced(turn)) return this.recordAnswers(call, turn);
     turn.visual = false;
+    if (turn.startMs !== undefined) this.memoryObserver?.turnOrdinary(call, turn.startMs);
     this.publish(call, turn, false);
     this.recordAnswers(call, turn);
   }

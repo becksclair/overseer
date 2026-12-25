@@ -192,7 +192,8 @@ import {
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
-import { keepCallsOut, migrateHindsightLive } from "./hindsight-live.ts";
+import { limitCallsAtReset } from "./call-limits.ts";
+import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { createSourceLabels, eventSources } from "./source-labels.ts";
@@ -4125,7 +4126,7 @@ export class Ledger {
         this.session(command.sessionId).last_event_sequence,
         now,
       );
-      keepCallsOut(this.database, command.sessionId);
+      limitCallsAtReset(this.database, command.sessionId);
       const outcome: CommandOutcome = {
         status: "succeeded",
         eventRefs: [],

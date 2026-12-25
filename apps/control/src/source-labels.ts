@@ -8,6 +8,7 @@ import {
   type Sources,
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
+import { isLimitedReply, liftLimit } from "./call-limits.ts";
 
 /** What plugins read that have a kind of their own. */
 const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
@@ -143,8 +144,8 @@ export function parseSources(labels: string | null): Sources {
   }
 }
 
-/** What a task, spoken turn, helper or message drew on. Unknown only if nobody recorded it. */
-export function recordedSources(database: Database, sessionId: string, source: string): Sources {
+/** What was recorded for a task, spoken turn, helper or message itself. */
+function ownSources(database: Database, sessionId: string, source: string): Sources {
   if (!hasSourceLabels(database)) return "unknown";
   const row = database
     .query<{ labels: string }, [string, string]>(
@@ -153,6 +154,15 @@ export function recordedSources(database: Database, sessionId: string, source: s
     .get(sessionId, source);
   return parseSources(row?.labels ?? null);
 }
+
+/**
+ * What a task, spoken turn, helper or message drew on. Unknown only if nobody recorded it. A reply
+ * from after the limit of its call is `kept-out`, whatever was recorded for it.
+ */
+export const recordedSources = (database: Database, sessionId: string, source: string): Sources =>
+  isLimitedReply(database, sessionId, source)
+    ? "kept-out"
+    : ownSources(database, sessionId, source);
 
 /** What was said or shown in these events drew on. */
 export const eventSources = (
@@ -197,7 +207,7 @@ export function recordSources(
   added: Sources,
 ): void {
   if (!hasSourceLabels(database)) return;
-  const known = recordedSources(database, sessionId, source);
+  const known = ownSources(database, sessionId, source);
   const sources = joinSources([
     known === "unknown" ? [] : known,
     added === "unknown" ? "kept-out" : added,
@@ -230,12 +240,11 @@ export function contributedSources(
 ): Sources[] {
   if (!hasSourceLabels(database)) return ["unknown"];
   return database
-    .query<{ labels: string | null }, [string, string, string]>(`
-      SELECT labels FROM work_sources LEFT JOIN source_labels USING (session_id, source)
-      WHERE session_id = ? AND kind = ? AND ref_id = ?
-    `)
+    .query<{ source: string }, [string, string, string]>(
+      "SELECT source FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ?",
+    )
     .all(sessionId, kind, refId)
-    .map(({ labels }) => parseSources(labels));
+    .map(({ source }) => recordedSources(database, sessionId, source));
 }
 
 /**
@@ -274,4 +283,29 @@ export function labelPointer(
         AND CASE kind WHEN 'live_fork' THEN 'episode' ELSE kind END = ?2
     `)
     .run(sessionId, kind, refId, JSON.stringify(joinSources(known)));
+}
+
+/**
+ * A turn that might have been about the screen was not, so it limits its call no longer. The
+ * pointers of what was made from the replies since then have to say so too.
+ */
+export function clearTurn(
+  database: Database,
+  sessionId: string,
+  providerSessionId: string,
+  turnId: string,
+): void {
+  database.transaction(() => {
+    const after = liftLimit(database, sessionId, providerSessionId, turnId);
+    if (after === undefined) return;
+    for (const { kind, refId } of database
+      .query<{ kind: string; refId: string }, [string, number]>(`
+        SELECT DISTINCT w.kind, w.ref_id AS refId
+        FROM session_events e CROSS JOIN work_sources w
+          ON w.session_id = e.session_id AND w.source = e.event_id
+        WHERE e.session_id = ? AND e.sequence > ?
+      `)
+      .all(sessionId, after))
+      labelPointer(database, sessionId, kind, refId);
+  })();
 }
