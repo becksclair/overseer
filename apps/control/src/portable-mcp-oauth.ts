@@ -234,6 +234,10 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     });
   }
 
+  get signIn(): string {
+    return this.#path;
+  }
+
   async tokens(): Promise<OAuthTokens | undefined> {
     const stored = await readStoredState(this.#path);
     return stored?.tokens as OAuthTokens | undefined;
@@ -392,12 +396,51 @@ function replacesRefreshToken(body: string, token: string): boolean {
   }
 }
 
+/** A provider that names the stored sign-in it reads, which several connections can share. */
+export type StoredSignInProvider = OAuthClientProvider & { readonly signIn: string };
+
+const renewals = new Map<string, { rejected: string; result: Promise<string | undefined> }>();
+
+/**
+ * Finds the access token that replaces one the server rejected, and renews the sign-in if
+ * `mayRenew` allows it. Returns nothing when the sign-in cannot be renewed.
+ *
+ * One renewal runs at a time per stored sign-in. `auth` reads the stored tokens late, so a second
+ * renewal would spend the new refresh token at once and could cancel the access token another
+ * request is about to use. The stored tokens are therefore compared only after claiming the turn.
+ * Requests with the same rejected token share the result, also when it failed.
+ */
+async function replaceAccessToken(
+  provider: StoredSignInProvider,
+  rejected: string,
+  mayRenew: boolean,
+  options: Parameters<typeof auth>[1],
+): Promise<string | undefined> {
+  for (let other; (other = renewals.get(provider.signIn));) {
+    if (other.rejected === rejected) return other.result;
+    await other.result.catch(() => undefined);
+  }
+  if (!mayRenew) return (await provider.tokens())?.access_token;
+
+  const replace = async () => {
+    const stored = await provider.tokens();
+    if (stored?.access_token !== rejected) return stored?.access_token;
+    if (!stored.refresh_token) return;
+    await auth(provider, options);
+    return (await provider.tokens())?.access_token;
+  };
+  const result = replace().finally(() => renewals.delete(provider.signIn));
+  renewals.set(provider.signIn, { rejected, result });
+  return result;
+}
+
 /**
  * Renews an expired sign-in and repeats the request that found out. The MCP client does this too,
- * but gives up on a request whose 401 arrives while another one is being repeated.
+ * but gives up on a request whose 401 arrives while another one is being repeated. A request that
+ * was repeated once can still pick up a newer token, but never causes another renewal.
  */
 export function renewExpiredSignIn(
-  provider: OAuthClientProvider,
+  provider: StoredSignInProvider,
   serverUrl: string,
   baseFetch: FetchLike,
 ): FetchLike {
@@ -406,30 +449,23 @@ export function renewExpiredSignIn(
     if (init?.method === "DELETE") return baseFetch(resource, init);
 
     const headers = new Headers(init?.headers);
-    let renewed = false;
-    for (;;) {
+    for (let repeated = false; ; repeated = true) {
       const response = await baseFetch(resource, { ...init, headers });
-      const sent = headers.get("authorization");
-      if (response.status !== 401 || !sent) return response;
+      const rejected = /^Bearer (.+)$/.exec(headers.get("authorization") ?? "")?.[1];
+      if (response.status !== 401 || !rejected) return response;
 
-      let tokens = await provider.tokens();
-      if (sent === `Bearer ${tokens?.access_token}`) {
-        if (!tokens?.refresh_token) return response;
-        if (renewed) {
-          throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
-        }
-        await auth(provider, {
-          serverUrl,
-          ...extractWWWAuthenticateParams(response),
-          fetchFn: baseFetch,
-        });
-        renewed = true;
-        tokens = await provider.tokens();
+      const next = await replaceAccessToken(provider, rejected, !repeated, {
+        serverUrl,
+        ...extractWWWAuthenticateParams(response),
+        fetchFn: baseFetch,
+      });
+      if (!next) return response;
+      if (repeated && next === rejected) {
+        throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
       }
-      if (!tokens) return response;
 
       await response.body?.cancel();
-      headers.set("authorization", `Bearer ${tokens.access_token}`);
+      headers.set("authorization", `Bearer ${next}`);
     }
   };
 }

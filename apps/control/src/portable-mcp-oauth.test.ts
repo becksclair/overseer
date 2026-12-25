@@ -9,9 +9,11 @@ import {
   getPortableMcpOAuthStatus,
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
+  renewExpiredSignIn,
   requestedScopesForAuth,
   shareTokenRefreshes,
   startPortableMcpOAuthConnect,
+  type StoredSignInProvider,
 } from "./portable-mcp-oauth.ts";
 
 type MockOAuthOptions = {
@@ -487,4 +489,154 @@ test("a spent refresh token keeps its answer, and one that still works is sent a
   ]);
   expect(await refresh("lasting")).toBe("access-3");
   expect(sent).toEqual(["one-time", "lasting", "lasting"]);
+});
+
+/** A sign-in whose refresh tokens work once, and hooks to put its requests in a fixed order. */
+function rotatingSignIn(signIn: string) {
+  const origin = "https://plugin.example.test";
+  const stored = { access_token: "access-0", token_type: "Bearer", refresh_token: "refresh-0" };
+  const state = {
+    accepted: "access-1",
+    spent: [] as string[],
+    lookup: async () => {},
+    read: async () => {},
+    refused: async (_token: string) => {},
+  };
+  const provider: StoredSignInProvider = {
+    signIn,
+    redirectUrl: "http://127.0.0.1/callback",
+    clientMetadata: { redirect_uris: ["http://127.0.0.1/callback"] },
+    clientInformation: () => ({ client_id: "client" }),
+    tokens: async () => {
+      const snapshot = { ...stored };
+      await state.read();
+      return snapshot;
+    },
+    saveTokens: (tokens) => void Object.assign(stored, tokens),
+    redirectToAuthorization: () => {},
+    saveCodeVerifier: () => {},
+    codeVerifier: () => "",
+  };
+  const respond = async (resource: string | URL, init?: RequestInit) => {
+    const { pathname } = new URL(resource);
+    if (pathname.startsWith("/.well-known/oauth-protected-resource")) {
+      await state.lookup();
+      return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+    }
+    if (pathname.startsWith("/.well-known/"))
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        response_types_supported: ["code"],
+      });
+    if (pathname === "/token") {
+      state.spent.push(new URLSearchParams(String(init?.body)).get("refresh_token")!);
+      const count = state.spent.length;
+      if (state.accepted !== "none") state.accepted = `access-${count}`;
+      return Response.json({
+        access_token: `access-${count}`,
+        token_type: "Bearer",
+        refresh_token: `refresh-${count}`,
+      });
+    }
+    const token = new Headers(init?.headers).get("authorization")!.slice("Bearer ".length);
+    if (token === state.accepted) return new Response(null, { status: 200 });
+    await state.refused(token);
+    return new Response(null, { status: 401 });
+  };
+  /** Each connection has its own wrapper around the same stored sign-in. */
+  const connect = () => {
+    const send = renewExpiredSignIn(provider, `${origin}/mcp`, respond);
+    return async (token = "access-0") =>
+      (await send(`${origin}/mcp`, { headers: { authorization: `Bearer ${token}` } })).status;
+  };
+  return { state, connect };
+}
+
+test("requests on one or two connections renew an expired sign-in once", async () => {
+  for (const connections of [1, 2]) {
+    const { state, connect } = rotatingSignIn(`late lookup ${connections}`);
+    const first = connect();
+    const second = connections === 1 ? first : connect();
+    const done = Promise.withResolvers<void>();
+    let lookups = 0;
+    // A second renewal would look the server up slowly and then find the first one's new token.
+    state.lookup = async () => {
+      if (++lookups === 2) await done.promise;
+    };
+
+    const both = [first().finally(done.resolve), second()];
+    expect(await Promise.all(both)).toEqual([200, 200]);
+    expect(state.spent).toEqual(["refresh-0"]);
+
+    // A later expiry is renewed again.
+    state.accepted = "expired";
+    expect(await second("access-1")).toBe(200);
+    expect(state.spent).toEqual(["refresh-0", "refresh-1"]);
+  }
+});
+
+test("a slow read of the old tokens does not renew a sign-in that was just renewed", async () => {
+  const { state, connect } = rotatingSignIn("slow read");
+  const done = Promise.withResolvers<void>();
+  let reads = 0;
+  state.read = async () => {
+    if (++reads === 2) await Promise.race([done.promise, Bun.sleep(100)]);
+  };
+  const send = connect();
+
+  expect(await Promise.all([send().finally(done.resolve), send()])).toEqual([200, 200]);
+  expect(state.spent).toEqual(["refresh-0"]);
+});
+
+test("requests that shared a renewal do not renew again when the new token is refused", async () => {
+  const { state, connect } = rotatingSignIn("refused");
+  state.accepted = "none";
+  const send = connect();
+  let second: Promise<PromiseSettledResult<number>[]> | undefined;
+  // The second request is refused while the first one is renewing.
+  state.lookup = async () => {
+    second ??= Promise.allSettled([send()]);
+    await Bun.sleep(10);
+  };
+
+  const results = [...(await Promise.allSettled([send()])), ...(await second!)];
+  expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+  expect(state.spent).toEqual(["refresh-0"]);
+});
+
+test("a request refused late does not renew again when the new token is refused too", async () => {
+  const { state, connect } = rotatingSignIn("refused late");
+  state.accepted = "none";
+  const done = Promise.withResolvers<void>();
+  let refusals = 0;
+  state.refused = async () => {
+    if (++refusals === 2) await done.promise;
+  };
+  const send = connect();
+
+  const first = Promise.allSettled([send()]).finally(done.resolve);
+  const results = (await Promise.all([first, Promise.allSettled([send()])])).flat();
+  expect(results.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+  expect(state.spent).toEqual(["refresh-0"]);
+});
+
+test("a repeated request uses a sign-in that another request renewed meanwhile", async () => {
+  const { state, connect } = rotatingSignIn("renewed meanwhile");
+  const send = connect();
+  let second: Promise<number> | undefined;
+  // The first request's new token has expired already, and another request finds out sooner.
+  state.refused = async (token) => {
+    if (token !== "access-1" || second) return;
+    second = Bun.sleep(0).then(() => send("access-1"));
+    await second;
+  };
+  state.read = async () => {
+    if (state.spent.length === 1 && !second) state.accepted = "expired";
+  };
+
+  expect(await send()).toBe(200);
+  expect(await second).toBe(200);
+  expect(state.spent).toEqual(["refresh-0", "refresh-1"]);
 });
