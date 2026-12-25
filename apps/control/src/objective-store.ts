@@ -412,9 +412,7 @@ export class ObjectiveStore {
       limits: applyLimitOps(current.limits, limits ?? [], stamp),
       evidence: known,
       steps: applyStepOps(current.steps, steps ?? [], stamp),
-      ...(latest && {
-        latest: addedTo(shownInApp(author, current)?.latest, learned(latest, stamp)),
-      }),
+      ...(latest && { latest: addedTo(current.latest, learned(latest, stamp)) }),
       updatedAt: now,
       updatedBy: author.by,
     };
@@ -448,10 +446,7 @@ export class ObjectiveStore {
         ...rest,
         state: "waiting",
         waitingFor: {
-          ...addedTo(
-            shownInApp(author, current)?.waitingFor,
-            learned(next, stamper(author, now, current.evidence)),
-          ),
+          ...addedTo(waitingFor, learned(next, stamper(author, now, current.evidence))),
           kind: next.for,
         },
         ...(next.at && { nextWakeAt: next.at }),
@@ -479,10 +474,6 @@ export class ObjectiveStore {
 /** Kate reads what others read, also when she answers the owner. */
 const shownTo = ({ by }: ObjectiveAuthor, objective: Objective): Objective =>
   by === "user" ? objective : seenByOthers(objective);
-
-/** In the app the owner writes over what is there, and nobody says what that draws on. */
-const shownInApp = ({ by }: ObjectiveAuthor, objective: Objective) =>
-  by === "user" ? objective : undefined;
 
 function ended(
   current: Objective,

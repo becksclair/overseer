@@ -874,9 +874,29 @@ describe("forgetting", () => {
     },
   );
 
-  test.each<[string, Changed, Changed]>([
+  const rewrites: [string, Changed, Changed][] = [
     ["text of a step", step({ text: brass }), step({ text: corrected })],
     ["note", step({ notes: brass }), step({ notes: corrected })],
+    [
+      "step that it replaces",
+      step({ text: brass }),
+      {
+        steps: [
+          { op: "remove", id: "send" },
+          { op: "add", id: "send", text: corrected },
+        ],
+      },
+    ],
+    [
+      "note of a step that it replaces",
+      step({ notes: brass }),
+      {
+        steps: [
+          { op: "remove", id: "send" },
+          { op: "add", id: "send", text: "Send the parcel", notes: corrected },
+        ],
+      },
+    ],
     ["latest state", { latest: { text: brass } }, { latest: { text: corrected } }],
     [
       "limit",
@@ -888,14 +908,22 @@ describe("forgetting", () => {
       { next: { kind: "waiting", for: "person", text: brass } },
       { next: { kind: "waiting", for: "person", text: corrected } },
     ],
-  ])("the owner corrects a %s, and it still goes with its source", async (_, wrong, right) => {
+  ];
+  test.each(
+    rewrites.flatMap(([what, wrong, right]) =>
+      (["the owner", "Kate, who answers the owner,"] as const).map(
+        (who) => [who, what, wrong, right] as const,
+      ),
+    ),
+  )("%s corrects a %s, and it still goes with its source", async (who, _, wrong, right) => {
     const world = open();
     startSession(world.ledger, "tomorrow");
     const first = world.create(world.asked("Follow the return of my lamp"), {
       steps: [{ op: "add", id: "send", text: "Send the parcel" }],
     });
     const later = world.asked("It is the brass one");
-    const changed = world.update(world.update(first, wrong, later), right, owner);
+    const by = who === "the owner" ? owner : world.asked("You left out a letter");
+    const changed = world.update(world.update(first, wrong, later), right, by);
     const { pointerId } = world.pointer(changed);
     const elsewhere = async () =>
       JSON.stringify([
@@ -1085,6 +1113,8 @@ describe("forgetting", () => {
       {
         evidence: [{ id: "torn", text: "The label is torn", sources: [] }],
         steps: [{ op: "add", id: "label", text: "Print the label again", evidence: ["torn"] }],
+        // Written over what the message was behind.
+        latest: { text: "The shop has not found the parcel" },
       },
       heard(objective),
     );
@@ -1098,6 +1128,7 @@ describe("forgetting", () => {
     expect(left.steps.at(-1)).toMatchObject({ id: "label", evidence: ["torn"] });
     expect(left.isUnconfirmed).toBeUndefined();
     expect(left.state).toBe("active");
+    expect(left.latest).toMatchObject({ text: "", isRemoved: true });
     expect(world.store.read(other.id)!.evidence).toEqual([]);
   });
 

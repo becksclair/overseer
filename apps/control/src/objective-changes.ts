@@ -119,7 +119,9 @@ export function applyStepOps(
     if (op.op === "add") {
       const { id = newId("step"), text, status = "pending", notes, dependsOn = [] } = op;
       const { evidence = [] } = op;
-      const written = stamp(evidence);
+      // Under the ID of one that goes in the same change, it is that one with other words.
+      const before = steps.find((known) => known.id === id);
+      const written = addedTo(before?.notes, addedTo(before, stamp(evidence)));
       result.push({
         id,
         text,
