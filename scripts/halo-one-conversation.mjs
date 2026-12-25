@@ -1,27 +1,29 @@
-// Opens the built phone and iPad client on the owner's one conversation, which a stand-in daemon in
-// this process serves as the contract says.
+// Opens a built client on the owner's one conversation, which a stand-in daemon in this process
+// serves as the contract says.
 import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 
 export const OWN = "sample";
-const MAC = "mac";
+const OTHER = "other";
+export const PHONE = { kind: "phone", name: "Pixel" };
+export const MAC = { kind: "desktop", name: "Studio Mac" };
 
-/** A conversation of some days on a phone and a computer, with one open question on each side. */
-export function sampleConversation() {
+/** A conversation of some days on this device and on another one. */
+export function sampleConversation(own = PHONE, other = MAC) {
   const daemon = createFakeConversation({
     leg: { sessionId: OWN },
     now: Date.now() - 26 * 60 * 60_000,
   });
-  daemon.device({ sessionId: OWN, kind: "phone", name: "Pixel" });
-  daemon.device({ sessionId: MAC, kind: "desktop", name: "Studio Mac" });
+  daemon.device({ sessionId: OWN, ...own });
+  daemon.device({ sessionId: OTHER, ...other });
   for (let day = 1; day <= 45; day++)
     daemon.ask(
-      day % 3 ? OWN : MAC,
+      day % 3 ? OWN : OTHER,
       `When is low water on day ${day}?`,
       `Low water on day ${day} is at ten past four.`,
     );
   daemon.ask(
-    MAC,
+    OTHER,
     "Compare the two ferries to Islay",
     "The one to **Port Ellen** is faster by car.",
   );
@@ -83,7 +85,10 @@ export async function serveConversation(page, daemon) {
 }
 
 /** One conversation: at its newest message, without a choice, on a good and on a bad connection. */
-export async function proveOneConversation(page, { served, theme, picture, name }) {
+export async function proveOneConversation(
+  page,
+  { served, theme, picture, name, elsewhere = MAC },
+) {
   const { daemon } = served;
   const chat = page.locator(".chat-timeline").first();
   const input = page.locator("#task-form textarea");
@@ -114,10 +119,10 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     assert.equal(await page.getByRole("button", { name: gone }).count(), 0, `${gone} is gone`);
   await shot("newest");
 
-  // What the computer adds comes in, and what waits there has no buttons here.
-  daemon.ask(MAC, "Book the car on the nine o'clock", undefined);
+  // What the other device adds comes in, and what waits there has no buttons here.
+  daemon.ask(OTHER, "Book the car on the nine o'clock", undefined);
   daemon.add(
-    MAC,
+    OTHER,
     "TaskApprovalRequired",
     {
       approvalId: "pay",
@@ -127,7 +132,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     { taskId: "Book the car on the nine o'clock" },
   );
   await says("Pay 38 pounds for the car");
-  await page.getByText("on Studio Mac").first().waitFor();
+  await page.getByText(`on ${elsewhere.name}`).first().waitFor();
   assert(!(await page.locator("#approve").isVisible()), "The other device has the buttons");
   await shot("elsewhere");
 
@@ -150,7 +155,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await input.fill("Half a thou");
   await shot("offline");
   assert.deepEqual(await sentTasks(), []);
-  daemon.ask(MAC, "Said while the phone was away", "And answered there.");
+  daemon.ask(OTHER, "Said while this device was away", "And answered there.");
   await page.evaluate(() => window.qaCall.restore());
   await says("And answered there.");
   await page.getByRole("button", { name: "Cancel" }).waitFor({ state: "detached" });
@@ -175,7 +180,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   assert.deepEqual(await sentTasks(), ["Half a thought, now whole"]);
 
   // A leg is deleted elsewhere. The chat goes on without it.
-  daemon.delete(MAC);
+  daemon.delete(OTHER);
   await chat.getByText("And answered there.").waitFor({ state: "detached" });
   await says("Nine o'clock from Kennacraig");
 
