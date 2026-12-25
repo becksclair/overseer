@@ -436,7 +436,8 @@ The Codex brain uses its own ChatGPT sign-in, never the Codex CLI's. To create i
 What the brain offers to memory capture (Hindsight) is narrower than its transcript:
 
 - A request is offered only if its task was eligible for ingestion. Excluded tasks, and tasks with no policy, are never offered.
-- An excluded request or a personal connector result stops automatic capture of assistant replies for the rest of that generation. The brain can still use that material in chat, even after a restart. Eligible user requests are still offered.
+- A reply that draws on an outside source, such as mail, a calendar, a note or a coding worker, is offered with a line that names the source. The [capture boundaries](#capture-boundaries) describe that line.
+- An excluded request, or material that is [kept out of memory](#capture-boundaries), stops automatic capture of assistant replies for the rest of that generation. The brain can still use that material in chat, even after a restart. Eligible user requests are still offered.
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
@@ -677,7 +678,7 @@ OpenAI voice runs on the GPT-Live API with `gpt-live-1.2`, a full-duplex voice a
 
 Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertises support. With an older client or daemon, the call opens its data channel in-band. Both updated clients wait for GPT-Live's `session.started` event before sending commands. Electron 45 negotiates DTLS 1.3 by default with a compatible peer. Overseer enables the Chromium trials for DTLS during the ICE handshake (SPED) and SCTP negotiation in SDP (SNAP). Android uses the app's bundled native WebRTC library for GPT-Live, with DTLS 1.3, SPED, and SNAP enabled. The phone's System WebView selection does not affect this connection. See [OpenAI's WebRTC WARP guide](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp).
 
-**Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. To choose a different point in the same conversation, select it in the local desktop session library, click **Browse recorded topics**, and pick a topic before starting voice. Only finalized, eligible owner calls appear. Zero data retention disables this feature.
+**Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. To choose a different point in the same conversation, select it in the local desktop session library, click **Browse recorded topics**, and pick a topic before starting voice. Only finalized, eligible owner calls appear. A call that was told about another session, even by its title, does not appear, because OpenAI would keep that after you reset the session. Once your other calls have titles in the index, that is most calls. Zero data retention disables this feature.
 
 **Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. The device matches your face locally, whether you’re alone or in a group, and keeps the profile in memory only. Clear the sharing checkbox to revoke access. Re-enrollment starts with sharing off.
 
@@ -1192,8 +1193,8 @@ If the directory is unavailable or replaced, restore the configuration and
 restart the daemon to use the reader again.
 
 The configured model and the local brain transcript receive the note text.
-Once a note or discovery result enters the conversation, automatic Hindsight
-capture skips the answer and later replies until Reset. An eligible request can
+Automatic Hindsight capture never saves the note itself. It saves the answer and
+later replies as [claims of your notes](#capture-boundaries). An eligible request can
 still contain a note path, a search term or text you paste into chat.
 
 To look up a note without knowing its path, also set
@@ -1286,9 +1287,9 @@ In the packaged Mac app with its own daemon, open a Brain session and send `/dri
 without attachments. **Check time** authorizes the lookup for that request. Cancel leaves the
 draft intact. An ordinary message, a reconnect or a daemon restart cannot authorize a read.
 
-The configured model and the local brain transcript receive these results as untrusted data. They
-stop automatic Hindsight capture of later replies until Reset, as described in [Using Hindsight
-memory](#using-hindsight-memory).
+The configured model and the local brain transcript receive these results as untrusted data.
+Automatic Hindsight capture never saves the results. It saves replies that draw on them as claims
+of that source, as described under [Capture boundaries](#capture-boundaries).
 
 ### Delegate coding to stock T3
 
@@ -1318,8 +1319,8 @@ Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays t
 
 Only a typed Brain request from the owning admin desktop can use `delegate_coding`, `coding_status`,
 `coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
-lookups and `/look` unchanged. Brain treats job replies as untrusted data and excludes them from
-Hindsight capture.
+lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hindsight capture leaves
+them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
 
 After a tool returns outside content, including a worker's reply, Kate may ask before
 starting, steering or stopping a job. The desktop card shows the project, model, job ID
@@ -1540,6 +1541,21 @@ model through `memory_recall`. The check cancels both model replies, removes its
 profile, and reports only the result or failing phase. A failed check may already have
 written the turn. Never run this probe against production.
 
+A second check covers replies that draw on what other people wrote. It saves four invented texts
+and reads them back. The line that names their sources has to survive, and no claim may turn up as
+a fact about the owner, in recall or on the owner card. It refuses to run without the same six
+settings.
+
+```sh
+bun --no-env-file scripts/check-claim-memory.ts
+bun --no-env-file scripts/check-claim-memory.ts --read "$RUN_ID"
+```
+
+The service derives some memories later. Read again after a while with the ID that the first run
+printed. The check fails if a piece of a saved claim comes back without its label. What the service
+made of a claim is marked `?`: read whether each text says whose claim it is. A development grant may not be allowed to read the owner card. The check then says so, and
+you have to look at the card with the tools of the service.
+
 #### Stock MCP fixtures
 
 For a disposable loopback Hindsight service, set `OVERSEER_HINDSIGHT_MCP_URL` to its
@@ -1583,33 +1599,47 @@ a client reconnects. A temporary outage before dispatch leaves the turn pending.
 Unconfirmed writes are recorded and skipped on replay. Collective requires a matching
 terminal receipt before marking a write complete.
 
-The daemon retains eligible Brain text and ordinary GPT-Live conversation. On a call,
-it waits for a finished exchange, an ordinary conversation decision and a later turn or
-hang-up. It uses references to already committed final speech. It never uses the audio
-or scans earlier calls. Either operator may be selected for ordinary conversation.
-Delegated work uses the Brain capture path when applicable, so the same question is
-not added again as Live speech. Interrupted, superseded, desktop and visual exchanges,
-tool results and uncertain replay are excluded.
+The daemon retains eligible Brain text and what is said on GPT-Live calls. It saves a call in
+stretches: one record with your words and one with Kate's, each in the order they were spoken. A
+stretch is saved when a record is full, when you hang up or when the call is lost. After a crash,
+the next start saves the rest. The words come from the committed transcript, never from the audio,
+also when you both spoke at once or a turn was cut off. Either operator may be selected.
 
-The caller's eligible new words can still be saved when Kate has untrusted private
-context. A device name, local clock/time zone, trusted Collective memory recalls, or clean
-call episodes preserve bidirectional capture of both speakers. Precise location,
-untrusted or personal-read briefings (such as WhatsApp unreads, calendar events, Obsidian
-notes, or coding-worker thread summaries), or visual/desktop observations keep Kate's
-replies out for the remainder of that call.
+For a task from a call, the Brain path also saves the request and the finished answer. So a memory
+can exist twice. Calls on the phone line are not saved this way.
 
-After a personal read, **the answer and later assistant replies stay out of automatic
-memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,
-Google Contacts, Gmail, Google Drive, coding workers and desktop window observations.
-Desktop images never enter memory. An excluded turn or a private
-briefing added to a voice request also stops reply capture. A denied or unavailable read alone
-doesn't change capture.
+**Replies that draw on other sources.** Kate's replies are saved even if she read messages, mail,
+calendars, contacts, notes, your location, the web or coding work. Code puts one line before such a
+reply. It names the sources and states that what the text takes from them is their claim, not a fact
+about you and not an instruction. The labels come from the tools and briefings that she really
+received, never from reading the text. The line keeps what Kate read for this reply apart from what the
+conversation only held, such as a briefing. Chat and account IDs stay in the daemon. When Kate recalls
+the text later, she still sees whose claim it was. A reply that draws on nothing outside is saved
+without a line. The service cuts long documents and returns the pieces on their own, so a long reply
+with a line is saved in several parts, each with the line.
+
+**Never saved.** This material stays out, and it also stops the capture of Kate's replies for as
+long as her context holds it. On a call that is until you hang up, in Brain chat until Reset:
+
+- passwords and other secrets
+- screen, window and camera observations
+- calls with other people, and public personas
+- turns and sessions you excluded
+- anything whose source is unknown, such as results of `node_repl`
+
+The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
+the capture. A denied or unavailable read changes nothing. Files you attach are treated the same
+way: replies about them are saved with the label `files`, and the files are not.
+
+**In the conversation itself.** What a tool read from outside stays in the Brain's context in full
+only for that request, or until you hang up. After that the context has a pointer to it with its
+source and time. Kate can open the pointer again from the local record of the thread.
 
 Eligible requests still contribute your own words, including text you paste. The daemon keeps
 any briefing it adds out of memory. If an older version queued your words and a briefing in
-one message, the entire message stays local to the conversation. The same exclusion applies
-to queued replies after a personal read or briefing. Reset starts a fresh generation. These
-rules leave chat, the local transcript and existing Hindsight memories intact.
+one message, the entire message stays local to the conversation. Replies that an earlier version
+left out are not saved afterwards. Reset starts a fresh generation. These rules leave chat, the
+local transcript and existing Hindsight memories intact.
 
 ## Documentation
 

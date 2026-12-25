@@ -3356,6 +3356,7 @@ describe("sending work back to the operator", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         brief: "Inma's birthday is Saturday 29 November (calendar)",
+        sources: "unknown",
         isCurrent: expect.any(Function),
       });
       expect(background.actions).toHaveLength(1);

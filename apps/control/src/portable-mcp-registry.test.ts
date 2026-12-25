@@ -218,7 +218,7 @@ test("the named read needs the daemon's exact claim even after the operator enab
   expect(server.calls).toEqual([]);
   expect(await binding.invoke(daemonTool.name, args, { toolCallId: "admitted-read" })).toEqual({
     kind: "result",
-    value: { trust: "untrusted", data: { status: "fixture-ready" } },
+    value: { trust: "untrusted", plugin: "fixture-status", data: { status: "fixture-ready" } },
   });
   expect(claims).toEqual([
     { capability, revision, arguments: args, toolCallId: "not-authorized" },
@@ -333,7 +333,7 @@ test("startup only offers an explicitly selected and pinned status read", async 
 
   expect(await binding.invoke("portable_status", {}, { toolCallId: "admitted" })).toEqual({
     kind: "result",
-    value: { trust: "untrusted", data: { status: "fixture-ready" } },
+    value: { trust: "untrusted", plugin: "fixture-status", data: { status: "fixture-ready" } },
   });
   expect(server.calls).toEqual([{ name: capability.tool, arguments: {} }]);
 
@@ -430,7 +430,7 @@ test("named status reads route independently and discard a response revoked in f
   deploy.setStructuredContent({ status: "queued" });
   expect(await binding.invoke("portable_status_deploy", {}, call)).toEqual({
     kind: "result",
-    value: { trust: "untrusted", data: { status: "queued" } },
+    value: { trust: "untrusted", plugin: "fixture-status", data: { status: "queued" } },
   });
   expect(build.requests).toBe(requests[0]);
   expect(deploy.calls).toEqual([{ name: capability.tool, arguments: args }]);
@@ -447,7 +447,7 @@ test("named status reads route independently and discard a response revoked in f
   expect(deploy.requests).toBe(after);
   expect(await binding.invoke("portable_status_build", {}, call)).toEqual({
     kind: "result",
-    value: { trust: "untrusted", data: { status: "running" } },
+    value: { trust: "untrusted", plugin: "fixture-status", data: { status: "running" } },
   });
   expect(build.calls).toEqual([{ name: capability.tool, arguments: {} }]);
   loader.disable(serverId);

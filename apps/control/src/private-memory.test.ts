@@ -6,9 +6,17 @@ import { until } from "@overseer/test-support";
 import { developmentCollective } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
-import { append, beginDeletion, reset, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  beginDeletion,
+  exchange,
+  excludeTask,
+  reset,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 
@@ -47,7 +55,7 @@ const typed = (sessionId: string, text: string) =>
   ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, generation(sessionId)), {
     kind: "message",
     payload: JSON.stringify({ message: { role: "user", content: text } }),
-    capture: { role: "user", text },
+    capture: { role: "user", text, sources: [] },
   });
 
 /** Her request for a secret, which is stored before the tool runs. */
@@ -62,9 +70,8 @@ const askForSecret = (sessionId: string) =>
     }),
   });
 
-/** A settled turn of ordinary Live dialogue. */
+/** The owner says something on a call that is over. */
 function spoken(memory: ReturnType<typeof configure>, sessionId: string, text: string) {
-  const settle = memory.beginLiveCapture(sessionId)!;
   const eventId = `voice:call-${sessionId}:user:${++turns}`;
   append(ledger, sessionId, {
     eventId,
@@ -72,14 +79,12 @@ function spoken(memory: ReturnType<typeof configure>, sessionId: string, text: s
     type: "UserTurnFinal",
     payload: { turnId: eventId, text },
   });
-  settle([eventId]);
+  memory.spoke(sessionId);
 }
 
 /** What still waits to be sent, whatever became of the conversation. */
 const waiting = (sessionId: string) => ({
-  live: ledger.database
-    .query("SELECT 1 FROM hindsight_live_queue WHERE session_id = ?")
-    .all(sessionId).length,
+  live: new HindsightSpeech(new HindsightReceipts(ledger.database)).pending(sessionId).length,
   brain: ledger.brainTranscripts
     .readPage(
       { voiceSessionId: sessionId, threadGeneration: generation(sessionId) },
@@ -113,23 +118,56 @@ test("turns that wait over a restart are sent or dropped by what the ledger reco
   const memory = configure();
   for (const id of ["secret", "deleting", "public", "open", "marta", PHONE_LINE])
     typed(id, `Typed in ${id}`);
-  for (const id of ["secret", "deleting", "public", "open"]) spoken(memory, id, `Said in ${id}`);
+  for (const id of ["secret", "deleting", "public", "open", PHONE_LINE])
+    spoken(memory, id, `Said in ${id}`);
   await memory.close();
   ledger.conversation.withhold("secret");
   beginDeletion(ledger, "open", "deleting");
   for (const id of ["secret", "public", "open"]) expect(waiting(id)).toEqual({ live: 1, brain: 1 });
 
   restart();
-  await until(() =>
-    ["secret", "deleting", "public", "open", "marta", PHONE_LINE].every(
-      (id) => waiting(id).live + waiting(id).brain === 0,
-    ),
+  await until(
+    () =>
+      sent().includes("Said in open") &&
+      ["secret", "public"].every((id) => waiting(id).live === 0) &&
+      ["secret", "deleting", "public", "open", "marta", PHONE_LINE].every(
+        (id) => waiting(id).brain === 0,
+      ),
   );
   await stop?.();
   stop = undefined;
   expect(sent()).toEqual(
     ["Said in open", "Typed in marta", "Typed in open", `Typed in ${PHONE_LINE}`].toSorted(),
   );
+  expect(errors).toEqual([]);
+});
+
+test("a turn that does not name its request is only saved where no task was excluded", async () => {
+  for (const id of ["clean", "excluded", "shown", "reset"]) startSession(ledger, id);
+  await configure().close();
+  const [, excluded, shown, earlier] = ["clean", "excluded", "shown", "reset"].map((id) =>
+    exchange(ledger, id, "Look at the garden", "It is green"),
+  );
+  excludeTask(ledger, "excluded", excluded!);
+  append(ledger, "shown", {
+    type: "TaskDisplay",
+    payload: { text: "The garden", assets: [] },
+    taskId: shown!,
+    ingestionPolicy: "exclude",
+  });
+  excludeTask(ledger, "reset", earlier!);
+  reset(ledger, "reset");
+  const sessions = ["clean", "excluded", "shown", "reset"];
+  // These records do not say which request they belong to.
+  for (const id of sessions) typed(id, `Typed in ${id}`);
+
+  restart();
+  const { length } = sessions;
+  const isRead = (id: string) => new HindsightReceipts(ledger.database).cursor(scopeOf(id)) > 0;
+  await until(() => sessions.filter(isRead).length === length || errors.length > 0);
+  await stop?.();
+  stop = undefined;
+  expect(sent()).toEqual(["Typed in clean", "Typed in reset", "Typed in shown"]);
   expect(errors).toEqual([]);
 });
 

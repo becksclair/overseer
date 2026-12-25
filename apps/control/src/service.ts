@@ -59,6 +59,7 @@ import {
 } from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { recalledSources } from "./hindsight-recall.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
   googleCalendarReadToolName,
@@ -333,6 +334,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
+import { pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -483,7 +485,7 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
   invoke(
     ...args: Parameters<OperatorToolBinding["invoke"]>
   ): Promise<
-    | { kind: "result"; value: { trust: "untrusted"; data: unknown } }
+    | { kind: "result"; value: { trust: "untrusted"; plugin: string; data: unknown } }
     | { kind: "denied" | "unavailable"; reason: string }
   >;
 };
@@ -568,7 +570,7 @@ export type ControlServiceOptions = {
   /** Look up the installed client at request time. It can be installed after the Mac app starts. */
   resolveWindowCapture?: () => CaptureWindow | undefined;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
-  hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture">;
+  hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
@@ -7588,6 +7590,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return {
                 kind: "untrusted",
                 source: "hindsight",
+                sourceLabels: recalledSources(result.value.results),
                 data: { results: result.value.results, ...result.value.page },
               };
             }
@@ -7688,7 +7691,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !stillBound()) return denied;
             if (result.kind === "result") {
               turnTainted = true;
-              return { kind: "untrusted", source: "portable-mcp", data: result.value.data };
+              const { plugin, data } = result.value;
+              return {
+                kind: "untrusted",
+                source: "portable-mcp",
+                sourceLabels: pluginSources(plugin),
+                data,
+              };
             }
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;

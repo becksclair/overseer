@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
+import type { VoiceLocale } from "@overseer/protocol";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   configurePersonalReferenceRead,
@@ -10,6 +11,7 @@ import {
 } from "./personal-reference-tool.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "./now-followup-tool.ts";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
+import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import {
   formatHindsightMemories,
@@ -690,7 +692,7 @@ profile>>>`,
     // Formatted memory bullets deduplicate cleanly against raw memory text.
     const formatted = formatHindsightMemories(hits);
     expect(formatted).toHaveLength(1);
-    const seen = new Set(formatted.map((line) => normalizeBriefFingerprint(line)));
+    const seen = new Set(formatted.map(({ text }) => normalizeBriefFingerprint("- " + text)));
     expect(formatHindsightMemories(hits, { exclude: seen })).toEqual([]);
   });
 
@@ -1054,6 +1056,33 @@ test("a fast private card releases startup and another late source can arrive du
     card: { outcome: "unchanged", sentOutcome: "fresh" },
     recall: { outcome: "empty" },
   });
+});
+
+const recallBriefing = (locale: VoiceLocale, ...memories: HindsightBackgroundItem[]) =>
+  new LiveContextBriefingBuilder({
+    recallHindsight: async () => memories,
+  }).prepareOwnerBriefing({ sessionId: "one", locale });
+
+test("a startup memory of what someone else claimed makes the briefing outside data", async () => {
+  const own = { text: "She sings in a choir.", domain: "private:kate" };
+  const sources = [{ kind: "mail" }, { kind: "whatsapp", name: "Club" }] as const;
+  expect((await recallBriefing("en", own)).hasUntrustedExternal).toBe(false);
+
+  const claim = { text: "The club meets on Tuesday.", domain: "private:kate", sources };
+  const mixed = await recallBriefing("en", own, claim);
+  expect(mixed.hasUntrustedExternal).toBe(true);
+  expect(mixed.instructionsBlock).toContain("- (memory) She sings in a choir.");
+  expect(mixed.instructionsBlock).toContain(
+    "- (memory; as claimed in mail, whatsapp) The club meets on Tuesday.",
+  );
+  expect(mixed.included.get("recall")).toMatchObject([{}, { sources }]);
+  expect((await recallBriefing("es-ES", claim)).instructionsBlock).toContain(
+    "(recuerdo; según mail, whatsapp) The club",
+  );
+  // It is still known as told, whatever it is marked with.
+  const [item] = formatHindsightMemories([claim]);
+  const exclude = new Set([normalizeBriefFingerprint("- " + item!.text)]);
+  expect(formatHindsightMemories([claim], { exclude })).toEqual([]);
 });
 
 test("without a cached card, a ready memory releases startup during a slow refresh", async () => {
