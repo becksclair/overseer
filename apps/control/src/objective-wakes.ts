@@ -22,9 +22,11 @@ import {
   type ObjectiveAuthor,
 } from "./objective-changes.ts";
 import {
+  goingOf,
   isDue,
   setObjectiveAlarm,
   type CheckRecord,
+  type Going,
   type ObjectiveStore,
 } from "./objective-store.ts";
 import {
@@ -85,8 +87,8 @@ type OpenRun = {
   abort: AbortController;
   /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
-  /** The wakes that it decided on. */
-  chosen: (string | undefined)[];
+  /** How it decided that the objective goes on, each time. */
+  chosen: Going[];
   /** It ended the objective itself, and may still have to say so. */
   hasEndedIt?: true;
   isInterrupted?: true;
@@ -388,7 +390,7 @@ export class ObjectiveWakes {
       },
       update: (input, drawnOn) => {
         const result = answered(this.#store.update(id, input, by(drawnOn)));
-        if (result.ok && input.next) run.chosen.push(result.objective.nextWakeAt);
+        if (result.ok && input.next) run.chosen.push(goingOf(result.objective));
         return result;
       },
       correct: (input, drawnOn) => answered(this.#store.correct(id, input, by(drawnOn))),

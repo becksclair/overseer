@@ -83,7 +83,12 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
     });
     const routines = ledger.reminders.routineRunner(
       { [OBJECTIVE_EXECUTOR]: wakes.executor },
-      { now, owner: self, onSettled: () => clock.changed(), onError },
+      {
+        now,
+        owner: self,
+        onSettled: () => clock.changed(),
+        onError,
+      },
     );
     const clock = new ReminderClock(ledger.reminders, {
       now,
@@ -971,6 +976,21 @@ describe("how it goes on", () => {
     await runs[1]!.finish(saw("Members only"));
     expect(read(id)).toMatchObject({ waitingFor: { text: over } });
   });
+
+  test.each([undefined, iso(500)])(
+    "what the owner waits for stands, also if the run chose the same time (%s)",
+    async (time) => {
+      const { create, runs, at, read, update } = world();
+      const id = await create({ until: iso(300), next: { kind: "wake", at: iso(300) } });
+      await at(300);
+      const { revision: expectedRevision } = read(id);
+      runs[0]!.update({ expectedRevision, next: { ...shop, at: time } }, { sources: [] });
+      await update(id, { next: { ...shop, text: "Anna answers", at: time } });
+      await runs[0]!.finish(saw("Asked the shop"));
+      expect(read(id)).toMatchObject({ waitingFor: { kind: "person", text: "Anna answers" } });
+      expect(read(id).nextWakeAt).toBe(time);
+    },
+  );
 
   test("one that is paused during its last look still says what it waited for", async () => {
     const { create, runs, at, read, store } = world();

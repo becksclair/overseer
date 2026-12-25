@@ -572,13 +572,20 @@ export type CheckRecord = {
   author: ObjectiveAuthor;
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
-  /** The wakes that this run decided on, with undefined for one that it left out. */
-  chosen?: readonly (string | undefined)[];
+  /** How this run decided that it goes on, each time. */
+  chosen?: readonly Going[];
   /** It ended the objective itself. */
   hasEndedIt?: boolean;
   /** Something it had read was forgotten before it was saved. */
   isRemoved?: boolean;
 };
+
+/** When it goes on and what it waits for. Either can be left out. */
+export type Going = Pick<Objective, "nextWakeAt" | "waitingFor">;
+export const goingOf = ({ nextWakeAt, waitingFor }: Objective): Going => ({
+  nextWakeAt,
+  waitingFor,
+});
 
 const DISCARDED = "The objective ended before this check did, so the check was discarded";
 
@@ -602,7 +609,8 @@ const isLastCheck = (
   !isHeld(objective) &&
   !!objective.until &&
   objective.until <= claimedAt &&
-  [dueAt, ...chosen].includes(objective.nextWakeAt);
+  (objective.nextWakeAt === dueAt ||
+    chosen.some((going) => Bun.deepEquals(going, goingOf(objective))));
 
 function afterLastCheck(objective: Objective, now: string): Objective {
   const { nextWakeAt: _, ...checked } = objective;
