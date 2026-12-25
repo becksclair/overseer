@@ -662,6 +662,8 @@ function fakeDatabase() {
   const database = {
     /** Storing fails, and the transaction never ends, as in WebKit. */
     refusesWrites: false,
+    /** Storing fails at once, before there is a request. */
+    throwsOnWrites: false,
     isSilent: false,
     /** Connections that nobody closed. One with a transaction that did not end blocks the others. */
     open: 0,
@@ -669,22 +671,38 @@ function fakeDatabase() {
   };
   const connect = () => ({
     transaction() {
-      const transaction = new EventTarget();
+      /** What will be kept once the transaction is complete, also after the connection is closed. */
+      const next = new Map(kept);
+      let isOver = false;
       const end = (answer: ReturnType<typeof request>) => {
         tell(answer, answer.error ? "error" : "success");
-        if (!answer.error) tell(transaction, "complete");
+        if (answer.error) isOver = true;
         return answer;
       };
       const store = {
-        get: (key: string) => end(request(kept.get(key))),
-        clear: () => end(request(kept.clear())),
+        get: (key: string) => end(request(next.get(key))),
+        clear: () => end(request(next.clear())),
         put(messages: UnsentMessage[], key: string) {
+          if (database.throwsOnWrites) throw new DOMException("No copy", "DataCloneError");
           if (database.refusesWrites) return end(request(undefined, new Error("Cannot store it")));
-          kept.set(key, messages);
+          next.set(key, messages);
           return end(request(key));
         },
       };
-      return Object.assign(transaction, { objectStore: () => store });
+      const transaction = Object.assign(new EventTarget(), {
+        objectStore: () => store,
+        abort() {
+          isOver = true;
+          tell(transaction, "abort");
+        },
+      });
+      setTimeout(() => {
+        if (isOver) return;
+        kept.clear();
+        for (const [key, value] of next) kept.set(key, value);
+        transaction.dispatchEvent(new Event("complete"));
+      }, 2);
+      return transaction;
     },
     close: () => void database.open--,
   });
@@ -728,6 +746,23 @@ test("a message that cannot be stored stays with its file, and stops nobody else
   outbox.clear();
   await Bun.sleep(100);
   expect(database.kept.size).toBe(0);
+});
+
+test("a write that fails at once leaves what was stored before", async () => {
+  using database = fakeDatabase();
+  const store = deviceUnsentStore();
+  const first = { taskId: "first", commandId: "first", text: "Is this the pier?", files: [] };
+  const second = { taskId: "second", commandId: "second", text: "And after it", files: [] };
+  await store.save(OWNER, [first]);
+  database.throwsOnWrites = true;
+  await expect(store.save(OWNER, [first, second])).rejects.toThrow("No copy");
+  await Bun.sleep(100);
+  expect(await store.load(OWNER)).toMatchObject([{ text: "Is this the pier?" }]);
+
+  database.throwsOnWrites = false;
+  await store.save(OWNER, [first, second]);
+  expect(await store.load(OWNER)).toHaveLength(2);
+  expect(database.open).toBe(0);
 });
 
 test("a database that does not answer counts as broken, and works again later", async () => {

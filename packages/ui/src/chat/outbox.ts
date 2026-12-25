@@ -522,15 +522,18 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
   opening.addEventListener("success", () => {
     database = opening.result;
     if (isOver) return database.close();
+    let transaction: IDBTransaction | undefined;
     try {
-      const transaction = database.transaction("unsent", mode);
+      transaction = database.transaction("unsent", mode);
       const request = work(transaction.objectStore("unsent"));
       request.addEventListener("error", () => reject(request.error));
       transaction.addEventListener("complete", () => resolve(request.result));
       for (const failed of ["error", "abort"])
-        transaction.addEventListener(failed, () => reject(transaction.error));
+        transaction.addEventListener(failed, () => reject(transaction!.error));
     } catch (error) {
       reject(error);
+      // What the work did before it failed would be stored otherwise.
+      transaction?.abort();
     }
   });
   try {

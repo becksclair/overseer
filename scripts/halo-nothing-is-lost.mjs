@@ -40,8 +40,7 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
     page.evaluate((broken) => {
       if (broken.includes("database"))
         IDBObjectStore.prototype.put = function () {
-          this.transaction.abort();
-          throw new DOMException("Aborted", "AbortError");
+          throw new DOMException("No copy", "DataCloneError");
         };
       if (broken.includes("texts"))
         Storage.prototype.setItem = () => {
@@ -152,6 +151,9 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   await breakStorage("database");
   await waiting.getByRole("button", { name: "Cancel" }).click();
   await waiting.getByText("Only once").waitFor({ state: "detached" });
+  // What the database had stays until something else can be stored.
+  await page.waitForTimeout(300);
+  assert((await stored()).includes("Only once"));
   await restart({ offline: true });
   await online();
   await page.waitForTimeout(700);
