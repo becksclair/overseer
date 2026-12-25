@@ -234,6 +234,10 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     });
   }
 
+  get signIn(): string {
+    return this.#path;
+  }
+
   async tokens(): Promise<OAuthTokens | undefined> {
     const stored = await readStoredState(this.#path);
     return stored?.tokens as OAuthTokens | undefined;
@@ -392,18 +396,51 @@ function replacesRefreshToken(body: string, token: string): boolean {
   }
 }
 
+/** A provider that names the stored sign-in it reads, which several connections can share. */
+export type StoredSignInProvider = OAuthClientProvider & { readonly signIn: string };
+
+type Renewal = { tokens: OAuthTokens | undefined; renewed: boolean };
+
+const renewals = new Map<string, { rejected: string; result: Promise<Renewal> }>();
+
+/**
+ * Replaces an access token that the server rejected, one renewal at a time per stored sign-in.
+ * `auth` reads the stored tokens late, so a second renewal would spend the new refresh token at
+ * once and could cancel the access token another request is about to use. The stored tokens are
+ * therefore compared only after claiming the turn. Requests with the same rejected token share the
+ * result, also when it failed.
+ */
+async function replaceAccessToken(
+  provider: StoredSignInProvider,
+  rejected: string,
+  options: Parameters<typeof auth>[1],
+): Promise<Renewal> {
+  for (let other; (other = renewals.get(provider.signIn));) {
+    if (other.rejected === rejected) return other.result;
+    await other.result.catch(() => undefined);
+  }
+
+  const replace = async () => {
+    const stored = await provider.tokens();
+    if (stored?.access_token !== rejected || !stored.refresh_token)
+      return { tokens: stored, renewed: false };
+    await auth(provider, options);
+    return { tokens: await provider.tokens(), renewed: true };
+  };
+  const result = replace().finally(() => renewals.delete(provider.signIn));
+  renewals.set(provider.signIn, { rejected, result });
+  return result;
+}
+
 /**
  * Renews an expired sign-in and repeats the request that found out. The MCP client does this too,
- * but gives up on a request whose 401 arrives while another one is being repeated. One renewal runs
- * at a time: `auth` reads the stored token late, so a second one would spend the new token at once
- * and could invalidate the access token the first request is about to use.
+ * but gives up on a request whose 401 arrives while another one is being repeated.
  */
 export function renewExpiredSignIn(
-  provider: OAuthClientProvider,
+  provider: StoredSignInProvider,
   serverUrl: string,
   baseFetch: FetchLike,
 ): FetchLike {
-  let renewal: Promise<unknown> | undefined;
   return async (resource, init) => {
     // Closing a connection is not worth a renewal that a shutdown could cut off before it is saved.
     if (init?.method === "DELETE") return baseFetch(resource, init);
@@ -412,31 +449,23 @@ export function renewExpiredSignIn(
     let renewed = false;
     for (;;) {
       const response = await baseFetch(resource, { ...init, headers });
-      const sent = headers.get("authorization");
-      if (response.status !== 401 || !sent) return response;
-
-      await renewal;
-      let tokens = await provider.tokens();
-      if (sent === `Bearer ${tokens?.access_token}`) {
-        if (!tokens?.refresh_token) return response;
-        if (renewed) {
-          throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
-        }
-        renewal ??= auth(provider, {
-          serverUrl,
-          ...extractWWWAuthenticateParams(response),
-          fetchFn: baseFetch,
-        }).finally(() => {
-          renewal = undefined;
-        });
-        await renewal;
-        renewed = true;
-        tokens = await provider.tokens();
+      const rejected = /^Bearer (.+)$/.exec(headers.get("authorization") ?? "")?.[1];
+      if (response.status !== 401 || !rejected) return response;
+      if (renewed) {
+        throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
       }
-      if (!tokens) return response;
 
+      const replacement = await replaceAccessToken(provider, rejected, {
+        serverUrl,
+        ...extractWWWAuthenticateParams(response),
+        fetchFn: baseFetch,
+      });
+      const next = replacement.tokens?.access_token;
+      if (!next || (next === rejected && !replacement.renewed)) return response;
+
+      renewed = replacement.renewed;
       await response.body?.cancel();
-      headers.set("authorization", `Bearer ${tokens.access_token}`);
+      headers.set("authorization", `Bearer ${next}`);
     }
   };
 }
