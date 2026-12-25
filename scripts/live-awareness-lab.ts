@@ -34,7 +34,7 @@ import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
 import type { SyntheticConnector } from "./synthetic-connector.ts";
-import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
+import { syntheticWhatsApp, type SendFault, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
   selftestEnvironment,
@@ -70,6 +70,8 @@ export type LabDay = {
   sends?: true;
   /** Chats that cannot be written to, each with the reason the connector gives. */
   refuses?: Readonly<Record<string, string>>;
+  /** What becomes of every message the owner approves. */
+  sendFault?: SendFault;
 };
 
 /**
@@ -325,6 +327,7 @@ export async function openLab(options: {
     const whatsapp = syntheticWhatsApp(lookups.answer, {
       drafts: day.sends && day.chats,
       refuses: day.refuses,
+      sendFault: day.sendFault,
     });
     closers.push(whatsapp.stop);
     const memory = await collective(home, day.memories);
