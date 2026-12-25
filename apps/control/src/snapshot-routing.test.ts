@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { startBoundSession, VALID_PNG } from "./test-support.ts";
 import { createControlService } from "./service.ts";
@@ -123,7 +124,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
       expect(snapshots.hasActive(sessionId)).toBe(true);
 
       ws.close();
-      await Bun.sleep(50);
+      await until(() => !snapshots.hasActive(sessionId), "the end of the connection");
       expect(snapshots.hasActive(sessionId)).toBe(false);
     } finally {
       await service.close();

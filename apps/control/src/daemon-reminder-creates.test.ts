@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import type { DaemonApprovalCommand } from "./daemon-tool-approvals.ts";
 import { createReminderTool, DaemonReminderCreates } from "./daemon-reminder-creates.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
@@ -441,14 +442,13 @@ test("Control offers create_reminder only to a typed admin desktop brain run tha
 
   // The model proposes; the owner's card approves through the control socket.
   const result = offered("create-admin").invoke("create_reminder", future, call);
-  let card: Record<string, any> | undefined;
-  const deadline = Date.now() + 5_000;
-  while (!card && Date.now() < deadline) {
-    await Bun.sleep(10);
-    card = admin.messages.find(
-      (message) => message.type === "reminder.create" && message.create?.state === "pending",
-    )?.create;
-  }
+  const card = await until(
+    () =>
+      admin.messages.find(
+        (message) => message.type === "reminder.create" && message.create?.state === "pending",
+      )?.create as Record<string, any> | undefined,
+    "the approval card",
+  );
   expect(card).toMatchObject({ title: future.title, dueAt: future.dueAt, timezone: "UTC" });
   const approve = {
     protocolVersion: 1,
@@ -462,7 +462,7 @@ test("Control offers create_reminder only to a typed admin desktop brain run tha
     ingestionPolicy: "exclude",
     createdAt: new Date().toISOString(),
     type: "ApprovalRespond",
-    payload: { approvalId: card!.approvalId, decision: "approve" },
+    payload: { approvalId: card.approvalId, decision: "approve" },
   };
   admin.socket.send(JSON.stringify(approve));
   expect(await result).toMatchObject({ kind: "approval", outcome: "created" });
@@ -472,8 +472,7 @@ test("Control offers create_reminder only to a typed admin desktop brain run tha
       (message) => message.type === "command" && message.commandId === "approve-create",
     );
   // Wait for both receipts rather than assuming the duplicate arrives within a fixed delay.
-  const answered = Date.now() + 2_000;
-  while (answers().length < 2 && Date.now() < answered) await Bun.sleep(10);
+  await until(() => answers().length >= 2, "both receipts");
   expect(answers().map(({ duplicate }) => duplicate)).toEqual([false, true]);
   expect(ledger.reminders.scheduled()).toMatchObject([
     { title: future.title, kind: "once", dueAt: future.dueAt, timezone: "UTC" },

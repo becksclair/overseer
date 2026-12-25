@@ -7,6 +7,7 @@
 
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { answerPause } from "./answer-pause.ts";
 import { freshTestDirectory } from "./test-directory.ts";
 import { messageText as text } from "./message-text.ts";
 
@@ -44,7 +45,7 @@ export function startAnthropicFixture() {
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
-  let delayMs = 0;
+  const pause = answerPause();
   let holdOpen = false;
   let callTool = false;
   let toolName = "lookup";
@@ -57,6 +58,8 @@ export function startAnthropicFixture() {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A paused answer waits as long as the test does.
+    idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === "/__state")
@@ -125,18 +128,18 @@ export function startAnthropicFixture() {
         ["message_stop", {}],
       ];
       const events = edit?.(whole) ?? whole;
-      const pace = delayMs;
+      const pausing = pause.next();
       let done = false;
       const stream = new ReadableStream({
         async start(controller) {
           try {
             for (const [type, data] of events) {
+              if (type === "content_block_stop") await pausing?.();
               controller.enqueue(
                 new TextEncoder().encode(
                   `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`,
                 ),
               );
-              if (pace) await Bun.sleep(pace);
             }
             if (holdOpen) return;
             completed++;
@@ -203,10 +206,7 @@ export function startAnthropicFixture() {
     fail(status: number, body: string) {
       failure = { status, body };
     },
-    /** Milliseconds between streamed events. */
-    pace(ms: number) {
-      delayMs = ms;
-    },
+    ...pause.controls,
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),

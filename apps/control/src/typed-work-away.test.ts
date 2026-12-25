@@ -4,7 +4,8 @@
  */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { HeldByApproval } from "@overseer/provider-openai";
-import { enrollPhone, outcomes, until, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { until } from "@overseer/test-support";
+import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { type Card, send, startTypedWork } from "./typed-work-fixture.ts";
@@ -65,7 +66,7 @@ describe("typed work while the owner is away", () => {
     expect(alerts()).toMatchObject([
       { title: "Plan the week", summary: "Done", state: "unread", job: { status: "finished" } },
     ]);
-  }, 20_000);
+  });
 
   test("a card raised while they are away alerts once, waits, and is answered when they return", async () => {
     const away = await phoneWork();
@@ -90,7 +91,7 @@ describe("typed work while the owner is away", () => {
     expect(away.alerts().filter(({ job }) => job?.status === "needs_decision")).toMatchObject([
       { state: "acted" },
     ]);
-  }, 20_000);
+  });
 
   test("an open card survives several lost connections, and Deny on return stops the send", async () => {
     const away = await phoneWork();
@@ -107,7 +108,7 @@ describe("typed work while the owner is away", () => {
     await until(() => away.state("send") === "completed");
     expect(away.received).toEqual([]);
     expect(away.lastRequest()).toContain("chose not to go ahead");
-  }, 20_000);
+  });
 
   test("a card nobody came back to expires as unanswered, never as approved", async () => {
     const away = await phoneWork();
@@ -124,7 +125,7 @@ describe("typed work while the owner is away", () => {
     expect(away.received).toEqual([]);
     expect(away.lastRequest()).toContain("The owner was away from the app");
     expect(away.lastRequest()).toContain("Nothing was done");
-  }, 20_000);
+  });
 
   test("a card they had in front of them says that it was shown when it expires", async () => {
     const away = await phoneWork();
@@ -135,7 +136,7 @@ describe("typed work while the owner is away", () => {
     await until(() => away.state("send") === "completed");
     expect(away.received).toEqual([]);
     expect(away.lastRequest()).toContain("was shown an approval card and it closed with no answer");
-  }, 20_000);
+  });
 
   test.each(["while the daemon runs", "across a restart"])(
     "a waiting message starts in its turn without the app, once, %s",
@@ -162,7 +163,6 @@ describe("typed work while the owner is away", () => {
       expect(back.socket.errors).toEqual([]);
       expect(away.requests.filter(({ text }) => text.includes("And book a table"))).toEqual(asked);
     },
-    20_000,
   );
 });
 
@@ -184,7 +184,7 @@ test("a phone action needed while the phone is away says so, and is not taken fo
   await until(() => away.state("next") === "completed");
   expect(away.lastRequest()).toContain("Open this conversation in a supported Overseer app.");
   expect(away.lastRequest()).not.toContain("the request they belonged to has ended");
-}, 20_000);
+});
 
 test("the card alerts when they leave, even if an older connection of theirs is still open", async () => {
   const away = await phoneWork();
@@ -197,7 +197,7 @@ test("the card alerts when they leave, even if an older connection of theirs is 
   expect(away.alerts()).toMatchObject([{ job: { status: "needs_decision" } }]);
   expect(away.runtime.appConnected(away.sessionId)).toBe(true);
   older.socket.close();
-}, 20_000);
+});
 
 test("a watch call in the same conversation shows no cards, and leaves the card waiting", async () => {
   const away = await leftWithCard();
@@ -213,7 +213,7 @@ test("a watch call in the same conversation shows no cards, and leaves the card 
   back.approve(card);
   await until(() => away.state("send") === "completed");
   expect(away.received).toEqual([FILE]);
-}, 20_000);
+});
 
 test("what is asked elsewhere meanwhile learns that the phone's approval holds it up", async () => {
   const away = await leftWithCard();
@@ -244,7 +244,7 @@ test("what is asked elsewhere meanwhile learns that the phone's approval holds i
   await until(() => away.state("typed") === "completed");
   await say("free");
   expect(ledger.delegationForProviderCall("desk", "rtc_desk", "free")).not.toBeNull();
-}, 20_000);
+});
 
 /** A card is open and the owner has left. */
 async function leftWithCard() {
@@ -272,7 +272,7 @@ test("a card that a restart of the daemon ends sends nothing, and they are told 
   expect(away.waiting()).toBeUndefined();
   expect(away.requests).toHaveLength(asked);
   expect(away.received).toEqual([]);
-}, 20_000);
+});
 
 describe("what still ends typed work or its card while the owner is away", () => {
   test("Cancel, after they return", async () => {
@@ -288,7 +288,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     back.approve(away.card);
     await until(() => back.socket.errors.length > 0);
     expect(away.received).toEqual([]);
-  }, 20_000);
+  });
 
   test("removing the phone", async () => {
     const away = await leftWithCard();
@@ -296,7 +296,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     await until(() => away.waiting() === undefined);
     await until(() => away.state("send") !== "active");
     expect(away.received).toEqual([]);
-  }, 20_000);
+  });
 
   test("handing the conversation over, also after it comes back", async () => {
     const away = await leftWithCard();
@@ -315,7 +315,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     back.approve(away.card);
     await until(() => back.socket.errors.length > 0);
     expect(away.received).toEqual([]);
-  }, 20_000);
+  });
 
   test("a phone call in the same conversation neither sees nor answers it", async () => {
     const away = await phoneWork();
@@ -327,7 +327,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     owner.approve(card);
     await until(() => owner.socket.errors.length > 0);
     expect(away.received).toEqual([]);
-  }, 20_000);
+  });
 
   test("another enrolled phone cannot open the conversation or answer the card", async () => {
     const away = await leftWithCard();
@@ -346,7 +346,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     await until(() => other.socket.errors.length > 0);
     expect(away.waiting()).toMatchObject({ approvalId: away.card.approvalId });
     expect(away.received).toEqual([]);
-  }, 20_000);
+  });
 
   test("the desktop app's own typed work still ends with its connection", async () => {
     const away = await phoneWork();
@@ -361,5 +361,5 @@ describe("what still ends typed work or its card while the owner is away", () =>
     await until(() => away.state("send") === "completed");
     expect(away.received).toEqual([]);
     expect(away.alerts()).toEqual([]);
-  }, 20_000);
+  });
 });

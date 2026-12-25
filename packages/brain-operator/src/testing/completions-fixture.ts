@@ -8,6 +8,7 @@
 
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { answerPause } from "./answer-pause.ts";
 import { freshTestDirectory } from "./test-directory.ts";
 import { messageText as text } from "./message-text.ts";
 
@@ -52,7 +53,7 @@ export function startCompletionsFixture() {
   let redirectTo: string | undefined;
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
-  let delayMs = 0;
+  const pause = answerPause();
   let ending: CompletionsEnding = {};
   let inspect: Inspect | undefined;
   const started: Array<() => void> = [];
@@ -61,6 +62,8 @@ export function startCompletionsFixture() {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A paused answer waits as long as the test does.
+    idleTimeout: 0,
     async fetch(req) {
       if (new URL(req.url).pathname === "/v1/__state") {
         return Response.json({ requests: requests.length, completed });
@@ -143,14 +146,14 @@ export function startCompletionsFixture() {
               },
             ]),
       ];
-      const pace = delayMs;
+      const pausing = pause.next();
       let done = false;
       const stream = new ReadableStream({
         async start(controller) {
           try {
             for (const event of chunks) {
+              if ("choices" in event && event.choices[0]?.finish_reason) await pausing?.();
               controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
-              if (pace) await Bun.sleep(pace);
             }
             controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
             completed++;
@@ -198,10 +201,7 @@ export function startCompletionsFixture() {
     end(next: CompletionsEnding) {
       ending = next;
     },
-    /** Milliseconds between streamed chunks. */
-    pace(ms: number) {
-      delayMs = ms;
-    },
+    ...pause.controls,
     /** Holds every answer, unsent, until the returned function runs or the fixture stops. */
     hold() {
       held ??= Promise.withResolvers<void>();

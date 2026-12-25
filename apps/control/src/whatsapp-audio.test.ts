@@ -1,8 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
+import { GIVE_UP_MS, until as waitUntil } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import type { PortableMcpCallOutcome } from "./portable-mcp-pool.ts";
 import { WhatsAppAudioReader } from "./whatsapp-audio.ts";
 import { recordWhatsApp, whatsappUpdates } from "./whatsapp-awareness.ts";
+
+ownClock();
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -43,8 +47,7 @@ function setup(call: Call) {
   );
   const item = () => ledger.phoneErrands.listInboxItems()[0]!;
   const until = async (status: string) => {
-    for (let i = 0; i < 200 && item().whatsappAudio?.transcript?.status !== status; i += 1)
-      await Bun.sleep(5);
+    await waitUntil(() => item().whatsappAudio?.transcript?.status === status, status);
     return item();
   };
   return { ledger, reader, calls, item, until };
@@ -67,7 +70,7 @@ async function receive(ledger: Ledger, voiceNote = true) {
     }),
     { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
     new Date().toISOString(),
-    AbortSignal.timeout(1000),
+    AbortSignal.timeout(GIVE_UP_MS),
   );
   recordWhatsApp(ledger, update!, false);
 }

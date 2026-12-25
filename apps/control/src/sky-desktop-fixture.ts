@@ -381,12 +381,6 @@ export async function startService(socketPath: string) {
 export const invoke = (name: string, args: object, signal?: AbortSignal, isCurrent = () => true) =>
   desktop.invoke(name, args, { ...(signal && { signal }), isCurrent });
 
-export async function timed(work: () => Promise<SkyDesktopResult>) {
-  const from = performance.now();
-  const { kind } = await work();
-  return { kind, ms: performance.now() - from };
-}
-
 export async function observe(args: object = {}) {
   const result = await invoke("desktop_observe", args);
   if (result.kind !== "observation") throw new Error(JSON.stringify(result));
@@ -483,14 +477,6 @@ export const manyWindows = (count: number) =>
     focused: false,
     hidden: false,
   }));
-
-export async function until(condition: () => boolean) {
-  for (let i = 0; i < 400; i++) {
-    if (condition()) return;
-    await Bun.sleep(10);
-  }
-  throw new Error("Timed out");
-}
 
 export const owner = {
   sessionId: "session",

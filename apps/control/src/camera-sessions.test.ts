@@ -1,6 +1,7 @@
 import { Ledger } from "./ledger.ts";
 import type { AuxiliaryUsage } from "@overseer/provider-openai";
 import { describe, expect, jest, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createFakeVision,
   createChatVision,
@@ -24,6 +25,8 @@ import {
   type CameraVideoUsageUpdate,
 } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
+
+ownClock();
 
 /** A planner that answers each question with a structured plan, as the real model would. */
 function fakePlanner(
@@ -2391,14 +2394,9 @@ describe("CameraSessions ($0-idle ring, unified sender state, metering, swap con
     expect(cameras.isVideoTransmitting("call-1")).toBe(true);
 
     clock = 4_000;
-    jest.useFakeTimers();
-    try {
-      cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
-      // A slow failed offer can still be parked beyond the former camera deadline.
-      jest.advanceTimersByTime(21_000);
-    } finally {
-      jest.useRealTimers();
-    }
+    cameras.beginAnalysisSwap("call-1", { reason: "analysis-enter", swapGeneration: 1 });
+    // A slow failed offer can still be parked beyond the former camera deadline.
+    jest.advanceTimersByTime(21_000);
     expect(cameras.isAnalysisSwapInProgress("call-1")).toBe(true);
     expect(cameras.getVideoSenderState("call-1")?.paused).toBe(true);
 

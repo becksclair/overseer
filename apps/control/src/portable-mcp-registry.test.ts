@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { z } from "zod";
 import { task } from "./brain-driver-fixture.ts";
@@ -134,7 +135,7 @@ function fixture(acceptsArguments = true, secondServer?: URL) {
           env: { HOME: root, OVERSEER_PROJECT_DIR: root, OVERSEER_DATABASE: database },
           stdout: "pipe",
           stderr: "pipe",
-          signal: AbortSignal.timeout(5_000),
+          signal: AbortSignal.timeout(GIVE_UP_MS),
         },
       );
       const [exit, stdout, stderr] = await Promise.all([
@@ -518,7 +519,10 @@ test.each(["{}", '{"key":"override"}'])(
       });
       const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
       const done = Promise.withResolvers<void>();
-      const timer = setTimeout(() => done.reject(new Error("Fixture dispatch timed out")), 5_000);
+      const timer = setTimeout(
+        () => done.reject(new Error("Fixture dispatch timed out")),
+        GIVE_UP_MS,
+      );
       try {
         const sessionId = "portable-fixture";
         const name = "portable_status_build";
@@ -568,7 +572,6 @@ test.each(["{}", '{"key":"override"}'])(
       model.stop();
     }
   },
-  10_000,
 );
 
 test("named status selections require distinct bounded names and exact capability pins", async () => {

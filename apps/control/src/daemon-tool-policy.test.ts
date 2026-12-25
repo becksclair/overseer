@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,8 @@ import { startBoundSession } from "./test-support.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import { scope as originalScope } from "./daemon-tool-fixture.ts";
+
+ownClock();
 
 const ownScope = () => originalScope;
 
@@ -511,10 +514,9 @@ test("an idle approval reads nothing while it waits and wakes as soon as the ans
     const user = policy.bind("user", ownScope);
     const rule = broker.addRule({ name: "Idle rule", action: "badge" });
     const { approvalId } = approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
-    let resolvedAt = 0;
-    const waiting = policy.awaitDecision(approvalId, { isCurrent: () => true }).then((result) => {
-      resolvedAt = performance.now();
-      return result;
+    let woken: unknown;
+    void policy.awaitDecision(approvalId, { isCurrent: () => true }).then((result) => {
+      woken = result;
     });
 
     const reads: string[] = [];
@@ -539,10 +541,10 @@ test("an idle approval reads nothing while it waits and wakes as soon as the ans
       expect(reads).toEqual([]);
 
       policy.respond(response(approvalId, "idle-deny", "deny"), ownScope);
-      const committedAt = performance.now();
       reads.length = 0;
-      expect(await waiting).toEqual({ kind: "approval", approvalId, outcome: "denied" });
-      expect(resolvedAt - committedAt).toBeLessThan(5);
+      // Before any timer can fire.
+      await new Promise(setImmediate);
+      expect(woken).toEqual({ kind: "approval", approvalId, outcome: "denied" });
       expect(reads).toHaveLength(1);
     } finally {
       for (const spy of spies) spy.mockRestore();

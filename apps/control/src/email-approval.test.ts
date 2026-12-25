@@ -5,6 +5,8 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -78,7 +80,8 @@ async function mailbox(
     cancelled: 0,
     saved: 0,
     dropSend: false,
-    sendMs: 0,
+    /** Holds a sent email until it resolves, and says when one is held. */
+    sending: undefined as undefined | { started(): void; delivered: Promise<void> },
     screen: "ready" as PluginApprovalScreen,
     current: true,
     ownerStays: true,
@@ -116,7 +119,8 @@ async function mailbox(
       async ({ expectedDraftDigest }) => {
         if (state.draft.digest !== expectedDraftDigest)
           return { ...text("The draft changed since it was reviewed."), isError: true };
-        if (state.sendMs) await Bun.sleep(state.sendMs);
+        state.sending?.started();
+        await state.sending?.delivered;
         state.sent.push(expectedDraftDigest);
         if (state.dropSend) http.stop(true);
         return text("Sent");
@@ -302,14 +306,7 @@ async function mailbox(
       )) as { data: { ok: boolean; error?: { kind: string; message: string } } };
       return reply.data;
     },
-    async card() {
-      for (let i = 0; i < 400; i++) {
-        const card = approvals.currentCard(scope);
-        if (card) return card;
-        await Bun.sleep(5);
-      }
-      throw new Error("No approval card appeared");
-    },
+    card: () => until(() => approvals.currentCard(scope), "an approval card"),
     file: (approvalId: string, index: number) => approvals.file(scope, approvalId, index),
     answer(approvalId: string, decision: "approve" | "deny") {
       const commandId = crypto.randomUUID();
@@ -541,9 +538,10 @@ test("a card outlives the turn that asked, and the worker can then check but not
 
 test("the owner can take longer to read than the script and the connection would last", async () => {
   await using mail = await mailbox({ scriptMs: 1_000, idleTtlMs: 200 });
+  using timers = stoppedClock();
   const sending = mail.run(send);
   const card = await mail.card();
-  await Bun.sleep(1_500);
+  await timers.pass(1_500);
   mail.answer(card.approvalId, "approve");
   expect((await sending).ok).toBe(true);
   expect(mail.state.sent).toEqual(["v1"]);
@@ -551,6 +549,7 @@ test("the owner can take longer to read than the script and the connection would
 
 test("the Brain waits for the owner's answer, but hears at once what the owner adds", async () => {
   await using mail = await mailbox();
+  using timers = stoppedClock();
   const coordinator = mail.coordinator(async (_id, _prompt, _turn, tools) => {
     await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
     return "done";
@@ -576,17 +575,17 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
       timeout_ms: 1_000,
     }).finally(() => (returned = true));
     const card = await mail.card();
-    await Bun.sleep(1_400);
+    await timers.pass(1_400);
     expect(returned).toBe(false);
 
     added = true;
-    const waiting = await spawning;
+    const waiting = await timers.through(spawning);
     expect(waiting).toMatchObject({
       status: "running",
       approvalCard: expect.stringContaining("waiting for the owner's answer"),
     });
     // Something said between two waits is still unheard when the second one starts.
-    await call("wait_agent", { targets: [waiting.agentId] });
+    await timers.through(call("wait_agent", { targets: [waiting.agentId] }));
     // Waiting would last until the owner answers a card they want changed.
     expect(
       await binding.invoke(
@@ -605,7 +604,7 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
         { toolCallId: "wait" },
       )) as { data: { agents: { status: string; approvalCard: string }[] } })();
     mail.answer(card.approvalId, "approve");
-    const [agent] = (await settled).data.agents;
+    const [agent] = (await timers.through(settled)).data.agents;
     expect(agent!.status).not.toBe("running");
     expect(agent!.approvalCard).toStartWith("This worker has no card");
     expect(mail.state.sent).toEqual(["v1"]);
@@ -616,7 +615,9 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
 
 test("a worker interrupted while an approved email goes out still learns that it was sent", async () => {
   await using mail = await mailbox();
-  mail.state.sendMs = 300;
+  const started = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  mail.state.sending = { started: started.resolve, delivered: delivered.promise };
   const heard: unknown[] = [];
   const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
     if (turn === 1)
@@ -632,9 +633,11 @@ test("a worker interrupted while an approved email goes out still learns that it
     );
     const card = await mail.card();
     mail.answer(card.approvalId, "approve");
-    await Bun.sleep(50);
+    await started.promise;
+    const stopped = coordinator.abortActiveForSession(mail.binding.sessionId);
     expect(mail.state.sent).toEqual([]);
-    await coordinator.abortActiveForSession(mail.binding.sessionId);
+    delivered.resolve();
+    await stopped;
     expect(mail.state.sent).toEqual(["v1"]);
     expect(heard).toMatchObject([{ data: { ok: true } }]);
     await spawning;
@@ -643,9 +646,8 @@ test("a worker interrupted while an approved email goes out still learns that it
   }
 });
 
-test("stopping a worker withdraws the next card, even while an approved email goes out", async () => {
+test("stopping a worker withdraws the next card, even after an approved email went out", async () => {
   await using mail = await mailbox();
-  mail.state.sendMs = 300;
   const coordinator = mail.coordinator(async (_id, _prompt, turn, tools) => {
     const code = turn === 1 ? `${send.replace(/^return /u, "")} ${send}` : send;
     await tools!.invoke("codemode", { code }, { toolCallId: `s${turn}` });
@@ -660,9 +662,10 @@ test("stopping a worker withdraws the next card, even while an approved email go
     ) as Promise<{ data: { agentId: string } }>;
     const first = await mail.card();
     mail.answer(first.approvalId, "approve");
-    await Bun.sleep(400);
-    const second = await mail.card();
-    expect(second.approvalId).not.toBe(first.approvalId);
+    const second = await until(async () => {
+      const card = await mail.card();
+      return card.approvalId !== first.approvalId && card;
+    }, "the card for the second email");
 
     const stopped = coordinator.abortActiveForSession(mail.binding.sessionId);
     expect(() => mail.answer(second.approvalId, "approve")).toThrow("stale");

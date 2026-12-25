@@ -1,4 +1,5 @@
 import { describe, expect, it, mock } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { PhoneInboxSnapshot } from "@overseer/protocol";
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
 import {
@@ -11,6 +12,8 @@ import {
   normalizePhoneInboxNotificationTarget,
   phoneInboxNotificationTargetMatches,
 } from "./phone-inbox-host.ts";
+
+ownClock();
 
 const snapshot = {
   items: [],

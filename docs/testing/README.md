@@ -1,6 +1,6 @@
 # Testing Overseer
 
-`bun run check` runs formatting, lint, types and every offline test. CI runs the same suite on six balanced runners, plus the task dispatch model, the compiled offline start and the Pi transport check. Live calls run by hand. They need real accounts, paid minutes and usually a Mac.
+`bun run check` runs formatting, lint, types and every offline test. CI runs the same suite on six balanced runners, plus the changed tests on a [slow machine](#the-speed-of-the-machine-decides-nothing), the task dispatch model, the compiled offline start and the Pi transport check. Live calls run by hand. They need real accounts, paid minutes and usually a Mac.
 
 ## Live conversations
 
@@ -31,21 +31,37 @@ Start each of these in rehearsal and finish it live, as [the voice skill](../../
 
 Look here before writing a new fake. Keep a fake in one suite only when that suite is its only user.
 
-| Need                                                                     | Use                                                                                                                                                                      |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Wait for a condition, pick a port for another process, temporary folders | [`@overseer/test-support`](../../packages/test-support/src/index.ts)                                                                                                     |
-| Control runtime, client socket, operators, session start                 | [`runtime-fixture.ts`](../../apps/control/src/runtime-fixture.ts)                                                                                                        |
-| Brain tools offered through a real control service                       | [`control-service-fixture.ts`](../../apps/control/src/control-service-fixture.ts)                                                                                        |
-| Phone call, line settings, recording operators                           | [`phone-runtime-fixture.ts`](../../apps/control/src/phone-runtime-fixture.ts)                                                                                            |
-| Analysis mode on a live gateway                                          | [`analysis-runtime-fixture.ts`](../../apps/control/src/analysis-runtime-fixture.ts)                                                                                      |
-| Connector plugin and events server                                       | [`connector-plugin-fixture.ts`](../../apps/control/src/connector-plugin-fixture.ts), [`connector-events-fixture.ts`](../../apps/control/src/connector-events-fixture.ts) |
-| Exact deadlines, stalled and oversized responses                         | [`test-support.ts`](../../apps/control/src/test-support.ts)                                                                                                              |
-| Provider sockets                                                         | [`@overseer/provider-openai/testing`](../../packages/provider-openai/src/gateway-fixture.ts)                                                                             |
-| Mounted components                                                       | [`component-fixture.ts`](../../packages/ui/src/component-fixture.ts)                                                                                                     |
-| Compiled provider smokes                                                 | [`compile.ts`](../../packages/brain-operator/src/testing/compile.ts)                                                                                                     |
-| Android emulator acceptance                                              | [`android-emulator.ts`](../../scripts/android-emulator.ts)                                                                                                               |
+| Need                                                                                   | Use                                                                                                                                                                      |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Wait for a condition, a promise or a socket's messages, pick a port, temporary folders | [`until`, `arrival`, `roundTrip`, `freePort`, `temporaryDirectories`](../../packages/test-support/src/index.ts)                                                          |
+| Decide when time passes                                                                | [`ownClock`, `onOwnClock`, `stoppedClock`](../../packages/test-support/src/clock.ts)                                                                                     |
+| Check that work stays cheap as its input grows                                         | [`growth`](../../packages/test-support/src/growth.ts)                                                                                                                    |
+| Hold a model's answer halfway                                                          | `pause`, `paused` and `resume` on the three provider fixtures, from [`answer-pause.ts`](../../packages/brain-operator/src/testing/answer-pause.ts)                       |
+| Control runtime, client socket, operators, session start                               | [`runtime-fixture.ts`](../../apps/control/src/runtime-fixture.ts)                                                                                                        |
+| Brain tools offered through a real control service                                     | [`control-service-fixture.ts`](../../apps/control/src/control-service-fixture.ts)                                                                                        |
+| Phone call, line settings, recording operators                                         | [`phone-runtime-fixture.ts`](../../apps/control/src/phone-runtime-fixture.ts)                                                                                            |
+| Analysis mode on a live gateway                                                        | [`analysis-runtime-fixture.ts`](../../apps/control/src/analysis-runtime-fixture.ts)                                                                                      |
+| Connector plugin and events server                                                     | [`connector-plugin-fixture.ts`](../../apps/control/src/connector-plugin-fixture.ts), [`connector-events-fixture.ts`](../../apps/control/src/connector-events-fixture.ts) |
+| Exact deadlines, stalled and oversized responses                                       | [`test-support.ts`](../../apps/control/src/test-support.ts)                                                                                                              |
+| Provider sockets                                                                       | [`@overseer/provider-openai/testing`](../../packages/provider-openai/src/gateway-fixture.ts)                                                                             |
+| Mounted components                                                                     | [`component-fixture.ts`](../../packages/ui/src/component-fixture.ts)                                                                                                     |
+| Compiled provider smokes                                                               | [`compile.ts`](../../packages/brain-operator/src/testing/compile.ts)                                                                                                     |
+| Android emulator acceptance                                                            | [`android-emulator.ts`](../../scripts/android-emulator.ts)                                                                                                               |
 
 Every test file starts from [`scripts/test-preload.ts`](../../scripts/test-preload.ts). It hides this machine's credentials and Overseer settings, and gives new ledgers a copy of an already migrated database. `ledger.test.ts` opts out so it still covers first starts, and any daemon a test spawns migrates for itself.
+
+## The speed of the machine decides nothing
+
+A test passes or fails for what the code does, on a fast machine and on a very busy one.
+
+- **Wait for what must happen**, with `until` or `arrival`. They give up after two minutes, only so that a hang gets a name. Never sleep for as long as something usually takes.
+- **Put time itself under the test's control** when a delay, a deadline or the order of two timers matters. `ownClock` moves on by itself, a millisecond at a time, once everything set off so far has run. Use `stoppedClock` when the test also uses sockets, files or processes: time passes only through `pass`, `until` and `through`.
+- **Set no time limits**, on a test or on work inside it. Compare CPU time with `growth` where cost matters.
+- **A sleep may only show that nothing happens.** A slow machine can then hide a fault, but never invent one. A controlled clock is better.
+
+The preload supports this. On the real clock, a time limit of a second or more in Overseer's own code never runs out. A test that such a limit applies, or does not apply, must therefore stop the clock, or it checks nothing.
+
+`bun run test:slow <files>` runs tests as if the machine were twenty times slower. It cuts timers, sleeps and `AbortSignal.timeout` to a twentieth. It does not see a deadline read from `Date.now()`, or anything in another process. CI runs every test file that a pull request changes this way. After a change to a shared fixture, run the files that use it yourself. A test that fails there depends on speed, so change the test instead of running it again.
 
 ## Running part of the suite
 

@@ -4,6 +4,7 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { migratePortableMcpGrants, PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcp } from "./portable-mcp.ts";
 import { discoverPortablePlugins } from "./portable-plugins.ts";
@@ -152,7 +153,7 @@ test("the operator CLI persists transport grants across fresh processes", async 
         },
         stdout: "pipe",
         stderr: "pipe",
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(GIVE_UP_MS),
       },
     );
     const [exit, stdout, stderr] = await Promise.all([

@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import type { CodingApproval } from "@overseer/protocol";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import type { CodingWorkerBinding } from "@overseer/t3-operator";
@@ -84,13 +85,9 @@ async function fixture(
     ),
   );
   async function next(predicate: (frame: Frame) => boolean): Promise<Frame> {
-    const until = performance.now() + 1500;
-    do {
-      const index = frames.findIndex(predicate);
-      if (index >= 0) return frames.splice(index, 1)[0]!;
-      await Bun.sleep(2);
-    } while (performance.now() < until);
-    throw new Error(`Missing frame, got ${frames.map((m) => m.type).join(", ")}`);
+    const frame = await until(() => frames.find(predicate), "a frame");
+    frames.splice(frames.indexOf(frame), 1);
+    return frame;
   }
   const { connectionEpoch } = await next((f) => f.type === "session");
   const envelope = {

@@ -459,7 +459,7 @@ describe("scheduled review budgets", () => {
     expect(requests.map((request) => request.model)).toEqual(Array(3).fill(reviewTandem.model));
     expect(reviewed(h.paths)).toEqual({ reviewed: [h.sourceRef], intents: [] });
     expect(requests).toHaveLength(3);
-  }, 20_000);
+  });
 });
 
 describe("scheduled learning runs", () => {
@@ -496,7 +496,6 @@ describe("scheduled learning runs", () => {
         h.fixture.requests.map(({ model, reasoningEffort }) => [model, reasoningEffort]),
       ).toEqual([old, old, next, next]);
     },
-    30_000,
   );
 
   test.each([
@@ -716,7 +715,6 @@ describe("scheduled learning runs", () => {
       expect(h.fixture.requests).toHaveLength(0);
       expect(existsSync(h.paths.state)).toBe(false);
     },
-    20_000,
   );
 
   test("an admission signal without the matching durable ref cannot dispatch", async () => {
@@ -791,9 +789,9 @@ describe("scheduled learning runs", () => {
 
   test("a live run whose record no longer says it is running is denied its tools", async () => {
     const h = await harness();
-    // A long answer keeps the run going while its tools are called.
-    const { executor, offered } = inProcess(h, "x".repeat(400));
-    h.fixture.pace(20);
+    const { executor, offered } = inProcess(h, "Done");
+    // The run goes on while its tools are called.
+    h.fixture.pause();
     const routines = h.ledger.reminders.routineRunner({ learning: executor });
     cleanups.push(() => routines.stop());
     routines.drain();
@@ -926,7 +924,7 @@ describe("scheduled learning runs across processes", () => {
       ]);
     }
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
-  }, 50_000);
+  });
 
   test("a peer daemon leaves a live owner's run alone", async () => {
     const h = await harness();
@@ -953,7 +951,7 @@ describe("scheduled learning runs across processes", () => {
     expect(await owner.next()).toMatchObject({ event: "settled", state: "completed" });
     expect(await owner.child.exited).toBe(0);
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
-  }, 50_000);
+  });
 
   test("a peer booting while a live owner is still starting leaves its run alone", async () => {
     const h = await harness();
@@ -983,7 +981,7 @@ describe("scheduled learning runs across processes", () => {
     });
     expect(await owner.child.exited).toBe(0);
     expect(h.fixture.requests[1]!.toolOutputs[0]).toContain(h.sourceRef);
-  }, 50_000);
+  });
 
   test("a run killed between a skill write and its receipt pauses, and nothing is sent again", async () => {
     const h = await harness();
@@ -1095,5 +1093,5 @@ describe("scheduled learning runs across processes", () => {
     expect(h.fixture.requests).toHaveLength(sent);
     expect(reviewed(h.paths).intents).toHaveLength(2);
     expect((await readSkill(h.paths.workspace, "retry-playback")).sha256).toBe(sha256(content));
-  }, 50_000);
+  });
 });

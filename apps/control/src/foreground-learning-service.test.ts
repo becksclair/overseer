@@ -364,4 +364,4 @@ test("Brain reuses a found procedure for the diagnostic, which then counts as un
   // request after it carries the label its approval gate checks.
   expect(stamps()).toEqual([{ dispatch_id: "before", tool: health }]);
   expect(sources).toEqual([["operator-skill"]]);
-}, 15_000);
+});

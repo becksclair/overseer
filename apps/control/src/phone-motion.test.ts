@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { parseCallMotion, PhoneActions } from "./phone-actions.ts";
 import type { CallMotion, MotionActivity } from "./device-tools.ts";
 import { controlPrompts } from "./prompts/index.ts";
+
+ownClock();
 
 const NOW = Date.parse("2026-12-18T12:00:00.000Z");
 const iso = (offsetMs: number) => new Date(NOW + offsetMs).toISOString();

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import {
   DEFAULT_VOICE_SETTINGS,
   REDACTED_PASSPHRASE_MARKER,
@@ -1977,7 +1979,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const ws = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
     cleanups.push(() => ws.close());
     const epoch = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("WS start timeout")), 4_000);
+      const timer = setTimeout(() => reject(new Error("WS start timeout")), GIVE_UP_MS);
       ws.addEventListener("open", () => {
         ws.send(
           JSON.stringify({
@@ -2037,7 +2039,7 @@ describe("Autonomous guardrails: business hours, retry cap, alternate venues + s
     const ws2 = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
     cleanups.push(() => ws2.close());
     const epoch2 = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("WS2 start timeout")), 4_000);
+      const timer = setTimeout(() => reject(new Error("WS2 start timeout")), GIVE_UP_MS);
       ws2.addEventListener("open", () => {
         ws2.send(
           JSON.stringify({
@@ -2650,6 +2652,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
   });
 
   test("S1: periodic scheduler timer and cellular-idle transition automatically run due scheduled retries", async () => {
+    using timers = stoppedClock();
     const control = new FakePhoneLineControl();
     let now = new Date("2026-12-21T09:10:00.000Z"); // Monday 09:10 UTC
     const orch = new OutboundErrandOrchestrator({
@@ -2672,7 +2675,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
       createdAt: "2026-12-21T08:00:00.000Z",
     });
 
-    await Bun.sleep(80);
+    await timers.pass(80);
     expect(control.placeCalls).toEqual([REPAIR_SHOP_NUMBER]);
     expect(orch.getErrand("errand_timer_due")?.state).toBe("dialing");
     orch.close();
@@ -2701,7 +2704,7 @@ describe("Round 1 Review, Security & Crash-Reconciliation Regressions (S1-S18 + 
 
     // Cellular transition from active -> idle triggers scheduled work immediately!
     control2.emitCallState("idle", "active", "inbound", UNRELATED_CALLER_NUMBER);
-    await Bun.sleep(30);
+    await timers.pass(30);
     expect(control2.placeCalls).toEqual([ALT_VENUE_NUMBER]);
     expect(orch2.getErrand("errand_idle_trigger")?.state).toBe("dialing");
   });

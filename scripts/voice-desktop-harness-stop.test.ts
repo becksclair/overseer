@@ -14,6 +14,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { onOwnClock } from "../packages/test-support/src/clock.ts";
+import { arrival, until } from "../packages/test-support/src/index.ts";
 import { parseOptions } from "./voice-desktop-harness-evidence.ts";
 import {
   awaitDaemonAnswer,
@@ -400,18 +402,19 @@ describe("ending the call", () => {
     expect(withDaemonClose(whole, 1, [1_700]).state).toBe("confirmed");
   });
 
-  test("the daemon gets time to hear the answer, but no more than the run has", async () => {
-    // Until the answer comes, or the time since the app hung up is over.
-    const at = Date.now() + 150;
-    expect(await took(hungUp(Date.now()), () => Date.now() >= at, yes)).toBeWithin(100, 1_000);
-    expect(await took(hungUp(Date.now() - 5_800), no, yes)).toBeWithin(100, 1_000);
-    // A run out of time, a close already confirmed and a session that never was do not wait.
-    expect(await took(hungUp(Date.now()), no, no)).toBeLessThan(90);
-    const confirmed = withDaemonClose(hungUp(Date.now()), 1, [Date.now()]);
-    expect(await took(confirmed, no, yes)).toBeLessThan(90);
-    const unstarted = receiptsOf({ kate: false, partner: false }).kate;
-    expect(await took(unstarted, no, yes)).toBeLessThan(90);
-  });
+  test("the daemon gets time to hear the answer, but no more than the run has", () =>
+    onOwnClock(async () => {
+      // Until the answer comes, or the time since the app hung up is over.
+      const at = Date.now() + 150;
+      expect(await took(hungUp(Date.now()), () => Date.now() >= at, yes)).toBeWithin(100, 1_000);
+      expect(await took(hungUp(Date.now() - 5_800), no, yes)).toBeWithin(100, 1_000);
+      // A run out of time, a close already confirmed and a session that never was do not wait.
+      expect(await took(hungUp(Date.now()), no, no)).toBeLessThan(90);
+      const confirmed = withDaemonClose(hungUp(Date.now()), 1, [Date.now()]);
+      expect(await took(confirmed, no, yes)).toBeLessThan(90);
+      const unstarted = receiptsOf({ kate: false, partner: false }).kate;
+      expect(await took(unstarted, no, yes)).toBeLessThan(90);
+    }));
 
   test("a finished recording is its own state, never a confirmed close", () => {
     const [startedAt, endedAt] = [1_000_000, 1_522_410];
@@ -582,6 +585,7 @@ describe("a system alert seen by Sky Box", () => {
     const { root, present } = guest();
     const run = join(root, id);
     const stop = stopControl(() => undefined);
+    const began = Date.now();
     const alert = watchAlert(present, stop, 5);
     expect(present()).toBeFalse();
     spoil(run);
@@ -595,16 +599,16 @@ describe("a system alert seen by Sky Box", () => {
       expect(message).toContain("cannot tell");
       expect(message).not.toContain(root);
       // The timer finds it by itself, and an error thrown there would fail this test.
-      const stopped = await Promise.race([
+      const stopped = await arrival(
         stop.stopped.catch((error: Error) => error.message),
-        Bun.sleep(2_000),
-      ]);
+        "the stop",
+      );
       expect(stopped).toContain("The run was stopped: alert-monitor-unavailable");
       expect(stopped).toContain("infrastructure");
       expect(stopped).not.toContain("saw a system alert");
       expect(stop.reason).toBe("alert-monitor-unavailable");
       expect(alert.seenAt).toBeNull();
-      expect(alert.unavailableAt).toBeWithin(Date.now() - 5_000, Date.now() + 1);
+      expect(alert.unavailableAt).toBeWithin(began, Date.now() + 1);
     } finally {
       alert.end();
       if (existsSync(run)) chmodSync(run, 0o700);
@@ -678,6 +682,7 @@ describe("a system alert seen by Sky Box", () => {
   test("one already there stops the run at the first look, with a fixed reason", () => {
     const { present, marker } = guest();
     raise(marker);
+    const began = Date.now();
     const stop = stopControl(() => undefined);
     const alert = watchAlert(present, stop);
     alert.look();
@@ -685,7 +690,7 @@ describe("a system alert seen by Sky Box", () => {
     expect(stop.reason).toBe("system-alert");
     expect(() => stop.check()).toThrow("The run was stopped: system-alert");
     expect(() => stop.check()).toThrow("infrastructure");
-    expect(alert.seenAt).toBeWithin(Date.now() - 5_000, Date.now() + 1);
+    expect(alert.seenAt).toBeWithin(began, Date.now() + 1);
   });
 
   test("without one nothing is stopped", async () => {
@@ -705,11 +710,14 @@ describe("a system alert seen by Sky Box", () => {
     const { page } = callPage({ kate: true, partner: false });
     const order: string[] = [];
     const stop = stopControl(() => undefined, 400);
-    const alert = watchAlert(present, stop, 5);
-    setTimeout(() => raise(marker), 20);
-    expect(await stop.stopped.catch((error: Error) => error.message)).toContain("system-alert");
-    const receipts = await endCall(stop, page, both, steps(order));
-    alert.end();
+    const receipts = await onOwnClock(async () => {
+      const alert = watchAlert(present, stop, 5);
+      setTimeout(() => raise(marker), 20);
+      expect(await stop.stopped.catch((error: Error) => error.message)).toContain("system-alert");
+      const ended = await endCall(stop, page, both, steps(order));
+      alert.end();
+      return ended;
+    });
     expect(order).toEqual(["off", "hang up", "finish"]);
     expect(receipts.kate.state).toBe("confirmed");
     expect(unconfirmed(receipts)).toEqual(["partner"]);
@@ -727,9 +735,8 @@ describe("a system alert seen by Sky Box", () => {
     stop.request("signal");
     const at = stop.at;
     raise(marker);
-    await Bun.sleep(40);
+    await until(() => alert.seenAt !== null);
     alert.end();
-    expect(alert.seenAt).toBeNumber();
     expect(stop).toMatchObject({ reason: "signal", at });
     expect(await stop.step("later", 1_000, async () => undefined)).toBe("ok");
   });

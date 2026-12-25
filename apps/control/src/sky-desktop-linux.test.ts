@@ -15,10 +15,11 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { arrival } from "@overseer/test-support";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { stableDesktopWindowId } from "@overseer/protocol";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
-import { fastestOf } from "./fastest-of.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 import { captureSkyCuaWindow } from "./sky-cua-client.ts";
 import { skyNative, type MacOperation, type SkyEffect } from "./sky-desktop-native.ts";
@@ -471,12 +472,7 @@ it("linux input destroys socket immediately on abort and removes reported reject
     inFlight.abort();
 
     expect(await pending).toEqual({ kind: "unknown", code: "NoAnswer" });
-    await Promise.race([
-      closed.promise,
-      Bun.sleep(1_000).then(() => {
-        throw new Error("Expected Linux execute_action socket to close immediately on abort");
-      }),
-    ]);
+    await arrival(closed.promise, "the socket to close on abort");
 
     // Rejection naming a fresh_appshot cleans up the private copy under XDG_RUNTIME_DIR.
     mode = "fresh_copy";
@@ -518,12 +514,7 @@ it("linux input destroys socket immediately on abort and removes reported reject
       await axReceived.promise;
       axAbort.abort();
       expect(await axPending).toEqual({ kind: "unknown", code: "NoAnswer" });
-      await Promise.race([
-        axClosed.promise,
-        Bun.sleep(1_000).then(() => {
-          throw new Error("Expected Linux accessibility execute_action socket to close on abort");
-        }),
-      ]);
+      await arrival(axClosed.promise, "the socket to close on abort");
     } finally {
       axServer.close();
     }
@@ -769,13 +760,14 @@ it("linux verified input sends linux_action for window_title, value, and selecte
     ],
   ];
 
+  using _ = stoppedClock();
   for (const [operation, effect, expectedAction, expectedArgs, elementIndex] of cases) {
-    const fastest = await fastestOf(async () => {
-      const outcome = await native.input(window!, shot, operation, live, effect);
-      expect(outcome).toEqual({ kind: "confirmed", codes: [], verified: true });
-    });
-    // Verified linux_action must skip the 80ms unverified SETTLE_MS sleep.
-    expect(fastest).toBeLessThan(70);
+    // Verified linux_action must skip the unverified SETTLE_MS sleep, which would never end here.
+    const outcome = await arrival(
+      native.input(window!, shot, operation, live, effect),
+      "the verified input",
+    );
+    expect(outcome).toEqual({ kind: "confirmed", codes: [], verified: true });
 
     const sent = service.requests.at(-1)!;
     expect(sent).toEqual({

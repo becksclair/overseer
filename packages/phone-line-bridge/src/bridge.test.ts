@@ -24,7 +24,7 @@ import {
   type CellularCallStateEvent,
   type VocalisConnectionHealth,
 } from "./protocol.ts";
-import { until } from "@overseer/test-support";
+import { GIVE_UP_MS, arrival, until } from "@overseer/test-support";
 
 const DEVICE_ID = "px8a1-test-device";
 const BEARER_TOKEN = "test-bearer-token";
@@ -70,7 +70,7 @@ beforeAll(() => {
   certPem = readFileSync(certPath, "utf8");
   keyPem = readFileSync(keyPath, "utf8");
   pinnedSpkiHex = computeSpkiSha256FromCertDer(readFileSync(certPath)).toString("hex");
-}, 30_000);
+});
 
 afterAll(() => {
   if (certDir) rmSync(certDir, { recursive: true, force: true });
@@ -150,8 +150,8 @@ class FakeVocalisGateway {
     });
   }
 
-  async waitForConnection(timeoutMs = 4_000): Promise<GatewayConnection> {
-    await until(() => this.connections.length > 0, "Vocalis gateway connection", { timeoutMs });
+  async waitForConnection(): Promise<GatewayConnection> {
+    await until(() => this.connections.length > 0, "Vocalis gateway connection");
     return this.connection;
   }
 
@@ -402,7 +402,7 @@ async function startBridge(
       bearerToken: BEARER_TOKEN,
       discovery,
       cache: new Ipv4EndpointCache(),
-      connectTimeoutMs: 4_000,
+      connectTimeoutMs: GIVE_UP_MS,
       autoReconnect: false,
     },
     signaling: options.signaling ?? signaling,
@@ -737,7 +737,7 @@ describe("PhoneLineBridge cell-state gating", () => {
           }),
         },
         cache: new Ipv4EndpointCache(),
-        connectTimeoutMs: 4_000,
+        connectTimeoutMs: GIVE_UP_MS,
         autoReconnect: false,
       },
       signaling,
@@ -1340,7 +1340,7 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
           }),
         },
         cache: new Ipv4EndpointCache(),
-        connectTimeoutMs: 4_000,
+        connectTimeoutMs: GIVE_UP_MS,
         autoReconnect: false,
       },
       signaling: {
@@ -1363,9 +1363,7 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
       healthFlushTimeoutMs: 50,
     });
     await bridge.start();
-    const startedAt = Date.now();
-    await bridge.stop();
-    expect(Date.now() - startedAt).toBeLessThan(500);
+    await arrival(bridge.stop(), "the bridge to stop");
     await gateway.stop();
   });
 
@@ -1535,7 +1533,7 @@ describe("PhoneLineBridge outputGainDb, session release, and shutdown health flu
           }),
         },
         cache: new Ipv4EndpointCache(),
-        connectTimeoutMs: 4_000,
+        connectTimeoutMs: GIVE_UP_MS,
         autoReconnect: false,
       },
       signaling: {

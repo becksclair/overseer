@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type { OperatorContract, OperatorDispatchContext } from "@overseer/operator-contract";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import {
@@ -8,7 +9,7 @@ import {
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { until } from "@overseer/test-support";
+
 import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
 import { FakeOperator, managerFor, OPERATOR_MODEL } from "./runtime-fixture.ts";
 
@@ -242,6 +243,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
   });
 
   test("propagates analysisEpoch/querySeq/action, measures observed audio onset, cancels superseded readouts, and clears on forget", async () => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const flightRecorder = new SessionFlightRecorder({ environment: {} });
@@ -340,7 +342,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
         })
       ).status,
     ).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
 
     const analysisSocket = sockets.at(-1)!;
 
@@ -352,7 +354,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Secret question one with password123",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await until(() => readoutSignals.length >= 1);
+    await timers.pass(100, desktop.socket);
 
     expect(readoutSignals).toHaveLength(1);
     expect(readoutSignals[0]).toMatchObject({
@@ -371,7 +373,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       end_ms: 500,
       delta: "Grounded answer 1.",
     });
-    await Bun.sleep(25);
+    await timers.pass(25, desktop.socket);
 
     analysisSocket.emit({
       type: "session.input_transcript.delta",
@@ -381,7 +383,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Second question interrupted before audio",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await until(() => readoutSignals.length >= 2);
+    await timers.pass(100, desktop.socket);
     expect(readoutSignals).toHaveLength(2);
     const q2Seq = Number(readoutSignals[1]?.querySeq);
     expect(q2Seq).toBeGreaterThan(q1Seq);
@@ -394,10 +396,10 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "How long did your last answer take?",
     });
     analysisSocket.emit({ type: "session.input_audio.speech_stopped" });
-    await until(
-      () =>
-        readoutSignals.some((m) => m.querySeq === q2Seq && m.action === "cancel") &&
-        readoutSignals.some((m) => Number(m.querySeq) > q2Seq && m.action === "open"),
+    await timers.pass(100, desktop.socket);
+    expect(readoutSignals.some((m) => m.querySeq === q2Seq && m.action === "cancel")).toBe(true);
+    expect(readoutSignals.some((m) => Number(m.querySeq) > q2Seq && m.action === "open")).toBe(
+      true,
     );
 
     const perfSnap = selfDiagnostics.query(sessionId);
@@ -430,11 +432,12 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
     );
 
     expect((await desktop.setAnalysis({ active: false, forget: true })).status).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
     expect(selfDiagnostics.query(sessionId).retained).toBe(0);
   });
 
   test("S1 + S6: records true first-delta TTFT separately from message_end and preserves initial cold snapshot pluginInventoryMs across later inspect_session_state calls", async () => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const selfDiagnostics = new AnalysisSelfDiagnostics();
@@ -548,7 +551,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
 
     expect((await desktop.offerCall()).status).toBe(200);
     expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(50, desktop.socket);
 
     let retained = "old";
     runtime.analysisCompanion.setProviders({
@@ -587,7 +590,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Check state",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
-    await until(() => selfDiagnostics.query(sessionId).queries[0]?.stagesMs.brainTotalMs != null);
+    await timers.pass(200, desktop.socket);
 
     expect(reselectedState).toMatchObject({ selectedTurnId: "retained" });
     expect(reselectedState).not.toHaveProperty("selectionExpired");
@@ -618,6 +621,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
   });
 
   test("S3 + S4: records mid-speech barge-in interruption, keeps completed ordinary follow-ups intact, and cancels + marks failed when append() returns false", async () => {
+    using timers = stoppedClock();
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const selfDiagnostics = new AnalysisSelfDiagnostics();
@@ -699,7 +703,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
 
     expect((await desktop.offerCall()).status).toBe(200);
     expect((await desktop.setAnalysis({ active: true })).status).toBe(200);
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
 
     const socket = sockets.at(-1)!;
 
@@ -711,11 +715,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "First question",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
-    const opened = () => readoutSignals.filter(({ action }) => action === "open").length;
-    const statusOf = (querySeq: number) =>
-      selfDiagnostics.query(sessionId).queries.find((query) => query.querySeq === querySeq)?.status;
-    await until(() => opened() === 1);
-    await Bun.sleep(60);
+    await timers.pass(60, desktop.socket);
     const q1Seq = Number(readoutSignals.at(-1)?.querySeq);
     socket.emit({
       type: "session.output_transcript.delta",
@@ -724,7 +724,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       end_ms: 400,
       delta: "Reply 1.",
     });
-    await Bun.sleep(60);
+    await timers.pass(60, desktop.socket);
 
     socket.emit({
       type: "session.input_transcript.delta",
@@ -734,8 +734,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Second question",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
-    await until(() => opened() === 2);
-    await Bun.sleep(60);
+    await timers.pass(60, desktop.socket);
     const q2Seq = Number(readoutSignals.at(-1)?.querySeq);
     socket.emit({
       type: "session.output_transcript.delta",
@@ -745,7 +744,7 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Reply 2 starting...",
     });
     socket.emit({ type: "session.input_audio.speech_started" });
-    await Bun.sleep(20);
+    await timers.pass(20, desktop.socket);
 
     disconnectBeforeTurn3 = true;
     socket.emit({
@@ -756,10 +755,8 @@ describe("Analysis Mode end-to-end self-diagnostics & readout control propagatio
       delta: "Third question whose append fails",
     });
     socket.emit({ type: "session.input_audio.speech_stopped" });
-    await until(() => {
-      const { action, querySeq } = readoutSignals.at(-1) ?? {};
-      return action === "cancel" && statusOf(Number(querySeq)) === "failed";
-    });
+    await timers.pass(100, desktop.socket);
+    expect(readoutSignals.at(-1)?.action).toBe("cancel");
 
     const queries = selfDiagnostics.query(sessionId).queries;
     const q1 = queries.find((q) => q.querySeq === q1Seq);

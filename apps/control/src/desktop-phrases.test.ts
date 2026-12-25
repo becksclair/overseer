@@ -7,6 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
@@ -513,21 +514,26 @@ test("a handoff before, during or after the phrase never adds a second action", 
 test("with Computer Use off a phrase sends nothing", async () => {
   const c = await call({ on: false });
   c.hear("Scroll down.");
-  await Bun.sleep(80);
+  await until(
+    () => c.sent.some(({ content }) => content?.includes("Computer Use is off")),
+    "the refusal",
+  );
+  await Bun.sleep(20);
   expect(c.mac.inputs).toEqual([]);
   expect(c.mac.captures).toBe(0);
   expect(c.prompts).toEqual([]);
-  expect(c.sent.some(({ content }) => content?.includes("Computer Use is off"))).toBe(true);
 });
 
 test("turning Computer Use off during a scroll stops the rest of it", async () => {
   const c = await call();
-  c.mac.onInput = async (count) => {
+  const sent = Promise.withResolvers<void>();
+  c.mac.onInput = (count) => {
     if (count !== 1) return;
     c.computerUse(false);
-    await Bun.sleep(40);
+    return sent.promise;
   };
   expect(await c.ask("Scroll down a page.")).toBe("cancelled");
+  sent.resolve();
   await Bun.sleep(40);
   expect(c.mac.inputs).toHaveLength(1);
   expect(c.outcomes()).toEqual(["cancelled"]);
@@ -842,19 +848,20 @@ const ahead = (c: Call) =>
     .map(({ status }) => status);
 
 test("the Mac is read while a request is judged, and the Brain starts from that one look", async () => {
+  using timers = stoppedClock();
   const c = await call();
   const verdict = Promise.withResolvers<TurnIntent>();
   c.state.intent = verdict.promise;
   answerAtOnce(c);
   c.hear("Tidy up the private drawing.");
-  await until(() => c.mac.pictures.length === 1, "the early look");
-  await Bun.sleep(20);
+  await timers.until(() => c.mac.pictures.length === 1, "the early look");
+  await timers.pass(20);
   // Nobody has decided what she wants yet, so nothing has been asked, saved or logged.
   expect(c.prompts).toEqual([]);
   expect(c.events().filter(({ taskId }) => taskId)).toEqual([]);
 
   verdict.resolve("desktop");
-  await until(() => c.outcomes().length > 0, "the answer");
+  await timers.until(() => c.outcomes().length > 0, "the answer");
   expect(c.prompts).toHaveLength(1);
   expect(c.prompts[0]).toContain("private-window");
   expect(c.mac.captures).toBe(1);

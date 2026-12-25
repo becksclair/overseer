@@ -1,10 +1,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createDesktopPhoneCallLiveApi,
   startPhoneCallLivePolling,
 } from "./desktop-phone-call-live.ts";
+
+ownClock();
 
 describe("createDesktopPhoneCallLiveApi", () => {
   it("unwraps active call snapshots and falls back to idle when unavailable", async () => {

@@ -34,7 +34,7 @@ beforeAll(async () => {
   ]);
   if (!made.success) throw new Error("openssl could not make the fixture certificate");
   helper = process.env.OVERSEER_TEST_HELPER ?? (await buildBundledDaemon(join(root, "Contents")));
-}, 60_000);
+});
 afterAll(() => rm(root, { recursive: true, force: true }));
 
 function serve(fetch: (request: Request) => Promise<Response>) {
@@ -86,7 +86,7 @@ test("a compiled helper refreshes twice, spending the refresh token it saved", a
   });
   expect(endpoint.spent).toEqual(["fixture-refresh", "refresh-1"]);
   expect((await stat(credentials)).mode & 0o777).toBe(0o600);
-}, 60_000);
+});
 
 test("a rejected refresh fails the check before any model request", async () => {
   using endpoint = serve(async () => Response.json({ error: "invalid_grant" }, { status: 400 }));
@@ -94,7 +94,7 @@ test("a rejected refresh fails the check before any model request", async () => 
   await expect(verifyOAuth(helper, directory, endpoint.rehearsal)).rejects.toThrow(
     "before a model request: TaskFailed",
   );
-}, 60_000);
+});
 
 test("only a credential of the profile's own is used", async () => {
   const unmarked = await profile("unmarked", false);

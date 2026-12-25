@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createAndroidCommand,
   AndroidCommandReceipts,
@@ -9,6 +10,8 @@ import {
   writeSessionCursor,
 } from "./control.ts";
 import { MemoryStorage } from "@overseer/test-support";
+
+ownClock();
 
 describe("Android control", () => {
   test("builds a fenced Android command without credentials", () => {

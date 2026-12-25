@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { btwAskResponseSchema } from "@overseer/protocol";
 import type { BtwEndpoint } from "./btw-routes.ts";
 import { createControlService } from "./service.ts";
@@ -235,7 +236,7 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
       requestId: "req-slow",
       question: "slow?",
     });
-    while (asks.length < 3) await Bun.sleep(5);
+    await until(() => asks.length >= 3, "the third question");
     socket.send(
       JSON.stringify({
         type: "btw.cancel",
@@ -251,7 +252,7 @@ describe("Control WebSocket btw.ask / btw.cancel", () => {
       reason: "Side question was cancelled.",
       cancelled: true,
     });
-    while (cancels.length === 0) await Bun.sleep(5);
+    await until(() => cancels.length, "the cancellation");
     expect(cancels).toEqual([{ sessionId: "sess-btw-ws", requestId: "req-slow" }]);
 
     const unavailableService = createControlService({

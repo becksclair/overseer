@@ -3,7 +3,8 @@
  * worker coordinator and plugin pool, with scripted models and a made-up messaging plugin.
  */
 import { expect, test } from "bun:test";
-import { until, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { until } from "@overseer/test-support";
+import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
 import { type Call, send, startTypedWork } from "./typed-work-fixture.ts";
@@ -39,7 +40,7 @@ test("an attached file goes where the owner says, unread, once they approve the 
     expect(text).not.toContain("PELICAN-7731");
     expect(text).not.toContain(Buffer.from(HOSTILE).toString("base64").slice(0, 24));
   }
-}, 20_000);
+});
 
 test("instructions inside an attached file can start nothing, even if the model obeys them", async () => {
   const uploads = await startTypedWork();
@@ -69,7 +70,7 @@ test("instructions inside an attached file can start nothing, even if the model 
   expect(next?.tools).not.toContain("open_attachments");
   expect(next?.text).toContain(`overseer-file:${id}`);
   expect(next?.text).not.toContain("PELICAN-7731");
-}, 20_000);
+});
 
 test("a reference works only for a file the owner sent in this conversation", async () => {
   const uploads = await startTypedWork();
@@ -99,7 +100,7 @@ test("a reference works only for a file the owner sent in this conversation", as
   owner.approve(await owner.card());
   await turn;
   expect(uploads.received).toEqual([Buffer.from("Not sent yet").toString("base64")]);
-}, 20_000);
+});
 
 test("a picture she shows reaches the conversation, and she learns whether it is on screen", async () => {
   const uploads = await startTypedWork();
@@ -132,7 +133,7 @@ test("a picture she shows reaches the conversation, and she learns whether it is
   const refused = await owner.say("text", "Show me the letter", [letter], [show(letter)]);
   expect(refused.at(-1)?.text).toContain("is not a picture, video or sound");
   expect(displays()).toHaveLength(1);
-}, 20_000);
+});
 
 /** She is at work on another request of the owner, until `finish` runs. */
 async function busyOwner(sessionId = "busy") {
@@ -171,7 +172,7 @@ test("files in a message sent while she is busy go out when its turn comes", asy
   expect(turn?.text).toContain("Send both to Ana");
   expect(turn?.text).not.toContain("Thanks");
   expect(uploads.stored() + JSON.stringify(uploads.requests)).not.toContain("PELICAN-7731");
-}, 20_000);
+});
 
 test("a file read in a waiting message can start nothing on its turn", async () => {
   const { uploads, owner, finish } = await busyOwner();
@@ -189,7 +190,7 @@ test("a file read in a waiting message can start nothing on its turn", async () 
   }
   expect(uploads.workers).toEqual([]);
   expect(uploads.received).toEqual([]);
-}, 20_000);
+});
 
 test("a cancelled waiting message is never run, and the next one still is", async () => {
   const { uploads, owner, finish } = await busyOwner();
@@ -205,7 +206,7 @@ test("a cancelled waiting message is never run, and the next one still is", asyn
   expect(uploads.state("first")).toBe("completed");
   expect(JSON.stringify(uploads.requests)).not.toContain("Send this to Ana");
   expect(uploads.workers).toEqual([]);
-}, 20_000);
+});
 
 test("a waiting message survives a restart and runs once its owner is back", async () => {
   const { uploads, owner } = await busyOwner();
@@ -226,7 +227,7 @@ test("a waiting message survives a restart and runs once its owner is back", asy
   back.approve(await back.card());
   await until(() => uploads.state("send") === "completed");
   expect(uploads.received).toEqual([Buffer.from("Menu").toString("base64")]);
-}, 20_000);
+});
 
 test("a conversation whose provider is down keeps its order and holds up no other", async () => {
   const { uploads, owner, finish } = await busyOwner();
@@ -260,7 +261,7 @@ test("a conversation whose provider is down keeps its order and holds up no othe
     [true, false],
     [true, true],
   ]);
-}, 20_000);
+});
 
 test("a waiting message never runs in a phone call, and holds up no other", async () => {
   const { uploads, owner, finish } = await busyOwner();
@@ -276,7 +277,7 @@ test("a waiting message never runs in a phone call, and holds up no other", asyn
 
   expect((await hangUp()).ok).toBe(true);
   await until(() => uploads.state("send") === "completed");
-}, 20_000);
+});
 
 test("an app that reconnects learns what still waits in its conversation", async () => {
   const { uploads, owner, finish } = await busyOwner();
@@ -301,7 +302,7 @@ test("an app that reconnects learns what still waits in its conversation", async
 
   finish();
   await until(() => uploads.state("thanks") === "completed");
-}, 20_000);
+});
 
 test("audio and video are passed on unread, and never opened", async () => {
   const uploads = await startTypedWork();
@@ -323,7 +324,7 @@ test("audio and video are passed on unread, and never opened", async () => {
   expect(opened?.text).toContain("You cannot hear audio or watch video");
   expect(opened?.tools).toContain("spawn_agent");
   expect(uploads.received).toEqual([clip.toString("base64")]);
-}, 20_000);
+});
 
 test.skipIf(!sharp)(
   "a phone photo goes out ready to send, and as it is only if asked",
@@ -355,50 +356,45 @@ test.skipIf(!sharp)(
     await again;
     expect(uploads.received[1]).toBe(photo.toString("base64"));
   },
-  30_000,
 );
 
-test.skipIf(!sharp || !decodesHeic)(
-  "a HEIC photo can go out as a photo or as it is",
-  async () => {
-    const uploads = await startTypedWork();
-    const owner = await uploads.owner("heic");
-    const response = await owner.post("IMG_2.HEIC", new Uint8Array(HEIC_PHOTO));
-    const { attachment } = (await response.json()) as { attachment: { id: string } };
-    // The apps get a picture that they can show.
-    expect(attachment).toMatchObject({ filename: "IMG_2.HEIC.jpg", mime: "image/jpeg" });
-    const ref = `overseer-file:${attachment.id}`;
+test.skipIf(!sharp || !decodesHeic)("a HEIC photo can go out as a photo or as it is", async () => {
+  const uploads = await startTypedWork();
+  const owner = await uploads.owner("heic");
+  const response = await owner.post("IMG_2.HEIC", new Uint8Array(HEIC_PHOTO));
+  const { attachment } = (await response.json()) as { attachment: { id: string } };
+  // The apps get a picture that they can show.
+  expect(attachment).toMatchObject({ filename: "IMG_2.HEIC.jpg", mime: "image/jpeg" });
+  const ref = `overseer-file:${attachment.id}`;
 
-    const turn = owner.say("heic", "Send this", [attachment.id], [send("Ana", ref)]);
-    const card = await owner.card();
-    owner.approve(card);
-    await turn;
-    expect(uploads.workers[0]?.prompt).toContain(`${ref} is "IMG_2.HEIC" (image/heic`);
-    // She writes the worker's job, so she has to know the photo by the same name and type.
-    const { text } = uploads.requests[0]!;
-    expect(text).toContain("image/heic");
-    expect(text).toContain(String(HEIC_PHOTO.length));
-    expect(text).not.toContain("IMG_2.HEIC.jpg");
-    const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
-    owner.approve(await owner.card(card));
-    await again;
+  const turn = owner.say("heic", "Send this", [attachment.id], [send("Ana", ref)]);
+  const card = await owner.card();
+  owner.approve(card);
+  await turn;
+  expect(uploads.workers[0]?.prompt).toContain(`${ref} is "IMG_2.HEIC" (image/heic`);
+  // She writes the worker's job, so she has to know the photo by the same name and type.
+  const { text } = uploads.requests[0]!;
+  expect(text).toContain("image/heic");
+  expect(text).toContain(String(HEIC_PHOTO.length));
+  expect(text).not.toContain("IMG_2.HEIC.jpg");
+  const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
+  owner.approve(await owner.card(card));
+  await again;
 
-    const [photo, original] = uploads.received;
-    expect(await lookOf(Buffer.from(photo!, "base64"))).toMatchObject({
-      format: "jpeg",
-      width: 64,
-      height: 96,
-      exif: undefined,
-      redOnTop: true,
-    });
-    expect(original).toBe(HEIC_PHOTO.toString("base64"));
-  },
-  30_000,
-);
+  const [photo, original] = uploads.received;
+  expect(await lookOf(Buffer.from(photo!, "base64"))).toMatchObject({
+    format: "jpeg",
+    width: 64,
+    height: 96,
+    exif: undefined,
+    redOnTop: true,
+  });
+  expect(original).toBe(HEIC_PHOTO.toString("base64"));
+});
 
 test("the app can tell a file she cannot take from an upload that went wrong", async () => {
   const uploads = await startTypedWork();
   const owner = await uploads.owner("types");
   expect((await owner.post("tool.bin", new Uint8Array([0, 1, 2, 3]))).status).toBe(415);
   expect((await owner.post("empty.txt", "")).status).toBe(400);
-}, 20_000);
+});

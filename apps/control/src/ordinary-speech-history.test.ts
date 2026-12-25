@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { OpenAiLiveGateway, type LiveGatewayOptions } from "@overseer/provider-openai";
-import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
@@ -103,6 +103,7 @@ async function conversation({
 }
 
 test("a new call remembers ordinary speech from one that could see the screen, never half an exchange", async () => {
+  using timers = stoppedClock();
   const lastWords = Promise.withResolvers<void>();
   const { call, say, kept, created, close } = await conversation({
     judgeScreen: async ({ dialogue }) => {
@@ -112,22 +113,22 @@ test("a new call remembers ordinary speech from one that could see the screen, n
     },
   });
   try {
-    expect((await call("POST")).ok).toBe(true);
+    expect((await timers.through(call("POST"))).ok).toBe(true);
     say("input", "My sister lands on Friday.", 100);
     say("output", "I bet you've missed her.", 200);
-    await until(() => kept().length === 2);
+    await timers.until(() => kept().length === 2);
     say("input", "What does COBALT mean there?", 500);
     say("output", "Which COBALT?", 600);
-    await Bun.sleep(80);
+    await timers.pass(80);
     say("input", "And tell her that", 900);
-    await call("DELETE");
+    await timers.through(call("DELETE"));
 
     // The next call starts while those last words are still being judged.
     const next = call("POST");
-    await Bun.sleep(30);
+    await timers.pass(30);
     expect(created).toHaveLength(1);
     lastWords.resolve();
-    expect((await next).ok).toBe(true);
+    expect((await timers.through(next)).ok).toBe(true);
     const remembered = [
       "My sister lands on Friday.",
       "I bet you've missed her.",
@@ -149,19 +150,20 @@ test("a new call remembers ordinary speech from one that could see the screen, n
 test.each(["screen", "ordinary"] as const)(
   "the next call hears the last words of a camera call only if they were ordinary (%s)",
   async (verdict) => {
+    using timers = stoppedClock();
     const camera = { on: false };
     const { call, say, kept, created, close } = await conversation({
       judgeScreen: async () => verdict,
       camera,
     });
     try {
-      expect((await call("POST")).ok).toBe(true);
+      expect((await timers.through(call("POST"))).ok).toBe(true);
       camera.on = true;
       say("input", "What does COBALT mean there?", 100);
       say("output", "COBALT is the blue one.", 200);
-      expect((await call("DELETE")).ok).toBe(true);
+      expect((await timers.through(call("DELETE"))).ok).toBe(true);
       expect(camera.on).toBe(false);
-      expect((await call("POST")).ok).toBe(true);
+      expect((await timers.through(call("POST"))).ok).toBe(true);
       const ordinary = verdict === "ordinary";
       expect(kept()).toEqual(
         ordinary ? ["What does COBALT mean there?", "COBALT is the blue one."] : [],

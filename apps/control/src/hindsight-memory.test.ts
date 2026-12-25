@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import type {
   OperatorContract,
   OperatorEvent,
@@ -172,7 +174,7 @@ function memoryFixture(
         stdin: Buffer.from(JSON.stringify(input)),
         stdout: "pipe",
         stderr: "pipe",
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(GIVE_UP_MS),
       });
       const [stdout, stderr, status] = await Promise.all([
         new Response(child.stdout).text(),
@@ -232,7 +234,7 @@ test("the daemon command retains and recalls isolated memory without T3", async 
   expect(fixture.calls).toEqual([expectedRetain, expectedRetain, expectedRecall, expectedRecall]);
   expect(fixture.initialized).toBe(4);
   expect(fixture.closed).toBe(3);
-}, 15_000);
+});
 
 test("a lost retain reply stays unconfirmed without retry or private error text", async () => {
   using fixture = memoryFixture({ loseWrite: true });
@@ -413,7 +415,7 @@ test("a restart after remote acceptance preserves uncertainty and advances acros
     env: { ...firstBank.memoryEnv, OVERSEER_DATABASE: path },
     stdout: "ignore",
     stderr: "pipe",
-    signal: AbortSignal.timeout(5_000),
+    signal: AbortSignal.timeout(GIVE_UP_MS),
   });
   try {
     await Promise.race([
@@ -1277,6 +1279,7 @@ test("startup capture performs only opted-in work and preserves the old bank's r
 });
 
 test("startup retries opted-in backlog after an unavailable handshake without reserving it early", async () => {
+  using timers = stoppedClock();
   let accepting = false;
   let handshakes = 0;
   const restartedUnavailable = Promise.withResolvers<void>();
@@ -1325,7 +1328,7 @@ test("startup retries opted-in backlog after an unavailable handshake without re
     expect(receipts.cursor(scope)).toBe(0);
     expect(fixture.calls).toEqual([]);
     accepting = true;
-    await feed.drained;
+    await timers.through(feed.drained);
     expect(handshakes).toBe(3);
     expect(receipts.cursor(scope)).toBe(2);
     expect([...fixture.documents.values()]).toEqual([

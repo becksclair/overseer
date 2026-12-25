@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { growth } from "@overseer/test-support";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import {
   PEEK_CONTEXT_TOOL_NAME,
@@ -14,7 +15,6 @@ import {
   type PeekContextUntrustedResult,
 } from "./context-pointer-peek.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
-import { fastestOf } from "./fastest-of.ts";
 import { scheduleLearning } from "./learning-executor-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { BASE_NOW_MS, hasLoneSurrogate, isoOffset } from "./context-pointer-fixture.ts";
@@ -106,7 +106,7 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
 });
 
 describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
-  test("scores utterances locally in <5ms, re-warms last_touched_at, and preserves owner capture", async () => {
+  test("scores utterances locally, re-warms last_touched_at, and preserves owner capture", async () => {
     const db = new Database(":memory:");
     const store = new ContextPointerStore(db);
 
@@ -158,7 +158,7 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
 
     // The clock moves on between runs, so every one re-warms the pointer again.
     let later = BASE_NOW_MS;
-    expect(await fastestOf(() => peek((later += 1_000)))).toBeLessThan(50);
+    for (let run = 0; run < 20; run++) peek((later += 1_000));
     expect(Date.parse(store.getPointer(k8s.pointerId)!.lastTouchedAt)).toBe(later);
 
     db.close();
@@ -234,6 +234,31 @@ describe("Speed 1: fastPeekPointers (silent local SQLite peek)", () => {
   });
 });
 
+const addFaded = (to: ContextPointerStore) =>
+  to.upsertPointer({
+    parentSessionId: "sess-fast-600",
+    kind: "episode",
+    refId: "ep-fast-oldest",
+    title: "Zermatt Matterhorn chalet booking",
+    summary: "Confirmed Matterhorn ski chalet deposit in Zermatt.",
+    topics: ["zermatt", "matterhorn", "chalet"],
+    state: "completed",
+    now: isoOffset(-40 * DAY_MS),
+  });
+const addFillers = (to: ContextPointerStore, count: number) => {
+  for (let i = 0; i < count; i += 1) {
+    to.upsertPointer({
+      parentSessionId: "sess-fast-600",
+      kind: "episode",
+      refId: `ep-fast-filler-${i}`,
+      title: `Quick status check #${i}`,
+      summary: `Routine update number ${i}.`,
+      topics: ["status", `item${i}`],
+      state: "completed",
+      now: isoOffset((-650 + i) * 60_000),
+    });
+  }
+};
 describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointers)", () => {
   test("resolves all 6 kinds, reads subagents across threadGeneration boundaries, and re-warms on peek", async () => {
     const ledger = new Ledger(":memory:");
@@ -1558,20 +1583,11 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
     }
   });
 
-  test("fastPeekPointers recovers old Faded pointer #1 out of 600+ in <20ms, boosts indirect recentTurns + parentPointerId queries, and survives hostile punctuation", async () => {
+  test("fastPeekPointers recovers old Faded pointer #1 out of 600+ quickly, boosts indirect recentTurns + parentPointerId queries, and survives hostile punctuation", async () => {
     const db = new Database(":memory:");
     const store = new ContextPointerStore(db);
 
-    const oldestFaded = store.upsertPointer({
-      parentSessionId: "sess-fast-600",
-      kind: "episode",
-      refId: "ep-fast-oldest",
-      title: "Zermatt Matterhorn chalet booking",
-      summary: "Confirmed Matterhorn ski chalet deposit in Zermatt.",
-      topics: ["zermatt", "matterhorn", "chalet"],
-      state: "completed",
-      now: isoOffset(-40 * DAY_MS),
-    });
+    const oldestFaded = addFaded(store);
 
     const vesperParent = store.upsertPointer({
       parentSessionId: "sess-fast-600",
@@ -1596,20 +1612,9 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       now: isoOffset(-20 * HOUR_MS),
     });
 
-    for (let i = 0; i < 600; i += 1) {
-      store.upsertPointer({
-        parentSessionId: "sess-fast-600",
-        kind: "episode",
-        refId: `ep-fast-filler-${i}`,
-        title: `Quick status check #${i}`,
-        summary: `Routine update number ${i}.`,
-        topics: ["status", `item${i}`],
-        state: "completed",
-        now: isoOffset((-650 + i) * 60_000),
-      });
-    }
+    addFillers(store, 600);
 
-    // 1. Old Faded pointer #1 out of 603 recovered by fastPeekPointers on strong keyword match in <20ms!
+    // 1. Old Faded pointer #1 out of 603 recovered by fastPeekPointers on strong keyword match!
     const strongKeyword = fastPeekPointers({
       store,
       parentSessionId: "sess-fast-600",
@@ -1644,21 +1649,30 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       }),
     ).not.toThrow();
 
-    // 4. Timed last because a hit re-warms its pointer. Each run looks from 40 days further on,
-    // so the pointer has faded again.
+    // 4. It stays quick with more pointers. A hit re-warms its pointer, so each run looks from 40
+    // days further on, where the pointer has faded again.
+    const stores = new Map(
+      [150, 600].map((count) => {
+        const filled = new ContextPointerStore(new Database(":memory:"));
+        const faded = addFaded(filled);
+        addFillers(filled, count);
+        return [count, { filled, faded }];
+      }),
+    );
     let daysAhead = 0;
-    const fastest = await fastestOf(() => {
+    const peek = (count: number) => {
+      const { filled, faded } = stores.get(count)!;
       daysAhead += 40;
       const again = fastPeekPointers({
-        store,
+        store: filled,
         parentSessionId: "sess-fast-600",
         utterance: "Check our Zermatt Matterhorn chalet booking details",
         nowMs: BASE_NOW_MS + daysAhead * DAY_MS,
       });
-      expect(again.hits[0]?.pointer.pointerId).toBe(oldestFaded.pointerId);
+      expect(again.hits[0]?.pointer.pointerId).toBe(faded.pointerId);
       expect(again.hits[0]?.previousTier).toBe("faded");
-    });
-    expect(fastest).toBeLessThan(20);
+    };
+    expect(await growth(peek, 150)).toBeLessThan(8);
 
     db.close();
   });

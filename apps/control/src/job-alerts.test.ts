@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
@@ -16,7 +18,6 @@ import {
   operatorReply,
   runtimeDatabasePath,
   taskCommand,
-  until,
   voiceTask,
 } from "./runtime-fixture.ts";
 
@@ -136,10 +137,12 @@ describe("a delegated job", () => {
   });
 
   test("stays quiet if it was open in front of them, but not if an app only received it", async () => {
+    using timers = stoppedClock();
     const shown = await delegated();
     await shown.hangUp();
     await shown.finish();
     shown.ack(true);
+    await timers.pass(60, shown.inbox.socket);
     await shown.settled();
     expect(jobs(shown.runtime.ledger)).toEqual([]);
 
@@ -147,6 +150,7 @@ describe("a delegated job", () => {
     await received.hangUp();
     await received.finish();
     received.ack();
+    await timers.pass(60, received.inbox.socket);
     await received.settled();
     expect(jobs(received.runtime.ledger)).toHaveLength(1);
     // Opening the conversation later settles the alert.

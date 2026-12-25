@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { verifyOnePasswordWasmCore } from "../apps/control/src/onepassword-sdk-loader.ts";
 import { startBrainRecall } from "./smoke-brain-recall.ts";
-import { freePort } from "../packages/test-support/src/index.ts";
+import { freePort, GIVE_UP_MS } from "../packages/test-support/src/index.ts";
 
 const EXPECTED_HEALTH = {
   ok: true,
@@ -108,10 +108,10 @@ export function loopbackJson(url: string, timeoutMs: number): Promise<unknown> {
 }
 
 export async function operatorHealth(port: number, daemon: Bun.Subprocess) {
-  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(50)) {
+  for (const deadline = Date.now() + GIVE_UP_MS; ; await Bun.sleep(50)) {
     if (daemon.exitCode !== null) throw new Error(`overseerd exited with ${daemon.exitCode}`);
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error("/health did not report the operator in 30 s");
+    if (remaining <= 0) throw new Error("/health did not report the operator");
     // The deadline also bounds reading the body, so a stalled reply ends at the deadline.
     const body = (await within(
       remaining,
@@ -131,7 +131,7 @@ export async function openVoiceSession(
   token: string,
   bootstrap: { type: "start" | "resume"; sessionId: string },
   brain?: Pick<Awaited<ReturnType<typeof startBrainRecall>>, "recall">,
-  timeoutMs = 8_000,
+  timeoutMs = GIVE_UP_MS,
 ): Promise<number> {
   const BunWebSocket = WebSocket as unknown as new (
     url: string,
@@ -164,7 +164,7 @@ export async function openVoiceSession(
         reject(new Error(`the control socket closed with ${event.code}`)),
       );
     });
-    const epoch = await within(5_000, `session ${bootstrap.type}`, ready);
+    const epoch = await within(GIVE_UP_MS, `session ${bootstrap.type}`, ready);
     if (brain)
       await within(
         timeoutMs,
@@ -178,14 +178,16 @@ export async function openVoiceSession(
 }
 
 /** The token file is renamed into place whole, so it can be read as soon as it exists. */
-export async function publishedToken(path: string): Promise<string> {
-  for (const deadline = Date.now() + 5_000; ; await Bun.sleep(50)) {
+export async function publishedToken(path: string, daemon?: Bun.Subprocess): Promise<string> {
+  for (const deadline = Date.now() + GIVE_UP_MS; ; await Bun.sleep(50)) {
     try {
       return (await readFile(path, "utf8")).trim();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      if (Date.now() > deadline)
-        throw new Error("the control token was not published within 5000 ms", { cause: error });
+      const missing = "the control token was not published";
+      if (daemon && daemon.exitCode !== null)
+        throw new Error(`${missing}: overseerd exited with ${daemon.exitCode}`, { cause: error });
+      if (Date.now() > deadline) throw new Error(missing, { cause: error });
     }
   }
 }
@@ -227,7 +229,7 @@ async function checkOnePasswordWasm(mode: string, command: string[]): Promise<vo
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await within(
-      15_000,
+      GIVE_UP_MS,
       `${mode} 1Password WASM check`,
       Promise.all([
         new Response(child.stdout).text(),
@@ -306,14 +308,14 @@ async function startAndResume(mode: string, command: string[], checkBrain: boole
     if (!Bun.deepEquals(health, EXPECTED_HEALTH))
       throw new Error(`/health returned ${JSON.stringify(health)}`);
     // The daemon publishes its control token under HOME after it starts serving /health.
-    const token = await publishedToken(join(home, ".overseer", `control-token-${port}`));
+    const token = await publishedToken(join(home, ".overseer", `control-token-${port}`), daemon);
     const sessionId = crypto.randomUUID();
     const started = await openVoiceSession(port, token, { type: "start", sessionId });
     const resumed = await openVoiceSession(port, token, { type: "resume", sessionId }, brain);
     if (resumed !== started + 1)
       throw new Error(`resume returned epoch ${resumed} after start's ${started}`);
     daemon.kill("SIGTERM");
-    const exitCode = await within(10_000, "SIGTERM", daemon.exited);
+    const exitCode = await within(GIVE_UP_MS, "SIGTERM", daemon.exited);
     if (exitCode !== 0) throw new Error(`overseerd exited with ${exitCode} after SIGTERM`);
     if (trap.attempts > 0) throw new Error(`${trap.attempts} outbound connections were attempted`);
     brain?.verify();

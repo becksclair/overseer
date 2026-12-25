@@ -4,6 +4,8 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorContract,
@@ -41,7 +43,6 @@ import {
   DeferredAbortOperator,
   DeferredPromptOperator,
   HeldSendOperator,
-  until,
   Inbox,
   FakeOpenAiRealtime,
   taskCommand,
@@ -1839,6 +1840,7 @@ describe("sending work back to the operator", () => {
   });
 
   test("an addition made while a reply is judged ends the task with its own reply", async () => {
+    using timers = stoppedClock();
     const operator = new FakeOperator();
     let release!: (verdict: "complete" | "partial") => void;
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
@@ -1856,7 +1858,7 @@ describe("sending work back to the operator", () => {
       });
       const judgedFirst = release;
       judgedFirst("complete");
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await timers.pass(20);
       expect(openAiRealtime.outputs.map((sent) => (sent.output as any).status)).toEqual([
         "steered",
       ]);
@@ -2479,12 +2481,13 @@ describe("sending work back to the operator", () => {
   });
 
   test("a part the call could not take is not counted as spoken", async () => {
+    using timers = stoppedClock();
     const operator = new FakeOperator();
     const { openAiRealtime, close } = await voiceTask(operator, { partialReplyDelayMs: 30 });
     try {
       openAiRealtime.connected = false;
       operatorReply(operator, "quick", "You're on main.");
-      await new Promise((resolve) => setTimeout(resolve, 80));
+      await timers.pass(80);
       openAiRealtime.reconnect();
       operatorReply(operator, "slow", "And all 512 tests pass.");
       operatorFinish(operator, "run-1:completed");
@@ -2954,6 +2957,7 @@ describe("sending work back to the operator", () => {
   });
 
   test("dispatching a newer background prep after a timeout clears stale pending work so obsolete requests cannot run afterwards", async () => {
+    using timers = stoppedClock();
     const operator = new FakeOperator();
     const manager = managerFor(operator);
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
@@ -2989,6 +2993,7 @@ describe("sending work back to the operator", () => {
 
       // Park B while A is active, then let A time out and hold its abort drain in flight.
       await prepare("prep-b", "Her: Topic B.");
+      await timers.pass(40);
       await abortReached.promise;
 
       // Newer C arrives after A timed out while A is still draining: C must clear obsolete B.
@@ -3003,7 +3008,7 @@ describe("sending work back to the operator", () => {
       operatorFinish(background, "c-done");
       await until(() => openAiRealtime.backgrounds.length === 1);
       expect(openAiRealtime.backgrounds[0]!.brief).toBe("Facts for C");
-      await Bun.sleep(40);
+      await timers.pass(40);
       expect(prompts()).toHaveLength(2);
       expect(openAiRealtime.backgrounds).toHaveLength(1);
     } finally {
@@ -3920,14 +3925,19 @@ describe("operator unavailable", () => {
       const { inbox, session } = await resumeRecovered(runtime.port);
       // Recovery is still subscribing when the runtime closes.
       const subscribe = operator.events.bind(operator);
+      const subscribing = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       operator.events = async (signal, options) => {
-        await Bun.sleep(100);
+        subscribing.resolve();
+        await release.promise;
         return subscribe(signal, options);
       };
       inbox.socket.send(JSON.stringify(cancelTask(session.connectionEpoch)));
-      await Bun.sleep(30);
+      await subscribing.promise;
       inbox.socket.close();
-      await runtime.close();
+      const closed = runtime.close();
+      release.resolve();
+      await closed;
       await Bun.sleep(200);
       expect(operator.actions).toEqual([]);
       expect(operator.resumes).toEqual([true]);

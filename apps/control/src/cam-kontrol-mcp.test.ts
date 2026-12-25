@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { preferLocalCamKontrol } from "./cam-kontrol-mcp.ts";
 import { createMcpEventsFetch } from "./portable-mcp-events.ts";
 
@@ -83,7 +84,7 @@ unixTest("the MCP SDK sends an authenticated camera call to the private socket",
         requestInit: { headers: { authorization: "Bearer dummy" } },
         fetch: createMcpEventsFetch({
           baseFetch: preferLocalCamKontrol(id, target, remote, home),
-          timeoutMs: 2000,
+          timeoutMs: GIVE_UP_MS,
           onEventsCapability: () => {},
         }),
       });

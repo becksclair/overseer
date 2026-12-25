@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
+import { until } from "@overseer/test-support";
 import { T3McpClient, T3OperatorManager } from "./index.ts";
 import { type OperatorTarget } from "@overseer/operator-contract";
 
@@ -451,11 +452,11 @@ describe("T3OperatorManager", () => {
     const t3 = setup();
     t3.startRun("run-1");
     t3.manager().settleWhenIdle(target);
-    await Bun.sleep(30);
+    // It has looked, and looked again, at a thread that works.
+    await until(() => t3.calls.filter(({ tool }) => tool === "t3_thread_read").length > 1);
     expect(t3.thread.settled).toBe(false);
     t3.finishRun();
-    await Bun.sleep(30);
-    expect(t3.thread.settled).toBe(true);
+    await until(() => t3.thread.settled);
   });
 
   test("changes only the chosen model and effort on the bound T3 thread", async () => {
