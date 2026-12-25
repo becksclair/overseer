@@ -154,6 +154,30 @@ describe("a call that starts", () => {
     expect(count(told().first, "Owner: The dentist moved to Friday")).toBe(1);
   });
 
+  test("tells nobody else what it repeats of a task that is kept out while it is up", async () => {
+    const { work, ledger, onMac, onPhone, runtime } = await devices();
+    let mac = await onMac();
+    const phone = await onPhone();
+    await mac.say("m1", "The key is under the blue pot", [], []);
+    await openCall(runtime, PHONE, phone.socket.epoch);
+    excludeTask(ledger, MAC, "task-m1");
+    await runtime.recordVoiceTurn({
+      voiceSessionId: PHONE,
+      providerSessionId: `rtc_${PHONE}`,
+      role: "assistant",
+      text: "Your spare opener is below the azure planter.",
+      sources: [],
+      startMs: 1_000,
+    });
+    const garden = await work.owner("garden");
+    const [third] = await garden.say("g1", "Any news?", [], []);
+    expect(third!.text).not.toContain("azure planter");
+    await work.restart();
+    mac = await onMac();
+    const [later] = await mac.say("m2", "Where is the opener?", [], []);
+    expect(later!.text).not.toContain("azure planter");
+  });
+
   test("reads it again as it is offered, and loses what was cleared meanwhile", async () => {
     const { ledger, onMac, onPhone, told, runtime } = await devices();
     const [mac, phone] = [await onMac(), await onPhone()];

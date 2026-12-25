@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { chmod, stat, writeFile, rm } from "node:fs/promises";
+import { chmod, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -231,18 +231,22 @@ const eligiblePrompt = (commandId: string, more: object = {}) =>
     ingestionPolicy: "eligible",
     ...more,
   }) as const;
-const opened = async () => {
+const opened = async (options: Partial<BrainOperatorOptions> = {}) => {
   const fixture = startCodexSseFixture();
   const transcripts = memoryTranscripts(fixture);
-  const { operator, manager } = await setup({ fixture, transcripts: transcripts.store });
+  const { operator, manager, credentialsFile } = await setup({
+    fixture,
+    transcripts: transcripts.store,
+    ...options,
+  });
   const reopen = async () => {
     const records = structuredClone(transcripts.threads.get(operator.target.threadId)!);
     await manager.close();
     transcripts.threads.set(operator.target.threadId, records);
-    const again = await setup({ fixture, transcripts: transcripts.store });
+    const again = await setup({ fixture, transcripts: transcripts.store, ...options });
     return again.manager.bind(operator.target);
   };
-  return { fixture, transcripts, operator, reopen };
+  return { fixture, transcripts, operator, reopen, credentialsFile };
 };
 /** Sends a request and waits for its end. Returns the marks that the host was given. */
 const askHost = async (operator: OperatorContract, commandId: string, notes: string[]) => {
@@ -795,6 +799,69 @@ describe("brain operator", () => {
         expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c4", "candle"]);
       },
     );
+
+    test("is told again if a request that waited could not start", async () => {
+      const { fixture, operator, reopen, credentialsFile } = await opened();
+      const notes = ["anchor"];
+      const events = await subscribe(operator);
+      fixture.pause();
+      const started = fixture.nextRequest();
+      await operator.dispatch(eligiblePrompt("c1"), growingHost(notes));
+      await started;
+      notes.push("beacon");
+      await operator.dispatch(eligiblePrompt("c2"), growingHost(notes));
+      const credentials = await readFile(credentialsFile, "utf8");
+      await writeFile(credentialsFile, "{}");
+      fixture.resume();
+      await untilTerminal(events);
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+      await writeFile(credentialsFile, credentials);
+
+      expect(await askHost(operator, "c3", notes)).toEqual([{ to: 1 }]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c3", "beacon"]);
+      notes.push("candle");
+      expect(await askHost(await reopen(), "c4", notes)).toEqual([{ to: 1 }, { to: 2 }]);
+    });
+
+    test("can be found again once a summary covers it, however often and after a restart", async () => {
+      const { fixture, transcripts, operator, reopen } = await opened({
+        compaction: { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 },
+        describeTold: (told) =>
+          `Told up to ${told.map((mark) => (mark as { to: number }).to).join(" and ")}.`,
+      });
+      fixture.answer((text) =>
+        text.includes("Conversation turns to summarize:") ? "They talked." : undefined,
+      );
+      const count = () =>
+        transcripts.threads
+          .get(operator.target.threadId)!
+          .filter(({ kind }) => kind === "compaction").length;
+      const fill = async (on: OperatorContract, id: string) => {
+        const before = count();
+        for (let index = 0; count() === before && index < 10; index += 1)
+          await runPrompt(on, `${id}-${index}`, "Filler words ".repeat(60));
+        expect(count()).toBeGreaterThan(before);
+      };
+      const told = () =>
+        fixture.requests
+          .at(-1)!
+          .instructions.flatMap((text) => text.match(/Told up to [^.]*/) ?? []);
+
+      const notes = [`${"The poem goes on. ".repeat(130)}and ends with a heron`];
+      await askHost(operator, "c1", notes);
+      await fill(operator, "first");
+      expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("heron");
+      expect(told()).toEqual(["Told up to 1"]);
+      notes.push("lantern");
+      const restarted = await reopen();
+      expect(await askHost(restarted, "c2", notes)).toEqual([{ to: 1 }]);
+      expect(told()).toEqual(["Told up to 1"]);
+      await fill(restarted, "second");
+      // One note for all of it.
+      expect(told()).toEqual(["Told up to 1 and 2"]);
+      await runPrompt(await reopen(), "last", "Go on");
+      expect(told()).toEqual(["Told up to 1 and 2"]);
+    });
 
     test("stays with a request that the daemon died on, before or during its run", async () => {
       const { fixture, operator, reopen } = await opened();

@@ -2,11 +2,11 @@ import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
 import { growth, until } from "@overseer/test-support";
 import { readCleared } from "./call-limits.ts";
-import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
+import { forgetCallReads, recapPieces, recapSessions, recordCallReads } from "./call-reads.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords } from "./call-records.ts";
 import { Ledger } from "./ledger.ts";
-import { recordLegReads } from "./leg-reads.ts";
+import { recordLegReads, withdrawPointer } from "./leg-reads.ts";
 import { liveCalls, type LiveCallOptions } from "./live-context-test-support.ts";
 import {
   exchange,
@@ -178,6 +178,36 @@ test("a Reset between reading and telling counts, and one from before the readin
   reset(ledger, SOURCE);
   told("second", SOURCE, readAt);
   expect(limited()).toContain("second");
+});
+
+test.each<[string, (pieces: ReturnType<typeof saveCall>) => void]>([
+  [
+    "was told of it",
+    (recap) =>
+      recordCallReads(
+        ledger.database,
+        { sessionId: CALLER, providerSessionId: "first" },
+        [SOURCE],
+        undefined,
+        recapPieces(ledger.database, [recap.refId]),
+      ),
+  ],
+  [
+    "handed over work, for which the Brain had opened it",
+    (recap) => {
+      recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/1` }, [recap]);
+      delegate("first");
+    },
+  ],
+])("a recap that is taken back on its own reaches an open call that %s", (_how, hear) => {
+  connect("first", "call");
+  const [recap, other] = [saveCall(ledger, SOURCE, "kayak"), saveCall(ledger, SOURCE, "lantern")];
+  hear(recap);
+  connect("second", "call");
+  withdrawPointer(ledger.database, other.pointerId);
+  expect(limited()).toEqual([]);
+  withdrawPointer(ledger.database, recap.pointerId);
+  expect(limited()).toEqual(["first", "second"]);
 });
 
 test("the recap of a dropped connection goes, since it was written from the whole call", () => {

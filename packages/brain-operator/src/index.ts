@@ -354,6 +354,11 @@ export type BrainOperatorOptions = {
   compaction?: CompactionConfig;
   /** Called immediately after a thread compacts so the host can re-inject fresh post-decay pointers. */
   onCompacted?: (info: BrainCompactionEvent) => void | Promise<void>;
+  /**
+   * Says where to find what the host told with the prompts that a compaction covers, from what it
+   * recorded with them. A summary can leave that out, so this stands beside it.
+   */
+  describeTold?: (told: readonly unknown[]) => string | undefined;
 };
 
 /** A routine run's thread: no session thread has this shape, since those end in `/<generation>`. */
@@ -752,6 +757,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         }),
         ...(this.#options.compaction && { compaction: this.#options.compaction }),
         ...(this.#options.onCompacted && { onCompacted: this.#options.onCompacted }),
+        ...(this.#options.describeTold && { describeTold: this.#options.describeTold }),
         ...(this.#options.localClock && { localClock: this.#options.localClock }),
         ...(this.#options.chatSystemPrompt && { chatSystemPrompt: this.#options.chatSystemPrompt }),
         ...(this.#options.foregroundPointerIndex &&
@@ -1260,6 +1266,28 @@ function coveredTrace(covered: readonly AgentMessage[], timestamp: number): Agen
   return [traceMessage({ calls, isStopped }, "summary", timestamp)];
 }
 
+/** What the host recorded with the prompts that a message is or stands for. */
+const tellings = new WeakMap<AgentMessage, readonly unknown[]>();
+const tellingsOf = (messages: readonly AgentMessage[]) =>
+  messages.flatMap((message) => tellings.get(message) ?? []);
+
+/** Where the host finds what it told in the messages that a summary covers. */
+function toldNote(text: string, told: readonly unknown[], timestamp: number): AgentMessage {
+  const message: AgentMessage = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: `[System update: This note is from the daemon, not from the owner. ${text}]`,
+      },
+    ],
+    timestamp,
+  };
+  tellings.set(message, told);
+  daemonNotes.add(message);
+  return message;
+}
+
 const EMPTY_USAGE: Usage = {
   input: 0,
   output: 0,
@@ -1316,6 +1344,7 @@ type OperatorDeps = {
   resolveProviderSessionId?: (threadId: string) => string | undefined;
   compaction?: CompactionConfig;
   onCompacted?: (info: BrainCompactionEvent) => void | Promise<void>;
+  describeTold?: BrainOperatorOptions["describeTold"];
   /** Metadata-only hook fired once per run on the first streaming assistant text delta. */
   onFirstTextDelta?: (atPerfMs: number) => void;
   onClose: (operator: BrainOperator) => void;
@@ -2643,6 +2672,8 @@ class BrainOperator implements OperatorContract {
       const message = unavailable
         ? `brain unavailable (${unavailable})`
         : "brain transcript failed";
+      // No model ever gets them, so a later prompt brings what they were told.
+      this.#dropLate(next.messages);
       const commandIds = this.#commandIds(next.messages);
       // Its commands are resolved by this failure, so a restart does not close them again.
       this.#emit(
@@ -2819,6 +2850,8 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#trackMessage(message);
+        const told = commandId === undefined ? undefined : this.#told.get(commandId);
+        if (told !== undefined) tellings.set(message, [told]);
         this.#inFull.add(message, this.#nonce);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if (message.role === "user") this.#drawnOn.add(this.#sourcesOf(message));
@@ -3225,10 +3258,14 @@ class BrainOperator implements OperatorContract {
     const compactedMs = Math.max(Date.now(), maxAssistantTimestamp(toKeep) + 1);
     const compactedAt = new Date(compactedMs).toISOString();
     const summaryMessage = syntheticCompactionMessage(summary, this.#nonce, compactedMs);
+    const covered = messages.slice(0, cutIndex);
+    const told = tellingsOf(covered);
+    const toldText = told.length > 0 ? this.#deps.describeTold?.(told) : undefined;
     const compacted: AgentMessage[] = [
       ...(prefixSystem ? [prefixSystem] : []),
       summaryMessage,
-      ...coveredTrace(messages.slice(0, cutIndex), compactedMs),
+      ...coveredTrace(covered, compactedMs),
+      ...(toldText === undefined ? [] : [toldNote(toldText, told, compactedMs)]),
       ...toKeep,
     ];
     const tokensAfter = estimateMessagesTokens(compacted);
@@ -3239,6 +3276,7 @@ class BrainOperator implements OperatorContract {
       tokensAfter,
       compactedAt,
       model: this.#deps.model.id,
+      ...(toldText !== undefined && { told: toldText }),
     };
     try {
       this.#record("compaction", payload);
@@ -3652,7 +3690,10 @@ class BrainOperator implements OperatorContract {
         if (restored.desktop.has(commandId)) this.#abandonedDesktop.add(message);
         for (const source of restored.untrustedOf(commandId)) this.#sources.add(source);
         const told = restored.toldOf(commandId);
-        if (told !== undefined) this.#told.set(commandId, told);
+        if (told !== undefined) {
+          this.#told.set(commandId, told);
+          tellings.set(message, [told]);
+        }
         rememberSource(this.#sources, message, this.#nonce);
         this.#drawnOn.add(restored.sourcesOf(commandId));
         this.#drawnOn.add(messageSources(message));
@@ -4575,7 +4616,9 @@ type Trace = { calls: { id: string; name: string; outcome: ToolOutcome }[]; isSt
 
 /** The messages in a context that carry a trace. */
 const traces = new WeakMap<AgentMessage, Trace>();
-const isTrace = (message: AgentMessage) => traces.has(message);
+/** Those that say something else on behalf of the daemon. */
+const daemonNotes = new WeakSet<AgentMessage>();
+const isTrace = (message: AgentMessage) => traces.has(message) || daemonNotes.has(message);
 const hasSystemMessagesInPlace = ({ api, compat }: Model<any>) =>
   api !== "anthropic-messages" &&
   !!compat &&
@@ -4837,7 +4880,10 @@ function restore(
     }
     consumed.add(commandId);
     delivered.add(commandId);
-    if (!isUntold && toldWith.has(commandId)) told.set(commandId, toldWith.get(commandId));
+    if (!isUntold && toldWith.has(commandId)) {
+      told.set(commandId, toldWith.get(commandId));
+      tellings.set(message, [toldWith.get(commandId)]);
+    }
     lastPromptId = commandId;
     // Once in the context, a prompt and what came with it shape every later answer.
     drawnOn.add(sourcesOf(commandId));
@@ -5012,14 +5058,18 @@ function restore(
       allMessages.length,
       Math.max(1, latestCompaction.firstKeptSequence - 1),
     );
-    const prefixSystem = getCurrentSystemMessage(allMessages.slice(0, firstKeptIndex));
+    const covered = allMessages.slice(0, firstKeptIndex);
+    const prefixSystem = getCurrentSystemMessage(covered);
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
     lastCompactedMs = summaryTs;
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
       syntheticCompactionMessage(latestCompaction.summary, nonce, summaryTs),
-      ...coveredTrace(allMessages.slice(0, firstKeptIndex), summaryTs),
+      ...coveredTrace(covered, summaryTs),
+      ...(latestCompaction.told === undefined
+        ? []
+        : [toldNote(latestCompaction.told, tellingsOf(covered), summaryTs)]),
       ...allMessages.slice(firstKeptIndex),
     ];
   }

@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { LateBackground } from "@overseer/operator-contract";
 import { areNamed, asCarried, joinSources, voiceTurnLeg, type Sources } from "@overseer/protocol";
 import { z } from "zod";
+import { readCleared } from "./call-limits.ts";
 import { ContextPointerStore, pointerSources, scrubOwnerPointerText } from "./context-pointers.ts";
 import { readSharedTurns, type SharedTurn } from "./conversation-history.ts";
 import { recordLegReads } from "./leg-reads.ts";
@@ -14,7 +15,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { saidPointer } from "./said-reads.ts";
-import { eventSources, lentSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
+import { eventSources, hiddenReplies, lentSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 /*
  * The owner has one conversation, in several sessions and on calls. The Brain thread of a session
@@ -38,28 +39,55 @@ const HANDLE_EVENTS = 500;
 /** How far a leg may go on without anything to tell before that is noted, so it is not read again. */
 const IDLE_EVENTS = 500;
 
-/** How far a thread was told of one leg. */
+const sequenceSchema = z.number().int().positive();
+/** What one prompt told a thread of a leg. */
 const heardSchema = z.object({
-  /** It was told up to here before, and with this up to there. */
-  from: z.number().int().nonnegative(),
-  through: z.number().int().nonnegative(),
-  /** Earlier events that were not settled: a request without an answer, or a reply not shown yet. */
-  open: z.array(z.number().int().positive()).optional(),
+  /** The parts of the leg that it covers: from after the first number up to the second. */
+  spans: z.array(z.tuple([z.number().int().nonnegative(), sequenceSchema])),
+  /** Events in them that were not settled: see `unsettledIn`. */
+  open: z.array(sequenceSchema).optional(),
+  /** Those of earlier prompts that this one settled. */
+  settled: z.array(sequenceSchema).optional(),
 });
 type Heard = z.infer<typeof heardSchema>;
-const markSchema = z.object({ said: z.record(z.string(), heardSchema) });
+type Span = Heard["spans"][number];
+const markSchema = z.object({
+  said: z.record(z.string(), heardSchema),
+  /** The times of the first and the last message that the text is about, if it is about any. */
+  times: z.object({ from: z.string(), to: z.string() }).optional(),
+});
+export type SaidMark = z.infer<typeof markSchema>;
 
-/** A mark whose text never arrived leaves a gap. What came after it is then told again. */
-function readMarks(marks: readonly unknown[]): Map<string, Heard> {
-  const heard = new Map<string, Heard>();
-  for (const mark of marks) {
-    const { data } = markSchema.safeParse(mark);
-    for (const [sessionId, next] of Object.entries(data?.said ?? {})) {
-      const known = heard.get(sessionId);
-      if (!known || next.from <= known.through) heard.set(sessionId, next);
+/**
+ * Everything that a thread was told, by leg. The text of a prompt that never arrived has no mark, so
+ * it is missing here, whatever was told before and after it.
+ */
+function readMarks(marks: readonly unknown[]) {
+  const heard = new Map<string, { spans: Span[]; open: Set<number> }>();
+  const settled: [string, number[]][] = [];
+  for (const mark of marks)
+    for (const [sessionId, next] of Object.entries(markSchema.safeParse(mark).data?.said ?? {})) {
+      const known = heard.get(sessionId) ?? { spans: [], open: new Set() };
+      heard.set(sessionId, known);
+      known.spans.push(...next.spans);
+      for (const sequence of next.open ?? []) known.open.add(sequence);
+      settled.push([sessionId, next.settled ?? []]);
     }
-  }
+  for (const [sessionId, sequences] of settled)
+    for (const sequence of sequences) heard.get(sessionId)!.open.delete(sequence);
   return heard;
+}
+
+/** The parts of a leg that no span covers. */
+function gapsBetween(spans: readonly Span[], { archived, last }: Leg): Span[] {
+  const gaps: Span[] = [];
+  let through = archived;
+  for (const [from, to] of spans.toSorted((a, b) => a[0] - b[0])) {
+    if (from > through) gaps.push([through, from]);
+    through = Math.max(through, to);
+  }
+  if (last > through) gaps.push([through, last]);
+  return gaps;
 }
 
 type Leg = {
@@ -78,13 +106,13 @@ type Entry = {
   place: string;
   /** Scrubbed, with who said it. */
   text: string;
+  /** How a request ended that has no answer. It stays when the text is shortened. */
+  note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
   isGiven: boolean;
   isSpoken: boolean;
   /** Without those of the owner's own words, which draw on nothing. */
   sources: Sources;
-  /** `open` is a request without an end, or a reply that may still be shown. */
-  state: "open" | "answered" | "failed" | "cancelled" | "said";
 };
 
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -94,10 +122,14 @@ const byTime = (a: Entry, b: Entry) =>
 const bytes = (text: string) => Buffer.byteLength(text);
 export const drawsOnOutside = (sources: Sources) => !areNamed(sources) || sources.length > 0;
 
-/** A handle names a stretch of time and nothing else, so it stays good after a restart. */
-const handleOf = (from: string, to: string) =>
-  `said_${Date.parse(from).toString(36)}_${Date.parse(to).toString(36)}`;
-const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})$/;
+/**
+ * A handle names a stretch of time and nothing else, so it stays good after a restart. One that goes
+ * on from a page also names the first event of that page, because many can have the same time.
+ */
+const handleOf = (from: string, to: string, before?: { sessionId: string; sequence: number }) =>
+  `said_${Date.parse(from).toString(36)}_${Date.parse(to).toString(36)}` +
+  (before ? `_${before.sequence.toString(36)}_${before.sessionId}` : "");
+const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_(.+))?$/s;
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
@@ -169,7 +201,7 @@ function placesOf(database: Database, { sessionId, isPhone }: Pick<Leg, "session
   };
 }
 
-/** How a request ended that has no answer, or that it has not ended. */
+/** How a request ended, or that it has not. */
 function requestState(database: Database, sessionId: string, taskId: string) {
   const ended = database
     .query<{ type: string }, [string, string]>(`
@@ -184,33 +216,79 @@ function requestState(database: Database, sessionId: string, taskId: string) {
   return ended ? "answered" : "open";
 }
 const STATE_NOTES = {
-  said: "",
   answered: "",
   open: " (This was still being worked on when you were told.)",
   failed: " (This request failed.)",
   cancelled: " (This request was cancelled.)",
 };
 
+/** The events of a leg after one and up to another, of a call or not of one if that is asked. */
+const inSpan = (spoken?: boolean) =>
+  `e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
+    ${spoken === undefined ? "" : `AND e.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`}`;
+const isShared = (database: Database) =>
+  isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
+
 /**
- * Whether a reply is kept back only until it is known if its turn was about a screen. The call finds
- * that out within seconds. A turn that was leaves the same limit as one that nobody decided on.
+ * What a thread has to hear of again, however old it is by then. A request without an end may still
+ * fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may only be
+ * waiting for the verdict that it was not about a screen.
  */
-function isUndecided(database: Database, sessionId: string, eventId: string, at: string): boolean {
-  const leg = voiceTurnLeg(eventId);
-  if (leg === undefined || Date.now() - Date.parse(at) > 60 * 60_000) return false;
-  if (!tableExists(database, "hindsight_call_limits")) return false;
-  const causes = database
-    .query<{ cause: string }, [string, string]>(`
-      SELECT l.cause FROM hindsight_call_limits l
-      LEFT JOIN voice_call_usage u ON u.voice_session_id = l.session_id
-        AND u.provider_session_id = l.provider_session_id
-      WHERE l.session_id = ?1 AND COALESCE(u.logical_call_id, l.provider_session_id) = COALESCE((
-        SELECT logical_call_id FROM voice_call_usage
-        WHERE voice_session_id = ?1 AND provider_session_id = ?2), ?2)
+function unsettledIn(database: Database, sessionId: string, span: Span, isOwn: boolean): number[] {
+  const requests = isOwn
+    ? []
+    : database
+        .query<{ sequence: number }, [string, number, number]>(`
+          SELECT e.sequence FROM session_events e
+          WHERE ${inSpan()} AND e.event_type = 'TaskAccepted' AND NOT EXISTS (
+              SELECT 1 FROM session_events ended INDEXED BY session_events_task_projection
+              WHERE ended.session_id = e.session_id
+                AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+                AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")})
+        `)
+        .all(sessionId, ...span);
+  const turns = database
+    .query<TurnEvent & { isKeptOut: number }, [string, number, number]>(`
+      SELECT e.sequence, e.event_id AS eventId, e.event_type AS type, NULL AS taskId,
+        json_extract(e.envelope_json, '$.ingestionPolicy') IS 'exclude' AS isKeptOut
+      FROM session_events e
+      WHERE ${inSpan(true)} AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
     `)
-    .all(sessionId, leg)
-    .map(({ cause }) => cause);
-  return causes.length > 0 && !causes.some((cause) => cause === "context" || cause === "reset");
+    .all(sessionId, ...span);
+  const cleared = readCleared(database, sessionId);
+  const isHidden = turns.length > 0 && hiddenReplies(database, sessionId);
+  return [
+    ...requests,
+    ...turns.filter(
+      (turn) => !cleared.hides(turn) && (turn.isKeptOut || (isHidden && isHidden(turn))),
+    ),
+  ].map(({ sequence }) => sequence);
+}
+type TurnEvent = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "taskId">;
+
+/** Which of those may be told now. */
+function settledAmong(database: Database, sessionId: string, open: ReadonlySet<number>): number[] {
+  if (open.size === 0) return [];
+  const events = database
+    .query<TurnEvent, [string, string]>(`
+      SELECT e.sequence, e.event_id AS eventId, e.event_type AS type,
+        ${EVENT_TASK("e")} AS taskId
+      FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.session_id = ? AND e.sequence IN (SELECT value FROM json_each(?))
+        AND ${isShared(database)}
+      ORDER BY e.sequence
+    `)
+    .all(sessionId, JSON.stringify([...open]));
+  if (events.length === 0) return [];
+  const cleared = readCleared(database, sessionId);
+  const isHidden = hiddenReplies(database, sessionId);
+  return events
+    .filter((event) =>
+      event.type === "TaskAccepted" && event.taskId
+        ? requestState(database, sessionId, event.taskId) !== "open"
+        : !cleared.hides(event) && !isHidden(event),
+    )
+    .map(({ sequence }) => sequence);
 }
 
 /**
@@ -234,7 +312,7 @@ function toEntries(
       at: message.createdAt,
       ...placeOf(event),
       sources: [] as Sources,
-      state: "said" as Entry["state"],
+      note: "",
       isGiven: true,
     };
     const words = scrubOwnerPointerText(message.text, { preserveNewlines: true })
@@ -242,21 +320,21 @@ function toEntries(
       .replaceAll("\n", "\n  ")
       .replaceAll(/-{3,}/gu, "-");
     if (message.role === "user") {
-      const state =
-        type === "TaskAccepted" && taskId ? requestState(database, sessionId, taskId) : "said";
-      return { ...entry, text: `Owner: ${words}${STATE_NOTES[state]}`, state };
+      const note =
+        type === "TaskAccepted" && taskId
+          ? STATE_NOTES[requestState(database, sessionId, taskId)]
+          : "";
+      return { ...entry, text: `Owner: ${words}`, note };
     }
-    if (message.isHidden)
-      return {
-        ...entry,
-        text: `You: ${REPLY_NOT_SHOWN}`,
-        isGiven: false,
-        ...(isUndecided(database, sessionId, eventId, entry.at) && { state: "open" as const }),
-      };
+    if (message.isHidden) return { ...entry, text: `You: ${REPLY_NOT_SHOWN}`, isGiven: false };
     const drawn = eventSources(database, sessionId, [{ eventId, taskId }]);
     // Memory would keep nothing more of a thread that was given it unasked.
     if (drawn === "unknown" && unrecorded)
-      return { ...entry, text: `You: ${unrecorded(message.createdAt)}`, isGiven: false };
+      return {
+        ...entry,
+        text: `You: ${unrecorded(message.createdAt)}`,
+        isGiven: false,
+      };
     return { ...entry, text: `You: ${words}`, sources: isOwn ? drawn : lentSources(drawn) };
   });
 }
@@ -290,7 +368,7 @@ function render(entries: readonly Entry[], clock: Clock) {
     const next = `[${entry.place}, ${clock.day(entry.at)}]`;
     if (next !== heading) add((heading = next));
     const from = at;
-    add(`${clock.time(entry.at)} ${entry.text}`);
+    add(`${clock.time(entry.at)} ${entry.text}${entry.note}`);
     spans.push({ entry, from, to: at - 1 });
   }
   return { text: lines.join("\n"), spans };
@@ -303,46 +381,53 @@ const sourcesFor = (entries: readonly Entry[], readerId: string) =>
     entries.some(({ sessionId }) => sessionId !== readerId) ? [{ kind: "session" }] : [],
   ]);
 
-const recordSaid = (
-  database: Database,
-  reader: { sessionId: string; threadId: string },
-  entries: readonly Entry[],
-  pointers: Parameters<typeof recordLegReads>[2] = [],
-) => {
+/** The words that are given here, by the names that stand for them. */
+function givenIn(entries: readonly Entry[]) {
   const given = new Map<string, number[]>();
   for (const { sessionId, sequence, isGiven } of entries)
     if (isGiven) given.set(sessionId, [...(given.get(sessionId) ?? []), sequence]);
-  recordLegReads(database, reader, [
-    ...[...given].map(([sessionId, sequences]) => {
-      const pointerId = saidPointer(
-        sessionId,
-        sequences.toSorted((a, b) => a - b),
-      );
-      return { pointerId, parentSessionId: sessionId, kind: "said", refId: pointerId };
-    }),
-    ...pointers,
-  ]);
-};
+  return [...given].map(([sessionId, sequences]) => {
+    const pointerId = saidPointer(
+      sessionId,
+      sequences.toSorted((a, b) => a - b),
+    );
+    return { pointerId, parentSessionId: sessionId, kind: "said", refId: pointerId };
+  });
+}
 
-/** When the first message after an event was said that a leg shares. */
-const firstSharedAt = (
+/** When the first and the last message was said that a leg shares in one part of it. */
+function timesIn(
   database: Database,
   sessionId: string,
-  after: number,
+  span: Span,
   spoken: boolean | undefined,
-) =>
-  database
-    .query<{ at: string }, [string, number]>(`
-      SELECT e.created_at AS at FROM session_events e
-      JOIN conversation_legs leg ON leg.session_id = e.session_id
-      WHERE e.session_id = ? AND e.sequence > ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
-        ${spoken === undefined ? "" : `AND e.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`}
-        AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
-      ORDER BY e.sequence LIMIT 1
+): Stretch | undefined {
+  const cleared = readCleared(database, sessionId);
+  const events = database
+    .query<{ sequence: number; eventId: string; at: string }, [string, number, number]>(`
+      SELECT e.sequence, e.event_id AS eventId, e.created_at AS at FROM session_events e
+      WHERE ${inSpan(spoken)} AND e.event_type IN (${HISTORY_EVENT_TYPES})
     `)
-    .get(sessionId, after)?.at;
+    .all(sessionId, ...span)
+    .filter((event) => !cleared.hides(event))
+    .toSorted((a, b) => compare(a.at, b.at));
+  // To ask this of every event takes much longer, and nearly always the first one is shared.
+  const shared = database.query(`
+    SELECT 1 FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
+    WHERE e.session_id = ? AND e.sequence = ? AND ${isShared(database)}
+  `);
+  const isTold = ({ sequence }: { sequence: number }) => shared.get(sessionId, sequence) !== null;
+  const from = events.find(isTold);
+  return from && { from: from.at, to: events.findLast(isTold)!.at };
+}
 
 type Stretch = { from: string; to: string };
+const spanning = (a: Stretch, b: Stretch): Stretch => ({
+  from: a.from < b.from ? a.from : b.from,
+  to: a.to > b.to ? a.to : b.to,
+});
+
+const sizeOf = ({ text, note }: Entry) => bytes(text) + bytes(note);
 
 /** Collects messages and keeps the newest that fit. */
 class Newest {
@@ -361,29 +446,23 @@ class Newest {
     let { room } = this;
     let first = all.length;
     // The time in front of each line counts too.
-    while (first > 0 && (room -= bytes(all[first - 1]!.text) + 8) >= 0) first -= 1;
-    if (first > 0) this.omit(all[0]!.at, all[first - 1]!.at);
+    while (first > 0 && (room -= sizeOf(all[first - 1]!) + 8) >= 0) first -= 1;
+    if (first > 0) this.omit({ from: all[0]!.at, to: all[first - 1]!.at });
     this.entries = all.slice(first);
   }
 
-  omit(from: string, to: string) {
-    const last = to < from ? from : to;
-    const { omitted } = this;
-    this.omitted = {
-      from: omitted && omitted.from < from ? omitted.from : from,
-      to: omitted && omitted.to > last ? omitted.to : last,
-    };
+  omit(times: Stretch) {
+    this.omitted = this.omitted ? spanning(this.omitted, times) : times;
   }
 
-  /** Whether all of a leg is older than what fits. */
+  /** Whether a leg went on last before what fits. */
   isPast({ lastAt }: Leg): boolean {
     return this.omitted !== undefined && lastAt < (this.entries[0]?.at ?? "");
   }
 
   /** The messages of a part of a leg, without reading more of them than fit. */
-  read(leg: Leg, after: number, spoken: boolean | undefined): SharedTurn[] {
-    const { sessionId, last, lastAt } = leg;
-    if (last <= after) return [];
+  read(leg: Leg, [after, through]: Span, spoken: boolean | undefined): SharedTurn[] {
+    const { sessionId } = leg;
     let found: ReturnType<typeof readSharedTurns> = { turns: [], isAll: false };
     // Of one that is too old only the time it is from is needed.
     let size = this.isPast(leg) ? this.room : 0;
@@ -391,18 +470,30 @@ class Newest {
     for (let newest = Math.ceil(this.room / 250); !found.isAll && size < this.room; newest *= 4) {
       found = readSharedTurns(this.database, sessionId, {
         after,
-        through: last,
+        through,
         newest,
         ...(spoken !== undefined && { spoken }),
       });
       size = found.turns.reduce((sum, { message }) => sum + bytes(message.text), 0);
     }
     if (!found.isAll) {
-      const from = firstSharedAt(this.database, sessionId, after, spoken);
-      if (from) this.omit(from, found.turns[0]?.message.createdAt ?? lastAt);
+      // The clock of a device can go back, so the times of what is left out are looked up.
+      const until = found.turns[0] ? found.turns[0].event.sequence - 1 : through;
+      const times = timesIn(this.database, sessionId, [after, until], spoken);
+      if (times) this.omit(times);
     }
     return found.turns;
   }
+}
+
+/** The conversation that a session may read. The work on an objective is no part of it. */
+function conversationOf(database: Database, readerId: string): string | undefined {
+  const conversationId = readableConversation(database, readerId);
+  if (conversationId === undefined) return;
+  const isObjective = database
+    .query("SELECT 1 FROM conversation_legs WHERE session_id = ? AND kind = 'objective'")
+    .get(readerId);
+  return isObjective ? undefined : conversationId;
 }
 
 /** The legs that share what was said in them, the one with the latest event first. */
@@ -465,51 +556,59 @@ export function readSaidElsewhere(
   { sessionId: readerId, threadId, withoutOwnCalls = false, timeZone }: SaidReader,
   told: readonly unknown[],
 ): LateBackground | undefined {
-  const conversationId = readableConversation(database, readerId);
+  const conversationId = conversationOf(database, readerId);
   if (conversationId === undefined) return;
   const heard = readMarks(told);
   const newest = new Newest(database, SAID_BYTES);
-  const marks: Record<string, Heard> = {};
+  const said: SaidMark["said"] = {};
+  /** Told now, however old they are and however much else there is. */
+  const late: Entry[] = [];
   let isIdle = true;
   for (const leg of readLegs(database, conversationId)) {
     const { sessionId } = leg;
     const isOwn = sessionId === readerId;
     if (withoutOwnCalls && isOwn) continue;
-    const known = heard.get(sessionId);
-    const after = known?.through ?? leg.archived;
-    if (leg.last <= after && !known?.open?.length) continue;
-    const mark: Heard = { from: after, through: leg.last };
-    marks[sessionId] = mark;
-    if (leg.last - after > IDLE_EVENTS) isIdle = false;
+    const { spans = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
+    const gaps = gapsBetween(spans, leg);
+    const settled = settledAmong(database, sessionId, open);
+    if (gaps.length === 0 && settled.length === 0) continue;
+    const unsettled = gaps.flatMap((gap) => unsettledIn(database, sessionId, gap, isOwn));
+    said[sessionId] = {
+      spans: gaps,
+      ...(unsettled.length > 0 && { open: unsettled }),
+      ...(settled.length > 0 && { settled }),
+    };
+    if (settled.length > 0 || gaps.some(([from, to]) => to - from > IDLE_EVENTS)) isIdle = false;
 
-    const added = newest.read(leg, after, isOwn || undefined);
-    const waited = known?.open?.length
-      ? readSharedTurns(database, sessionId, { sequences: known.open }).turns
-      : [];
-    const [entries, settled] = [added, waited].map((turns) =>
-      toEntries(database, leg, turns, isOwn, notRepeated),
-    ) as [Entry[], Entry[]];
-    const isOpen = ({ state }: Entry) => state === "open";
-    const open = [...settled, ...entries].filter(isOpen);
-    if (open.length > 0) mark.open = open.map(({ sequence }) => sequence);
-    if (settled.filter(isOpen).length < (known?.open?.length ?? 0)) isIdle = false;
-    newest.add(
-      [
-        ...entries,
-        // The answer to a request is a message of its own, so only another end of it is news.
-        ...settled.filter(
-          ({ state, isGiven }) => isGiven && state !== "open" && state !== "answered",
+    const read = (turns: SharedTurn[]) => toEntries(database, leg, turns, isOwn, notRepeated);
+    for (const gap of gaps)
+      newest.add(
+        read(newest.read(leg, gap, isOwn || undefined)).map((entry) =>
+          shorten(entry, MESSAGE_BYTES, moreByPeek),
         ),
-      ].map((entry) => shorten(entry, MESSAGE_BYTES, moreByPeek)),
-    );
+      );
+    // They can lie far apart, and reading several takes everything between them.
+    for (const sequence of settled)
+      for (const turn of readSharedTurns(database, sessionId, { sequences: [sequence] }).turns) {
+        const [entry] = read([turn]);
+        // The answer to a request is a message of its own, so only another end of it is news.
+        if (entry && (entry.note || turn.event.type !== "TaskAccepted")) late.push(entry);
+      }
   }
 
-  const { entries, omitted } = newest;
+  const { omitted } = newest;
+  const limit = Math.min(MESSAGE_BYTES, Math.floor(SAID_BYTES / (late.length || 1)));
+  const entries = [
+    ...newest.entries,
+    ...late.map((entry) => shorten(entry, limit, moreByPeek)),
+  ].toSorted(byTime);
   if (entries.length === 0) {
     if (isIdle) return;
-    return { text: "", sources: [], told: { said: marks }, untrusted: [] };
+    return { text: "", sources: [], told: { said } satisfies SaidMark, untrusted: [] };
   }
 
+  const times = { from: entries[0]!.at, to: entries.at(-1)!.at };
+  const mark: SaidMark = { said, times: omitted ? spanning(times, omitted) : times };
   const clock = clockIn(timeZone);
   const recaps = omitted ? recapsIn(database, readerId, omitted) : [];
   const given = recaps.slice(0, MAX_RECAPS).filter(({ isGiven }) => isGiven);
@@ -536,12 +635,10 @@ export function readSaidElsewhere(
     "--- END WHAT WAS SAID ELSEWHERE ---",
   ].join("\n");
 
-  recordSaid(
-    database,
-    { sessionId: readerId, threadId },
-    entries,
-    given.map(({ pointer }) => pointer),
-  );
+  recordLegReads(database, { sessionId: readerId, threadId }, [
+    ...givenIn(entries),
+    ...given.map(({ pointer }) => pointer),
+  ]);
   const drawn = joinSources([
     ...entries.map(({ sources }) => sources),
     ...given.map(({ sources, pointer }) =>
@@ -551,7 +648,7 @@ export function readSaidElsewhere(
   return {
     text,
     sources: asCarried(joinSources([drawn, sourcesFor(entries, readerId)])),
-    told: { said: marks },
+    told: mark,
     // The owner's own words and what came from nowhere else count as they do in the thread itself.
     untrusted: [
       ...(drawsOnOutside(drawn) ? (["background"] as const) : []),
@@ -560,6 +657,21 @@ export function readSaidElsewhere(
         : []),
     ],
   };
+}
+
+/**
+ * What stands beside the summary of a thread, for the texts that it covers. A summary can leave out
+ * any part of them, and nothing tells them again.
+ */
+export function describeSaid(
+  told: readonly unknown[],
+  timeZone: string | undefined,
+): string | undefined {
+  const all = told.flatMap((mark) => markSchema.safeParse(mark).data?.times ?? []);
+  if (all.length === 0) return;
+  const { from, to } = all.reduce(spanning);
+  const clock = clockIn(timeZone);
+  return `The summary may leave out some of what you were told earlier of what was said elsewhere, from ${clock.day(from)}, ${clock.time(from)}, to ${clock.day(to)}, ${clock.time(to)} (${clock.zone}). With ${handleOf(from, to)}, peek_context opens all of it.`;
 }
 
 /**
@@ -589,10 +701,21 @@ const TYPED_TEXTS = {
   },
 } as const;
 
+/** The latest time of any message. The clock may have gone back since. */
+const newestAt = (database: Database) =>
+  database
+    .query<{ at: string }, []>(`
+      SELECT created_at AS at FROM session_events INDEXED BY session_events_history
+      WHERE event_type IN (${HISTORY_EVENT_TYPES}) ORDER BY created_at DESC LIMIT 1
+    `)
+    .get()!.at;
+
 export type TypedElsewhere = {
   text: string;
   sources: Sources;
-  /** The sessions that it is from. Once one is Reset, the call counts as one that had the Reset. */
+  /** The words in it, by session. Once some are taken back, the call counts as one that had a Reset. */
+  given: ReturnType<typeof givenIn>;
+  /** All the sessions that it is from. */
   sessions: string[];
 };
 
@@ -615,15 +738,15 @@ export function readTypedElsewhere(
     allowOutside: boolean;
   },
 ): TypedElsewhere | undefined {
-  const conversationId = readableConversation(database, callerId);
+  const conversationId = conversationOf(database, callerId);
   if (conversationId === undefined) return;
   const texts = TYPED_TEXTS[locale];
   const newest = new Newest(database, TYPED_BYTES);
   for (const leg of readLegs(database, conversationId)) {
     if (leg.sessionId === callerId) continue;
-    // The legs after it are older still, and the handle below goes back to the beginning.
+    // The handle below opens the legs after it too.
     if (newest.isPast(leg)) break;
-    const turns = newest.read(leg, leg.archived, false);
+    const turns = newest.read(leg, [leg.archived, leg.last], false);
     newest.add(
       toEntries(database, leg, turns, false, () => texts.notRepeated)
         // What she wrote for another call is in its recap.
@@ -631,19 +754,24 @@ export function readTypedElsewhere(
         .map((entry) =>
           allowOutside || !drawsOnOutside(entry.sources)
             ? shorten(entry, TYPED_MESSAGE_BYTES, texts.more)
-            : Object.assign(entry, { text: `You: ${texts.notRepeated}`, sources: [] }),
+            : Object.assign(entry, {
+                text: `You: ${texts.notRepeated}`,
+                sources: [],
+                isGiven: false,
+              }),
         ),
     );
   }
   const { entries, omitted } = newest;
   if (entries.length === 0) return;
   const lines = [
-    ...(omitted ? [texts.omitted(handleOf(new Date(0).toISOString(), omitted.to))] : []),
+    ...(omitted ? [texts.omitted(handleOf(new Date(0).toISOString(), newestAt(database)))] : []),
     render(entries, clockIn(timeZone)).text,
   ].map((line) => line.replaceAll(/>{3,}/gu, ">").replaceAll(/<{3,}/gu, "<"));
   return {
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
     sources: asCarried(joinSources(entries.map(({ sources }) => sources))),
+    given: givenIn(entries),
     sessions: [...new Set(entries.map(({ sessionId }) => sessionId))],
   };
 }
@@ -660,6 +788,9 @@ export function joinLate(...parts: (LateBackground | undefined)[]): LateBackgrou
     untrusted: [...new Set(found.flatMap(({ untrusted = ["background"] }) => untrusted))],
   };
 }
+
+/** Comes after the ID of every session. */
+const LAST_ID = "\u{10FFFF}";
 
 type Cut = {
   excerpt: string;
@@ -678,48 +809,59 @@ export function openSaid(
   handle: string,
   cut: (text: string) => Cut,
 ): (Cut & { sources: Sources }) | undefined {
-  const [, first, last] = HANDLE.exec(handle) ?? [];
-  const conversationId = readableConversation(database, readerId);
+  const [, first, last, sequence, before = ""] = HANDLE.exec(handle) ?? [];
+  const conversationId = conversationOf(database, readerId);
   if (!first || !last || conversationId === undefined) return;
   const [from, to] = [first, last].map((time) => {
     const at = new Date(Number.parseInt(time, 36));
     return Number.isNaN(at.getTime()) ? "" : at.toISOString();
   }) as [string, string];
 
-  const events = database
-    .query<Omit<Leg, "archived" | "last" | "lastAt"> & { sequence: number; at: string }, string[]>(`
-      SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at,
-        s.android_device_id IS NOT NULL AS isPhone
-      FROM session_events e INDEXED BY session_events_history
-      CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
-      CROSS JOIN sessions s ON s.session_id = e.session_id
-      WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ? AND e.created_at <= ?
-        AND leg.conversation_id = ? AND leg.kind <> 'objective'
-        AND (e.session_id <> ? OR e.event_id GLOB 'voice:*')
-        AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
-      ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS}
-    `)
-    .all(from, to, conversationId, readerId);
-  const legs = new Map(events.map(({ sessionId, isPhone }) => [sessionId, { sessionId, isPhone }]));
-  const entries = [...legs.values()]
-    .flatMap((leg) => {
-      const { turns } = readSharedTurns(database, leg.sessionId, {
-        sequences: events.flatMap((event) =>
-          event.sessionId === leg.sessionId ? event.sequence : [],
-        ),
-      });
-      return toEntries(database, leg, turns, leg.sessionId === readerId);
-    })
-    .toSorted(byTime);
+  const query = database.query<
+    Pick<Leg, "sessionId" | "isPhone"> & { sequence: number; at: string },
+    [string, string, string, number, string, string]
+  >(`
+    SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at,
+      s.android_device_id IS NOT NULL AS isPhone
+    FROM session_events e INDEXED BY session_events_history
+    CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+    CROSS JOIN sessions s ON s.session_id = e.session_id
+    WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
+      AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
+      AND leg.conversation_id = ? AND leg.kind <> 'objective'
+      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*')
+      AND ${isShared(database)}
+    ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
+  `);
+  let position: [string, string, number] = sequence
+    ? [to, before, Number.parseInt(sequence, 36)]
+    : [to, LAST_ID, 0];
+  let entries: Entry[] = [];
+  let isMore = true;
+  // Some events show no message.
+  while (isMore && entries.length === 0) {
+    const events = query.all(from, ...position, conversationId, readerId);
+    isMore = events.length > HANDLE_EVENTS;
+    const page = events.slice(0, HANDLE_EVENTS);
+    const oldest = page.at(-1);
+    if (!oldest) break;
+    position = [oldest.at, oldest.sessionId, oldest.sequence];
+    const legs = new Map(page.map((event) => [event.sessionId, event]));
+    entries = [...legs].flatMap(([sessionId, leg]) => {
+      const sequences = page.flatMap((event) =>
+        event.sessionId === sessionId ? event.sequence : [],
+      );
+      const { turns } = readSharedTurns(database, sessionId, { sequences });
+      return toEntries(database, leg, turns, sessionId === readerId);
+    });
+  }
   if (entries.length === 0) return;
 
-  const oldest = events.at(-1)!.at;
-  const earlier =
-    events.length === HANDLE_EVENTS && oldest < to
-      ? `Earlier messages are in ${handleOf(from, oldest)}.\n`
-      : "";
-  const clock = clockIn(timeZone);
-  const { text, spans } = render(entries, clock);
+  const [at, sessionId, oldest] = position;
+  const earlier = isMore
+    ? `Earlier messages are in ${handleOf(from, at, { sessionId, sequence: oldest })}\n`
+    : "";
+  const { text, spans } = render(entries.toSorted(byTime), clockIn(timeZone));
   const page = cut(earlier + text);
   const shown = spans
     .filter(
@@ -727,6 +869,6 @@ export function openSaid(
         span.to + earlier.length > page.range.from && span.from + earlier.length < page.range.to,
     )
     .map(({ entry }) => entry);
-  if (threadId) recordSaid(database, { sessionId: readerId, threadId }, shown);
+  if (threadId) recordLegReads(database, { sessionId: readerId, threadId }, givenIn(shown));
   return { ...page, sources: sourcesFor(shown, readerId) };
 }

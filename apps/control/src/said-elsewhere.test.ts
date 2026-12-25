@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
-import { limitCall } from "./call-limits.ts";
+import { limitCall, limitCallAtReset } from "./call-limits.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
-import { recordCallReads } from "./call-reads.ts";
+import { forgetCallReads, recordCallReads } from "./call-reads.ts";
 import { CallRecords } from "./call-records.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
@@ -20,6 +20,7 @@ import {
   tick,
 } from "./main-conversation-fixture.ts";
 import {
+  describeSaid,
   MESSAGE_BYTES,
   readSaidElsewhere,
   readTypedElsewhere,
@@ -77,6 +78,8 @@ const connect = (sessionId: string, leg: string) =>
     logicalCallId: `call-${leg}`,
     seconds: 1,
   });
+
+const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
 /** The thread of a session, which keeps what is recorded with each of its prompts. */
 const threadOf = (sessionId: string, options: { withoutOwnCalls?: boolean } = {}) => {
@@ -140,17 +143,25 @@ test("a request brings what was typed and said elsewhere, once and in order", ()
   expect(threadOf(PHONE).lines()).toContain("15:00 Owner: Water the ferns");
 });
 
-test("a mark whose text is gone has the text told again, and what came after it", () => {
+test("a mark whose text is gone has that text told again, and nothing else", () => {
   const mac = threadOf(MAC);
   for (const topic of ["kayak", "lantern", "harpsichord"]) {
     exchange(PHONE, `About the ${topic}`, "Noted.");
     mac.ask();
   }
+  const all = [...mac.marks];
   mac.marks.splice(1, 1);
-  const text = mac.lines().join("\n");
-  expect(text).not.toContain("kayak");
-  expect(text).toContain("lantern");
-  expect(text).toContain("harpsichord");
+  const again = mac.lines().join("\n");
+  expect(again).toContain("lantern");
+  for (const topic of ["kayak", "harpsichord"]) expect(again).not.toContain(topic);
+  expect(mac.ask()).toBeUndefined();
+
+  // Also if it was the first.
+  mac.marks.splice(0, Infinity, ...all.slice(1));
+  const first = mac.lines().join("\n");
+  expect(first).toContain("kayak");
+  for (const topic of ["lantern", "harpsichord"]) expect(first).not.toContain(topic);
+  expect(mac.ask()).toBeUndefined();
 });
 
 test("while a call of the session is up only the others are told, and the call afterwards", () => {
@@ -232,6 +243,20 @@ describe("what is not shared is not told", () => {
     expect(late.sources).toEqual([{ kind: "session", isCarried: true }]);
   });
 
+  test("if the reader works on an objective", async () => {
+    startSession(ledger, "errand");
+    ledger.database.run(
+      "UPDATE conversation_legs SET kind = 'objective' WHERE session_id = 'errand'",
+    );
+    const from = Date.now().toString(36);
+    exchange(MAC, `Hide the ${SECRET}`, "Hidden.");
+    expect(threadOf("errand").ask()).toBeUndefined();
+    expect(readTyped(true, "en", "errand")).toBeUndefined();
+    const handle = `said_${from}_${from}`;
+    expect(await pointerTools(ledger, "errand").peek(handle)).toMatchObject({ kind: "denied" });
+    expect(await pointerTools(ledger, PHONE).peek(handle)).toMatchObject({ kind: "ok" });
+  });
+
   test("if the reader is a revoked phone or no part of the conversation", () => {
     startSession(ledger, "stranger", { phoneCall: true });
     ledger.conversation.leave("stranger");
@@ -287,16 +312,68 @@ test("a reply that waits for a verdict is told once it is known not to be about 
   expect(mac.lines().slice(1)).toEqual(["15:00 You: The bicycle is red."]);
   expect(mac.ask()).toBeUndefined();
 
-  // One about a screen never becomes known as such. After a while nobody looks at it again.
-  limitCall(ledger.database, PHONE, "first", { turnId: "screen" });
-  say(PHONE, "first", "assistant", "The screen shows a map.");
+  // However long the verdict takes.
+  limitCall(ledger.database, PHONE, "first", { turnId: "late" });
+  say(PHONE, "first", "assistant", "The bell is brass.");
   mac.ask();
   minutes(61);
-  expect(mac.ask()?.text ?? "").toBe("");
-  expect(mac.marks.at(-1)).toEqual({
-    said: { [PHONE]: expect.not.objectContaining({ open: [] }) },
-  });
   expect(mac.ask()).toBeUndefined();
+  verdict("late");
+  expect(mac.lines().slice(1)).toEqual(["15:01 You: The bell is brass."]);
+  expect(mac.ask()).toBeUndefined();
+});
+
+/** As a call records it first, with the answer to it. */
+const askUnsettled = (question: string, answer: string) => {
+  const turnId = `voice:first:user:${++spoken}`;
+  limitCall(ledger.database, PHONE, "first", { turnId });
+  append(ledger, PHONE, {
+    eventId: turnId,
+    source: "openai",
+    type: "UserTurnFinal",
+    payload: { turnId, text: question },
+    ingestionPolicy: "exclude",
+  });
+  say(PHONE, "first", "assistant", answer);
+  return () => {
+    clearTurn(ledger.database, PHONE, "first", turnId);
+    ledger.setEventIngestionPolicy(turnId, "eligible");
+    recordSources(ledger.database, PHONE, turnId, []);
+  };
+};
+
+describe("a question that is kept out until it is known not to be about a screen", () => {
+  beforeEach(() => connect(PHONE, "first"));
+
+  test("is told with its answer once that is known, and once", () => {
+    const [mac, own] = [threadOf(MAC), threadOf(PHONE)];
+    const promote = askUnsettled("How far is the lighthouse?", "Two miles.");
+    for (const thread of [mac, own]) {
+      expect(thread.lines().slice(1)).toEqual(["15:00 You: (This reply is not shown here.)"]);
+      expect(thread.ask()).toBeUndefined();
+    }
+    promote();
+    for (const thread of [mac, own]) {
+      expect(thread.lines().slice(1)).toEqual([
+        "15:00 Owner: How far is the lighthouse?",
+        "15:00 You: Two miles.",
+      ]);
+      expect(thread.ask()).toBeUndefined();
+    }
+  });
+
+  test("is told even if there was too much around it", () => {
+    const mac = threadOf(MAC);
+    const promote = askUnsettled("How far is the lighthouse?", "Two miles.");
+    for (let index = 0; index < 192; index += 1)
+      say(PHONE, "first", "user", long(`Verse ${index}`, 400));
+    expect(mac.ask()!.text).toContain("Not everything is here.");
+    promote();
+    expect(mac.lines().slice(1)).toEqual([
+      "15:00 Owner: How far is the lighthouse?",
+      "15:00 You: Two miles.",
+    ]);
+  });
 });
 
 test("a note left for the voice, which the owner reads instead, is told and opened nowhere", async () => {
@@ -360,7 +437,26 @@ describe("taking back", () => {
   });
 });
 
-const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
+/** Everything that a handle opens, with the handles that its pages name. */
+const openAll = async (handle: string) => {
+  let whole = "";
+  const { peek } = pointerTools(ledger, MAC);
+  for (let next: string | undefined = handle; next;) {
+    const opened: string = next;
+    next = undefined;
+    for (let from = 0, total = 1; from < total;) {
+      const page = (await peek(opened, undefined, from)) as {
+        excerpt: string;
+        range: { to: number; total: number };
+      };
+      whole += page.excerpt.replace(/^…|…$/g, "");
+      next ??= /^Earlier messages are in (\S+)/.exec(page.excerpt)?.[1];
+      ({ to: from, total } = page.range);
+    }
+  }
+  return whole;
+};
+const span = (from: number, to = Date.now()) => `said_${from.toString(36)}_${to.toString(36)}`;
 
 describe("size", () => {
   test("a long message says what is missing and opens whole", async () => {
@@ -444,6 +540,100 @@ describe("size", () => {
     expect(mac.ask()).toBeUndefined();
   });
 
+  test.each<[string, number, (index: number) => void]>([
+    // Two messages each, all at one time.
+    ["said at one time", 300, (index) => exchange(PHONE, `Note ${index}!`, "Kept.")],
+    [
+      "spoken one after the other",
+      800,
+      (index) => (tick(), say(PHONE, "first", "user", `Note ${index}!`)),
+    ],
+    [
+      "said at one time in several sessions",
+      600,
+      (index) => {
+        const sessionId = ["garden", "attic", PHONE][index % 3]!;
+        if (!ledger.conversation.has(sessionId)) startSession(ledger, sessionId);
+        say(sessionId, "first", "user", `Note ${index}!`);
+      },
+    ],
+    [
+      "said before more than a page that shows nothing",
+      1_200,
+      (index) => {
+        say(PHONE, index < 600 ? "first" : "limited", "user", `Note ${index}!`);
+        tick();
+      },
+    ],
+  ])("the pages of a handle neither lose nor repeat what was %s", async (_, count, note) => {
+    const from = Date.now();
+    connect(PHONE, "limited");
+    for (let index = 0; index < count; index += 1) note(index);
+    limitCallAtReset(ledger.database, PHONE, "limited");
+    const shown = count === 1_200 ? 600 : count;
+    const found = (await openAll(span(from))).match(/Note \d+!/g)!;
+    expect(found).toHaveLength(shown);
+    expect(new Set(found).size).toBe(shown);
+  });
+
+  test("a clock that went back hides nothing of what is left out", async () => {
+    exchange(PHONE, "The kayak is blue", "Noted.");
+    minutes(2);
+    exchange(PHONE, "The lantern is green", "Noted.");
+    minutes(-1);
+    for (let index = 0; index < 64; index += 1) exchange(PHONE, long(`Verse ${index}`, 1_000), "!");
+    const { text } = threadOf(MAC).ask()!;
+    expect(text).not.toContain("lantern");
+    const handle = /was too much to repeat\. peek_context opens it: (\w+)/.exec(text)![1]!;
+    const whole = await openAll(handle);
+    for (const thing of ["kayak", "lantern"]) expect(whole).toContain(thing);
+  });
+
+  test("a request that was left out is still told of once it is cancelled", () => {
+    const mac = threadOf(MAC);
+    const taskId = "task-open";
+    append(ledger, PHONE, {
+      type: "TaskAccepted",
+      payload: {
+        title: "Book",
+        // The end of a long one is behind a handle, and how it ended is not.
+        submission: { text: long("Book the ferry", MESSAGE_BYTES * 2), attachments: [] },
+      },
+      taskId,
+      source: "system",
+    });
+    for (let index = 0; index < 192; index += 1)
+      say(PHONE, "first", "user", long(`Verse ${index}`, 400));
+    expect(mac.ask()!.text).not.toContain("Book the ferry");
+    append(ledger, PHONE, {
+      type: "TaskCancelled",
+      payload: { reason: "owner" },
+      taskId,
+    } as Parameters<typeof append>[2]);
+    const text = mac.lines().join("\n");
+    expect(text).toContain("Owner: Book the ferry");
+    expect(text).toEndWith("(This request was cancelled.)");
+    expect(text).not.toContain("Verse");
+    expect(mac.ask()).toBeUndefined();
+  });
+
+  test("what a summary covers stays behind one handle", async () => {
+    const mac = threadOf(MAC);
+    exchange(PHONE, `${long("The poem begins", 2_200)}and ends with a heron`, "Lovely.");
+    mac.ask();
+    minutes(60);
+    exchange(PHONE, "The lantern is green", "Noted.");
+    mac.ask();
+    const text = describeSaid(mac.marks, "Europe/Madrid")!;
+    expect(text).toContain(
+      "from Fri, 20 Nov 2026, 15:00, to Fri, 20 Nov 2026, 16:00 (Europe/Madrid)",
+    );
+    const whole = await openAll(/said_\w+/.exec(text)![0]);
+    for (const thing of ["and ends with a heron", "The lantern is green"])
+      expect(whole).toContain(thing);
+    expect(describeSaid([], undefined)).toBeUndefined();
+  });
+
   test("only the words that a page shows are recorded as read", async () => {
     exchange(PHONE, "Hide the kayak", "Hidden.");
     const from = Date.now();
@@ -462,9 +652,9 @@ describe("size", () => {
 });
 
 /** What a call from the phone is told of as it starts. */
-const readTyped = (allowOutside = true, locale: "en" | "es-ES" = "en") =>
+const readTyped = (allowOutside = true, locale: "en" | "es-ES" = "en", sessionId = PHONE) =>
   readTypedElsewhere(ledger.database, {
-    sessionId: PHONE,
+    sessionId,
     locale,
     timeZone: "Europe/Madrid",
     allowOutside,
@@ -512,5 +702,88 @@ describe("a call that starts", () => {
     expect(await pointerTools(ledger, PHONE).peek(handle!, undefined, 0)).toMatchObject({
       excerpt: expect.stringContaining("Note 0:"),
     });
+  });
+
+  test("finds what a session wrote before its clock went back", async () => {
+    startSession(ledger, "garden");
+    minutes(120);
+    exchange("garden", "The kayak is blue", "Noted.");
+    minutes(-120);
+    exchange("garden", "Hello", "Hi.");
+    minutes(1);
+    for (let index = 0; index < 20; index += 1)
+      exchange(MAC, `Note ${index}: ${"word ".repeat(60)}`, "Kept.");
+    const { text } = readTyped()!;
+    expect(text).not.toContain("kayak");
+    const [handle] = /said_\w+/.exec(text)!;
+    expect(await pointerTools(ledger, PHONE).peek(handle!, "kayak")).toMatchObject({
+      excerpt: expect.stringContaining("The kayak is blue"),
+    });
+  });
+});
+
+describe("a call that repeats what it was given", () => {
+  const FACT = "The key is under the blue pot";
+  let task: string;
+  const call = { sessionId: PHONE, providerSessionId: "first" };
+  const given = (readAt?: string) => {
+    const { sessions, given: pieces } = readTyped()!;
+    recordCallReads(ledger.database, call, sessions, readAt, pieces);
+  };
+  beforeEach(() => {
+    // The runtime makes its table as it starts.
+    expect(new CallRecords(ledger.database)).toBeDefined();
+    startSession(ledger, "garden");
+    connect(PHONE, "first");
+    task = exchange(MAC, FACT, "Noted.");
+  });
+  const repeat = () => say(PHONE, "first", "assistant", `You wrote: ${FACT}.`);
+
+  test.each<[string, () => unknown]>([
+    ["the task is kept out", () => excludeTask(ledger, MAC, task)],
+    [
+      "its reply turns out to hold what a camera saw",
+      () => recordTaskSources(ledger.database, MAC, task, "kept-out"),
+    ],
+    ["the session leaves memory", () => ledger.conversation.withhold(MAC)],
+    ["the session is deleted", () => ledger.conversation.withholdForDeletion([MAC])],
+  ])("tells it to nobody else once %s", (_, takeBack) => {
+    given();
+    repeat();
+    const early = threadOf("garden");
+    expect(early.ask()!.text).toContain(`You wrote: ${FACT}.`);
+    takeBack();
+    // What a thread already had of the call is taken back too, and nothing more of it follows.
+    expect(reads()).toEqual([]);
+    repeat();
+    expect(threadOf("garden").ask()?.text ?? "").not.toContain("You wrote");
+  });
+
+  test("goes on as it was if something else is kept out", () => {
+    const other = exchange(MAC, "Buy candles", "Added.");
+    recordCallReads(ledger.database, call, [MAC], undefined, readTyped()!.given);
+    repeat();
+    const later = exchange(MAC, "Buy matches", "Added.");
+    excludeTask(ledger, MAC, later);
+    expect(threadOf("garden").ask()!.text).toContain(`You wrote: ${FACT}.`);
+    excludeTask(ledger, MAC, other);
+    expect(threadOf("garden").ask()?.text ?? "").not.toContain("You wrote");
+  });
+
+  test("counts what was kept out between reading and telling", () => {
+    const { sessions, given: pieces } = readTyped()!;
+    const readAt = new Date().toISOString();
+    excludeTask(ledger, MAC, task);
+    recordCallReads(ledger.database, call, sessions, readAt, pieces);
+    repeat();
+    expect(threadOf("garden").ask()?.text ?? "").not.toContain("blue pot");
+  });
+
+  test("is no longer looked at once it has hung up", () => {
+    given();
+    repeat();
+    forgetCallReads(ledger.database, PHONE, "call-first");
+    excludeTask(ledger, MAC, task);
+    expect(threadOf("garden").ask()!.text).toContain(`You wrote: ${FACT}.`);
   });
 });

@@ -1,9 +1,16 @@
 import type { Database } from "bun:sqlite";
 import { limitCallAtReset } from "./call-limits.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
-import { withdrawPointer } from "./leg-reads.ts";
+import {
+  callThread,
+  hasLegReads,
+  inOneTransaction,
+  type Opened,
+  recordLegReads,
+  withdrawPointer,
+} from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
-import { withdrawSaidOnCall } from "./said-reads.ts";
+import { isSaidPointer, isSaidShared, withdrawSaidOnCall } from "./said-reads.ts";
 
 /**
  * Schema 87. Which other sessions each call was told something of. What a call knows cannot be taken
@@ -32,51 +39,100 @@ const hasCallReads = (database: Database) => tableExists(database, "call_reads")
 
 type Told = { sessionId: string; providerSessionId: string };
 
+/** The thread that was active then did the work. One from before a Reset had no part in it. */
+const SERVED_BY = `d.session_id || '/' || (
+  SELECT max(b.thread_generation) FROM operator_thread_bindings b
+  WHERE b.voice_session_id = d.session_id AND b.created_at <= d.created_at)`;
+
 /**
- * Records what a call was told of other sessions. With `readAt`, it was read then and is told only
- * now, so a Reset in between counts too.
+ * Records what a call was told of other sessions, and of that the pieces that can be taken back on
+ * their own. With `readAt`, it was read then and is told only now, so what was cleared or kept out in
+ * between counts too.
  */
 export function recordCallReads(
   database: Database,
-  { sessionId, providerSessionId }: Told,
+  call: Told,
   sources: Iterable<string>,
   readAt?: string,
+  given: readonly Opened[] = [],
 ): void {
   if (!hasCallReads(database)) return;
+  const { sessionId, providerSessionId } = call;
   const others = new Set(sources);
   others.delete(sessionId);
   if (others.size === 0) return;
   const listed = JSON.stringify([...others]);
-  database.transaction(() => {
+  inOneTransaction(database, () => {
     database
       .query(`
         INSERT OR IGNORE INTO call_reads
         SELECT ?, ?, session_id FROM sessions WHERE session_id IN (SELECT value FROM json_each(?))
       `)
       .run(sessionId, providerSessionId, listed);
-    if (
-      readAt &&
-      database
-        .query(`
-          SELECT 1 FROM conversation_legs
-          WHERE session_id IN (SELECT value FROM json_each(?)) AND cleared_at >= ?
-        `)
-        .get(listed, readAt)
-    )
-      limitCallAtReset(database, sessionId, providerSessionId);
-  })();
+    if (hasLegReads(database))
+      recordLegReads(
+        database,
+        { sessionId, threadId: callThread(providerSessionId) },
+        given.filter(({ parentSessionId }) => others.has(parentSessionId)),
+      );
+    if (!readAt) return;
+    const isCleared = database
+      .query(`
+        SELECT 1 FROM conversation_legs
+        WHERE session_id IN (SELECT value FROM json_each(?)) AND cleared_at >= ?
+      `)
+      .get(listed, readAt);
+    if (isCleared || !given.every((piece) => isStillShared(database, sessionId, piece)))
+      limitCallThatKnows(database, call);
+  });
 }
+
+const isStillShared = (database: Database, readerId: string, piece: Opened) =>
+  piece.parentSessionId === readerId ||
+  (isSaidPointer(piece.pointerId)
+    ? isSaidShared(database, piece)
+    : new ContextPointerStore(database, { ensureSchema: false }).getVisiblePointer(
+        readerId,
+        piece.pointerId,
+      ) !== null);
+
+/** The connections of a call, by one of them. One without known usage is its own call. */
+const connectionsOf = (database: Database, { sessionId, providerSessionId }: Told): string[] => [
+  ...new Set([
+    providerSessionId,
+    ...database
+      .query<{ leg: string }, [string, string]>(`
+        SELECT other.provider_session_id AS leg FROM voice_call_usage u
+        JOIN voice_call_usage other ON other.voice_session_id = u.voice_session_id
+          AND COALESCE(other.logical_call_id, other.provider_session_id)
+            = COALESCE(u.logical_call_id, u.provider_session_id)
+        WHERE u.voice_session_id = ? AND u.provider_session_id = ?
+      `)
+      .all(sessionId, providerSessionId)
+      .map(({ leg }) => leg),
+  ]),
+];
 
 /** The call hung up, so it cannot tell anything any more. */
 export function forgetCallReads(database: Database, sessionId: string, callId: string): void {
   if (!hasCallReads(database)) return;
-  database
-    .query(`
-      DELETE FROM call_reads WHERE session_id = ?1 AND provider_session_id IN (
-        SELECT provider_session_id FROM voice_call_usage
-        WHERE voice_session_id = ?1 AND COALESCE(logical_call_id, provider_session_id) = ?2)
+  const legs = database
+    .query<{ leg: string }, [string, string]>(`
+      SELECT provider_session_id AS leg FROM voice_call_usage
+      WHERE voice_session_id = ?1 AND COALESCE(logical_call_id, provider_session_id) = ?2
     `)
-    .run(sessionId, callId);
+    .all(sessionId, callId)
+    .map(({ leg }) => leg);
+  const forget = (table: string, column: string, names: readonly string[]) =>
+    database
+      .query(
+        `DELETE FROM ${table} WHERE session_id = ? AND ${column} IN (SELECT value FROM json_each(?))`,
+      )
+      .run(sessionId, JSON.stringify(names));
+  database.transaction(() => {
+    forget("call_reads", "provider_session_id", legs);
+    if (hasLegReads(database)) forget("leg_reads", "thread_id", legs.map(callThread));
+  })();
 }
 
 /**
@@ -96,6 +152,16 @@ export const recapSessions = (database: Database, episodeIds: readonly string[])
         .all(JSON.stringify(episodeIds))
         .map(({ id }) => id)
     : [];
+
+/** The same recaps as pieces that a call is told, which can be taken back on their own. */
+export const recapPieces = (database: Database, episodeIds: readonly string[]): Opened[] =>
+  database
+    .query<Opened, [string]>(`
+      SELECT pointer_id AS pointerId, parent_session_id AS parentSessionId, kind, ref_id AS refId
+      FROM context_pointers
+      WHERE kind IN ('episode', 'live_fork') AND ref_id IN (SELECT value FROM json_each(?))
+    `)
+    .all(JSON.stringify(episodeIds));
 
 /**
  * A Reset of one session reaches the calls that are up in others and were told of it, directly or by
@@ -123,24 +189,51 @@ export function limitCallsThatHeard(database: Database, sourceSessionId: string)
           AND COALESCE(u.logical_call_id, u.provider_session_id) = r.call_id
         JOIN delegations d ON d.session_id = r.voice_session_id
           AND d.provider_session_id = u.provider_session_id
-        -- The thread that was active then did the work. One from before a Reset had no part in it.
         JOIN leg_reads opened ON opened.source_session_id IN cleared
-          AND opened.thread_id = d.session_id || '/' || (
-            SELECT max(b.thread_generation) FROM operator_thread_bindings b
-            WHERE b.voice_session_id = d.session_id AND b.created_at <= d.created_at)
+          AND opened.thread_id = ${SERVED_BY}
         WHERE r.ended_at IS NULL
       )
       SELECT heard.session_id AS sessionId,
-        COALESCE(u.provider_session_id, heard.call_id) AS providerSessionId
+        COALESCE(min(u.provider_session_id), heard.call_id) AS providerSessionId
       FROM heard LEFT JOIN voice_call_usage u ON u.voice_session_id = heard.session_id
         AND COALESCE(u.logical_call_id, u.provider_session_id) = heard.call_id
-      WHERE heard.session_id <> ?1
+      WHERE heard.session_id <> ?1 GROUP BY heard.session_id, heard.call_id
     `)
     .all(sourceSessionId);
+  for (const call of calls) limitCallThatKnows(database, call);
+}
+
+/**
+ * A thread lost something that it had read of another session. The calls that are up and gave it work
+ * may have heard it in an answer.
+ */
+export function limitCallsServedBy(database: Database, threadId: string): void {
+  if (!tableExists(database, "call_records") || !tableExists(database, "delegations")) return;
+  for (const call of database
+    .query<Told, [string]>(`
+      SELECT d.session_id AS sessionId, min(d.provider_session_id) AS providerSessionId
+      FROM call_records r
+      JOIN voice_call_usage u ON u.voice_session_id = r.voice_session_id
+        AND COALESCE(u.logical_call_id, u.provider_session_id) = r.call_id
+      JOIN delegations d ON d.session_id = r.voice_session_id
+        AND d.provider_session_id = u.provider_session_id
+      WHERE r.ended_at IS NULL AND ${SERVED_BY} = ? GROUP BY r.voice_session_id, r.call_id
+    `)
+    .all(threadId))
+    limitCallThatKnows(database, call);
+}
+
+/**
+ * The call knows something that was taken back, and goes on. From here on none of its words are told
+ * to a later model, and what was told of them is taken back.
+ */
+export function limitCallThatKnows(database: Database, call: Told): void {
+  const { sessionId } = call;
   const pointers = new ContextPointerStore(database, { ensureSchema: false });
-  for (const { sessionId, providerSessionId } of calls) {
-    limitCallAtReset(database, sessionId, providerSessionId);
+  limitCallAtReset(database, sessionId, call.providerSessionId);
+  for (const providerSessionId of connectionsOf(database, call)) {
     withdrawSaidOnCall(database, sessionId, providerSessionId);
+    if (!tableExists(database, "call_episode_summaries")) continue;
     // Written when its connection dropped. The recap at the end of the call replaces it.
     for (const { id } of database
       .query<{ id: string }, [string, string]>(`

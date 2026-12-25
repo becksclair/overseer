@@ -121,14 +121,19 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { createCallReads, limitCallsThatHeard } from "./call-reads.ts";
+import {
+  createCallReads,
+  limitCallThatKnows,
+  limitCallsServedBy,
+  limitCallsThatHeard,
+} from "./call-reads.ts";
 import {
   restoreArchiveSearch,
   rewriteClearedArchives,
   rewriteKeptOutArchives,
   settleIngestion,
 } from "./conversation-archive.ts";
-import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
+import { inOneTransaction, onLegWithdrawn, onReadsWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import {
   EVENT_TASK,
@@ -1107,6 +1112,10 @@ export class Ledger {
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
     onLegWithdrawn(this.database, (sessionId) => forgetInObjectives(this.database, sessionId));
+    onReadsWithdrawn(this.database, {
+      call: (call) => limitCallThatKnows(this.database, call),
+      thread: (threadId) => limitCallsServedBy(this.database, threadId),
+    });
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }

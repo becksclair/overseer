@@ -49,6 +49,7 @@ import {
 import { kateTextPrompt, type PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
+import { describeSaid } from "./said-elsewhere.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { loadNodeReplSkillGuidance, TWO_TIER_ROUTING_GUIDANCE } from "./node-repl-worker.ts";
 
@@ -383,6 +384,7 @@ export function brainFromEnvironment(
     systemPrompt: BRAIN_SYSTEM_PROMPT,
     ...(ownerClock && { localClock: () => ownerClock.describe() }),
     ...(foregroundPointerIndex && { foregroundPointerIndex }),
+    describeTold: (told) => describeSaid(told, ownerClock?.timeZone),
     ...(sessionPersona && {
       foregroundSystemPrompt: (threadId: string) => {
         const sessionId = parseThreadId(threadId).voiceSessionId;

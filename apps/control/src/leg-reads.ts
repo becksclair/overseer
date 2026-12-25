@@ -8,7 +8,8 @@ import { cutRecords } from "@overseer/brain-operator";
 const TABLE = `
   CREATE TABLE IF NOT EXISTS leg_reads (
     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-    -- A Brain thread, or 'subagent:<id>' or 't3_thread:<id>' for what it gave to such work.
+    -- A Brain thread, or 'subagent:<id>' or 't3_thread:<id>' for what it gave to such work, or
+    -- 'call:<connection>' for what a call was told.
     thread_id TEXT NOT NULL,
     -- The last record of the thread before it first opened this. Work counts from its beginning.
     after_sequence INTEGER NOT NULL,
@@ -38,13 +39,15 @@ export function hasLegReads(database: Database): boolean {
 }
 
 type Thread = { sessionId: string; threadId: string };
-type Opened = { pointerId: string; parentSessionId: string; kind: string; refId: string };
+export type Opened = { pointerId: string; parentSessionId: string; kind: string; refId: string };
 /** Work that a thread instructs, by the names that its pointer has. */
 export type InstructedWork = { kind: "subagent" | "t3_thread"; refId: string };
 export type WithdrawnRead = Thread & { helper?: string };
 
 const workThread = ({ kind, refId }: { kind: string; refId: string }) => `${kind}:${refId}`;
-const isWorkThread = /^(subagent|t3_thread):(.+)$/s;
+const isWorkThread = /^(subagent|t3_thread|call):(.+)$/s;
+/** The name under which it is recorded what a call was told on one of its connections. */
+export const callThread = (providerSessionId: string) => `call:${providerSessionId}`;
 const IS_WORK = "(thread_id GLOB 'subagent:*' OR thread_id GLOB 't3_thread:*')";
 
 const listeners = new WeakMap<Database, Set<(withdrawn: WithdrawnRead) => void>>();
@@ -65,6 +68,17 @@ const takers = new WeakMap<Database, (sessionId: string) => void>();
 /** Called in the transaction that takes a leg back, for what else holds something of it. */
 export const onLegWithdrawn = (database: Database, take: (sessionId: string) => void): void =>
   void takers.set(database, take);
+
+type Knowers = {
+  /** A call was told it, on this connection. */
+  call: (call: { sessionId: string; providerSessionId: string }) => void;
+  /** A Brain thread had read it of another session. */
+  thread: (threadId: string) => void;
+};
+const knowers = new WeakMap<Database, Knowers>();
+/** Called in the transaction that takes something back, for the calls that may go on knowing it. */
+export const onReadsWithdrawn = (database: Database, take: Knowers): void =>
+  void knowers.set(database, take);
 
 /** One commit for everything a withdrawal changes. Running threads hear of it only afterwards. */
 export function inOneTransaction<T>(database: Database, work: () => T): T {
@@ -165,11 +179,17 @@ function withdraw(database: Database, where: string, param: string): void {
   inOneTransaction(database, () => {
     const threads = database
       .query<
-        { session_id: string; thread_id: string; after_sequence: number; uncertain: number },
+        {
+          session_id: string;
+          thread_id: string;
+          after_sequence: number;
+          uncertain: number;
+          isForeign: number;
+        },
         [string]
       >(`
         SELECT session_id, thread_id, min(after_sequence) AS after_sequence,
-          min(uncertain) AS uncertain
+          min(uncertain) AS uncertain, max(source_session_id <> session_id) AS isForeign
         FROM leg_reads WHERE ${where} GROUP BY thread_id
       `)
       .all(param);
@@ -181,8 +201,15 @@ function withdraw(database: Database, where: string, param: string): void {
       thread_id: threadId,
       after_sequence,
       uncertain,
+      isForeign,
     } of threads) {
       const [, kind, refId = ""] = isWorkThread.exec(threadId) ?? [];
+      if (kind === "call") {
+        // It cannot lose what it heard, so its own words are not told on.
+        database.query("DELETE FROM leg_reads WHERE thread_id = ?").run(threadId);
+        knowers.get(database)?.call({ sessionId, providerSessionId: refId });
+        continue;
+      }
       if (kind === "subagent") removeHelper(database, sessionId, refId);
       else if (kind === "t3_thread") {
         hideJob(database, sessionId, refId, uncertain);
@@ -195,7 +222,10 @@ function withdraw(database: Database, where: string, param: string): void {
         database
           .query(`DELETE FROM leg_reads WHERE ${where} AND thread_id = ?`)
           .run(param, threadId);
-      } else cutThread(database, threadId, after_sequence);
+      } else {
+        cutThread(database, threadId, after_sequence);
+        if (isForeign) knowers.get(database)?.thread(threadId);
+      }
       told.set(threadId, { sessionId, threadId, ...(kind === "subagent" && { helper: refId }) });
     }
   });

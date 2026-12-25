@@ -95,7 +95,8 @@ import {
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import { callLimit, limitCall, readCleared } from "./call-limits.ts";
-import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
+import { forgetCallReads, recapPieces, recapSessions, recordCallReads } from "./call-reads.ts";
+import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
@@ -3328,25 +3329,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /**
    * Its call counts as one that had the Reset once one of these sessions has one. Ask it right before
    * telling, since a part of a text can arrive without the rest. If it returns false, tell nothing.
+   * `pieces` are the pieces of it that can be taken back on their own.
    */
   const noteTold = (
     { voiceSessionId: sessionId, providerSessionId }: CallIdentity,
     sources: Iterable<string>,
+    pieces: readonly Opened[] = [],
     readAt?: string,
   ): boolean => {
     try {
-      recordCallReads(ledger.database, { sessionId, providerSessionId }, sources, readAt);
+      recordCallReads(ledger.database, { sessionId, providerSessionId }, sources, readAt, pieces);
       return true;
     } catch (error) {
       options.onError?.(error);
       return false;
     }
   };
-  const recapsOf = (items: readonly AmbientItem[] = []) =>
-    recapSessions(
-      ledger.database,
-      items.map(({ key }) => key),
-    );
+  const recapsOf = (items: readonly AmbientItem[] = []) => {
+    const episodeIds = items.map(({ key }) => key);
+    return {
+      sessions: recapSessions(ledger.database, episodeIds),
+      pieces: recapPieces(ledger.database, episodeIds),
+    };
+  };
   const recentWeather = (fix: CallLocality) => {
     const key = weatherKey(fix);
     const cached = weatherByLocality.get(key);
@@ -7871,12 +7876,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   voiceSessionId: sessionId,
                   providerSessionId: call.providerSessionId,
                 };
-                const heard = [
-                  ...recapsOf(ownerBriefing?.included.get("episodes")),
-                  ...(typed?.sessions ?? []),
-                ];
+                const recaps = recapsOf(ownerBriefing?.included.get("episodes"));
+                const heard = [...recaps.sessions, ...(typed?.sessions ?? [])];
+                const pieces = [...recaps.pieces, ...(typed?.given ?? [])];
                 if (typed) nextConnection.heardOthers = true;
-                if (!noteTold(told, heard, briefedAt))
+                if (!noteTold(told, heard, pieces, briefedAt))
                   throw new Error("What the call was told could not be recorded");
                 connection = nextConnection;
                 if (!analysisSwap && settings.state !== "applied")
@@ -10396,6 +10400,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (index.hasUntrusted) connection.privateStartup = true;
         if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
+        const titled = named.filter(({ pointerId }) => index.titled.has(pointerId));
         const { pointerBinding } = connection;
         const worded = toldPointers(
           call,
@@ -10417,9 +10422,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             if (tellable.size === named.length)
               return noteTold(
                 call,
-                named.flatMap(({ pointerId, parentSessionId }) =>
-                  index.titled.has(pointerId) ? parentSessionId : [],
-                ),
+                titled.map(({ parentSessionId }) => parentSessionId),
+                titled,
               );
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
@@ -10540,12 +10544,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ownsSessionSince(ledger.database, sessionId, active.ownerEventId) &&
               (!restores || canPeekContext(sessionId));
             if (!mayTell) return false;
-            if (isCurrent())
-              return (
-                source !== "episodes" ||
-                withdraws === true ||
-                noteTold({ voiceSessionId: sessionId, providerSessionId }, recapsOf(items))
-              );
+            if (isCurrent()) {
+              if (source !== "episodes" || withdraws === true) return true;
+              const { sessions, pieces } = recapsOf(items);
+              return noteTold({ voiceSessionId: sessionId, providerSessionId }, sessions, pieces);
+            }
             // What it was made from is outdated, perhaps only in part.
             queueMicrotask(() => pruneAmbient(ambient));
             return false;
@@ -10890,6 +10893,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return noteTold(
             call,
             found.map(({ parentSessionId }) => parentSessionId),
+            found,
           );
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
