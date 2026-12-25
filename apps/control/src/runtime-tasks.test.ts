@@ -736,9 +736,11 @@ describe("sending work back to the operator", () => {
           if (ending !== "approved in vain" && !isKeptOut) {
             // Its answer says what was true before the tap, and she is to say that answer.
             await finish("The email still waits for your approval");
-            expect(openAiRealtime.watched.at(-1)!.brief).toContain(
-              "written before its author knew",
-            );
+            expect(openAiRealtime.watched.at(-1)).toMatchObject({
+              brief: expect.stringContaining("written before its author knew"),
+              // It is about a result this connection is handed.
+              thisConnectionOnly: true,
+            });
             return;
           }
 
@@ -897,6 +899,9 @@ describe("sending work back to the operator", () => {
     const whenSending = () => told().at(-1)?.standing?.whenSending;
     try {
       await until(() => facts().length === 1);
+      // Each new connection is told these afresh.
+      await until(() => openAiRealtime.watched.some(({ key }) => key === "plugins"));
+      for (const fact of openAiRealtime.watched) expect(fact.thisConnectionOnly).toBeTrue();
       expect(facts()[0]).toContain(`through "Fastmail" needs the owner's approval`);
       expect(facts()[0]).toContain("Preparing a draft takes no approval.");
       expect(facts()[0]).toContain("A connected screen can show the card now.");
