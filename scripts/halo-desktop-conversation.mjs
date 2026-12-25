@@ -324,6 +324,15 @@ const connects = (page) => page.evaluate(() => window.qaCall.connects);
 const connectsIn = (page, count) =>
   page.waitForFunction((wanted) => window.qaCall.connects.length >= wanted, count);
 
+/** The chat ends above the composer and still shows its newest message. */
+const endsAbove = () => {
+  const timeline = document.querySelector("#timeline");
+  const { bottom } = timeline.getBoundingClientRect();
+  const { top } = document.querySelector(".composer").getBoundingClientRect();
+  const below = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight;
+  return bottom <= top + 1 && bottom > top - 20 && below < 2;
+};
+
 /** The daemon names the leg for each call and message, and a break never ends a call. */
 export async function proveLegs(page, { served, theme, picture, closeSettings }) {
   const NEW = "with-new-settings";
@@ -413,6 +422,14 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   await page.locator('.attachment-chip[data-state="missing"]').getByText("plan.pdf").waitFor();
   assert.equal(await input.inputValue(), "Here is the plan");
   assert.equal(await isSent("Here is the plan"), false);
+  // However high the composer is, and while a long draft is written.
+  await page.waitForFunction(endsAbove);
+  await input.fill("Bring\nthe\nplan\nfor\nthe");
+  await input.press("End");
+  await input.pressSequentially(" pier");
+  await page.waitForFunction(endsAbove);
+  await input.fill("Here is the plan");
+  await page.waitForFunction(endsAbove);
   for (const mode of ["light", "dark"]) {
     await theme(mode);
     await page.waitForTimeout(500);
