@@ -6,7 +6,13 @@ import type { SourceLabel } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
-import { pluginSources, recordedSources, recordSources } from "./source-labels.ts";
+import {
+  ambientSources,
+  helperSource,
+  pluginSources,
+  recordedSources,
+  recordSources,
+} from "./source-labels.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -173,4 +179,24 @@ test("a plugin is known by its name, and one that shows a camera or a secret sta
   expect(pluginSources("whatsapp-mcp")).toEqual([{ kind: "whatsapp", ref: "whatsapp-mcp" }]);
   expect(pluginSources("tide-tables")).toEqual([{ kind: "connector", ref: "tide-tables" }]);
   expect(pluginSources("cam-kontrol")).toBeUndefined();
+});
+
+test("what a call is told of its own accord brings the labels of what it was made from", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const club = exchange(ledger, "today", "What did the club say?", "They meet on Tuesday");
+  recordSources(database, "today", club, [chat]);
+  const recap = (topic: string, tasks: readonly string[]) =>
+    ledger.contextPointers.getPointer(recapOf(ledger, "today", topic, tasks).pointerId)!.refId;
+  const labelled = recap("climbing", [club]);
+  const old = recap("kites", []);
+  expect(ambientSources(database, "today", "episodes", [labelled, old])).toEqual([chat]);
+  expect(ambientSources(database, "today", "episodes", [old])).toEqual([]);
+
+  // A result counts with what its helper read. Without a record nobody knows what that was.
+  recordSources(database, "today", helperSource("helper-1"), [{ kind: "mail" }]);
+  expect(ambientSources(database, "today", "results", ["helper-1"])).toEqual([{ kind: "mail" }]);
+  expect(ambientSources(database, "today", "results", ["helper-1", "helper-2"])).toBeUndefined();
+  expect(ambientSources(database, "today", "calendar", ["event"])).toEqual([{ kind: "calendar" }]);
 });

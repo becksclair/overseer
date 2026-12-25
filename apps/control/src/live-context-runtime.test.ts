@@ -1,11 +1,11 @@
-import { eventEnvelopeSchema } from "@overseer/protocol";
+import { eventEnvelopeSchema, type Sources } from "@overseer/protocol";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, type OrdinaryDialogue } from "@overseer/provider-openai";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { Ledger } from "./ledger.ts";
@@ -19,7 +19,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: string;
       instructions: string;
       greetingHint?: string;
-      allowCleanStartupCapture?: boolean;
+      startup?: { sources: Sources };
       ownerBriefingCovers?: readonly string[];
       analysisSwap?: "enter" | "exit";
     }> = [];
@@ -43,7 +43,7 @@ describe("GPT-Live owner context integration", () => {
         voiceSessionId: string;
         persona: { effectiveLiveInstructions: string };
         greetingHint?: string;
-        allowCleanStartupCapture?: boolean;
+        startup?: { sources: Sources };
         ownerBriefingCovers?: readonly string[];
         analysisSwap?: "enter" | "exit";
       }) {
@@ -52,7 +52,7 @@ describe("GPT-Live owner context integration", () => {
           voiceSessionId: input.voiceSessionId,
           instructions: input.persona.effectiveLiveInstructions,
           greetingHint: input.greetingHint,
-          allowCleanStartupCapture: input.allowCleanStartupCapture,
+          startup: input.startup,
           ownerBriefingCovers: input.ownerBriefingCovers,
           analysisSwap: input.analysisSwap,
         });
@@ -156,8 +156,8 @@ describe("GPT-Live owner context integration", () => {
       expect(createdCalls[0]!.instructions).toContain("Bex builds Overseer");
       expect(createdCalls[0]!.instructions).toContain("cursed plans");
       expect(createdCalls[0]!.instructions).toContain("Auth middleware cleanup");
-      // Personal Reference / Now.md / T3 count as personal reads -> keep startup capture caller-only.
-      expect(createdCalls[0]!.allowCleanStartupCapture).toBeUndefined();
+      // Notes and coding threads are in her instructions, so what she says may draw on them.
+      expect(createdCalls[0]!.startup?.sources).toEqual([{ kind: "notes" }, { kind: "coding" }]);
 
       const endpoint = `http://127.0.0.1:${runtime.port}/v1/settings/standing-instructions`;
       const rule =
@@ -300,11 +300,7 @@ describe("GPT-Live owner context integration", () => {
 
   test("OpenAiLiveGateway preserves bidirectional ordinary dialogue capture for owner_memory background while still tainting untrusted briefings", async () => {
     using timers = stoppedClock();
-    const settled: Array<{
-      providerSessionId: string;
-      userStartMs: number;
-      assistantStartMs?: number;
-    }> = [];
+    const settled: OrdinaryDialogue[] = [];
     let push!: (frame: Record<string, unknown>) => void;
     const gw = new OpenAiLiveGateway({
       apiKey: "test",
@@ -328,7 +324,7 @@ describe("GPT-Live owner context integration", () => {
       voiceSessionId: "cap-1",
       sdp: "v=0\r\n",
       persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
-      allowCleanStartupCapture: true,
+      startup: { sources: [] },
       contextSnapshot: {
         schemaVersion: 1,
         snapshotId: "snap-1",
@@ -486,7 +482,7 @@ describe("GPT-Live owner context integration", () => {
     const createdCalls: Array<{
       voiceSessionId: string;
       instructions: string;
-      allowCleanStartupCapture?: boolean;
+      startup?: { sources: Sources };
       ownerBriefingCovers?: readonly string[];
       analysisSwap?: "enter" | "exit";
     }> = [];
@@ -521,7 +517,7 @@ describe("GPT-Live owner context integration", () => {
       async createCall(input: {
         voiceSessionId: string;
         persona: { effectiveLiveInstructions: string };
-        allowCleanStartupCapture?: boolean;
+        startup?: { sources: Sources };
         ownerBriefingCovers?: readonly string[];
         analysisSwap?: "enter" | "exit";
       }) {
@@ -529,7 +525,7 @@ describe("GPT-Live owner context integration", () => {
         createdCalls.push({
           voiceSessionId: input.voiceSessionId,
           instructions: input.persona.effectiveLiveInstructions,
-          allowCleanStartupCapture: input.allowCleanStartupCapture,
+          startup: input.startup,
           ownerBriefingCovers: input.ownerBriefingCovers,
           analysisSwap: input.analysisSwap,
         });
@@ -601,7 +597,7 @@ describe("GPT-Live owner context integration", () => {
     });
 
     try {
-      // 1. Clean Collective-only startup preserves allowCleanStartupCapture: true.
+      // 1. The owner's own memory is no outside source.
       const s1 = await openSocket(runtime.port!, {
         type: "start",
         sessionId: "sess-clean",
@@ -618,7 +614,7 @@ describe("GPT-Live owner context integration", () => {
           sdp: "v=0\r\n",
         }),
       });
-      expect(createdCalls[0]!.allowCleanStartupCapture).toBe(true);
+      expect(createdCalls[0]!.startup?.sources).toEqual([]);
       expect(createdCalls[0]!.ownerBriefingCovers).toEqual(["memory"]);
 
       // Mid-call recall uses fixture only (never calls live hindsight.recallBackground) and
@@ -651,6 +647,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_edge_1",
         role: "user",
         text: "We should remember to review the pre-swap retry shim later.",
+        sources: [],
         startMs: 100,
       });
       runtime.recordVoiceTurn({
@@ -658,6 +655,7 @@ describe("GPT-Live owner context integration", () => {
         providerSessionId: "live_edge_1",
         role: "assistant",
         text: "Got it, we will check the retry shim.",
+        sources: [{ kind: "mail" }],
         startMs: 200,
       });
       ledger.appendEvent("sess-clean", s1.epoch, {
@@ -688,7 +686,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(enterRes.status).toBe(200);
-      expect(createdCalls[1]!.allowCleanStartupCapture).toBeUndefined();
+      expect(createdCalls[1]!.startup?.sources).toBeUndefined();
 
       const exitRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
@@ -701,7 +699,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(exitRes.status).toBe(200);
-      expect(createdCalls[2]!.allowCleanStartupCapture).toBeUndefined();
+      expect(createdCalls[2]!.startup?.sources).toBeUndefined();
       expect(createdCalls[2]!.instructions).toContain("Bex loves dry humor.");
       expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory"]);
 
@@ -719,7 +717,7 @@ describe("GPT-Live owner context integration", () => {
       expect(JSON.stringify(indexed)).not.toContain("private banking screen details");
       expect(JSON.stringify(indexed)).not.toContain("Inspect sensitive desktop window");
 
-      // Second call on the same session without Reset has prior dialogue -> no allowCleanStartupCapture.
+      // The next call starts with the dialogue of this one, and with its sources.
       await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -729,7 +727,7 @@ describe("GPT-Live owner context integration", () => {
           sdp: "v=0\r\n",
         }),
       });
-      expect(createdCalls[3]!.allowCleanStartupCapture).toBeUndefined();
+      expect(createdCalls[3]!.startup?.sources).toEqual([{ kind: "mail" }]);
       expect(createdCalls[3]!.instructions).toContain("pre-swap retry shim");
       expect(createdCalls[3]!.instructions).not.toContain("private banking screen details");
       expect(createdCalls[3]!.instructions).not.toContain("Inspect sensitive desktop window");

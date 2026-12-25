@@ -477,7 +477,7 @@ describe("quietPrep fallback over loopback", () => {
           policyBlocked: () => false,
         },
       });
-    expect(await once()).toEqual({ completed: true, brief: BRIEF });
+    expect(await once()).toEqual({ completed: true, brief: BRIEF, sources: [] });
     expect(await once()).toEqual({ completed: false, unsent: true });
     expect([primary.fixture.requests.length, backup.fixture.requests.length]).toEqual([0, 1]);
     expect(rows()).toMatchObject([

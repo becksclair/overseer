@@ -103,9 +103,15 @@ import {
   type CallEpisodeTurnInput,
   type EpisodeRefinerBrain,
 } from "./call-episodes.ts";
-import { fastPeekPointers, fastPeekText, type FastPeekHit } from "./context-pointer-peek.ts";
+import {
+  fastPeekPointers,
+  fastPeekText,
+  sourcesOfPointer,
+  type FastPeekHit,
+} from "./context-pointer-peek.ts";
 import {
   computePointerIndexDelta,
+  isUntrustedPointerTrust,
   renderLivePointerIndex,
   type PointerIndexSnapshot,
 } from "./context-pointers.ts";
@@ -183,7 +189,10 @@ import {
   voiceTurnLeg,
   type VoiceSettings,
   type SessionCall,
+  ContextSources,
   joinSources,
+  type SourceKind,
+  type SourceLabel,
   type Sources,
 } from "@overseer/protocol";
 import type {
@@ -235,9 +244,18 @@ import {
   type VoiceCallEndRequest,
 } from "./voice-call-tools.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
-import { recordSources } from "./source-labels.ts";
+import {
+  ambientSources,
+  recordedSources,
+  recordSources,
+  snapshotSources,
+} from "./source-labels.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
-import { WatchRulesBroker, type AmbiguousEventTriager } from "./watch-rules.ts";
+import {
+  WatchRulesBroker,
+  type AmbiguousEventTriager,
+  type WatchEventRecord,
+} from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
 import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
@@ -720,7 +738,7 @@ export type OperatorRuntimeOptions = Omit<
       contextSnapshot: ContextSnapshot;
       greetingHint?: string;
       ownerBriefingCovers?: readonly OwnerBriefingArea[];
-      allowCleanStartupCapture?: boolean;
+      startup?: { sources: Sources };
       priorDialogueAgeMs?: number;
       onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
     }): Promise<{
@@ -745,6 +763,7 @@ export type OperatorRuntimeOptions = Omit<
       output: unknown;
       createResponse?: boolean;
       responseInstructions?: string;
+      sources?: Sources;
     }): Promise<void>;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
@@ -783,6 +802,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
       trust?: "untrusted" | "owner_memory" | "daemon";
+      sources?: Sources;
     }): void;
     /** Silent owner whisper-steer injected into an active SkyPhone call. */
     deliverPhoneWhisper?(input: {
@@ -799,6 +819,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       key: string;
       brief: string;
+      sources?: Sources;
       standing?: { whenSending?: string };
     }): boolean;
     bindVisualTurnGeneration?(input: {
@@ -844,6 +865,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId?: string;
       content: string | (() => string | undefined);
       key?: string;
+      sources?: Sources;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -1140,6 +1162,12 @@ export async function fitImageAttachments(attachments: OperatorAttachment[], bra
   }
   return prepared;
 }
+
+/** Labels without anything more exact. */
+const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ kind }));
+
+const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
+  from(source === "connector" ? "connector" : "coding");
 
 /** What was found for a request, and where. Without sources, memory must not keep what uses it. */
 type LabelledText = { text: string; sources: Sources };
@@ -1750,6 +1778,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
     episodeSaved?: boolean;
     privateStartup?: boolean;
+    /** What her turns until now drew on. */
+    spoken: ContextSources;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
     endingReason?: string;
     sessionChannel?: SessionChannel;
@@ -3268,6 +3298,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             : openAi.scenes?.context()
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
+        sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId)?.sources,
       });
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
@@ -5619,7 +5650,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         let queuedOnCall = false;
         for (const [voiceSessionId, conn] of openAiConnections) {
           if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
-          if (nudgeOwner(voiceSessionId, conn, { content, key })) queuedOnCall = true;
+          if (nudgeOwner(voiceSessionId, conn, { content, key, sources: watchSources(event) }))
+            queuedOnCall = true;
         }
         return queuedOnCall;
       },
@@ -5639,6 +5671,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               event.kind,
               detail,
             ),
+            sources: watchSources(event),
           });
         }
       },
@@ -5773,6 +5806,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: sessionId,
         providerSessionId: voice.providerSessionId,
         brief: controlPrompts(sessionLocale(sessionId)).motionClearedBrief,
+        sources: from("location"),
       });
       return;
     }
@@ -5789,6 +5823,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: sessionId,
       providerSessionId: voice.providerSessionId,
       brief: motionBrief(motion, sessionLocale(sessionId)),
+      sources: from("location"),
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
@@ -5897,6 +5932,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerSessionId: c.providerSessionId,
         brief,
         trust: "untrusted",
+        // The daemon keeps these cards itself, like the owner's reminders.
+        sources: [],
         volatile: true,
         isCurrent,
       });
@@ -6072,6 +6109,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerSessionId: connection.providerSessionId,
           key: "approval-card",
           brief: controlPrompts(sessionLocale(change.sessionId)).approvalCardBrief(change),
+          sources: [],
         });
       },
       onApprovalScreen: (sessionId) => {
@@ -6943,9 +6981,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (ownerBriefing?.diagnosticSummary) {
                 console.log(`Owner briefing attached: ${ownerBriefing.diagnosticSummary}`);
               }
-              // Only precise sensor locality, personal-read/external startup sources, or an active
-              // Analysis Mode swap taint assistant replies for automatic Hindsight capture; device
-              // name/timezone and trusted Collective memories/episodes preserve bidirectional capture.
+              // What such a call says is not the owner's own word alone, so its recap is outside
+              // text for the calls after it, and no other call forks from it.
               const privateStartup = Boolean(
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
@@ -7051,10 +7088,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         !service.ownsOpenAiCall(effectiveToolContext)
                       )
                         return;
-                      const ids = [voiceTurnId(providerSessionId, "user", userStartMs)];
-                      if (!connection.privateStartup && assistantStartMs !== undefined)
-                        ids.push(voiceTurnId(providerSessionId, "assistant", assistantStartMs));
-                      connection.capture(ids);
+                      connection.capture([
+                        ...(userStartMs === undefined
+                          ? []
+                          : [voiceTurnId(providerSessionId, "user", userStartMs)]),
+                        ...(assistantStartMs === undefined
+                          ? []
+                          : [voiceTurnId(providerSessionId, "assistant", assistantStartMs)]),
+                      ]);
                     },
                   }),
                 signal: creation.abort.signal,
@@ -7179,13 +7220,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ...(ownerBriefing?.coveredAreas.length
                   ? { ownerBriefingCovers: ownerBriefing.coveredAreas }
                   : {}),
-                ...(isOwnerSession &&
-                !analysisSwap &&
-                !privateStartup &&
-                !initialContext.tasks.length &&
-                !initialContext.dialogue.length
-                  ? { allowCleanStartupCapture: true }
-                  : {}),
+                startup: {
+                  sources:
+                    isOwnerSession && !analysisSwap
+                      ? joinSources([
+                          snapshotSources(ledger.database, sessionId, initialContext),
+                          surroundings.location ? from("location") : [],
+                          surroundings.weather ? from("location", "web") : [],
+                          surroundings.motion ? from("location") : [],
+                          ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
+                            ambientSources(
+                              ledger.database,
+                              sessionId,
+                              about,
+                              items.map(({ key }) => key),
+                            ),
+                          ),
+                        ])
+                      : undefined,
+                },
                 ...(Number.isFinite(newestAt)
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                   : {}),
@@ -7236,6 +7289,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       ambient,
                       briefedFingerprints: new Set(recoveringMediaConnection?.briefedFingerprints),
                       privateStartup,
+                      spoken: recoveringMediaConnection?.spoken ?? new ContextSources(),
                       ...(recoveringMediaConnection?.lastKnownRegister
                         ? { lastKnownRegister: recoveringMediaConnection.lastKnownRegister }
                         : {}),
@@ -8064,6 +8118,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             nudgeOwner(id, conn, {
               key: "phone-errand:" + errandId,
               content: outcome.venueName + " — " + outcome.notes,
+              sources: from("phone"),
             });
           }
         } catch (error) {
@@ -8102,6 +8157,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: connection.providerSessionId,
       key,
       brief,
+      sources: [],
       ...(standing && { standing }),
     });
     if (noted) notedBriefs[key].set(connection, brief);
@@ -8363,6 +8419,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
             : output,
         createResponse: false,
+        sources: recordedSources(ledger.database, task.sessionId, task.taskId)?.sources,
       });
       return true;
     } catch (error) {
@@ -9335,12 +9392,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   function nudgeOwner(
     voiceSessionId: string,
     { providerSessionId, ownerEventId }: OpenAiConnection,
-    { content, key }: { content: string | (() => string); key?: string },
+    { content, key, sources }: { content: string | (() => string); key?: string; sources: Sources },
   ) {
     return options.openAiRealtime?.enqueueIdleNudge?.({
       voiceSessionId,
       providerSessionId,
       key,
+      sources,
       content() {
         if (closing || !ownsSessionSince(ledger.database, voiceSessionId, ownerEventId)) return;
         return typeof content === "string" ? content : content();
@@ -9436,6 +9494,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
+      sources,
       isCurrent: current,
       onSent,
     });
@@ -9449,7 +9508,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     child?: (
       signal: AbortSignal,
       current: () => boolean,
-    ) => Promise<{ completed: boolean; brief?: string; unsent?: true }>,
+    ) => Promise<{ completed: boolean; brief?: string; sources?: Sources; unsent?: true }>,
     context?: QuietLookupContext,
   ): Promise<{ completed: boolean; brief?: string; sources?: Sources }> => {
     if (
@@ -9738,6 +9797,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           brief,
           volatile: true,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
+          sources: joinSources(
+            named
+              .filter(({ parentSessionId }) => parentSessionId === call.voiceSessionId)
+              .map(
+                ({ sources, trust }) =>
+                  sources ?? (isUntrustedPointerTrust(trust) ? undefined : []),
+              ),
+          ),
         });
       }
       connection.pointerSnapshot = index.snapshot;
@@ -9790,11 +9857,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const { providerSessionId } = connection;
         if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
+        const { source, keys } = message;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
           brief: message.brief,
           trust: withdraws ? "daemon" : message.trust,
+          sources: withdraws ? [] : ambientSources(ledger.database, sessionId, source, keys),
           volatile: !withdraws,
           withdraws,
           isCurrent: () => {
@@ -10032,13 +10101,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.surroundings?.weather === weather &&
       isFreshWeather(weather);
     const hasMotion = () => connection.surroundings?.motion === motion && !!parseCallMotion(motion);
-    const sendFact = (brief: string, valid: () => boolean, trust: "untrusted" | "owner_memory") =>
+    const sendFact = (
+      brief: string,
+      valid: () => boolean,
+      trust: "untrusted" | "owner_memory",
+      sources: Sources,
+    ) =>
       options.openAiRealtime?.addBackground?.({
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         brief,
         volatile: true,
         trust,
+        sources,
         isCurrent: () => pointerConnection(call) === connection && valid(),
       });
     if (hasLocation()) connection.privateStartup = true;
@@ -10046,11 +10121,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       service.conversationDeviceContext(call.voiceSessionId, undefined, connection.callDevice),
       () => true,
       "owner_memory",
+      [],
     );
     if (location && hasLocation())
-      sendFact(locationBrief(location, locale), hasLocation, "untrusted");
-    if (weather && hasWeather()) sendFact(weather.brief, hasWeather, "untrusted");
-    if (motion && hasMotion()) sendFact(motionBrief(motion, locale), hasMotion, "owner_memory");
+      sendFact(locationBrief(location, locale), hasLocation, "untrusted", from("location"));
+    if (weather && hasWeather())
+      sendFact(weather.brief, hasWeather, "untrusted", from("location", "web"));
+    if (motion && hasMotion())
+      sendFact(motionBrief(motion, locale), hasMotion, "owner_memory", from("location"));
   };
   const handleOpenAiContextCompacted = (call: CallIdentity) => {
     sendPointerIndex(call, true);
@@ -10145,6 +10223,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       brief: fastPeekText(hits),
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",
+      sources: joinSources(
+        found.map((pointer) =>
+          sourcesOfPointer(pointer, pointer.trust, pointer.parentSessionId !== call.voiceSessionId),
+        ),
+      ),
     });
     (connection.deliveredPeeks ??= new Set()).add(key);
   };
@@ -10278,10 +10361,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
       );
       if (result.completed && result.brief) {
-        // It was written from the conversation, and nothing says what that drew on.
+        // It was written from the conversation and the briefs before it too.
+        const spoken = openAiConnections.get(request.call.voiceSessionId)?.spoken.current;
         deliverContextBrief(request.call, lane, request.current, {
           text: result.brief,
-          sources: undefined,
+          sources: joinSources([
+            result.sources,
+            spoken,
+            ...lane.briefs.map(({ sources }) => sources),
+          ]),
         });
       } else if (request.current()) {
         contextLedger?.lookup(request.call.voiceSessionId, "background_lookup", {
@@ -10305,8 +10393,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const context = lookup.ready;
     if (!context || currentSurroundings(sessionId) !== surroundings) return;
     const call = { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId };
-    const background = (brief: string) =>
-      options.openAiRealtime?.addBackground?.({ ...call, brief });
+    const background = (brief: string, ...more: SourceKind[]) =>
+      options.openAiRealtime?.addBackground?.({
+        ...call,
+        brief,
+        sources: from("location", ...more),
+      });
     const locale = sessionLocale(sessionId);
     const location = localContextLocation(context);
     if (location && !surroundings.location) {
@@ -10334,7 +10426,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const cached = recentWeather(weatherLocation);
     if (cached) {
       surroundings.weather = cached;
-      background(cached.brief);
+      background(cached.brief, "web");
       return;
     }
     const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(
@@ -10351,7 +10443,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const prefix = `Weather for ${weatherLocation.locality} (checked ${new Date(fetchedAt).toISOString()}): `;
     const weather = { fetchedAt, observedAt: measured.observedAt, brief: prefix + measured.brief };
     surroundings.weather = weather;
-    background(weather.brief);
+    background(weather.brief, "web");
     // Cache the provider's observation. An operator's wording belongs to its own call.
     for (const [key, entry] of weatherByLocality)
       if (!isFreshWeather(entry, fetchedAt)) weatherByLocality.delete(key);
@@ -10482,10 +10574,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
         continue;
       if (failed) {
-        plan.lane.briefs.push({ text: failed, sources: [{ kind: "whatsapp" }] });
+        plan.lane.briefs.push({ text: failed, sources: from("whatsapp") });
         options.openAiRealtime?.addBackground?.({
           ...plan.call,
           brief: failed,
+          sources: from("whatsapp"),
           isCurrent: plan.stillHere,
         });
       }
@@ -10498,6 +10591,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const relevant = delivery === "nudge" ? fresh : fresh.filter((u) => plan.announce.has(u.key));
       if (relevant.length)
         nudgeOwner(plan.call.voiceSessionId, plan.conn, {
+          sources: from("whatsapp"),
           content: () =>
             whatsappAvailable() && isPrivateConversation(plan.call.voiceSessionId)
               ? relevant
@@ -10706,7 +10800,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const briefs = lane?.briefs ?? [];
     if (!unread && briefs.length === 0) return undefined;
     const parts: LabelledText[] = [
-      ...(unread ? [{ text: unread, sources: [{ kind: "whatsapp" as const }] }] : []),
+      ...(unread ? [{ text: unread, sources: from("whatsapp") }] : []),
       ...briefs,
     ];
     const background = parts.map(({ text }) => text).join("\n");
@@ -11187,6 +11281,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      sources?: Sources;
     },
     optionsOverride?: {
       preSanitized?: boolean;
@@ -11214,15 +11309,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           phoneEntry.gate.authState,
           text,
         ));
+    const connection = openAiConnections.get(turn.voiceSessionId);
+    const label = () => {
+      connection?.spoken.add(turn.sources);
+      recordSources(ledger.database, turn.voiceSessionId, turnId, turn.sources);
+    };
     if (ledger.hasEvent(turnId)) {
       if (mustExclude) {
         ledger.setEventIngestionPolicy(turnId, "exclude");
       } else if (typeof turn.visual === "boolean") {
         ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
+        label();
       }
       return;
     }
-    const connection = openAiConnections.get(turn.voiceSessionId);
     if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
     ledger.appendEvent(
       turn.voiceSessionId,
@@ -11236,6 +11336,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       service.publish,
     );
+    // An excluded turn is never read again, unless it turns out not to be about the screen.
+    if (!mustExclude) label();
     // Only the judge can decide that an intervening turn moved past an offer.
     // passOffer carries the offer id so an older turn cannot retire a new one.
   };
@@ -11249,6 +11351,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     startMs: number;
     visual?: boolean;
     analysis?: boolean;
+    sources?: Sources;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
     // Snapshot the gate and locked state synchronously at enqueue time so unregister or unlock
@@ -11363,7 +11466,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     /** What the operator last said it was doing for that task. */
     activeTaskStep(sessionId: string) {
       const task = slot.task;
-      return task?.state === "active" && task.sessionId === sessionId ? task.step : undefined;
+      if (task?.state !== "active" || task.sessionId !== sessionId || !task.step) return undefined;
+      const { sources } = recordedSources(ledger.database, sessionId, task.taskId) ?? {};
+      return { ...task.step, sources };
     },
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;
@@ -11952,6 +12057,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      sources?: Sources;
     }) {
       if (
         phoneTrustSessions.has(turn.voiceSessionId) ||
@@ -11972,6 +12078,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       startMs: number;
       visual?: boolean;
       analysis?: boolean;
+      sources?: Sources;
     }) {
       // Never write unscrubbed text for any phone session (registered gate or phone_call channel,
       // including turns flushed synchronously while closing a phone_call connection).

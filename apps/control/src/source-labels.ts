@@ -2,10 +2,12 @@ import type { Database } from "bun:sqlite";
 import {
   joinSources,
   sourceLabelsSchema,
+  type ContextSnapshot,
   type SourceKind,
   type SourceLabel,
   type Sources,
 } from "@overseer/protocol";
+import type { AmbientSource } from "./ambient-context.ts";
 
 /** What plugins read that have a kind of their own. */
 const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
@@ -27,6 +29,46 @@ export const pluginSources = (plugin: string): Sources =>
   KEPT_OUT_PLUGINS.has(plugin)
     ? undefined
     : [{ kind: PLUGIN_KINDS[plugin] ?? "connector", ref: plugin }];
+
+/** What the calls of the owner are told of their own accord. */
+const AMBIENT_KINDS: Readonly<Record<AmbientSource, readonly SourceKind[]>> = {
+  card: [],
+  recall: [],
+  rules: [],
+  reminders: [],
+  episodes: [],
+  results: [],
+  reference: ["notes"],
+  now: ["notes"],
+  groceries: ["notes"],
+  shopping: ["notes"],
+  calendar: ["calendar"],
+  deviceCalendar: ["calendar"],
+  work: ["coding"],
+  threads: ["coding"],
+  whatsapp: ["whatsapp"],
+};
+
+/** What a briefing about these items draws on. Recaps and results bring what they were made from. */
+export function ambientSources(
+  database: Database,
+  sessionId: string,
+  source: AmbientSource,
+  keys: Iterable<string>,
+): Sources {
+  if (source === "results")
+    return joinSources(
+      [...keys].map((id) => recordedSources(database, sessionId, helperSource(id))?.sources),
+    );
+  if (source === "episodes" && hasSourceLabels(database)) {
+    const recap = database.query<{ sources: string | null }, [string]>(
+      "SELECT sources FROM context_pointers WHERE kind IN ('episode', 'live_fork') AND ref_id = ?",
+    );
+    // The owner's own recaps never ended the capture of replies, so one without labels does not.
+    return joinSources([...keys].map((id) => parseSources(recap.get(id)?.sources ?? null) ?? []));
+  }
+  return AMBIENT_KINDS[source].map((kind) => ({ kind }));
+}
 
 /** The label of a tool result. Its text stays out of memory if a source is unknown or kept out. */
 export const resultLabel = (
@@ -100,6 +142,39 @@ export function recordedSources(
     )
     .get(sessionId, source);
   return row ? { sources: parseSources(row.labels) } : undefined;
+}
+
+/** What was said or shown in these events drew on. Undefined if one of them has no label. */
+export const eventSources = (
+  database: Database,
+  sessionId: string,
+  events: readonly { eventId: string; taskId?: string | null }[],
+): Sources =>
+  joinSources(
+    events.map(
+      ({ eventId, taskId }) =>
+        (
+          recordedSources(database, sessionId, eventId) ??
+          (taskId ? recordedSources(database, sessionId, taskId) : undefined)
+        )?.sources,
+    ),
+  );
+
+/** What the dialogue and tasks that a new call starts with drew on. */
+export function snapshotSources(
+  database: Database,
+  sessionId: string,
+  { dialogue, tasks }: Pick<ContextSnapshot, "dialogue" | "tasks">,
+): Sources {
+  const turn = database.query<{ eventId: string; taskId: string | null }, [string, number]>(`
+    SELECT event_id AS eventId, json_extract(envelope_json, '$.taskId') AS taskId
+    FROM session_events WHERE session_id = ? AND sequence = ?
+  `);
+  return eventSources(
+    database,
+    sessionId,
+    [...dialogue, ...tasks].flatMap(({ sequence }) => turn.get(sessionId, sequence) ?? []),
+  );
 }
 
 /** Adds to what is recorded for a task, spoken turn, helper or message. */

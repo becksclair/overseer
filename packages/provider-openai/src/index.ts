@@ -32,12 +32,16 @@ export {
   type CausalSink,
 } from "./analysis-causal.ts";
 import {
+  ContextSources,
   contextSnapshotSchema,
   formatOpenAiLiveVoice,
+  joinSources,
   resolveVoiceLocale,
   type OPENAI_WEBRTC_DATA_CHANNEL_ID,
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
+  type SourceLabel,
+  type Sources,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -283,6 +287,8 @@ export type LiveTurn = {
   visual?: boolean;
   /** True for Analysis Mode turns, which stay excluded from Hindsight capture and context snapshots. */
   analysis?: boolean;
+  /** The outside sources it may draw on. Missing if memory must not keep it. */
+  sources?: readonly SourceLabel[];
 };
 
 export type LiveStandbyChange = {
@@ -619,7 +625,9 @@ export type LiveGatewayOptions = {
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
   /** What the operator last said it was doing for that work, and when. */
-  activeStep?: (voiceSessionId: string) => { text: string; at: number } | undefined;
+  activeStep?: (
+    voiceSessionId: string,
+  ) => { text: string; at: number; sources?: Sources } | undefined;
   /** The request that could not start, awaiting consent or held for a later attempt. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
@@ -815,6 +823,8 @@ type DialogueTurn = {
   backgroundChecked?: true;
   /** Recorded during Analysis Mode (stripped on "forget this" exit and excluded from Hindsight). */
   analysis?: true;
+  /** What the call held when it was said. */
+  sources?: Sources;
 };
 type Dialogue = DialogueTurn[];
 /**
@@ -833,7 +843,12 @@ const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
   unsettled === "screen" || unsettled === "desktop";
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
   !visual && !withheld;
-type WatchFact = { brief: string; standing?: StandingRule; toldWhenSending?: true };
+type WatchFact = {
+  brief: string;
+  sources: Sources;
+  standing?: StandingRule;
+  toldWhenSending?: true;
+};
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -1073,6 +1088,8 @@ type ActiveCall = {
   /** Event ids already handled; a re-attach replays the last few seconds. */
   seen: Set<string>;
   ordinary?: OrdinaryDialogueTracker;
+  /** The outside sources that the model has been given something of. */
+  sources: ContextSources;
   open: { user?: OpenTurn; assistant?: OpenTurn };
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
@@ -1145,7 +1162,7 @@ type ActiveCall = {
         volatile?: boolean;
         withdraws?: boolean;
         isCurrent?: () => boolean;
-        preserveCapture?: boolean;
+        sources: Sources;
         onSent?: () => void;
       }
   >;
@@ -1167,7 +1184,7 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  idleNudges: Array<{ key?: string; text: () => string | undefined }>;
+  idleNudges: Array<{ key?: string; text: () => string | undefined; sources: Sources }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
@@ -1734,11 +1751,8 @@ export class OpenAiLiveGateway {
     greetingHint?: string;
     /** Which owner briefing areas are embedded in initial `session.instructions` (prevents false delegations). */
     ownerBriefingCovers?: readonly OwnerBriefingArea[];
-    /**
-     * When true, clean eligible prior dialogue in `contextSnapshot` does not taint assistant turns
-     * for Hindsight live capture (only prior tasks or explicit untrusted briefings taint).
-     */
-    allowCleanStartupCapture?: boolean;
+    /** What the call starts with drew on. Without it, earlier dialogue and tasks have no known source. */
+    startup?: { sources: Sources };
     /** A settled exchange references only turns already reported through onTurn. */
     onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
     /** How long ago the snapshot's newest turn was spoken, when known. */
@@ -2111,6 +2125,7 @@ export class OpenAiLiveGateway {
         reconnectAbort: new AbortController(),
         reconnectAttempt: 0,
         seen: new Set(),
+        sources: new ContextSources(),
         open: {},
         dialogue,
         delegations: new Map(),
@@ -2152,6 +2167,8 @@ export class OpenAiLiveGateway {
         codeChecks: 0,
       };
       if (recall) call.privateExit = "recall";
+      if (input.startup || effectiveTasks?.length || dialogue.length > 0)
+        call.sources.add(input.startup?.sources);
       if (swapMode && swapFrom) {
         // Seed critical mode/capability/claim state BEFORE attach() so any early sideband
         // events (e.g., "Analysis mode active." deltas) observe the right analysis state.
@@ -2181,11 +2198,6 @@ export class OpenAiLiveGateway {
             this.opts.onError?.(error);
           }
         });
-        if (
-          effectiveTasks?.length ||
-          (dialogue.length > 0 && input.allowCleanStartupCapture !== true)
-        )
-          call.ordinary.privateContext();
       }
       await this.attach(call, signal);
       signal.throwIfAborted();
@@ -2305,7 +2317,7 @@ export class OpenAiLiveGateway {
             call.closed ||
             call.providerEnded ||
             (call.socket?.readyState !== undefined && call.socket.readyState !== 1) ||
-            !this.append(call, "thinking", undefined, chunk, true) ||
+            !this.append(call, "thinking", undefined, chunk, undefined, true) ||
             !call.connected ||
             (call.socket?.readyState !== undefined && call.socket.readyState !== 1)
           )
@@ -2314,7 +2326,7 @@ export class OpenAiLiveGateway {
       }
       this.calls.set(input.voiceSessionId, call);
       if (forkedFrom) {
-        call.ordinary?.privateContext();
+        call.sources.add(undefined);
         this.diagnose(call, "call.forked", { providerSessionId });
       }
       if (!input.isMediaReconnect) this.armSelftestCheckpoint(call, forkedFrom ? "fork" : "fresh");
@@ -3275,17 +3287,7 @@ export class OpenAiLiveGateway {
   }
 
   private captureBlocked(call: ActiveCall) {
-    if (!call.connected || call.analysis || call.work || call.orphan || call.desktopWork)
-      return true;
-    try {
-      return (
-        this.opts.activeTask?.(call.voiceSessionId) !== undefined ||
-        this.opts.waitingTask?.(call.voiceSessionId) !== undefined
-      );
-    } catch {
-      // A failed capture check must not interrupt transcript delivery or routing.
-      return true;
-    }
+    return !call.connected || !!call.analysis || !!call.desktopWork;
   }
 
   private trackPlayout(
@@ -3476,7 +3478,7 @@ export class OpenAiLiveGateway {
       code: withSpokenCodes(slip.said, call.locale),
       heard: slip.heard.trim(),
     });
-    if (!allowed() || !this.append(call, "commentary", undefined, note)) return false;
+    if (!allowed() || !this.append(call, "commentary", undefined, note, [])) return false;
     call.codeSlips.push(slip.code);
     return true;
   }
@@ -3834,7 +3836,9 @@ export class OpenAiLiveGateway {
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
       ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
       ...(camera && !desktopSpeech ? { camera } : {}),
+      sources: role === "user" ? [] : isVisualAssistant ? undefined : call.sources.current,
     };
+    if (role === "assistant") call.sources.carry();
     if (provisionalVisual) call.provisional.push(finished);
     const exchanges =
       role === "user" || !(isVisualAssistant || isAnalysisTurn || turn.analysisForgotten)
@@ -3905,6 +3909,7 @@ export class OpenAiLiveGateway {
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
         ...(isAnalysisTurn ? { analysis: true } : {}),
+        ...(finished.sources && { sources: finished.sources }),
       });
     }
     if (role === "user") this.recordAnswers(call, finished);
@@ -3925,9 +3930,9 @@ export class OpenAiLiveGateway {
         turn.androidScreen ||
         this.captureBlocked(call)
       ) {
-        if (isAnalysisTurn) call.ordinary.privateContext();
+        if (isAnalysisTurn) call.sources.add(undefined);
         call.ordinary.discard();
-      } else if (role === "assistant") call.ordinary.answered(turn.startMs);
+      } else if (role === "assistant") call.ordinary.answered(turn.startMs, finished.sources);
     }
     if (phoneLocked && role === "user") {
       // Never route, judge, or send locked utterances to external Decisions APIs; `onTurn`
@@ -3935,7 +3940,7 @@ export class OpenAiLiveGateway {
       const lockedNote = openAiPrompts(call.locale).notWork;
       call.heldBack.set(finished, lockedNote);
       call.ordinary?.discard();
-      call.ordinary?.privateContext();
+      call.sources.add(undefined);
       if (turn.delegationId && this.opts.isPhoneAuthLockedOut?.(call.voiceSessionId) === true) {
         void this.dispatchLockedOutPhoneHangup(call, turn.delegationId, turn.folded);
         return;
@@ -3962,7 +3967,7 @@ export class OpenAiLiveGateway {
     if (role === "user" && route && call.analysis) {
       if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
       call.claimed.add(finished);
-      call.ordinary?.privateContext();
+      call.sources.add(undefined);
       call.ordinary?.discard();
       for (const id of turn.folded ?? []) this.tell(call, id, openAiPrompts(call.locale).folded);
       this.noteAnalysisSilentPending(call, turn, turn.delegationId);
@@ -4048,7 +4053,7 @@ export class OpenAiLiveGateway {
     }
     // A register line held back while she was speaking goes in once she has finished.
     if (role === "assistant" && route && !call.analysis && call.register.pending) {
-      if (this.append(call, "instructions", undefined, call.register.pending))
+      if (this.append(call, "instructions", undefined, call.register.pending, []))
         call.register.pending = undefined;
     }
     // So is background found while she was speaking.
@@ -4130,7 +4135,7 @@ export class OpenAiLiveGateway {
       // Appended instructions stay for the whole call, so each one says it replaces the last.
       const line = `${openAiPrompts(call.locale).registerPrefix} ${openAiPrompts(call.locale).registerLines[verdict.register]}`;
       state.pending =
-        call.open.assistant || !this.append(call, "instructions", undefined, line)
+        call.open.assistant || !this.append(call, "instructions", undefined, line, [])
           ? line
           : undefined;
     } catch (error) {
@@ -5014,6 +5019,7 @@ export class OpenAiLiveGateway {
       startMs: turn.startMs,
       endMs: turn.endMs ?? turn.startMs,
       visual,
+      ...(turn.sources && { sources: turn.sources }),
     });
   }
 
@@ -5148,12 +5154,11 @@ export class OpenAiLiveGateway {
           call.claimed.add(request.turn);
           this.settleEligibility(request.turn);
           this.recordRoute(request.turn, "phone_scene", "local");
-          call.ordinary?.discard();
           const result = await receipt;
           if (call.closed || call.analysis || call.standby) return;
           for (const id of folded) this.tell(call, id, openAiPrompts(call.locale).folded);
           if (delegationId) this.tell(call, delegationId, result);
-          else this.append(call, "commentary", undefined, result);
+          else this.append(call, "commentary", undefined, result, []);
           return;
         }
       }
@@ -5170,12 +5175,10 @@ export class OpenAiLiveGateway {
         if (activeTask !== undefined) {
           // Never send un-delegated external caller turns to the owner-chat classifier while an
           // operator task is running; an untrusted caller must not cancel or steer a phone task.
-          call.ordinary?.discard();
           return;
         }
       }
       if (activeTask !== undefined) {
-        call.ordinary?.discard();
         // The voice model says "cancelling" without telling anyone, so every turn spoken while
         // work runs is judged here.
         if (!delegationId) request.activeHandoff = folded;
@@ -5373,11 +5376,10 @@ export class OpenAiLiveGateway {
         speech.judgment.verdict.resolve("unsure");
         speech.judgment = undefined;
       }
-      // This also waits for asynchronous recovery. Retire turns that bypassed it
-      // (for example a listening sound after a finished desktop request).
-      call.ordinary?.routed(request.turn.startMs, false);
       // Whoever waits for this routing learns whether the turn stays.
       await settling;
+      // This also waits for asynchronous recovery. Words about the screen are not kept.
+      call.ordinary?.routed(turn.startMs, !!turn.recorded && !turn.visual);
     }
   }
 
@@ -5452,7 +5454,7 @@ export class OpenAiLiveGateway {
     call.claimed.add(turn);
     call.heldBack.set(turn, note);
     if (delegationId) this.tell(call, delegationId, note);
-    else this.append(call, "thinking", undefined, note);
+    else this.append(call, "thinking", undefined, note, []);
   }
 
   /** Ending the call or entering Analysis Mode comes before any other route. */
@@ -5494,7 +5496,7 @@ export class OpenAiLiveGateway {
     this.recordAnalysisTrigger(call, turn, "enter", undefined, false);
     // The request belongs to Analysis Mode, so the conversation it returns to never holds it.
     turn.analysis = true;
-    call.ordinary?.privateContext();
+    call.sources.add(undefined);
     call.ordinary?.discard();
     this.applyAnalysisMode(call, true, { forget: false, source: "voice", delegationId, folded });
   }
@@ -5520,20 +5522,18 @@ export class OpenAiLiveGateway {
     if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech) {
       this.endDesktopSpeech(call, "cancel");
     }
-    call.ordinary?.discard();
     this.promoteNonVisualTurn(call, turn);
     const note = openAiPrompts(call.locale).endingCallNote;
     // A handoff for these words that arrives later concludes the same way.
     call.heldBack.set(turn, note);
     for (const id of [delegationId, ...folded]) {
-      if (id) this.append(call, "thinking", id, note);
+      if (id) this.append(call, "thinking", id, note, []);
     }
     this.emitHangupCall(call, turn, delegationId, reasonOverride);
   }
 
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
-    let ordinary = false;
     try {
       const inspection = this.inspection(call, request.turn, dialogue);
       const waiting = this.waiting(call);
@@ -5553,16 +5553,6 @@ export class OpenAiLiveGateway {
       if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
       if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
         return;
-      if (
-        intent === "none" &&
-        !delegationId &&
-        !waiting.waitingTask &&
-        !request.turn.visual &&
-        !call.claimed.has(request.turn) &&
-        call.ordinary &&
-        !this.captureBlocked(call)
-      )
-        ordinary = true;
       if (intent !== "delegate") {
         if (delegationId)
           this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
@@ -5593,13 +5583,12 @@ export class OpenAiLiveGateway {
         folded,
       );
       if (delegationId) return;
-      this.append(call, "thinking", undefined, openAiPrompts(call.locale).workStarted);
+      this.append(call, "thinking", undefined, openAiPrompts(call.locale).workStarted, []);
     } catch (error) {
       this.causal.get(request.turn)?.sink({ type: "status", status: "failed" });
       this.opts.onError?.(error);
     } finally {
-      if (request.turn.visual) call.ordinary?.privateContext();
-      call.ordinary?.routed(request.turn.startMs, ordinary);
+      if (request.turn.visual) call.sources.add(undefined);
     }
   }
 
@@ -5883,7 +5872,7 @@ export class OpenAiLiveGateway {
     references?: readonly string[],
   ): void {
     call.ordinary?.discard();
-    call.ordinary?.privateContext();
+    call.sources.add(undefined);
     const snapshotGeneration = armedCapture?.generation;
     const connectionEpoch =
       turn.androidScreen?.connectionEpoch ??
@@ -6280,7 +6269,7 @@ export class OpenAiLiveGateway {
         // Drop unfinished words with the revoked grant, before a fresh onset.
         clearTimeout(user.timer);
         call.ordinary?.discard();
-        call.ordinary?.privateContext();
+        call.sources.add(undefined);
         call.open.user = undefined;
         this.discardOverlap(call, user);
         this.closeExchange(call, user, "dropped");
@@ -6537,29 +6526,29 @@ export class OpenAiLiveGateway {
     providerSessionId: string;
     brief: string;
     /**
-     * `"untrusted"` (default) marks the call as having received private/third-party external data
-     * so subsequent assistant replies are excluded from automatic Hindsight capture.
+     * `"untrusted"` (default) is private or third-party data.
      * `"owner_memory"` is reserved for facts already in the owner's own memory/dossier.
      * `"daemon"` is the daemon's own wording, such as the time, and needs no fence around it.
      */
     trust?: "untrusted" | "owner_memory" | "daemon";
+    /** Where it comes from. Untrusted text without this ends the capture of her replies. */
+    sources?: Sources;
   }): void {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return;
     const brief = trimmed(input.brief);
     if (!brief) return;
-    const preserveCapture = input.trust === "owner_memory" || input.trust === "daemon";
-    if (!preserveCapture) {
-      delete call.onStored;
-      call.ordinary?.privateContext();
-    }
+    const isTrusted = input.trust === "owner_memory" || input.trust === "daemon";
+    const sources = input.sources ?? (isTrusted ? [] : undefined);
+    if (!isTrusted) delete call.onStored;
+    if (!sources) call.sources.add(undefined);
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
     const [header, end] =
       input.trust === "daemon"
         ? ["", ""]
-        : preserveCapture
+        : isTrusted
           ? [prompts.addMemoryHeader, prompts.addMemoryFooter]
           : [prompts.addBackgroundHeader, prompts.addBackgroundFooter];
     const room = MAX_APPEND_CHARS - byteLength(header + end);
@@ -6575,7 +6564,7 @@ export class OpenAiLiveGateway {
         isCurrent: input.isCurrent,
         ...(input.volatile && { volatile: true, redactDiagnostic: true }),
         ...(input.withdraws && { withdraws: true }),
-        preserveCapture,
+        sources,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
       });
     }
@@ -6602,7 +6591,7 @@ export class OpenAiLiveGateway {
       .replace(/>{3,}/gu, ">")
       .trim();
     if (!instruction) return false;
-    call.ordinary?.privateContext();
+    call.sources.add(undefined);
     const header =
       call.locale === "es-ES"
         ? "[INDICACIÓN SILENCIOSA DE BEX — GUÍA PRIVADA DE OPERADORA]\n" +
@@ -6612,7 +6601,11 @@ export class OpenAiLiveGateway {
     const footer = "\n>>>";
     const room = MAX_APPEND_CHARS - byteLength(header + footer);
     for (const part of splitText(instruction, room)) {
-      call.background.push({ content: header + part + footer, redactDiagnostic: true });
+      call.background.push({
+        content: header + part + footer,
+        sources: undefined,
+        redactDiagnostic: true,
+      });
     }
     this.flushBackground(call);
     return true;
@@ -6636,8 +6629,14 @@ export class OpenAiLiveGateway {
         typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
       const redactDiagnostic =
         typeof next === "object" && next !== null && next.redactDiagnostic === true;
-      const preserveCapture =
-        typeof next === "object" && next !== null && next.preserveCapture === true;
+      // A restatement holds what she was told before, and updates that may still wait to be told.
+      const sources =
+        typeof next === "object"
+          ? next.sources
+          : joinSources([
+              call.sources.current,
+              ...[...call.watchFacts.values()].map((fact) => fact.sources),
+            ]);
       const volatile = typeof next === "object" && next.volatile;
       if (volatile && call.ackDueUntil && call.ackDueUntil > Date.now()) {
         call.backgroundTimer = setTimeout(
@@ -6653,9 +6652,8 @@ export class OpenAiLiveGateway {
           volatile ? "thinking" : "instructions",
           undefined,
           content,
+          sources,
           redactDiagnostic,
-          undefined,
-          preserveCapture,
         )
       )
         return;
@@ -6681,19 +6679,11 @@ export class OpenAiLiveGateway {
       const index = call.background.findIndex((item) => typeof item === "object" && item.volatile);
       const next = call.background[index];
       if (typeof next !== "object") return true;
-      const { content, redactDiagnostic, preserveCapture } = next;
+      const { content, redactDiagnostic, sources } = next;
       const isCurrent = next.isCurrent?.() !== false;
       if (
         isCurrent &&
-        !this.append(
-          call,
-          "thinking",
-          undefined,
-          content,
-          redactDiagnostic,
-          undefined,
-          preserveCapture,
-        )
+        !this.append(call, "thinking", undefined, content, sources, redactDiagnostic)
       )
         return false;
       call.background.splice(index, 1);
@@ -6817,10 +6807,6 @@ export class OpenAiLiveGateway {
     target: Pick<FunctionCall, "offerId" | "taskId"> = {},
   ): Promise<void> {
     const providerCallId = delegationId ?? newProviderCallId();
-    if (name !== "prepare_context") {
-      call.ordinary?.discard();
-      call.ordinary?.privateContext();
-    }
     if (name === "delegate_to_operator") {
       if (call.work?.timer) clearTimeout(call.work.timer);
       call.work = { callId: providerCallId, folded: [...folded], nudges: 0, startedAt: Date.now() };
@@ -6856,6 +6842,8 @@ export class OpenAiLiveGateway {
     if (name === "delegate_to_operator") call.starting = sent.then(noop, noop);
     try {
       await sent;
+      if (name === "delegate_to_operator" || name === "steer_operator")
+        call.ordinary?.handedOff(source?.startMs);
     } catch (error) {
       sink?.({ type: "status", status: "failed" });
       this.diagnose(call, "request.failed", { name, providerCallId, error });
@@ -6886,7 +6874,7 @@ export class OpenAiLiveGateway {
             ? openAiPrompts(call.locale).delegateHeldByApproval
             : openAiPrompts(call.locale).delegateFailed;
       if (delegationId) this.tell(call, delegationId, failure);
-      else this.append(call, "commentary", undefined, failure);
+      else this.append(call, "commentary", undefined, failure, []);
     }
   }
 
@@ -6911,8 +6899,9 @@ export class OpenAiLiveGateway {
       if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
       if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
         const { busySound, stillWorking } = openAiPrompts(call.locale);
+        const step = work.nudges ? this.opts.activeStep?.(call.voiceSessionId) : undefined;
         const cue = work.nudges ? stillWorking(this.workState(call, work.startedAt)) : busySound;
-        this.append(call, kind, work.callId, cue);
+        this.append(call, kind, work.callId, cue, step ? step.sources : []);
         work.nudges += 1;
       }
       this.scheduleNudge(call, work);
@@ -6949,7 +6938,10 @@ export class OpenAiLiveGateway {
       call.open.assistant ||
       call.userSpeechStopped === false ||
       Date.now() < Math.max(call.ackDueUntil ?? 0, call.outputPlayoutUntil ?? 0);
-    if (!busy && this.append(call, "commentary", call.work?.callId, fact.standing!.whenSending!)) {
+    if (
+      !busy &&
+      this.append(call, "commentary", call.work?.callId, fact.standing!.whenSending!, [])
+    ) {
       fact.toldWhenSending = true;
       return;
     }
@@ -6967,6 +6959,8 @@ export class OpenAiLiveGateway {
     providerSessionId: string;
     key: string;
     brief: string;
+    /** Where it comes from. Not needed for a rule. */
+    sources?: Sources;
     standing?: StandingRule;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
@@ -6976,7 +6970,11 @@ export class OpenAiLiveGateway {
     if (!brief || !key) return false;
     this.supersedeWatch(call, key);
     call.watchFacts.delete(key);
-    call.watchFacts.set(key, { brief, ...(input.standing && { standing: input.standing }) });
+    call.watchFacts.set(key, {
+      brief,
+      sources: input.standing ? [] : input.sources,
+      ...(input.standing && { standing: input.standing }),
+    });
     while (call.watchFacts.size > MAX_WATCH_FACTS) {
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
       const oldest =
@@ -7054,7 +7052,7 @@ export class OpenAiLiveGateway {
       call.open.assistant
     )
       return false;
-    return this.append(call, "thinking", undefined, clip(text, 600, ""), true);
+    return this.append(call, "thinking", undefined, clip(text, 600, ""), undefined, true);
   }
 
   /**
@@ -7184,7 +7182,7 @@ export class OpenAiLiveGateway {
       call.pendingCapabilities = undefined;
       return true;
     }
-    if (!this.append(call, "instructions", undefined, content)) return false;
+    if (!this.append(call, "instructions", undefined, content, [])) return false;
     call.lastCapabilitiesNote = content;
     call.pendingCapabilities = undefined;
     return true;
@@ -7326,6 +7324,7 @@ export class OpenAiLiveGateway {
         "instructions",
         undefined,
         content,
+        undefined,
         opts.scene ?? false,
         opts.analysis ?? call.analysis === true,
       )
@@ -7347,6 +7346,7 @@ export class OpenAiLiveGateway {
           "instructions",
           undefined,
           next.content,
+          undefined,
           next.scene ?? false,
           next.analysis ?? call.analysis === true,
         )
@@ -7471,7 +7471,7 @@ export class OpenAiLiveGateway {
         clearTimeout(call.watchTimer);
         call.watchTimer = undefined;
       }
-      call.ordinary?.privateContext();
+      call.sources.add(undefined);
       call.ordinary?.discard();
       for (const waiting of call.unclaimed?.splice(0) ?? []) {
         clearTimeout(waiting.timer);
@@ -7561,6 +7561,7 @@ export class OpenAiLiveGateway {
           "commentary",
           options.delegationId,
           prompts.analysisMode.enterCommentary,
+          undefined,
           true,
           true,
         );
@@ -7634,7 +7635,7 @@ export class OpenAiLiveGateway {
     call.preAnalysisRegister = undefined;
     call.preAnalysisAsked = undefined;
     call.preAnalysisResults = undefined;
-    call.ordinary?.privateContext();
+    call.sources.add(undefined);
     call.ordinary?.discard();
     const shouldSwap = Boolean(call.supportsAnalysisSwap);
     // Capture any bounded RAM-only takeaway before onAnalysisModeChanged discards the ephemeral epoch.
@@ -7774,6 +7775,7 @@ export class OpenAiLiveGateway {
         "thinking",
         delegationId,
         openAiPrompts(call.locale).analysisMode.pendingThinking,
+        undefined,
         false,
         true,
       )
@@ -7834,7 +7836,15 @@ export class OpenAiLiveGateway {
       authorizedAtMs: Date.now(),
     };
     this.notifyAnalysisReadoutReady(call, querySeq, "open");
-    const submitted = this.append(call, "commentary", delegationId, commentary, true, true);
+    const submitted = this.append(
+      call,
+      "commentary",
+      delegationId,
+      commentary,
+      undefined,
+      true,
+      true,
+    );
     if (!submitted) {
       if (call.pendingAnalysisAudioOnset?.querySeq === querySeq) {
         call.pendingAnalysisAudioOnset = undefined;
@@ -8181,12 +8191,14 @@ export class OpenAiLiveGateway {
                 "instructions",
                 undefined,
                 `${prompts.standingPrefix} ${fact.brief}`,
+                fact.sources,
               )
             : this.append(
                 call,
                 "thinking",
                 undefined,
                 `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
+                fact.sources,
               ))
         )
           break;
@@ -8210,6 +8222,8 @@ export class OpenAiLiveGateway {
     content: string | (() => string | undefined);
     /** The watched thing it is about: a newer update replaces one still waiting to be spoken. */
     key?: string;
+    /** Where it comes from. */
+    sources?: Sources;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
@@ -8226,7 +8240,7 @@ export class OpenAiLiveGateway {
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({ key, text });
+    call.idleNudges.push({ key, text, sources: input.sources });
     this.scheduleIdleNudge(call);
     return true;
   }
@@ -8287,7 +8301,7 @@ export class OpenAiLiveGateway {
     let text: string | undefined;
     while (call.idleNudges.length && !(text = call.idleNudges[0]!.text())) call.idleNudges.shift();
     if (!text) return;
-    if (!this.append(call, "commentary", undefined, text)) {
+    if (!this.append(call, "commentary", undefined, text, call.idleNudges[0]!.sources)) {
       // Back off instead of retrying a failing sideband in a zero-delay loop.
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
@@ -8324,11 +8338,11 @@ export class OpenAiLiveGateway {
     kind: "commentary" | "thinking" | "instructions" | "conclude",
     delegationId: string | undefined,
     content: string,
+    /** Where it comes from. Without them, memory keeps nothing she says from here on. */
+    sources?: Sources,
     /** Describes the room, so the log keeps only its length. */
     scene = false,
     analysis = call.analysis === true,
-    /** When true on an `instructions` append, trusted owner memory does not taint Hindsight capture. */
-    preserveCapture = false,
   ): boolean {
     // Never mix normal background/task content into a disposable readout. A native
     // delegation still needs its own silent release before the peer is retired.
@@ -8350,15 +8364,9 @@ export class OpenAiLiveGateway {
       told(false);
       return false;
     }
-    if (
-      (kind !== "instructions" && !(kind === "thinking" && preserveCapture)) ||
-      (!preserveCapture &&
-        !content.startsWith(openAiPrompts(call.locale).registerPrefix) &&
-        !content.startsWith(openAiPrompts(call.locale).capabilitiesPrefix))
-    ) {
-      call.ordinary?.privateContext();
-      if (kind === "commentary" || kind === "conclude" || delegationId) call.ordinary?.discard();
-    }
+    call.sources.add(sources);
+    if (!sources && (kind === "commentary" || kind === "conclude" || delegationId))
+      call.ordinary?.discard();
     // A native delegation holds Live awake until its own commentary, even for
     // cancelled or folded work. A local action has no hold to release. Keep
     // those bookkeeping notes silent when there is no native id.
@@ -8404,7 +8412,7 @@ export class OpenAiLiveGateway {
     analysis = call.analysis === true,
     scene = false,
   ): void {
-    if (!this.append(call, kind, delegationId, note, scene, analysis))
+    if (!this.append(call, kind, delegationId, note, [], scene, analysis))
       call.untold.push({ delegationId, note, kind, analysis, scene });
   }
 
@@ -8416,6 +8424,8 @@ export class OpenAiLiveGateway {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    /** What the work behind a result drew on. */
+    sources?: Sources;
   }): Promise<void> {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId)
@@ -8429,20 +8439,25 @@ export class OpenAiLiveGateway {
     ) as Record<string, unknown>;
     const id = input.providerCallId;
     // A result that does not reach the call is reported, so it is not recorded as delivered.
-    const deliver = (kind: "commentary" | "thinking" | "conclude", content: string) => {
-      if (!this.append(call, kind, id, content))
+    const send = (
+      kind: "commentary" | "thinking" | "conclude",
+      delegationId: string | undefined,
+      content: string,
+      sources: Sources,
+    ) => {
+      if (!this.append(call, kind, delegationId, content, sources))
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
     };
+    /** Only for what is worded here. */
+    const deliver = (kind: "commentary" | "thinking" | "conclude", content: string) =>
+      send(kind, id, content, []);
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation.
       const parts = splitText(summary, APPEND_TOKENS);
       const final = parts.pop()!;
-      for (const part of parts) {
-        if (!this.append(call, "thinking", undefined, part))
-          throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
-      }
-      deliver("commentary", final);
+      for (const part of parts) send("thinking", undefined, part, input.sources);
+      send("commentary", id, final, input.sources);
     };
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
@@ -8506,6 +8521,8 @@ export class OpenAiLiveGateway {
         : [];
       deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
     }
+    if (output.status === "completed" && trimmed(output.summary))
+      call.ordinary?.resultSent(!!call.open.assistant);
     if (
       call.pendingEnd?.waitingForResult &&
       (output.status === "completed" ||

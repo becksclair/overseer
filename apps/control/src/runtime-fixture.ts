@@ -22,6 +22,7 @@ import {
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
   type OperatorModelChoice,
+  type Sources,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -435,6 +436,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    startup?: { sources: Sources };
   }> = [];
   readonly outputs: Array<{
     voiceSessionId: string;
@@ -521,6 +523,7 @@ export class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    sources?: Sources;
     isCurrent?: () => boolean;
   }> = [];
 

@@ -387,7 +387,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(ctx.functionCalls).toHaveLength(0);
     expect(ctx.ordinary.length).toBe(ordinaryBefore);
     const analysisStartTimes = new Set(ctx.turns.filter((t) => t.analysis).map((t) => t.startMs));
-    expect(ctx.ordinary.some((pair) => analysisStartTimes.has(pair.userStartMs))).toBe(false);
+    expect(ctx.ordinary.some((pair) => analysisStartTimes.has(pair.userStartMs!))).toBe(false);
     expect(
       ctx.socket.sent
         .slice(sentBeforeQuestion)

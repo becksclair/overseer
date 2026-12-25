@@ -3447,9 +3447,12 @@ test.each(["idle", "onset", "judging", "answered"] as const)(
     spoken("output", "Fresh reply", 220);
     await Bun.sleep(40);
     f.gateway.closeCall(session.voiceSessionId);
-    const starts = when === "idle" ? [100, 200] : [200];
     expect(f.settled).toEqual(
-      starts.map((userStartMs) => ({ providerSessionId: session.providerSessionId, userStartMs })),
+      [100, 200].map((userStartMs) => ({
+        providerSessionId: session.providerSessionId,
+        userStartMs,
+        assistantStartMs: userStartMs + 20,
+      })),
     );
     expect(f.work).toEqual([]);
   },

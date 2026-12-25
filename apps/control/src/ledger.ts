@@ -195,7 +195,7 @@ import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { createSourceLabels } from "./source-labels.ts";
+import { createSourceLabels, eventSources } from "./source-labels.ts";
 
 export { SCHEMA_VERSION };
 
@@ -7630,6 +7630,7 @@ export class Ledger {
       }
     }
     const items = newestFirst.toReversed();
+    const sources = eventSources(this.database, sessionId, candidates.slice(0, items.length));
     return taskSteerTranscriptTailSchema.parse({
       schemaVersion: 1,
       tag: "task_steer_transcript_tail",
@@ -7637,6 +7638,7 @@ export class Ledger {
       possiblyStale: true,
       ingestionPolicy: "exclude",
       order: "chronological",
+      ...(sources && { sources }),
       items,
       metrics: {
         maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,

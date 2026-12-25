@@ -374,8 +374,8 @@ describe("ordinary Live dialogue settlement", () => {
     },
   );
 
-  test.each(["split", "overlap", "interrupted"] as const)(
-    "an unmatched second reply cannot complete an ambiguous exchange (%s)",
+  test.each(["overlap", "interrupted"] as const)(
+    "a second reply cannot complete an ambiguous exchange (%s)",
     async (reason) => {
       const r = dialogueHarness();
       await r.start();
@@ -488,7 +488,9 @@ describe("ordinary Live dialogue settlement", () => {
       });
       r.gateway.closeCall("voice-1");
       expect(r.settled).toEqual(
-        source === "own" ? [{ providerSessionId: "live_1", userStartMs: 100 }] : [],
+        source === "own"
+          ? [{ providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 }]
+          : [],
       );
     },
   );
@@ -537,10 +539,6 @@ describe("ordinary Live dialogue settlement", () => {
     "flush",
     "offline",
     "overlap",
-    "handoff",
-    "late",
-    "unsure",
-    "work",
     "missing",
     "ambiguous",
     "reconnect",
@@ -548,12 +546,10 @@ describe("ordinary Live dialogue settlement", () => {
     const r = dialogueHarness({
       inspection: reason === "visual",
       isMediaReconnect: reason === "reconnect",
-      ...(reason === "visual" || reason === "unsure" ? { intent: reason } : {}),
+      ...(reason === "visual" && { intent: reason }),
     });
-    if (reason === "work") r.state.activeTask = "Existing task";
     await r.start();
     r.speak("user", 100, 140);
-    if (reason === "handoff") r.delegate("d1");
     if (reason === "missing")
       r.push({ type: "session.output_transcript.delta", delta: "Bad clock" });
     else r.speak("assistant", reason === "overlap" ? 114 : 155, 185);
@@ -561,10 +557,6 @@ describe("ordinary Live dialogue settlement", () => {
     if (reason === "ambiguous") r.push({ type: "session.output_audio.interrupted" });
     if (reason === "offline") r.socket().onclose();
     if (reason !== "flush") await Bun.sleep(100);
-    if (reason === "late") {
-      r.delegate("d2");
-      await Bun.sleep(60);
-    }
     r.gateway.closeCall("voice-1");
     expect(r.turns.length).toBeGreaterThanOrEqual(2);
     expect(r.settled).toEqual([]);
@@ -572,12 +564,6 @@ describe("ordinary Live dialogue settlement", () => {
 
   test.each([
     "phone",
-    "offered",
-    "queued",
-    "hangup",
-    "offer",
-    "steer",
-    "delegate",
     "temporary",
     "superseded",
     "tool",
@@ -585,7 +571,6 @@ describe("ordinary Live dialogue settlement", () => {
     "suggestion",
     "control",
     "status",
-    "split",
     "shutdown",
   ] as const)("excludes %s even with complete transcripts", async (reason) => {
     const r = dialogueHarness({ inspection: true });
@@ -597,13 +582,7 @@ describe("ordinary Live dialogue settlement", () => {
         read: async () => "unused",
         finish() {},
       });
-    if (reason === "offered")
-      r.state.waitingTask = { state: reason, instruction: "Task", offerId: "offer" };
-    if (reason === "queued")
-      r.state.waitingTask = { state: reason, instruction: "Task", taskId: "held" };
-    if (reason === "steer" || reason === "offer" || reason === "delegate" || reason === "hangup")
-      r.state.intent = reason;
-    r.speak("user", 100, 140, reason === "hangup" ? "Hang up." : "Synthetic speech");
+    r.speak("user", 100, 140, "Synthetic speech");
     r.push({
       type: "session.output_transcript.delta",
       start_ms: 155,
@@ -624,12 +603,159 @@ describe("ordinary Live dialogue settlement", () => {
         providerCallId: "result",
         output: { status: "completed", summary: "Synthetic task result" },
       });
-    if (reason === "split") r.speak("assistant", 200, 240, "Second answer");
     if (reason === "shutdown") r.gateway.closeAll();
     else r.gateway.closeCall("voice-1");
     expect(r.settled).toEqual([]);
     expect(r.turns.length).toBeGreaterThanOrEqual(2);
-    if (reason === "delegate") expect(r.calls.map((c) => c.name)).toEqual(["delegate_to_operator"]);
+  });
+
+  test.each([
+    "handoff",
+    "late",
+    "unsure",
+    "work",
+    "offered",
+    "queued",
+    "hangup",
+    "offer",
+    "steer",
+  ] as const)("keeps talk that is not handed to the operator (%s)", async (reason) => {
+    const r = dialogueHarness();
+    if (reason === "work") r.state.activeTask = "Existing task";
+    if (reason === "offered")
+      r.state.waitingTask = { state: reason, instruction: "Task", offerId: "offer" };
+    if (reason === "queued")
+      r.state.waitingTask = { state: reason, instruction: "Task", taskId: "held" };
+    if (reason === "steer" || reason === "offer" || reason === "hangup" || reason === "unsure")
+      r.state.intent = reason;
+    await r.start();
+    r.speak("user", 100, 140, reason === "hangup" ? "Hang up." : "Synthetic speech");
+    if (reason === "handoff") r.delegate("d1");
+    r.speak("assistant", 155, 185);
+    await Bun.sleep(100);
+    if (reason === "late") {
+      r.delegate("d2");
+      await Bun.sleep(60);
+    }
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([
+      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 },
+    ]);
+    expect(r.calls.map(({ name }) => name)).toEqual(reason === "hangup" ? ["end_voice_call"] : []);
+  });
+
+  test("the operator keeps the words it was given, and memory what she said to them", async () => {
+    const r = dialogueHarness({ intent: "delegate" });
+    await r.start();
+    r.pair();
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    expect(r.calls.map((c) => c.name)).toEqual(["delegate_to_operator"]);
+    expect(r.settled).toEqual([{ providerSessionId: "live_1", assistantStartMs: 155 }]);
+  });
+
+  test("words the caller got no answer to are kept, and so is what she adds by herself", async () => {
+    const r = dialogueHarness();
+    await r.start();
+    r.speak("user", 100, 140);
+    await Bun.sleep(100);
+    r.pair(300);
+    await Bun.sleep(100);
+    r.speak("assistant", 500, 520);
+    await Bun.sleep(100);
+    r.speak("assistant", 600, 620);
+    await Bun.sleep(100);
+    r.pair(700);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    const { providerSessionId } = r.settled[0]!;
+    expect(r.settled).toEqual([
+      { providerSessionId, userStartMs: 100 },
+      { providerSessionId, userStartMs: 300, assistantStartMs: 355 },
+      { providerSessionId, assistantStartMs: 500 },
+      { providerSessionId, assistantStartMs: 600 },
+      { providerSessionId, userStartMs: 700, assistantStartMs: 755 },
+    ]);
+  });
+
+  test.each(["alone", "speaking", "caller", "note", "partial"] as const)(
+    "a result she only passes on is left to the operator (%s)",
+    async (reason) => {
+      const r = dialogueHarness();
+      await r.start();
+      r.pair();
+      await Bun.sleep(100);
+      const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+      if (reason === "speaking") r.speak("assistant", 200, 220);
+      await r.gateway.sendFunctionOutput({
+        ...ids,
+        providerCallId: "result",
+        output: {
+          status: reason === "partial" ? "partial" : "completed",
+          summary: "The train leaves at nine.",
+        },
+        sources: [{ kind: "calendar" }],
+      });
+      if (reason === "note")
+        r.gateway.addBackground({ ...ids, brief: "It is noon.", trust: "daemon" });
+      if (reason === "caller") r.speak("user", 230, 240);
+      else if (reason === "speaking") r.speak("assistant", 220, 250);
+      if (reason !== "speaking") r.speak("assistant", 250, 280);
+      await Bun.sleep(100);
+      r.pair(400);
+      await Bun.sleep(100);
+      r.gateway.closeCall("voice-1");
+      const spoken = r.settled.flatMap((exchange) => exchange.assistantStartMs ?? []);
+      expect(spoken).toEqual(
+        reason === "alone" ? [155, 455] : [155, reason === "speaking" ? 200 : 250, 455],
+      );
+    },
+  );
+
+  test("each of her turns names the sources that were in the call by then", async () => {
+    const r = dialogueHarness();
+    await r.start();
+    const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    r.pair();
+    await Bun.sleep(100);
+    r.gateway.addBackground({
+      ...ids,
+      brief: "Dentist on Friday",
+      sources: [{ kind: "calendar", ref: "phone" }],
+    });
+    r.gateway.addBackground({
+      ...ids,
+      brief: "Outdated",
+      sources: [{ kind: "mail" }],
+      isCurrent: () => false,
+    });
+    r.pair(300);
+    await Bun.sleep(100);
+    r.gateway.noteWatch({ ...ids, key: "chat", brief: "New", sources: [{ kind: "whatsapp" }] });
+    r.pair(500);
+    await Bun.sleep(100);
+    r.gateway.addBackground({ ...ids, brief: "From an unknown source" });
+    r.pair(700);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+
+    const calendar = { kind: "calendar", ref: "phone" } as const;
+    expect(r.turns.map(({ role, sources }) => [role, sources])).toEqual([
+      ["user", []],
+      ["assistant", []],
+      ["user", []],
+      ["assistant", [calendar]],
+      ["user", []],
+      ["assistant", [{ ...calendar, isCarried: true }, { kind: "whatsapp" }]],
+      ["user", []],
+      ["assistant", undefined],
+    ]);
+    expect(r.settled.map(({ assistantStartMs }) => assistantStartMs)).toEqual([
+      155,
+      355,
+      555,
+      undefined,
+    ]);
   });
 
   test("a fresh call with earlier dialogue keeps only the new caller's words", async () => {

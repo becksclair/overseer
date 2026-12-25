@@ -4,6 +4,7 @@ import type {
   OperatorModelSelection,
   OperatorEvent,
   OperatorUnavailableReason,
+  Sources,
 } from "@overseer/operator-contract";
 import {
   claimableInvocation,
@@ -132,6 +133,8 @@ export type QuietPrepExcerpt =
 export type QuietPrepResult = {
   completed: boolean;
   brief?: string;
+  /** What the brief drew on besides the conversation. Missing if memory must not keep it. */
+  sources?: Sources;
   unsent?: true;
   incomplete?: true;
   totalBytes?: number;
@@ -220,7 +223,7 @@ export type QuietPrepFallback = {
 
 type Attempt =
   | { refused: OperatorUnavailableReason; policy: boolean }
-  | { refused?: undefined; completed: boolean; brief?: string };
+  | { refused?: undefined; completed: boolean; brief?: string; sources?: Sources };
 
 const NOT_COMPLETED = { completed: false } as const;
 /** A fallback child held before its claim reached no provider: not one of the call's checks. */
@@ -418,9 +421,10 @@ async function attemptChild(
     }
     hooks.accepted?.();
     let reply: string | undefined;
+    let sources: Sources;
     let outcome: OperatorEvent["kind"] | undefined;
     for await (const event of events) {
-      if (event.kind === "assistant-text") reply = event.text;
+      if (event.kind === "assistant-text") ({ text: reply, sources } = event);
       if (TERMINAL.has(event.kind)) {
         outcome = event.kind;
         break;
@@ -428,7 +432,7 @@ async function attemptChild(
     }
     if (outcome !== "completed" || signal.aborted) return NOT_COMPLETED;
     const brief = reply ? groundedBrief(reply, excerpt, options.earlierBriefs) : undefined;
-    return brief ? { completed: true, brief } : { completed: true };
+    return brief ? { completed: true, brief, sources } : { completed: true };
   } finally {
     signal.removeEventListener("abort", close);
     await brain.discard(operator);

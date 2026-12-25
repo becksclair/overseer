@@ -182,6 +182,8 @@ export type AmbientMessage = {
   trust: AmbientState["trust"];
   /** The items it states as current. */
   texts: readonly string[];
+  /** The items that the source has, whether this repeats them or not. */
+  keys: readonly string[];
   /** Puts back what compaction dropped. */
   restores: boolean;
   /** Takes the source away. It quotes nothing, and outweighs the copy in her instructions. */
@@ -825,6 +827,7 @@ export class AmbientSlots implements AmbientContext {
       brief,
       trust: slot.state.trust,
       texts,
+      keys: [...next.contents.keys()],
       restores: slot.lost,
       withdraws: next.withdraws,
       isCurrent: () =>

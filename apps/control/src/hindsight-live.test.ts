@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Sources } from "@overseer/protocol";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
@@ -12,6 +13,7 @@ import {
   hindsightRetainRequest,
 } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION, type EventDraft } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
 
 const sessionId = "synthetic-live";
 const scope = { sessionId, threadGeneration: 1 };
@@ -557,5 +559,31 @@ test("Live retains a long eligible turn once and leaves delegated turns to Brain
   expect(f.records).toHaveLength(2);
   expect(f.queued).toHaveLength(0);
   expect(f.receipts.find(hindsightRequestId(scope, "capture", user))?.status).toBe("completed");
+  await memory.close();
+});
+
+test("what a reply drew on decides, not what the Brain read before the call", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  const settle = memory.beginLiveCapture(sessionId)!;
+  f.ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, 1), {
+    kind: "message",
+    payload: JSON.stringify({ message: { role: "toolResult", details: "exclude-from-memory" } }),
+  });
+  const reply = (text: string, sources?: { sources: Sources }) => {
+    const id = f.turn("assistant", text);
+    if (sources) recordSources(f.ledger.database, sessionId, id, sources.sources);
+    return id;
+  };
+  settle([f.turn("user", "Hello"), reply("From a new call", { sources: [] })]);
+  settle([f.turn("user", "What is on screen?"), reply("Kept out", { sources: undefined })]);
+  settle([f.turn("user", "And before?"), reply("Without a label")]);
+  await memory.captureLive(scope, current);
+  expect(f.records.map((r) => r.text)).toEqual([
+    "Hello",
+    "From a new call",
+    "What is on screen?",
+    "And before?",
+  ]);
   await memory.close();
 });

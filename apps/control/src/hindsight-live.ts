@@ -8,6 +8,7 @@ import {
   type HindsightRetainRequest,
   type HindsightScope,
 } from "./hindsight-receipts.ts";
+import { recordedSources } from "./source-labels.ts";
 
 /** No transcript scan on migration or enablement. Only a settled exchange creates references. */
 export function migrateHindsightLive(database: Database) {
@@ -231,12 +232,12 @@ export class HindsightLiveQueue {
           this.discard(sessionId, threadGeneration, group.exchange);
           continue;
         }
-        // Prior private context can influence the answer. The caller's own fresh
+        // What the call held can influence the answer. The caller's own fresh
         // words remain eligible, subject to the same whole-exchange integrity check.
         if (
           event.type === "UserTurnFinal" ||
           (event.type === "AssistantTurnFinal" &&
-            !this.hasPrivateContext(sessionId, threadGeneration, group.brainThrough))
+            this.isKept(sessionId, event.eventId, threadGeneration, group.brainThrough))
         )
           return {
             exchange: group.exchange,
@@ -265,7 +266,14 @@ export class HindsightLiveQueue {
       .immediate();
   }
 
-  /** Brain records are append-only. Check the prefix at settlement off the speech path.
+  private isKept(sessionId: string, eventId: string, threadGeneration: number, through: number) {
+    const known = recordedSources(this.receipts.database, sessionId, eventId);
+    return known
+      ? known.sources?.length === 0
+      : !this.hasPrivateContext(sessionId, threadGeneration, through);
+  }
+
+  /** For replies from before labels. Brain records are append-only. Check the prefix at settlement off the speech path.
    * A later read cannot taint an earlier exchange waiting for a receipt. */
   private hasPrivateContext(sessionId: string, threadGeneration: number, through: number) {
     if (!through) return false;

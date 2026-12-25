@@ -25,6 +25,7 @@ import {
   openAiCall,
   taskCommand,
 } from "./runtime-fixture.ts";
+import { recordedSources } from "./source-labels.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 const BEES = "They agreed to order the beekeeping suit.";
@@ -42,6 +43,7 @@ const secrets = {
 let ledger: Ledger;
 let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
 let realtime: FakeOpenAiRealtime;
+let operator: FakeOperator;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let captured: (readonly string[])[];
@@ -54,7 +56,7 @@ beforeEach(async () => {
   tools = undefined;
   captured = [];
   const excluded = new Set<string>();
-  const operator = new (class extends FakeOperator {
+  operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
       tools ??= context?.tools;
       return super.dispatch(action);
@@ -359,4 +361,41 @@ test("work is recorded for the other legs when it changes, not when they ask", a
   expect(ledger.contextPointers.listPointers("friday")).toMatchObject([
     { refId: "helper", state: "active" },
   ]);
+});
+
+test("what each spoken turn drew on reaches the recap, the Brain and the next call", async () => {
+  const chat = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" } as const;
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[0]!.startup).toEqual({ sources: [] });
+
+  const say = (role: "user" | "assistant", text: string, startMs: number, more: object = {}) =>
+    runtime.recordVoiceTurn({ ...call, role, text, startMs, ...more });
+  await say("user", "What did the climbing club write?", 1_000, { sources: [] });
+  await say("assistant", "They meet on Tuesday at the old wall.", 1_500, { sources: [chat] });
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  const payload = { ...steer.payload, includeTranscriptTail: true };
+  sockets.at(-1)!.socket.send(JSON.stringify({ ...steer, payload }));
+  await until(() => operator.actions.length > 0);
+  expect(operator.actions[0]).toMatchObject({ transcriptTail: { sources: [chat] } });
+
+  // Words about the screen have no label until it is clear that they are not about it.
+  await say("assistant", "Shall I remind you to pack the rope?", 2_500, {
+    visual: true,
+    sources: [chat],
+  });
+  const turnId = `voice:${call.providerSessionId}:assistant:2500`;
+  const labels = () => recordedSources(ledger.database, "voice-1", turnId);
+  expect(labels()).toBeUndefined();
+  await say("assistant", "Shall I remind you to pack the rope?", 2_500, {
+    visual: false,
+    sources: [{ ...chat, isCarried: true }],
+  });
+  expect(labels()).toEqual({ sources: [{ ...chat, isCarried: true }] });
+
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toEqual([chat]);
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[1]!.startup?.sources).toMatchObject([{ kind: "whatsapp" }]);
 });
