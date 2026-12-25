@@ -2298,6 +2298,47 @@ describe("brain tools", () => {
     expect(heard).toEqual([false, true, false]);
   });
 
+  test("a tool is not started while something the owner added is unread", async () => {
+    const { fixture, operator } = await setup();
+    const started: string[] = [];
+    const tools = modelTools(async (name) => {
+      started.push(name);
+      return { kind: "denied", reason: "Unavailable" };
+    });
+    fixture.pause();
+    const events = await subscribe(operator);
+    const asked = fixture.nextRequest();
+    await operator.dispatch(modelPrompt("start"), { tools });
+    await asked;
+    // Added while the model is still deciding on its call.
+    await operator.dispatch({ ...modelPrompt("steer", "leave it"), delivery: "steer" });
+    fixture.resume();
+    await untilTerminal(events);
+    expect(started).toEqual([]);
+    expect(fixture.requests[1]!.toolOutputs.join()).toContain("Not started");
+    expect(fixture.requests[1]!.lastUserText).toContain("leave it");
+  });
+
+  test("all that the owner added meanwhile reaches the model together and in order", async () => {
+    const { fixture, operator } = await setup();
+    fixture.pause();
+    const events = await subscribe(operator);
+    const asked = fixture.nextRequest();
+    await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
+    await asked;
+    for (const [commandId, text] of [
+      ["c2", "second"],
+      ["c3", "third"],
+    ] as const)
+      await operator.dispatch({ kind: "prompt", text, commandId, delivery: "steer" });
+    fixture.resume();
+    await untilTerminal(events);
+    expect(fixture.requests.map(({ userTexts }) => userTexts)).toEqual([
+      ["first"],
+      ["first", "second", "third"],
+    ]);
+  });
+
   test.each([
     ["google-calendar", "calendar", { title: "Private event" }, "Private event"],
     ["google-drive", "files", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
