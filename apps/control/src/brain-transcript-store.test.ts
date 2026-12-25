@@ -6,6 +6,7 @@ import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { type BrainTurn, brainThreadId } from "./brain-transcript-store.ts";
 import { startBoundSession } from "./test-support.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 let directories: string[] = [];
 afterEach(() => {
@@ -56,6 +57,25 @@ describe("brain transcript store", () => {
     ]);
     expect(transcripts.load(second)).toEqual([loaded(user("again"))]);
     expect(transcripts.load(brainThreadId("voice-1", 3))).toEqual([]);
+  });
+
+  test("keeps what a reply left for the voice out of memory, and not out of the record", () => {
+    const { ledger } = ledgerWithSession();
+    const store = ledger.brainTranscripts;
+    const tag = voiceNoteTag("voice-1");
+    const note = `<${tag}>Give the courier time from your calendar.</${tag}>`;
+    const seen: string[] = [];
+    store.onCommitted(({ text }) => seen.push(text));
+    store.transcripts.commit("voice-1/1", assistant(`Nora wrote.\n\n${note}`));
+    store.transcripts.commit("voice-1/1", assistant(note));
+    expect(seen).toEqual(["Nora wrote."]);
+    expect(store.readPage({ voiceSessionId: "voice-1", threadGeneration: 1 }, 0, 10)).toMatchObject(
+      [{ capture: { text: "Nora wrote." } }, { capture: null }],
+    );
+    expect(store.transcripts.load("voice-1/1")).toEqual([
+      loaded(assistant(`Nora wrote.\n\n${note}`)),
+      loaded(assistant(note)),
+    ]);
   });
 
   test("survives a reopen of the ledger", () => {

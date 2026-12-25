@@ -13,6 +13,7 @@ import {
   parseSources,
   recordSources,
 } from "./source-labels.ts";
+import { splitVoiceNote } from "./voice-note.ts";
 
 type Transaction = <T>(operation: () => T) => T;
 
@@ -221,9 +222,17 @@ export class BrainTranscriptStore {
   #commit(threadId: string, record: BrainTranscriptRecord): void {
     const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
     const sources = record.capture?.sources ?? [];
+    // What was left for the voice is no part of what was said here. The record keeps it.
+    const said = record.capture && {
+      ...record.capture,
+      text:
+        record.capture.role === "assistant"
+          ? splitVoiceNote(record.capture.text, voiceSessionId).text
+          : record.capture.text,
+    };
     // Without its label, memory would take what someone else said for the assistant's own knowledge.
     const capture =
-      sources.length > 0 && !hasSourceLabels(this.#database) ? undefined : record.capture;
+      (sources.length > 0 && !hasSourceLabels(this.#database)) || !said?.text ? undefined : said;
     const sequence = this.#transaction(() => {
       const next =
         (this.#database
