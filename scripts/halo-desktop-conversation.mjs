@@ -152,6 +152,7 @@ export function installDesktop(data) {
       qa.sent.push(message);
       const command = message.command ?? message;
       if (message.type === "SessionReset") qa.resetIn = connected;
+      if (command.type === "TaskCancel") await qa.slowReceipt;
       if (command.type !== "TaskSteer") return { sent: true };
       const { taskId, payload } = command;
       const taken =
@@ -467,6 +468,58 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   assert.equal(rainy.sessionId, OWN);
   await event("TaskCompleted", {}, rainy.taskId);
 
+  // The conversation moves on while a message waits for the receipt of a Stop.
+  await event("TaskAccepted", { title: "Look up the ice" }, "ice");
+  await page.evaluate(() => {
+    window.qaCall.slowReceipt = new Promise((resolve) => (window.qaCall.giveReceipt = resolve));
+  });
+  await page.locator("#cancel-task").click();
+  await page.waitForFunction(() => window.qaCall.sent.some(({ type }) => type === "TaskCancel"));
+  await write("Is there a later boat?");
+  await page.waitForTimeout(500);
+  name(NEW);
+  daemon.delete("nobody");
+  await page.waitForTimeout(500);
+  assert.equal(await isSent("Is there a later boat?"), false);
+  await page.evaluate(() => window.qaCall.giveReceipt());
+  const later = await sent("Is there a later boat?");
+  assert.equal(later.sessionId, NEW);
+  daemon.add(OWN, "TaskCancelled", { reason: "Cancelled from desktop" }, { taskId: "ice" });
+  await event("TaskCompleted", {}, later.taskId);
+
+  // What does not go through the outbox asks as well, and the lookup does so before its dialog.
+  name(OWN);
+  await write("/btw Is it cold there?");
+  const asked = await page.waitForFunction(() =>
+    window.qaCall.sent.find(({ type }) => type === "btw.ask"),
+  );
+  const { sessionId: askedIn, requestId, question: aside } = await asked.jsonValue();
+  assert.equal(askedIn, OWN);
+  await page.evaluate((result) => window.qaCall.receive(result), {
+    type: "btw.result",
+    sessionId: OWN,
+    requestId,
+    question: aside,
+    answer: "A little.",
+    durationMs: 900,
+  });
+  await page.getByText("A little.").waitFor();
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
+  name(NEW);
+  await write("/contact");
+  const contact = page.locator("#contact-dialog");
+  await contact.waitFor();
+  assert.equal(await last(), NEW);
+  await page.locator("#contact-prefix").fill("Al");
+  await page.locator("#contact-find").click();
+  const found = await page.waitForFunction(() =>
+    window.qaCall.sent.find(({ payload }) => payload?.contactNamePrefix === "Al"),
+  );
+  const lookup = await found.jsonValue();
+  assert.equal(lookup.sessionId, NEW);
+  await event("TaskCompleted", {}, lookup.taskId);
+  name(OWN);
+
   // A call asks as well, also with a file that was not sent, and keeps its leg over a break.
   await attach("chart.pdf");
   name(NEW);
@@ -672,6 +725,22 @@ export async function provePatience(page) {
   await page.locator("#start-session").evaluate((button) => button.click());
   await page.getByText("Connecting…").first().waitFor({ state: "attached" });
   for (let second = 0; second < 16; second++) await page.clock.runFor(1_000);
-  await page.getByText("Overseer is out of reach right now.").first().waitFor();
+  const unreachable = page.getByText("Overseer is out of reach right now.");
+  await unreachable.first().waitFor();
   assert.equal(await page.evaluate(() => window.qaCall.provider), undefined);
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.overseerSyntheticMic.stream.getTracks().map((track) => track.readyState),
+    ),
+    ["ended"],
+    "The microphone is released",
+  );
+
+  // A lookup opens no dialog then.
+  const said = await unreachable.count();
+  await page.locator("#task-form textarea").fill("/contact");
+  await page.keyboard.press("Enter");
+  for (let second = 0; second < 11; second++) await page.clock.runFor(1_000);
+  await unreachable.nth(said).waitFor();
+  assert.equal(await page.locator("#contact-dialog").isVisible(), false);
 }

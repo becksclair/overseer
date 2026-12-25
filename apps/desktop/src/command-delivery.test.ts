@@ -134,14 +134,24 @@ async function startApp(
   stored: { messages: UnsentMessage[] },
 ) {
   const settled: string[] = [];
-  const app = { isConnected: true, isAlive: true };
-  const { sessionId } = daemon.owner;
+  const app = {
+    isConnected: true,
+    isAlive: true,
+    /** What another leg can have already. */
+    askedElsewhere: [] as CommandEnvelope[],
+  };
+  const current = () => daemon.owner.sessionId;
   const leg = createLegConnection({
-    next: async () => ({ sessionId, provider: "openai", mode: "resume", afterSequence: 0 }),
+    next: async () => ({
+      sessionId: current(),
+      provider: "openai",
+      mode: "resume",
+      afterSequence: 0,
+    }),
     connect: async () => {},
-    current: () => sessionId,
+    current,
     connection: () => daemon.owner,
-    named: () => sessionId,
+    named: current,
     held: () => undefined,
     isAllowed: () => app.isConnected && app.isAlive,
   });
@@ -167,8 +177,12 @@ async function startApp(
       ) as MessageCommand;
     },
     leg,
-    deliver: (command) => delivery.deliverMessage(command, daemon.owner.connectionEpoch),
-    askElsewhere: () => Promise.reject(new Error("There is only one leg")),
+    deliver: (command, begin) =>
+      delivery.deliverMessage(command, daemon.owner.connectionEpoch, begin),
+    async askElsewhere(command) {
+      app.askedElsewhere.push(command);
+      throw new Interrupted("Nobody answers there");
+    },
     onSettled: ({ text }, error) => settled.push(error ? `${text}: ${error}` : text),
     onChange() {},
   });
@@ -217,7 +231,7 @@ test("a message that the daemon refuses is not tried again", async () => {
   const { daemon, delivery, command } = setup();
   daemon.commit = () => ({ sent: false, code: "invalid_message", reason: "Too long" });
   const refusal = await delivery
-    .deliverMessage(command as MessageCommand, 1)
+    .deliverMessage(command as MessageCommand, 1, () => {})
     .catch((error: unknown) => error);
   expect(refusal).toEqual(new Error("Too long"));
   expect(refusal).not.toBeInstanceOf(Interrupted);
@@ -226,7 +240,32 @@ test("a message that the daemon refuses is not tried again", async () => {
 test("a message arrived if the daemon has had its command ID already", async () => {
   const { daemon, delivery, command } = setup();
   const message = command as MessageCommand;
-  await delivery.deliverMessage(message, 1);
-  await delivery.deliverMessage({ ...message, createdAt: "2026-12-01T10:00:00.000Z" }, 1);
+  await delivery.deliverMessage(message, 1, () => {});
+  await delivery.deliverMessage({ ...message, createdAt: "2026-12-01T10:00:00.000Z" }, 1, () => {});
   expect(daemon.ran).toEqual([message]);
+});
+
+test("a message that went out does not go to the next leg when its answer is lost", async () => {
+  const place = setup();
+  const { daemon } = place;
+  const { app, outbox, settled } = await startApp(place, { messages: [] });
+  daemon.losing = ["answer"];
+  outbox.add("Book the ferry", []);
+  await Bun.sleep(100);
+  expect(daemon.ran).toHaveLength(1);
+  daemon.owner.sessionId = "next";
+  daemon.owner.connectionEpoch += 1;
+  await Bun.sleep(5_000);
+  expect(daemon.ran).toHaveLength(1);
+  expect(app.askedElsewhere[0]).toEqual(daemon.ran[0]!);
+  expect(settled).toEqual([]);
+});
+
+test("a message is not sent if its way closed before its turn", async () => {
+  const { daemon, delivery, command } = setup();
+  const closed = delivery.deliverMessage(command as MessageCommand, 1, () => {
+    throw new Interrupted("The conversation goes on elsewhere");
+  });
+  await expect(closed).rejects.toThrow("elsewhere");
+  expect(daemon.ran).toEqual([]);
 });

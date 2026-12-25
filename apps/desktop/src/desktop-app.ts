@@ -1605,14 +1605,14 @@ let callTarget: (OwningClientSession & { desktopAttemptId: string }) | undefined
 /** The leg of the call, from when it is connected until it ends. */
 let callLeg: Pick<ConversationLeg, "sessionId" | "provider"> | undefined;
 const legConnection = createLegConnection({
-  async next() {
+  async next(signal) {
     if (callLeg) {
       const { sessionId, provider } = callLeg;
       return { sessionId, provider, mode: "resume", afterSequence: received.get(sessionId) ?? 0 };
     }
     // The daemon chooses the leg by these.
     await voiceDefaults.settled();
-    const leg = await conversation.next();
+    const leg = await conversation.next(signal);
     return receiptLeg && receiptLeg.sessionId !== leg.sessionId ? receiptLeg : leg;
   },
   connect: connectControl,
@@ -3344,7 +3344,7 @@ function refuseForCall() {
 }
 const CONNECT_MS = 8_000;
 const REACH_MS = 10_000;
-/** So long a call connects while the daemon does not say where it belongs. */
+/** So long a call tries to connect to the part that the daemon names. */
 const CALL_LEG_MS = 15_000;
 const OUT_OF_REACH = "Overseer is out of reach right now. Try again in a moment.";
 /** The connection that is being made, until the daemon says that it is ready. */
@@ -3402,30 +3402,47 @@ async function connectOnce({ sessionId, provider, mode, afterSequence }: Convers
 }
 
 let stopWaitingForControl: (() => void) | undefined;
-/** Connects if there is no connection, and says why when that takes too long. */
-async function ensureControl(): Promise<OwningClientSession> {
-  if (identity) return identity;
+/** The owner uses this computer now and waits for this, but not for long. */
+async function inReach<T>(work: () => Promise<T>): Promise<T | undefined> {
   otherComputer.used();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    legConnection.check(),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, REACH_MS);
-      stopWaitingForControl = resolve;
-    }),
-  ]);
-  clearTimeout(timer);
-  stopWaitingForControl = undefined;
-  const connected = identity as OwningClientSession | undefined;
-  if (connected) return connected;
-  throw connectProblem instanceof Refused ? connectProblem : new Error(OUT_OF_REACH);
+  const late = new Promise<undefined>((resolve) => {
+    stopWaitingForControl = () => resolve(undefined);
+    timer = setTimeout(stopWaitingForControl, REACH_MS);
+  });
+  try {
+    return await Promise.race([work(), late]);
+  } finally {
+    clearTimeout(timer);
+    stopWaitingForControl = undefined;
+  }
+}
+const outOfReach = () =>
+  connectProblem instanceof Refused ? connectProblem : new Error(OUT_OF_REACH);
+/** Connects if there is no connection, and says why when that takes too long. */
+async function ensureControl(): Promise<OwningClientSession> {
+  if (!identity) await inReach(() => legConnection.check());
+  if (!identity) throw outOfReach();
+  return identity;
+}
+/**
+ * The connection for something new that does not go through the outbox. Like a message, that belongs
+ * to the part that the daemon names now.
+ */
+async function askForControl(): Promise<OwningClientSession> {
+  await lifecycleTask;
+  const session = await inReach(() =>
+    legConnection.send(async () => identity).catch(() => undefined),
+  );
+  if (!session) throw outOfReach();
+  return session;
 }
 
 const isOver = (call: number) => !running || call !== callGeneration;
 /** The connection for this call, in the leg that the daemon names now. */
-function connectForCall(call: number) {
+async function connectForCall(call: number) {
   otherComputer.used();
-  return legConnection.call(CALL_LEG_MS, async (leg) => {
+  const connected = await legConnection.call(CALL_LEG_MS, async (leg) => {
     // One that began before the call.
     await connectTask.catch(() => {});
     if (isOver(call)) throw new Error("The call was ended.");
@@ -3434,9 +3451,12 @@ function connectForCall(call: number) {
         throw error instanceof Refused ? error : new Error(OUT_OF_REACH, { cause: error });
       });
     if (isOver(call) || !identity) throw new Error(OUT_OF_REACH);
-    callLeg = leg;
-    return identity;
+    return { leg, session: identity };
   });
+  if (isOver(call)) throw new Error("The call was ended.");
+  // Until now the daemon could name another leg.
+  callLeg = connected.leg;
+  return connected.session;
 }
 
 /** For what the owner does besides a call, which goes first when it begins or ends. */
@@ -4505,10 +4525,11 @@ const ASK_AGAIN_MS = 60_000;
 let askElsewhereFrom = 0;
 /** A call keeps the connection, and what failed is not tried again and again. */
 const canAskElsewhere = () => !running && Date.now() >= askElsewhereFrom;
-const deliverHere = (command: MessageCommand) =>
+const deliverHere = (command: MessageCommand, begin: () => void) =>
   queueCommand(async () => {
     if (identity?.sessionId !== command.sessionId) throw lost();
-    await deliverMessage(command, identity.connectionEpoch);
+    // In its turn, after the commands before it.
+    await deliverMessage(command, identity.connectionEpoch, begin);
   });
 /**
  * Whether a message arrived, only the leg knows that it was sent to. This has to be settled before
@@ -4520,7 +4541,7 @@ async function askElsewhere(command: MessageCommand) {
     await whileAway(async () => {
       await visit(command);
       isThere = true;
-      await deliverHere(command);
+      await deliverHere(command, () => {});
     });
   } catch (error) {
     if (isThere && !(error instanceof Interrupted)) throw error;
@@ -4680,7 +4701,7 @@ async function submitLookup(
 ) {
   if (activeTaskId()) throw new Error(`Send ${lookup} again once she is done. It cannot wait.`);
 
-  const owner = await ensureComposerControl();
+  const owner = await askForControl();
   if (
     taskInput.value.trim() !== instruction ||
     composerAttachments.size ||
@@ -4750,12 +4771,20 @@ async function submitLookup(
   );
 }
 
+/** The side question that waits for its connection, so that pressing Enter twice asks it once. */
+let askingBtw: string | undefined;
 async function submitBtwQuestion(rawInstruction: string, question: string) {
+  if (askingBtw === rawInstruction) return;
+  askingBtw = rawInstruction;
   setChatDrawer(true);
-  await ensureComposerControl();
-  btwDrawer.ask(question);
-  if (taskInput.value.trim() === rawInstruction) setDraft("");
-  updateComposerAvailability();
+  try {
+    await askForControl();
+    btwDrawer.ask(question);
+    if (taskInput.value.trim() === rawInstruction) setDraft("");
+  } finally {
+    askingBtw = undefined;
+    updateComposerAvailability();
+  }
 }
 
 taskForm.addEventListener("submit", (event) => {
