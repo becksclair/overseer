@@ -144,6 +144,8 @@ export type TurnAnswer = {
   operatesScreen?: { choice: string; confidence: number };
   /** Which of several things on show the turn is about, where it was asked. */
   shown?: { choice: string; confidence: number };
+  /** What the turn calls off, if anything. */
+  calledOff?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -172,6 +174,34 @@ const SENDS_MESSAGE: Question = {
   ],
 };
 const SENDS_MESSAGE_MIN_CONFIDENCE = 0.75;
+
+/**
+ * Asked beside the intent. Calling off a reminder sounds like calling off the work that runs, so as
+ * one more thing a turn could ask for it lost to a stop, or its share was split among the others.
+ * `scripts/forget-reminder-eval.ts` counts both.
+ */
+const CALLED_OFF: Question = {
+  name: "called_off",
+  instructions: "What does the user's last turn call off, drop or take back, if anything?",
+  choices: [
+    {
+      value: "reminder",
+      description:
+        "A reminder, set or only now being set. It is to be removed, cancelled or forgotten, or the user no longer wants to be reminded of something. The words name a reminder or point to one. It may be from an earlier day and new to this conversation",
+    },
+    {
+      value: "other",
+      description:
+        "Something else: the work that is running, a search, a question, a message or the subject. Also when the words do not say what is dropped",
+    },
+    {
+      value: "nothing",
+      description:
+        "Nothing. A question, a new request, thanks, or a remark, also one about reminders or about having forgotten something",
+    },
+  ],
+};
+const CALLED_OFF_MIN_CONFIDENCE = 0.3;
 
 /**
  * Asked beside the intent while the call holds today's plans. "Can you check whether..." reads as
@@ -279,7 +309,7 @@ const ACTIVE_CHOICES = [
   {
     value: "steer",
     description:
-      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer. That includes undoing what was already done before: calling off or deleting a reminder that is set is such a request, not a cancel",
+      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer",
   },
   {
     value: "none",
@@ -816,8 +846,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           value: "other_work",
           description:
             (briefedSummary && hasBriefedCalendar
-              ? "Requests other live work such as mail (including moving messages), reminders (setting, moving, calling off or deleting one), calendar edits or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
-              : "Requests other work such as mail (including moving messages), reminders (setting, moving, calling off or deleting one), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
+              ? "Requests other live work such as mail (including moving messages), reminders, calendar edits or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
+              : "Requests other work such as mail (including moving messages), reminders, calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
             " Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection." +
             (briefedSummary
               ? ` Also excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for ${verifying}, repo/git/branch/file/PR/code state, email/messages, commands, or an action.`
@@ -853,7 +883,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         choices.push({
           value: "cancel",
           description:
-            "Stops, pauses or withdraws a request, including one made earlier in this same utterance. Excludes calling off, deleting or forgetting a reminder that is set, which is a request of its own.",
+            "Stops, pauses or withdraws a request, including one made earlier in this same utterance.",
         });
       if (allowHangup) choices.push(DESKTOP_HANGUP_CHOICE);
       choices.push(...enter);
@@ -1078,9 +1108,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(askScreen ? [NEEDS_SCREEN] : []),
           ...(askScreen && desktopMode ? [OPERATES_SCREEN] : []),
           ...(askShown ? [SHOWN(askShown)] : []),
+          CALLED_OFF,
         ],
         signal,
       );
+      const calledOff = additional.pop();
       const shown = askShown ? additional.pop() : undefined;
       const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;
@@ -1105,9 +1137,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(needsScreen && { needsScreen: verdictOf(needsScreen) }),
           ...(operatesScreen && { operatesScreen: verdictOf(operatesScreen) }),
           ...(shown && { shown: verdictOf(shown) }),
+          ...(calledOff && { calledOff: verdictOf(calledOff) }),
         },
       );
       if (!answer) return "unsure";
+      // A request of its own, whatever it was taken for: it stops no other work. Unless it was said
+      // to somebody else.
+      if (
+        calledOff?.choice === "reminder" &&
+        calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE &&
+        answer.choice !== "ambient"
+      )
+        return activeTask ? "steer" : "delegate";
       if (LOOKED_INTO.has(answer.choice)) {
         if (shown?.choice === "phone_screen") {
           onOfferedScreen?.("yes");
