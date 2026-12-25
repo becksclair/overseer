@@ -34,7 +34,7 @@ What she says without a call, such as a tip before a lunch, has [scenes of its o
 
 ## Looks at the screen
 
-`bun scripts/screen-look-eval.ts` asks the real classifier about invented turns, half of them requests to look, and counts looks that nobody asked for and requests it missed. It places no call. Run it after any change to the choices or context of the turn classifier. Word a change on `--group tuning` alone, and count on `--group held` once it is final.
+`bun scripts/screen-look-eval.ts` asks the real classifier about invented turns, half of them requests to look, and counts looks that nobody asked for and requests it missed. On a Mac it also counts requests to do something that were missed or only looked at. It places no call. Run it after any change to the choices or context of the turn classifier. Word a change on `--group tuning` alone, and count on `--group held` once it is final.
 
 ## Shared fixtures
 
