@@ -3,6 +3,9 @@
  * least one that fails for the right reason. No model and no daemon take part.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { mapsAnswer, minutesOf } from "./unasked-maps.ts";
 import { unaskedScenes, type UnaskedScene } from "./unasked-scenes.ts";
 import {
@@ -572,4 +575,53 @@ test("each message is read with the places, the list and what was said before", 
   expect(asked[1]).toContain("tollan: Tollan Market");
   expect(asked[1]).toContain("oat milk");
   expect(asked[1]).toContain("Earlier messages:\nMessage m1");
+});
+
+test("checking a saved run again writes the report and the packet, and its exit says it failed", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "unasked-run-"));
+  try {
+    const recheck = async (saved: Run) => {
+      await writeFile(
+        join(folder, "run.json"),
+        JSON.stringify({ scene: "lunch-main", run: saved }),
+      );
+      const child = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "unasked-eval.ts"), "--recheck", folder],
+        { stdout: "ignore" },
+      );
+      return child.exited;
+    };
+    expect(await recheck(cases["lunch-main"]!.good())).toBe(0);
+    expect(await recheck(run(scene("lunch-main"), []))).toBe(1);
+    const read = async (name: string) => JSON.parse(await readFile(join(folder, name), "utf8"));
+    expect((await read("report.json")).checks).toContainEqual(
+      expect.objectContaining({ id: "one-suggestion", status: "fail" }),
+    );
+    expect(await read("judge.json")).toMatchObject({ situation: scene("lunch-main").situation });
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("the runner refuses a scene that it cannot set up", async () => {
+  const root = await mkdtemp(join(tmpdir(), "unasked-root-"));
+  try {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "unasked-eval.ts"),
+        "--scene",
+        "lunch-switch-off",
+        "--wait",
+        "0",
+        "--root",
+        root,
+      ],
+      { stdout: "ignore", stderr: "pipe" },
+    );
+    expect(await new Response(child.stderr).text()).toContain("the switch turned off");
+    expect(await child.exited).not.toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

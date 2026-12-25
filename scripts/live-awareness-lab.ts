@@ -32,6 +32,7 @@ import type { Appended, Received } from "./live-awareness-tap.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
+import type { SyntheticConnector } from "./synthetic-connector.ts";
 import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
@@ -64,6 +65,8 @@ export type LabDay = {
   memories: readonly LabMemory[];
   /** She can also write to these chats. Each send asks for approval on a screen. */
   sends?: true;
+  /** Further notes in the vault, by name. */
+  otherNotes?: Readonly<Record<string, string>>;
 };
 
 /**
@@ -233,8 +236,13 @@ export async function openLab(options: {
   rehearsal?: RehearsalLine;
   /** Her reply pacing. Without it she has the default of the app. */
   speechEagerness?: OpenAiSpeechEagerness | undefined;
+  /** Connectors beside WhatsApp, installed and allowed to read. */
+  connectors?: readonly SyntheticConnector[];
+  /** How far the daemon's date is from today's. The caller shifts its own clock with `shiftClock`. */
+  clockOffsetMs?: number | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness } = options;
+  const { connectors = [], clockOffsetMs } = options;
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -269,6 +277,8 @@ export async function openLab(options: {
       written[note] = text;
     };
     for (const [note, text] of Object.entries(day.notes)) await writeNote(note as Note, text);
+    for (const [name, text] of Object.entries(day.otherNotes ?? {}))
+      await writeFile(join(vault, `${name}.md`), text);
 
     const messages: LabMessage[] = day.messages.map(({ chat, text, minutesAgo }) => ({
       id: crypto.randomUUID(),
@@ -288,6 +298,10 @@ export async function openLab(options: {
     const port = freePort();
     const origin = `http://127.0.0.1:${port}`;
     await whatsapp.plugin.setup(home, origin);
+    for (const connector of connectors) {
+      closers.push(connector.stop);
+      await connector.setup(home);
+    }
     const { OVERSEER_WHATSAPP_UNREAD: _startup, ...inherited } = selftestEnvironment(process.env);
     const credentials = await loadSelftestBrainEnv({
       envPath: join(homedir(), ".overseer", "daemon.env"),
@@ -309,6 +323,7 @@ export async function openLab(options: {
       preload,
       "--preload",
       join(import.meta.dir, "voice-opening-preload.ts"),
+      ...(clockOffsetMs ? ["--preload", join(import.meta.dir, "lab-clock.ts")] : []),
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
       "apps/control/src/main.ts",
     ];
@@ -326,6 +341,7 @@ export async function openLab(options: {
         OVERSEER_AWARENESS_TAP: tap,
         OVERSEER_VOICE_OPENING: opening,
         OVERSEER_DIAGNOSTICS: "1",
+        ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : { OVERSEER_RECORD_CALLS_DIR: evidence }),
@@ -383,9 +399,10 @@ export async function openLab(options: {
         realtime: { ...realtime, ...(speechEagerness && { speech_eagerness: speechEagerness }) },
       },
     });
-    const plugin = whatsapp.plugin.name;
-    await request("/v1/plugins/enable", "POST", { plugin, enabled: true });
-    await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
+    for (const { name: plugin } of [whatsapp.plugin, ...connectors]) {
+      await request("/v1/plugins/enable", "POST", { plugin, enabled: true });
+      await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
+    }
     await until("the WhatsApp subscription", 90_000, whatsapp.delivery);
 
     // A phone of the lab's own, enrolled the way the app does it.
@@ -534,6 +551,26 @@ export async function openLab(options: {
             ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
           ),
           openJobs: all("SELECT * FROM job_alerts"),
+        };
+      },
+      /** A note of `otherNotes` as it stands now. */
+      otherNote: (name: string) => readFile(join(vault, `${name}.md`), "utf8"),
+      /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
+      forTheOwner() {
+        using ledger = new Database(database, { readonly: true });
+        ledger.run("PRAGMA busy_timeout = 5000");
+        const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
+        return {
+          messages: all(
+            "SELECT event_id, created_at, json_extract(envelope_json, '$.payload.text') AS text, json_extract(envelope_json, '$.payload.summary') AS summary FROM session_events WHERE event_type IN ('AssistantTurnFinal', 'TaskCompleted') ORDER BY created_at",
+          ).map((row) => ({
+            id: String(row.event_id),
+            at: Date.parse(String(row.created_at)),
+            text: String(row.text ?? row.summary ?? ""),
+          })),
+          alerts: all("SELECT payload_json FROM phone_inbox_items").map(
+            ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
+          ),
         };
       },
       ledgerEvents(sessionId: string) {
