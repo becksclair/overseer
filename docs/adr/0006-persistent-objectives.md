@@ -51,8 +51,8 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 - An objective is a leg of the main conversation, with its own internal session and a pointer kind of its own. Its research stays in the leg. The main conversation gets the pointer and what Kate tells the owner.
 - **Kate stays one person.** Her main thread can read, correct, merge, pause or end any objective. When the owner mentions something that matters to one, she passes it on herself. Only she writes to the owner, with a link to the objective.
 - **The owner sets the plan.** Only they change the title, goal, end date and limits, themselves or in a message that Kate answers. A run that would change one of them asks and waits. Kate can pause an objective, and only the owner lets it go on.
-- **Every text says what stands behind it.** The daemon records who wrote it, in which turns, and the sources they had read. The writer cannot leave one out.
-- **If a message behind the plan is deleted or kept out of memory,** the objective stops until the owner confirms it. That is the starting message, or a later one behind the title, goal, end date, a limit or a step. The plan stays visible to the owner alone until then. Whatever else rests on the message is removed.
+- **Every text says what stands behind it.** The daemon records who wrote it, in which turns, and the sources they had read. The writer cannot leave one out. A corrected text keeps what was behind the old one.
+- **If a message behind the plan is deleted or kept out of memory,** the objective stops until the owner confirms it. That is the starting message, or a later one behind the title, goal, end date, a limit or a step. The plan stays visible to the owner alone until then. Whatever else rests on the message is removed. A question that does not rest on it stays open.
 - **Noticing does not depend on objectives.** A message and the grocery list in her context are enough for her to see a connection, as ADR 0005 describes. Objectives add to that.
 
 ### Waking
@@ -74,7 +74,8 @@ The owner can ask for something like "check this page every two hours and tell m
 - **A question can wait while the interval goes on.** Going on is an answer only where the objective asks for nothing else.
 - **A failed one-time check is tried again** after a growing pause.
 - **After downtime there is one check,** not one for each that was missed.
-- **The check on the end date is the last one.** If it does not end the objective, the objective waits for the owner.
+- **The check on the end date is the last one.** If it does not end the objective, the objective waits for the owner, whatever that check planned. What the owner decides during it stands.
+- **A check that finishes after its objective has ended is discarded.** The objective says so and keeps its result.
 - **Finding it does not authorize buying it.**
 
 ### Authority
