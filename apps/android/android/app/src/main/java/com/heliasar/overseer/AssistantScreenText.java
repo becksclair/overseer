@@ -6,12 +6,19 @@ import android.app.assist.AssistStructure.ViewNode;
 import android.graphics.Rect;
 import android.net.Uri;
 import android.view.View;
+import android.view.ViewStructure;
 import java.net.URI;
 import java.util.Locale;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Pattern;
 
-/** Reads only visible text and a web origin. Never reads app extras, intent data, or field values. */
+/**
+ * Reads only visible text, whether a box or switch is on, and a web origin. Never reads app extras,
+ * intent data, or field values.
+ *
+ * <p>What stands behind a label is explained to its reader in {@code vision-lane.ts}.
+ */
 final class AssistantScreenText {
     static final int MAX_BYTES = 8000;
     static final int MAX_NODES = 256;
@@ -20,8 +27,45 @@ final class AssistantScreenText {
     private int visited;
     private int bytes;
     private final StringBuilder output = new StringBuilder();
+    private final ArrayList<Line> lines = new ArrayList<>();
+    private final ArrayList<Toggle> unlabelled = new ArrayList<>();
 
     private final ArrayList<Rect> controls = new ArrayList<>();
+
+    enum State {
+        ON("checked"), OFF("not checked"), UNKNOWN("state unknown");
+
+        final String mark;
+        State(String words) { mark = " [" + words + "]"; }
+    }
+
+    record Box(int left, int top, int right, int bottom) {
+        private boolean sameRow(Box other) {
+            return crosses(other) || other.crosses(this);
+        }
+
+        private boolean crosses(Box other) {
+            int middle = (top + bottom) / 2;
+            return middle >= other.top && middle < other.bottom;
+        }
+
+        private boolean sameColumn(Box other) { return left < other.right && other.left < right; }
+    }
+
+    private static final class Line {
+        final Box at;
+        final int end;
+        State state;
+        /** The words belong to the box or switch itself, and are not just beside it. */
+        boolean own;
+
+        Line(Box at, int end) {
+            this.at = at;
+            this.end = end;
+        }
+    }
+
+    private record Toggle(Box at, State state) {}
 
     static String read(AssistStructure structure, AssistContent content) {
         return read(structure, content, new ArrayList<>());
@@ -74,16 +118,57 @@ final class AssistantScreenText {
         if (!visible.intersect(clip)) return;
         if (node.isClickable() && visible.width() * (long) visible.height() < clip.width() * (long) clip.height() / 2)
             controls.add(new Rect(visible));
+        Box at = new Box(visible.left, visible.top, visible.right, visible.bottom);
+        int firstLine = lines.size();
+        int firstToggle = unlabelled.size();
         CharSequence text = node.getText();
         if (text != null && text.length() > 0) {
             int start = node.getTextSelectionStart();
             int end = node.getTextSelectionEnd();
             boolean selected = start >= 0 && end > start && end <= text.length();
-            append(text, selected ? start : 0, selected ? end : text.length());
+            line(at, text, selected ? start : 0, selected ? end : text.length());
         }
         for (int i = 0; i < node.getChildCount() && visited < MAX_NODES && bytes < MAX_BYTES; i++) {
             visit(node.getChildAt(i), left - node.getScrollX(), top - node.getScrollY(), visible);
         }
+        State state = state(node);
+        if (state != null) toggle(at, state, firstLine);
+        label(firstLine, firstToggle);
+    }
+
+    /** Whether a box or switch is on. Null for anything that is neither. */
+    private static State state(ViewNode node) {
+        if (node.isCheckable()) {
+            // Material's plain buttons and cards call themselves checkable too, but show no box.
+            String kind = node.getClassName();
+            boolean box = kind != null && kind.startsWith("android.widget.") && !kind.equals("android.widget.Button");
+            // Compose names its switches and rows only as views.
+            if (!box && !("android.view.View".equals(kind) && node.isClickable())) return null;
+            return node.isChecked() ? State.ON : State.OFF;
+        }
+        var html = node.getHtmlInfo();
+        if (html == null) return null;
+        // A page's own box gives only how it was first loaded. That does not follow a tap.
+        if (htmlBox(html)) return State.UNKNOWN;
+        return switch (attribute(html, "aria-checked")) {
+            case "true" -> State.ON;
+            case "false" -> State.OFF;
+            case "" -> null;
+            default -> State.UNKNOWN;
+        };
+    }
+
+    private static boolean htmlBox(ViewStructure.HtmlInfo html) {
+        String type = attribute(html, "type");
+        return "input".equalsIgnoreCase(html.getTag())
+            && ("checkbox".equalsIgnoreCase(type) || "radio".equalsIgnoreCase(type));
+    }
+
+    private static String attribute(ViewStructure.HtmlInfo html, String name) {
+        var attributes = html.getAttributes();
+        if (attributes != null) for (var attribute : attributes)
+            if (name.equalsIgnoreCase(attribute.first) && attribute.second != null) return attribute.second;
+        return "";
     }
 
     private static boolean sensitive(ViewNode node) {
@@ -93,16 +178,18 @@ final class AssistantScreenText {
                 || sensitiveLabel(node.getHint()) || sensitiveLabel(node.getClassName())) return true;
         var html = node.getHtmlInfo();
         if (html == null) return false;
+        // The text of a box is its label. Any other field's is what was typed or chosen in it.
         String tag = html.getTag();
-        if ("input".equalsIgnoreCase(tag) || "textarea".equalsIgnoreCase(tag)
-                || "select".equalsIgnoreCase(tag) || "form".equalsIgnoreCase(tag)) return true;
+        if (!htmlBox(html) && ("input".equalsIgnoreCase(tag) || "textarea".equalsIgnoreCase(tag)
+                || "select".equalsIgnoreCase(tag) || "form".equalsIgnoreCase(tag))) return true;
         var attributes = html.getAttributes();
         if (attributes == null) return false;
         if (attributes.size() > 32) return true;
+        boolean box = htmlBox(html) || !attribute(html, "aria-checked").isEmpty();
         for (var attribute : attributes) {
             String key = attribute.first;
             if ("contenteditable".equalsIgnoreCase(key) || "autocomplete".equalsIgnoreCase(key)
-                    || "value".equalsIgnoreCase(key) || sensitiveLabel(attribute.second)) return true;
+                    || (!box && "value".equalsIgnoreCase(key)) || sensitiveLabel(attribute.second)) return true;
         }
         return false;
     }
@@ -120,6 +207,60 @@ final class AssistantScreenText {
             || name.contains("onetime") || name.contains("verificationcode") || name.contains("otpcode")
             || name.contains("creditcard") || name.contains("cardnumber") || name.contains("securitycode")
             || name.contains("cvv") || name.contains("username") || name.contains("pincode");
+    }
+
+    void line(Box at, CharSequence source, int start, int end) {
+        int before = output.length();
+        append(source, start, end);
+        if (output.length() > before) lines.add(new Line(at, output.length()));
+    }
+
+    /** A box or switch. What was written since {@code firstLine} stands inside it. */
+    void toggle(Box at, State state, int firstLine) {
+        if (firstLine == lines.size()) {
+            unlabelled.add(new Toggle(at, state));
+            return;
+        }
+        Line line = lines.get(firstLine);
+        if (line.own) return;
+        line.own = true;
+        mark(line, state);
+    }
+
+    /**
+     * Gives each box or switch without words of its own the label beside it, from the smallest part
+     * of the screen that has one. Where that could be more than one label, or the label could be
+     * another box's, the state is not known.
+     */
+    void label(int firstLine, int firstToggle) {
+        for (int i = firstToggle; i < unlabelled.size();) {
+            Toggle toggle = unlabelled.get(i);
+            var row = new ArrayList<Line>();
+            Line top = null;
+            boolean clear = true;
+            for (Line line : lines.subList(firstLine, lines.size())) {
+                if (!line.at.sameRow(toggle.at)) continue;
+                clear &= top == null || line.at.sameColumn(top.at);
+                if (top == null || line.at.top < top.at.top) top = line;
+                row.add(line);
+            }
+            if (row.isEmpty()) {
+                i++;
+                continue;
+            }
+            unlabelled.remove(i);
+            for (Line line : clear ? List.of(top) : row) {
+                if (!line.own) mark(line, clear && (line.state == null || line.state == toggle.state)
+                    ? toggle.state : State.UNKNOWN);
+            }
+        }
+    }
+
+    private void mark(Line line, State state) {
+        if (line.state != null) bytes -= line.state.mark.length();
+        boolean fits = bytes + state.mark.length() <= MAX_BYTES;
+        line.state = fits ? state : null;
+        if (fits) bytes += state.mark.length();
     }
 
     void append(CharSequence source, int start, int end) {
@@ -156,5 +297,14 @@ final class AssistantScreenText {
         }
     }
 
-    String text() { return output.toString(); }
+    int lines() { return lines.size(); }
+
+    String text() {
+        StringBuilder text = new StringBuilder(output);
+        for (int i = lines.size() - 1; i >= 0; i--) {
+            Line line = lines.get(i);
+            if (line.state != null) text.insert(line.end, line.state.mark);
+        }
+        return text.toString();
+    }
 }

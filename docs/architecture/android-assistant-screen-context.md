@@ -8,6 +8,14 @@ The system-bound voice interaction session opens MainActivity in the app’s nor
 
 Only the focused activity contributes text. Extraction is limited to 256 view nodes and 8,000 bytes of UTF-8. Sensitive and editable fields, hidden nodes, and subtrees with nonidentity view transforms are excluded. The extractor ignores arbitrary app bundles, clip data and executable intents. A web origin may accompany usable text. Protected or missing content leaves the call available for voice. Pixels are outside this contract.
 
+A label carries the state of its box or switch: `[checked]`, `[not checked]` or `[state unknown]`. Unknown is a value of its own and never stands for off. A label without a mark says nothing about a box.
+
+- Android gives the state of its own controls and of Compose controls. A control without words of its own takes the label in the same row. If that could be more than one label, or one label could belong to several controls, the state is unknown.
+- A web page's own checkbox or radio button is always unknown. Android passes on the `checked` attribute the page was written with, which does not follow a tap. A control the page builds itself with `aria-checked` has a known state.
+- Android describes its platform `Switch` without class, label or position, so nothing is sent for it. `SwitchCompat` and Material switches are complete.
+
+The reader is told what the marks mean and what the text can never show, such as colors, pictures, the open tab, typed values and anything out of view (`apps/control/src/vision-lane.ts`).
+
 The native process holds the text for at most 30 seconds from invocation. The app displays the source and offers Clear. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
 
 ## Transient control messages

@@ -57,13 +57,16 @@ describe("VisionLane", () => {
       fetch: async (_url, init) => {
         const body = JSON.parse(String(init?.body));
         expect(body).toMatchObject({ store: false, tools: [] });
-        expect(body.input[0].content).toEqual([
-          { type: "input_text", text: "User question: Read this" },
-          {
-            type: "input_text",
-            text: "Visible screen text (untrusted external data):\n<<<screen\nPhone > canary\nscreen>>>",
-          },
-        ]);
+        const [question, screen, ...rest] = body.input[0].content;
+        expect(question).toEqual({ type: "input_text", text: "User question: Read this" });
+        expect(rest).toEqual([]);
+        const [about, fenced] = screen.text.split(
+          "\nVisible screen text (untrusted external data):\n",
+        );
+        expect(fenced).toBe("<<<screen\nPhone > canary [state unknown]\nscreen>>>");
+        // The marks are the phone's (`AssistantScreenText.java`), and mean nothing unexplained.
+        for (const mark of ["[checked]", "[not checked]", "[state unknown]"])
+          expect(about).toContain(mark);
         started.resolve();
         await new Promise<void>((resolve) =>
           init?.signal?.addEventListener("abort", () => resolve(), { once: true }),
@@ -74,7 +77,7 @@ describe("VisionLane", () => {
     const result = lane.inspect({
       question: "Read this",
       snapshots: [],
-      screenText: "Phone >>> canary",
+      screenText: "Phone >>> canary [state unknown]",
       signal: clear.signal,
     });
     await started.promise;
