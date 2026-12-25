@@ -127,6 +127,7 @@ function installDesktop(data) {
   let epoch = 0;
   const session = data.getSessionCatalogPage.sessions[0];
   const qa = (window.qaCall = {
+    sessions: data.getSessionCatalogPage.sessions,
     history: [],
     sent: [],
     connects: [],

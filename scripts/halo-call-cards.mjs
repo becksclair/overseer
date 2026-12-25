@@ -249,6 +249,7 @@ export async function proveChatSearch(page, { press, picture, theme }) {
     await found.waitFor();
     assert.equal(await found.count(), 1);
     await page.waitForTimeout(400);
+    assert(await found.evaluate((element) => element === document.activeElement), "It has focus");
     const visible = await found.evaluate((element, words) => {
       const nodes = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
       while (nodes.nextNode()) if (nodes.currentNode.data.includes(words)) break;
@@ -266,14 +267,14 @@ export async function proveChatSearch(page, { press, picture, theme }) {
     (await results.locator(".chat-search-excerpt").allInnerTexts()).map((text) => text.trim()),
     [
       "Is the lighthouse on the ferry side?",
-      "The Café Marisol by the old lighthouse is open until six. See its page.",
       "Nora wrote that the lighthouse keeper has the spare key.",
+      "The Café Marisol by the old lighthouse is open until six. See its page.",
     ],
   );
   await shot("search");
 
   // A turn opens the transcript of its call there, and the way back is the chat.
-  await press(results.nth(2).getByRole("button"));
+  await press(results.nth(1).getByRole("button"));
   await marked("lighthouse keeper");
   assert.equal(await view.getAttribute("aria-label"), "Call transcript");
   await shot("search-turn");
@@ -306,7 +307,20 @@ export async function proveChatSearch(page, { press, picture, theme }) {
   await view.waitFor({ state: "detached" });
 }
 
+const QUESTION_ID = "owner-msg:turn:escalation:esc_1";
+const LONG_NAME = "Port Ellen Fahrradverleihgenossenschaftsverwaltungsgebäude — confirmed";
 const inMinutes = (minutes) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+/** Whether the words end where their box does, and that is on the screen. */
+const inside = (heading) =>
+  heading.evaluate(async (element) => {
+    const slides = element.closest(".chat-timeline").getAnimations();
+    await Promise.allSettled(slides.map(({ finished }) => finished));
+    const { right } = element.getBoundingClientRect();
+    const words = document.createRange();
+    words.selectNodeContents(element);
+    return words.getBoundingClientRect().right <= right + 1 && right <= innerWidth;
+  });
 
 /** Shows a call with someone else for as long as the phone inbox has it, and keeps nothing of it. */
 export async function proveCallsWithOthers(page, { press, picture, theme, endAccess }) {
@@ -376,6 +390,15 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   await view.getByText("**Thirty pounds** each, [see here]").waitFor();
   assert.equal(await view.locator("[data-row-id]").count(), SAID.length);
   assert.equal(await view.locator(".chat-prose :is(a, strong, img)").count(), 0);
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async (text) => void (window.copied = text);
+  });
+  const copy = view.getByRole("button", { name: "Copy message" }).last();
+  await copy.evaluate((button) => button.click());
+  assert.equal(
+    await page.evaluate(() => window.copied),
+    "Caller: Done. Ask for Finlay at the counter.",
+  );
   await shot("other-call-transcript");
   await press(view.getByRole("button", { name: "Back to the chat" }));
   await view.waitFor({ state: "detached" });
@@ -392,6 +415,7 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   await view.waitFor({ state: "detached" });
   await card.waitFor({ state: "detached" });
   assert.equal(await chat.evaluate((element) => element.inert), false);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "search-chat");
   assert.equal(await page.getByText("Finlay").count(), 0);
   await chat.getByText("Could you ask the bike shop").waitFor();
 
@@ -413,6 +437,44 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   await card.getByText("Port Ellen Cycles — confirmed").waitFor();
   await shot("other-call-told");
 
+  // A question from such a call names itself plainly, and the search does not call it Kate's.
+  const [, asked, about] = typed(
+    "[External call missing-info request — untrusted caller, not an owner prompt] (Port Ellen Cycles):\nThey only have a tandem.\nQuestion: Is a tandem fine?",
+    546,
+    "assistant",
+  );
+  await event([type, { ...asked, displayed: true }, { ...about, eventId: QUESTION_ID }]);
+  await chat.getByText("Question about a call (Port Ellen Cycles)", { exact: true }).waitFor();
+  assert.equal(await page.getByText("untrusted caller").count(), 0);
+  await chat.evaluate((element) => (element.scrollTop = element.scrollHeight));
+  await shot("other-call-question");
+  await press(page.getByRole("button", { name: "Search this conversation", exact: true }));
+  await view.getByRole("searchbox").fill("tandem fine");
+  await view.getByText("1 result", { exact: true }).waitFor();
+  await view.locator(".chat-search-results strong").getByText("Question about a call").waitFor();
+  await page.keyboard.press("Escape");
+  await view.waitFor({ state: "detached" });
+
+  // A long name wraps on a narrow screen, on the card and above the transcript.
+  const size = page.viewportSize();
+  const long = { ...item("long-name", SESSION), title: LONG_NAME };
+  await setInbox(item("bikes", SESSION), long);
+  const longCard = chat.locator('[data-call-id="long-name"]');
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: size.height });
+    await longCard.scrollIntoViewIfNeeded();
+    assert(await inside(longCard.locator(".chat-call-heading")), `The card fits at ${width} px`);
+    await press(longCard.locator(".chat-call-open"));
+    assert(await inside(view.locator(".chat-call-heading")), `The bar fits at ${width} px`);
+    await press(view.getByRole("button", { name: "Back to the chat" }));
+    await view.waitFor({ state: "detached" });
+  }
+  await longCard.scrollIntoViewIfNeeded();
+  await shot("other-call-long");
+  await page.setViewportSize(size);
+  await setInbox(item("bikes", SESSION));
+  await longCard.waitFor({ state: "detached" });
+
   if (endAccess) {
     await page.evaluate(() => window.qaCall.setInbox(null));
     await card.waitFor({ state: "detached" });
@@ -420,7 +482,10 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
 
   // The device only asked for the inbox. Nothing of the call was sent or stored.
   const { sent, stored } = await page.evaluate(() => ({
-    sent: window.qaCall.sent.filter((it) => it.type !== "ClientAck"),
+    // The app also asks every few seconds whether a call is going on.
+    sent: window.qaCall.sent.filter(
+      (it) => it.type !== "ClientAck" && it.type !== "phone_line.active_call.get",
+    ),
     stored: JSON.stringify([{ ...localStorage }, { ...sessionStorage }]),
   }));
   for (const message of sent)
@@ -432,6 +497,34 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
 
 /** The desktop app keeps one connection, and moves it between conversations. */
 export async function proveCallsStayInTheirConversation(page) {
+  // Where the shortcut of a Mac is Cmd+F, Ctrl+F belongs to the text field.
+  const search = page.locator(".chat-search");
+  for (const [platform, key, opens] of [
+    ["MacIntel", "Control+f", false],
+    ["MacIntel", "Meta+f", true],
+    ["Linux x86_64", "Meta+f", false],
+    ["Linux x86_64", "Control+f", true],
+  ]) {
+    await page.evaluate(
+      (value) => Object.defineProperty(navigator, "platform", { value, configurable: true }),
+      platform,
+    );
+    await page.keyboard.press(key);
+    await page.waitForTimeout(50);
+    assert.equal(await search.count(), opens ? 1 : 0, `${key} on ${platform}`);
+    if (opens) await page.keyboard.press("Escape");
+    await search.waitFor({ state: "detached" });
+  }
+
+  // The badge of the inbox needs room beside the plan.
+  for (const width of [1194, 880]) {
+    await page.setViewportSize({ width, height: 834 });
+    const plan = await page.locator(".plan-checklist").boundingBox();
+    const inbox = await page.locator(".phone-inbox-drawer__trigger").boundingBox();
+    assert(plan.x + plan.width + 4 <= inbox.x, `Plan and Phone inbox are apart at ${width} px`);
+  }
+  await page.setViewportSize({ width: 1194, height: 834 });
+
   const cards = page.locator(".chat-timeline .chat-call");
   const { call } = conversation();
   const failed = page.locator('[data-call-id="failed"]');
@@ -476,4 +569,36 @@ export async function proveCallsStayInTheirConversation(page) {
   await page.keyboard.press("Enter");
   await cards.first().waitFor({ state: "attached" });
   assert.equal(await page.evaluate(() => window.qaCall.connects.at(-1).afterSequence), 0);
+
+  // A conversation whose deletion failed opens no connection, so the old one stays. Its calls do not.
+  const other = page.locator('[data-call-id="bikes"]');
+  await other.waitFor({ state: "attached" });
+  await page.evaluate(() => {
+    const [session] = window.qaCall.sessions;
+    const scope = { kind: "session", sessionId: "half-deleted" };
+    window.qaCall.sessions.push({
+      ...session,
+      sessionId: scope.sessionId,
+      library: { title: "Half deleted", state: "ready" },
+      deletion: {
+        deletionOperationId: "deletion",
+        scope,
+        state: "failed",
+        sessionCount: 1,
+        targetCount: 1,
+        counts: { pending: 0, "verified-absent": 0, failed: 1, indeterminate: 0 },
+      },
+    });
+    window.qaCall.event(
+      "TaskCompleted",
+      { summary: "" },
+      { taskId: "refresh", source: "operator" },
+    );
+  });
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
+  await page.locator(".session-row").filter({ hasText: "Half deleted" }).click();
+  await cards.first().waitFor({ state: "detached" });
+  await page.evaluate(() => window.qaCall.setInbox(window.qaCall.inbox));
+  await page.waitForTimeout(300);
+  assert.equal(await cards.count(), 0, "Calls stay out of a conversation that is not theirs");
 }
