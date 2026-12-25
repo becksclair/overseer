@@ -19,6 +19,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const requests: string[] = [];
   const excluded = new Set<string>();
   let reply: () => Promise<unknown> = written;
+  let lastWords: Promise<void> | undefined;
   let leg = ledger.database.query("SELECT 1 FROM voice_call_usage").all().length;
   const runtime = await createOperatorRuntime({
     ledger,
@@ -33,7 +34,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
       },
       async waitUntilConnected() {},
       async sendFunctionOutput() {},
-      closeCall() {},
+      closeCall: () => lastWords,
       closeAll() {},
     },
     episodeRefiner: {
@@ -100,6 +101,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
     instructions,
     requests,
     exclude: (sessionId: string) => excluded.add(sessionId),
+    lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
     replyWith: (next: () => Promise<unknown>) => (reply = next),
     say(role: "user" | "assistant", text: string, sessionId = SESSION) {
       runtime.recordVoiceTurn({
@@ -113,6 +115,17 @@ async function daemon(ledger = new Ledger(":memory:")) {
   };
 }
 type Daemon = Awaited<ReturnType<typeof daemon>>;
+
+/** Work the owner typed, as opposed to asked for aloud. */
+const typedTask = (ledger: Ledger, epoch: number, title: string) =>
+  ledger.appendEvent(SESSION, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "TaskAccepted",
+    taskId: `task-${title}`,
+    payload: { title },
+  });
 
 const talk = (host: Daemon) => {
   host.say("user", "Which ferry should I take to Port Ellen?");
@@ -361,25 +374,40 @@ describe("call cards", () => {
     }
   });
 
+  test("a brief waits for the last words, and not for what was typed after hanging up", async () => {
+    const host = await daemon();
+    const settled = Promise.withResolvers<void>();
+    host.lastWordsAfter(settled.promise);
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      host.say("assistant", "Anything else?");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.endedAt);
+      // Nothing the owner said has arrived yet, and the card already says that a brief may come.
+      expect(owner.card()!.brief).toEqual({ state: "writing" });
+      await Bun.sleep(5);
+      typedTask(host.ledger, owner.epoch, "After the call");
+      host.say("user", "Book the ferry then.");
+      settled.resolve();
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(host.requests[0]).toContain("Book the ferry then.");
+      expect(host.requests[0]).not.toContain("After the call");
+    } finally {
+      await stop(host);
+    }
+  });
+
   test("a brief covers the work of its own call, also across a restart", async () => {
     const ledger = new Ledger(":memory:");
     const desktopAttemptId = crypto.randomUUID();
-    const typedTask = (epoch: number, title: string) =>
-      ledger.appendEvent(SESSION, epoch, {
-        eventId: crypto.randomUUID(),
-        source: "operator",
-        ingestionPolicy: "eligible",
-        type: "TaskAccepted",
-        taskId: `task-${title}`,
-        payload: { title },
-      });
     const host = await daemon(ledger);
     const owner = await host.connect();
-    typedTask(owner.epoch, "Before the call");
+    typedTask(ledger, owner.epoch, "Before the call");
     await Bun.sleep(5);
     await owner.call("POST", { desktopAttemptId });
     talk(host);
-    typedTask(owner.epoch, "In the first half");
+    typedTask(ledger, owner.epoch, "In the first half");
     await host.runtime.close();
 
     const next = await daemon(ledger);
@@ -388,7 +416,7 @@ describe("call cards", () => {
       await back.call("POST", { desktopAttemptId });
       next.say("user", "Book the ferry then.");
       next.say("assistant", "Booked for nine.");
-      typedTask(back.epoch, "In the second half");
+      typedTask(ledger, back.epoch, "In the second half");
       await back.call("DELETE", { desktopAttemptId });
       await until(() => back.card()?.brief.state === "ready");
       expect(next.requests).toHaveLength(1);
