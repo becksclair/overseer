@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
-import type { EventEnvelope, SessionCall, Sources } from "@overseer/protocol";
+import {
+  conversationPageSchema,
+  conversationUpdatesSchema,
+  type EventEnvelope,
+  type SessionCall,
+  type Sources,
+} from "@overseer/protocol";
 import type { MemoryObserver } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -543,6 +549,45 @@ describe("call cards", () => {
       await host.runtime.close();
       await next?.runtime.close();
       ledger.close();
+    }
+  });
+
+  test("an answer she told moves on the owner's other devices too, also on one that was away", async () => {
+    const host = await daemon();
+    const gate = Promise.withResolvers<void>();
+    host.told("nine o'clock");
+    host.replyWith(async () => {
+      await gate.promise;
+      return written();
+    });
+    const read = async (path: string) =>
+      (await fetch(`http://127.0.0.1:${host.runtime.port}/v1/conversation${path}`)).json();
+    try {
+      const owner = await host.connect();
+      const other = await host.connect("start", "sess-other");
+      await owner.call("POST");
+      talk(host);
+      const told = giveAnswer(host.ledger, owner.epoch, "live_1");
+      giveAnswer(host.ledger, owner.epoch, "live_1", PRICE);
+      await owner.call("DELETE");
+      await until(() => host.judged.length === 2);
+      const { through, calls } = conversationPageSchema.parse(await read(""));
+      expect(calls.map(({ call }) => call.answers)).toEqual([undefined]);
+
+      gate.resolve();
+      const heard = () =>
+        other.messages.findLast(({ type }) => type === "conversation.call") as
+          | { call: SessionCall }
+          | undefined;
+      await until(() => heard()?.call.brief.state === "ready");
+      expect(heard()!.call.answers).toEqual([told]);
+      const updates = await read(`/updates?after=${encodeURIComponent(through)}`);
+      expect(conversationUpdatesSchema.parse(updates)).toMatchObject({
+        state: "current",
+        calls: [{ sessionId: SESSION, call: { brief: { state: "ready" }, answers: [told] } }],
+      });
+    } finally {
+      await stop(host);
     }
   });
 

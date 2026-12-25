@@ -210,9 +210,9 @@ describe("Control WebSocket analysis-mode.set", () => {
     };
 
     const first = await openSocket("client-1");
-    const second = await openSocket("client-2");
-
-    // Second connection superseded first; first's toggle must fail without invoking setAnalysisMode.
+    // Another connection holds the session, and the first is not closed yet. Its toggle must fail
+    // without invoking setAnalysisMode.
+    service.ledger.beginConnection("sess-epoch", "openai", "desktop");
     const staleResult = await first.sendAndWait({
       type: "analysis-mode.set",
       requestId: "req-stale",
@@ -223,6 +223,7 @@ describe("Control WebSocket analysis-mode.set", () => {
     expect(typeof staleResult.reason).toBe("string");
     expect(calls).toBe(0);
 
+    const second = await openSocket("client-2");
     const secondResult = await second.sendAndWait({
       type: "analysis-mode.set",
       requestId: "req-second",
@@ -456,8 +457,10 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
     );
     await roundTrip(second.socket);
 
-    // Superseded socket tries to overwrite with stale epoch.
-    first.socket.send(
+    // Neither the late close of the first socket nor its epoch changes that.
+    if (first.socket.readyState !== WebSocket.CLOSED)
+      await new Promise((resolve) => first.socket.addEventListener("close", resolve));
+    second.socket.send(
       JSON.stringify({
         type: "client.live_video.stats",
         sessionId,
@@ -466,7 +469,7 @@ describe("Control WebSocket client.live_video.stats fencing, schema, and lifecyc
         stats: { ...validStats, bytesSent: 1 },
       }),
     );
-    await roundTrip(first.socket);
+    await roundTrip(second.socket);
     expect(service.inspectLiveVideo(sessionId)).toMatchObject({
       activeSource: "screen",
       outboundWebRtc: { bytesSent: 500_000 },
@@ -1449,7 +1452,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
     );
     expect(runtime.analysisCompanion.isActive("sess-reconnect-s5")).toBe(false);
 
-    const conn2 = await connectControl("resume", "desktop-2");
+    const conn2 = await connectControl("resume", "desktop-1");
     expect(conn2.epoch).toBeGreaterThan(conn1.epoch);
     await until(() => conn2.companionFrames.at(-1)?.active, "the companion again");
 
@@ -1482,7 +1485,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
       () => !runtime.analysisCompanion.isActive("sess-reconnect-s5"),
       "the end of the companion",
     );
-    const mismatch = await connectControl("resume", "admin-as-android", "android");
+    const mismatch = await connectControl("resume", "desktop-1", "android");
     expect(
       await mismatch.sendSelect({
         type: "analysis-mode.select",

@@ -107,7 +107,13 @@ const CHAT_MESSAGE_EVENT_TYPES = [
   "SessionError",
 ] as const;
 
-const CHAT_MESSAGE_EVENT_SQL = CHAT_MESSAGE_EVENT_TYPES.map((type) => `'${type}'`).join(", ");
+/** Every event that a chat shows something of, for a query. */
+export const CHAT_MESSAGE_EVENT_SQL = CHAT_MESSAGE_EVENT_TYPES.map((type) => `'${type}'`).join(
+  ", ",
+);
+
+export const isChatEvent = (type: EventEnvelope["type"]) =>
+  (CHAT_MESSAGE_EVENT_TYPES as readonly string[]).includes(type);
 
 /**
  * Projects persisted session events into user and assistant chat messages, matching chat-events.ts.
