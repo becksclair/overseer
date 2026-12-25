@@ -170,7 +170,7 @@ async function mailbox(
       "get_email",
       { inputSchema: { id: z.string() }, annotations: { readOnlyHint: true } },
       async ({ id }) =>
-        id === "D-1"
+        id === "D-1" || id === "D-2"
           ? {
               ...text("A saved draft"),
               _meta: {
@@ -871,7 +871,38 @@ test("a card that is up hears what becomes of an earlier one whose call was stil
   await again;
 });
 
-test("an operator whose thread was cut hears again of a message that did not go out", async () => {
+/** Records of the main Brain's thread as it writes them, around a read that is then taken back. */
+const promptWith = (commandId: string, news: string) => ({
+  commandId,
+  message: {
+    role: "user",
+    content: [
+      { type: "text", text: "Did it go?" },
+      { type: "text", text: news },
+    ],
+    timestamp: 1,
+  },
+});
+const answer = (content: object[]) => ({ message: { role: "assistant", content, timestamp: 1 } });
+const toolResult = (toolCallId: string, news: string) => ({
+  message: {
+    role: "toolResult",
+    toolCallId,
+    toolName: "wait_agent",
+    content: [{ type: "text", text: news }],
+    isError: false,
+    timestamp: 1,
+  },
+});
+
+test.each([
+  ["in a prompt before the cut", false],
+  ["in a prompt that the cut took it from", true],
+  ["in a prompt that was still waiting", false],
+  ["in a tool result before the cut", false],
+  ["in a tool result that the cut removed", true],
+  ["in a tool result still under way at the cut", true],
+] as const)("after a thread was cut, a notice %s is told again: %p", async (place, isToldAgain) => {
   await using mail = await mailbox();
   const sending = mail.run(send);
   const card = await mail.card();
@@ -879,15 +910,108 @@ test("an operator whose thread was cut hears again of a message that did not go 
   mail.state.draft = { ...syntheticDraft(), text: "Something else" };
   mail.answer(card.approvalId, "approve");
   await sending;
-  mail.news()!.accepted();
-  expect(mail.news()).toBeUndefined();
 
+  const { database, brainTranscripts } = mail.ledger;
   const thread = { sessionId: "session-mail", threadId: brainThreadId("session-mail", 1) };
-  recordLegReads(mail.ledger.database, thread, [
-    { pointerId: "ptr_elsewhere", parentSessionId: "elsewhere", kind: "episode", refId: "recap" },
-  ]);
-  withdrawPointer(mail.ledger.database, "ptr_elsewhere");
-  expect(mail.news()!.text).toMatch(/approved the message to "Mara".*came to nothing/u);
+  const record = (kind: "message" | "admission", payload: object) =>
+    brainTranscripts.transcripts.commit(thread.threadId, {
+      kind,
+      payload: JSON.stringify(payload),
+    });
+  const read = () =>
+    recordLegReads(database, thread, [
+      { pointerId: "ptr_elsewhere", parentSessionId: "elsewhere", kind: "episode", refId: "recap" },
+    ]);
+  const news = mail.news()!;
+  const call = answer([{ type: "toolCall", id: "call-1", name: "wait_agent", arguments: {} }]);
+  const done = answer([{ type: "text", text: "Done." }]);
+  news.accepted(place.includes("tool result") ? "call-1" : "command-1");
+
+  if (place.endsWith("before the cut")) {
+    if (place.includes("prompt")) record("message", promptWith("command-1", news.text));
+    else {
+      record("message", call);
+      record("message", toolResult("call-1", news.text));
+    }
+    record("message", done);
+    read();
+  } else {
+    read();
+    if (place === "in a prompt that the cut took it from")
+      record("message", promptWith("command-1", news.text));
+    if (place === "in a prompt that was still waiting")
+      record("admission", { ...promptWith("command-1", news.text), eligible: false });
+    if (place.includes("tool result")) record("message", call);
+    if (place === "in a tool result that the cut removed")
+      record("message", toolResult("call-1", news.text));
+  }
+  withdrawPointer(database, "ptr_elsewhere");
+  // What a cut run still says of a call is only how it ended.
+  if (place === "in a tool result still under way at the cut")
+    record("message", { removed: { result: { id: "call-1", outcome: "finished" } } });
+
+  expect(mail.news()?.text).toEqual(isToldAgain ? news.text : undefined);
+  if (place === "in a prompt that was still waiting") {
+    // It is recorded as it runs, with what it says of the card.
+    record("message", promptWith("command-1", news.text));
+    expect(mail.news()).toBeUndefined();
+  }
+});
+
+test("another message to the same person does not stand for one that did not go out", async () => {
+  await using mail = await mailbox();
+  const sendNext = (draft: object, draftId: string, digest: string) => {
+    mail.state.draft = { ...syntheticDraft(), ...draft, digest };
+    return mail.run(
+      `return await tools.mail.send_draft({ draftId: "${draftId}", expectedDraftDigest: "${digest}" });`,
+    );
+  };
+  const approve = async (outcome: Promise<unknown>) => {
+    const card = await mail.card();
+    mail.answer(card.approvalId, "approve");
+    await outcome;
+    return card.approvalId;
+  };
+  const failing = mail.run(send);
+  const first = await mail.card();
+  await mail.disconnect();
+  mail.state.draft = { ...syntheticDraft(), text: "Something else" };
+  mail.answer(first.approvalId, "approve");
+  await failing;
+
+  // Another draft with other words, to someone who goes by the same name.
+  await approve(
+    sendNext(
+      { subject: "Friday", text: "Lunch?", to: [{ name: "Mara", email: "m@example.net" }] },
+      "D2",
+      "v2",
+    ),
+  );
+  expect(mail.state.sent).toEqual(["v2"]);
+  expect(mail.cardSince(first.approvalId)).toBeUndefined();
+  expect(mail.changes.at(-2)).not.toHaveProperty("earlier");
+
+  // The first one saved anew, word for word.
+  const again = await approve(sendNext({}, "D3", "v3"));
+  expect(mail.cardSince(first.approvalId)).toMatchObject({ approvalId: again });
+  // Which draft a card is about is for Overseer alone.
+  expect(JSON.stringify(mail.changes) + mail.news()!.text).not.toMatch(/D[123]|show_draft/u);
+});
+
+test("an action on another thing does not stand for one on the first", async () => {
+  await using mail = await mailbox();
+  const approve = async (id: string) => {
+    const deleting = mail.run(`return await tools.mail.delete_email({ id: "${id}" });`);
+    const card = await mail.card();
+    mail.answer(card.approvalId, "approve");
+    await deleting;
+    return card.approvalId;
+  };
+  const first = await approve("D-1");
+  await approve("D-2");
+  expect(mail.cardSince(first)).toBeUndefined();
+  const again = await approve("D-1");
+  expect(mail.cardSince(first)).toMatchObject({ approvalId: again });
 });
 
 test("only what was written before the operator could know of a card is older than it", async () => {
@@ -898,7 +1022,7 @@ test("only what was written before the operator could know of a card is older th
   const card = await mail.card();
   const up = mail.cards(1)[0]!.since;
   expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
-  mail.news()!.accepted();
+  mail.news()!.accepted("command-1");
   expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
   // What it hears now does not change what it had written.
   expect(mail.unknownAt(up - 1)).toBeTrue();
@@ -908,7 +1032,7 @@ test("only what was written before the operator could know of a card is older th
   await sending;
   expect(mail.cards(1)).toMatchObject([{ state: "not_run" }]);
   expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
-  mail.news()!.accepted();
+  mail.news()!.accepted("command-1");
   expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
 });
 

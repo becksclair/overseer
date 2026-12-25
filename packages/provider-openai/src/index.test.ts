@@ -1555,6 +1555,27 @@ describe("OpenAiLiveGateway", () => {
     expect(said()).toHaveLength(2);
   });
 
+  test("what she still has to say stays, however many updates come after it", async () => {
+    const live = harness();
+    await live.start();
+    const note = (key: string, brief: string, toSay?: () => string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief,
+        bare: true,
+        ...(toSay && { toSay }),
+      });
+    live.say("I tapped Send.");
+    note("card:1", "Not sent.", () => "Not sent. Tell them.");
+    for (let index = 0; index < 20; index++) note(`watch:${index}`, `News ${index}.`);
+    const said = () => live.appends("commentary").map(({ content }) => content);
+    await until(() => said().length > 0);
+    await pastTurnGap();
+    expect(said()).toEqual(["Not sent. Tell them."]);
+  });
+
   test("a card's state survives a compaction, and the cut is marked", async () => {
     const live = harness();
     await live.start();

@@ -2477,6 +2477,8 @@ export class OpenAiLiveGateway {
         }
         this.calls.set(input.voiceSessionId, call);
         this.retireSwappedCall(swapFrom);
+        // The waits to say something ended with the old connection.
+        for (const [key, fact] of call.watchFacts) this.sayFact(call, key, fact);
         if (recall && !call.recallTimer) this.armRecallEnd(call, this.timing.swapParkTimeoutMs);
         this.diagnose(call, "call.ready", {
           providerSessionId,
@@ -7323,11 +7325,15 @@ export class OpenAiLiveGateway {
     );
   }
 
-  /** She has it silently by now. Unless it was replaced or taken back, she gets to say it too. */
+  /**
+   * She has it silently by now. Unless it was replaced or taken back, she gets to say it too. It
+   * waits out Analysis Mode, and goes on with the call to a new connection.
+   */
   private sayFact(call: ActiveCall, key: string, fact: WatchFact): void {
-    if (call.closed || call.analysis || call.privateExit || !fact.toSay) return;
+    if (call.closed || !fact.toSay) return;
     if (call.watchFacts.get(key) !== fact) return;
-    if (!call.standby && !this.isSomeoneSpeaking(call)) {
+    const isAway = call.analysis || call.privateExit || call.standby;
+    if (!isAway && !this.isSomeoneSpeaking(call)) {
       const content = fact.toSay();
       if (!content || this.append(call, "commentary", undefined, content, fact.sources)) {
         delete fact.toSay;
@@ -7373,11 +7379,12 @@ export class OpenAiLiveGateway {
       ...(input.bare && { bare: true }),
       ...(input.toSay && { toSay: input.toSay }),
     });
-    while (call.watchFacts.size > MAX_WATCH_FACTS) {
+    for (;;) {
+      // What she still has to say is no history, so it takes no room there and is not pushed out.
+      const history = [...call.watchFacts].filter(([, { toSay }]) => !toSay);
+      if (history.length <= MAX_WATCH_FACTS) break;
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
-      const oldest =
-        [...call.watchFacts].find(([, { standing }]) => !standing)?.[0] ??
-        call.watchFacts.keys().next().value!;
+      const [oldest] = history.find(([, { standing }]) => !standing) ?? history[0]!;
       call.watchFacts.delete(oldest);
       call.watchPending.delete(oldest);
     }

@@ -283,6 +283,16 @@ type PooledConnection = {
   ending?: Promise<void>;
 };
 
+/** What a review reads, as it is asked, without the version of it. */
+function subjectOf(
+  server: string,
+  review: { tool: string; arguments: string[]; digest?: string },
+  args: Record<string, unknown>,
+): unknown[] | undefined {
+  const names = review.arguments.filter((name) => name !== review.digest);
+  return names.length ? [server, review.tool, ...names.map((name) => args[name])] : undefined;
+}
+
 /** Whether calls can still go over this connection. The client drops its transport when it ends. */
 function isOpen(conn: PooledConnection): boolean {
   return !conn.closed && conn.client.transport !== undefined;
@@ -355,6 +365,11 @@ export type PortableMcpCallAuthorization = (invocation: {
   files?: ReviewedFiles;
   /** What the call is about, in the plugin's words, when its arguments alone do not say. */
   details?: ActionDetails;
+  /**
+   * What the plugin's review reads for the card: the saved draft, or whatever else the action is
+   * about, without the version of it. For the host to know a later try by, never for a model.
+   */
+  subject?: readonly unknown[];
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
   /** Settles when the call is over, and never rejects. */
@@ -1065,7 +1080,9 @@ export class PortableMcpPool {
     tool: Tool,
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
-  ): Promise<ReturnType<typeof outgoingMessage> | undefined> {
+  ): Promise<
+    (ReturnType<typeof outgoingMessage> & { subject: unknown[] | undefined }) | undefined
+  > {
     const review = sendReviewOf(tool["_meta"]);
     if (!review) return undefined;
     if ("instead" in review)
@@ -1077,7 +1094,10 @@ export class PortableMcpPool {
       throw new MessageReviewError(
         `The plugin has no message to show the owner: ${extractToolText(shown as { content?: unknown[] })}`,
       );
-    return outgoingMessage(shown["_meta"], args[review.digest]);
+    return {
+      ...outgoingMessage(shown["_meta"], args[review.digest]),
+      subject: subjectOf(id.server, review, args),
+    };
   }
 
   /** Reads what a card is about, through the read-only tool its plugin names for that. */
@@ -1203,7 +1223,10 @@ export class PortableMcpPool {
       const action = actionReviewOf(rawTool["_meta"]);
       if (!action) return {};
       const shown = await this.#readReview(id, over, action, args.sent, options.signal);
-      return { details: actionDetails(shown["_meta"], action.arguments) };
+      return {
+        details: actionDetails(shown["_meta"], action.arguments),
+        subject: subjectOf(id.server, action, args.sent),
+      };
     };
     let card: Awaited<ReturnType<typeof readCard>> = {};
     if (options.authorize) {
@@ -1222,6 +1245,7 @@ export class PortableMcpPool {
             decision,
             ...card.reviewed,
             ...(card.details && { details: card.details }),
+            ...(card.subject && { subject: card.subject }),
             refuse: (reason) => {
               refusal = reason;
             },
