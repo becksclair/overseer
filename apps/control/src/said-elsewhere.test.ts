@@ -342,13 +342,15 @@ test("a reply that became clear is told once, also if the prompt before was neve
   expect(mac.ask()!.text).not.toContain("bicycle");
 });
 
+/** The events that a mark still waits for. */
+const openIn = (mark: unknown) =>
+  Object.values((mark as { said: Record<string, { open?: number[] }> }).said).flatMap(
+    ({ open = [] }) => open,
+  );
+
 test("what nobody can be told any more is not waited for", () => {
   connect(PHONE, "first");
   const mac = threadOf(MAC);
-  const openIn = (mark: unknown) =>
-    Object.values((mark as { said: Record<string, { open?: number[] }> }).said).flatMap(
-      ({ open = [] }) => open,
-    );
   // One that is judged, one that never is, and the replies of a call that has a camera.
   askUnsettled("How far is the lighthouse?", "Two miles.");
   append(ledger, PHONE, {
