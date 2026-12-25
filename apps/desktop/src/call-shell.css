@@ -699,9 +699,7 @@
   .call-meter__cost {
     font-size: 1.35em;
   }
-  :root:is(:not([data-panel]), [data-panel="sessions"]):not(
-      :has(.camera-dock > :is(section, .camera-notice):not([hidden]))
-    )
+  :root:not([data-panel]):not(:has(.camera-dock > :is(section, .camera-notice):not([hidden])))
     .call-meter {
     --halo-ink: #fff8fc;
     --halo-soft: #efdee7;
@@ -726,10 +724,6 @@
     border-radius: 0;
     box-shadow: none;
     transition: none;
-  }
-  #sessions-panel {
-    grid-area: chat;
-    border-left: 1px solid var(--halo-line);
   }
   .shell .chat-drawer__toggle {
     display: none;

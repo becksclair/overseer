@@ -56,7 +56,7 @@ select {
 }
 .topbar button,
 /* Panels cover the draggable top bar's region; without this, their fields would drag the window. */
-:is(.devices-panel, #sessions-panel) {
+.devices-panel {
   app-region: no-drag;
 }
 .halo-header__actions {
@@ -602,26 +602,6 @@ select {
     transform 240ms var(--t3-ease-drawer),
     visibility 0s linear 240ms;
 }
-#sessions-panel {
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-}
-:root:not([data-panel="sessions"]) #sessions-panel {
-  display: none;
-}
-:root[data-shell="phone"] #sessions-panel {
-  position: fixed;
-  z-index: 60;
-  inset: var(--titlebar-height) 0 0;
-  padding: 0 1rem 1rem;
-}
-/* Keep one scroll surface per pane, including long session histories. */
-#sessions-panel .session-list {
-  min-height: min-content;
-  max-height: none;
-  overflow: visible;
-}
 .panel-scrollbar {
   position: fixed;
   z-index: 61;
@@ -663,6 +643,7 @@ select {
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="onepassword"] .onepassword-panel,
 :root[data-panel="standing"] .standing-panel,
+:root[data-panel="history"] .history-panel,
 :root[data-panel="workers"] .worker-panel,
 :root[data-panel="usage"] .usage-panel {
   transform: translateX(0);
@@ -875,7 +856,6 @@ select {
   color: var(--t3-foreground-secondary);
   font-size: 0.72rem;
 }
-.session-library__status,
 .settings-status {
   color: var(--t3-foreground-secondary);
   font-size: 0.78rem;

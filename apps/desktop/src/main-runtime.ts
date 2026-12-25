@@ -18,6 +18,7 @@ import {
   type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
+import { createConversationIpc } from "./conversation-ipc.ts";
 import { connectorEventSubscriptionPath } from "./plugin-events-ipc.ts";
 import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
 import { handleOnnxAssetRequest, resolveOnnxWasmDirs } from "./onnx-assets.ts";
@@ -98,7 +99,6 @@ import {
   readBoundedResponseText,
   resolveDesktopControlRoute,
 } from "./control-routing.ts";
-import { recordedTopicIpc } from "./recorded-topic-ipc.ts";
 import {
   connectionPreferenceView,
   nextConnectionPreference,
@@ -121,7 +121,6 @@ import {
   approvalFileRequestSchema,
   btwAskCommandSchema,
   btwCancelCommandSchema,
-  callBriefRequestSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
   OPENAI_OUT_OF_CREDITS,
@@ -315,8 +314,7 @@ const desktopMapHost = {
     await shell.openExternal(url);
   },
 };
-// Browsing history disconnects the control socket after replay. Its media stays readable.
-let displayedSessionId: string | undefined;
+const conversationIpc = createConversationIpc(controlHttpRequest);
 let activeRegionCaptureHandler:
   | (() => Promise<{ available: boolean; reason?: string }>)
   | undefined;
@@ -1923,7 +1921,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       typeof message.sessionId === "string" &&
       Number.isInteger(message.connectionEpoch)
     ) {
-      displayedSessionId = message.sessionId;
+      conversationIpc.connected(message.sessionId);
       record.identity = {
         sessionId: message.sessionId,
         connectionEpoch: message.connectionEpoch,
@@ -1932,6 +1930,8 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
+    if (message?.type === "conversation.event" || message?.type === "conversation.call")
+      conversationIpc.received(message);
     if (message?.type === "computer-use.state") {
       const compact = resolveBubbleCompactFromControlMessage(message, {
         platform: process.platform,
@@ -2089,10 +2089,14 @@ ipcMain.handle("control-send", (event, message) => {
     return sendControlFrame(record.socket, parsed.data);
   }
   if (message?.type === "session.call.brief") {
-    const parsed = callBriefRequestSchema.safeParse(message);
-    if (!parsed.success || parsed.data.sessionId !== record.identity?.sessionId)
-      return { sent: false, reason: "The call belongs to another session." };
-    return sendControlFrame(record.socket, parsed.data);
+    const brief = conversationIpc.brief(message);
+    if (!brief) return { sent: false, reason: "The call is not in this conversation." };
+    return sendControlFrame(record.socket, brief);
+  }
+  if (message?.type === "conversation.seen") {
+    const seen = conversationIpc.seen(message, record.identity?.sessionId);
+    if (!seen) return { sent: false, reason: "invalid report of what was read" };
+    return sendControlFrame(record.socket, seen);
   }
   if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
@@ -2127,8 +2131,7 @@ ipcMain.handle("control-send", (event, message) => {
   if (
     message?.type === "ClientAck" ||
     message?.type === "client.delivery.read" ||
-    message?.type === "client.delivery.ack" ||
-    message?.type === "client.late_outcome.retrieve"
+    message?.type === "client.delivery.ack"
   ) {
     record.socket.send(payload);
     return { sent: true };
@@ -2691,33 +2694,9 @@ ipcMain.handle("history-catalog-page", (_event, options) => {
     return { available: false, reason: error instanceof Error ? error.message : "invalid options" };
   }
 });
-const topicIpc = recordedTopicIpc(
-  (event: IpcMainInvokeEvent) => ({
-    trustedPage: snapshotUiByWindow.get(event.sender.id)?.fromDesktopPage(event) === true,
-    instance: ownsDaemon ? daemon?.desktopInstance : undefined,
-    ownedRoute,
-    route: ownsDaemon && ownedRoute ? controlRoute() : undefined,
-  }),
-  controlHttpRequest,
-);
-ipcMain.handle("history-catalog-status", topicIpc.status);
-ipcMain.handle("history-recorded-topics", topicIpc.list);
-ipcMain.handle("history-catalog-item", (_event, sessionId) => {
-  if (typeof sessionId !== "string" || !sessionId)
-    return { available: false, reason: "invalid session id" };
-  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}`);
-});
-ipcMain.handle("history-messages", (_event, sessionId, before) => {
-  if (
-    typeof sessionId !== "string" ||
-    !sessionId ||
-    (before !== undefined && (!Number.isSafeInteger(before) || before < 1))
-  )
-    return { available: false, reason: "Invalid chat history request" };
-  return controlHttpRequest(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/messages${before ? "?beforeSequence=" + before : ""}`,
-  );
-});
+ipcMain.handle("history-catalog-status", () => controlHttpRequest("/v1/sessions/status"));
+ipcMain.handle("conversation-page", (_event, options) => conversationIpc.page(options));
+ipcMain.handle("conversation-updates", (_event, after) => conversationIpc.updates(after));
 ipcMain.handle("history-deletion-preview", (_event, clientId, scope) => {
   if (typeof clientId !== "string" || !clientId)
     return { available: false, reason: "invalid client id" };
@@ -2856,15 +2835,6 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
       return { available: false, reason: "invalid swapGeneration option" };
     if (candidate.desktopAttemptId !== undefined)
       swapBody.desktopAttemptId = candidate.desktopAttemptId;
-    if (candidate.forkPointerId !== undefined) {
-      if (
-        typeof candidate.forkPointerId !== "string" ||
-        !/^[A-Za-z0-9_-]{1,128}$/.test(candidate.forkPointerId) ||
-        candidate.analysisSwap !== undefined
-      )
-        return { available: false, reason: "invalid recorded topic" };
-      swapBody.forkPointerId = candidate.forkPointerId;
-    }
     if (candidate.supportsAnalysisSwap !== undefined)
       swapBody.supportsAnalysisSwap = candidate.supportsAnalysisSwap;
     if (candidate.analysisSwap !== undefined) swapBody.analysisSwap = candidate.analysisSwap;
@@ -2875,7 +2845,6 @@ ipcMain.handle("openai-create-call", async (event, sdp, dcid, options) => {
     response = await fetch(controlHttpUrl(), {
       method: "POST",
       headers: {
-        ...topicIpc.offerHeaders(event, swapBody.forkPointerId),
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       },
@@ -3015,7 +2984,7 @@ if (!primaryInstance) {
       isPackaged: app.isPackaged,
       isDevRenderer,
     });
-    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
+    registerChatAssets(controlHttpBaseUrl, controlToken, conversationIpc.has);
     protocol.handle("overseer-mediapipe", (request) =>
       handleMediapipeAssetRequest(request, mediapipeWasmDirs),
     );

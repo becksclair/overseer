@@ -4,7 +4,6 @@ import { IdleOperatorManager, openSocket } from "../apps/control/src/live-contex
 import { OpenAiLiveGateway } from "../packages/provider-openai/src/index.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { controlAdmin } from "../apps/control/src/control-auth.ts";
-import { recordedTopicIpc } from "../apps/desktop/src/recorded-topic-ipc.ts";
 import { createOperatorRuntime } from "../apps/control/src/runtime.ts";
 
 test("only finalized recorded owner calls fork, with a child pointer back to the same conversation", async () => {
@@ -72,14 +71,12 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     },
   });
   const sessionId = "sess-fork-wire";
-  const route = { url: `ws://127.0.0.1:${runtime.port}/v1/control` };
-  const local = { trustedPage: true, route, ownedRoute: route, instance: "my-instance" };
-  let sender = local;
-  const ipc = recordedTopicIpc(
-    (event: typeof local) => event,
-    (path, { headers }) =>
-      fetch(`http://127.0.0.1:${runtime.port}${path}`, { headers: { ...bearer, ...headers } }),
-  );
+  const mine: Record<string, string> = { "X-Overseer-Desktop-Instance": "my-instance" };
+  let sender = mine;
+  const get = (path: string) =>
+    fetch(`http://127.0.0.1:${runtime.port}${path}`, { headers: { ...bearer, ...sender } });
+  const status = async () => (await get("/v1/sessions/status?topics=1")).json();
+  const topics = () => get("/v1/openai/recorded-topics?sessionId=" + sessionId);
   const desktop = {
     sessionId,
     provider: "openai",
@@ -92,7 +89,7 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       method,
       headers: {
         ...bearer,
-        ...ipc.offerHeaders(sender, (extra as { forkPointerId?: string }).forkPointerId),
+        ...sender,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -172,13 +169,7 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     ).toBe(true);
     await call("DELETE");
     const topic = { forkPointerId: parent.pointerId };
-    const topics = async () => {
-      const response = await ipc.list(sender, sessionId);
-      if (!(response instanceof Response)) throw new Error(response.reason);
-      return response;
-    };
-    expect(await (await ipc.status(sender)).json()).toMatchObject({ recordedTopics: true });
-    expect(ipc.offerHeaders(sender, undefined)).toEqual({});
+    expect(await status()).toMatchObject({ recordedTopics: true });
     const statusUrl = `http://127.0.0.1:${runtime.port}/v1/sessions/status?topics=1`;
     expect(
       (await fetch(statusUrl, { headers: { "X-Overseer-Desktop-Instance": "my-instance" } }))
@@ -194,20 +185,13 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     const selected = choices.find((item) => item.pointerId === parent.pointerId);
     expect(selected).toBeDefined();
     expect(Object.keys(choices[0]!).toSorted()).toEqual(["closedMs", "pointerId", "title"]);
-    for (const denied of [
-      { ...local, instance: "" },
-      { ...local, instance: "foreign" },
-      { ...local, trustedPage: false },
-      { ...local, route: { url: "wss://remote.example/v1/control" } },
-    ]) {
-      sender = denied;
-      if (sender.instance !== "foreign")
-        expect(ipc.offerHeaders(sender, topic.forkPointerId)).toEqual({});
-      expect(await (await ipc.status(sender)).json()).not.toHaveProperty("recordedTopics");
+    for (const denied of [{}, { "X-Overseer-Desktop-Instance": "foreign" }]) {
+      sender = denied as Record<string, string>;
+      expect(await status()).not.toHaveProperty("recordedTopics");
       expect((await topics()).status).toBe(403);
       await expect(call("POST", topic)).rejects.toThrow();
     }
-    sender = local;
+    sender = mine;
     await expect(call("POST", { ...topic, recordCalls: false })).rejects.toThrow();
     expect(offers.length).toBe(3);
     sent.length = 0;

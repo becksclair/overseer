@@ -56,7 +56,6 @@ interface Window {
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
       options?: {
         supportsAnalysisSwap?: boolean;
-        forkPointerId?: string;
         desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
@@ -285,12 +284,13 @@ interface Window {
       call(sessionId: string, callId: string): Promise<SettingsResponse>;
       monthly(month?: string): Promise<SettingsResponse>;
     };
+    conversation: {
+      page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
+      updates(after: string): Promise<SettingsResponse>;
+    };
     history: {
-      recordedTopics(sessionId: string): Promise<SettingsResponse>;
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;
-      item(sessionId: string): Promise<SettingsResponse>;
-      messages(sessionId: string, beforeSequence?: number): Promise<SettingsResponse>;
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
