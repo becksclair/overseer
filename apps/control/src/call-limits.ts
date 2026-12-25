@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { voiceTurnLeg } from "@overseer/protocol";
+import { legChanged } from "./leg-changes.ts";
 
 const LIMITS = "hindsight_call_limits";
 
@@ -49,6 +50,11 @@ function hasLimits(database: Database): boolean {
   return isThere;
 }
 
+/** Says from where on replies are limited now. One that was already there changes nothing. */
+function reportLimits(database: Database, sessionId: string, added: readonly [number][]): void {
+  if (added.length) legChanged(database, sessionId, { limitedAfter: Math.min(...added.flat()) });
+}
+
 /** What is said on the call from here on is limited, for what its context got or for one turn. */
 export function limitCall(
   database: Database,
@@ -57,25 +63,31 @@ export function limitCall(
   cause: "context" | "unrecorded" | { turnId: string },
 ): void {
   if (!hasLimits(database)) return;
-  database
+  const added = database
     .query(`
       INSERT OR IGNORE INTO ${LIMITS}
       SELECT session_id, ?, ?, last_event_sequence FROM sessions WHERE session_id = ?
+      RETURNING after_sequence
     `)
-    .run(providerSessionId, typeof cause === "string" ? cause : cause.turnId, sessionId);
+    .values(providerSessionId, typeof cause === "string" ? cause : cause.turnId, sessionId) as [
+    number,
+  ][];
+  reportLimits(database, sessionId, added);
 }
 
 /** A Reset: a call that goes on still knows what was cleared, so memory keeps nothing more of it. */
 export function limitCallsAtReset(database: Database, sessionId: string): void {
   if (!hasLimits(database)) return;
-  database
+  const added = database
     .query(`
       INSERT OR IGNORE INTO ${LIMITS}
       SELECT s.session_id, u.provider_session_id, 'reset', s.last_event_sequence
       FROM voice_call_usage u JOIN sessions s ON s.session_id = u.voice_session_id
       WHERE s.session_id = ?
+      RETURNING after_sequence
     `)
-    .run(sessionId);
+    .values(sessionId) as [number][];
+  reportLimits(database, sessionId, added);
 }
 
 /** The same for one connection, whose call was told what another session has now cleared. */
@@ -85,12 +97,14 @@ export function limitCallAtReset(
   providerSessionId: string,
 ): void {
   if (!hasLimits(database)) return;
-  database
+  const added = database
     .query(`
       INSERT OR IGNORE INTO ${LIMITS}
       SELECT session_id, ?, 'reset', last_event_sequence FROM sessions WHERE session_id = ?
+      RETURNING after_sequence
     `)
-    .run(providerSessionId, sessionId);
+    .values(providerSessionId, sessionId) as [number][];
+  reportLimits(database, sessionId, added);
 }
 
 /** The turn was not about the screen. Returns the event after which it had limited the call. */
@@ -101,13 +115,41 @@ export function liftLimit(
   turnId: string,
 ): number | undefined {
   if (!hasLimits(database)) return;
-  return database
+  const lifted = database
     .query<{ after: number }, [string, string, string]>(`
       DELETE FROM ${LIMITS} WHERE session_id = ? AND provider_session_id = ? AND cause = ?
       RETURNING after_sequence AS after
     `)
-    .get(sessionId, providerSessionId, turnId)?.after;
+    .get(sessionId, providerSessionId, turnId);
+  if (lifted) legChanged(database, sessionId, { limitedAfter: lifted.after });
+  return lifted?.after;
 }
+
+/** The calls that had a Reset, each with the last event before its first one. */
+export const resetCalls = (database: Database, sessionId: string): ReadonlyMap<string, number> =>
+  new Map(
+    hasLimits(database)
+      ? (database
+          .query(`
+            SELECT COALESCE(u.logical_call_id, l.provider_session_id) AS call, min(l.after_sequence)
+            FROM ${LIMITS} l LEFT JOIN voice_call_usage u
+              ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
+            WHERE l.session_id = ? AND l.cause = 'reset' GROUP BY call
+          `)
+          .values(sessionId) as [string, number][])
+      : [],
+  );
+
+/** Whether a connection limits the call that it belongs to. */
+export const isLimitedConnection = (
+  database: Database,
+  sessionId: string,
+  providerSessionId: string,
+): boolean =>
+  hasLimits(database) &&
+  database
+    .query(`SELECT 1 FROM ${LIMITS} WHERE session_id = ? AND provider_session_id = ? LIMIT 1`)
+    .get(sessionId, providerSessionId) !== null;
 
 /**
  * The last events of a call up to which memory may keep what each speaker said. Up to `keptOut`,

@@ -34,6 +34,9 @@ import {
   type ShowFilesResult,
 } from "./show-files.ts";
 import { handFiles } from "./worker-files.ts";
+import { chooseLeg } from "./conversation-leg.ts";
+import { ConversationReader } from "./conversation-reader.ts";
+import type { UnsettledCall } from "./conversation-snapshot.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
@@ -1976,6 +1979,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
+  /** A hang-up that the provider has yet to confirm is no call that anyone is in. */
+  const hasLiveCall = (sessionId: string) => {
+    const creating = creatingOpenAiCalls.get(sessionId);
+    return (
+      liveCallId(sessionId) !== undefined ||
+      (creating !== undefined && !creating.ended && !creating.retryHangup)
+    );
+  };
   /**
    * A client speaks a late result into the call that is up, or else may into the next one. That
    * call is limited by what the result drew on.
@@ -2257,6 +2268,42 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? options.hindsight?.ownerCard
       : undefined;
   const recallGrant = () => options.hindsight?.recallGrant ?? 0;
+  const listCalls = (sessionId: string) => {
+    try {
+      return callRecords.list(sessionId, callState(sessionId));
+    } catch (error) {
+      // Cards are worth less than the connection that would show them.
+      options.onError?.(error);
+      return [];
+    }
+  };
+  const conversationReader = new ConversationReader({
+    database: ledger.database,
+    conversationId: () => ledger.conversation.id,
+    calls: listCalls,
+    call: sessionCall,
+    unsettledCalls: () => [
+      ...[...openAiConnections.keys()].flatMap((sessionId): UnsettledCall[] => {
+        const callId = liveCallId(sessionId);
+        return callId ? [[sessionId, callId]] : [];
+      }),
+      ...[...briefsDue].map((key) => JSON.parse(key) as UnsettledCall),
+      ...[...pendingEpisodeRefines.values()].map((call): UnsettledCall => [
+        call.voiceSessionId,
+        call.logicalCallId,
+      ]),
+    ],
+    chooseLeg: ({ deviceId }) =>
+      chooseLeg(ledger, deviceId, {
+        brainSelection(settings) {
+          const model = operatorModel(settings);
+          return options.operators.brainSelection?.(model) ?? model;
+        },
+        hasLiveCall,
+      }),
+    onError: options.onError,
+  });
+  conversationReader.prepare();
   const ownerBriefingBuilder = new LiveContextBriefingBuilder({
     ownerCard,
     listRecentEpisodes: ({ sessionId, ...opts } = {}) =>
@@ -6471,15 +6518,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   try {
     service = createControlService({
       ...options,
-      sessionCalls: (sessionId) => {
-        try {
-          return callRecords.list(sessionId, callState(sessionId));
-        } catch (error) {
-          // Cards are worth less than the connection that would show them.
-          options.onError?.(error);
-          return [];
-        }
-      },
+      hasLiveCall,
+      sessionCalls: listCalls,
+      conversation: conversationReader,
       retryCallBrief,
       excludeSessionFromHindsight:
         options.excludeSessionFromHindsight &&
@@ -12053,20 +12094,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
-    ledger.appendEvent(
-      turn.voiceSessionId,
-      connection.connectionEpoch,
-      {
+    // Without its label the turn is taken for one that may hold a secret, so nobody hears of it
+    // before both are saved.
+    const event = inOneTransaction(ledger.database, () => {
+      const added = ledger.appendEvent(turn.voiceSessionId, connection.connectionEpoch, {
         eventId: turnId,
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
         payload: { turnId, text },
-      },
-      service.publish,
-    );
-    // An excluded turn is never read again, unless it turns out not to be about the screen.
-    if (!mustExclude) label();
+      });
+      // An excluded turn is never read again, unless it turns out not to be about the screen.
+      if (!mustExclude) label();
+      return added;
+    });
+    service.publish(event);
     options.hindsight?.spoke(turn.voiceSessionId);
     // Only the judge can decide that an intervening turn moved past an offer.
     // passOffer carries the offer id so an older turn cannot retire a new one.

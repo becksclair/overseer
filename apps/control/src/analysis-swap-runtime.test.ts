@@ -200,7 +200,7 @@ test.each(["exit", "forget", "reconnect"])(
     await started.promise;
     const frames: Record<string, any>[] = [];
     const resumed = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { "x-client-id": "desktop-replay-next" },
+      headers: { "x-client-id": "desktop-replay" },
     } as never);
     closers.unshift(async () => resumed.close());
     const waitFrame = (predicate: (msg: Record<string, any>) => boolean) =>
