@@ -5,6 +5,7 @@ import { createFakeConversation } from "../packages/ui/src/chat/conversation-fix
 
 export const OWN = "sample";
 const MAC = "mac";
+const NEXT = "sample-2";
 
 /** Nine in the morning, that many days ago. */
 const morning = (daysAgo) => {
@@ -69,9 +70,11 @@ export function installAndroid() {
     native[plugin]?.[method] ?? shared(plugin, method, options);
 }
 
+const refuse = (message) => ({ error: { message } });
+
 /** Answers the page from `daemon`, which a test can replace. */
 export async function serveConversation(page, daemon) {
-  const served = { daemon: undefined };
+  const served = { daemon: undefined, commands: new Map() };
   let stop;
   const serve = (next) => {
     stop?.();
@@ -83,9 +86,19 @@ export async function serveConversation(page, daemon) {
   served.serve = serve;
   serve(daemon);
   await page.exposeFunction("readConversation", (kind, request) => served.daemon[kind](request));
-  await page.exposeFunction("addToConversation", (type, payload, extra) =>
-    served.daemon.add(OWN, type, payload, { source: "system", ...extra }),
+  await page.exposeFunction("addToConversation", (sessionId, type, payload, extra) =>
+    served.daemon.add(sessionId, type, payload, { source: "system", ...extra }),
   );
+  // Takes each command once, and knows it again only over its own leg and as it was.
+  await page.exposeFunction("takeCommand", (command, sessionId, isLookup) => {
+    const { commands } = served;
+    const known = commands.get(command.commandId);
+    if (command.sessionId !== sessionId) return refuse("Session mismatch");
+    if (known) return known === JSON.stringify(command) ? { duplicate: true } : refuse("Reused");
+    if (isLookup) return refuse("No committed receipt yet");
+    commands.set(command.commandId, JSON.stringify(command));
+    return { duplicate: false };
+  });
   return served;
 }
 
@@ -125,16 +138,16 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await shot("newest");
 
   // The time of a message comes with a long press.
-  const answer = chat.locator(".chat-row--assistant").last();
-  assert.match(await answer.locator("time").textContent(), /\d:\d\d/u);
+  const reply = chat.locator(".chat-row--assistant").last();
+  assert.match(await reply.locator("time").textContent(), /\d:\d\d/u);
   const touch = { bubbles: true, pointerId: 7, pointerType: "touch" };
-  await answer.dispatchEvent("pointerdown", touch);
+  await reply.dispatchEvent("pointerdown", touch);
   await chat.locator("[data-actions-visible]").waitFor();
-  await answer.dispatchEvent("pointerup", touch);
+  await reply.dispatchEvent("pointerup", touch);
   await shot("time");
-  await answer.dispatchEvent("pointerdown", touch);
-  await answer.dispatchEvent("pointerup", touch);
-  await answer.dispatchEvent("click");
+  await reply.dispatchEvent("pointerdown", touch);
+  await reply.dispatchEvent("pointerup", touch);
+  await reply.dispatchEvent("click");
   await chat.locator("[data-actions-visible]").waitFor({ state: "detached" });
 
   // One sign that a request runs, and only the answer once it is there.
@@ -219,43 +232,158 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await chat.getByText("And answered there.").waitFor({ state: "detached" });
   await says("Nine o'clock from Kennacraig");
 
+  // The next message can be written while the last one is on its way. A refusal keeps both.
+  const draft = (text) =>
+    page.waitForFunction(
+      (want) => document.querySelector("#task-form textarea").value === want,
+      text,
+    );
+  const holdAnswers = () =>
+    page.evaluate(() => {
+      window.qaCall.slowAnswer = new Promise((resolve) => (window.qaCall.answer = resolve));
+    });
+  const answer = () => page.evaluate(() => window.qaCall.answer());
+  await holdAnswers();
+  await input.fill("Is there a café on board?");
+  await input.press("Control+Enter");
+  await draft("");
+  await input.fill("And a shop");
+  await page.locator("#waiting-messages").getByText("Is there a café on board?").waitFor();
+  await answer();
+  await chat.getByText("Is there a café on board?").waitFor();
+  await draft("And a shop");
+  await holdAnswers();
+  await set({ refuses: "A very long story" });
+  await input.fill("A very long story");
+  await input.press("Control+Enter");
+  await input.fill("And a shop");
+  await answer();
+  await draft("A very long story\n\nAnd a shop");
+  await page.locator("#dismiss-result").click();
+  await input.fill("");
+
+  // Storage fails. The draft keeps the message until it is stored.
+  await page.evaluate(() => {
+    localStorage.setItem("qa-offline", "1");
+    Object.assign(IDBObjectStore.prototype, {
+      put() {
+        this.transaction.abort();
+        return this.count();
+      },
+    });
+    window.qaCall.drop();
+  });
+  await input.fill("Kept by the draft");
+  await input.press("Control+Enter");
+  await page.locator("#waiting-messages").getByText("Kept by the draft").waitFor();
+  await page.reload();
+  await draft("Kept by the draft");
+  await input.fill("");
+  await page.evaluate(() => localStorage.removeItem("qa-offline"));
+  await set({ offline: false });
+  await page.waitForFunction(() => window.qaCall.connects.length > 0);
+
+  // The answer to a message is lost, the app is closed, and the conversation goes on elsewhere and
+  // then in another leg. The message is not worked on twice.
+  const once = "Book two seats on the bus";
+  const worked = () =>
+    Array.from(served.commands.values(), (command) => JSON.parse(command)).filter(
+      ({ payload }) => payload.instruction === once,
+    );
+  await set({ losesAnswers: true });
+  await input.fill(once);
+  await input.press("Control+Enter");
+  await page.locator("#waiting-messages").getByText(once).waitFor();
+  assert.equal(worked().length, 1);
+  const [{ taskId }] = worked();
+  daemon.add(OWN, "AssistantTurnFinal", { turnId: taskId, text: "Both are booked." }, { taskId });
+  daemon.add(OWN, "TaskCompleted", {}, { taskId });
+  daemon.device({ sessionId: NEXT, kind: "phone", name: "Pixel" });
+  daemon.leg = { sessionId: NEXT };
+  for (let bus = 1; bus <= 60; bus++) daemon.ask(NEXT, `When does bus ${bus} go?`, "At noon.");
+  await page.reload();
+  await says("When does bus 60 go?");
+  const legs = async () => (await connects()).map(({ sessionId }) => sessionId);
+  await page.waitForFunction(() => window.qaCall.connects.length === 3);
+  assert.deepEqual(await legs(), [NEXT, OWN, NEXT]);
+  await page.locator("#waiting-messages").getByText(once).waitFor({ state: "detached" });
+  assert.equal(worked().length, 1);
+
   // The history section, which has no way back into an old conversation.
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  const history = page.locator("[data-open-history]");
-  if (await history.isVisible()) await history.click();
-  else {
-    await page.getByRole("button", { name: /^Settings section, / }).click();
-    await page
-      .getByRole("menuitem", { name: "History" })
-      .or(page.getByRole("option", { name: "History" }))
-      .first()
-      .click();
-  }
-  await page.locator(".history-panel").waitFor();
+  const openHistory = async () => {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const history = page.locator("[data-open-history]");
+    if (await history.isVisible()) await history.click();
+    else {
+      await page.getByRole("button", { name: /^Settings section, / }).click();
+      await page
+        .getByRole("menuitem", { name: "History" })
+        .or(page.getByRole("option", { name: "History" }))
+        .first()
+        .click();
+    }
+    await page.locator(".history-panel").waitFor();
+  };
+  await openHistory();
   await shot("history");
   await page
     .getByRole("button", { name: /^(?:Back|Call)$/ })
     .first()
     .click();
 
-  // The device is removed. It keeps nothing, neither what waits nor what was typed.
-  const queued = { title: "Private and waiting", queued: true };
-  await page.evaluate(
-    (payload) => window.qaCall.event("TaskAccepted", payload, { taskId: "queued" }),
-    queued,
-  );
-  await page.locator(".waiting-message, .waiting-messages li").first().waitFor();
-  await input.fill("Private and typed");
-  await set({ revoked: true });
+  // The device is removed, once with a request that is refused and once with its connection. It
+  // keeps nothing, neither what waits nor what was typed, and shows only how to pair it again.
+  const isForgotten = async () => {
+    await page.getByText("was removed from Overseer").waitFor();
+    await page.locator("#scan").waitFor();
+    for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
+      assert(!(await hidden.isVisible()));
+    assert.equal(await input.inputValue(), "");
+    for (const gone of ["Private and", "When does bus"])
+      assert.equal(await page.getByText(gone).count(), 0);
+    const stored = await page.evaluate(async () => {
+      const databases = await new Promise((resolve) => {
+        const open = indexedDB.open("overseer-unsent", 1);
+        open.addEventListener("success", () => {
+          const all = open.result.transaction("unsent").objectStore("unsent").getAll();
+          all.addEventListener("success", () => resolve(all.result));
+        });
+      });
+      return JSON.stringify([{ ...localStorage }, databases]);
+    });
+    assert(!stored.includes("Private and"), "Nothing private is stored");
+  };
+  const writePrivately = async () => {
+    await page.evaluate(() => window.qaCall.drop());
+    await input.fill("Private and waiting");
+    await input.press("Control+Enter");
+    await page.locator("#waiting-messages").getByText("Private and waiting").waitFor();
+    await input.fill("Private and typed");
+  };
+  await writePrivately();
+  await openHistory();
   await page.evaluate(() => {
+    Object.assign(window.qaCall, { offline: false, revoked: true });
     window.qaCall.background();
     window.qaCall.foreground();
   });
-  await page.getByText("was removed from Overseer").waitFor();
-  assert.equal(await input.inputValue(), "");
-  assert.equal(await page.getByText("Private and").count(), 0);
-  assert.equal(await page.getByText("Kennacraig").count(), 0);
-  const stored = await page.evaluate(() => JSON.stringify([{ ...localStorage }]));
-  assert(!stored.includes("Private and"), "Nothing private is stored");
+  await isForgotten();
   await shot("removed");
+  await page.reload();
+  await page.locator("#scan").waitFor();
+
+  await page.locator("#scan").click();
+  await says("When does bus 60 go?");
+  assert.equal(await input.inputValue(), "");
+  await writePrivately();
+  await page.evaluate(() => window.qaCall.revoke());
+  await isForgotten();
+  // Without its credential gone, a restart without a connection does not bring it back either.
+  await page.evaluate(() => {
+    localStorage.removeItem("qa-unenrolled");
+    localStorage.setItem("qa-offline", "1");
+  });
+  await page.reload();
+  await page.locator("#scan").waitFor();
+  assert(!(await input.isVisible()));
 }

@@ -9,13 +9,21 @@ const afterPaint = (run: () => void) =>
  */
 export function createSeenReporter(options: {
   showing: () => boolean;
-  report: (sessionId: string, sequence: number) => void;
+  /** Resolves with whether it was delivered. What was not is reported with the next check. */
+  report: (sessionId: string, sequence: number) => Promise<boolean>;
   afterPaint?: (run: () => void) => void;
 }) {
   /** The newest event of each leg that is still to be reported. */
-  const latest = new Map<string, number>();
+  let latest = new Map<string, number>();
   let waiting = false;
-  /** Call it whenever the conversation may have come into view. */
+
+  async function deliver(sessionId: string, sequence: number) {
+    const from = latest;
+    if (from.get(sessionId) === sequence) from.delete(sessionId);
+    if (await options.report(sessionId, sequence).catch(() => false)) return;
+    if ((from.get(sessionId) ?? 0) < sequence) from.set(sessionId, sequence);
+  }
+  /** Call it whenever the conversation may have come into view, and with each new connection. */
   function check() {
     if (waiting || !latest.size || !options.showing()) return;
     waiting = true;
@@ -23,11 +31,8 @@ export function createSeenReporter(options: {
     (options.afterPaint ?? afterPaint)(() => {
       waiting = false;
       if (options.showing())
-        for (const [sessionId, sequence] of shown) {
-          if (!latest.has(sessionId)) continue;
-          if (latest.get(sessionId) === sequence) latest.delete(sessionId);
-          options.report(sessionId, sequence);
-        }
+        for (const [sessionId, sequence] of shown)
+          if (latest.has(sessionId)) void deliver(sessionId, sequence);
       check();
     });
   }
@@ -39,6 +44,8 @@ export function createSeenReporter(options: {
       check();
     },
     /** The chat does not show any of it any more. */
-    clear: () => latest.clear(),
+    clear() {
+      latest = new Map();
+    },
   };
 }

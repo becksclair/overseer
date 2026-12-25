@@ -1534,9 +1534,10 @@ const seenReporter = createSeenReporter({
     !document.hidden &&
     chatDrawer.dataset.open === "true" &&
     chatTimeline.atLatest(),
-  report: (sessionId, throughSequence) => {
-    if (sessionId !== identity?.sessionId) return;
-    void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => {});
+  async report(sessionId, throughSequence) {
+    if (sessionId !== identity?.sessionId) return true;
+    await sendCommand("ClientAck", { throughSequence, seen: true });
+    return true;
   },
 });
 const chatTimeline = mountChatTimeline(timeline, {

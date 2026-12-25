@@ -1,54 +1,29 @@
 import { expect, test } from "bun:test";
+import { CONTROL_MESSAGES } from "./control-messages.ts";
 
-test("Android native bridge admits only outbound control messages", async () => {
-  const source = await Bun.file(
-    new URL(
-      "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java",
-      import.meta.url,
-    ),
-  ).text();
-  const commandTypes = source.match(/COMMAND_TYPES = Set\.of\(([\s\S]*?)\n\s*\);/)?.[1];
-  expect(commandTypes).toBeDefined();
-  expect(commandTypes).toContain('"client.delivery.read"');
-  expect(commandTypes).toContain('"client.delivery.ack"');
-  expect(commandTypes).toContain('"client.late_outcome.retrieve"');
-  expect(commandTypes).toContain('"client.live_video.stats"');
-  expect(commandTypes).toContain('"DraftRespond"');
-  expect(commandTypes).toContain('"DraftEdit"');
-  expect(commandTypes).toContain('"analysis-mode.set"');
-  expect(commandTypes).toContain('"analysis-mode.select"');
-  expect(commandTypes).toContain('"phone_inbox.request"');
-  expect(commandTypes).not.toContain('"phone_inbox.response"');
-  expect(commandTypes).toContain('"analysis-mode.action"');
-  expect(commandTypes).not.toContain('"analysis-mode.action.result"');
-  expect(commandTypes).toContain('"btw.ask"');
-  expect(commandTypes).toContain('"btw.cancel"');
-  expect(commandTypes).toContain('"approval.file.request"');
-  expect(commandTypes).not.toContain('"btw.result"');
-  expect(commandTypes).not.toContain('"btw.error"');
-  expect(commandTypes).not.toContain('"analysis-mode.result"');
-  expect(commandTypes).not.toContain('"analysis-mode.companion"');
-  expect(commandTypes).not.toContain('"analysis-mode.select.result"');
-  expect(source).toContain("clearEnrollment(value, true)");
+const read = (path: string) => Bun.file(new URL(path, import.meta.url)).text();
+const android = "../android/app/src/main/java/com/heliasar/overseer/SecureCredentialPlugin.java";
+
+/** The quoted names between two marks of a source file. */
+const namesIn = (source: string, list: RegExp) =>
+  Array.from(source.match(list)![1]!.matchAll(/"([^"]+)"/gu), ([, name]) => name!).toSorted();
+
+test.each([
+  ["Android", android, /COMMAND_TYPES = Set\.of\(([\s\S]*?)\n\s*\);/u],
+  ["iPadOS", "../ios/App/App/Control.swift", /let commands: Set<String> = \[([\s\S]*?)\]/u],
+])("the %s bridge lets exactly the messages of the app pass", async (_, path, list) => {
+  expect(namesIn(await read(path), list)).toEqual(CONTROL_MESSAGES.toSorted());
+});
+
+test("the app sends nothing past the list", async () => {
+  const main = await read("./main.ts");
+  expect(main.match(/Native\.sendControl\(/gu)).toHaveLength(1);
+});
+
+test("revoking tells the daemon, unless it does not know this device any more", async () => {
+  const source = await read(android);
   expect(source).toContain(
-    'if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null)',
+    'clearEnrollment(config(), !Boolean.TRUE.equals(call.getBoolean("local")))',
   );
-
-  const iosSource = await Bun.file(new URL("../ios/App/App/Control.swift", import.meta.url)).text();
-  const iosCommands = iosSource.match(
-    /private static let commands: Set<String> = \[([\s\S]*?)\]/,
-  )?.[1];
-  expect(iosCommands).toBeDefined();
-  expect(iosCommands).toContain('"analysis-mode.set"');
-  expect(iosCommands).toContain('"analysis-mode.select"');
-  expect(iosCommands).toContain('"analysis-mode.action"');
-  expect(iosCommands).not.toContain('"analysis-mode.action.result"');
-  expect(iosCommands).toContain('"btw.ask"');
-  expect(iosCommands).toContain('"btw.cancel"');
-  expect(iosCommands).toContain('"approval.file.request"');
-  expect(iosCommands).toContain('"client.live_video.stats"');
-  expect(iosCommands).not.toContain('"btw.result"');
-  expect(iosCommands).not.toContain('"analysis-mode.result"');
-  expect(iosCommands).not.toContain('"analysis-mode.companion"');
-  expect(iosCommands).not.toContain('"analysis-mode.select.result"');
+  expect(source).toContain('execute(device, "/v1/android/devices/self", "DELETE", null)');
 });

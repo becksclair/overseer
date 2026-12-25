@@ -36,6 +36,11 @@ export function installCalls(catalogItem) {
       qa.inbox = snapshot;
       control({ type: "phone_inbox.changed" });
     },
+    /** The computer took the enrolment of this device back. */
+    revoke() {
+      qa.revoked = true;
+      emit("SecureCredential", "controlStatus", { state: "closed", code: 4003, terminal: true });
+    },
     dropMedia: () => emit("NativeOpenAiMedia", "state", { id: qa.peer, state: "failed" }),
   });
   const control = (message) =>
@@ -43,8 +48,8 @@ export function installCalls(catalogItem) {
   let session;
   /** Something of this device's own leg, which the daemon numbers and keeps. */
   const event = async (type, payload, extra) => {
-    const added = await window.addToConversation(type, payload, extra);
-    control({ type: "event", event: { ...added, connectionEpoch: epoch } });
+    const added = await window.addToConversation(session.sessionId, type, payload, extra);
+    if (!qa.losesAnswers) control({ type: "event", event: { ...added, connectionEpoch: epoch } });
   };
   qa.event = event;
   const reach = () => {
@@ -57,6 +62,22 @@ export function installCalls(catalogItem) {
     return event("SessionReady", { owner: "android", resumed: true });
   };
   const native = {
+    async status(options) {
+      const status = await fixed("SecureCredential", "status", options);
+      if (localStorage.getItem("qa-unenrolled")) return { enrolled: false };
+      return { ...status, deviceId: localStorage.getItem("qa-device") ?? status.deviceId };
+    },
+    scanEnrollment() {
+      localStorage.removeItem("qa-unenrolled");
+      localStorage.setItem("qa-device", "device-" + Date.now());
+      qa.revoked = false;
+      return {};
+    },
+    /** The health of the service, which the app asks for without the native side. */
+    get(options) {
+      reach();
+      return fixed("CapacitorHttp", "get", options);
+    },
     getConversationPage(request) {
       reach();
       return window.readConversation("page", request);
@@ -89,11 +110,23 @@ export function installCalls(catalogItem) {
     async sendControl({ message }) {
       const request = JSON.parse(message);
       qa.sent.push(request);
-      if (request.type === "TaskSteer") {
-        const { taskId, payload } = request;
-        const submission = { text: payload.instruction, attachments: [] };
-        await event("TaskAccepted", { title: payload.instruction, submission }, { taskId });
-        control({ type: "command", commandId: request.commandId, duplicate: false });
+      if (request.type === "TaskSteer" || request.type === "client.command.lookup") {
+        const command = request.command ?? request;
+        const { commandId, taskId, payload } = command;
+        const taken =
+          payload.instruction === qa.refuses
+            ? { error: { message: "This message is too long." } }
+            : await window.takeCommand(command, session.sessionId, Boolean(request.command));
+        await qa.slowAnswer;
+        if (taken.error) {
+          control({ type: "error", commandId, error: { code: "invalid_message", ...taken.error } });
+          return { sent: true };
+        }
+        if (!taken.duplicate) {
+          const submission = { text: payload.instruction, attachments: [] };
+          await event("TaskAccepted", { title: payload.instruction, submission }, { taskId });
+        }
+        if (!qa.losesAnswers) control({ type: "command", commandId, duplicate: taken.duplicate });
       }
       if (request.type === "phone_inbox.request" && request.action === "get")
         control({
@@ -134,6 +167,12 @@ export function installCalls(catalogItem) {
         id,
         message: JSON.stringify({ type: "session.started", session: { id: "qa-session" } }),
       }),
+    /** Only what the app holds is gone afterwards, whatever the daemon can be told. */
+    revoke({ local } = {}) {
+      if (!local) reach();
+      localStorage.setItem("qa-unenrolled", "1");
+      return { revoked: true };
+    },
     setAudio: () => ({}),
     send: () => ({}),
     close: () => ({}),
