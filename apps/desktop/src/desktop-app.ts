@@ -5097,8 +5097,11 @@ taskInput.addEventListener("keydown", (event) => {
 
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "f" || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey)
-    return;
+  // On a Mac, Ctrl+F moves the cursor.
+  const [command, other] = navigator.platform.startsWith("Mac")
+    ? [event.metaKey, event.ctrlKey]
+    : [event.ctrlKey, event.metaKey];
+  if (event.key !== "f" || !command || other || event.altKey || event.shiftKey) return;
   if (!element("#search-chat").checkVisibility({ visibilityProperty: true })) return;
   if (document.querySelector("dialog:modal")) return;
   event.preventDefault();

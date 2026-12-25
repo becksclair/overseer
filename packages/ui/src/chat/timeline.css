@@ -980,6 +980,9 @@ button[aria-expanded="true"] .chat-call-asked {
 }
 .chat-row[data-found]:not(.chat-row--user) {
   border-radius: 0.5rem;
+.chat-row--user[data-found] {
+  outline: 0;
+}
 }
 
 .chat-timeline .chat-call-bar input {

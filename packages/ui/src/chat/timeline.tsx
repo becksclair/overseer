@@ -245,6 +245,7 @@ export const Message = memo(function Message({
       data-actions-visible={actionsVisible || undefined}
       data-copyable={copyMessage || undefined}
       data-found={found || undefined}
+      tabIndex={found ? -1 : undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -447,7 +448,9 @@ function Feed({
   useLayoutEffect(follow, [rows, calls, outsideCalls, empty, follow]);
   useLayoutEffect(() => {
     const row = found && list.current!.querySelector<HTMLElement>("[data-found]");
-    if (row) show(row, found.terms);
+    if (!row) return;
+    show(row, found.terms);
+    row.focus({ preventScroll: true });
   }, [found, show]);
   useLayoutEffect(() => {
     if (!list.current) return;
@@ -858,7 +861,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           {opened && call && (
             <>
               {createPortal(
-                <CallBar key={opened.callId} call={call} onBack={closeCall} />,
+                <CallBar key={opened.callId} call={call} autoFocus={!found} onBack={closeCall} />,
                 opened.bar,
               )}
               {createPortal(

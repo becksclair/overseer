@@ -6,6 +6,7 @@ import {
   cardId,
   foldText,
   isMessage,
+  rowTime,
   withCallCards,
   type IdentifiedRow,
   type OutsideCall,
@@ -61,6 +62,21 @@ export function findables(
   }
   return all;
 }
+
+/** When it was said or written. A call has the time on its card. */
+const timeOf = (source: Findable["source"]) =>
+  "startedAt" in source ? Date.parse(source.startedAt) : rowTime(source);
+
+/** A call has one place in the chat, but what it holds is as old as it is. */
+export const newestFirst = (all: readonly Findable[]): Findable[] =>
+  all
+    .toReversed()
+    .map((found) => ({
+      found,
+      at: timeOf(found.source) ?? ("seenAt" in found.source ? found.source.seenAt : 0) ?? 0,
+    }))
+    .toSorted((a, b) => b.at - a.at)
+    .map(({ found }) => found);
 
 const texts = new WeakMap<Findable["source"], { shown: string; folded: string }>();
 /** What the reader sees of it. A row or call that changes is a new object. */
@@ -174,9 +190,7 @@ function Result({
   assistantName: string;
   onChoose: () => void;
 }) {
-  const at = Date.parse(
-    "startedAt" in source ? source.startedAt : (source.firstCreatedAt ?? source.createdAt ?? ""),
-  );
+  const at = timeOf(source);
   const author =
     "brief" in source
       ? "Brief"
@@ -190,7 +204,7 @@ function Result({
         <span className="chat-search-origin">
           {call && <Phone role="img" aria-label="On a call" />}
           <strong>{author}</strong>
-          {Number.isFinite(at) && (
+          {at !== undefined && (
             <time dateTime={new Date(at).toISOString()}>
               {formatDividerLabel({ at, newDay: true })}
             </time>
@@ -232,7 +246,7 @@ export function ChatSearch({
   const wanted = useDeferredValue(query);
   const terms = useMemo(() => termsOf(wanted), [wanted]);
   const all = useMemo(
-    () => findables(rows, calls, outsideCalls).toReversed(),
+    () => newestFirst(findables(rows, calls, outsideCalls)),
     [rows, calls, outsideCalls],
   );
   // The newest are read first, and those that match are listed while the rest is read.

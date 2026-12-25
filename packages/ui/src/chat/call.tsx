@@ -107,6 +107,7 @@ export function OutsideCallCard({
       aria-label={`Phone call: ${call.title}`}
       data-call-id={call.callId}
       data-found={found?.id === cardId(call) || undefined}
+      tabIndex={found?.id === cardId(call) ? -1 : undefined}
     >
       <CallOpener call={call} onOpen={onOpen} />
       {!told && (
@@ -280,6 +281,7 @@ export function CallCard({
       data-live={live || undefined}
       data-entering={entering || undefined}
       data-found={found?.id === cardId(call) || undefined}
+      tabIndex={found?.id === cardId(call) ? -1 : undefined}
     >
       <CallOpener call={call} onOpen={onOpen} />
       {!live && call.brief.state === "ready" && (
@@ -330,9 +332,19 @@ export function CallCard({
 }
 
 /** Names the call whose transcript covers the chat, and leads back. */
-export function CallBar({ call, onBack }: { call: SessionCall | OutsideCall; onBack: () => void }) {
+export function CallBar({
+  call,
+  autoFocus,
+  onBack,
+}: {
+  call: SessionCall | OutsideCall;
+  autoFocus: boolean;
+  onBack: () => void;
+}) {
   const back = useRef<HTMLButtonElement>(null);
-  useEffect(() => back.current?.focus({ preventScroll: true }), []);
+  useEffect(() => {
+    if (autoFocus) back.current?.focus({ preventScroll: true });
+  }, []);
   return (
     <>
       <button type="button" ref={back} aria-label="Back to the chat" onClick={onBack}>

@@ -131,7 +131,9 @@ export const foldText = (text: string) =>
   text
     .normalize("NFKD")
     .replace(/\p{M}+/gu, "")
-    .toLowerCase();
+    .toLowerCase()
+    // The same letter at the end of a word.
+    .replace(/ς/gu, "σ");
 
 export const cardId = ({ callId }: Pick<SessionCall, "callId">) => `call:${callId}`;
 
@@ -145,7 +147,8 @@ export function calendarDayIndex(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000;
 }
 
-const rowTime = (row: IdentifiedRow): number | undefined => {
+/** The time that a row shows. */
+export const rowTime = (row: IdentifiedRow): number | undefined => {
   const at = Date.parse(row.firstCreatedAt ?? row.createdAt ?? "");
   return Number.isFinite(at) ? at : undefined;
 };

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
 import type { IdentifiedRow } from "./model.ts";
-import { excerpt, find, findables, isRead, readUntil, termsOf } from "./search.tsx";
+import { excerpt, find, findables, isRead, newestFirst, readUntil, termsOf } from "./search.tsx";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 28, 9, minute)).toISOString();
 const row = (id: string, minute: number, text: string, more: Partial<IdentifiedRow> = {}) =>
@@ -60,9 +60,38 @@ test("a word is found in any case, order and accent, and as part of a longer one
     expect(matches(query, text)).toBe(true);
   for (const query of ["", "   ", "harbour tea", "**", "example.org"])
     expect(matches(query, text)).toBe(false);
+  // One Greek letter has another form at the end of a word.
+  expect(matches("ΚΟΣ", "Ο κόσμος")).toBe(true);
   // What was sent beside the words has a name, too.
   const assets = [{ id: "a", kind: "file" as const, title: "tide-table.pdf" }];
   expect(places([answer("file", 1, "Here.", { assets })], [], "tide")).toEqual(["file"]);
+});
+
+test("what was found is listed by the time it shows, newest first", () => {
+  const known = call({ answers: [{ eventIds: ["answer"] }] });
+  const rows = [
+    row("before", 5, "a"),
+    row("spoken", 11, "a", { voiceLeg: "leg-1" }),
+    row("typed", 12, "a"),
+    // It has no time of its own to show, only when it came.
+    row("untimed", 0, "a", { createdAt: undefined, seenAt: Date.parse(at(13)) }),
+    answer("answer", 14, "a"),
+    row("last word", 15, "a", { voiceLeg: "leg-2" }),
+    // It changed long after it appeared, where it still stands.
+    row("edited", 40, "a", { firstCreatedAt: at(16) }),
+    row("same time", 16, "a"),
+  ];
+  expect(newestFirst(findables(rows, [known])).map(({ id }) => id)).toEqual([
+    "same time",
+    "edited",
+    "last word",
+    "answer",
+    "untimed",
+    "typed",
+    "spoken",
+    "call:c1",
+    "before",
+  ]);
 });
 
 test("a row that changes is searched by its new words", () => {
@@ -92,6 +121,7 @@ test("an excerpt shows the words where they are, and says that more is around th
   expect(show("The Café is open until ten.", "ten cafe")).toBe("The <Café> is open until <ten>.");
   // Letters that fold to more or fewer of them do not move the marks.
   expect(show("ﬁve ﬁne İzmir cafe\u0301s", "izmir cafe")).toBe("ﬁve ﬁne <İzmir> <cafe\u0301>s");
+  expect(show("Ο ΚΟΣΜΟΣ μας", "κόσμος")).toBe("Ο <ΚΟΣΜΟΣ> μας");
   // Words that overlap mark every letter once.
   expect(show("bananas", "banan nanas").replaceAll("><", "")).toBe("<bananas>");
   expect(show("bananas here", "bananas nan")).toBe("<bananas> here");
