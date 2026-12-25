@@ -303,6 +303,16 @@ export function createConversation(options: ConversationOptions) {
     timeline.setOlder("more");
   }
 
+  /**
+   * Everything else that arrived so far is on the page that is read next, or it was deleted. The
+   * connection sends each event of its own leg only once.
+   */
+  function keepOwnWaiting() {
+    waiting = waiting.filter(
+      (message) => message.type === "conversation.event" && message.event.sessionId === own,
+    );
+  }
+
   /** Whether this page has all that the connection to the named leg does not send. */
   function reachesNamed({ leg: found, events, open }: ConversationPage) {
     if (!named) return true;
@@ -325,6 +335,7 @@ export function createConversation(options: ConversationOptions) {
     isBehind = true;
     readingOlder = undefined;
     named = undefined;
+    keepOwnWaiting();
     loading = (async () => {
       if (through === undefined) say(LOADING);
       for (let failures = 1; ; failures++) {
@@ -480,6 +491,7 @@ export function createConversation(options: ConversationOptions) {
       resting = undefined;
       isBehind = true;
       setOwn(sessionId);
+      keepOwnWaiting();
       again?.();
       return !loading && isNewToApp(sessionId) ? load() : catchUp();
     },
@@ -488,12 +500,8 @@ export function createConversation(options: ConversationOptions) {
       if (!connected) return;
       connected = false;
       isBehind = true;
-      // The next connection does not send again what this one brought.
-      waiting = loading
-        ? waiting.filter(
-            (message) => message.type === "conversation.event" && message.event.sessionId === own,
-          )
-        : [];
+      if (loading) keepOwnWaiting();
+      else waiting = [];
       if (breakTimer === undefined) expectConnection();
     },
     /** Nobody looks at the app now, so it does not say that the connection is gone. */

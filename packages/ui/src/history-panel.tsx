@@ -84,9 +84,10 @@ function question(asking: Asking) {
   const { sessionCount, targetCount } = asking.preview;
   const what = asking.item
     ? "this part"
-    : `your whole conversation, ${plural(sessionCount, "part")}`;
+    : `everything from this device, ${plural(sessionCount, "part")}`;
+  const others = asking.item ? "" : " What you said on your other devices stays.";
   const threads = targetCount ? ` ${plural(targetCount, "work thread")} will be removed too.` : "";
-  return `Delete ${what}? It disappears from all your devices and cannot be brought back.${threads}`;
+  return `Delete ${what}? It disappears from all your devices and cannot be brought back.${others}${threads}`;
 }
 
 /** Resetting and deleting parts of the one conversation. Nothing is continued from here. */
@@ -242,7 +243,9 @@ export function HistoryPanel({
         </Button>
         <h2 id="history-title">History</h2>
       </div>
-      <p>Your conversation is kept in parts. Here you can reset or delete them.</p>
+      <p>
+        Your conversation is kept in parts. Here you can reset or delete those from this device.
+      </p>
       {offline && <p role="status">Your history is out of reach right now. Trying again…</p>}
       {error && <p role="alert">{error}</p>}
       {(busy || done || (!items && !offline)) && (
@@ -318,7 +321,9 @@ export function HistoryPanel({
                 disabled={busy || !!asking || !(status.deleteAllEligible || canRetryAll)}
                 onClick={() => void (canRetryAll ? retry(allRetry) : askToDelete())}
               >
-                {canRetryAll ? "Try to delete everything again" : "Delete everything"}
+                {canRetryAll
+                  ? "Try to delete everything again"
+                  : "Delete everything from this device"}
               </Button>
             </>
           )}

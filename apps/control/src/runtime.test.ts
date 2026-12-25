@@ -5900,7 +5900,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
     const authorization = "Bearer voice-lookup-fixture";
     const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
     const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
-    const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
+    const replacement = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
     const sessionId = "watch-lookup-voice";
     const session = { sessionId, provider: "openai", owner: "desktop" };
     const reconnectSideband = async () => {
@@ -7168,8 +7168,9 @@ test("a draft card sends only the owner's exact revision through the configured 
       revisionHash: second.revisionHash,
       action: "send",
     };
-    owner.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
-    expect(await answerTo(owner, "send-after-handoff")).toMatchObject({ type: "error" });
+    // Under the connection that had the card.
+    other.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
+    expect(await answerTo(other, "send-after-handoff")).toMatchObject({ type: "error" });
     other.socket.send(
       JSON.stringify({
         ...respond("send-from-other", secondSend),
@@ -7794,8 +7795,10 @@ test("a resumed socket needs a fresh approval, and another client's session sees
       type: "ApprovalRespond",
       payload: { approvalId: proposed.approval.approvalId, decision: "approve" },
     };
-    desktop.socket.send(JSON.stringify(confirm));
-    expect(await desktop.type("error")).toMatchObject({ commandId: confirm.commandId });
+    // Under the connection that had the card.
+    resumed.socket.send(JSON.stringify(confirm));
+    expect(await resumed.type("error")).toMatchObject({ commandId: confirm.commandId });
+    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
     expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
     android.socket.send(
       JSON.stringify({

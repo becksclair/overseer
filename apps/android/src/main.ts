@@ -1057,6 +1057,7 @@ declare global {
       controlDisconnected: boolean;
     };
     overseerAndroidOpenAiAcceptance?: {
+      sessionId: string;
       providerEvents: string[];
       durableEvents: string[];
       taskEvents(): AcceptanceTaskEvent[];
@@ -1202,6 +1203,8 @@ const chat = createConversation({
   onNewest(leg, events) {
     workOf = thread.ready ? thread.identity?.sessionId : leg.sessionId;
     ownWork.restore(events);
+    // Of a part that was deleted nothing more may be reported.
+    seenReporter.clear();
     updateComposer();
   },
   onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
@@ -1276,8 +1279,9 @@ function leaveLeg() {
 /** Nothing of the conversation stays on a device that may not see it any more. */
 function forgetChat(message?: string) {
   thread.forget();
-  leaveLeg();
   ownWork.clear();
+  seenReporter.clear();
+  leaveLeg();
   lastIdentity = undefined;
   publishSettingsScope();
   chat.clear(message);
@@ -2168,6 +2172,7 @@ async function startOpenAiMedia(
     if (acceptance) {
       delete window.overseerAndroidAcceptanceTeardown;
       window.overseerAndroidOpenAiAcceptance = {
+        sessionId: current.sessionId,
         providerEvents: acceptanceProviderEvents,
         durableEvents: acceptanceDurableEvents,
         taskEvents: () => acceptanceTaskEvents.snapshot(),
@@ -2418,9 +2423,8 @@ async function connectThread(leg: ConversationLeg, voiceCallId?: string, capture
   }
 }
 
-/** A call does not wait for long to hear which leg it belongs to. The last one still works. */
-async function legForCall(): Promise<ConversationLeg> {
-  await voiceDefaults.settled();
+/** Gives up on what takes longer than somebody waits who just pressed a button. */
+async function soon<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(
@@ -2429,12 +2433,20 @@ async function legForCall(): Promise<ConversationLeg> {
     );
   });
   try {
-    return await Promise.race([chat.next(), late]);
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A call does not wait for long to hear which leg it belongs to. The last one still works. */
+async function legForCall(): Promise<ConversationLeg> {
+  await voiceDefaults.settled();
+  try {
+    return await soon(chat.next());
   } catch (error) {
     if (!thread.target || !thread.confirmedSessionId) throw error;
     return { ...thread.target, mode: "resume", afterSequence: thread.sequence };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -2633,10 +2645,28 @@ function feedbackMessage(error: unknown): string {
   return (typeof message === "string" && message.trim()) || "Something went wrong. Try again.";
 }
 
-/** Sends Reset or a deletion. The chat goes on by itself afterwards, in whatever leg is next. */
-async function changeHistory(change: HistoryChange): Promise<unknown> {
+const historyBlocker = () => (voiceCall.phase === "idle" ? undefined : "End the call first.");
+/** The chat goes on by itself afterwards, in whatever leg is next. */
+async function whileHistoryChanges<T>(work: () => Promise<T>): Promise<T> {
+  const blocker = historyBlocker();
+  if (blocker) throw new Error(blocker);
   lifecycleBusy = true;
   renderControls();
+  try {
+    return await work();
+  } finally {
+    lifecycleBusy = false;
+    renderControls();
+    void legConnection.check();
+  }
+}
+/** Sends Reset or a deletion. */
+async function changeHistory(change: HistoryChange): Promise<unknown> {
+  // The last change can have ended the connection a moment ago.
+  if (!thread.ready) await soon(legConnection.check());
+  return whileHistoryChanges(() => sendHistoryChange(change));
+}
+async function sendHistoryChange(change: HistoryChange): Promise<unknown> {
   try {
     const isElsewhere =
       change.action === "reset" && change.item.sessionId !== thread.identity?.sessionId;
@@ -2666,10 +2696,7 @@ async function changeHistory(change: HistoryChange): Promise<unknown> {
     await Native.disconnectControl().catch(() => undefined);
     thread.forget();
     visiting = undefined;
-    lifecycleBusy = false;
     setSessionConnection();
-    renderControls();
-    void legConnection.check();
   }
 }
 mountHistoryPanel(
@@ -2677,12 +2704,10 @@ mountHistoryPanel(
     page: (request) => Native.getSessionCatalogPage(request),
     status: () => Native.getSessionCatalogStatus(),
     preview: (scope) => Native.previewHistoryDeletion({ scope }),
-    retry: (deletionOperationId) => Native.retryHistoryDeletion({ deletionOperationId }),
+    retry: (deletionOperationId) =>
+      whileHistoryChanges(() => Native.retryHistoryDeletion({ deletionOperationId })),
     change: changeHistory,
-    blocked() {
-      if (voiceCall.phase !== "idle") return "End the call first.";
-      if (!thread.ready) return "Not connected right now. Try again in a moment.";
-    },
+    blocked: historyBlocker,
   },
   "panel",
 );
