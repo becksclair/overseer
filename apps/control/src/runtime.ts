@@ -3535,7 +3535,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined;
     // What she is given to say would otherwise count for more than what she knows about the card.
     const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
-    if (generation && service.ownerCardNews(claimed.sessionId, generation))
+    if (
+      event.type === "TaskCompleted" &&
+      generation &&
+      service.ownerCardsUnknownAt(claimed.sessionId, generation, Date.parse(event.createdAt))
+    )
       realtime.noteWatch?.({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,

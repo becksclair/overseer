@@ -307,6 +307,7 @@ async function mailbox(
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
     news: () => approvals.news(sessionId, 1),
+    unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
     async run(code: string, signal?: AbortSignal) {
@@ -865,6 +866,28 @@ test("a card that is up hears what becomes of an earlier one whose call was stil
   ]);
   mail.answer(second.approvalId, "deny");
   await again;
+});
+
+test("only what was written before the operator could know of a card is older than it", async () => {
+  await using mail = await mailbox();
+  expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
+
+  const sending = mail.run(send);
+  const card = await mail.card();
+  const up = mail.cards(1)[0]!.since;
+  expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
+  mail.news()!.accepted();
+  expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
+  // What it hears now does not change what it had written.
+  expect(mail.unknownAt(up - 1)).toBeTrue();
+
+  await mail.lose();
+  mail.answer(card.approvalId, "approve");
+  await sending;
+  expect(mail.cards(1)).toMatchObject([{ state: "not_run" }]);
+  expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
+  mail.news()!.accepted();
+  expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
 });
 
 test("characters a reader cannot see are left out and pointed out", async () => {

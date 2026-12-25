@@ -82,8 +82,10 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
   state: "waiting" | "approved" | AllowedCallOutcome;
-  /** The state in which the operator last heard of it. */
-  told?: OwnerCard["state"];
+  /** Since when it stands like this. */
+  since: number;
+  /** The state in which the operator last heard of it, and when. */
+  told?: { state: OwnerCard["state"]; at: number };
 };
 
 /** Whether the owner approved something that did not come about, or may not have. */
@@ -241,15 +243,29 @@ export class PluginApprovals {
    */
   news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
     const cards = this.cards(sessionId, threadGeneration).filter(
-      ({ state, told }) => state !== "done" && state !== told,
+      ({ state, told }) => state !== "done" && state !== told?.state,
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
       text: ownerCardsBrief(cards),
       taskIds: cards.map(({ taskId }) => taskId),
-      accepted: () => cards.forEach((card, index) => (card.told = states[index])),
+      accepted: () => {
+        const at = Date.now();
+        cards.forEach((card, index) => (card.told = { state: states[index]!, at }));
+      },
     };
+  }
+
+  /**
+   * Whether the operator could not know how it stands with these cards when it wrote something at
+   * `writtenAt`. What was done it learns from its worker.
+   */
+  unknownAt(sessionId: string, threadGeneration: number, writtenAt: number): boolean {
+    return this.cards(sessionId, threadGeneration).some(({ state, since, told }) => {
+      if (since > writtenAt) return true;
+      return state !== "done" && !(told?.state === state && told.at <= writtenAt);
+    });
   }
 
   /** The latest card for the same thing after this one, unless the owner did not approve it. */
@@ -406,7 +422,8 @@ export class PluginApprovals {
         ...(to && { to }),
       };
       const others = this.cards(session, threadGeneration);
-      const shown: OwnerCard = { ...about, at: Date.now(), state: "waiting" };
+      const since = Date.now();
+      const shown: OwnerCard = { ...about, at: since, since, state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         // One that is still under way says nothing yet, and may end while this card is up.
@@ -437,15 +454,19 @@ export class PluginApprovals {
           if (this.#pending.get(session)?.card.approvalId === card.approvalId) {
             this.#pending.delete(session);
           }
-          if (result === "approved") Object.assign(shown, { state: result, at: Date.now() });
-          else this.#cards.set(session, [...others]);
+          if (result === "approved") {
+            const at = Date.now();
+            // Without an outcome to wait for, the operator makes the call itself and sees it.
+            const told = !callOutcome && { told: { state: result, at } };
+            Object.assign(shown, { state: result, at, since: at, ...told });
+          } else this.#cards.set(session, [...others]);
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();
           report(result);
           if (result !== "approved") return;
           void callOutcome?.then((cameTo) => {
-            shown.state = cameTo;
+            Object.assign(shown, { state: cameTo, since: Date.now() });
             report(cameTo);
             const up = this.#pending.get(session);
             if (cameToNothing(cameTo) && up && isSame(up.shown, shown)) up.retell();
