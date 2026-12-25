@@ -480,6 +480,7 @@ describe("sending work back to the operator", () => {
     "approved in vain",
     "approved in vain while the answer was written",
     "answered after its task",
+    "answered before a Reset",
     "lost to a phone call after its task",
     "asked again behind a newer card",
     "not shown",
@@ -664,7 +665,7 @@ describe("sending work back to the operator", () => {
             expect(await authorizePluginCall!(email)).toBeFalse();
             return;
           }
-          const approves = ending === "answered after its task";
+          const approves = ending.startsWith("answered");
           inbox.socket.send(
             JSON.stringify({
               ...ownerCommand("voice-1", session.connectionEpoch, "answer-email"),
@@ -696,6 +697,17 @@ describe("sending work back to the operator", () => {
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
+
+          if (ending === "answered before a Reset") {
+            inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+            while (!(await inbox.type("command")).outcome.reset);
+            const told = openAiRealtime.watched.length;
+            cameTo.resolve("unknown");
+            await Bun.sleep(0);
+            // The call still goes on, but in a conversation that never heard of this.
+            expect(openAiRealtime.watched).toHaveLength(told);
+            return;
+          }
 
           // The task that asked is over, so the next one carries what came of it.
           cameTo.resolve("unknown");

@@ -1024,6 +1024,7 @@ for (const locale of ["en", "es-ES"] as const) {
   const told = controlPrompts(locale).approvalCardBrief;
   const card = {
     sessionId: "voice-1",
+    threadGeneration: 1,
     taskId: "task-1",
     approvalId: "card-1",
     plugin: "whatsapp",

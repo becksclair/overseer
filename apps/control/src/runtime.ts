@@ -6441,6 +6441,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
+        const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
+        if (change.threadGeneration !== threadGeneration) return;
         const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
         options.openAiRealtime?.noteWatch?.({
           voiceSessionId: change.sessionId,

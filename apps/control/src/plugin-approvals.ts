@@ -63,6 +63,8 @@ export type ApprovedSender = { name: string; draftsFreely: boolean };
 /** A card appearing or going and what the call it allowed came to, without what the message says. */
 export type PluginApprovalChange = {
   sessionId: string;
+  /** The conversation it belongs to. A call can end after a Reset has left that behind. */
+  threadGeneration: number;
   taskId: string;
   approvalId: string;
   plugin: string;
@@ -77,7 +79,6 @@ export type PluginApprovalChange = {
 
 /** A card that is up now, or one the owner approved and what has become of the call so far. */
 export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
-  threadGeneration: number;
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
   state: "waiting" | "approved" | AllowedCallOutcome;
@@ -393,8 +394,10 @@ export class PluginApprovals {
           });
 
       const to = message && recipients(message);
+      const { threadGeneration } = scope;
       const about = {
         sessionId: session,
+        threadGeneration,
         taskId: scope.taskId,
         approvalId: card.approvalId,
         plugin: safePlugin,
@@ -402,9 +405,8 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(to && { to }),
       };
-      const { threadGeneration } = scope;
       const others = this.cards(session, threadGeneration);
-      const shown: OwnerCard = { ...about, threadGeneration, at: Date.now(), state: "waiting" };
+      const shown: OwnerCard = { ...about, at: Date.now(), state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         // One that is still under way says nothing yet, and may end while this card is up.
