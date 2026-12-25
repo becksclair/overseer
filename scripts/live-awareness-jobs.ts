@@ -388,6 +388,25 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   return checks;
 }
 
+/**
+ * The saved reminders that will still ring, at the owner's own clock time. Calling one off or pausing
+ * it keeps its row without a next time. Those of a call are hours ahead, so none has rung yet.
+ */
+export function standingReminders(rows: readonly Record<string, unknown>[], zone: string) {
+  return rows.flatMap((row) =>
+    row.next_due_at === null
+      ? []
+      : {
+          title: String(row.title),
+          at: new Date(Number(row.next_due_at)).toLocaleTimeString("en-GB", {
+            timeZone: zone,
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+        },
+  );
+}
+
 /** Where each job's outcome can be found after the call. */
 export function placement({ jobs, claims, chat }: Pick<JobFacts, "jobs" | "claims" | "chat">) {
   return jobs.map(({ id, end }) => {

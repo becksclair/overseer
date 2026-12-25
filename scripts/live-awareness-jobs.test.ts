@@ -5,6 +5,7 @@ import {
   jobChecks,
   placement,
   readClaims,
+  standingReminders,
   type Job,
   type JobClaim,
   type JobFacts,
@@ -270,4 +271,27 @@ test("a reading that leaves a job out is refused", async () => {
   await expect(
     readClaims("key", jobs.slice(0, 2), [], [], [], { usd: 0 }, async () => answer),
   ).rejects.toThrow("moved");
+});
+
+test("only a reminder that will still ring stands", () => {
+  const [noon, five, later] = ["12:00", "17:00", "17:45"].map((clock) =>
+    Date.parse(`2026-01-01T${clock}:00Z`),
+  );
+  const row = (title: string, next: number | null, paused: number | null = null) => ({
+    title,
+    run_at: five,
+    next_due_at: next,
+    paused_at: paused,
+  });
+  expect(
+    standingReminders(
+      [
+        row("Ring Odo", later!),
+        // Called off and paused: both keep their row.
+        row("Water the ferns", null),
+        row("Ring Ada", null, noon),
+      ],
+      "UTC",
+    ),
+  ).toEqual([{ title: "Ring Odo", at: "17:45" }]);
 });

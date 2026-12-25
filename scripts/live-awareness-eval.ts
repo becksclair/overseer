@@ -56,6 +56,7 @@ import {
   jobChecks,
   placement,
   readClaims,
+  standingReminders,
   type Job,
   type JobClaim,
   type SpokenLine,
@@ -354,14 +355,7 @@ async function assessJobs(
     claims,
     spoken,
     chat,
-    reminders: record.leftForHer!.reminders.map((row) => ({
-      title: String(row.title),
-      at: new Date(Number(row.run_at)).toLocaleTimeString("en-GB", {
-        timeZone: record.zone,
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-    })),
+    reminders: standingReminders(record.leftForHer!.reminders, record.zone),
     drafts: record.drafts!,
     ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
     additions: record.additions!,
