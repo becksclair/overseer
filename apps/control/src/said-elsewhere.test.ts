@@ -483,7 +483,11 @@ describe("taking back", () => {
     expect(reads()).toHaveLength(1);
     startSession(ledger, "garden");
     exchange("garden", "The key is under the blue pot", "Noted.");
-    recordCallTold(ledger.database, { sessionId: PHONE, callId: "call-first" }, readTyped()!.given);
+    recordCallTold(
+      ledger.database,
+      { sessionId: PHONE, callId: "call-first" },
+      { pieces: readTyped()!.given },
+    );
     tick();
     reset(ledger, "garden");
     expect(reads()).toEqual([]);
@@ -798,7 +802,7 @@ describe("a call that repeats what it was given", () => {
   const FACT = "The key is under the blue pot";
   let task: string;
   const call = { sessionId: PHONE, callId: "call-first" };
-  const given = () => recordCallTold(ledger.database, call, readTyped()!.given);
+  const given = () => recordCallTold(ledger.database, call, { pieces: readTyped()!.given });
   beforeEach(() => {
     // The runtime makes its table as it starts.
     expect(new CallRecords(ledger.database)).toBeDefined();

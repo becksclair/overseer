@@ -3,12 +3,20 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { limitCall } from "./call-limits.ts";
-import { CallOffer, forgetCallTold, recordCallTold } from "./call-reads.ts";
+import {
+  CallOffer,
+  forgetCallTold,
+  forgetLateResults,
+  recordCallTold,
+  recordLateResult,
+  snapshotBasis,
+} from "./call-reads.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
 import {
   append,
   beginDeletion,
+  epochOf,
   exchange,
   excludeTask,
   reset,
@@ -25,8 +33,9 @@ import { clearTurn, recordSources } from "./source-labels.ts";
  */
 const SEEDS = (
   process.env.SAID_SEEDS ??
-  // In the last two, a prompt is lost after another one told what had become clear meanwhile.
-  "1-30,455,689"
+  // The last three tell calls something in a way that is rare: by a task without its reply, by a late
+  // result that comes before the call, and by one from before a Reset.
+  "1-30,54,288,96"
 )
   .split(",")
   .flatMap((range) => {
@@ -53,27 +62,45 @@ type Fact = {
   /** The task that it was typed in, or the turn of a call. */
   id: string;
   call?: Call;
+  /** The thread that gave this answer, and the last prompt that it had by then. */
+  answeredBy?: { thread: string; prompt: number };
   isOwner: boolean;
   /** `waiting` for a verdict can still become `shown`. The other two are final. */
   state: "shown" | "waiting" | "hidden";
 };
-type Call = {
-  sessionId: string;
-  leg: string;
-  callId: string;
-  isUp: boolean;
-  /** What it was told, and when first. */
+/** What a call was told, or the next one of a session will be. */
+type Knowing = {
+  /** With when it was first told each. */
   knows: Map<Fact, number>;
   isClosed: boolean;
   /** Her replies from then on are kept out. */
   keptOutFrom: number;
+};
+type Call = Knowing & {
+  sessionId: string;
+  leg: string;
+  callId: string;
+  isUp: boolean;
   /** Turns that may be about a screen. */
   undecided: Set<Fact>;
 };
 
+const knowingNothing = (): Knowing => ({
+  knows: new Map(),
+  isClosed: false,
+  keptOutFrom: Infinity,
+});
+
 class Model {
   readonly facts: Fact[] = [];
   readonly calls: Call[] = [];
+  /**
+   * What each thread was told, and in which prompt, also by one that was lost: the work may have had
+   * it. Once something is taken back, the thread loses all that it was told from there on.
+   */
+  readonly reads = new Map<string, Map<Fact, number>>();
+  /** What a late result told the next call of a session, before that has started. */
+  readonly next = new Map<string, Knowing>();
   now = 0;
 
   /** Whether a call lets others hear a turn of it. */
@@ -89,13 +116,34 @@ class Model {
     return added;
   }
 
+  /** What the thread behind an answer knew as it gave it, and did not lose since. */
+  behind({ sessionId, at, answeredBy }: Fact): Fact[] {
+    if (!answeredBy) return [];
+    const reads = [...(this.reads.get(answeredBy.thread) ?? [])];
+    return [
+      ...reads.flatMap(([fact, prompt]) => (prompt <= answeredBy.prompt ? fact : [])),
+      ...this.facts.filter((fact) => fact.sessionId === sessionId && !fact.call && fact.at < at),
+    ];
+  }
+
+  /** It is told these. It can repeat all that the thread behind an answer knew. */
+  tell(listener: Knowing, facts: readonly Fact[]): void {
+    for (const fact of new Set(facts.flatMap((told) => [told, ...this.behind(told)])))
+      if (fact.state === "shown" && fact.call !== listener && !listener.knows.has(fact))
+        listener.knows.set(fact, this.now + 1);
+  }
+
   /** A call that knows one of these cannot unlearn it. */
   takeBack(facts: readonly Fact[], isCleared: boolean): void {
     for (const fact of facts) fact.state = "hidden";
-    for (const call of this.calls) {
+    for (const reads of this.reads.values()) {
+      const from = Math.min(...facts.map((fact) => reads.get(fact) ?? Infinity));
+      for (const [fact, prompt] of reads) if (prompt >= from) reads.delete(fact);
+    }
+    for (const call of [...this.next.values(), ...this.calls.filter(({ isUp }) => isUp)]) {
       const since = facts.map((fact) => call.knows.get(fact) ?? Infinity);
       const from = Math.min(...since);
-      if (!call.isUp || from === Infinity || call.isClosed) continue;
+      if (from === Infinity || call.isClosed) continue;
       if (isCleared) call.isClosed = true;
       else call.keptOutFrom = Math.min(call.keptOutFrom, from);
       const affected = this.facts.filter(
@@ -140,9 +188,8 @@ function run(seed: number): string[] {
   /** The prompts of a thread, with what is left of each after something was taken back. */
   type Prompt = { commandId: string; told?: unknown; text: string };
   /** Prompts that wait to be sent, and those that never were. */
-  const waiting = new Map<string, string>();
+  const waiting = new Set<string>();
   const lost = new Set<string>();
-  const lostIn = new Set<string>();
   const promptsOf = (session: string): Prompt[] =>
     ledger.database
       .query<{ payload: string }, [string, number]>(`
@@ -168,6 +215,30 @@ function run(seed: number): string[] {
     for (const session of sessions)
       for (const { words, state } of knownIn(session))
         if (state !== "shown") failures.push(`${session} still has: ${words}`);
+    // Without a record of what it was told, a call is not limited once that is taken back.
+    const limitsOf = ledger.database.query<{ cause: string }, [string, string]>(`
+      SELECT l.cause FROM hindsight_call_limits l LEFT JOIN voice_call_usage u
+        ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
+      WHERE l.session_id = ? AND COALESCE(u.logical_call_id, l.provider_session_id) = ?
+    `);
+    const known: [string, string, Knowing][] = [
+      ...model.calls.flatMap((call): [string, string, Knowing][] =>
+        call.isUp ? [[call.sessionId, call.callId, call]] : [],
+      ),
+      ...[...model.next].map(([sessionId, told]): [string, string, Knowing] => [
+        sessionId,
+        "next-call",
+        told,
+      ]),
+    ];
+    for (const [sessionId, callId, { isClosed, keptOutFrom }] of known) {
+      const causes = limitsOf.all(sessionId, callId).map(({ cause }) => cause);
+      const [hasReset, isHeldBack] = [causes.includes("reset"), causes.includes("context")];
+      const isAsExpected =
+        hasReset === isClosed && (isClosed || isHeldBack === keptOutFrom < Infinity);
+      if (!isAsExpected)
+        failures.push(`${sessionId} ${callId} is limited by ${causes.join() || "nothing"}`);
+    }
   };
   /** What a thread is told now, compared with all that it should have then. */
   const ask = (session: string): string => {
@@ -201,6 +272,9 @@ function run(seed: number): string[] {
         }),
         new Date().toISOString(),
       );
+    const reads = model.reads.get(threadOf(session)) ?? new Map<Fact, number>();
+    model.reads.set(threadOf(session), reads);
+    for (const fact of knownIn(session)) if (!reads.has(fact)) reads.set(fact, count);
     const text = promptsOf(session)
       .map((prompt) => prompt.text)
       .join("\n");
@@ -240,6 +314,8 @@ function run(seed: number): string[] {
   const clear = (sessionId: string) => {
     tick();
     reset(ledger, sessionId);
+    forgetLateResults(ledger.database, sessionId);
+    model.next.delete(sessionId);
     const call = callOf(sessionId);
     if (call) call.isClosed = true;
     model.takeBack(
@@ -248,30 +324,33 @@ function run(seed: number): string[] {
     );
   };
 
+  /** A task that the thread of a session does. */
+  const work = (sessionId: string) => {
+    const request = model.add({ sessionId, id: "", isOwner: true });
+    const answeredBy = { thread: threadOf(sessionId), prompt: count };
+    const answer = model.add({ sessionId, id: "", isOwner: false, answeredBy });
+    request.id = answer.id = exchange(ledger, sessionId, request.words, answer.words);
+    recordTaskSources(ledger.database, sessionId, answer.id, []);
+    return [request, answer];
+  };
+
   const events = {
     type() {
-      const sessionId = pick(sessions)!;
-      const [ask_, answer] = [
-        model.add({ sessionId, id: "", isOwner: true }),
-        model.add({ sessionId, id: "", isOwner: false }),
-      ];
-      ask_.id = answer.id = exchange(ledger, sessionId, ask_.words, answer.words);
-      recordTaskSources(ledger.database, sessionId, answer.id, []);
+      work(pick(sessions)!);
     },
     send() {
       ask(reader());
     },
     queue() {
       const sessionId = reader();
-      waiting.set(ask(sessionId), threadOf(sessionId));
+      waiting.add(ask(sessionId));
     },
     /** One that waits is never sent. The others may have been told less because of it. */
     fail() {
-      const [commandId, threadId] = pick([...waiting]) ?? [];
-      if (!commandId || !threadId) return;
+      const commandId = pick([...waiting]);
+      if (!commandId) return;
       waiting.delete(commandId);
       lost.add(commandId);
-      lostIn.add(threadId);
     },
     speak() {
       const call = pick(model.calls.filter(({ isUp }) => isUp));
@@ -329,22 +408,40 @@ function run(seed: number): string[] {
       const typed = readTypedElsewhere(ledger.database, { sessionId, allowOutside: true });
       const callId = `call-${++count}`;
       const offer = new CallOffer(ledger.database, sessionId, undefined);
-      offer.record(typed?.given ?? []);
+      const later = { callId: undefined };
+      const { snapshot: whole } = ledger.captureContextSnapshot(
+        {
+          snapshotId: `start-${count}`,
+          voiceSessionId: sessionId,
+          connectionEpoch: epochOf(ledger, sessionId),
+          expectedThreadGeneration: generationOf(sessionId),
+          expectedContextEpoch: ledger.operatorGeneration(sessionId)!.contextEpoch,
+        },
+        later,
+      );
+      // There is only so much room, and other things can take it.
+      const [dialogue, tasks] = [whole.dialogue, whole.tasks].map((items) =>
+        items.slice(Math.floor(random() * (items.length + 1))),
+      ) as [typeof whole.dialogue, typeof whole.tasks];
+      const start = snapshotBasis(ledger.database, sessionId, { dialogue, tasks });
+      offer.record({ ...start, pieces: [...start.pieces, ...(typed?.given ?? [])] });
       const call: Call = {
         sessionId,
         leg: `leg-${count}`,
         callId,
         isUp: true,
-        knows: new Map(),
-        isClosed: false,
-        keptOutFrom: Infinity,
+        ...(model.next.get(sessionId) ?? knowingNothing()),
         undecided: new Set(),
       };
-      for (const fact of model.facts)
-        if (typed?.text.includes(fact.words)) {
-          if (fact.state !== "shown") failures.push(`a call was told: ${fact.words}`);
-          call.knows.set(fact, model.now + 1);
-        }
+      model.next.delete(sessionId);
+      const own = JSON.stringify([dialogue, tasks]);
+      const given = model.facts.filter(({ words }) => `${typed?.text} ${own}`.includes(words));
+      for (const { words, state, isOwner } of given)
+        if (state !== "hidden") continue;
+        else if (!own.includes(words)) failures.push(`a call was told: ${words}`);
+        // Its own session keeps what the others are not told, and so the call is not told on.
+        else if (!isOwner) call.keptOutFrom = Math.min(call.keptOutFrom, model.now + 1);
+      model.tell(call, given);
       model.calls.push(call);
       // Something can be taken back between the offer and its answer. The runtime gives up a call whose
       // own session is Reset by then.
@@ -362,11 +459,19 @@ function run(seed: number): string[] {
     /** The Brain of its session answers with what the thread knows. */
     delegate() {
       const call = pick(model.calls.filter(({ isUp }) => isUp));
-      // What a lost prompt brought counts as read too, so the call would be limited for more.
-      if (!call || lostIn.has(threadOf(call.sessionId))) return;
-      recordCallTold(ledger.database, call, [], [threadOf(call.sessionId)]);
-      for (const fact of knownIn(call.sessionId))
-        if (fact.call !== call && !call.knows.has(fact)) call.knows.set(fact, model.now + 1);
+      if (!call) return;
+      const done = work(call.sessionId);
+      recordCallTold(ledger.database, call, { tasks: [done[0]!.id] });
+      model.tell(call, done);
+    },
+    /** A client is given a result that its call did not wait for. */
+    lateResult() {
+      const sessionId = pick(sessions)!;
+      const done = work(sessionId);
+      const call = callOf(sessionId);
+      recordLateResult(ledger.database, { sessionId, callId: call?.callId }, [done[0]!.id]);
+      if (!call && !model.next.has(sessionId)) model.next.set(sessionId, knowingNothing());
+      model.tell(call ?? model.next.get(sessionId)!, done);
     },
     hangUp() {
       const call = pick(model.calls.filter(({ isUp }) => isUp));
@@ -388,6 +493,7 @@ function run(seed: number): string[] {
       const complete = beginDeletion(ledger, "mac", sessionId);
       const call = callOf(sessionId);
       if (call) call.isUp = false;
+      model.next.delete(sessionId);
       model.takeBack(
         model.facts.filter((fact) => fact.sessionId === sessionId),
         true,
@@ -429,6 +535,7 @@ function run(seed: number): string[] {
     lateVerdict: 2,
     call: 3,
     delegate: 2,
+    lateResult: 1,
     hangUp: 2,
     restart: 0.5,
     open: 0.5,

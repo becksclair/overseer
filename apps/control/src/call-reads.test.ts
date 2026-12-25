@@ -8,17 +8,22 @@ import { legLimit, readCleared } from "./call-limits.ts";
 import {
   CallOffer,
   forgetCallTold,
+  forgetLateResults,
+  NOTHING,
   recapPieces,
+  recordLateResult,
   recordCallTold,
   recordWorkTold,
 } from "./call-reads.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords } from "./call-records.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn, type Opened, recordLegReads, withdrawPointer } from "./leg-reads.ts";
 import { liveCalls, type LiveCallOptions } from "./live-context-test-support.ts";
 import {
   append,
+  epochOf,
   exchange,
   pointerTools,
   reset,
@@ -27,7 +32,8 @@ import {
   tick,
 } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
-import { saidPiece } from "./said-reads.ts";
+import { recordSources } from "./source-labels.ts";
+import { saidPiece, taskPiece, typedPiece } from "./said-reads.ts";
 
 const SOURCE = "workshop";
 const CALLER = "kitchen";
@@ -59,7 +65,7 @@ const callOn = (leg: string) => ({
   callId: ledger.usage.logicalCallForLeg(CALLER, leg)!,
 });
 const told = (leg: string, pieces: readonly Opened[]) =>
-  recordCallTold(ledger.database, callOn(leg), pieces);
+  recordCallTold(ledger.database, callOn(leg), { pieces });
 const recapOf = (sessionId: string) => saveCall(ledger, sessionId, "kayak");
 /** Work that the call hands to the Brain, which is done with it once `complete` is called. */
 const delegate = (leg: string) => {
@@ -88,8 +94,9 @@ const objective = (sessionId: string, title: string) => {
   const { id } = made.objective;
   return ledger.contextPointers.getByRef(id, "objective", id)!;
 };
-/** The connections of the calls that count as ones that had a Reset. */
-const limited = () => [...readCleared(ledger.database, CALLER).legs].toSorted();
+/** The connections of the calls that count as ones that had a Reset, without what waits for a call. */
+const limited = () =>
+  [...readCleared(ledger.database, CALLER).legs].filter((leg) => leg !== "next-call").toSorted();
 /** From where on her replies on a call are not told on, if the owner's words still are. */
 const heldBackAfter = (leg: string) => {
   const { user, keptOut } = legLimit(ledger.database, CALLER, leg);
@@ -204,7 +211,7 @@ test("a call and a thread are told apart, whatever their sessions are named", ()
 /** What waits for the gateway, for a call that has no ID yet. */
 const offer = (recap: Opened) => {
   const made = new CallOffer(ledger.database, CALLER, undefined);
-  made.record([recap]);
+  made.record({ pieces: [recap] });
   return made;
 };
 
@@ -232,7 +239,7 @@ describe("what a call is offered", () => {
     const replaced = offer(stale);
     reset(ledger, SOURCE);
     dropped.drop();
-    replaced.record([fresh]);
+    replaced.record({ pieces: [fresh] });
     connect("first", "call");
     replaced.accept("call");
     expect([limited(), heldBackAfter("first")]).toEqual([[], undefined]);
@@ -297,6 +304,22 @@ const speak = (leg: string, role: "user" | "assistant", at: number, text: string
 };
 const hangUp = (callId = "call") => calls.end(CALLER, callId, new Date().toISOString(), false);
 
+/** As a result that a client was given to say on a later call. */
+const presentLate = (work: string) => {
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database
+    .query(`
+      INSERT INTO late_outcome_candidates (candidate_id, session_id, delegation_id, task_id,
+        terminal_event_sequence, policy_version, thread_generation, context_epoch, outcome_kind,
+        terminal_kind, information, information_utf8_bytes, state, created_at, updated_at,
+        claimed_at)
+      VALUES ('late', ?1, 'work', ?2, 3, 1, 1, 1, 'search', 'TaskCompleted', 'One kayak.', 10,
+        'presented', ?3, ?3, ?3)
+    `)
+    .run(CALLER, work, new Date().toISOString());
+  ledger.database.exec("PRAGMA foreign_keys = ON");
+};
+
 // Both recorded only what a call was told directly.
 describe.each([87, 88])("the upgrade from schema %i", (from) => {
   let path: string;
@@ -344,6 +367,25 @@ describe.each([87, 88])("the upgrade from schema %i", (from) => {
       delegate("first");
       upgrade();
     },
+    "it started with an answer for which the Brain had opened it": () => {
+      opened(recapOf(SOURCE));
+      exchange(ledger, CALLER, "List the boats", "One kayak.");
+      const { threadGeneration, contextEpoch } = ledger.operatorGeneration(CALLER)!;
+      ledger.captureContextSnapshot({
+        snapshotId: "start",
+        voiceSessionId: CALLER,
+        connectionEpoch: epochOf(ledger, CALLER),
+        expectedThreadGeneration: threadGeneration,
+        expectedContextEpoch: contextEpoch,
+      });
+      upgrade();
+    },
+    "a client was given a late result for which the Brain had opened it": () => {
+      opened(recapOf(SOURCE));
+      const work = exchange(ledger, CALLER, "List the boats", "One kayak.");
+      presentLate(work);
+      upgrade();
+    },
     "the call was told directly": () => upgrade([{ leg: "first", source: SOURCE }]),
     "the call was told of an objective made from it": () =>
       upgrade([{ leg: "first", source: objective(SOURCE, "Hide the kayak").refId }]),
@@ -375,6 +417,15 @@ describe.each([87, 88])("the upgrade from schema %i", (from) => {
     reset(ledger, SOURCE);
     // The call before it cannot: a session has one call at a time.
     expect(limited()).toEqual(["other"]);
+  });
+
+  test("a late result for the next call counts for that one", () => {
+    opened(recapOf(SOURCE));
+    presentLate(exchange(ledger, CALLER, "List the boats", "One kayak."));
+    upgrade();
+    nextCall();
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual(["next"]);
   });
 
   test("a call with a brief had hung up, so nothing holds it back", () => {
@@ -435,7 +486,11 @@ test("a ledger without the record of what calls were told is not taken for one w
   damaged.database.exec("DROP TABLE call_told");
   try {
     expect(() =>
-      recordCallTold(damaged.database, { sessionId: CALLER, callId: "call" }, [recapOf(SOURCE)]),
+      recordCallTold(
+        damaged.database,
+        { sessionId: CALLER, callId: "call" },
+        { pieces: [recapOf(SOURCE)] },
+      ),
     ).toThrow("no record of what calls were told");
   } finally {
     damaged.close();
@@ -501,14 +556,90 @@ test("of its own session a call is told recaps and other calls, not what it said
   delegate("first");
   complete("first");
   told("first", [recap, itsRecap]);
-  const rows = ledger.database.query("SELECT pointer_id AS id FROM call_told ORDER BY id").all();
-  expect(rows).toEqual([{ id: recap.pointerId }, { id: `said:${CALLER}:${ofEarlier}` }]);
+  const pieces = ledger.database
+    .query<{ id: string }, []>("SELECT pointer_id AS id FROM call_told ORDER BY id")
+    .all()
+    .map(({ id }) => id);
+  expect(pieces.slice(0, 2)).toEqual([recap.pointerId, `said:${CALLER}:${ofEarlier}`]);
+  // The rest is what the thread behind the work had: the task and what was typed until then.
+  expect(pieces.slice(2)).toEqual([
+    taskPiece(CALLER, "work-first"),
+    typedPiece(CALLER, 1, ofItself),
+  ]);
 
   // The recap stays open to its own session.
   withdrawPointer(ledger.database, recap.pointerId, { keepsOwn: true });
   expect(heldBackAfter("first")).toBeUndefined();
   ledger.excludeEvent(`voice:earlier:user:1`);
   expect(heldBackAfter("first")).toBeDefined();
+});
+
+describe("what was typed in its session before work that it asked for", () => {
+  beforeEach(() => connect("first", "call"));
+
+  test("limits it if that is kept out later, but not what is typed after the work", () => {
+    const early = exchange(ledger, CALLER, "Where is the kayak?", "Behind the boathouse.");
+    const work = exchange(ledger, CALLER, "List the boats", "One kayak.");
+    recordCallTold(ledger.database, callOn("first"), { tasks: [work] });
+    const late = exchange(ledger, CALLER, "Read me the sign", "No parking.");
+    recordTaskSources(ledger.database, CALLER, late, "kept-out");
+    expect(heldBackAfter("first")).toBeUndefined();
+    recordTaskSources(ledger.database, CALLER, early, "kept-out");
+    expect(heldBackAfter("first")).toBeDefined();
+  });
+
+  test("is not what was said on a call before, unless the thread was told of that", () => {
+    connect("earlier", "earlier-call");
+    speak("earlier", "assistant", 1, "The sign says no parking.");
+    const work = exchange(ledger, CALLER, "List the boats", "One kayak.");
+    recordCallTold(ledger.database, callOn("first"), { tasks: [work] });
+    recordSources(ledger.database, CALLER, "voice:earlier:assistant:1", "kept-out");
+    expect(heldBackAfter("first")).toBeUndefined();
+  });
+
+  test("limits it at once if the work is kept out already", () => {
+    const work = exchange(ledger, CALLER, "Read me the sign", "No parking.");
+    recordTaskSources(ledger.database, CALLER, work, "kept-out");
+    recordCallTold(ledger.database, callOn("first"), { tasks: [work] });
+    expect(heldBackAfter("first")).toBe(ledger.sessionEventSequence(CALLER));
+  });
+});
+
+const lateResult = () => {
+  opened(recapOf(SOURCE));
+  const work = exchange(ledger, CALLER, "List the boats", "One kayak.");
+  recordLateResult(ledger.database, { sessionId: CALLER }, [work]);
+  return work;
+};
+const nextCall = () => {
+  const made = new CallOffer(ledger.database, CALLER, undefined);
+  made.record(NOTHING);
+  connect("next", "next-call-up");
+  made.accept("next-call-up");
+};
+describe("a late result that comes while no call is up", () => {
+  test("counts for the next call, whenever it is taken back", () => {
+    lateResult();
+    nextCall();
+    expect(limited()).toEqual([]);
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual(["next"]);
+  });
+
+  test("counts for it too if that happens before the call starts", () => {
+    const work = lateResult();
+    recordTaskSources(ledger.database, CALLER, work, "kept-out");
+    nextCall();
+    expect(heldBackAfter("next")).toBeDefined();
+  });
+
+  test("counts for none once its own session was Reset", () => {
+    lateResult();
+    forgetLateResults(ledger.database, CALLER);
+    nextCall();
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual([]);
+  });
 });
 
 /** A daemon over the ledger, with a call that is up in the other session. */

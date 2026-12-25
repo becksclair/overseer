@@ -1,11 +1,19 @@
 import type { Database } from "bun:sqlite";
-import { voiceTurnLeg } from "@overseer/protocol";
-import { limitCall, moveLimits } from "./call-limits.ts";
+import { type ContextSnapshot, voiceTurnLeg } from "@overseer/protocol";
+import { limitCall, moveLimits, readCleared } from "./call-limits.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { type Opened, type Withdrawal, withdrawPointer, workThread } from "./leg-reads.ts";
-import { hasMainConversation, tableExists } from "./main-conversation.ts";
-import { isSaidPointer, rangesOf, saidPiece, withdrawSaidOnCall } from "./said-reads.ts";
-import { callOf, relabelSince } from "./source-labels.ts";
+import { EVENT_TASK, hasMainConversation, tableExists } from "./main-conversation.ts";
+import {
+  isKeptOutTask,
+  isSaidPointer,
+  rangesOf,
+  saidPiece,
+  taskPiece,
+  typedPiece,
+  withdrawSaidOnCall,
+} from "./said-reads.ts";
+import { callOf, relabelSince, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 /**
  * Schema 89. What the words that a call was told came from. A call cannot lose what it knows, so
@@ -49,28 +57,65 @@ export function createCallTold(database: Database): void {
 
 /**
  * The versions before schema 89 did not write down what a call was told by the work that it asked
- * for. This does, for the calls that can go on after the upgrade. Ask before anything is taken back,
- * since a thread that loses what it read no longer shows that the call was told of it.
+ * for, by the start of its connections and by late results. This does, for the calls that can go on
+ * after the upgrade. Ask before anything is taken back, since a thread that loses what it read no
+ * longer shows that a call was told of it.
  */
 export function carryWorkTold(database: Database): void {
-  if (tableExists(database, "call_records"))
-    for (const { threads, ...call } of database
-      .query<Call & { threads: string }, []>(`
-        SELECT r.voice_session_id AS sessionId, r.call_id AS callId,
-          json_group_array(DISTINCT ${THREAD_OF_WORK}) AS threads
-        FROM call_records r JOIN delegations d ON d.session_id = r.voice_session_id
-        LEFT JOIN voice_call_usage u ON u.voice_session_id = d.session_id
-          AND u.provider_session_id = d.provider_session_id
-        WHERE r.call_id = COALESCE(u.logical_call_id, d.provider_session_id)
-          -- A daemon that stops ends its calls too, and they go on with the next one. That can only
-          -- be the last call of a session, and it has no brief: one is written after a hang-up.
-          AND (r.ended_at IS NULL OR r.brief IS NULL AND NOT EXISTS (
-            SELECT 1 FROM call_records later
-            WHERE later.voice_session_id = r.voice_session_id AND later.started_at > r.started_at))
-        GROUP BY r.voice_session_id, r.call_id
+  if (tableExists(database, "call_records")) {
+    // A client can still hold a late result for the next call.
+    for (const { sessionId, tasks } of database
+      .query<{ sessionId: string; tasks: string }, []>(`
+        SELECT session_id AS sessionId, json_group_array(task_id) AS tasks
+        FROM late_outcome_candidates
+        WHERE claimed_at >= coalesce((
+          SELECT max(started_at) FROM call_records WHERE voice_session_id = session_id), '')
+        GROUP BY session_id
       `)
       .all())
-      recordCallTold(database, call, [], JSON.parse(threads) as string[]);
+      recordLateResult(database, { sessionId }, JSON.parse(tasks) as string[]);
+    for (const { startedAt, ...call } of database
+      .query<Call & { startedAt: string }, []>(`
+        SELECT r.voice_session_id AS sessionId, r.call_id AS callId, r.started_at AS startedAt
+        FROM call_records r
+        -- A daemon that stops ends its calls too, and they go on with the next one. That can only
+        -- be the last call of a session, and it has no brief: one is written after a hang-up.
+        WHERE r.ended_at IS NULL OR r.brief IS NULL AND NOT EXISTS (
+          SELECT 1 FROM call_records later
+          WHERE later.voice_session_id = r.voice_session_id AND later.started_at > r.started_at)
+      `)
+      .all()) {
+      const asked = database
+        .query<{ taskId: string }, [string, string, string]>(`
+          SELECT d.task_id AS taskId FROM delegations d LEFT JOIN voice_call_usage u
+            ON u.voice_session_id = d.session_id AND u.provider_session_id = d.provider_session_id
+          WHERE d.session_id = ?1 AND COALESCE(u.logical_call_id, d.provider_session_id) = ?2
+          UNION
+          -- A client told it the late results since the call before it began.
+          SELECT task_id FROM late_outcome_candidates
+          WHERE session_id = ?1 AND claimed_at >= coalesce((
+            SELECT max(started_at) FROM call_records
+            WHERE voice_session_id = ?1 AND started_at < ?3), '')
+        `)
+        .all(call.sessionId, call.callId, startedAt)
+        .map(({ taskId }) => taskId);
+      recordCallTold(database, call, { tasks: asked });
+      // The one that it started with, and those of the connections since.
+      for (const { snapshot } of database
+        .query<{ snapshot: string }, [string, string]>(`
+          SELECT snapshot_json AS snapshot FROM context_snapshots
+          WHERE voice_session_id = ?1 AND created_at >= coalesce((
+            SELECT max(created_at) FROM context_snapshots
+            WHERE voice_session_id = ?1 AND created_at <= ?2), '')
+        `)
+        .all(call.sessionId, startedAt))
+        recordCallTold(
+          database,
+          call,
+          snapshotBasis(database, call.sessionId, JSON.parse(snapshot) as ContextSnapshot),
+        );
+    }
+  }
   if (tableExists(database, "objective_sources"))
     database.exec(`
       -- An objective repeats what it was made from, also to another objective.
@@ -118,10 +163,56 @@ function hasCallTold(database: Database): boolean {
 }
 
 export type Call = { sessionId: string; callId: string };
-/** The thread that was active when work was asked for did it. One from before a Reset had no part. */
-const THREAD_OF_WORK = `d.session_id || '/' || (
-  SELECT max(b.thread_generation) FROM operator_thread_bindings b
-  WHERE b.voice_session_id = d.session_id AND b.created_at <= d.created_at)`;
+/** What words for a call rest on that can still be taken back. */
+export type Basis = {
+  /**
+   * The pieces that they repeat. What a helper or coding job behind one was given counts too, and
+   * for what was typed, the task that it was in.
+   */
+  pieces?: readonly Opened[];
+  /** The tasks of its session that they are of. All that the thread behind one knew counts too. */
+  tasks?: readonly string[];
+};
+/** For words of the daemon, or from outside: neither a Reset nor a verdict takes those back. */
+export const NOTHING: Basis = {};
+
+const ENDINGS = "'TaskCompleted', 'TaskFailed', 'TaskCancelled'";
+/**
+ * The threads that did these tasks, and the last record that each had by the end of one. The thread
+ * that was active when a task was asked for did it. One from before a Reset had no part in it.
+ * Without a record, or an end, everything that the thread has read counts.
+ */
+const THREADS_OF_TASKS = `
+  WITH task (leg, asked, ended) AS (
+    SELECT w.value ->> 'sessionId',
+      coalesce(
+        (SELECT created_at FROM delegations
+          WHERE session_id = w.value ->> 'sessionId' AND task_id = w.value ->> 'taskId'),
+        (SELECT min(e.created_at) FROM session_events e INDEXED BY session_events_task_projection
+          WHERE e.session_id = w.value ->> 'sessionId' AND e.event_type = 'TaskAccepted'
+            AND ${EVENT_TASK("e")} = w.value ->> 'taskId')),
+      (SELECT max(e.created_at) FROM session_events e INDEXED BY session_events_task_projection
+        WHERE e.session_id = w.value ->> 'sessionId' AND e.event_type IN (${ENDINGS})
+          AND ${EVENT_TASK("e")} = w.value ->> 'taskId')
+    FROM json_each(?) w
+  ), work (leg, generation, ended) AS (
+    SELECT leg, (SELECT max(b.thread_generation) FROM operator_thread_bindings b
+      WHERE b.voice_session_id = leg AND b.created_at <= asked), ended FROM task
+  )
+  SELECT leg || '/' || generation AS thread, iif(ended IS NULL, NULL, coalesce((
+    SELECT sequence FROM brain_transcript_entries
+    WHERE voice_session_id = leg AND thread_generation = generation AND committed_at <= ended
+    ORDER BY sequence DESC LIMIT 1), (
+    -- All of its records are from later.
+    SELECT min(sequence) - 1 FROM brain_transcript_entries
+    WHERE voice_session_id = leg AND thread_generation = generation))) AS through
+  FROM work WHERE generation IS NOT NULL`;
+/** What each of these readers has read, up to a record of it if one is given with it. */
+const READS = `
+  SELECT l.source_session_id AS source, l.pointer_id AS pointer, l.uncertain
+  FROM json_each(?1) reader JOIN leg_reads l ON l.thread_id = reader.value ->> 'thread'
+    AND (reader.value ->> 'through' IS NULL OR l.after_sequence < reader.value ->> 'through')`;
+type Told = [source: string, pointer: string, uncertain: number];
 const isRecap = (kind: string) => kind === "episode" || kind === "live_fork";
 
 /** A recap that was written from no words says only that there was a call. */
@@ -140,32 +231,42 @@ const IS_OWN_RECAP = `EXISTS (
     AND COALESCE(u.logical_call_id, e.provider_session_id) = ?5)`;
 
 /**
- * Records what a call is about to be told: the pieces that the words came from, and all that the
- * work behind those pieces had, or a thread that worked for the call. What a call said itself, and
- * what else is of its own session, counts only if it can be kept out later: recaps and other calls.
- * `as` is the ID to record it under, if the call does not have its own yet.
+ * Records what the words rest on that a call is about to be told. All that was read behind them
+ * counts, since the call can say it from them, although a finished answer itself stays. Of its own
+ * session, everything counts that can be kept out later, but not what the call said itself. `as` is
+ * the ID to record it under, if the call does not have its own yet.
  */
 export function recordCallTold(
   database: Database,
   { sessionId, callId, as = callId }: Call & { as?: string },
-  pieces: readonly Opened[],
-  threads: readonly string[] = [],
+  { pieces = [], tasks = [] }: Basis,
 ): void {
   if (!hasCallTold(database)) return;
-  const readers = JSON.stringify([...threads, ...pieces.map(workThread)]);
-  const ofOwnCalls = database
-    .query<{ pointerId: string; uncertain: number }, [string, string]>(`
-      SELECT pointer_id AS pointerId, uncertain FROM leg_reads
-      WHERE thread_id IN (SELECT value FROM json_each(?)) AND source_session_id = ?
-        AND pointer_id GLOB 'said:*'
-    `)
+  const work = [
+    ...tasks.map((taskId) => ({ sessionId, taskId })),
+    ...pieces.flatMap((piece) => (isSaidPointer(piece.pointerId) ? workOf(database, piece) : [])),
+  ];
+  const readers = JSON.stringify([
+    ...pieces.map((piece) => ({ thread: workThread(piece) })),
+    ...database.query<object, [string]>(THREADS_OF_TASKS).all(JSON.stringify(work)),
+  ]);
+  const ofItsOwn = database
+    .query<{ pointer: string; uncertain: number }, [string, string]>(
+      `SELECT pointer, uncertain FROM (${READS}) WHERE source = ?2 AND pointer GLOB 'said:*'`,
+    )
     .all(readers, sessionId);
-  const given: [source: string, pointer: string, uncertain: number][] = [];
+  const given: Told[] = [
+    ...work.map(({ sessionId: leg, taskId }): Told => [leg, taskPiece(leg, taskId), 0]),
+    ...typedBefore(database, work),
+  ];
   for (const { pointerId, parentSessionId, kind } of pieces)
     if (parentSessionId !== sessionId || isRecap(kind)) given.push([parentSessionId, pointerId, 0]);
-    else if (isSaidPointer(pointerId)) ofOwnCalls.push({ pointerId, uncertain: 0 });
-  for (const { pointerId, uncertain } of ofOwnCalls) {
-    const ofOthers = saidOnOtherCalls(database, sessionId, callId, pointerId);
+    else if (isSaidPointer(pointerId)) ofItsOwn.push({ pointer: pointerId, uncertain: 0 });
+  // Its own session can still have the words of a task that is kept out of the others.
+  if (work.some(({ sessionId: leg, taskId }) => isKeptOutTask(database, leg, taskId)))
+    limitCall(database, sessionId, as, "context");
+  for (const { pointer, uncertain } of ofItsOwn) {
+    const ofOthers = notSaidOnCall(database, sessionId, callId, pointer);
     if (ofOthers) given.push([sessionId, ofOthers, uncertain]);
   }
   database
@@ -176,9 +277,8 @@ export function recordCallTold(
         SELECT value ->> 0 AS source, value ->> 1 AS pointer, value ->> 2 AS uncertain
         FROM json_each(?3)
         UNION ALL
-        SELECT source_session_id, pointer_id, uncertain FROM leg_reads
-        WHERE thread_id IN (SELECT value FROM json_each(?4))
-          AND NOT (source_session_id = ?1 AND pointer_id GLOB 'said:*')
+        SELECT source, pointer, uncertain FROM (${READS.replace("?1", "?4")})
+        WHERE NOT (source = ?1 AND pointer GLOB 'said:*')
       ) told JOIN sessions s ON s.session_id = ?1
       WHERE ${SAYS_SOMETHING}
         ${tableExists(database, "call_episode_summaries") ? `AND NOT ${IS_OWN_RECAP}` : "AND ?5 = ?5"}
@@ -189,8 +289,8 @@ export function recordCallTold(
     .run(sessionId, as, JSON.stringify(given), readers, callId);
 }
 
-/** The part of these words that was said on calls of the session other than this one. */
-function saidOnOtherCalls(
+/** The part of these words of the session that was not said on this call. */
+function notSaidOnCall(
   database: Database,
   sessionId: string,
   callId: string,
@@ -207,23 +307,53 @@ function saidOnOtherCalls(
     .all(JSON.stringify(rangesOf(pointerId)), sessionId)
     .flatMap(({ sequence, eventId }) => {
       const leg = voiceTurnLeg(eventId);
-      if (leg === undefined) return [];
+      if (leg === undefined) return sequence;
       if (!calls.has(leg)) calls.set(leg, callOf(database, sessionId, leg));
       return calls.get(leg) === callId ? [] : sequence;
     });
   return sequences.length > 0 ? saidPiece(sessionId, sequences).pointerId : undefined;
 }
 
+type Work = { sessionId: string; taskId: string };
+/** The tasks that the answers among these words are of. A request rests on nothing else. */
+const workOf = (database: Database, { pointerId, parentSessionId }: Opened): Work[] =>
+  database
+    .query<Work, [string, string]>(`
+      SELECT DISTINCT ?2 AS sessionId, ${EVENT_TASK("e")} AS taskId FROM json_each(?1) range
+      CROSS JOIN session_events e ON e.session_id = ?2
+        AND e.sequence BETWEEN range.value ->> 0 AND range.value ->> 1
+      WHERE ${EVENT_TASK("e")} IS NOT NULL
+        AND e.event_type NOT IN ('UserTurnFinal', 'TaskAccepted')
+    `)
+    .all(JSON.stringify(rangesOf(pointerId)), parentSessionId);
+
+/** What was typed on the legs of these tasks until each was done, or by now if one is not. */
+const typedBefore = (database: Database, work: readonly Work[]): Told[] =>
+  database
+    .query<{ sessionId: string; through: number }, [string]>(`
+      SELECT s.session_id AS sessionId, max(coalesce(
+        (SELECT max(e.sequence) FROM session_events e INDEXED BY session_events_task_projection
+          WHERE e.session_id = s.session_id AND e.event_type IN (${ENDINGS})
+            AND ${EVENT_TASK("e")} = w.value ->> 'taskId'),
+        s.last_event_sequence)) AS through
+      FROM json_each(?) w JOIN sessions s ON s.session_id = w.value ->> 'sessionId' GROUP BY 1
+    `)
+    .all(JSON.stringify(work))
+    .flatMap(({ sessionId, through }) => {
+      const since = readCleared(database, sessionId).through + 1;
+      return since <= through ? [[sessionId, typedPiece(sessionId, since, through), 0]] : [];
+    });
+
 /**
- * Records what a call is told by work that it asked for: all that the thread behind it has had by
- * now. Belongs in the transaction that completes the work, or right before a part of it is told. A
- * call that hung up gets nothing of it.
+ * Records what a call is told by work that it asked for. Belongs in the transaction that completes
+ * the work, since the thread behind it can lose what it read before the call is told. A call that
+ * hung up gets nothing of it.
  */
 export function recordWorkTold(database: Database, sessionId: string, taskId: string): void {
   if (!hasCallTold(database) || !tableExists(database, "call_records")) return;
-  const work = database
-    .query<{ callId: string; thread: string }, [string, string]>(`
-      SELECT r.call_id AS callId, ${THREAD_OF_WORK} AS thread
+  const call = database
+    .query<{ callId: string }, [string, string]>(`
+      SELECT r.call_id AS callId
       FROM delegations d LEFT JOIN voice_call_usage u ON u.voice_session_id = d.session_id
         AND u.provider_session_id = d.provider_session_id
       JOIN call_records r ON r.voice_session_id = d.session_id
@@ -231,8 +361,28 @@ export function recordWorkTold(database: Database, sessionId: string, taskId: st
       WHERE d.session_id = ? AND d.task_id = ?
     `)
     .get(sessionId, taskId);
-  if (work) recordCallTold(database, { sessionId, callId: work.callId }, [], [work.thread]);
+  if (call) recordCallTold(database, { sessionId, ...call }, { tasks: [taskId] });
 }
+
+/**
+ * A client speaks a late result into the call that is up, or else into the next one of the session,
+ * so it counts for that one. `cause` limits the call at once, for a result that may not be named.
+ */
+export function recordLateResult(
+  database: Database,
+  { sessionId, callId = NEXT_CALL }: { sessionId: string; callId?: string | undefined },
+  tasks: readonly string[],
+  cause?: "context" | "unrecorded",
+): void {
+  database.transaction(() => {
+    recordCallTold(database, { sessionId, callId }, { tasks });
+    if (cause) limitCall(database, sessionId, callId, cause);
+  })();
+}
+
+/** After a Reset no late result from before it is told. */
+export const forgetLateResults = (database: Database, sessionId: string): void =>
+  forgetOffer(database, sessionId, NEXT_CALL);
 
 /** The call hung up, or this was never accepted. Nobody can hear any of it from there. */
 export function forgetCallTold(database: Database, { sessionId, callId }: Call): void {
@@ -240,6 +390,14 @@ export function forgetCallTold(database: Database, { sessionId, callId }: Call):
     database
       .query("DELETE FROM call_told WHERE session_id = ? AND call_id = ?")
       .run(sessionId, callId);
+}
+
+/** Stands for the next call of a session, which has no ID yet. */
+const NEXT_CALL = "next-call";
+
+function forgetOffer(database: Database, sessionId: string, callId: string): void {
+  forgetCallTold(database, { sessionId, callId });
+  moveLimits(database, sessionId, callId);
 }
 
 /**
@@ -257,35 +415,63 @@ export class CallOffer {
   ) {}
 
   /** The next offer takes the place of this one. Ask right before it goes out. */
-  record(pieces: readonly Opened[]): void {
+  record(basis: Basis): void {
     this.database.transaction(() => {
       this.drop();
       const { sessionId, callId = this.#id } = this;
-      recordCallTold(this.database, { sessionId, callId, as: this.#id }, pieces);
+      recordCallTold(this.database, { sessionId, callId, as: this.#id }, basis);
     })();
   }
 
   drop(): void {
-    const { database, sessionId } = this;
-    forgetCallTold(database, { sessionId, callId: this.#id });
-    moveLimits(database, sessionId, this.#id);
+    forgetOffer(this.database, this.sessionId, this.#id);
   }
 
-  accept(callId: string): void {
+  /** `cause` limits the call from its start, for one that knows more than the offer said. */
+  accept(callId: string, cause?: "context"): void {
     const { database, sessionId } = this;
     database.transaction(() => {
       if (hasCallTold(database)) {
-        database
-          .query("UPDATE OR IGNORE call_told SET call_id = ? WHERE session_id = ? AND call_id = ?")
-          .run(callId, sessionId, this.#id);
+        const move = database.query(
+          "UPDATE OR IGNORE call_told SET call_id = ? WHERE session_id = ? AND call_id = ?",
+        );
+        for (const offered of [NEXT_CALL, this.#id]) move.run(callId, sessionId, offered);
         // A session has one call at a time, so the others are over.
         database
           .query("DELETE FROM call_told WHERE session_id = ? AND call_id <> ?")
           .run(sessionId, callId);
       }
-      moveLimits(database, sessionId, this.#id, callId);
+      for (const offered of [NEXT_CALL, this.#id]) moveLimits(database, sessionId, offered, callId);
+      if (cause) limitCall(database, sessionId, callId, cause);
     })();
   }
+}
+
+/** What the dialogue and the tasks rest on that a call starts with. */
+export function snapshotBasis(
+  database: Database,
+  sessionId: string,
+  { dialogue, tasks }: Pick<ContextSnapshot, "dialogue" | "tasks">,
+): Required<Basis> {
+  const said = dialogue.flatMap(({ sequence, text }) => (text === REPLY_NOT_SHOWN ? [] : sequence));
+  const states = database
+    .query<{ taskId: string; requested: number | null; isAnswered: number }, [string, string]>(`
+      SELECT ${EVENT_TASK("e")} AS taskId, accepted.sequence AS requested,
+        json_extract(state.value, '$.summary') IS NOT NULL AS isAnswered
+      FROM json_each(?2) state
+      CROSS JOIN session_events e ON e.session_id = ?1
+        AND e.sequence = json_extract(state.value, '$.sequence')
+      LEFT JOIN session_events accepted INDEXED BY session_events_task_projection
+        ON accepted.session_id = ?1 AND accepted.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("accepted")} = ${EVENT_TASK("e")}
+    `)
+    .all(sessionId, JSON.stringify(tasks));
+  // A task is told by its title too, which is of the request.
+  const told = [...new Set([...said, ...states.flatMap(({ requested }) => requested ?? [])])];
+  return {
+    pieces: told.length > 0 ? [saidPiece(sessionId, told)] : [],
+    tasks: states.flatMap(({ taskId, isAnswered }) => (isAnswered ? taskId : [])),
+  };
 }
 
 /** The recaps of these calls. One without a pointer can only be taken back with its session. */

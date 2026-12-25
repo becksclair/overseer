@@ -97,15 +97,19 @@ import {
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import { callLimit, limitCall, readCleared } from "./call-limits.ts";
 import {
+  type Basis,
   CallOffer,
+  forgetLateResults,
   forgetCallTold,
   heardOthers,
+  NOTHING,
   recapPieces,
   recordCallTold,
-  recordWorkTold,
+  recordLateResult,
+  snapshotBasis,
 } from "./call-reads.ts";
+import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
-import { saidPiece } from "./said-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords, type Told } from "./call-records.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
@@ -1504,9 +1508,15 @@ const newTalk = (): QuietTalk => ({
   completedCallIds: new Set(),
 });
 
-export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
-  const ownsLedger = options.ledger === undefined;
-  const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
+export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) {
+  const ownsLedger = rawOptions.ledger === undefined;
+  const ledger = rawOptions.ledger ?? new Ledger(rawOptions.ledgerPath ?? ":memory:");
+  const options = {
+    ...rawOptions,
+    openAiRealtime:
+      rawOptions.openAiRealtime &&
+      recordedVoice(rawOptions.openAiRealtime, (...told) => noteTold(...told)),
+  };
   let recovered: TaskDispatch[];
   let recoveredActions: DurableOperatorAction[];
   let recoveredSteers: DurableDelegationSteer[];
@@ -1993,29 +2003,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
-  /**
-   * A client speaks a late result into the call that is up, or else may into the next one. That
-   * call is limited by what the result drew on.
-   */
-  const lateResults = new Map<string, Set<"context" | "unrecorded">>();
-  const limitByLateResults = (sessionId: string, providerSessionId: string) => {
-    for (const cause of lateResults.get(sessionId) ?? [])
-      setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, cause));
-    lateResults.delete(sessionId);
-  };
+  /** A client speaks a late result into the call that is up, or else may into the next one. */
   ledger.onLateResult = (sessionId, result) => {
-    const sources = joinSources(
-      ledger
-        .lateResultTasks(sessionId, result)
-        .map((id) => recordedSources(ledger.database, sessionId, id)),
-    );
-    if (areNamed(sources)) return;
-    const waiting = lateResults.get(sessionId) ?? new Set();
+    const tasks = ledger.lateResultTasks(sessionId, result);
+    const sources = joinSources(tasks.map((id) => recordedSources(ledger.database, sessionId, id)));
     // "unknown" is from before sources were recorded, which only memory has to leave out.
-    lateResults.set(sessionId, waiting.add(sources === "kept-out" ? "context" : "unrecorded"));
+    const unnamed = sources === "kept-out" ? "context" : "unrecorded";
     const connection = openAiConnections.get(sessionId);
-    if (connection && (connection.state !== "closed" || connection.pendingMediaReplacement))
-      limitByLateResults(sessionId, connection.providerSessionId);
+    const isUp =
+      connection && (connection.state !== "closed" || connection.pendingMediaReplacement);
+    recordLateResult(
+      ledger.database,
+      { sessionId, callId: isUp ? callIdForUsage(connection) : undefined },
+      tasks,
+      areNamed(sources) ? undefined : unnamed,
+    );
   };
   /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
@@ -3383,16 +3385,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
   /**
-   * Records which pieces the words are from that a call is about to be told. Ask it right before,
-   * since a part can arrive without the rest. If it returns false, tell nothing.
+   * Records what the words rest on that a call is about to be told. If it returns false, they are
+   * not told.
    */
   const noteTold = (
     { voiceSessionId: sessionId, providerSessionId }: CallIdentity,
-    pieces: readonly Opened[],
+    basis: Basis,
   ): boolean =>
     succeeds(() => {
       const callId = callOf(ledger.database, sessionId, providerSessionId);
-      recordCallTold(ledger.database, { sessionId, callId }, pieces);
+      recordCallTold(ledger.database, { sessionId, callId }, basis);
     });
   /** The pieces behind the items of a briefing. Only recaps and reports can be taken back. */
   const piecesOf = (
@@ -3749,6 +3751,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         key: `older-than-card:${claimed.taskId}`,
         brief: controlPrompts(sessionLocale(claimed.sessionId)).olderThanCardBrief,
         sources: [],
+        restsOn: NOTHING,
         bare: true,
       });
     try {
@@ -3768,6 +3771,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
         sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
+        restsOn: offered === undefined ? { tasks: [claimed.taskId] } : NOTHING,
       });
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
@@ -3993,8 +3997,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       delete connection.pointerSnapshot;
       connection.deliveredPeeks?.clear();
     }
-    // A result from before it limits no call that comes now.
-    lateResults.delete(sessionId);
+    // A result from before it is told to no call that comes now.
+    succeeds(() => forgetLateResults(ledger.database, sessionId));
     // What was asked for at the end of a call can still wait for earlier work.
     for (const [leg, ended] of hungUpCalls)
       if (ended.sessionId === sessionId) hungUpCalls.delete(leg);
@@ -5639,6 +5643,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerCallId: claimed.providerCallId,
           output: { status },
           createResponse: false,
+          restsOn: NOTHING,
         });
       });
     };
@@ -6013,6 +6018,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let moves = 0;
     let renames = 0;
     let blockedInput: "drag" | "input" | undefined;
+    let desktopTaskId: string | undefined;
     const deliver = (
       summary: string,
       partial = false,
@@ -6025,6 +6031,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         turnId,
         summary,
         partial,
+        restsOn: desktopTaskId === undefined ? NOTHING : { tasks: [desktopTaskId] },
         ...(moves || renames || blockedInput
           ? {
               hostLabel: {
@@ -6140,7 +6147,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         run.finish();
         return;
       }
-      const desktopTaskId = crypto.randomUUID();
+      desktopTaskId = crypto.randomUUID();
       const command: CommandEnvelope = {
         type: "TaskSteer",
         protocolVersion: 1,
@@ -6267,6 +6274,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               detail,
             ),
             sources: watchSources(event),
+            restsOn: NOTHING,
           });
         }
       },
@@ -6403,6 +6411,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerSessionId: voice.providerSessionId,
         brief: controlPrompts(sessionLocale(sessionId)).motionClearedBrief,
         sources: given("location"),
+        restsOn: NOTHING,
       });
       return;
     }
@@ -6420,6 +6429,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: voice.providerSessionId,
       brief: motionBrief(motion, sessionLocale(sessionId)),
       sources: given("location"),
+      restsOn: NOTHING,
     });
   };
   let outboundErrands: OutboundErrandOrchestrator | undefined;
@@ -6530,6 +6540,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         trust: "untrusted",
         // The daemon keeps these cards itself, like the owner's reminders.
         sources: [],
+        restsOn: NOTHING,
         volatile: true,
         isCurrent,
       });
@@ -6710,6 +6721,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           key: `approval-card:${change.approvalId}`,
           brief: approvalCardBrief(change),
           sources: recordedSources(ledger.database, change.sessionId, change.taskId),
+          // It can name what the work had read, as the one a draft is to.
+          restsOn: { tasks: [change.taskId] },
           bare: true,
           // The owner tapped Send and takes it for done.
           ...(cameToNothing(change.state) && {
@@ -6732,6 +6745,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           key: `reminder-card:${approvalId}`,
           brief: controlPrompts(sessionLocale(sessionId)).reminderCardBrief(card),
           sources: recordedSources(ledger.database, sessionId, askedIn),
+          restsOn: { tasks: [askedIn] },
           bare: true,
         });
       },
@@ -7060,6 +7074,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               voiceSessionId: sessionId,
               providerSessionId: conn.providerSessionId,
               instruction,
+              restsOn: NOTHING,
             });
           }
           return false;
@@ -7738,17 +7753,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               /** What the words of the offer that is about to go out came from. */
               const recordOffer = () => {
                 if (!isOwnerSession) return;
-                const said = captured.snapshot.dialogue
-                  .filter(({ text }) => text !== REPLY_NOT_SHOWN)
-                  .map(({ sequence }) => sequence);
+                const { pieces: said, tasks } = snapshotBasis(
+                  ledger.database,
+                  sessionId,
+                  captured.snapshot,
+                );
                 const pieces = [
-                  ...(said.length > 0 ? [saidPiece(sessionId, said)] : []),
+                  ...said,
                   ...[...(ownerBriefing?.included ?? [])].flatMap(([about, items]) =>
                     piecesOf(sessionId, about, items),
                   ),
                   ...(typed?.given ?? []),
                 ];
-                if (!succeeds(() => offer.record(pieces)))
+                if (!succeeds(() => offer.record({ pieces, tasks })))
                   throw new Error("What the call is told could not be recorded");
               };
               /** Asked right before each offer. After a Reset the call may not start with what was read. */
@@ -8000,7 +8017,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw new Error("Voice call ended during signaling");
                 if (!analysisSwap)
                   ledger.restoreContextSnapshot(captured.request, owner.connectionEpoch);
-                offer.accept(callIdForUsage(nextConnection));
+                const callId = callIdForUsage(nextConnection);
+                // The recording of another call holds all that one was told, and its record is gone.
+                const isInherited =
+                  call.forkedFrom !== undefined &&
+                  callOf(ledger.database, sessionId, call.forkedFrom) !== callId;
+                offer.accept(callId, isInherited ? "context" : undefined);
                 connection = nextConnection;
                 if (!analysisSwap && settings.state !== "applied")
                   ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
@@ -8013,7 +8035,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
-              limitByLateResults(sessionId, connection.providerSessionId);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
               if (
                 rules &&
@@ -8732,6 +8753,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerSessionId: conn.providerSessionId,
           brief,
           trust,
+          restsOn: NOTHING,
         });
       },
       isSessionExcludedFromHindsight: options.isSessionExcludedFromHindsight,
@@ -8834,6 +8856,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       key,
       brief,
       sources: [],
+      restsOn: NOTHING,
       ...(standing && { standing }),
     });
     if (noted) notedBriefs[key].set(connection, brief);
@@ -9118,8 +9141,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { delegation, connection } = listening;
     const { summary } = output;
     const hasWords = summary !== undefined || output.prompt !== undefined;
-    if (hasWords && !succeeds(() => recordWorkTold(ledger.database, task.sessionId, task.taskId)))
-      return false;
     try {
       await options.openAiRealtime.sendFunctionOutput({
         voiceSessionId: delegation.sessionId,
@@ -9138,6 +9159,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             : output,
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
+        restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
       return true;
     } catch (error) {
@@ -10124,6 +10146,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId,
       key,
       sources,
+      // Messages, watched things and errands of the phone line come from outside.
+      restsOn: NOTHING,
       content() {
         if (closing || !ownsSessionSince(ledger.database, voiceSessionId, ownerEventId)) return;
         return typeof content === "string" ? content : content();
@@ -10231,6 +10255,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: call.providerSessionId,
       brief: filteredBrief,
       sources,
+      // It read mail, calendars and the like, and the words of the call itself.
+      restsOn: NOTHING,
       isCurrent: current,
       onSent,
     });
@@ -10475,6 +10501,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       trust: isClaimed ? "untrusted" : "owner_memory",
       sources,
+      // Memory has its own rules, and nothing in it is taken back with a session.
+      restsOn: NOTHING,
     });
   };
 
@@ -10541,10 +10569,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
             if (tellable.size === named.length)
-              return (
-                noteTold(call, worded) &&
-                noteWords(connection, call, worded, { isPrivate: index.hasUntrusted })
-              );
+              return noteWords(connection, call, worded, { isPrivate: index.hasUntrusted });
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
               delete connection.pointerSnapshot;
@@ -10555,6 +10580,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
           brief,
+          restsOn: { pieces: worded },
           volatile: true,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
           sources: asCarried(
@@ -10651,6 +10677,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           brief: message.brief,
           trust: withdraws ? "daemon" : message.trust,
           sources: withdraws ? [] : isNews ? sources : asCarried(sources),
+          restsOn: withdraws ? NOTHING : () => ({ pieces: piecesOf(sessionId, source, items) }),
           volatile: !withdraws,
           withdraws,
           isCurrent: () => {
@@ -10667,17 +10694,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               (!restores || canPeekContext(sessionId));
             if (!mayTell) return false;
             if (isCurrent()) {
-              const isNoted =
-                withdraws === true ||
-                noteTold(
-                  { voiceSessionId: sessionId, providerSessionId },
-                  piecesOf(sessionId, source, items),
-                );
               // Only now is it sure to be sent, and a limit holds for the whole call.
-              if (isNoted && isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
-              if (isNoted && !withdraws && message.trust !== "owner_memory")
-                connection.privateStartup = true;
-              return isNoted;
+              if (isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
+              if (!withdraws && message.trust !== "owner_memory") connection.privateStartup = true;
+              return true;
             }
             // What it was made from is outdated, perhaps only in part.
             queueMicrotask(() => pruneAmbient(ambient));
@@ -10756,6 +10776,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             now,
           ),
       ),
+      restsOn: NOTHING,
       volatile: true,
       trust: "daemon",
       isCurrent: () => isOwned() && ambient.clockAtMs === now,
@@ -10915,6 +10936,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         brief,
+        restsOn: NOTHING,
         volatile: true,
         trust,
         sources,
@@ -11016,7 +11038,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return false;
         const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
         if (tellable.size === found.length)
-          return noteTold(call, found) && noteWords(connection, call, found, { isPrivate });
+          return noteWords(connection, call, found, { isPrivate });
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
           queueMicrotask(() =>
@@ -11031,6 +11053,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       brief: fastPeekText(hits),
+      restsOn: { pieces: found },
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",
       sources: joinSources(
@@ -11212,6 +11235,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...call,
         brief,
         sources: given("location", ...more),
+        restsOn: NOTHING,
       });
     const locale = sessionLocale(sessionId);
     const location = localContextLocation(context);
@@ -11393,6 +11417,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ...plan.call,
           brief: failed,
           sources: from("whatsapp"),
+          restsOn: NOTHING,
           isCurrent: plan.stillHere,
         });
       }
@@ -11807,6 +11832,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             voiceSessionId: call.voiceSessionId,
             providerSessionId: call.providerSessionId,
             instruction: `${failure} ${result.recoveryProcedure}`,
+            restsOn: NOTHING,
           });
         }
         throw new Error(deniedReason);
@@ -11889,6 +11915,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               providerSessionId: call.providerSessionId,
               providerCallId: call.providerCallId,
               output: { status },
+              restsOn: NOTHING,
             });
           await (status === "answer_refused" ? tell() : delivered(status, tell));
           return;
@@ -11923,6 +11950,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             providerSessionId: call.providerSessionId,
             providerCallId: call.providerCallId,
             output: { status: "not_queued" },
+            restsOn: NOTHING,
           }),
         );
         return;
@@ -11939,6 +11967,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerSessionId: call.providerSessionId,
           providerCallId: call.providerCallId,
           output: { status: offer ? "queued" : "not_queued" },
+          restsOn: NOTHING,
         });
       await delivered(offer ? "queued" : "not_queued", tell);
       return;
@@ -11953,6 +11982,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             providerSessionId: call.providerSessionId,
             providerCallId: call.providerCallId,
             output: { status: "not_queued" },
+            restsOn: NOTHING,
           }),
         );
         return;
@@ -11987,6 +12017,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerSessionId: call.providerSessionId,
           providerCallId: call.providerCallId,
           output: { status },
+          restsOn: NOTHING,
         }),
       );
       return;
@@ -12931,6 +12962,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerSessionId: question.providerSessionId,
           turnId: question.turnId,
           summary: "Visual inspection is unavailable in external phone sessions.",
+          restsOn: NOTHING,
         });
         return;
       }
@@ -12946,6 +12978,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerSessionId: question.providerSessionId,
           turnId: question.turnId,
           summary,
+          // It was read off a screen or a camera, for this call alone.
+          restsOn: NOTHING,
           ...(failed && { failed }),
         });
       };
