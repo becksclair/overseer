@@ -3361,6 +3361,9 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
       }
       updateComposerAvailability();
       break;
+    case "TaskDisplay":
+      if (!replay && event.payload.assets.length) setChatDrawer(true);
+      break;
     case "TaskQuestion":
       setChatDrawer(true);
       if (event.taskId) {

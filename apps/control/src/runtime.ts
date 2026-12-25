@@ -25,6 +25,14 @@ import {
 } from "./whatsapp-awareness.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
+import { mediaMime } from "./display-assets.ts";
+import {
+  notShown,
+  publishAndWatch,
+  type SeenListeners,
+  type ShowFilesResult,
+} from "./show-files.ts";
+import { handFiles } from "./worker-files.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
@@ -1553,6 +1561,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   }
   let service: ReturnType<typeof createControlService>;
+  const seenListeners: SeenListeners = new Set();
   /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
   const toldEarlier = new Map<string, string[]>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
@@ -5542,7 +5551,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
-      onSeen: (sessionId, throughSequence) => jobAlerts.seen(sessionId, throughSequence),
+      onSeen: (sessionId, throughSequence) => {
+        jobAlerts.seen(sessionId, throughSequence);
+        for (const tell of seenListeners) tell(sessionId, throughSequence);
+      },
+      showFiles,
       onStandingInstructionsChanged() {
         for (const [id, connection] of openAiConnections) {
           if (
@@ -8045,6 +8058,50 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (await sendBack(task, "rest", base)) return;
     }
     completeTask(task, base);
+  }
+
+  /** Shows the owner files in the conversation, for the task they asked it in. */
+  async function showFiles(
+    asked: { sessionId: string; taskId: string },
+    names: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<ShowFilesResult> {
+    const { sessionId } = asked;
+    const current = () =>
+      !signal?.aborted && canPeekContext(sessionId) && slot.task?.taskId === asked.taskId
+        ? slot.task
+        : undefined;
+    const over = notShown("This conversation cannot show files now. Do not claim it was shown.");
+    if (!current()) return over;
+    const handed = await handFiles(names, signal, (id) =>
+      service.attachments.submitted(sessionId, id),
+    );
+    if ("refused" in handed) return notShown(handed.refused);
+    const threadId = ledger.operatorBinding(sessionId)?.opencodeSessionId;
+    if (!threadId) return over;
+    const unknown = handed.files.find(
+      ({ base64, name }) => !mediaMime(Buffer.from(base64.slice(0, 64), "base64"), name),
+    );
+    if (unknown)
+      return notShown(`"${unknown.name}" is not a picture, video or sound that the app can show.`);
+    const assets: DisplayAsset[] = [];
+    for (const { name: title, mime, base64 } of handed.files) {
+      const source = { type: "bytes" as const, title, mime, base64 };
+      assets.push(await service.attachments.importDisplayAsset({ sessionId, threadId, source }));
+    }
+    const task = current();
+    if (!task) return over;
+    const publish = () =>
+      append(task, {
+        eventId: `shown:${crypto.randomUUID()}`,
+        source: "operator",
+        ingestionPolicy: "exclude",
+        type: "TaskDisplay",
+        payload: { text: "", assets },
+      }).sequence;
+    const onScreen = await publishAndWatch(sessionId, publish, seenListeners, signal);
+    const shown = assets.map(({ title }) => title);
+    return { kind: "untrusted", source: "local-files", data: { shown, onScreen } };
   }
 
   async function publishDisplay(

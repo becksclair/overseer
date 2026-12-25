@@ -8,6 +8,7 @@ import { bindStandingTools, standingTools } from "./standing-instructions.ts";
 import { PUBLIC_WEB_TOOL_NAMES } from "./public-web-verify.ts";
 import { isCoordinates } from "./phone-places.ts";
 import { voicePlaces, resolveArea, voicePlaceChoices } from "./voice-places.ts";
+import { showInConversation, type ShowFilesResult } from "./show-files.ts";
 import {
   assistantSceneRequest,
   sceneHostTool,
@@ -703,6 +704,12 @@ export type ControlServiceOptions = {
   decide?: CommandHandler;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
+  /** Shows the owner files in this conversation, on the device they use for it. */
+  showFiles?: (
+    task: { sessionId: string; taskId: string },
+    files: readonly string[],
+    signal?: AbortSignal,
+  ) => Promise<ShowFilesResult>;
   afterCommit?: (
     command: CommandEnvelope,
     result: ReturnType<Ledger["commitCommand"]>,
@@ -7068,6 +7075,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         allowVoicePlugins &&
         !phoneCallSession &&
         initialTrustTier === "owner";
+      const showFiles = ownerToolsAllowed && !phoneCallSession ? options.showFiles : undefined;
       const sceneHost = ownerVisuals
         ? options.voiceScenes?.(sessionId, expected.connectionEpoch, "android")
         : undefined;
@@ -7241,6 +7249,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...actions.tools,
           ...(ownerWeb?.tools ?? []),
           ...(ownerVisuals ? [voicePlaces] : []),
+          ...(showFiles ? [showInConversation] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
@@ -7271,6 +7280,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
+          }
+          if (showFiles && name === showInConversation.name) {
+            const input = showInConversation.inputSchema.safeParse(args);
+            if (!input.success) return { kind: "denied", reason: z.prettifyError(input.error) };
+            if (!jobContinues()) return denied;
+            const { taskId } = expected;
+            return showFiles({ sessionId, taskId }, input.data.files, call.signal);
           }
           if (name === voicePlaces.name) {
             const input = voicePlaces.inputSchema.safeParse(args);
