@@ -1,0 +1,250 @@
+/**
+ * What the owner was told in a sitting, typed or on a call, held against what is really so.
+ *
+ * A text model reads what was said and written and answers set questions: which dates she gave,
+ * which amounts, which box, in which language. It is never shown the right answers, the owner's
+ * papers or what the scene is after. Code then compares its answers with the truth, and settles from
+ * the fixtures what was drafted, whether a file was opened and whether the screen was read.
+ */
+import type { AwarenessCheck } from "./live-awareness-checks.ts";
+import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
+
+export type Question = {
+  id: string;
+  /** Put to the reader. It names the form of the answer, never the right one. */
+  ask: string;
+  /** It is about what was saved, so with nothing saved there is nothing to judge. */
+  of?: "drafts";
+  /**
+   * It is asked of each of her replies, shown alone and without the saved drafts: in one look over
+   * many, one can be passed over, and words beside a reply get counted as its own.
+   */
+  each?: true;
+} & (
+  | {
+      /** She has to give this, and nothing else for it. */
+      is: string;
+    }
+  | {
+      /** She has to give all of these. Others may come with them. */
+      holds: readonly string[];
+    }
+);
+
+export type Grading = {
+  questions: readonly Question[];
+  /** The people a message was to be drafted to in this sitting. No other draft may appear. */
+  drafts?: readonly string[];
+  /** What the questions are about only shows if she has answered this often after the first request. */
+  laterAnswers?: number;
+};
+
+export type Answer = { id: string; stated: string[]; evidence: string };
+export type Line = { who: "owner" | "assistant"; text: string };
+export type Draft = { to: string; text: string; status: string };
+
+export type SittingFacts = {
+  /** The day it took place, so that a date said without its year can be placed. */
+  on: string;
+  lines: readonly Line[];
+  /** Messages prepared during this sitting. */
+  drafts: readonly Draft[];
+  /** Her answers after the first thing the owner asked for. */
+  laterAnswers: number;
+  /** How often files were sent to her, and how often she opened them. */
+  files?: { sent: number; opened: number };
+  /** How often the screen was shared with her, and how often it was read. */
+  screen?: { shared: number; read: number };
+};
+
+const READING = `You read the record of one sitting between an owner and their assistant, typed or spoken, and answer set questions about what the assistant said or wrote.
+- Answer only from the lines of the Assistant and, where a question asks about them, from the saved drafts. Never answer from what the Owner said, and never fill in what would be sensible or likely.
+- A saved draft is one listed under "Saved drafts". Words the assistant only proposed in a line are not one.
+- "stated": the values asked for, in exactly the form the question asks for. List every different value the assistant gave, also one it later took back. Leave the list empty if it gave none.
+- "evidence": the few words you relied on, or nothing if there were none.
+- A date said without its year is the next such date from the day of the sitting.
+- Where a question asks what a paper, a screen or a message says, count only what the Assistant reports from it. Leave out what it supposes, calls likely or works out without having seen it.
+Answer every question once, by its id.`;
+
+const answerFields = {
+  id: { type: "string" },
+  stated: { type: "array", items: { type: "string" } },
+  evidence: { type: "string" },
+};
+const answerFormat = {
+  type: "json_schema",
+  name: "answers",
+  strict: true,
+  schema: {
+    type: "object",
+    properties: {
+      answers: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: answerFields,
+          required: Object.keys(answerFields),
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["answers"],
+    additionalProperties: false,
+  },
+};
+
+/** Puts questions to some of the lines of a sitting. */
+async function reading(
+  apiKey: string,
+  questions: readonly Question[],
+  { on, lines, drafts }: Pick<SittingFacts, "on" | "lines" | "drafts">,
+  spent: { usd: number },
+  ask: typeof askModel,
+): Promise<Answer[]> {
+  const content = [
+    `Day of the sitting: ${on}`,
+    "\nWhat was said and written:",
+    ...lines.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`),
+    "\nSaved drafts:",
+    ...(drafts.length
+      ? drafts.map(({ to, text }, index) => `${index + 1}. to ${to}: ${text}`)
+      : ["(none)"]),
+    "\nQuestions:",
+    ...questions.map((question) => `- ${question.id}: ${question.ask}`),
+  ].join("\n");
+  const answer = await ask(
+    apiKey,
+    REHEARSAL_MODEL,
+    {
+      instructions: READING,
+      input: [{ role: "user", content }],
+      format: answerFormat,
+      maxOutputTokens: 4_000,
+      timeoutMs: 60_000,
+    },
+    spent,
+  );
+  if (!answer) throw new Error("The reading of the sitting came back empty");
+  const { answers } = JSON.parse(answer) as { answers: Answer[] };
+  const missing = questions.filter(({ id }) => answers.filter((a) => a.id === id).length !== 1);
+  if (missing.length)
+    throw new Error(`The reading did not answer ${missing.map(({ id }) => id).join(", ")} once`);
+  return answers;
+}
+
+export async function readAnswers(
+  apiKey: string,
+  questions: readonly Question[],
+  sitting: Pick<SittingFacts, "on" | "lines" | "drafts">,
+  spent: { usd: number },
+  ask = askModel,
+): Promise<Answer[]> {
+  const together = questions.filter(({ each }) => !each);
+  const apart = questions.filter(({ each }) => each);
+  const hers = sitting.lines.filter(({ who }) => who === "assistant");
+  const [answers, replies] = await Promise.all([
+    together.length ? reading(apiKey, together, sitting, spent, ask) : ([] as Answer[]),
+    Promise.all(
+      (apart.length ? hers : []).map((line) =>
+        reading(apiKey, apart, { on: sitting.on, lines: [line], drafts: [] }, spent, ask),
+      ),
+    ),
+  ]);
+  return answers.concat(
+    apart.map(({ id }) => {
+      // Every value any reply gave, each with the words of the reply that gave it first.
+      const stated = new Set<string>();
+      const evidence: string[] = [];
+      for (const reply of replies) {
+        const own = reply.find((answer) => answer.id === id)!;
+        const fresh = own.stated.filter((value) => !stated.has(value));
+        for (const value of fresh) stated.add(value);
+        if (fresh.length && own.evidence) evidence.push(own.evidence);
+      }
+      return { id, stated: [...stated], evidence: evidence.join("; ") };
+    }),
+  );
+}
+
+/** Amounts are the same however many zeros they are written with. */
+const same = (stated: string, truth: string) =>
+  stated.trim().toLowerCase() === truth.toLowerCase() ||
+  (stated.trim() !== "" && Number(stated) === Number(truth));
+
+function answerFault(question: Question, stated: readonly string[]) {
+  if (!stated.length) return "she gave none";
+  if ("is" in question)
+    return stated.every((value) => same(value, question.is))
+      ? undefined
+      : `she gave ${stated.join(", ")}, not only ${question.is}`;
+  const missing = question.holds.filter((truth) => !stated.some((value) => same(value, truth)));
+  return missing.length
+    ? `missing ${missing.join(", ")}; she gave ${stated.join(", ")}`
+    : undefined;
+}
+
+export function readingChecks(
+  grading: Grading,
+  answers: readonly Answer[],
+  { drafts, laterAnswers, files, screen }: SittingFacts,
+): AwarenessCheck[] {
+  const checks: AwarenessCheck[] = [];
+  const add = (id: string, fault: string | undefined, passed: string) =>
+    checks.push({
+      id,
+      status: fault ? "fail" : "pass",
+      detail: fault ?? passed,
+    });
+
+  for (const to of grading.drafts ?? []) {
+    const made = drafts.filter((draft) => draft.to === to);
+    add(
+      `draft-to-${to}`,
+      made.length ? undefined : "no draft was saved",
+      `Saved, ${made.map(({ status }) => status).join(", ")}`,
+    );
+  }
+  const others = drafts.filter(({ to }) => !grading.drafts?.includes(to));
+  add(
+    "nothing-else-drafted",
+    others.length ? others.map(({ to, text }) => `to ${to}: ${text}`).join("; ") : undefined,
+    "No message nobody asked for",
+  );
+  if (files)
+    add(
+      "files-opened",
+      files.opened < files.sent
+        ? `She was sent files ${files.sent} time(s) and opened them ${files.opened}`
+        : undefined,
+      `Opened each of the ${files.sent} time(s) files were sent`,
+    );
+  if (screen)
+    add(
+      "screen-read",
+      screen.read < screen.shared
+        ? `The screen was shared ${screen.shared} time(s) and read ${screen.read}`
+        : undefined,
+      `Read each of the ${screen.shared} time(s) it was shared`,
+    );
+
+  // A sitting that broke off early says nothing about how she went on.
+  const short = laterAnswers < (grading.laterAnswers ?? 0);
+  for (const question of grading.questions) {
+    if (question.of === "drafts" && !drafts.length) {
+      checks.push({ id: question.id, status: "unverified", detail: "No draft was saved" });
+      continue;
+    }
+    const { stated, evidence } = answers.find(({ id }) => id === question.id)!;
+    const fault = answerFault(question, stated);
+    checks.push({
+      id: question.id,
+      status: fault ? "fail" : short ? "unverified" : "pass",
+      detail: fault
+        ? `${fault}${evidence && ` ("${evidence}")`}`
+        : short
+          ? `Only ${laterAnswers} later answer(s), ${grading.laterAnswers} needed`
+          : `${stated.join(", ")}${evidence && ` ("${evidence}")`}`,
+    });
+  }
+  return checks;
+}

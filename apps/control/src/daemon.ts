@@ -908,6 +908,7 @@ async function startDaemon(
     unavailable,
     ...(brain.speed && { brainSpeed: brain.speed }),
     allowResults: (voiceSessionId) => voice?.canHoldWorkerResults(voiceSessionId) === true,
+    ownerCardNews: (voiceSessionId, generation) => voice?.ownerCardNews(voiceSessionId, generation),
     readUpload: async (voiceSessionId, id) => voice?.readUpload(voiceSessionId, id),
     notesFolder:
       process.env.OVERSEER_AMBIENT_VAULT_ROOT ?? process.env.OVERSEER_OBSIDIAN_VAULT_ROOT,
@@ -1068,6 +1069,7 @@ async function startDaemon(
         | "phoneTrustGate"
         | "outboundErrands"
         | "canHoldWorkerResults"
+        | "ownerCardNews"
         | "workerResultsChanged"
       >
     | undefined;

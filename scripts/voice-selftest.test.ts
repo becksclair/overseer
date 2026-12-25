@@ -42,6 +42,7 @@ import {
   modelBrainEffort,
   paidExtras,
   parseVoiceSelftestOptions,
+  partnerDelegationAnswer,
   partnerSessionPayload,
   partnerSilentSince,
   placeCall,
@@ -308,6 +309,37 @@ test("keeps the English partner framing and plain voice for Kate", () => {
   expect(payload.session.input[0]?.content[0]?.text).toBe(
     "Kate just picked up and said hello. Open the call in character now.",
   );
+});
+
+test("a partner is told to hand nothing on, and waits before it would say it will", () => {
+  const { session } = partnerSessionPayload({ brief: "You are drawing.", voice: "willow" });
+  expect(session.delegation).toEqual({ type: "client", acknowledgement_delay_ms: 800 });
+  expect(session.instructions).toContain("never delegate");
+});
+
+test("what a partner does hand on is answered, which calls off its acknowledgement", () => {
+  const sent: unknown[] = [];
+  let listener: ((message: { data: string }) => void) | undefined;
+  const window = {
+    __partnerEvents: {
+      addEventListener: (_type: string, added: NonNullable<typeof listener>) =>
+        void (listener = added),
+      send: (data: string) => void sent.push(JSON.parse(data)),
+    },
+  };
+  new Function("window", `return ${partnerDelegationAnswer("Nobody to hand it to.")}`)(window);
+  listener!({ data: JSON.stringify({ type: "session.output_transcript.delta", delta: "Hi" }) });
+  listener!({
+    data: JSON.stringify({ type: "session.delegation.created", delegation: { id: "item_1" } }),
+  });
+  expect(sent).toEqual([
+    {
+      type: "session.thinking.append",
+      event_id: "partner_unheard_item_1",
+      delegation_id: "item_1",
+      content: "Nobody to hand it to.",
+    },
+  ]);
 });
 
 test("defaults Spanish partner voice to Dani Valencia Vivo and English to willow", () => {
