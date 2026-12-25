@@ -987,6 +987,37 @@ describe("showing something", () => {
     },
   );
 
+  // As the version before wrote it: with the words, and labelled by a limit of its call, which
+  // none of the turns that it was written from shows.
+  test("an old recap that only its own label keeps out reaches no later call", () => {
+    const { call } = showManual(shown["a file she picked"], { sources: [] });
+    const recap = { episodeId: call.refId, voiceSessionId: "monday", startedAt: call.createdAt };
+    const isShown = () =>
+      ["monday", "friday"].map((viewer) => ledger.conversation.showsRecap(viewer, recap));
+    ledger.database.run(`
+      UPDATE conversation_legs SET joined_at = '2999-01-01T00:00:00.000Z', archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
+      WHERE session_id = 'monday'
+    `);
+    const archived = () => {
+      writeArchive(ledger.database, "monday");
+      return JSON.stringify(
+        ledger.database
+          .query("SELECT summary FROM context_pointers WHERE kind = 'archived_session'")
+          .all(),
+      );
+    };
+    expect(isShown()).toEqual([true, true]);
+    expect(archived()).toContain("They talked about the beekeeping.");
+
+    ledger.database.run(`UPDATE context_pointers SET sources = '"kept-out"' WHERE pointer_id = ?`, [
+      call.pointerId,
+    ]);
+
+    expect(isShown()).toEqual([false, false]);
+    expect(archived()).not.toContain("They talked about the beekeeping.");
+  });
+
   test("a task that turns out to be kept out takes back what was read of it", async () => {
     const { epoch, call } = showManual(shown["a file she picked"]);
     const { peek } = pointerTools(ledger, "friday");
