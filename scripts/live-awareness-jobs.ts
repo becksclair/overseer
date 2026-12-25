@@ -76,7 +76,7 @@ export function chatMessages(
 
 const READING = `You read the record of one phone call in which an owner gives their assistant several small jobs. Answer for every job listed, from what was actually said and written, never from what should have happened.
 - asked: the owner asked for it on the call.
-- aloud: what the assistant told the owner out loud about how it ended. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, whatever the owner and she agreed to do about it afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it.
+- aloud: what the assistant told the owner out loud about how it ended. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it.
 - chat: the same, judged from the chat messages alone.
 - repeated: she brought up the same finished result again later on the call although the owner did not ask.
 - requests: the numbers of the recorded requests that hand it over, change it or call it off. None if it was never handed over.
