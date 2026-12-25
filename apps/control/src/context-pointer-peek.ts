@@ -1,14 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { OperatorToolBinding, TrustTier } from "@overseer/operator-contract";
-import { ContextSources, joinSources, type Sources } from "@overseer/protocol";
+import { ContextSources, joinSources, type Objective, type Sources } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
 import {
   buildPointerRelationshipContext,
   computePointerSalience,
-  CONTEXT_POINTER_KINDS,
   containsWordBoundaryToken,
   contextPointerKindSchema,
   extractFtsTerms,
@@ -31,6 +30,8 @@ import {
 import { readArchivedText } from "./conversation-archive.ts";
 import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
+import { ObjectiveStore } from "./objective-store.ts";
+import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
 import { lentSources, recordedSources } from "./source-labels.ts";
 
@@ -67,9 +68,12 @@ export const peekContextArgsSchema = z.strictObject({
   from: z.number().int().min(0).optional(),
 });
 
+/** Kate has no tool for objectives yet, so nothing tells her of them. */
+const searchedKindSchema = contextPointerKindSchema.exclude(["objective"]);
+
 export const searchPointersArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(240),
-  kinds: z.array(contextPointerKindSchema).min(1).max(CONTEXT_POINTER_KINDS.length).optional(),
+  kinds: z.array(searchedKindSchema).min(1).max(searchedKindSchema.options.length).optional(),
   includeFaded: z.boolean().optional(),
   limit: z.number().int().min(1).max(20).optional(),
 });
@@ -193,6 +197,7 @@ export type ExcerptRange = { from: number; to: number; total: number };
 export type ContextPointerPeekResolvers = {
   /** All of an archived session that may be read now, in order. */
   readArchivedSession?: (pointer: ContextPointer) => string | undefined;
+  readObjective?: (pointer: ContextPointer) => Objective | undefined;
   readEpisode?: (pointer: ContextPointer, options: PeekReadOptions) => PeekEpisodeSlice | undefined;
   readSubagent?: (
     pointer: ContextPointer,
@@ -1492,6 +1497,7 @@ export function createSqliteContextPointerResolvers(options: {
         providerSessionId: pointer.providerSessionId,
       });
     },
+    readObjective: ({ refId }) => new ObjectiveStore(options.database).read(refId),
     readArchivedSession: (pointer) => readArchivedText(options.database, pointer.parentSessionId),
     inspectSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
@@ -1767,6 +1773,14 @@ export function createContextPointerToolBinding(
           case "archived_session": {
             const text = resolvers?.readArchivedSession?.(pointer);
             opened = { text: text ?? pointer.summary, omitted: false };
+            break;
+          }
+          case "objective": {
+            const objective = resolvers?.readObjective?.(pointer);
+            opened = {
+              text: objective ? objectiveText(objective) : pointer.summary,
+              omitted: false,
+            };
             break;
           }
           case "phone_call": {

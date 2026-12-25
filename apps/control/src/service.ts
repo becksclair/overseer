@@ -111,8 +111,14 @@ import {
   LEARNING_ROUTINE_TITLE,
   learningRoutineAction,
 } from "./learning-routine.ts";
-import { routineRunSummary, type RoutineExecutor, type RoutineTandems } from "./routine-runs.ts";
-import type { RoutineOwner } from "./routine-transcripts.ts";
+import { ObjectiveWakes, type ObjectiveRunner } from "./objective-wakes.ts";
+import {
+  OBJECTIVE_EXECUTOR,
+  routineRunSummary,
+  type RoutineExecutor,
+  type RoutineTandems,
+} from "./routine-runs.ts";
+import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import { createDeviceActions, deviceTools, type CallMotion } from "./device-tools.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
@@ -329,6 +335,7 @@ import {
 import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
+import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -568,6 +575,8 @@ export type ControlServiceOptions = {
   routineTandems?: RoutineTandems;
   /** This process, as its executors know it; recorded with each routine start it reserves. */
   routineOwner?: RoutineOwner;
+  /** Thinks when an objective wakes. Without one, nothing wakes them. */
+  objectiveRunner?: ObjectiveRunner;
   authenticate?: AuthPredicate;
   /** Look up the installed client at request time. It can be installed after the Mac app starts. */
   resolveWindowCapture?: () => CaptureWindow | undefined;
@@ -1706,9 +1715,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
-  const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
-    ...(options.routineOwner && { owner: options.routineOwner }),
-    onReconcile: (now) => ledger.routineTranscripts.prune(now),
+  const routineOwner =
+    options.routineOwner ?? (options.objectiveRunner ? currentOwner() : undefined);
+  const objectiveWakes =
+    options.objectiveRunner &&
+    new ObjectiveWakes(ledger.database, ledger.objectives, options.objectiveRunner, {
+      owner: routineOwner!,
+      onArmed: () => reminders.changed(),
+      onError: options.onError,
+    });
+  const routineExecutors = {
+    ...options.routineExecutors,
+    ...(objectiveWakes && { [OBJECTIVE_EXECUTOR]: objectiveWakes.executor }),
+  };
+  const routines = ledger.reminders.routineRunner(routineExecutors, {
+    ...(routineOwner && { owner: routineOwner }),
+    onReconcile: (now) => {
+      objectiveWakes?.catchUp();
+      ledger.routineTranscripts.prune(now);
+    },
+    onSettled: () => reminders.changed(),
     onError: options.onError,
   });
   const reminders = new ReminderClock(ledger.reminders, {
@@ -2418,6 +2444,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           readBody: readBoundedRequestBody,
         });
       }
+      const objectiveRoute = matchObjectiveRoute(url.pathname);
+      if (objectiveRoute)
+        return await handleObjectiveRoute({
+          request,
+          match: objectiveRoute,
+          store: ledger.objectives,
+          readBody: readBoundedRequestBody,
+        });
       const assetMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/assets\/([a-zA-Z0-9-]+)$/);
       if (assetMatch && request.method === "GET") {
         try {
@@ -6541,6 +6575,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const server = options.listener ? options.listener.reload(handlers) : Bun.serve(handlers);
   // Runs that may have reached an executor are settled from receipts before the clock arms.
   routines.recover();
+  objectiveWakes?.start();
   reminders.start();
 
   const isEligibleOwnerChatSession = (sessionId: string): boolean =>
@@ -8468,6 +8503,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.close();
       notifyDecisionWaiters();
       reminders.stop();
+      objectiveWakes?.stop();
       await routines.stop();
       options.t3Watcher?.stop();
       for (const data of clients.values()) {

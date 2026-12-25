@@ -1,0 +1,835 @@
+import type { Database } from "bun:sqlite";
+import {
+  areNamed,
+  isObjectiveOpen,
+  needsOwnerWords,
+  objectiveCorrectSchema,
+  objectiveCreateSchema,
+  objectiveEndSchema,
+  objectiveMergeSchema,
+  objectiveSchema,
+  objectiveUpdateSchema,
+  voiceTurnLeg,
+  type Objective,
+  type ObjectiveAffected,
+  type ObjectiveCheck,
+  type ObjectiveCorrect,
+  type ObjectiveCreate,
+  type ObjectiveEnd,
+  type ObjectiveEvery,
+  type ObjectiveInterval,
+  type ObjectiveMerge,
+  type ObjectiveOrigin,
+  type ObjectiveRefusal,
+  type ObjectiveResult,
+  type ObjectiveState,
+  type ObjectiveSummary,
+  type ObjectiveUpdate,
+  type TurnRef,
+} from "@overseer/protocol";
+import { z } from "zod";
+import {
+  clipAtWordBoundary,
+  CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS,
+  CONTEXT_POINTER_MAX_OPEN_LOOPS,
+  CONTEXT_POINTER_MAX_SUMMARY_CHARS,
+  CONTEXT_POINTER_MAX_TITLE_CHARS,
+  ContextPointerStore,
+  type ContextPointerState,
+} from "./context-pointers.ts";
+import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
+import {
+  EVENT_TASK,
+  isSharedEvent,
+  KEEPS_TASK_OUT_OF_RECAPS,
+  MainConversation,
+  tableExists,
+} from "./main-conversation.ts";
+import { upcomingSlots } from "./reminders.ts";
+import {
+  absorb,
+  addedTo,
+  affectedBy,
+  applyLimitOps,
+  applyStepOps,
+  askToGoOn,
+  authorTurns,
+  failedText,
+  InvalidObjectiveChange,
+  isHeld,
+  learned,
+  newEvidence,
+  objectiveSources,
+  objectiveTurns,
+  RESULT_CORRECTED,
+  seenByOthers,
+  stamper,
+  summarize,
+  withoutTurns,
+  type ObjectiveAuthor,
+} from "./objective-changes.ts";
+
+/**
+ * Schema 86. The objective itself is one document, so that its revision covers all of it. What the
+ * database has to find or guarantee has a column.
+ */
+export function migrateObjectives(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS objectives (
+      -- Also the ID of its own session, which is a leg of the main conversation.
+      objective_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'done', 'stopped')),
+      next_wake_at TEXT,
+      updated_at TEXT NOT NULL,
+      body TEXT NOT NULL CHECK (json_valid(body)),
+      -- An open one always goes on at some time, or says what it waits for.
+      CHECK (state <> 'active' OR next_wake_at IS NOT NULL),
+      CHECK (state <> 'waiting' OR COALESCE(json_extract(body, '$.waitingFor.text'), '') <> ''),
+      CHECK (state NOT IN ('done', 'stopped') OR next_wake_at IS NULL)
+    ) STRICT;
+    -- The sessions that something in an objective came from. The body names the turns.
+    CREATE TABLE IF NOT EXISTS objective_sources (
+      session_id TEXT NOT NULL,
+      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE,
+      PRIMARY KEY (session_id, objective_id)
+    ) STRICT, WITHOUT ROWID;
+  `);
+}
+
+const POINTER_STATES: Record<ObjectiveState, ContextPointerState> = {
+  active: "active",
+  waiting: "waiting",
+  done: "completed",
+  stopped: "cancelled",
+};
+
+/**
+ * Whether the other legs may still read a turn. An objective also works in its own leg without one,
+ * so there everything counts that was not kept out.
+ */
+function isReadable(database: Database, { sessionId, id }: TurnRef): boolean {
+  const keepsOut = (hidden: string) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden);
+  return (
+    database
+      .query(`
+        SELECT 1 FROM conversation_legs leg WHERE leg.session_id = ?1 AND leg.withheld = 0 AND (
+          EXISTS (
+            SELECT 1 FROM session_events e WHERE e.event_id = ?2 AND e.session_id = ?1
+              AND ${isSharedEvent("e", "leg", keepsOut)}
+          ) OR EXISTS (
+            SELECT 1 FROM session_events e INDEXED BY session_events_task_projection
+            WHERE e.session_id = ?1 AND e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2
+              AND ${isSharedEvent("e", "leg", keepsOut)}
+          ) OR leg.kind = 'objective' AND NOT EXISTS (
+            SELECT 1 FROM session_events e WHERE e.event_id = ?2 AND e.session_id = ?1
+          ) AND NOT EXISTS (
+            SELECT 1 FROM session_events e INDEXED BY session_events_kept_out
+            WHERE e.session_id = ?1 AND ${keepsOut("e")} AND ${EVENT_TASK("e")} = ?2))
+      `)
+      .get(sessionId, id) !== null
+  );
+}
+
+/**
+ * What the owner said or typed in a turn, and nothing that was written about it, such as the title
+ * that the voice model gave a task. Undefined if it is not theirs or cannot be read.
+ */
+function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefined {
+  if (!isReadable(database, turn)) return undefined;
+  const words = database
+    .query<{ eventId: string; at: string; text: string }, [string, string]>(`
+      SELECT * FROM (
+        SELECT e.event_id AS eventId, e.created_at AS at, json_extract(e.envelope_json,
+          IIF(e.event_type = 'UserTurnFinal', '$.payload.text', '$.payload.submission.text')
+        ) AS text
+        FROM session_events e WHERE e.session_id = ?1 AND (
+          (e.event_id = ?2 AND e.event_type = 'UserTurnFinal')
+          OR (e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2))
+      ) WHERE text IS NOT NULL LIMIT 1
+    `)
+    .get(turn.sessionId, turn.id);
+  return words
+    ? { text: words.text, at: words.at, isSpoken: voiceTurnLeg(words.eventId) !== undefined }
+    : undefined;
+}
+
+/** Stops a transaction. What was written in it goes. */
+class Refused extends Error {
+  constructor(readonly refusal: ObjectiveRefusal) {
+    super(refusal.reason);
+  }
+}
+
+type Row = { body: string };
+type Next = z.output<typeof objectiveCreateSchema>["next"];
+type Changes = Omit<z.output<typeof objectiveUpdateSchema>, "expectedRevision">;
+
+function readObjective(database: Database, id: string): Objective | undefined {
+  const row = database
+    .query<Row, [string]>("SELECT body FROM objectives WHERE objective_id = ?")
+    .get(id);
+  return row ? objectiveSchema.parse(JSON.parse(row.body)) : undefined;
+}
+
+export class ObjectiveStore {
+  readonly #database: Database;
+  readonly #now: () => Date;
+
+  constructor(database: Database, { now = () => new Date() }: { now?: () => Date } = {}) {
+    this.#database = database;
+    this.#now = now;
+  }
+
+  /** Not there while the move to the main conversation could not be made. */
+  get isAvailable(): boolean {
+    return tableExists(this.#database, "objectives");
+  }
+
+  read(id: string): Objective | undefined {
+    return readObjective(this.#database, id);
+  }
+
+  /** Unless it is about to be deleted. */
+  readable(id: string): Objective | undefined {
+    return isReadable(this.#database, { sessionId: id, id }) ? this.read(id) : undefined;
+  }
+
+  /** Those that go on soonest come first, then those that wait, then the finished ones. */
+  list(which: { isOpen?: boolean } = {}): ObjectiveSummary[] {
+    return this.#all(which).map(summarize);
+  }
+
+  #all({ isOpen }: { isOpen?: boolean }): Objective[] {
+    return this.#database
+      .query<Row, [number | null]>(`
+        SELECT body FROM objectives
+        WHERE ?1 IS NULL OR (state IN ('active', 'waiting')) = ?1
+        ORDER BY state IN ('done', 'stopped'), next_wake_at IS NULL, next_wake_at,
+          updated_at DESC, objective_id
+      `)
+      .all(isOpen === undefined ? null : Number(isOpen))
+      .map(({ body }) => objectiveSchema.parse(JSON.parse(body)));
+  }
+
+  /** The words that started it, as the conversation still has them. */
+  origin({ origin }: Objective): ObjectiveOrigin | null {
+    return (origin && ownerWords(this.#database, origin)) ?? null;
+  }
+
+  /** The owner's turn that asks for it becomes its origin. */
+  create(input: ObjectiveCreate, author: ObjectiveAuthor): ObjectiveResult {
+    return this.#change(author, (now) => {
+      const { title, goal, seenOpen, until, ...changes } = objectiveCreateSchema.parse(input);
+      if (!author.turn || !ownerWords(this.#database, author.turn))
+        throw new Refused({
+          ok: false,
+          reason: "needs_owner",
+          message: "An objective starts from something the owner said",
+        });
+      const open = this.#all({ isOpen: true }).map((known) => summarize(shownTo(author, known)));
+      if (open.some(({ id }) => !seenOpen.includes(id)))
+        throw new Refused({ ok: false, reason: "unseen", open });
+
+      const id = crypto.randomUUID();
+      this.#createLeg(id, now);
+      const blank: Objective = {
+        id,
+        revision: 0,
+        state: "active",
+        title,
+        goal,
+        plan: stamper(author, now)(),
+        limits: [],
+        origin: author.turn,
+        steps: [],
+        evidence: [],
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: author.by,
+      };
+      return { objective: this.#save(this.#apply(blank, { until, ...changes }, author, now)) };
+    });
+  }
+
+  update(id: string, input: ObjectiveUpdate, author: ObjectiveAuthor): ObjectiveResult {
+    return this.#change(author, (now) => {
+      const { expectedRevision, ...changes } = objectiveUpdateSchema.parse(input);
+      const current = this.#current(author, id, expectedRevision);
+      return { objective: this.#save(this.#apply(current, changes, author, now)) };
+    });
+  }
+
+  /**
+   * Replaces a fact that turned out wrong and returns what was built on it. A finished objective can
+   * be corrected too. The wrong fact stays cited until each step was looked at again.
+   */
+  correct(
+    id: string,
+    input: ObjectiveCorrect,
+    author: ObjectiveAuthor,
+  ): ObjectiveResult<{ evidenceId: string; affected: ObjectiveAffected }> {
+    return this.#change(author, (now) => {
+      const { expectedRevision, evidenceId, evidence } = objectiveCorrectSchema.parse(input);
+      const current = this.#current(author, id, expectedRevision, { evenEnded: true });
+      const index = current.evidence.findIndex(({ id: known }) => known === evidenceId);
+      const wrong = current.evidence[index];
+      if (!wrong) throw new InvalidObjectiveChange(`There is no evidence ${evidenceId}`);
+      if (wrong.correctedBy)
+        throw new InvalidObjectiveChange(`It was corrected already, by ${wrong.correctedBy}`);
+
+      const right = addedTo(wrong, newEvidence(evidence, stamper(author, now)));
+      const objective = this.#save({
+        ...current,
+        evidence: [...current.evidence.with(index, { ...wrong, correctedBy: right.id }), right],
+        updatedAt: now,
+        updatedBy: author.by,
+      });
+      const affected = affectedBy(shownTo(author, objective), evidenceId);
+      return { objective, evidenceId: right.id, affected };
+    });
+  }
+
+  /** Moves the work of one objective into another. The first one ends and names the other. */
+  merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
+    return this.#change(author, (now) => {
+      const { from, into } = objectiveMergeSchema.parse(input);
+      if (from.id === into.id)
+        throw new InvalidObjectiveChange("An objective cannot be merged into itself");
+      const source = this.#current(author, from.id, from.expectedRevision);
+      const target = this.#current(author, into.id, into.expectedRevision);
+      // Nobody else may see what an unconfirmed one says, and it would come along.
+      if (source.isUnconfirmed || target.isUnconfirmed)
+        throw new InvalidObjectiveChange("The owner has to say first whether each one goes on");
+      if (isHeld(source) || isHeld(target)) this.#needsOwner(author);
+      if (source.every && target.every && !Bun.deepEquals(source.every, target.every))
+        throw new InvalidObjectiveChange(
+          "The owner asked for both to be checked, each at its own interval",
+        );
+      const by = { updatedAt: now, updatedBy: author.by };
+      const merged = { ...absorb(target, source), ...by };
+      const objective = this.#save(
+        merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
+      );
+      this.#save({ ...ended(source, "stopped", author, now), mergedInto: target.id });
+      return { objective };
+    });
+  }
+
+  /**
+   * Kate may do it too. Nothing wakes it until the owner lets it go on, which is an update with a
+   * `next`. It still says what it waited for.
+   */
+  pause(
+    id: string,
+    { expectedRevision }: { expectedRevision: number },
+    author: ObjectiveAuthor,
+  ): ObjectiveResult {
+    return this.#change(author, (now) => {
+      const { nextWakeAt: _, ...current } = this.#current(author, id, expectedRevision);
+      const objective = this.#save({
+        ...current,
+        state: "waiting",
+        waitingFor: current.waitingFor ?? askToGoOn("It was active when it was paused", now),
+        isPaused: true,
+        updatedAt: now,
+        updatedBy: author.by,
+      });
+      return { objective };
+    });
+  }
+
+  end(id: string, input: ObjectiveEnd, author: ObjectiveAuthor): ObjectiveResult {
+    return this.#change(author, (now) => {
+      const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
+      const current = this.#current(author, id, expectedRevision);
+      return {
+        objective: this.#save({
+          ...ended(current, state, author, now),
+          result: learned(result, stamper(author, now, current.evidence)),
+        }),
+      };
+    });
+  }
+
+  /**
+   * Records what became of a look, once for each run, and when the next one is. Whatever was decided
+   * meanwhile about how it goes on stands, and one that ended keeps what it ended with. A failed look
+   * is tried again, and says nothing about what it looked for. One that was cut off after the end has
+   * nothing to say.
+   */
+  recordCheck(id: string, check: CheckRecord): void {
+    inOneTransaction(this.#database, () => {
+      const current = this.read(id);
+      if (!current || current.lastCheck?.runId === check.runId) return;
+      if (check.isInterrupted && !isObjectiveOpen(current)) return;
+      const now = this.#now().toISOString();
+      const { runId, outcome } = check;
+      const isRemoved =
+        check.isRemoved ||
+        authorTurns(check.author).some((turn) => !isReadable(this.#database, turn));
+      const isDiscarded = !isObjectiveOpen(current) && !check.hasEndedIt;
+      const text = isDiscarded ? DISCARDED : isRemoved ? "" : check.text;
+      const evidence = isDiscarded ? [] : check.evidence;
+      const author = isDiscarded || isRemoved ? DAEMON : check.author;
+      const known = new Set(current.evidence.map((fact) => fact.id));
+      const saw = learned(
+        { text, evidence: evidence?.filter((cited) => known.has(cited)) },
+        stamper(author, check.at, current.evidence),
+      );
+      const { failedChecks = 0, ...rest } = current;
+      const checked: Objective = {
+        ...rest,
+        lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
+        ...(outcome === "failed" && { failedChecks: failedChecks + 1 }),
+        updatedAt: now,
+        updatedBy: "overseer",
+      };
+      if (isLastCheck(checked, check)) return this.#save(afterLastCheck(checked, now));
+      if (!isDue(checked, check.dueAt)) return this.#save(checked);
+      // The clock can have been set back since the claim. That does not bring back what was due.
+      const from = now > check.claimedAt ? now : check.claimedAt;
+      return this.#save(this.#wakes(afterCheck(checked, check, from), from));
+    });
+  }
+
+  /** One transaction. A refusal is an answer, and leaves everything as it was. */
+  #change<T extends { objective: Objective }>(
+    author: ObjectiveAuthor,
+    work: (now: string) => T,
+  ): ({ ok: true } & T) | ObjectiveRefusal {
+    try {
+      return inOneTransaction(this.#database, () => {
+        if (authorTurns(author).some((turn) => !isReadable(this.#database, turn)))
+          throw new Refused({ ok: false, reason: "source_unavailable" });
+        const made = work(this.#now().toISOString());
+        return { ok: true as const, ...made, objective: shownTo(author, made.objective) };
+      });
+    } catch (error) {
+      if (error instanceof Refused) return error.refusal;
+      if (error instanceof InvalidObjectiveChange)
+        return { ok: false, reason: "invalid", message: error.message };
+      if (error instanceof z.ZodError)
+        return {
+          ok: false,
+          reason: "invalid",
+          message: [...new Set(error.issues.map(({ message }) => message))].join(". "),
+        };
+      throw error;
+    }
+  }
+
+  #current(
+    author: ObjectiveAuthor,
+    id: string,
+    expectedRevision: number,
+    { evenEnded = false } = {},
+  ): Objective {
+    const objective = this.read(id);
+    if (!objective) throw new Refused({ ok: false, reason: "not_found" });
+    const current = shownTo(author, objective);
+    if (objective.revision !== expectedRevision)
+      throw new Refused({ ok: false, reason: "conflict", current });
+    if (!evenEnded && !isObjectiveOpen(objective))
+      throw new Refused({ ok: false, reason: "ended", current });
+    return objective;
+  }
+
+  /** Whether the owner asks for this, in the app or in the turn that is answered. */
+  #isOwner({ by, turn }: ObjectiveAuthor): boolean {
+    return by === "user" || (!!turn && ownerWords(this.#database, turn) !== undefined);
+  }
+
+  #needsOwner(
+    author: ObjectiveAuthor,
+    message = "It waits for the owner to say whether it should go on",
+  ): void {
+    if (!this.#isOwner(author)) throw new Refused({ ok: false, reason: "needs_owner", message });
+  }
+
+  #apply(current: Objective, changes: Changes, author: ObjectiveAuthor, now: string): Objective {
+    const { title, goal, until, every, next, limits, steps, evidence, latest } = changes;
+    if (limits?.length) this.#needsOwner(author, "Only the owner sets or lifts a limit");
+    // A question or a reason to wait can join an interval, which goes on.
+    const movesWake = next && (next.kind === "wake" || next.at);
+    if (every !== undefined || (movesWake && current.every))
+      this.#needsOwner(author, "Only the owner sets how often it is checked");
+    const isPlanned = title !== undefined || goal !== undefined || until !== undefined;
+    if (isPlanned)
+      this.#needsOwner(
+        author,
+        "Only the owner changes the title, the goal and the end date. Propose it as a question that waits for them",
+      );
+
+    const { until: oldUntil, every: oldEvery, ...rest } = current;
+    const firstCheck = (next?.kind === "wake" && next.at) || now;
+    const interval =
+      every === null ? undefined : every ? intervalOf(every, firstCheck, now) : oldEvery;
+    const deadline = until === null ? undefined : (until ?? oldUntil);
+    if (until && until <= now) throw new InvalidObjectiveChange("The date in until has passed");
+    const facts = (evidence ?? []).map((fact) => newEvidence(fact, stamper(author, now)));
+    const known = [...current.evidence, ...facts];
+    const stamp = stamper(author, now, known);
+    const changed: Objective = {
+      ...rest,
+      ...(title !== undefined && { title }),
+      ...(goal !== undefined && { goal }),
+      ...(deadline && { until: deadline }),
+      ...(isPlanned && { plan: addedTo(current.plan, stamp()) }),
+      ...(interval && { every: interval }),
+      limits: applyLimitOps(current.limits, limits ?? [], stamp),
+      evidence: known,
+      steps: applyStepOps(current.steps, steps ?? [], stamp),
+      ...(latest && { latest: addedTo(current.latest, learned(latest, stamp)) }),
+      updatedAt: now,
+      updatedBy: author.by,
+    };
+    if (next) return this.#wakes(this.#goOn(changed, next, author, now), now);
+    if (isHeld(changed) || (!every && until === undefined)) return changed;
+    if (every) changed.nextWakeAt = nextCheck(interval!, now);
+    const due = dueBy(changed, now);
+    // The wake that it had may be the one that it runs for now, and then it still counts.
+    return due.nextWakeAt === current.nextWakeAt ? due : this.#wakes(due, now);
+  }
+
+  /** For a wake that was just decided on. A time that a run was started for never starts another. */
+  #wakes(objective: Objective, now: string): Objective {
+    const alarm = alarms.get(this.#database);
+    const isSpent = (at: string | undefined) => !!at && !!alarm?.isSpent(objective.id, at);
+    let { nextWakeAt } = objective;
+    while (nextWakeAt && isSpent(nextWakeAt)) nextWakeAt = afterSpent(objective.every, nextWakeAt);
+    const moved = { ...objective, ...(nextWakeAt && { nextWakeAt }) };
+    const due = dueBy(moved, now);
+    return isSpent(due.nextWakeAt) ? moved : due;
+  }
+
+  #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
+    const { waitingFor, isPaused: _, isUnconfirmed: __, nextWakeAt: ___, ...rest } = current;
+    if (next.at && next.at <= now)
+      throw new InvalidObjectiveChange("The next wake is in the past. Leave the time out for now");
+    if (isHeld(current)) {
+      this.#needsOwner(author);
+      rest.origin ??= author.turn ?? null;
+    }
+    const wakeAt = next.at ?? (rest.every && nextCheck(rest.every, now));
+    const wake = wakeAt && { nextWakeAt: wakeAt };
+    if (next.kind === "wake") {
+      // The app only says to go on, which does not answer a question.
+      if (needsOwnerWords(current) && author.by === "user" && !author.turn) {
+        if (!isHeld(current))
+          throw new Refused({
+            ok: false,
+            reason: "needs_owner",
+            message: "It waits for an answer, which belongs in the chat",
+          });
+        return { ...rest, ...wake, state: "waiting", waitingFor };
+      }
+      return { ...rest, state: "active", nextWakeAt: next.at ?? now };
+    }
+    return {
+      ...rest,
+      state: "waiting",
+      waitingFor: {
+        ...addedTo(waitingFor, learned(next, stamper(author, now, current.evidence))),
+        kind: next.for,
+      },
+      ...wake,
+    };
+  }
+
+  #createLeg(id: string, now: string): void {
+    this.#database
+      .query(`
+        INSERT INTO sessions (
+          session_id, provider, history_generation, connection_epoch, created_at, updated_at
+        ) SELECT ?1, 'openai', history_generation, 1, ?2, ?2 FROM authority_state
+      `)
+      .run(id, now);
+    new MainConversation(this.#database).join(id, "objective", now);
+  }
+
+  #save(objective: Objective): Objective {
+    return saveObjective(this.#database, objective);
+  }
+}
+
+/** Kate reads what others read, also when she answers the owner. */
+const shownTo = ({ by }: ObjectiveAuthor, objective: Objective): Objective =>
+  by === "user" ? objective : seenByOthers(objective);
+
+/** For the daemon's own words, which draw on nothing. */
+const DAEMON: ObjectiveAuthor = { by: "overseer" };
+
+/** What a run hands back, in the words of whoever made it. */
+export type CheckRecord = {
+  runId: string;
+  /** The wake that it was for. */
+  dueAt: string;
+  claimedAt: string;
+  /** The time of the look. It can be saved much later. */
+  at: string;
+  outcome: ObjectiveCheck["outcome"];
+  /** What it saw, or why it failed. */
+  text: string;
+  evidence?: string[];
+  author: ObjectiveAuthor;
+  /** It was cut off rather than tried, so the first time it is made up for at once. */
+  isInterrupted?: boolean;
+  /** How this run decided that it goes on, each time. */
+  chosen?: readonly Going[];
+  /** It ended the objective itself. */
+  hasEndedIt?: boolean;
+  /** Something it had read was forgotten before it was saved. */
+  isRemoved?: boolean;
+};
+
+/** When it goes on and what it waits for. Either can be left out. */
+export type Going = Pick<Objective, "nextWakeAt" | "waitingFor">;
+export const goingOf = ({ nextWakeAt, waitingFor }: Objective): Going => ({
+  nextWakeAt,
+  waitingFor,
+});
+
+const DISCARDED = "The objective ended before this check did, so the check was discarded";
+
+/** Whether the wake that a run was claimed for still stands. Any later decision has another time. */
+export const isDue = (objective: Objective, dueAt: string): boolean =>
+  isObjectiveOpen(objective) && !isHeld(objective) && objective.nextWakeAt === dueAt;
+
+const FIRST_RETRY_MS = 15 * 60_000;
+const LAST_RETRY_MS = 24 * 60 * 60_000;
+
+/**
+ * Whether the look on its end date has taken place. After that the work has no point, so neither an
+ * interval nor what this run chose goes on. What someone else decided meanwhile stands.
+ */
+const isLastCheck = (
+  objective: Objective,
+  { dueAt, claimedAt, outcome, chosen = [] }: CheckRecord,
+): boolean =>
+  outcome === "completed" &&
+  isObjectiveOpen(objective) &&
+  !isHeld(objective) &&
+  !!objective.until &&
+  objective.until <= claimedAt &&
+  (objective.nextWakeAt === dueAt ||
+    chosen.some((going) => Bun.deepEquals(going, goingOf(objective))));
+
+function afterLastCheck(objective: Objective, now: string): Objective {
+  const { nextWakeAt: _, ...checked } = objective;
+  if (needsOwnerWords(checked)) return checked;
+  const waitingFor = askToGoOn("Its date has passed, and the last check did not end it", now);
+  return { ...checked, state: "waiting", waitingFor };
+}
+
+function afterCheck(
+  objective: Objective,
+  { claimedAt, outcome, isInterrupted }: CheckRecord,
+  now: string,
+): Objective {
+  const { nextWakeAt: _, ...checked } = objective;
+  const { every, failedChecks = 0 } = checked;
+  const inMs = (delay: number) => new Date(Date.parse(now) + delay).toISOString();
+  const nextWakeAt =
+    isInterrupted && failedChecks === 1
+      ? inMs(0)
+      : every
+        ? // One that came due during this run is made up for by the next, together with any after it.
+          nextCheck(every, claimedAt)
+        : outcome === "failed"
+          ? inMs(Math.min(FIRST_RETRY_MS * 2 ** (failedChecks - 1), LAST_RETRY_MS))
+          : undefined;
+  if (nextWakeAt) return { ...checked, nextWakeAt };
+  if (checked.state === "waiting") return checked;
+  const waitingFor = askToGoOn("The last check ended without saying what happens next", now);
+  return { ...checked, state: "waiting", waitingFor };
+}
+
+function intervalOf(every: ObjectiveEvery, firstCheck: string, now: string): ObjectiveInterval {
+  if ("minutes" in every) return { ...every, from: firstCheck };
+  try {
+    upcomingSlots(every.cron, every.timezone, Date.parse(now), 1);
+  } catch (error) {
+    throw new InvalidObjectiveChange((error as Error).message);
+  }
+  return every;
+}
+
+/** The first look strictly after an instant. Undefined for dates that never come again. */
+function nextCheck(every: ObjectiveInterval, after: string): string | undefined {
+  const at = Date.parse(after);
+  if ("cron" in every) {
+    try {
+      return upcomingSlots(every.cron, every.timezone, at, 1)[0];
+    } catch {
+      return undefined;
+    }
+  }
+  const from = Date.parse(every.from);
+  const step = every.minutes * 60_000;
+  return new Date(from + Math.max(Math.floor((at - from) / step) + 1, 0) * step).toISOString();
+}
+
+/** The next look instead of one that has begun, or for any other time the first moment after it. */
+function afterSpent(every: ObjectiveInterval | undefined, at: string): string {
+  const moved = (ms: number) => new Date(Date.parse(at) + ms).toISOString();
+  const next = every && nextCheck(every, moved(-1)) === at && nextCheck(every, at);
+  return next || moved(1);
+}
+
+/** What wakes the objectives. Without one, nothing does. */
+export type ObjectiveAlarm = {
+  /** Whether a run was started for a wake at this time. */
+  isSpent(id: string, at: string): boolean;
+  /** Takes over the next wake. Belongs to the transaction that changes the objective. */
+  follow(objective: Objective): void;
+  /**
+   * Called after the transaction that changed an objective, or that took something out of it. The
+   * transaction can have failed, so this reads what is there now.
+   */
+  changed(id: string, isForgotten: boolean): void;
+};
+const alarms = new WeakMap<Database, ObjectiveAlarm>();
+
+export function setObjectiveAlarm(database: Database, alarm: ObjectiveAlarm): () => void {
+  alarms.set(database, alarm);
+  return () => void alarms.delete(database);
+}
+
+/** A transaction never spans a turn of the event loop, so it is over by then. */
+const announce = (database: Database, id: string, isForgotten = false): void =>
+  queueMicrotask(() => alarms.get(database)?.changed(id, isForgotten));
+
+function ended(
+  current: Objective,
+  state: "done" | "stopped",
+  { by }: ObjectiveAuthor,
+  now: string,
+): Objective {
+  const { nextWakeAt: _, waitingFor: __, isPaused: ___, ...rest } = current;
+  return { ...rest, state, endedAt: now, updatedAt: now, updatedBy: by };
+}
+
+/** Looks once more on the date after which the work has no point, so that nothing stays open past it. */
+function dueBy(objective: Objective, now: string): Objective {
+  const { until, nextWakeAt } = objective;
+  return until && until > now && (!nextWakeAt || nextWakeAt > until)
+    ? { ...objective, nextWakeAt: until }
+    : objective;
+}
+
+/** Writes the next revision with its pointer. Belongs in a transaction. */
+function saveObjective(database: Database, changed: Objective): Objective {
+  const objective = objectiveSchema.parse({ ...changed, revision: changed.revision + 1 });
+  const { id, state, nextWakeAt, updatedAt } = objective;
+  database
+    .query(`
+      INSERT INTO objectives (objective_id, state, next_wake_at, updated_at, body)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT DO UPDATE SET state = excluded.state, next_wake_at = excluded.next_wake_at,
+        updated_at = excluded.updated_at, body = excluded.body
+    `)
+    .run(id, state, nextWakeAt ?? null, updatedAt, JSON.stringify(objective));
+
+  database.query("DELETE FROM objective_sources WHERE objective_id = ?").run(id);
+  const link = database.query("INSERT OR IGNORE INTO objective_sources VALUES (?, ?)");
+  for (const { sessionId } of objectiveTurns(objective)) link.run(sessionId, id);
+
+  writePointer(database, objective);
+  alarms.get(database)?.follow(objective);
+  announce(database, id);
+  return objective;
+}
+
+/** What the other legs read of it without opening it. */
+function shortForm(objective: Objective) {
+  const { latest, waitingFor, mergedInto, isResultCorrected } = summarize(objective);
+  return {
+    title: objective.title,
+    summary: [
+      mergedInto && "Another objective has its work now",
+      isResultCorrected && RESULT_CORRECTED,
+      isObjectiveOpen(objective) && failedText(objective),
+      latest ?? objective.goal,
+      waitingFor && `Waiting: ${waitingFor.text}`,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    openLoops: objective.steps
+      .filter(({ status }) => status !== "done")
+      .slice(0, CONTEXT_POINTER_MAX_OPEN_LOOPS)
+      .map(({ text }) => clipAtWordBoundary(text, CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS)),
+  };
+}
+
+/** Opening it shows the objective whole. */
+function writePointer(database: Database, objective: Objective): void {
+  const { id, state, updatedAt, isUnconfirmed } = objective;
+  const { title, summary, openLoops } = shortForm(seenByOthers(objective));
+  const sources = objectiveSources(objective);
+  new ContextPointerStore(database, { ensureSchema: false }).upsertPointer({
+    parentSessionId: id,
+    kind: "objective",
+    refId: id,
+    title: clipAtWordBoundary(title, CONTEXT_POINTER_MAX_TITLE_CHARS),
+    summary: clipAtWordBoundary(summary, CONTEXT_POINTER_MAX_SUMMARY_CHARS),
+    openLoops,
+    state: POINTER_STATES[state],
+    trust: areNamed(sources) && sources.length === 0 ? "owner_memory" : "untrusted_external",
+    createdAt: objective.createdAt,
+    now: updatedAt,
+    completedAt: objective.endedAt ?? null,
+  });
+  database
+    .query(`
+      UPDATE context_pointers SET sources = ?, kept_out = ?
+      WHERE parent_session_id = ? AND kind = 'objective'
+    `)
+    .run(JSON.stringify(sources), Number(!!isUnconfirmed), id);
+}
+
+/**
+ * Takes out of every objective what came from this session and can no longer be read: a turn kept out
+ * of memory, or all of it after a Reset or a deletion. The threads that read the objective lose what
+ * they read. If only one turn changed, it is named: one that can still be read, such as a request that
+ * showed a file, takes nothing back. Belongs in the transaction that takes the source back.
+ */
+export function forgetInObjectives(database: Database, sessionId: string, turnId?: string): void {
+  if (!tableExists(database, "objectives")) return;
+  if (turnId && isReadable(database, { sessionId, id: turnId })) return;
+  // It can be the session of an objective that is about to be deleted.
+  announce(database, sessionId, true);
+  forget(database, sessionId, (turn) => !isReadable(database, turn));
+}
+
+function forget(
+  database: Database,
+  sessionId: string,
+  isGone: (turn: TurnRef, objectiveId: string) => boolean,
+): void {
+  const now = new Date().toISOString();
+  for (const { id } of database
+    .query<{ id: string }, [string]>(
+      "SELECT objective_id AS id FROM objective_sources WHERE session_id = ?",
+    )
+    .all(sessionId)) {
+    // Another one of them may have changed it by now.
+    const objective = readObjective(database, id)!;
+    const cleaned = withoutTurns(
+      objective,
+      (turn) => turn.sessionId === sessionId && isGone(turn, id),
+      now,
+    );
+    if (cleaned === objective) continue;
+    saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
+    const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
+      id,
+      "objective",
+      id,
+    );
+    if (pointer) withdrawPointer(database, pointer.pointerId);
+    announce(database, id, true);
+    // Another objective may have learned it from this one. Nothing says which part. What this one
+    // worked out in its own leg says itself what it rests on.
+    if (id !== sessionId) forget(database, id, (_, learner) => learner !== id);
+  }
+}

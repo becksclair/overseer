@@ -28,7 +28,7 @@ One-off jobs and recurring routines are the same thing. Only the wakes differ.
 
 | Objective                          | Wakes                                                    |
 | ---------------------------------- | -------------------------------------------------------- |
-| Buy a gift                         | None. It runs until done.                                |
+| Buy a gift                         | Right away. It runs until done.                          |
 | Find a rental car                  | At times Kate chooses, until settled                     |
 | Follow a return                    | On the next check date, or when a matching email arrives |
 | Check the grocery list             | Every morning, or when the list changes                  |
@@ -50,6 +50,9 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 
 - An objective is a leg of the main conversation, with its own internal session and a pointer kind of its own. Its research stays in the leg. The main conversation gets the pointer and what Kate tells the owner.
 - **Kate stays one person.** Her main thread can read, correct, merge, pause or end any objective. When the owner mentions something that matters to one, she passes it on herself. Only she writes to the owner, with a link to the objective.
+- **The owner sets the plan.** Only they change the title, goal, end date and limits, themselves or in a message that Kate answers. A run that would change one of them asks and waits. Kate can pause an objective, and only the owner lets it go on.
+- **Every text says what stands behind it.** The daemon records who wrote it, in which turns, and the sources they had read. The writer cannot leave one out. A corrected text keeps what was behind the old one.
+- **If a message behind the plan is deleted or kept out of memory,** the objective stops until the owner confirms it. That is the starting message, or a later one behind the title, goal, end date, a limit or a step. The plan stays visible to the owner alone until then. Whatever else rests on the message is removed. A question that does not rest on it stays open.
 - **Noticing does not depend on objectives.** A message and the grocery list in her context are enough for her to see a connection, as ADR 0005 describes. Objectives add to that.
 
 ### Waking
@@ -57,7 +60,7 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 - Wakes use the durable run entry point from ADR 0004: one run per cause, also across restarts. Only one run works on an objective at a time. A cause that arrives meanwhile waits for the next run.
 - A restart continues from the last recorded step.
 - An open objective always has a next wake or a stated reason for waiting. Code enforces this, since otherwise it would silently never continue.
-- Before creating one, Kate sees the open objectives and decides whether the work belongs to one of them. She closes those that are settled or whose date has passed.
+- Before creating one, Kate sees the open objectives and decides whether the work belongs to one of them. She closes those that are settled or whose date has passed. Two objectives with different owner intervals are not merged.
 
 #### Repeated checks
 
@@ -68,7 +71,11 @@ The owner can ask for something like "check this page every two hours and tell m
 - **One message when it is found,** soon after that check, with the link and what she saw. The objective then ends, unless the owner asked her to keep watching.
 - **Whether it is found is her judgment.** A members-only sale or a "coming soon" page is not a public sale. Where code can tell that nothing on the page changed, no model needs to run.
 - **A failed check is not a "no".** A page that does not load, blocks her or no longer shows the item counts as failed. When checks keep failing, she tells the owner that the watch is not working.
+- **A question can wait while the interval goes on.** Going on is an answer only where the objective asks for nothing else.
+- **A failed one-time check is tried again** after a growing pause.
 - **After downtime there is one check,** not one for each that was missed.
+- **The check on the end date is the last one.** If it does not end the objective, the objective waits for the owner, whatever that check planned. What the owner decides during it stands.
+- **A check that finishes after its objective has ended is discarded.** The objective says so and keeps its result.
 - **Finding it does not authorize buying it.**
 
 ### Authority
@@ -89,7 +96,7 @@ When a fact turns out wrong, Kate corrects everything that was built on it: what
 
 ### The view
 
-The owner opens a list with open and finished objectives, each with its title, latest state and what it waits for. Opening one shows the message that started it, its steps with evidence, and its own conversation, where the owner can write or start a call. Updates in the main chat link to it. The existing checklist and work graph components are reused.
+The owner opens a list with open and finished objectives, each with its title, latest state and what it waits for. Opening one shows the message that started it, its steps with evidence, and its own conversation, where the owner can write or start a call. Updates in the main chat link to it. Steps are read first and edited one at a time. The live work graph has no component in the interface yet, so it needs one.
 
 ## Order of work
 
@@ -98,6 +105,14 @@ After the shared history and the one chat of ADR 0005, and before the unprompted
 1. Store, pointer, steps and view, without wakes.
 2. Timed and event wakes, and continuing after a restart.
 3. Phone errands and lasting checklists move over. Open session plans are carried across, not dropped.
+
+### Before it is switched on
+
+Step 1 and the timed wakes of step 2 are built but switched off: Kate has no tool for objectives, and no runner wakes them. Three things must be settled first.
+
+- **Another objective is read only through `read(id)`.** It puts that objective's turns and sources behind everything the reader writes, so that forgetting them reaches those texts too. A run has it. The main chat needs the same when Kate gets her tool. Text that arrives another way and is reported later is not covered.
+- **How many turns a run reports.** Each run carries on the turns that the objective already has, so the stamps grow with every check that reports a new one. An hourly check that reports one turn each time adds 8,760 a year to each new text, close to a megabyte. Report only turns whose content the run used, and set a bound that forgetting still respects.
+- **Whether one kept-out check hides an objective for good.** A single source that is kept out of memory hides the whole objective from other sessions. Later runs have read that check and carry its label on, so it stays hidden after the check itself is replaced. Decide whether that is intended, or whether only the texts that rest on it stay hidden.
 
 ## Acceptance
 

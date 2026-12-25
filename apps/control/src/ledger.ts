@@ -122,7 +122,7 @@ import {
   type HistoryReader,
 } from "./conversation-history.ts";
 import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
-import { inOneTransaction } from "./leg-reads.ts";
+import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import {
   EVENT_TASK,
@@ -185,6 +185,8 @@ import {
   purgeDaemonReminderCreates,
 } from "./daemon-reminder-creates.ts";
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
+import { forgetInObjectives, migrateObjectives, ObjectiveStore } from "./objective-store.ts";
+import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeCallRecords } from "./call-records.ts";
@@ -982,6 +984,7 @@ export class Ledger {
   readonly phoneErrands: PhoneErrandStore;
   readonly standingInstructions: StandingInstructionStore;
   readonly conversation: MainConversation;
+  readonly objectives: ObjectiveStore;
   /** How the move to the main conversation went, when this start tried it and all is not well. */
   conversationMove: { error?: unknown; unreadableSessions?: string[] } = {};
   /** The driver new generations are created on (always "brain" in production). */
@@ -1016,6 +1019,8 @@ export class Ledger {
     this.configure();
     this.migrate(path);
     this.conversation = new MainConversation(this.database);
+    this.objectives = new ObjectiveStore(this.database);
+    onLegWithdrawn(this.database, (sessionId) => forgetInObjectives(this.database, sessionId));
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }
@@ -1540,6 +1545,11 @@ export class Ledger {
       this.transaction(() => {
         restoreShownWork(this.database);
         this.database.exec("PRAGMA user_version = 85");
+      });
+    if (version < 86)
+      this.transaction(() => {
+        migrateObjectives(this.database);
+        this.database.exec("PRAGMA user_version = 86");
       });
   }
 
@@ -8681,6 +8691,7 @@ export class Ledger {
       purgeQuietPrepFailovers(this.database, expected.session_id);
       purgeDaemonReminderCreates(this.database, expected.session_id);
       purgeSessionPlans(this.database, expected.session_id);
+      purgeObjectiveWake(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
       purgeCallRecords(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);
