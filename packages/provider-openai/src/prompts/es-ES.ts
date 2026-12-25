@@ -83,6 +83,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   visualFailedNote: "La inspección visual ha fallado y ya no está activa.",
   visualAlreadyAnswered:
     "Esa pregunta visual ya la atendió la vía de inspección de pantalla. No la repitas.",
+  lookFailed: (asked, reason) =>
+    `Has intentado mirar su pantalla cuando ha dicho ${quoted(asked, 300)} y no has visto nada. El motivo: ${quoted(reason, 300)} Dile con tus palabras que no has podido verlo, de modo que sepa a qué petición te refieres.`,
   desktopRetired: "Mm.",
   desktopExpired: "He detenido la tarea del Mac en pausa cuando ha caducado la aclaración.",
   desktopPending:

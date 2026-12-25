@@ -3358,14 +3358,14 @@ describe("operator runtime", () => {
   });
 
   test("a packaged Mac without the native route never passes a window to the legacy model", async () => {
-    const delivered: string[] = [];
+    const delivered: { summary: string; failed?: boolean }[] = [];
     let inspections = 0;
     const snapshots = new SnapshotStore({ maxPerSession: 1 });
     const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime: Object.assign(new FakeOpenAiRealtime(), {
-        deliverVisualAnswer({ summary }: { summary: string }) {
-          delivered.push(summary);
+        deliverVisualAnswer({ summary, failed }: { summary: string; failed?: boolean }) {
+          delivered.push({ summary, failed });
           return true;
         },
       }),
@@ -3416,9 +3416,10 @@ describe("operator runtime", () => {
       };
       await runtime.handleVisualQuestion({ ...question, trigger: "armed", snapshotId });
       expect(inspections).toBe(0);
-      expect(delivered).toEqual([expect.stringContaining("Fireworks Brain")]);
+      const refusal = { summary: expect.stringContaining("Fireworks Brain"), failed: true };
+      expect(delivered).toEqual([refusal]);
       await runtime.handleVisualQuestion({ ...question, trigger: "voice", turnId: "visual-2" });
-      expect(delivered[1]).toContain("Fireworks Brain");
+      expect(delivered[1]).toEqual(refusal);
       expect(inspections).toBe(0);
       inbox.socket.close();
     } finally {
@@ -3492,10 +3493,20 @@ describe("operator runtime", () => {
     }
   });
 
-  test.each([true, false])(
-    "a spoken visual question gives the vision lane the selection and same-call captures up to the current one (capture ok: %p)",
-    async (captureOk) => {
-      const gateway = new FakeOpenAiRealtime();
+  test.each([
+    { captureOk: true, selected: true },
+    { captureOk: false, selected: true },
+    { captureOk: false, selected: false },
+  ])(
+    "a spoken visual question gives the vision lane the selection and same-call captures up to the current one (%p)",
+    async ({ captureOk, selected }) => {
+      const delivered: { summary: string; failed?: boolean }[] = [];
+      const gateway = Object.assign(new FakeOpenAiRealtime(), {
+        deliverVisualAnswer({ summary, failed }: { summary: string; failed?: boolean }) {
+          delivered.push({ summary, ...(failed && { failed }) });
+          return true;
+        },
+      });
       const snapshots = new SnapshotStore({ maxPerSession: 3 });
       const inspected: string[][] = [];
       const runtime = await createT3OperatorRuntime({
@@ -3563,11 +3574,12 @@ describe("operator runtime", () => {
           );
         const selection = await inbox.type("phone.action");
         expect(selection.action.kind).toBe("read_selection");
-        reply(selection.requestId, {
-          status: "selected_text",
-          text: "synthetic selection",
-          appName: "Fixture",
-        });
+        reply(
+          selection.requestId,
+          selected
+            ? { status: "selected_text", text: "synthetic selection", appName: "Fixture" }
+            : { status: "unavailable", message: "Nothing is highlighted." },
+        );
         const shot = await inbox.type("phone.action");
         expect(shot.action.kind).toBe("capture_window_snapshot");
         reply(
@@ -3577,8 +3589,18 @@ describe("operator runtime", () => {
             : { status: "unavailable", message: "Capture failed." },
         );
         await reading;
-        expect(inspected).toEqual([
-          captureOk ? ["earlier", "current", "synthetic selection"] : ["synthetic selection"],
+        expect(inspected).toEqual(
+          captureOk
+            ? [["earlier", "current", "synthetic selection"]]
+            : selected
+              ? [["synthetic selection"]]
+              : [],
+        );
+        // With nothing to look at, the voice hears that the look failed, not an answer.
+        expect(delivered).toEqual([
+          inspected.length
+            ? { summary: "Sample answer" }
+            : { summary: "Capture failed.", failed: true },
         ]);
         inbox.socket.close();
       } finally {

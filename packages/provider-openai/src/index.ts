@@ -47,6 +47,7 @@ import {
 } from "@overseer/protocol";
 import {
   createDecisionsClassifier,
+  createOpenTurnJudge,
   createScreenJudge,
   type BackgroundJudge,
   type HangupJudge,
@@ -54,6 +55,7 @@ import {
   type OwnerBriefingArea,
   type Register,
   type RegisterJudge,
+  type OpenTurnJudge,
   type ScreenJudge,
   type TurnAnswer,
   type TurnClassifier,
@@ -643,6 +645,8 @@ export type LiveGatewayOptions = {
   classify?: TurnClassifier;
   /** Judges whether a turn that `classify` left open is about the screen. Defaults to the Decisions API. */
   judgeScreen?: ScreenJudge;
+  /** Whether her reply left a turn open, for a look that failed meanwhile. */
+  judgeOpenTurn?: OpenTurnJudge;
   onDecisionUsage?: UsageObserver;
   /**
    * Judges the register of the conversation after each user turn. When it changes, the voice
@@ -868,6 +872,12 @@ type VisualTurnState = {
   desktopPlace?: DesktopPlace;
   /** The caller's words, to name the task by. */
   request?: string;
+  /** What led to a look at the computer screen without Computer Use. */
+  asked?: DialogueTurn;
+  /** Why that look saw nothing, until it is settled whether to say so. */
+  missed?: string;
+  /** Nobody waits for it any more: she answered these words without it, or a Reset cleared them. */
+  unneeded?: true;
   /** Only the live run can carry private reference and progress data. */
   references?: readonly string[];
   /** Scoped changes awaiting a value or overtaken before dispatch. Resume discards them. */
@@ -1815,6 +1825,7 @@ export class OpenAiLiveGateway {
   private readonly timing: typeof DEFAULT_TIMING;
   private readonly classify: TurnClassifier;
   private readonly judgeScreen: ScreenJudge;
+  private readonly judgeOpenTurn: OpenTurnJudge;
   private readonly exchanges = new WeakMap<DialogueTurn, readonly Exchange[]>();
   /** The judgments under way on a turn. */
   private readonly judgments = new WeakMap<DialogueTurn, Set<Promise<unknown>>>();
@@ -1854,6 +1865,7 @@ export class OpenAiLiveGateway {
     };
     this.classify = options.classify ?? createDecisionsClassifier(decisions);
     this.judgeScreen = options.judgeScreen ?? createScreenJudge(decisions);
+    this.judgeOpenTurn = options.judgeOpenTurn ?? createOpenTurnJudge(decisions);
   }
 
   get recordCallsEnabled(): boolean {
@@ -3874,8 +3886,11 @@ export class OpenAiLiveGateway {
       if (atMs === undefined || atMs >= turn.endMs) continue;
       call.sentResults.delete(id);
       if (atMs <= turn.startMs || saidInAGap(call.heardMeanwhile, atMs, turn.endMs)) continue;
-      const note = prompts.functionOutput.cameWhileTalking(about);
-      this.append(call, "thinking", undefined, note, sources);
+      // In full, since one result can hold the answers to several requests. Every part says what it
+      // is, because a silent text without that reads like background.
+      const { cameWhileTalking } = prompts.functionOutput;
+      for (const part of splitText(about, APPEND_TOKENS - byteLength(cameWhileTalking(""))))
+        this.append(call, "thinking", undefined, cameWhileTalking(part), sources);
     }
     if (!call.sentResults.size) call.heardMeanwhile = [];
   }
@@ -4115,6 +4130,7 @@ export class OpenAiLiveGateway {
       });
     }
     if (role === "user") this.recordAnswers(call, finished);
+    else for (const state of call.visualTurnsById.values()) void this.settleMissedLook(call, state);
     if (turn.pendingOutput && !isAnalysisTurn && !call.privateExit && !turn.analysisForgotten) {
       for (const { event, at, startsResponse } of turn.pendingOutput) {
         if (startsResponse && call.open.assistant) this.finishTurn(call, "assistant", flush);
@@ -4526,12 +4542,7 @@ export class OpenAiLiveGateway {
                 : openAiPrompts(call.locale).visualClearedNote,
             );
           } else if (visual.failed) {
-            this.append(
-              call,
-              "conclude",
-              delegationId,
-              openAiPrompts(call.locale).visualFailedNote,
-            );
+            this.append(call, "conclude", delegationId, this.failedNote(call, visual));
           } else if (visual.answered && visual.camera) {
             this.releaseAfterAnswer(call, delegationId);
           } else if (visual.answered) {
@@ -4768,6 +4779,7 @@ export class OpenAiLiveGateway {
         confidence: answer?.confidence,
         probabilities: answer?.probabilities,
         settledBy: answer?.settledBy,
+        needsScreen: answer?.needsScreen,
         latencyMs: Math.round(performance.now() - started),
         input,
       });
@@ -6112,6 +6124,7 @@ export class OpenAiLiveGateway {
       desktopMode,
       desktopAction: route === "desktop",
       ...(desktopMode && { request: turn.text }),
+      ...(!desktopMode && !camera && !turn.androidScreen && { asked: turn }),
       connectionEpoch,
       references,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
@@ -6164,22 +6177,7 @@ export class OpenAiLiveGateway {
         });
         return;
       }
-      state.failed = true;
-      turn.androidScreen?.finish();
-      this.clearVisualData(state);
-      if (state.androidScreen && state.delegationIds.size === 0)
-        this.sendAndroidScreenNotice(
-          call,
-          state.androidScreen.signal,
-          openAiPrompts(call.locale).visualFailedNote,
-        );
-      for (const id of state.delegationIds) {
-        if (desktopMode) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
-        else if (!this.append(call, "conclude", id, openAiPrompts(call.locale).visualFailedNote)) {
-          (state.pendingFailDelegations ??= new Set()).add(id);
-        }
-      }
-      if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
+      this.dropVisualTurn(call, state);
     };
     const handler = route === "desktop" ? this.opts.onDesktopRequest : this.opts.onVisualQuestion;
     if (!handler) {
@@ -6525,6 +6523,8 @@ export class OpenAiLiveGateway {
     state.pendingHostLabel = undefined;
     state.references = undefined;
     state.request = undefined;
+    state.asked = undefined;
+    state.missed = undefined;
     state.desktopPlace = undefined;
     state.pendingCorrections = undefined;
     state.progress = undefined;
@@ -6567,6 +6567,8 @@ export class OpenAiLiveGateway {
     partial?: boolean;
     /** A private action status update only. An empty summary retires the previous fact. */
     silent?: boolean;
+    /** Nothing was seen, and the summary says why. */
+    failed?: boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
@@ -6597,12 +6599,92 @@ export class OpenAiLiveGateway {
       if (!state.desktopMode || state.pendingSummary) return false;
       return this.sendVisualAnswer(call, state, input.summary, true, input.hostLabel);
     }
+    if (input.failed && state.asked) {
+      state.missed = input.summary;
+      void this.settleMissedLook(call, state);
+      return false;
+    }
     if (this.sendVisualAnswer(call, state, input.summary, false, input.hostLabel)) return true;
     if (state.cleared) return false;
     // Keep it revocable until the sideband is back and Live is awake.
     state.pendingSummary = input.summary;
     state.pendingHostLabel = input.hostLabel;
     return false;
+  }
+
+  /**
+   * A look that saw nothing is worth a word only while the caller still waits for it. If she
+   * answered these words without one, they never needed it.
+   */
+  private async settleMissedLook(call: ActiveCall, state: VisualTurnState): Promise<void> {
+    const { asked, missed, turnId } = state;
+    if (!asked || missed === undefined) return;
+    const isReplying = () =>
+      call.open.assistant?.exchanges?.some(({ question }) => question === asked);
+    // `finishTurn` comes back here once she has said all of it.
+    if (isReplying()) return;
+    state.missed = undefined;
+    const { voiceSessionId, providerSessionId } = call;
+    const replied = () =>
+      (this.exchanges.get(asked) ?? [])
+        .flatMap(({ answers }) => answers.map(({ text }) => text))
+        .join(" ");
+    const reply = replied();
+    // What a Reset cleared goes to no model again.
+    const isForgotten = () => this.isForgotten(call, asked);
+    let isOpen = true;
+    if (reply && !isForgotten())
+      try {
+        isOpen = await this.judgeOpenTurn(
+          { said: asked.text, reply },
+          { voiceSessionId, providerSessionId },
+        );
+      } catch (error) {
+        this.opts.onError?.(error);
+      }
+    if (call.closed || state.answered || state.cleared || state.failed) return;
+    if (isReplying() || replied() !== reply) {
+      // She went on after a pause, so the judge read only a part.
+      state.missed = missed;
+      return this.settleMissedLook(call, state);
+    }
+    if (isOpen && !isForgotten())
+      this.deliverVisualAnswer({
+        voiceSessionId,
+        providerSessionId,
+        turnId,
+        summary: openAiPrompts(call.locale).lookFailed(asked.text, missed),
+      });
+    else {
+      state.unneeded = true;
+      this.dropVisualTurn(call, state);
+    }
+  }
+
+  /** Closing a handoff is heard, so one for a look that nobody waits for says nothing of it. */
+  private failedNote(call: ActiveCall, { unneeded }: VisualTurnState): string {
+    const { desktopRetired, visualFailedNote } = openAiPrompts(call.locale);
+    return unneeded ? desktopRetired : visualFailedNote;
+  }
+
+  /** Give up a look, and close the handoffs that waited for it. */
+  private dropVisualTurn(call: ActiveCall, state: VisualTurnState): void {
+    state.failed = true;
+    state.androidScreen?.finish();
+    this.clearVisualData(state);
+    if (state.androidScreen && state.delegationIds.size === 0)
+      this.sendAndroidScreenNotice(
+        call,
+        state.androidScreen.signal,
+        openAiPrompts(call.locale).visualFailedNote,
+      );
+    for (const id of state.delegationIds) {
+      if (state.desktopMode) this.tell(call, id, openAiPrompts(call.locale).desktopRetired);
+      else if (!this.append(call, "conclude", id, this.failedNote(call, state))) {
+        (state.pendingFailDelegations ??= new Set()).add(id);
+      }
+    }
+    if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
   private sendVisualAnswer(
@@ -6681,7 +6763,7 @@ export class OpenAiLiveGateway {
       if (state.failed && state.pendingFailDelegations?.size) {
         const pendingIds = Array.from(state.pendingFailDelegations);
         for (const id of pendingIds) {
-          if (this.append(call, "conclude", id, openAiPrompts(call.locale).visualFailedNote)) {
+          if (this.append(call, "conclude", id, this.failedNote(call, state))) {
             state.pendingFailDelegations.delete(id);
           }
         }
@@ -8670,7 +8752,7 @@ export class OpenAiLiveGateway {
       );
       const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
       call.sentResults.set(appendId("commentary", call.appends), {
-        about: clip(about || summary, 100, prompts.cutShort),
+        about: about || summary,
         sources,
       });
     };
