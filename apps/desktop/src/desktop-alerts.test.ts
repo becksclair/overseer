@@ -189,6 +189,8 @@ describe("desktop alerts", () => {
         { itemId: "b", job: "finished" },
         { itemId: "c", job: "failed" },
         { itemId: "d", job: "needs_decision" },
+        // Neither an errand nor a job, such as a device that needs the owner.
+        { itemId: "e" },
       ],
       pendingDecisions: [{ cardId: "card:1", revision: 3 }],
     };
@@ -199,6 +201,7 @@ describe("desktop alerts", () => {
       ["item:b", "Overseer", "A job you handed over is finished."],
       ["item:c", "Overseer", "A job you handed over could not be finished."],
       ["item:d", "Overseer", "A job you handed over needs your decision."],
+      ["item:e", "Overseer", "Open Overseer to review this update."],
     ]);
     expect(alertTarget("card:card:1:3")).toEqual({ cardId: "card:1" });
     expect(alertTarget("item:a")).toEqual({ itemId: "a" });

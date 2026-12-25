@@ -1,18 +1,18 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import highlight from "highlight.js/lib/common";
 import katex from "katex";
 import type { Element, Nodes, Root } from "hast";
-import { Code2, Network, WrapText } from "lucide-react";
-import { EDITABLE_TABLE_FENCE, parseEditableMarkdownTable } from "@overseer/protocol";
+import { Code2, Link, Network, WrapText } from "lucide-react";
+import { EDITABLE_TABLE_FENCE, mediaKind, parseEditableMarkdownTable } from "@overseer/protocol";
 import { EditableTableCard } from "../editable-table-card.tsx";
 import { embedApparitionScenes } from "./apparition-scene.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
-import { assetId, mediaKind, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
+import { assetId, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
 
 function MarkdownTable({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLTableElement>(null);
@@ -333,3 +333,41 @@ export function ChatMarkdown({
     </Markdown>
   );
 }
+
+const words = (node: Nodes): string =>
+  node.type === "text" ? node.value : "children" in node ? node.children.map(words).join("") : "";
+const hasLink = (node: Nodes): boolean =>
+  (node.type === "element" && node.tagName === "a") ||
+  ("children" in node && node.children.some(hasLink));
+
+/** Leaves the words of the first block, and one link without words if there is any in the text. */
+const openingOnly = () => (tree: Root) => {
+  const linked = hasLink(tree);
+  const opening = tree.children.map(words).find((text) => text.trim()) ?? "";
+  tree.children = [
+    {
+      type: "element",
+      tagName: "span",
+      properties: { className: ["chat-call-begins"], dir: "auto" },
+      children: [{ type: "text", value: opening }],
+    },
+  ];
+  if (linked) tree.children.push({ type: "element", tagName: "a", properties: {}, children: [] });
+};
+const openingParts: Components = {
+  a: () => <Link className="chat-call-link" role="img" aria-label="Has links" />,
+};
+
+/** How an answer begins, for a single line, and a sign if there are links in it. */
+export const AnswerOpening = memo(function AnswerOpening({ text }: { text: string }) {
+  return (
+    <Markdown
+      remarkPlugins={[remarkGfm, remarkMath]}
+      rehypePlugins={[openingOnly]}
+      components={openingParts}
+      skipHtml
+    >
+      {text}
+    </Markdown>
+  );
+});
