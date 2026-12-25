@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceLocale } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
@@ -1025,8 +1026,6 @@ type Read = Required<Pick<BriefingCall, "sessionId" | "locale">> & {
   fresh: boolean;
 };
 
-export const isPrivatePersona = (personaId?: string) =>
-  personaId === "sky" || personaId === "marta";
 const disabled: Loaded = { outcome: "disabled", items: [] };
 /** Without a lifetime, a copy is only as good as its moment and is read again before it is reused. */
 const found = (items: readonly AmbientItem[], freshUntilMs = 0): Loaded => ({

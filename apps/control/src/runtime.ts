@@ -36,6 +36,7 @@ import { handFiles } from "./worker-files.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
+  isPrivatePersona,
   isPublicPersona,
   personaContracts,
   personaLanguage,
@@ -111,7 +112,6 @@ import {
   briefingSources,
   type BriefingCall,
   type BriefingSource,
-  isPrivatePersona,
   coveredAreas,
   formatHindsightMemories,
   LiveContextBriefingBuilder,
