@@ -392,6 +392,8 @@ type ActiveTask = TaskDispatch & {
   attempt?: number;
   /** Something the owner added was not taken up after all, and she has yet to hear of it. */
   hasLostAddition?: boolean;
+  /** Refused additions that no call has heard of yet, so the result would have to say so. */
+  untoldRefusals?: Set<string>;
   /** The operator has finished this round; its replies are now the result, not partials. */
   finishing?: boolean;
   /** A failed attempt was sent back once already. */
@@ -5055,12 +5057,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // After a restart nobody waits for this answer. An addition that was not taken up stays open
     // until its task ends, so the notice that it was lost outlives another restart.
     const isUnheard = !acknowledge && operator?.durableReceipts && isActive(task);
-    if (result.kind === "rejected" && !isUnheard && slot.task === task) {
-      task.round = (task.round ?? 1) - 1;
-      task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
-    }
-    answered?.();
     if (isUnheard && result.kind !== "accepted") {
+      answered?.();
       ledger.transitionDelegationSteer(
         claimed.steerId,
         "dispatching",
@@ -5070,6 +5068,44 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task.hasLostAddition = true;
       return;
     }
+    if (result.kind === "rejected") {
+      // A refused addition stays open until a call has heard of it, so that neither a stop nor an
+      // ending before that loses it: the result then says that it may not have been taken up.
+      const isOwed = isActive(task) && !task.cancelledBy;
+      ledger.transitionDelegationSteer(
+        claimed.steerId,
+        "dispatching",
+        isOwed ? "indeterminate" : "failed",
+        safeFailure(result),
+      );
+      if (isOwed) (task.untoldRefusals ??= new Set()).add(claimed.steerId);
+      // Start the receipt before releasing any held completion, so Live knows
+      // which part was refused. Never block settlement on a reconnect.
+      const notice = task.cancelledBy
+        ? undefined
+        : notify("steer_refused").then(() => {
+            if (!isOwed || !acknowledge || !options.openAiRealtime) return;
+            task.untoldRefusals?.delete(claimed.steerId);
+            // An ending meanwhile has said it and settled the addition.
+            if (isActive(task))
+              ledger.transitionDelegationSteer(claimed.steerId, "indeterminate", "failed");
+          });
+      // A connected call has the receipt at once, before anything can end the task.
+      if (notice) await Promise.race([notice.catch(() => {}), Bun.sleep(0)]);
+      if (slot.task === task) {
+        task.round = (task.round ?? 1) - 1;
+        task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
+      }
+      answered?.();
+      const held = slot.task === task ? task.heldCompletion : undefined;
+      if (held && held.round === task.round) {
+        task.heldCompletion = undefined;
+        completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
+      }
+      await notice;
+      return;
+    }
+    answered?.();
     if (result.kind === "indeterminate") {
       ledger.transitionDelegationSteer(
         claimed.steerId,
@@ -5078,24 +5114,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         safeFailure(result),
       );
       if (!task.cancelledBy) await notify("steer_unconfirmed");
-      return;
-    }
-    if (result.kind === "rejected") {
-      ledger.transitionDelegationSteer(
-        claimed.steerId,
-        "dispatching",
-        "failed",
-        safeFailure(result),
-      );
-      // Start the receipt before releasing any held completion, so Live knows
-      // which part was refused. Never block settlement on a reconnect.
-      const notice = task.cancelledBy ? undefined : notify("steer_refused");
-      const held = slot.task === task ? task.heldCompletion : undefined;
-      if (held && held.round === task.round) {
-        task.heldCompletion = undefined;
-        completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
-      }
-      await notice;
       return;
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
@@ -8202,16 +8220,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     lastRecovery = new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
   }
 
+  /** Whether the result has to say that something added was not taken up. */
+  const hasUnheardLoss = (task: ActiveTask) => task.hasLostAddition || !!task.untoldRefusals?.size;
+
   /** A result that carries no replies, with what else the owner has to hear. */
   function withNotices(task: ActiveTask, reason: string): string {
     const { additionUnconfirmed } = controlPrompts(sessionLocale(task.sessionId));
-    return [task.stoppedPart, reason, task.hasLostAddition && additionUnconfirmed]
+    return [task.stoppedPart, reason, hasUnheardLoss(task) && additionUnconfirmed]
       .filter(Boolean)
       .join("\n\n");
   }
 
   function completeTask(task: ActiveTask, base: OperatorEventBase) {
-    if (task.hasLostAddition)
+    if (hasUnheardLoss(task))
       acceptReply(task, controlPrompts(sessionLocale(task.sessionId)).additionUnconfirmed, true);
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
@@ -8866,8 +8887,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** Rebuild the reply so far, and what has already happened to the task: each happens once. */
   const restoreProgress = (task: ActiveTask) => {
+    const additions = additionsTo(task);
     // Once more was sent, its replies add up.
-    task.accumulate = additionsTo(task).some(({ state }) => state !== "pending");
+    task.accumulate = additions.some(({ state }) => state !== "pending");
+    // Only the Brain can say afterwards whether an addition of unknown outcome was taken up.
+    if (ledger.operatorGeneration(task.sessionId)?.driver !== "brain")
+      task.hasLostAddition = additions.some(({ state }) => state === "indeterminate");
     // An earlier task of the conversation may have had the same ID.
     const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
     for (const event of events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1)) {
