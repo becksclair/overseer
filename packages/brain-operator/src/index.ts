@@ -1729,7 +1729,7 @@ class BrainOperator implements OperatorContract {
             return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
           }
           if (this.#attachments) {
-            const { blocks, tokens, images } = this.#attachments;
+            const { blocks, tokens, images, opened } = this.#attachments;
             const context = this.#withDialogue(m, ctx);
             // A call to a tool this turn does not have leaves its refusal after the owner's message.
             const at = context.messages.findLastIndex((message) => message.role === "user");
@@ -1753,10 +1753,11 @@ class BrainOperator implements OperatorContract {
               m,
               {
                 ...context,
-                messages: context.messages.with(at, {
-                  ...asked,
-                  content: [...content, ...blocks],
-                }),
+                // Files opened by a call follow that call. Set into the owner's message above it,
+                // they read as if they had never arrived.
+                messages: opened
+                  ? [...context.messages, { ...asked, content: blocks }]
+                  : context.messages.with(at, { ...asked, content: [...content, ...blocks] }),
               },
               {
                 ...streamOptions,
@@ -2420,9 +2421,9 @@ class BrainOperator implements OperatorContract {
           if (call.signal?.aborted) return denied("Stopped before anything was opened.");
           if (this.#steered.size)
             return denied("Nothing was opened: the owner has just added something. Read it first.");
-          this.#attachments = files;
+          this.#attachments = { ...files, opened: true as const };
           this.#syncRunTools = () => [];
-          return `The files now follow the owner's message${closed ? ", except audio and video, which you cannot hear or watch" : ""}. No tool works for the rest of this turn.`;
+          return `The files follow in the next message${closed ? ", except audio and video, which you cannot hear or watch" : ""}. No tool works for the rest of this turn.`;
         } catch (error) {
           return denied(error instanceof Error ? error.message : "The files could not be opened.");
         }
@@ -3778,7 +3779,8 @@ class BrainOperator implements OperatorContract {
 
 /** Prompts that start one run together, and the tools that run may call. */
 type Batch = {
-  attachments?: ReturnType<typeof attachmentInput>;
+  /** `opened`: a call read these during the run, so they follow that call. */
+  attachments?: ReturnType<typeof attachmentInput> & { opened?: true };
   standingInstructions?: OperatorDispatchContext["standingInstructions"];
   isChat?: OperatorDispatchContext["isChat"];
   messages: AgentMessage[];

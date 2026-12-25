@@ -331,7 +331,7 @@ test("uploads named by reference open only into a run that then has no tools", a
     fireworksKeyFile: key,
     fireworksTestBaseUrl: fixture.baseUrl,
   });
-  const requests: { text: string; tools: string[] }[] = [];
+  const requests: { text: string; tools: string[]; last: { role?: unknown; text: string } }[] = [];
   const invoked: string[] = [];
   const tools = {
     tools: [
@@ -361,7 +361,12 @@ test("uploads named by reference open only into a run that then has no tools", a
       const before = requests.length;
       fixture.inspect((messages, offered) => {
         const names = offered.map((tool) => tool.function.name);
-        requests.push({ text: JSON.stringify(messages), tools: names });
+        const last = messages.at(-1);
+        requests.push({
+          text: JSON.stringify(messages),
+          tools: names,
+          last: { role: last?.role, text: JSON.stringify(last) },
+        });
         const toolCall = script.shift();
         // Without the fixture's made-up usage, the conversation counts at its real size.
         fixture.end({ usage: false, ...(toolCall && { toolCall }) });
@@ -403,6 +408,12 @@ test("uploads named by reference open only into a run that then has no tools", a
       true,
     ]);
     expect(invoked).toEqual(["spawn_agent"]);
+    // The files come after the call that opened them. Set into what she had read before she made
+    // it, they looked to her as if they had never arrived.
+    for (const request of read.slice(2)) {
+      expect(request.last.role).toBe("user");
+      expect(request.last.text).toContain("private α");
+    }
 
     // What the owner adds while the files are being opened keeps its tools, so they stay closed.
     whileOpening = async () => {
