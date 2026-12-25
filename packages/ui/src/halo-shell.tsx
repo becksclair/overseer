@@ -1,4 +1,4 @@
-import { History, Moon, ScanEye, Settings, Sun } from "lucide-react";
+import { Moon, ScanEye, Settings, Sun } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { animatePane, revealPane } from "./workspace-motion.ts";
@@ -64,17 +64,14 @@ function useWorkspaceMotion(panel: string | undefined, dark: boolean) {
 
     const conversation = "#conversation-panel, #chat-drawer";
     if (before.dark !== dark) {
-      const panes =
-        panel === "sessions"
-          ? "#sessions-panel"
-          : panel
-            ? "#settings-rail, #settings-panel, .settings-panel, .usage-panel, .plugins-panel, .standing-panel, .devices-panel"
-            : conversation;
+      const panes = panel
+        ? "#settings-rail, #settings-panel, .settings-panel, .usage-panel, .plugins-panel, .standing-panel, .devices-panel"
+        : conversation;
       for (const pane of document.querySelectorAll(panes))
         if (pane.checkVisibility({ visibilityProperty: true }))
           animatePane(pane, [{ opacity: 0.6 }, { opacity: 1 }], { duration: 175 });
     } else if (before.panel && !panel) {
-      if (before.panel !== "sessions") revealPane(document.querySelector(".voice-stage"), -8, 0);
+      revealPane(document.querySelector(".voice-stage"), -8, 0);
       revealPane(document.querySelector(conversation), 12, 0, 25);
     }
   }, [panel, dark]);
@@ -90,7 +87,7 @@ export function HaloNavigation({
   onPanel,
 }: {
   panel: string | undefined;
-  onPanel: (panel?: "sessions" | "settings") => void;
+  onPanel: (panel?: "settings") => void;
 }) {
   useWorkspaceMotion(panel, useDark());
   useEffect(() => {
@@ -113,22 +110,7 @@ export function HaloNavigation({
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [panel, onPanel]);
-  const sessions = panel === "sessions";
-  const settings = panel !== undefined && !sessions;
-  const sessionsButton = (
-    <button
-      type="button"
-      data-halo-page="sessions"
-      aria-label="Sessions"
-      title="Sessions"
-      aria-expanded={sessions}
-      aria-controls="sessions-panel"
-      onClick={() => onPanel(sessions ? undefined : "sessions")}
-    >
-      <History aria-hidden="true" />
-      <span>Sessions</span>
-    </button>
-  );
+  const settings = panel !== undefined;
   const openSettings = () => {
     if (!settings) onPanel("settings");
   };
@@ -140,7 +122,6 @@ export function HaloNavigation({
             <ScanEye aria-hidden="true" />
             Overseer
           </span>
-          {sessionsButton}
           <div className="halo-tabs">
             <button
               type="button"
@@ -174,7 +155,6 @@ export function HaloNavigation({
         >
           <Settings aria-hidden="true" />
         </button>
-        {sessionsButton}
       </div>
     </>
   );
