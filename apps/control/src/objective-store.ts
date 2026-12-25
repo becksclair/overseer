@@ -579,7 +579,11 @@ export function forgetInObjectives(database: Database, sessionId: string): void 
   forget(database, sessionId, (turn) => !isReadable(database, turn));
 }
 
-function forget(database: Database, sessionId: string, isGone: (turn: TurnRef) => boolean): void {
+function forget(
+  database: Database,
+  sessionId: string,
+  isGone: (turn: TurnRef, objectiveId: string) => boolean,
+): void {
   const now = new Date().toISOString();
   for (const { id } of database
     .query<{ id: string }, [string]>(
@@ -590,7 +594,7 @@ function forget(database: Database, sessionId: string, isGone: (turn: TurnRef) =
     const objective = readObjective(database, id)!;
     const cleaned = withoutTurns(
       objective,
-      (turn) => turn.sessionId === sessionId && isGone(turn),
+      (turn) => turn.sessionId === sessionId && isGone(turn, id),
       now,
     );
     if (cleaned === objective) continue;
@@ -601,7 +605,8 @@ function forget(database: Database, sessionId: string, isGone: (turn: TurnRef) =
       id,
     );
     if (pointer) withdrawPointer(database, pointer.pointerId);
-    // Another objective may have learned it from this one. Nothing says which part.
-    if (id !== sessionId) forget(database, id, () => true);
+    // Another objective may have learned it from this one. Nothing says which part. What this one
+    // worked out in its own leg says itself what it rests on.
+    if (id !== sessionId) forget(database, id, (_, learner) => learner !== id);
   }
 }

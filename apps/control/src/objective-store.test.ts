@@ -1072,6 +1072,35 @@ describe("forgetting", () => {
     expect(world.store.read(other.id)!.evidence).toEqual([]);
   });
 
+  test("what it worked out in its own leg from something else stays", () => {
+    const { world, later, objective } = withTwoTurns();
+    const other = world.create(world.asked("Buy a new lamp"));
+    world.update(
+      other,
+      { evidence: [{ text: "The old lamp is lost", sources: [] }] },
+      heard(objective),
+    );
+    world.update(
+      objective,
+      {
+        evidence: [{ id: "torn", text: "The label is torn", sources: [] }],
+        steps: [{ op: "add", id: "label", text: "Print the label again", evidence: ["torn"] }],
+      },
+      heard(objective),
+    );
+
+    excludeTask(world.ledger, "today", later.turn.id);
+    const left = world.store.read(objective.id)!;
+    expect(left.evidence).toMatchObject([
+      { id: "sent" },
+      { id: "torn", text: "The label is torn" },
+    ]);
+    expect(left.steps.at(-1)).toMatchObject({ id: "label", evidence: ["torn"] });
+    expect(left.isUnconfirmed).toBeUndefined();
+    expect(left.state).toBe("active");
+    expect(world.store.read(other.id)!.evidence).toEqual([]);
+  });
+
   test("one message goes from two objectives that also learned from each other", () => {
     const world = open();
     const later = world.asked("The parcel is lost");
