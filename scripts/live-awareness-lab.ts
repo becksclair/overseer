@@ -738,6 +738,22 @@ export async function openLab(options: {
             payload: payload ? (JSON.parse(payload) as Record<string, unknown>) : null,
           }));
       },
+      /**
+       * Waits until the daemon has read the finished call, which decides what its card holds. One that
+       * failed to is a result too: then the chat keeps every answer.
+       */
+      async callRead(sessionId: string) {
+        using ledger = new Database(database, { readonly: true });
+        ledger.run("PRAGMA busy_timeout = 5000");
+        const unread = ledger.query<unknown, [string]>(
+          "SELECT 1 FROM call_records WHERE voice_session_id = ? AND brief IS NULL",
+        );
+        await until(
+          "the brief of the call",
+          45_000,
+          () => !unread.get(sessionId) || undefined,
+        ).catch((error: unknown) => console.warn(String(error)));
+      },
       /** What was put on running work, and the call records the chat draws its cards from. */
       requestsAndCalls(sessionId: string) {
         // Not read-only: the store of call records creates its own table.

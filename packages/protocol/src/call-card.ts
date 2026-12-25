@@ -29,8 +29,9 @@ export const sessionCallSchema = z.object({
     z.object({ state: z.literal("ready"), text: z.string().min(1) }),
   ]),
   /**
-   * The written answers the call was given to tell, in order. They belong to its card, however much
-   * of them she said. Any other answer stays in the chat. An older daemon names none.
+   * The written answers whose substance she told on the call, in order. They belong to its card. The
+   * chat keeps every answer that is not named here. A call from before that was judged names each
+   * answer it was given, and an older daemon names none.
    */
   answers: z
     .array(
