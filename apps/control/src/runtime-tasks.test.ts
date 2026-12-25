@@ -479,7 +479,9 @@ describe("sending work back to the operator", () => {
     "withdrawn",
     "approved in vain",
     "approved in vain while the answer was written",
+    "approved for a call of the operator's own",
     "answered after its task",
+    "answered before a Reset",
     "lost to a phone call after its task",
     "asked again behind a newer card",
     "not shown",
@@ -489,6 +491,7 @@ describe("sending work back to the operator", () => {
     async (ending) => {
       const chat = ending === "a chat message for an app that shows only emails";
       const canShow = ending !== "not shown";
+      const ownCall = ending === "approved for a call of the operator's own";
       let phoneCall = false;
       let foreground: OperatorToolBinding | undefined;
       const dir = mkdtempSync(join(tmpdir(), "overseer-voice-email-"));
@@ -540,7 +543,7 @@ describe("sending work back to the operator", () => {
             mayAlreadyBeSent: false,
           },
           refuse: (reason) => (refusal = reason),
-          outcome: cameTo.promise,
+          ...(!ownCall && { outcome: cameTo.promise }),
           signal: abort.signal,
         };
         if (chat)
@@ -579,7 +582,7 @@ describe("sending work back to the operator", () => {
         });
         expect(openAiRealtime.watched).toHaveLength(1);
 
-        if (ending.startsWith("approved in vain")) {
+        if (ending.startsWith("approved")) {
           const approve = ({ approvalId, taskId }: typeof shown) =>
             inbox.socket.send(
               JSON.stringify({
@@ -592,6 +595,22 @@ describe("sending work back to the operator", () => {
           approve(shown);
           expect(await asking).toBeTrue();
           expect(openAiRealtime.watched.at(-1)).not.toHaveProperty("toSay");
+          const finish = async (text: string) => {
+            operatorReply(operator, "answer", text);
+            operator.emit({
+              kind: "completed",
+              eventId: "done",
+              threadId: operator.target.threadId,
+              lastPromptId: operator.actions.at(-1)!.commandId,
+            });
+            await until(() => JSON.stringify(openAiRealtime.outputs).includes(text));
+          };
+          if (ownCall) {
+            // It got the owner's answer with its call, so its own answer is not older than that.
+            await finish("I watch that inbox for you now");
+            expect(openAiRealtime.watched.at(-1)!.brief).toContain("The owner approved the card");
+            return;
+          }
           cameTo.resolve("not_run");
           await until(() => openAiRealtime.watched.length === 3);
           const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
@@ -602,14 +621,7 @@ describe("sending work back to the operator", () => {
 
           if (ending !== "approved in vain") {
             // Its answer says what was true before the tap, and she is to say that answer.
-            operatorReply(operator, "answer", "The email still waits for your approval");
-            operator.emit({
-              kind: "completed",
-              eventId: "done",
-              threadId: operator.target.threadId,
-              lastPromptId: operator.actions.at(-1)!.commandId,
-            });
-            await until(() => JSON.stringify(openAiRealtime.outputs).includes("still waits"));
+            await finish("The email still waits for your approval");
             expect(openAiRealtime.watched.at(-1)!.brief).toContain(
               "written before its author knew",
             );
@@ -664,7 +676,7 @@ describe("sending work back to the operator", () => {
             expect(await authorizePluginCall!(email)).toBeFalse();
             return;
           }
-          const approves = ending === "answered after its task";
+          const approves = ending.startsWith("answered");
           inbox.socket.send(
             JSON.stringify({
               ...ownerCommand("voice-1", session.connectionEpoch, "answer-email"),
@@ -696,6 +708,17 @@ describe("sending work back to the operator", () => {
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
+
+          if (ending === "answered before a Reset") {
+            inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+            while (!(await inbox.type("command")).outcome.reset);
+            const told = openAiRealtime.watched.length;
+            cameTo.resolve("unknown");
+            await Bun.sleep(0);
+            // The call still goes on, but in a conversation that never heard of this.
+            expect(openAiRealtime.watched).toHaveLength(told);
+            return;
+          }
 
           // The task that asked is over, so the next one carries what came of it.
           cameTo.resolve("unknown");

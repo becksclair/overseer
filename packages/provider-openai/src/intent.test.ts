@@ -674,6 +674,69 @@ const judgeScreenTurn = async (
   };
 };
 
+/** The same with her camera on beside an offered phone screen, which was offered three turns ago. */
+const judgeSource = async (
+  choice: string,
+  shown: string,
+  input: Partial<TurnIntentRequest> = {},
+) => {
+  const { bodies, fetcher } = answering([
+    { choice, confidence: 0.9 },
+    { choice: shown, confidence: 0.4 },
+  ]);
+  const about: string[] = [];
+  const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+    dialogue: [
+      { role: "user", text: "Watch me cook." },
+      { role: "assistant", text: "Front row seat." },
+      { role: "user", text: "Thanks, love." },
+      { role: "assistant", text: "Any time." },
+      { role: "user", text: "How much is it?" },
+    ],
+    allowVisual: true,
+    allowHangup: true,
+    cameraOn: true,
+    screenOffered: true,
+    saidSinceOffer: 3,
+    onOfferedScreen: (told) => about.push(told),
+    ...input,
+  });
+  const { input: heard, questions } = bodies[0] as {
+    input: Array<{ role: string; content: unknown }>;
+    questions: Array<{ name: string; choices: Array<{ value: string }> }>;
+  };
+  return { intent, about, heard, shown: questions.find(({ name }) => name === "shown") };
+};
+
+test("with a camera and a phone screen on show, which one the turn is about is asked too", async () => {
+  const phone = await judgeSource("none", "phone_screen");
+  expect(phone).toMatchObject({ intent: "visual", about: ["yes"] });
+  expect(phone.shown!.choices.map(({ value }) => value)).toContain("camera");
+  // The offer stands where it was made, so the judge can tell what was said since.
+  const place = phone.heard.findIndex(({ content }) =>
+    JSON.stringify(content).includes("offers her phone screen here"),
+  );
+  expect(phone.heard.length - place).toBe(4);
+
+  // The camera's own questions keep their route, and neither is looked at on a guess.
+  expect(await judgeSource("visual", "camera")).toMatchObject({ intent: "visual", about: [] });
+  expect(await judgeSource("none", "camera")).toMatchObject({ intent: "none", about: [] });
+  expect(await judgeSource("delegate", "nothing")).toMatchObject({ intent: "delegate", about: [] });
+  for (const choice of ["visual", "none"])
+    expect(await judgeSource(choice, "unclear")).toMatchObject({
+      intent: "none",
+      about: ["unclear"],
+    });
+  expect(await judgeSource("hangup", "phone_screen")).toMatchObject({
+    intent: "hangup",
+    about: [],
+  });
+
+  // With one thing to look at there is nothing to tell apart.
+  expect((await judgeSource("none", "nothing", { screenOffered: false })).shown).toBeUndefined();
+  expect((await judgeSource("none", "nothing", { cameraOn: false })).shown).toBeUndefined();
+});
+
 test("whether to look at the screen is a question of its own, beside what the turn asks for", async () => {
   // A look never competes with the other things a turn can ask for.
   expect(await judgeScreenTurn("none", "no")).toMatchObject({

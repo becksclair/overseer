@@ -3578,7 +3578,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined;
     // What she is given to say would otherwise count for more than what she knows about the card.
     const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
-    if (generation && service.ownerCardNews(claimed.sessionId, generation))
+    if (
+      event.type === "TaskCompleted" &&
+      generation &&
+      service.ownerCardsUnknownAt(claimed.sessionId, generation, Date.parse(event.createdAt))
+    )
       realtime.noteWatch?.({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
@@ -6484,6 +6488,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
+        const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
+        if (change.threadGeneration !== threadGeneration) return;
         const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
         options.openAiRealtime?.noteWatch?.({
           voiceSessionId: change.sessionId,

@@ -111,12 +111,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting": {
+          const unsure = "no se sabe si llegó a hacerse, así que esta podría hacerlo dos veces";
           const before =
             earlier &&
             {
               not_run: "se quedó en nada antes de llegar al plugin",
               refused: "el plugin respondió con un error",
-              unknown: "no se sabe si llegó a hacerse, así que esta podría hacerlo dos veces",
+              unreadable: unsure,
+              unknown: unsure,
             }[earlier];
           return `A la espera de su respuesta: tiene en pantalla una tarjeta de aprobación con ${subject}, completo. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}. Esta es una pregunta nueva, aún sin responder: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
         }
@@ -128,8 +130,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. No llegó al plugin. ${unseen} Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.${say}`;
         case "refused":
           return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}. ${unseen} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
+        case "unreadable":
         case "unknown":
-          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. Se le pidió al plugin y no respondió. ${unseen} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
+          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. ${state === "unknown" ? "No llegó respuesta del plugin." : "El plugin respondió, pero Overseer no pudo leer la respuesta."} ${unseen} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
         case "declined":
           return `Ha rechazado la tarjeta con ${subject}. ${undone}`;
         case "unanswered":

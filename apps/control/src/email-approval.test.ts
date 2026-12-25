@@ -307,6 +307,7 @@ async function mailbox(
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
     news: () => approvals.news(sessionId, 1),
+    unknownAt: (writtenAt: number) => approvals.unknownAt(sessionId, 1, writtenAt),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
     async run(code: string, signal?: AbortSignal) {
@@ -322,6 +323,8 @@ async function mailbox(
       sessions.clear();
       await pool.callTool(id, "show_draft", { draftId: "D1" }).catch(() => {});
     },
+    /** The connection ends, and what was asked over it gets no answer. */
+    lose: () => pool.evict(id),
     connections: () => sessions.size,
     card: () => until(() => approvals.currentCard(scope), "an approval card"),
     file: (approvalId: string, index: number) => approvals.file(scope, approvalId, index),
@@ -838,6 +841,55 @@ test("a second card says what became of the one the owner had approved", async (
   }
 });
 
+test("a card that is up hears what becomes of an earlier one whose call was still under way", async () => {
+  await using mail = await mailbox();
+  const started = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  mail.state.sending = { started: started.resolve, delivered: delivered.promise };
+  const sending = mail.run(send);
+  const first = await mail.card();
+  mail.answer(first.approvalId, "approve");
+  await started.promise;
+
+  const again = mail.run(send);
+  const second = await mail.card();
+  expect(mail.changes.at(-1)).toMatchObject({ approvalId: second.approvalId, state: "waiting" });
+  expect(mail.changes.at(-1)).not.toHaveProperty("earlier");
+
+  await mail.lose();
+  await sending;
+  delivered.resolve();
+  // This one could send it a second time, so the voice must not hear of the first one alone.
+  expect(mail.changes.slice(-2)).toMatchObject([
+    { approvalId: first.approvalId, state: "unknown" },
+    { approvalId: second.approvalId, state: "waiting", earlier: "unknown" },
+  ]);
+  mail.answer(second.approvalId, "deny");
+  await again;
+});
+
+test("only what was written before the operator could know of a card is older than it", async () => {
+  await using mail = await mailbox();
+  expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
+
+  const sending = mail.run(send);
+  const card = await mail.card();
+  const up = mail.cards(1)[0]!.since;
+  expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
+  mail.news()!.accepted();
+  expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
+  // What it hears now does not change what it had written.
+  expect(mail.unknownAt(up - 1)).toBeTrue();
+
+  await mail.lose();
+  mail.answer(card.approvalId, "approve");
+  await sending;
+  expect(mail.cards(1)).toMatchObject([{ state: "not_run" }]);
+  expect(mail.unknownAt(Date.now() + 1)).toBeTrue();
+  mail.news()!.accepted();
+  expect(mail.unknownAt(Date.now() + 1)).toBeFalse();
+});
+
 test("characters a reader cannot see are left out and pointed out", async () => {
   await using mail = await mailbox();
   mail.state.draft = { ...syntheticDraft(), subject: "Pay\u202E now", text: "One\u2028Two" };
@@ -995,6 +1047,7 @@ for (const locale of ["en", "es-ES"] as const) {
   const told = controlPrompts(locale).approvalCardBrief;
   const card = {
     sessionId: "voice-1",
+    threadGeneration: 1,
     taskId: "task-1",
     approvalId: "card-1",
     plugin: "whatsapp",
@@ -1008,11 +1061,13 @@ for (const locale of ["en", "es-ES"] as const) {
       ["waiting", undefined],
       ["waiting", "not_run"],
       ["waiting", "refused"],
+      ["waiting", "unreadable"],
       ["waiting", "unknown"],
       ["approved", undefined],
       ["done", undefined],
       ["not_run", undefined],
       ["refused", undefined],
+      ["unreadable", undefined],
       ["unknown", undefined],
     ] as const) {
       for (const toSay of [undefined, "no card", "new card"] as const) {

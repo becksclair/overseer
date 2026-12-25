@@ -38,7 +38,7 @@ import type {
   PluginPermissionTier,
   PluginStateStore,
 } from "./plugin-state-store.ts";
-import { CallHttpTransport, makeCall } from "./portable-mcp-call.ts";
+import { answerBehind, CallHttpTransport, makeCall, noteAnswers } from "./portable-mcp-call.ts";
 import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   attachStdioEventsCapabilitySniffer,
@@ -336,9 +336,10 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
 
 /**
  * What a call came to once it was allowed. `not_run`: nothing reached the server. `refused`: the
- * server answered with an error. `unknown`: it was asked, and no answer came that says.
+ * server answered with an error. `unreadable`: it answered, and Overseer cannot use the answer.
+ * `unknown`: it was asked, and no answer came.
  */
-export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unknown";
+export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" | "unknown";
 
 export type PortableMcpCallAuthorization = (invocation: {
   plugin: string;
@@ -1341,6 +1342,11 @@ export class PortableMcpPool {
     const timeoutMs = card.reviewed ? MAX_CALL_TIMEOUT_MS : limitMs;
     const started = performance.now();
     cameTo = "unknown";
+    const maySend = card.reviewed
+      ? " The owner approved this message and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it."
+      : "";
+    const unreadable = (reason: string) =>
+      `The plugin answered the call "${toolName}", but Overseer cannot use the answer. ${reason}${maySend}`;
     try {
       const result = await this.#callOnServer(
         conn,
@@ -1355,7 +1361,8 @@ export class PortableMcpPool {
         result.structuredContent !== undefined &&
         !validator.getValidator(rawTool.outputSchema)(result.structuredContent).valid
       ) {
-        throw new PortableMcpError("The MCP result did not match the declared output schema.");
+        cameTo = "unreadable";
+        throw new PortableMcpError(unreadable("It did not match the declared output schema."));
       }
       cameTo = result.isError ? "refused" : "done";
       const said = extractToolText(result as { content?: unknown[]; structuredContent?: unknown });
@@ -1394,9 +1401,20 @@ export class PortableMcpPool {
         error instanceof Error ? error.message : String(error),
         files,
       );
+      const answer = answerBehind(error);
+      if (answer === "result") {
+        cameTo = "unreadable";
+        throw new PortableMcpError(unreadable(`${reason}.`));
+      }
+      if (answer === "error") {
+        cameTo = "refused";
+        throw new PortableMcpError(
+          `Plugin MCP call "${toolName}" was answered with an error: ${reason}.${card.reviewed ? " The owner approved this message and does not know that yet. Unless the error settles it, find out whether it was sent before trying again: sent twice, it arrives twice." : ""}`,
+        );
+      }
       if (card.reviewed) {
         throw new PortableMcpError(
-          `Plugin MCP call "${toolName}" got no answer: ${reason}. The owner approved this message and it may or may not have been sent, which they do not know yet. Find out which before trying again: sent twice, it arrives twice. A draft that still looks unsent does not settle it.`,
+          `Plugin MCP call "${toolName}" got no answer: ${reason}.${maySend}`,
         );
       }
       throw new PortableMcpError(`Plugin MCP call "${toolName}" failed: ${reason}`);
@@ -1754,6 +1772,7 @@ export class PortableMcpPool {
         });
       }
 
+      noteAnswers(transport);
       await client.connect(transport, {
         timeout: LIST_TOOLS_TIMEOUT_MS,
       });

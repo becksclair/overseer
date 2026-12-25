@@ -70,7 +70,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   visualArmedNote:
     "Hay una captura de pantalla preparada para su próxima pregunta. Acusa recibo brevemente y espera al resultado visual; no respondas a ciegas ni digas que no puedes ver su pantalla.",
   androidScreenOfferNote:
-    "Ha ofrecido la pantalla de su móvil para su próxima intervención. Si pregunta por ella, espera al resultado del lector de pantalla antes de responder. Atiende con normalidad las peticiones que no tengan que ver.",
+    "Ha ofrecido la pantalla de su móvil. Sigue disponible hasta que pregunte por ella o la retire. Cuando pregunte por ella, espera al resultado del lector de pantalla antes de responder. Atiende con normalidad las peticiones que no tengan que ver.",
   cameraOnNote:
     "Su vídeo de cámara en directo ya está encendido. Puedes ver directamente en tiempo real lo que muestra su cámara. No anuncies este cambio. Responde directamente desde lo que ves a preguntas sobre la vista actual; delega los ajustes físicos de la cámara por separado. Tras confirmar el movimiento, mira el nuevo vídeo en directo y responde a la pregunta original aunque el controlador no pueda sacar fotos. La vista temporal se restaura sola tras el plazo de inactividad indicado. Delega las peticiones de restaurar antes. Confirma la restauración solo si se ha verificado. Delega el análisis visual solo para revisar momentos anteriores de la llamada, leer texto fino o identificar lugares en exteriores. No puedes vigilar peligros: nunca ofrezcas ni aceptes avisarle del tráfico ni de ningún otro riesgo.",
   cameraOffNote:
@@ -447,6 +447,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "El control del ordenador está apagado. Pídele que lo encienda para manejar su Mac.",
   androidScreenNotNeeded:
     "Este turno no necesita la pantalla del móvil ofrecida. Atiende la petición con normalidad.",
+  androidScreenUnclear:
+    "Estas palabras pueden referirse a la pantalla del móvil que ha ofrecido o a otra cosa que te está enseñando, y no dicen a cuál. La pantalla del móvil no se ha leído para ellas y sigue disponible.",
   desktopUnverifiedRest: "No he podido verificar el resto de esa petición del Mac.",
   desktopUnverifiedOutcome: "No he podido verificar el resultado de esa petición del Mac.",
   desktopStopUpdate:

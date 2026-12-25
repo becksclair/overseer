@@ -64,6 +64,8 @@ export type ApprovedSender = { name: string; draftsFreely: boolean };
 /** A card appearing or going and what the call it allowed came to, without what the message says. */
 export type PluginApprovalChange = {
   sessionId: string;
+  /** The conversation it belongs to. A call can end after a Reset has left that behind. */
+  threadGeneration: number;
   taskId: string;
   approvalId: string;
   plugin: string;
@@ -78,19 +80,20 @@ export type PluginApprovalChange = {
 
 /** A card that is up now, or one the owner approved and what has become of the call so far. */
 export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
-  threadGeneration: number;
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
   state: "waiting" | "approved" | AllowedCallOutcome;
-  /** The state in which the operator last heard of it. */
-  told?: OwnerCard["state"];
+  /** Since when it stands like this. */
+  since: number;
+  /** The state in which the operator last heard of it, and when. */
+  told?: { state: OwnerCard["state"]; at: number };
 };
 
 /** Whether the owner approved something that did not come about, or may not have. */
 export const cameToNothing = (
   state: PluginApprovalChange["state"],
 ): state is Exclude<AllowedCallOutcome, "done"> =>
-  state === "not_run" || state === "refused" || state === "unknown";
+  state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 function ownerCardsBrief(cards: readonly OwnerCard[]): string {
@@ -107,6 +110,8 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
         done: "The plugin answered it, and the worker reports with what.",
         not_run: "It came to nothing before it reached the plugin, and that approval is used up.",
         refused: "The plugin answered it with an error.",
+        unreadable:
+          "The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through.",
         unknown: "No answer came back, so nobody knows whether it went through.",
       }[state];
       const unseen = cameToNothing(state)
@@ -119,9 +124,12 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
 
 export type OwnerCardNews = { text: string; taskIds: string[]; accepted: () => void };
 
-/** Whether two cards ask for the same thing, as far as the owner can tell them apart by name. */
-const isSame = (one: OwnerCard, other: Pick<OwnerCard, "plugin" | "tool" | "to">) =>
-  one.plugin === other.plugin && one.tool === other.tool && one.to === other.to;
+/** Whether two cards of a conversation ask for the same, as far as names tell them apart. */
+const isSame = (one: OwnerCard, other: OwnerCard) =>
+  one.threadGeneration === other.threadGeneration &&
+  one.plugin === other.plugin &&
+  one.tool === other.tool &&
+  one.to === other.to;
 
 function recipients(message: OutgoingMessage): string | undefined {
   const names =
@@ -137,6 +145,9 @@ type Pending = {
   owner: DaemonToolOwner;
   card: PluginMcpApproval;
   files: ReviewedFiles | undefined;
+  shown: OwnerCard;
+  /** Says again that this card waits, with what has become of an earlier one by now. */
+  retell(): void;
   current(): boolean;
   finish(outcome: PluginApprovalOutcome): void;
 };
@@ -234,15 +245,29 @@ export class PluginApprovals {
    */
   news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
     const cards = this.cards(sessionId, threadGeneration).filter(
-      ({ state, told }) => state !== "done" && state !== told,
+      ({ state, told }) => state !== "done" && state !== told?.state,
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
       text: ownerCardsBrief(cards),
       taskIds: cards.map(({ taskId }) => taskId),
-      accepted: () => cards.forEach((card, index) => (card.told = states[index])),
+      accepted: () => {
+        const at = Date.now();
+        cards.forEach((card, index) => (card.told = { state: states[index]!, at }));
+      },
     };
+  }
+
+  /**
+   * Whether the operator could not know how it stands with these cards when it wrote something at
+   * `writtenAt`. What was done it learns from its worker.
+   */
+  unknownAt(sessionId: string, threadGeneration: number, writtenAt: number): boolean {
+    return this.cards(sessionId, threadGeneration).some(({ state, since, told }) => {
+      if (since > writtenAt) return true;
+      return state !== "done" && !(told?.state === state && told.at <= writtenAt);
+    });
   }
 
   /** The latest card for the same thing after this one, unless the owner did not approve it. */
@@ -387,8 +412,10 @@ export class PluginApprovals {
           });
 
       const to = message && recipients(message);
+      const { threadGeneration } = scope;
       const about = {
         sessionId: session,
+        threadGeneration,
         taskId: scope.taskId,
         approvalId: card.approvalId,
         plugin: safePlugin,
@@ -396,12 +423,15 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(to && { to }),
       };
-      const { threadGeneration } = scope;
       const others = this.cards(session, threadGeneration);
-      const before = others.findLast((other) => isSame(other, about))?.state;
-      const shown: OwnerCard = { ...about, threadGeneration, at: Date.now(), state: "waiting" };
+      const since = Date.now();
+      const shown: OwnerCard = { ...about, at: since, since, state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
+        // One that is still under way says nothing yet, and may end while this card is up.
+        const before = others.findLast(
+          (other) => other.state !== "approved" && isSame(other, shown),
+        )?.state;
         const earlier = before && cameToNothing(before) && { earlier: before };
         this.onChange?.({ ...about, state, ...earlier });
       };
@@ -426,16 +456,22 @@ export class PluginApprovals {
           if (this.#pending.get(session)?.card.approvalId === card.approvalId) {
             this.#pending.delete(session);
           }
-          if (result === "approved") Object.assign(shown, { state: result, at: Date.now() });
-          else this.#cards.set(session, [...others]);
+          if (result === "approved") {
+            const at = Date.now();
+            // Without an outcome to wait for, the operator makes the call itself and sees it.
+            const told = !callOutcome && { told: { state: result, at } };
+            Object.assign(shown, { state: result, at, since: at, ...told });
+          } else this.#cards.set(session, [...others]);
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();
           report(result);
           if (result !== "approved") return;
           void callOutcome?.then((cameTo) => {
-            shown.state = cameTo;
+            Object.assign(shown, { state: cameTo, since: Date.now() });
             report(cameTo);
+            const up = this.#pending.get(session);
+            if (cameToNothing(cameTo) && up && isSame(up.shown, shown)) up.retell();
           });
         };
         const withdraw = () => finish("withdrawn");
@@ -448,6 +484,8 @@ export class PluginApprovals {
           owner: scope,
           card,
           files,
+          shown,
+          retell: () => report("waiting"),
           current: () => lost() === undefined,
           finish,
         });
