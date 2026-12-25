@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "bun:test";
 import type { ProblemReportLaunch } from "@overseer/operator-contract";
-import { PROBLEM_REPORT_SKILL_PATH } from "./problem-reports.ts";
+import { append, reset, startSession } from "./main-conversation-fixture.ts";
+import { PROBLEM_REPORT_SKILL_PATH, ProblemReports } from "./problem-reports.ts";
 import { createControlService, Ledger } from "./service.ts";
 import { startBoundSession } from "./test-support.ts";
 
@@ -105,6 +106,59 @@ test("report retries send the original conversation once and return its receipt 
     expect(calls.at(-1)!.message).not.toContain("Before send");
   } finally {
     await service.close();
+    ledger.close();
+  }
+});
+
+test("a report leaves out what a Reset cleared, and says how much", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    startSession(ledger, "session");
+    const say = (leg: string, text: string) => {
+      ledger.usage.upsertVoiceUsage({
+        voiceSessionId: "session",
+        providerSessionId: leg,
+        logicalCallId: leg,
+        seconds: 1,
+      });
+      const turnId = `voice:${leg}:user:${crypto.randomUUID()}`;
+      append(ledger, "session", {
+        eventId: turnId,
+        source: "openai",
+        type: "UserTurnFinal",
+        payload: { turnId, text },
+      });
+    };
+    const messages: string[] = [];
+    const reports = new ProblemReports(ledger, async ({ message }) => {
+      messages.push(message);
+      if (messages.length === 1) throw new Error("T3 response lost");
+      return { threadId: "repair", link: "https://t3.example/threads/env/repair" };
+    });
+    const report = {
+      requestId: crypto.randomUUID(),
+      sessionId: "session",
+      description: "Correct the reply",
+      platform: "desktop" as const,
+      appVersion: "1.2.3",
+      choice: { instanceId: "codex", model: "chosen", effort: "high" },
+      images: [],
+    };
+    say("first", "The surprise is a kayak.");
+    await expect(reports.submit(report)).rejects.toThrow("T3 response lost");
+    expect(messages[0]).toContain("kayak");
+
+    reset(ledger, "session");
+    say("first", "Hide the kayak behind the boathouse.");
+    say("second", "What is the weather?");
+    // A retry of the first report, and a new one.
+    await reports.submit(report);
+    await reports.submit({ ...report, requestId: crypto.randomUUID() });
+    for (const message of messages.slice(1)) expect(message).not.toContain("kayak");
+    expect(messages[1]).toMatch(/"leftOutAfterReset":[1-9]/u);
+    expect(messages[2]).toContain("What is the weather?");
+    expect(messages[2]).toContain('"leftOutAfterReset":1}');
+  } finally {
     ledger.close();
   }
 });

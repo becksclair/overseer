@@ -7,6 +7,7 @@ import {
   type ProblemReportResult,
 } from "@overseer/protocol";
 import type { OperatorManagerContract } from "@overseer/operator-contract";
+import { readCleared } from "./call-limits.ts";
 import { mediaMime, safeFilename } from "./display-assets.ts";
 import type { Ledger } from "./ledger.ts";
 
@@ -113,19 +114,24 @@ export class ProblemReports {
       return problemReportResultSchema.parse(JSON.parse(boundary.receipt_json));
     const pending = this.pending.get(key);
     if (pending) return pending;
-    const events = report.sessionId
+    // A coding thread reads them, so what a Reset cleared stays out, also from a retry after it.
+    const cleared = report.sessionId ? readCleared(db, report.sessionId) : undefined;
+    const recorded = report.sessionId
       ? this.ledger
           .replay(report.sessionId, boundary.context_start)
           .events.filter((event) => event.sequence <= boundary.through_sequence)
-          .map(({ sequence, createdAt, type, source, taskId, payload }) => ({
-            sequence,
-            createdAt,
-            type,
-            source,
-            taskId,
-            payload,
-          }))
       : [];
+    const events = recorded
+      .filter((event) => !cleared?.hides(event))
+      .map(({ sequence, createdAt, type, source, taskId, payload }) => ({
+        sequence,
+        createdAt,
+        type,
+        source,
+        taskId,
+        payload,
+      }));
+    const leftOutAfterReset = recorded.length - events.length;
     const evidence = {
       platform: report.platform,
       appVersion: report.appVersion,
@@ -134,6 +140,7 @@ export class ProblemReports {
       capturedAt: boundary.captured_at,
       throughSequence: boundary.through_sequence,
       events,
+      ...(leftOutAfterReset > 0 && { leftOutAfterReset }),
     };
     const submission = this.launch({
       requestId: key,
