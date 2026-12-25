@@ -450,19 +450,24 @@ export async function proveRemoval(page, look) {
     for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
       await hidden.waitFor({ state: "hidden" });
     assert.equal(await input.inputValue(), "");
-    for (const gone of ["Private and", "The road follows"])
-      assert.equal(await page.getByText(gone).count(), 0);
+    // The rows go with the next drawing, and do not come back.
+    const gone = page.getByText(/Private and|The road follows/u);
+    await gone.first().waitFor({ state: "detached" });
     const stored = await page.evaluate(async () => {
-      const databases = await new Promise((resolve) => {
+      const databases = await new Promise((resolve, reject) => {
         const open = indexedDB.open("overseer-unsent", 1);
+        open.addEventListener("error", () => reject(open.error));
         open.addEventListener("success", () => {
           const all = open.result.transaction("unsent").objectStore("unsent").getAll();
+          all.addEventListener("error", () => reject(all.error));
           all.addEventListener("success", () => resolve(all.result));
         });
       });
       return JSON.stringify([{ ...localStorage }, databases]);
     });
     assert(!stored.includes("Private and"), "Nothing private is stored");
+    await page.waitForTimeout(500);
+    assert.equal(await gone.count(), 0);
   };
   const writePrivately = async () => {
     await page.evaluate(() => window.qaCall.drop());

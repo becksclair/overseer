@@ -28,22 +28,31 @@ async function setup(way: Way) {
   /** The leg in the newest answer that is here, by when the daemon took the question. */
   let taken = 0;
   let newest = { at: 0, leg: "sample", came: 0, before: "sample" };
+  /**
+   * The questions up to here are from before the owner sent it or from before its file was there,
+   * so only a later answer says where it belongs now.
+   */
+  let outdated = 0;
   /** What goes out in the same instant as an answer arrives cannot know it yet. */
   const belongs = (leg: string | undefined) =>
     leg === newest.leg || (Date.now() === newest.came && leg === newest.before);
-  /** What went out, and whether that was over the right connection at that moment. */
-  const out: { what: string; leg: string | undefined; isRight: boolean }[] = [];
+  const out: { what: string; leg: string | undefined }[] = [];
+  /** What went out over the wrong connection or without asking, and what ran beside it. */
+  const wrong: string[] = [];
   let connection: { sessionId: string } | undefined;
   /** Commands go one after the other, each after the receipt of the one before. */
   let commands: Promise<unknown> = Promise.resolve();
   let isBusy = false;
   let isVisiting = false;
-  const note = (what: string) =>
-    out.push({
-      what,
-      leg: connection?.sessionId,
-      isRight: !isVisiting && belongs(connection?.sessionId),
-    });
+  /** Messages that have their connection and are not there yet. */
+  let onTheWay = 0;
+  function note(what: string) {
+    const leg = connection?.sessionId;
+    out.push({ what, leg });
+    if (isVisiting) wrong.push(`${what} during a visit`);
+    else if (!belongs(leg)) wrong.push(`${what} to ${leg}`);
+    if (newest.at <= outdated) wrong.push(`${what} without asking`);
+  }
 
   function hold<T>(name: string, work: () => Promise<T>, onGiven: (answer: T) => void) {
     if (!isHeld) return work().then((answer) => (onGiven(answer), answer));
@@ -71,6 +80,20 @@ async function setup(way: Way) {
       held.push(question);
     });
   }
+  /** Something that only takes its time. */
+  const wait = (name: string) =>
+    isHeld
+      ? new Promise<void>((resolve) => {
+          const question: Held = {
+            name,
+            give() {
+              held.splice(held.indexOf(question), 1);
+              resolve();
+            },
+          };
+          held.push(question);
+        })
+      : Promise.resolve();
   const page: ConversationOptions["page"] = (request) => {
     let at = 0;
     return hold(
@@ -125,16 +148,24 @@ async function setup(way: Way) {
     store: { load: async () => [], save: async () => {}, clear: async () => {} },
     keep: () => true,
     warn: none,
-    leg: road,
+    leg: {
+      ...road,
+      send: (work) =>
+        road.send(async (route, confirm) => {
+          onTheWay++;
+          return work(route, confirm).finally(() => onTheWay--);
+        }),
+    },
     canSend: () => connection !== undefined && !isBusy,
     hasArrived: () => false,
     async prepare({ taskId, commandId, files }, route) {
       const { sessionId } = connection!;
       for (const { name } of files) {
-        await Bun.sleep(1);
+        await wait("the file on the device");
         route.check();
         note(`upload ${name}`);
-        await hold("upload", async () => {}, none);
+        await wait("the upload");
+        outdated = taken;
       }
       return { sessionId, taskId, commandId } as MessageCommand;
     },
@@ -153,7 +184,7 @@ async function setup(way: Way) {
   await road.check();
   await Bun.sleep(5);
   isHeld = true;
-  if (way === "a message behind a Stop") commands = hold("Stop", async () => {}, none);
+  if (way === "a message behind a Stop") commands = wait("Stop");
 
   let endVisit: (() => void) | undefined;
   /** What can happen besides the answers, each once. */
@@ -163,11 +194,12 @@ async function setup(way: Way) {
     [
       "send",
       () => {
+        outdated = taken;
         if (way === "a call") {
           isCalling = true;
           const handshake = async (leg: ConversationLeg) => {
             await connect(leg);
-            await hold("the handshake", async () => {}, none);
+            await wait("the handshake");
           };
           void road.call(3_600_000, handshake).then(() => note("call"));
         } else
@@ -184,6 +216,7 @@ async function setup(way: Way) {
         isBusy = true;
         const visit = road.visit(async () => {
           isVisiting = true;
+          if (onTheWay) wrong.push("a visit beside a message");
           await connect({ sessionId: "earlier" });
           await visited;
           connection = undefined;
@@ -202,6 +235,7 @@ async function setup(way: Way) {
   if (way === "a message behind a Stop") steps.delete("visit");
   return {
     out,
+    wrong,
     outbox,
     /** What can happen now. */
     choices(): [string, () => void][] {
@@ -246,20 +280,26 @@ async function setup(way: Way) {
   };
 }
 
-test.each<[Way, number, string[]]>([
-  ["a message with a file", 6, ["upload map.txt", "message"]],
-  ["a message behind a Stop", 7, ["message"]],
-  ["a call", 7, ["call"]],
+test.each<[Way, string, string[]]>([
+  ["a message with a file", "another persona", ["upload map.txt", "message"]],
+  ["a message with a file", "read again", ["upload map.txt", "message"]],
+  ["a message with a file", "send", ["upload map.txt", "message"]],
+  ["a message with a file", "visit", ["upload map.txt", "message"]],
+  ["a message behind a Stop", "anything", ["message"]],
+  ["a call", "anything", ["call"]],
 ])(
-  "%s goes only to the leg of the newest answer, in whatever order all comes",
-  // Each order of the first steps, so many. What comes after them runs in the order it began.
-  async (way, depth, all) => {
+  "%s goes only to the leg of the newest answer, in whatever order all comes: %s first",
+  // Each order of the first seven steps. What comes after them runs in the order it began.
+  async (way, first, all) => {
     let orders = 0;
-    let pending: number[][] = [[]];
+    const beginnings = (await setup(way)).choices().map(([name], at) => ({ name, at }));
+    let pending = beginnings
+      .filter(({ name }) => first === "anything" || name === first)
+      .map(({ at }) => [at]);
     async function follow(order: number[]) {
       const device = await setup(way);
       const story: string[] = [];
-      for (let at = 0; at < depth; at++) {
+      for (let at = 0; at < 7; at++) {
         const choices = device.choices();
         if (!choices.length) break;
         if (at === order.length) {
@@ -274,8 +314,7 @@ test.each<[Way, number, string[]]>([
       for (const [name, act] of device.choices()) if (name === "send") act();
       await device.finish();
       orders++;
-      const wrong = device.out.filter(({ isRight }) => !isRight);
-      expect({ story, wrong }).toEqual({ story, wrong: [] });
+      expect({ story, wrong: device.wrong }).toEqual({ story, wrong: [] });
       // The last of each is what counts, and the message goes once.
       expect({ story, out: device.out.slice(-all.length).map(({ what }) => what) }).toEqual({
         story,
