@@ -24,9 +24,11 @@ const isRefusal = (status = 0) => status >= 400 && status < 500 && status !== 40
 /**
  * It can also answer that the connection is over, or that it is busy. That passes, or this
  * connection ends. If neither happens, the file must not hold up its message for ever. A short
- * overload is no reason to ask the owner for the file again.
+ * overload is no reason to ask the owner for the file again. Between two tries that are far apart it
+ * may have worked, so that time counts only in part. It has to count, because the outbox can wait
+ * for so long each time.
  */
-const MAX_UNSETTLED = { times: 3, ms: 30_000 };
+const MAX_UNSETTLED = { times: 3, ms: 30_000, gapMs: 15_000 };
 const reasonOf = (error: unknown) =>
   error instanceof Error ? error.message : "This file cannot be used";
 
@@ -42,8 +44,8 @@ export function createPickedFiles(options: {
   type Picked = {
     windowId: number;
     path: string;
-    /** How often the daemon left it open over this connection. */
-    unsettled?: { connection: UploadConnection; times: number; since: number };
+    /** How often and for how long the daemon left it open over this connection. */
+    unsettled?: { connection: UploadConnection; times: number; ms: number; at: number };
   };
   const picked = new Map<string, Picked>();
 
@@ -85,11 +87,13 @@ export function createPickedFiles(options: {
         const { status, reason } = answer;
         if (options.connection(windowId) !== connection || status === undefined) return waiting;
         if (isRefusal(status)) return failed(reason);
-        if (file.unsettled?.connection !== connection)
-          file.unsettled = { connection, times: 0, since: Date.now() };
-        const times = ++file.unsettled.times;
-        const isOver =
-          times >= MAX_UNSETTLED.times && Date.now() - file.unsettled.since >= MAX_UNSETTLED.ms;
+        const at = Date.now();
+        const before =
+          file.unsettled?.connection === connection ? file.unsettled : { times: 0, ms: 0, at };
+        const times = before.times + 1;
+        const ms = before.ms + Math.min(at - before.at, MAX_UNSETTLED.gapMs);
+        file.unsettled = { connection, times, ms, at };
+        const isOver = times >= MAX_UNSETTLED.times && ms >= MAX_UNSETTLED.ms;
         return isOver ? failed(reason) : waiting;
       }
       file.unsettled = undefined;
