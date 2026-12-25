@@ -57,9 +57,13 @@ export async function startTypedWork(runtimeOptions: Partial<OperatorRuntimeOpti
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
+    const { prompt } = workers.at(-1)!;
+    const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
+      ref.exec(prompt),
+    );
     const media = {
       ...call.media,
-      data_base64: /overseer-file:[^ ]+/.exec(workers.at(-1)!.prompt)![0],
+      data_base64: (given.includes("original") ? original : (photo ?? original))![0],
     };
     const code = `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
     const run = await (tools as OperatorToolBinding).invoke(

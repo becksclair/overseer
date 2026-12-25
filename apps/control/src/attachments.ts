@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
-import { lstat, open, mkdir, readFile, readdir, rm } from "node:fs/promises";
+import { lstat, open, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { OperatorAssetSource } from "@overseer/operator-contract";
 import {
@@ -12,6 +12,8 @@ import {
   type DisplayAssetRoots,
 } from "./display-assets.ts";
 import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protocol";
+import { isHeic } from "./heic.ts";
+import { photoCopy } from "./image-fit.ts";
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
 
 const READY_TTL_MS = 60 * 60 * 1_000;
@@ -31,6 +33,21 @@ async function statIfPresent(path: string) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
+
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** What the name of a HEIC photo ends in where the JPEG stands in for it. */
+const STAND_IN = ".jpg";
+/** Smaller photos may get a larger JPEG than they are themselves. */
+const STAND_IN_BYTES = 256 * 1024;
+/** The file name of a kept photo says what it must contain. */
+const keptName = (id: string, heic: Uint8Array) => `${id}.${sha256(heic)}.heic`;
+
+const standIn = async (heic: Uint8Array) => {
+  const maxBytes = Math.max(heic.byteLength, STAND_IN_BYTES);
+  const copy = await photoCopy(heic, { maxBytes }).catch(() => undefined);
+  return copy?.bytes;
+};
 
 export class UnsupportedAttachmentError extends Error {}
 
@@ -79,6 +96,7 @@ export class AttachmentStore {
     if (!input.body) throw new Error("Attachment body is required");
     const id = randomUUID();
     const temporaryPath = join(this.root, `${TEMPORARY_PREFIX}${id}`);
+    const temporaryHeic = join(this.root, `${TEMPORARY_PREFIX}${randomUUID()}`);
     const handle = await open(temporaryPath, "wx", 0o600);
     const hash = createHash("sha256");
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -115,27 +133,42 @@ export class AttachmentStore {
         } catch {
           validText = false;
         }
-      const mime =
-        mediaMime(prefix.subarray(0, prefixLength), input.filename) ??
-        (validText ? "text/plain" : undefined);
+      const start = prefix.subarray(0, prefixLength);
+      // No app can show a HEIC photo and no model reads one, so a JPEG stands in for it. It is no
+      // larger, because the owner's app counted the photo itself. The photo is kept beside it.
+      const heic = isHeic(start) ? await readFile(temporaryPath) : undefined;
+      const jpeg = heic && (await standIn(heic));
+      if (jpeg) {
+        await handle.truncate(0);
+        await handle.write(jpeg, 0, jpeg.byteLength, 0);
+        sizeBytes = jpeg.byteLength;
+        await writeFile(temporaryHeic, heic, { mode: 0o600, flush: true });
+      }
+      const mime = jpeg
+        ? "image/jpeg"
+        : (mediaMime(start, input.filename) ?? (validText ? "text/plain" : undefined));
       if (!mime) throw new UnsupportedAttachmentError("Unsupported attachment type");
       await handle.sync();
       await handle.close();
       input.assertLive?.();
       const metadata: AttachmentRecord = {
         id,
-        filename: safeFilename(input.filename),
+        filename: jpeg
+          ? safeFilename(input.filename).slice(0, 200 - STAND_IN.length) + STAND_IN
+          : safeFilename(input.filename),
         mime,
         sizeBytes,
-        sha256: hash.digest("hex"),
+        sha256: jpeg ? sha256(jpeg) : hash.digest("hex"),
         sessionId: input.sessionId,
         ownerId: input.ownerId,
         connectionEpoch: input.epoch,
         createdAt: Date.now(),
       };
-      // The row comes first: a crash between the two leaves a row and a temporary file, which expire.
+      // The row comes first: a crash after it leaves a row and temporary files, which expire. Nothing
+      // may wait between these steps, or a session deleted meanwhile leaves its files behind.
       this.ledger.registerAttachment(metadata);
       registered = true;
+      if (jpeg) renameSync(temporaryHeic, join(this.root, keptName(id, heic)));
       renameSync(temporaryPath, join(this.root, id));
       return {
         id: metadata.id,
@@ -151,8 +184,10 @@ export class AttachmentStore {
         // Already closed after a successful stream.
       }
       await rm(temporaryPath, { force: true });
+      await rm(temporaryHeic, { force: true });
       if (registered)
         await this.cleanUp(async () => {
+          await this.removeKept(id);
           this.ledger.removeReadyAttachment(id, input.sessionId, input.ownerId, input.epoch);
         });
       throw error;
@@ -193,21 +228,36 @@ export class AttachmentStore {
     return resolved;
   }
 
-  /** A file the owner sent with a message of this session, exactly as they sent it. */
-  async submitted(sessionId: string, id: string) {
+  /**
+   * A file the owner sent with a message of this session. A HEIC photo comes as the JPEG that apps
+   * and models can show, or as the owner's own file if the caller wants the `original`.
+   */
+  async submitted(sessionId: string, id: string, original = false) {
     const record = this.ledger.attachmentRecord(id);
     if (record?.sessionId !== sessionId || !record.boundCommandId) return undefined;
     await this.ready();
     const { filename, mime } = record;
+    if (original)
+      for (const name of await this.kept(id)) {
+        const bytes = await readFile(join(this.root, name));
+        if (keptName(id, bytes) !== name)
+          throw new Error(`Attachment integrity check failed for ${id}`);
+        return { filename: filename.slice(0, -STAND_IN.length), mime: "image/heic", bytes };
+      }
     return { filename, mime, bytes: await this.bytes(record) };
+  }
+
+  private async kept(id: string) {
+    return (await readdir(this.root)).filter((name) => name.startsWith(`${id}.`));
+  }
+
+  private async removeKept(id: string) {
+    for (const name of await this.kept(id)) await rm(join(this.root, name), { force: true });
   }
 
   private async bytes(record: AttachmentRecord) {
     const bytes = await readFile(join(this.root, record.id));
-    if (
-      bytes.byteLength !== record.sizeBytes ||
-      createHash("sha256").update(bytes).digest("hex") !== record.sha256
-    )
+    if (bytes.byteLength !== record.sizeBytes || sha256(bytes) !== record.sha256)
       throw new Error(`Attachment integrity check failed for ${record.id}`);
     return bytes;
   }
@@ -238,6 +288,7 @@ export class AttachmentStore {
       for (const id of this.ledger.removedAttachmentIds())
         await this.cleanUp(async () => {
           await rm(join(this.root, id), { force: true });
+          await this.removeKept(id);
           this.ledger.forgetRemovedAttachment(id);
         });
     });
