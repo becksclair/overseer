@@ -1,6 +1,7 @@
 // The desktop app's side of the one conversation: a stand-in for its bridge, and what only a
 // computer does.
 import assert from "node:assert/strict";
+import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { MAC, openHistory, OWN, PHONE, sampleConversation } from "./halo-one-conversation.mjs";
 
 /**
@@ -49,7 +50,12 @@ export function installDesktop(data) {
     /** The computer sleeps, and wakes up again. */
     background: () => qa.drop(),
     foreground: () => qa.restore(),
-    receive: (message) => listeners["control.onMessage"](JSON.stringify(message)),
+    receive(message) {
+      // The daemon tells this only of other legs than the connected one, which sends its own.
+      const isTwice =
+        message.type === "conversation.event" && message.event.sessionId === connected;
+      if (!isUp || !isTwice) listeners["control.onMessage"](JSON.stringify(message));
+    },
     /** A file of the owner that was added on the connection of now. */
     attach: (filename) =>
       listeners["attachments.onUpdate"]({
@@ -74,6 +80,7 @@ export function installDesktop(data) {
   const read = async (kind, request) => {
     if (qa.offline) return away;
     if (qa.outdated) return { available: false, reason: "Not found", status: 404 };
+    if (qa.refusesReads) return { available: false, reason: "Broken", status: 500 };
     const { code, answer } = await window.readConversation(kind, request);
     if (code)
       return { available: false, reason: "Refused", status: Number(code.replace("HTTP_", "")) };
@@ -82,7 +89,7 @@ export function installDesktop(data) {
   const answers = {
     "app.version": () => "1.2.3",
     "service.health": () => ({ online: !qa.offline }),
-    "service.address": () => localStorage.getItem("qa-overseer") ?? "this-overseer",
+    "service.address": () => localStorage.getItem("qa-overseer") ?? "home",
     "attachments.remove": () => ({ available: true }),
     "voice.microphoneAccess": () => ({ granted: true, synthetic: true }),
     async createCall(sdp) {
@@ -355,12 +362,67 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   assert.equal(await last(), OWN);
   await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
 
-  // A call asks as well, and keeps its leg over a break.
+  // A question that was answered does not open again with an event that comes late.
+  await event("TaskAccepted", { title: "Look up the tide" }, "late");
+  await event(
+    "TaskQuestion",
+    {
+      questionId: "pier",
+      prompt: "Which pier?",
+      questions: [{ header: "Pier", question: "Which pier?", options: [], custom: true }],
+    },
+    "late",
+  );
+  const question = page.locator('#question[data-visible="true"]');
+  await question.waitFor();
+  const old = daemon.eventsOf(OWN, 0).findLast(({ type }) => type === "TaskQuestion");
+  await event("TaskCompleted", {}, "late");
+  await question.waitFor({ state: "detached" });
+  await page.evaluate((late) => {
+    window.qaCall.questions = 0;
+    new MutationObserver(() => {
+      if (document.querySelector('#question[data-visible="true"]')) window.qaCall.questions++;
+    }).observe(document.querySelector("#question"), { attributes: true });
+    window.qaCall.receive({ type: "event", event: late });
+  }, old);
+
+  // A request ends while the conversation is read anew. That frees this leg, too.
+  await event("TaskAccepted", { title: "Look up the moon" }, "moon");
+  name(NEW);
+  daemon.add(OWN, "TaskCompleted", {}, { taskId: "moon" });
+  daemon.delete("nobody");
+  await connectsIn(page, 6);
+  assert.equal(await last(), NEW);
+  await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
+  name(OWN);
+
+  // The conversation cannot be read after a request, but the connection is up. A message still goes.
+  await event("TaskAccepted", { title: "Look up the wind" }, "wind");
+  await page.evaluate(() => (window.qaCall.refusesReads = true));
+  await event("TaskCompleted", {}, "wind");
+  await page.locator("#task-form textarea").fill("Is it windy?");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() =>
+    window.qaCall.sent.some(({ payload }) => payload?.instruction === "Is it windy?"),
+  );
+  assert.equal(await page.evaluate(() => window.qaCall.questions), 0);
+  await page.evaluate(() => (window.qaCall.refusesReads = false));
+  const { taskId: windy } = await page.evaluate(() =>
+    window.qaCall.sent.find(({ payload }) => payload?.instruction === "Is it windy?"),
+  );
+  await event("TaskCompleted", {}, windy);
+  await connectsIn(page, 7);
+  assert.equal(await last(), OWN);
+
+  // A call asks as well, also with a file that was not sent, and keeps its leg over a break.
+  await page.evaluate(() => window.qaCall.attach("chart.pdf"));
+  await page.waitForFunction(() => window.qaCall.idle.busyReason === "composer-attachments");
   name(NEW);
   const press = () => page.locator("#start-session").evaluate((button) => button.click());
   await press();
   await page.waitForFunction(() => window.qaCall.provider);
   assert.equal(await last(), NEW);
+  await page.locator('.attachment-chip[data-state="failed"]').getByText("chart.pdf").waitFor();
   const calls = (await connects(page)).length;
   name(OWN);
   await page.evaluate(() => window.qaCall.drop());
@@ -385,7 +447,7 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
 }
 
 /** What is written comes back after a restart, and goes to no other Overseer. */
-export async function proveUnsent(page) {
+export async function proveUnsent(page, { served }) {
   const input = page.locator("#task-form textarea");
   const holds = (text) =>
     page.waitForFunction(
@@ -398,7 +460,7 @@ export async function proveUnsent(page) {
       reason,
     );
   await page.evaluate(() => {
-    localStorage.removeItem("overseer.desktop.unsent.this-overseer");
+    localStorage.removeItem("overseer.desktop.unsent.home");
     localStorage.setItem("overseer.desktop.draft", "Typed in the earlier version");
   });
   await page.reload();
@@ -468,8 +530,13 @@ export async function proveUnsent(page) {
   await event("TaskCompleted", {});
   await page.locator('#question[data-visible="false"]').waitFor({ state: "attached" });
 
-  // Another Overseer gets nothing of it, and all is there again for the first one.
+  // Another Overseer gets nothing of it, and all is there again for the first one. That holds also
+  // if it has a new address, which only its conversation can tell.
+  const home = served.daemon;
+  const cabin = createFakeConversation({ leg: { sessionId: "cabin" } });
+  cabin.ask("cabin", "Is the sauna warm?", "In an hour.");
   const pointAt = async (overseer, isOffline) => {
+    served.serve(overseer === "cabin" ? cabin : home);
     await page.evaluate(
       (values) => {
         for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value);
@@ -480,22 +547,24 @@ export async function proveUnsent(page) {
     if (!isOffline) await page.waitForFunction(() => window.qaCall.connects.length === 1);
   };
   const forHome = page.locator("#waiting-messages").getByText("Waits for the first one");
-  await pointAt("this-overseer", true);
+  await pointAt("home", true);
   await input.fill("Waits for the first one");
   await input.press("Control+Enter");
   await forHome.waitFor();
   await input.fill("Typed for the first one");
-  await pointAt("another");
+  await pointAt("cabin");
+  await page.locator(".chat-timeline").getByText("In an hour.").first().waitFor();
   await holds("");
   assert.equal(await forHome.count(), 0);
   await input.fill("Typed for the other one");
-  await pointAt("this-overseer", true);
+  await pointAt("home", true);
   await holds("Typed for the first one");
   await forHome.waitFor();
-  await pointAt("this-overseer");
+  await pointAt("home, with a new address");
+  await holds("Typed for the first one");
   await forHome.waitFor({ state: "detached" });
   await page.locator(".chat-timeline").getByText("Waits for the first one").first().waitFor();
-  await pointAt("another");
+  await pointAt("cabin");
   await holds("Typed for the other one");
 }
 

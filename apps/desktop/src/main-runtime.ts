@@ -2161,7 +2161,6 @@ ipcMain.handle("microphone-access", () =>
     : resolveMicrophoneAccess(process.platform, systemPreferences),
 );
 ipcMain.handle("service-health", () => controlHealth());
-// The control token would not do: a new one would hide all that the window keeps for this Overseer.
 ipcMain.handle("service-address", () => {
   try {
     return controlUrl();

@@ -33,6 +33,7 @@ import "@overseer/ui/voice-orb.css";
 import "./call-shell.css";
 import type {
   ConversationLeg,
+  ConversationPage,
   ConversationSeen,
   EventEnvelope,
   PhoneInboxItem,
@@ -142,6 +143,7 @@ import {
   isPointInsideOrb,
   readVoiceOrbBands,
 } from "@overseer/ui";
+import { createKnownOverseers } from "./known-overseers.ts";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
 import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
@@ -1551,11 +1553,34 @@ const chatTimeline = mountChatTimeline(timeline, {
   },
 });
 
+/** Answered once the conversation can be read. */
+const firstPage = Promise.withResolvers<ConversationPage>();
+/**
+ * Asks the daemon. Messages do not wait for an answer that does not come, since the leg of now takes
+ * them, too. After a deletion the conversation is read anew at once, which is worth waiting for.
+ */
+const askDaemon: typeof readAnswer = (question, schema) =>
+  readAnswer(question, schema).catch((error: unknown) => {
+    if ((error as { code?: string }).code !== "HTTP_409") {
+      following = undefined;
+      void outbox.flush();
+    }
+    throw error;
+  });
+/** The last event of each leg that the chat has. */
+const inChat = new Map<string, number>();
 const conversation = createConversation({
   timeline: chatTimeline,
-  page: (request) => readAnswer(window.overseer.conversation.page(request), conversationPageSchema),
+  async page(request) {
+    const page = await askDaemon(
+      window.overseer.conversation.page(request),
+      conversationPageSchema,
+    );
+    firstPage.resolve(page);
+    return page;
+  },
   async updates(after) {
-    const updates = await readAnswer(
+    const updates = await askDaemon(
       window.overseer.conversation.updates(after),
       conversationUpdatesSchema,
     );
@@ -1567,13 +1592,25 @@ const conversation = createConversation({
   onNewest(leg, events) {
     const sessionId = identity?.sessionId ?? leg.sessionId;
     workOf = sessionId;
+    const before = activeTaskId();
     ownWork.restore(events);
+    // Their own events come too late to do this.
+    for (const { type, taskId } of events) {
+      if (type === "TaskAccepted" && taskId === pendingLookupTaskId)
+        pendingLookupTaskId = undefined;
+      else if (type === "TaskCompleted" || type === "TaskFailed" || type === "TaskCancelled")
+        dropTask(taskId);
+    }
     showPrompt(openPrompt(events, lastAnswer.get()));
     // Of a part that was deleted nothing more may be reported.
     seenReporter.clear();
     updateComposerAvailability();
+    if (before !== undefined && before !== activeTaskId()) void followLeg();
   },
-  onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+  onReceived(sessionId, sequence) {
+    inChat.set(sessionId, sequence);
+    seenReporter.received(sessionId, sequence);
+  },
   onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;
@@ -1592,6 +1629,12 @@ const received = new Map<string, number>();
 let callTarget: (OwningClientSession & { desktopAttemptId: string }) | undefined;
 /** The start of a call that waits to hear which leg it belongs to. */
 let connectingCall: number | undefined;
+/**
+ * A call and files that were added belong to the connection they began on. A call that starts goes
+ * before files that were not sent. They show that they have to be added again.
+ */
+const isBound = () =>
+  connectingCall === undefined ? running || hasFiles() : sendingFiles.size > 0;
 const legConnection = createLegConnection({
   async next() {
     if (callTarget) {
@@ -1605,22 +1648,18 @@ const legConnection = createLegConnection({
   },
   connect: connectControl,
   current: () => identity?.sessionId,
-  isAllowed: () =>
-    !otherComputer.isResting &&
-    !isConnectionBusy &&
-    // A call and files that were added belong to the connection they began on.
-    !(identity && ((running && connectingCall === undefined) || hasFiles())),
+  isAllowed: () => !otherComputer.isResting && !isConnectionBusy && !(identity && isBound()),
 });
-
-let followings = 0;
+/** The last time that `followLeg` asked, until there is an answer. */
+let following: object | undefined;
 /**
  * Goes on in the leg that the daemon names now. Call it whenever that can be another one: with new
  * settings, and once a request, a call or files no longer hold this one. Messages wait for it.
  */
 async function followLeg() {
-  followings += 1;
+  const asked = (following = {});
   await legConnection.check();
-  followings -= 1;
+  if (following === asked) following = undefined;
   void outbox.flush();
 }
 
@@ -2923,7 +2962,8 @@ async function delegateLookup(lookup: string, submit: (taskId: string) => Promis
   }
 }
 
-function clearTaskState(taskId: string | undefined) {
+/** This task ended, so nothing of it waits for the owner any more. */
+function dropTask(taskId: string | undefined) {
   if (!taskId) return;
   if (pendingLookupTaskId === taskId) pendingLookupTaskId = undefined;
   actionApprovalCard.clearPending(taskId);
@@ -2931,6 +2971,10 @@ function clearTaskState(taskId: string | undefined) {
   reminderPauseCard.clearPending(taskId);
   reminderCreateCard.clearPending(taskId);
   reminderMoveCard.clearPending(taskId);
+}
+function clearTaskState(taskId: string | undefined) {
+  if (!taskId) return;
+  dropTask(taskId);
   takeBackPrompt(taskId);
   updateComposerAvailability();
   void followLeg();
@@ -2971,12 +3015,16 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   received.set(event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
+  // What is late is already part of the chat and of the work that it was read with.
+  const isLate = event.sequence <= (inChat.get(event.sessionId) ?? 0);
   conversation.event(event);
-  for (const row of bubbleProjection.rows(event)) {
-    const caption = bubbleCaption(row);
-    if (caption) void bubbleClient.setText(caption).catch(reportBubblePresentationError);
+  if (!isLate) {
+    for (const row of bubbleProjection.rows(event)) {
+      const caption = bubbleCaption(row);
+      if (caption) void bubbleClient.setText(caption).catch(reportBubblePresentationError);
+    }
+    applyToOwnWork(event);
   }
-  applyToOwnWork(event);
   switch (event.type) {
     case "VoiceAnalysisModeChanged": {
       if (!running || !identity || event.connectionEpoch !== identity.connectionEpoch) break;
@@ -4510,7 +4558,7 @@ const outbox = createOutbox({
   canSend: ({ command }) =>
     !!identity &&
     !isConnectionBusy &&
-    !followings &&
+    !following &&
     (!command || (isCaughtUp && (command.sessionId === identity.sessionId || canAskElsewhere()))),
   hasArrived: ({ taskId }) => conversation.hasRequest(taskId),
   prepare: prepareMessage,
@@ -4549,9 +4597,12 @@ const saveDraft = () => void keepDraft(outbox.unstored());
 const EARLIER_DRAFT_KEY = "overseer.desktop.draft";
 /** Brings back what was typed or sent before the app was closed, and did not arrive. */
 async function restoreUnsent() {
-  overseer = await window.overseer.service.address();
+  const address = await window.overseer.service.address();
   // The address in the settings cannot be used. The app starts anew with another one.
-  if (!overseer) return;
+  if (!address) return;
+  const overseers = createKnownOverseers(localStorage);
+  const recognised = firstPage.promise.then((page) => overseers.recognise(address, page));
+  overseer = overseers.at(address) ?? (await recognised);
   const left = draft.open(overseer);
   const earlier = localStorage.getItem(EARLIER_DRAFT_KEY);
   setComposerText([earlier, left.text, taskInput.value].filter(Boolean).join("\n\n"));
