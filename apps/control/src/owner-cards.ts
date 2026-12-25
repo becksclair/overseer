@@ -69,39 +69,29 @@ export class OwnerCards {
       read: (sessionId: string) => readonly ConversationCard[];
       isConnected: (sessionId: string) => boolean;
       listeners: () => Iterable<CardListener>;
-      onError?: ((error: unknown) => void) | undefined;
+      /** Has `tell` called once the cards of a leg can be read. */
+      onChange: (sessionId: string) => void;
     },
   ) {}
 
-  /** The cards of a leg may have changed. */
-  changed(sessionId: string): void {
-    this.#attempt(() => {
-      this.#reread(sessionId);
-      for (const listener of this.options.listeners()) this.show(listener);
-    });
+  /** Brings every device up to date with the cards of these legs. */
+  tell(sessionIds: ReadonlySet<string>): void {
+    for (const sessionId of sessionIds) this.#reread(sessionId);
+    for (const listener of this.options.listeners()) this.#show(listener);
   }
 
-  /** A device came or went, so what it held may no longer wait. */
-  refresh(): void {
-    for (const sessionId of this.#open.keys()) this.changed(sessionId);
+  /** The legs in which a card waited when they were last read. */
+  get sessionIds(): string[] {
+    return [...this.#open.keys()];
   }
 
-  /** What is shown of a leg changed, or it is gone. */
-  forget(sessionId: string): void {
-    this.#last.delete(sessionId);
-    this.changed(sessionId);
-  }
-
-  /** Brings a device up to date, unless it is. */
-  show(listener: CardListener): void {
-    this.#attempt(() => {
-      if (!this.#mayRead(listener)) return;
-      const snapshot = this.#snapshot(listener);
-      const known = JSON.stringify(snapshot);
-      if (this.#told.get(listener.connection) === known) return;
-      this.#told.set(listener.connection, known);
-      for (const message of inFrames(snapshot)) listener.send(JSON.stringify(message));
-    });
+  #show(listener: CardListener) {
+    if (!this.#mayRead(listener)) return;
+    const snapshot = this.#snapshot(listener);
+    const known = JSON.stringify(snapshot);
+    if (this.#told.get(listener.connection) === known) return;
+    for (const message of inFrames(snapshot)) listener.send(JSON.stringify(message));
+    this.#told.set(listener.connection, known);
   }
 
   /** Whether a device answers for the owner in a leg that it does not hold. */
@@ -126,13 +116,13 @@ export class OwnerCards {
     this.#underWay.add(command.commandId);
     try {
       const result = run();
-      this.changed(command.sessionId);
+      this.options.onChange(command.sessionId);
       return await result;
     } finally {
       this.#underWay.delete(command.commandId);
       // It was refused, or it only edited the draft.
       if (isFirst && !this.#receipt(command.sessionId, cardId)) this.#answeredFrom.delete(cardId);
-      this.changed(command.sessionId);
+      this.options.onChange(command.sessionId);
     }
   }
 
@@ -231,15 +221,6 @@ export class OwnerCards {
     return ({ approve: "approved", deny: "declined", send: "sent", cancel: "cancelled" } as const)[
       answer
     ];
-  }
-
-  /** What the owner does in one leg must not fail because another device could not be told. */
-  #attempt(tell: () => void) {
-    try {
-      tell();
-    } catch (error) {
-      this.options.onError?.(error);
-    }
   }
 }
 

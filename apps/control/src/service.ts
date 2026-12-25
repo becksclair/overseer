@@ -450,6 +450,8 @@ export type SessionBootstrap = {
   provider: VoiceProvider;
   owner: SessionOwner;
   afterSequence: number;
+  /** The device resumes this session without going on with it. */
+  visit?: true;
   nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
@@ -1418,6 +1420,8 @@ function bootstrap(input: unknown): SessionBootstrap {
   const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
+  const visit: unknown = mode === "resume" ? (value.visit ?? payload?.visit) : undefined;
+  if (visit !== undefined && visit !== true) throw new Error("Invalid visit");
   const sessionChannel = parseSessionChannel(value.sessionChannel ?? payload?.sessionChannel);
   const callerNumber = parseOptionalCallerNumber(value.callerNumber ?? payload?.callerNumber);
   const callDirection = parsePhoneCallDirection(value.callDirection ?? payload?.callDirection);
@@ -1428,6 +1432,7 @@ function bootstrap(input: unknown): SessionBootstrap {
     provider: value.provider,
     owner,
     afterSequence: afterSequence as number,
+    ...(visit && { visit }),
     ...(sessionChannel && { sessionChannel }),
     ...(callerNumber !== undefined && { callerNumber }),
     ...(callDirection && { callDirection }),
@@ -2177,7 +2182,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       read: openCards,
       isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
       listeners: cardListeners,
-      onError: options.onError,
+      onChange: (sessionId) => conversationFeed?.cards(sessionId),
     });
   /** Shows the cards of a session as they are now, on the device that holds it and on the others. */
   function cardsChanged(sessionId: string): void {
@@ -2188,7 +2193,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   /** The same for a change that the device which holds the session hears of by itself. */
   function cardsMoved(sessionId: string): void {
-    ownerCards?.changed(sessionId);
+    conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
   }
   const cardAlerts = new CardAlerts({
@@ -2650,7 +2655,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           };
         }
       },
-      onReload: (sessionId) => ownerCards?.forget(sessionId),
+      tellCards: (sessionIds) => ownerCards?.tell(sessionIds),
       onError: options.onError,
     });
 
@@ -2729,7 +2734,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.onError?.(error);
       }
       notifyDecisionWaiters();
-      ownerCards?.refresh();
+      for (const sessionId of ownerCards?.sessionIds ?? []) conversationFeed?.cards(sessionId);
       cardAlerts.revoked(deviceId);
       return json(revoked);
     } catch (error) {
@@ -5975,6 +5980,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 owner: init.owner,
                 resumed: init.mode === "resume",
                 ...(init.mode === "resume" ? { replayFrom: init.afterSequence } : {}),
+                ...(init.visit && { visit: init.visit }),
               },
             });
             if (replay)
@@ -5996,8 +6002,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("session-ready-sent");
             attachDesktop(socket);
             cardsChanged(init.sessionId);
-            const listener = cardListener(socket);
-            if (listener) ownerCards?.show(listener);
             options.onApprovalScreen?.(init.sessionId);
             return;
           }

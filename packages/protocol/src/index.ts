@@ -2012,7 +2012,15 @@ const commandPayloadSchemas = {
   }),
   RevokeDevice: z.object({ deviceId: z.string().min(1) }),
   SessionStart: z.object({}),
-  SessionResume: z.object({ afterSequence: z.number().int().nonnegative() }),
+  SessionResume: z.object({
+    afterSequence: z.number().int().nonnegative(),
+    /**
+     * The device connects only to do something to an older session, such as a Reset, and does not
+     * go on with it. The main conversation then stays where it was, unless the owner sends a
+     * message on this connection. What the connection may do is the same as without it.
+     */
+    visit: z.literal(true).optional(),
+  }),
   SessionRelease: z.object({}),
   SessionReset: z.strictObject({
     expectedThreadGeneration: z.number().int().positive(),
@@ -2076,6 +2084,8 @@ const eventPayloadSchemas = {
     owner: sessionOwnerSchema,
     resumed: z.boolean(),
     replayFrom: z.number().int().nonnegative().optional(),
+    /** The device resumed the session as a visit. */
+    visit: z.literal(true).optional(),
   }),
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
   VoiceStandbyChanged: z.strictObject({ standby: z.boolean() }),

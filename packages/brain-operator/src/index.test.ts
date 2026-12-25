@@ -544,6 +544,30 @@ describe("brain operator", () => {
       ]);
     });
 
+    test("a waiting prompt that is cut keeps what the host says of itself and loses the rest", async () => {
+      const fixture = startCodexSseFixture();
+      const transcripts = memoryTranscripts(fixture);
+      let cut!: (threadId: string) => void;
+      const onCut = (listener: typeof cut) => ((cut = listener), () => {});
+      const { operator } = await setup({
+        fixture,
+        transcripts: { ...transcripts.store, onCut },
+      });
+      fixture.pause();
+      const started = fixture.nextRequest();
+      await operator.dispatch({ kind: "prompt", commandId: "c1", text: "First" });
+      await started;
+      await operator.dispatch(
+        { kind: "prompt", commandId: "c2", text: "Did it go?" },
+        { background: () => ({ text: "Not sent\nA result", kept: "Not sent", sources: [] }) },
+      );
+      const sent = fixture.nextRequest();
+      cut(operator.target.threadId);
+      fixture.resume();
+      await sent;
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Did it go?", "Not sent"]);
+    });
+
     test("recognises only a complete background fence that an earlier runtime appended", () => {
       expect(legacyBackground(legacyDelegation())).toBe(true);
       expect(

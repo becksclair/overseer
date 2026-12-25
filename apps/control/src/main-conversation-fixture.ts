@@ -5,6 +5,7 @@ import {
   createSqliteContextPointerResolvers,
 } from "./context-pointer-peek.ts";
 import type { EventDraft, Ledger } from "./ledger.ts";
+import { hasSourceLabels } from "./source-labels.ts";
 
 let count = 0;
 /** An ID that the ledger of an older version, which tests open, cannot have. */
@@ -170,10 +171,12 @@ export function saveCall(
     createdAt: at,
     now: at,
   });
-  if (options.sources === undefined) return pointer;
+  // A ledger that did not move has no labels.
+  if (!hasSourceLabels(ledger.database)) return pointer;
+  // Writing a recap that nothing is linked to says that it is unknown. An old one says nothing.
   ledger.database
     .query("UPDATE context_pointers SET sources = ? WHERE pointer_id = ?")
-    .run(JSON.stringify(options.sources), pointer.pointerId);
+    .run(options.sources === undefined ? null : JSON.stringify(options.sources), pointer.pointerId);
   return ledger.contextPointers.getPointer(pointer.pointerId)!;
 }
 

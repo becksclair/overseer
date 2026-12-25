@@ -3,8 +3,9 @@ import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
+import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { createOperatorRuntime } from "./runtime.ts";
-import { resetCommand } from "./runtime-fixture.ts";
+import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 
 /** A call through the real gateway, runtime and ledger, with made-up verdicts. */
@@ -15,6 +16,8 @@ export async function conversation({
   goesOn,
   onSpoke,
   isBriefed = true,
+  operator,
+  isCoding = false,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -25,9 +28,19 @@ export async function conversation({
   isBriefed?: boolean;
   /** The device was on a call when the daemon stopped, and comes back to it. */
   goesOn?: { ledger: Ledger; created: string[] };
+  /** Runs what a call delegates, as the Brain does. Without one, nothing runs. */
+  operator?: FakeOperator;
+  /** The operator is a T3 worker and not the Brain. */
+  isCoding?: boolean;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
+  /** What went to the provider on the sockets of the calls. */
+  const sent: string[] = [];
+  if (operator) {
+    ledger.operatorDriver = isCoding ? "t3" : "brain";
+    if (!isCoding) operator.target.projectId = BRAIN_PROJECT_ID;
+  }
   let receive!: (data: string) => void;
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
@@ -50,7 +63,7 @@ export async function conversation({
         if (event === "open") queueMicrotask(callback);
         if (event === "message") receive = callback;
       },
-      send() {},
+      send: (data) => void sent.push(String(data)),
       close() {},
     }),
     timing: {
@@ -64,7 +77,7 @@ export async function conversation({
     ledger,
     port: 0,
     openAiRealtime: gateway,
-    operators: new IdleOperatorManager(),
+    operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
     ...(onSpoke && {
       hindsight: { spoke: onSpoke } as unknown as HindsightIntegration,
@@ -161,6 +174,8 @@ export async function conversation({
     end,
     kept,
     created,
+    sent,
+    runtime,
     close,
     stop,
     remember,

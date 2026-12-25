@@ -125,12 +125,15 @@ import { createCallReads, limitCallsThatHeard } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
   rewriteClearedArchives,
+  rewriteKeptOutArchives,
   settleIngestion,
 } from "./conversation-archive.ts";
 import { connectionTime } from "./conversation-leg.ts";
 import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
+import { settleRecapReads } from "./kept-out-recaps.ts";
 import {
+  createConversationTables,
   EVENT_TASK,
   hasMainConversation,
   KEEPS_TASK_OUT_OF_RECAPS,
@@ -213,7 +216,14 @@ import { limitCallsAtReset, readCleared, type Cleared } from "./call-limits.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { createSourceLabels, eventSources, type LaterCall } from "./source-labels.ts";
+import {
+  createSourceLabels,
+  eventSources,
+  isHiddenReply,
+  isHiddenTask,
+  REPLY_NOT_SHOWN,
+  type LaterCall,
+} from "./source-labels.ts";
 import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
@@ -540,6 +550,63 @@ type TaskSnapshotRow = {
   title: string | null;
   summary: string | null;
 };
+
+/** Which turns a task takes along, newest first, and how to read them for the call that asked. */
+type TailPick = { turns: string[]; older: number; callId?: string; isSpoken: boolean };
+/** As stored. What was read when it was asked for, and what to read again as it is sent. */
+type StoredTail = TaskSteerTranscriptTail & { from?: TailPick };
+
+function parseStoredTail(json: string): StoredTail {
+  const { from, ...tail } = JSON.parse(json) as { from?: TailPick };
+  return { ...taskSteerTranscriptTailSchema.parse(tail), ...(from && { from }) };
+}
+
+/** The newest of these turns that fit a transcript tail. `older` turns were not even read. */
+function fitTranscriptTail(
+  newestFirst: readonly TaskSteerTranscriptTail["items"][number][],
+  older: number,
+) {
+  const fitted: TaskSteerTranscriptTail["items"] = [];
+  let includedUtf8Bytes = 0;
+  let truncatedItems = older;
+  for (const [index, { role, text: said }] of newestFirst.entries()) {
+    const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
+    if (remaining <= 0) {
+      truncatedItems += newestFirst.length - index;
+      break;
+    }
+    const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
+    const text = truncateUtf8(said, limit);
+    if (text !== said) truncatedItems += 1;
+    fitted.push({ role, text });
+    includedUtf8Bytes += utf8Bytes(text);
+    if (
+      includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
+      index + 1 < newestFirst.length
+    ) {
+      truncatedItems += newestFirst.length - index - 1;
+      break;
+    }
+  }
+  const items = fitted.toReversed();
+  return {
+    schemaVersion: 1,
+    tag: "task_steer_transcript_tail",
+    untrusted: true,
+    possiblyStale: true,
+    ingestionPolicy: "exclude",
+    order: "chronological",
+    items,
+    metrics: {
+      maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+      maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
+      maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
+      includedItems: items.length,
+      includedUtf8Bytes,
+      truncatedItems,
+    },
+  } as const;
+}
 
 type TaskDispatchRow = {
   command_id: string;
@@ -986,6 +1053,9 @@ export const endedBeforeSend = ({
           retryable: true,
         },
 });
+
+/** What a late delivery carries, and the candidate that it was made from if it says. */
+export type LateResult = { candidateId?: string | undefined; information: string };
 
 export class Ledger {
   readonly database: Database;
@@ -1560,6 +1630,14 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 83");
       });
     if (version < 84) this.database.exec("PRAGMA user_version = 84");
+    // Steps 85, 87 and 88 write archives, so what that takes is there first: the columns that have
+    // been added since, and a search table that a later start would otherwise restore.
+    if (version < 88)
+      this.transaction(() => {
+        if (tableExists(this.database, "archived_transcripts"))
+          createConversationTables(this.database);
+        else restoreArchiveSearch(this.database);
+      });
     if (version < 85)
       this.transaction(() => {
         restoreShownWork(this.database);
@@ -1575,6 +1653,12 @@ export class Ledger {
         rewriteClearedArchives(this.database);
         createCallReads(this.database);
         this.database.exec("PRAGMA user_version = 87");
+      });
+    if (version < 88)
+      this.transaction(() => {
+        rewriteKeptOutArchives(this.database);
+        settleRecapReads(this.database);
+        this.database.exec("PRAGMA user_version = 88");
       });
   }
 
@@ -4505,13 +4589,14 @@ export class Ledger {
      */
     {
       queued = false,
-      transcriptTail: frozenTail,
+      transcriptTailOf,
       desktop = false,
       needsOwner = false,
       isElsewhere = false,
     }: {
       queued?: boolean;
-      transcriptTail?: TaskSteerTranscriptTail;
+      /** The command whose transcript this one takes along. */
+      transcriptTailOf?: string;
       desktop?: boolean;
       needsOwner?: boolean;
       /** An answer from another device, which was checked. This session may have reconnected since. */
@@ -4560,17 +4645,16 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
-      const transcriptTail =
-        frozenTail ??
-        (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
-          ? this.buildTaskSteerTranscriptTailInside(
+      const transcriptTail = transcriptTailOf
+        ? this.storedTail(transcriptTailOf)?.stored
+        : command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+          ? this.pickTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
-              command.source === "openai"
-                ? this.askingCallId(command.sessionId, finalDelegation)
-                : undefined,
+              this.askingCallId(command.sessionId, finalDelegation),
+              command.source === "openai",
             )
-          : undefined);
+          : undefined;
 
       const taskAttachments =
         command.type === "TaskSteer"
@@ -6456,16 +6540,19 @@ export class Ledger {
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "explicitly_retrieved");
       if (!claimed) return null;
       this.recordLateOutcomeDecisionInside("explicitly_retrieved");
-      return this.enqueueClientDeliveryInside({
-        deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        expectedThreadGeneration: request.expectedThreadGeneration,
-        expectedContextEpoch: request.expectedContextEpoch,
-        payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
-      });
+      return this.enqueueClientDeliveryInside(
+        {
+          deliveryId,
+          voiceSessionId: request.voiceSessionId,
+          recipientId: request.recipientId,
+          owner: request.owner,
+          connectionEpoch: request.connectionEpoch,
+          expectedThreadGeneration: request.expectedThreadGeneration,
+          expectedContextEpoch: request.expectedContextEpoch,
+          payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
+        },
+        claimed.candidateId,
+      );
     });
   }
 
@@ -6480,7 +6567,15 @@ export class Ledger {
       const existing = this.database
         .query<ClientDeliveryRow, [string]>("SELECT * FROM client_deliveries WHERE delivery_id = ?")
         .get(deliveryId);
-      if (existing) return { duplicate: true, delivery: this.mapClientDelivery(existing) };
+      if (existing) {
+        // What was handed out before a Reset is not told after it.
+        if (
+          existing.thread_generation !== binding.threadGeneration ||
+          existing.context_epoch !== binding.contextEpoch
+        )
+          return null;
+        return { duplicate: true, delivery: this.mapClientDelivery(existing) };
+      }
       const row = this.database
         .query<LateOutcomeCandidateRow, [string]>(`
         SELECT * FROM late_outcome_candidates WHERE candidate_id = ? AND state = 'hidden'
@@ -6521,22 +6616,25 @@ export class Ledger {
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "presented");
       if (!claimed) return null;
       this.recordLateOutcomeDecisionInside("eligible");
-      return this.enqueueClientDeliveryInside({
-        deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        expectedThreadGeneration: request.expectedThreadGeneration,
-        expectedContextEpoch: request.expectedContextEpoch,
-        payload: {
-          kind: "late_outcome",
-          outcome: {
-            ...this.lateOutcomeMaterialization(claimed),
-            presentation: "automatic_reentry",
+      return this.enqueueClientDeliveryInside(
+        {
+          deliveryId,
+          voiceSessionId: request.voiceSessionId,
+          recipientId: request.recipientId,
+          owner: request.owner,
+          connectionEpoch: request.connectionEpoch,
+          expectedThreadGeneration: request.expectedThreadGeneration,
+          expectedContextEpoch: request.expectedContextEpoch,
+          payload: {
+            kind: "late_outcome",
+            outcome: {
+              ...this.lateOutcomeMaterialization(claimed),
+              presentation: "automatic_reentry",
+            },
           },
         },
-      });
+        claimed.candidateId,
+      );
     });
   }
 
@@ -7559,10 +7657,11 @@ export class Ledger {
         FROM command_receipts WHERE command_id = ?
       `)
       .get(row.command_id);
-    const transcriptTail =
-      row.transcript_tail_json === null
-        ? undefined
-        : taskSteerTranscriptTailSchema.parse(JSON.parse(row.transcript_tail_json));
+    let transcriptTail: TaskSteerTranscriptTail | undefined;
+    if (row.transcript_tail_json !== null) {
+      const { from: _, ...tail } = parseStoredTail(row.transcript_tail_json);
+      transcriptTail = tail;
+    }
     return {
       commandId: row.command_id,
       sessionId: row.session_id,
@@ -7675,12 +7774,14 @@ export class Ledger {
     return this.usage.logicalCallForLeg(sessionId, providerSessionId) ?? providerSessionId;
   }
 
-  private buildTaskSteerTranscriptTailInside(
+  private pickTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
-    /** The call that asks. After a Reset it keeps what was said in it since. */
+    /** The call that asks. It keeps what it said itself. */
     callId?: string,
-  ): TaskSteerTranscriptTail {
+    /** Only what is spoken on the call also gets what was said in it since a Reset. */
+    isSpoken = false,
+  ): StoredTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
         SELECT context_start_sequence
@@ -7699,7 +7800,7 @@ export class Ledger {
       binding.context_start_sequence,
       capturedThroughSequence,
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-      readCleared(this.database, sessionId, callId),
+      readCleared(this.database, sessionId, isSpoken ? callId : undefined),
     ).filter(
       (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
         event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
@@ -7714,54 +7815,97 @@ export class Ledger {
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
 
-    const newestFirst: TaskSteerTranscriptTail["items"] = [];
-    let includedUtf8Bytes = 0;
-    let truncatedItems = eligibleCount - candidates.length;
-    for (const [index, event] of candidates.entries()) {
-      const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
-      if (remaining <= 0) {
-        truncatedItems += candidates.length - index;
-        break;
-      }
-      const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
-      const text = truncateUtf8(event.payload.text, limit);
-      if (text !== event.payload.text) truncatedItems += 1;
-      newestFirst.push({
-        role: event.type === "UserTurnFinal" ? "user" : "assistant",
-        text,
-      });
-      includedUtf8Bytes += utf8Bytes(text);
-      if (
-        includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
-        index + 1 < candidates.length
-      ) {
-        truncatedItems += candidates.length - index - 1;
-        break;
-      }
-    }
-    const items = newestFirst.toReversed();
-    const sources = eventSources(this.database, sessionId, candidates.slice(0, items.length));
-    return taskSteerTranscriptTailSchema.parse({
-      schemaVersion: 1,
-      tag: "task_steer_transcript_tail",
-      untrusted: true,
-      possiblyStale: true,
-      ingestionPolicy: "exclude",
-      order: "chronological",
-      ...(sources && { sources }),
-      items,
-      metrics: {
-        maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-        maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
-        maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
-        includedItems: items.length,
-        includedUtf8Bytes,
-        truncatedItems,
-      },
-    });
+    const from = {
+      turns: candidates.map(({ eventId }) => eventId),
+      older: eligibleCount - candidates.length,
+      ...(callId !== undefined && { callId }),
+      isSpoken,
+    };
+    return { ...this.readTailInside(sessionId, candidates, from), from };
   }
 
-  /** `later` names the call that will read it, if what other calls cleared is hidden from it. */
+  /** What the picked turns, newest first, may give to the call that asked, as things stand now. */
+  private readTailInside(
+    sessionId: string,
+    turns: readonly Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }>[],
+    { older, callId }: TailPick,
+  ): TaskSteerTranscriptTail {
+    const hidden = new Set(
+      turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
+    );
+    const tail = fitTranscriptTail(
+      turns.map((event) => ({
+        role: event.type === "UserTurnFinal" ? "user" : "assistant",
+        text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
+      })),
+      older,
+    );
+    const sources = eventSources(
+      this.database,
+      sessionId,
+      turns.slice(0, tail.items.length).filter((event) => !hidden.has(event)),
+    );
+    return taskSteerTranscriptTailSchema.parse({ ...tail, ...(sources && { sources }) });
+  }
+
+  private storedTail(commandId: string) {
+    const row = this.database
+      .query<{ sessionId: string; json: string | null }, [string]>(`
+        SELECT session_id AS sessionId, transcript_tail_json AS json
+        FROM task_dispatches WHERE command_id = ?
+      `)
+      .get(commandId);
+    return row?.json ? { sessionId: row.sessionId, stored: parseStoredTail(row.json) } : undefined;
+  }
+
+  /**
+   * The transcript that a waiting task takes along. Its turns were picked when it was asked for. Ask
+   * for their words and labels right before sending, since both can have changed since.
+   */
+  transcriptTailNow(commandId: string): TaskSteerTranscriptTail | undefined {
+    const task = this.storedTail(commandId);
+    if (!task) return;
+    const { from, ...tail } = task.stored;
+    // One written before the turns were kept cannot be checked, so it gives no reply.
+    if (!from)
+      return taskSteerTranscriptTailSchema.parse({
+        ...fitTranscriptTail(
+          tail.items.toReversed().map(({ role, text }) => ({
+            role,
+            text: role === "assistant" ? REPLY_NOT_SHOWN : text,
+          })),
+          tail.metrics.truncatedItems,
+        ),
+        sources: tail.sources,
+      });
+    const cleared = readCleared(
+      this.database,
+      task.sessionId,
+      from.isSpoken ? from.callId : undefined,
+    );
+    const turns = this.database
+      .query<{ envelope_json: string }, [string, string]>(`
+        SELECT envelope_json FROM session_events
+        WHERE session_id = ? AND event_id IN (SELECT value FROM json_each(?))
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        ORDER BY sequence DESC
+      `)
+      .all(task.sessionId, JSON.stringify(from.turns))
+      .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
+      .filter(
+        (
+          event,
+        ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
+          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+          !cleared.hides(event),
+      );
+    return this.readTailInside(task.sessionId, turns, from);
+  }
+
+  /**
+   * `later` names the call that will read it, if what other calls cleared is left out and their
+   * other replies may be hidden from it.
+   */
   captureContextSnapshot(
     input: unknown,
     later?: LaterCall,
@@ -7797,6 +7941,17 @@ export class Ledger {
         CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
         cleared,
       );
+      // What is left may still hold what a camera or a screen showed.
+      if (later) {
+        for (const { eventId, payload } of dialogueRows) {
+          if (
+            "text" in payload &&
+            isHiddenReply(this.database, request.voiceSessionId, eventId, later.callId)
+          ) {
+            payload.text = REPLY_NOT_SHOWN;
+          }
+        }
+      }
       const dialogueCount = this.database
         .query<{ count: number }, [string, number, number]>(`
           SELECT COUNT(*) AS count FROM session_events
@@ -7866,6 +8021,10 @@ export class Ledger {
           session.last_event_sequence,
           CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems,
         );
+      if (later)
+        for (const row of taskRows)
+          if (isHiddenTask(this.database, request.voiceSessionId, row.task_id, later.callId))
+            row.summary = null;
       // Fork admission needs the latest state of every eligible task, not
       // just those that fit in the presentation budget.
       const taskState = this.database
@@ -8144,7 +8303,14 @@ export class Ledger {
     return this.transaction(() => this.enqueueClientDeliveryInside(request));
   }
 
-  private enqueueClientDeliveryInside(request: ClientDeliveryEnqueue): {
+  /**
+   * `candidateId` names what a late delivery carries. It is stored with the payload, which a client
+   * gets without it.
+   */
+  private enqueueClientDeliveryInside(
+    request: ClientDeliveryEnqueue,
+    candidateId?: string,
+  ): {
     duplicate: boolean;
     delivery: ClientDelivery;
   } {
@@ -8215,10 +8381,10 @@ export class Ledger {
         delivery.contextEpoch,
         delivery.cursor,
         delivery.payload.kind,
-        JSON.stringify(delivery.payload),
+        JSON.stringify({ ...delivery.payload, ...(candidateId && { candidateId }) }),
         delivery.createdAt,
       );
-    return { duplicate: false, delivery };
+    return { duplicate: false, delivery: this.handOut(delivery, candidateId) };
   }
 
   recoverPendingLateOutcomeDeliveries(input: unknown): ClientDelivery[] {
@@ -8480,20 +8646,57 @@ export class Ledger {
     }
   }
 
+  /**
+   * Told of a late result as it is handed out to a client, before the client has it. The runtime
+   * limits the call that hears it.
+   */
+  onLateResult: (sessionId: string, result: LateResult) => void = () => {};
+
+  /**
+   * The tasks whose result a late delivery carries. A delivery stored by an earlier version, or
+   * enqueued by another route, names no candidate, so there its words find every task that it can
+   * be of. One from before a Reset is not among them: it can limit nothing that was said since.
+   */
+  lateResultTasks(sessionId: string, { candidateId, information }: LateResult): string[] {
+    const { through } = readCleared(this.database, sessionId);
+    return this.database
+      .query<{ taskId: string }, [string, string, number]>(`
+        SELECT task_id AS taskId FROM late_outcome_candidates
+        WHERE session_id = ? AND ${candidateId ? "candidate_id" : "information"} = ?
+          AND terminal_event_sequence > ?
+      `)
+      .all(sessionId, candidateId ?? information, through)
+      .map(({ taskId }) => taskId);
+  }
+
+  /** Every delivery that a client is given passes here. */
+  private handOut(delivery: ClientDelivery, candidateId?: string): ClientDelivery {
+    if (delivery.payload.kind === "late_outcome")
+      this.onLateResult(delivery.voiceSessionId, {
+        candidateId,
+        information: delivery.payload.outcome.information,
+      });
+    return delivery;
+  }
+
   private mapClientDelivery(row: ClientDeliveryRow): ClientDelivery {
-    return clientDeliverySchema.parse({
-      schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
-      deliveryId: row.delivery_id,
-      voiceSessionId: row.session_id,
-      recipientId: row.recipient_id,
-      owner: row.owner,
-      connectionEpoch: row.connection_epoch,
-      threadGeneration: row.thread_generation,
-      contextEpoch: row.context_epoch,
-      cursor: row.cursor,
-      payload: JSON.parse(row.payload_json),
-      createdAt: row.created_at,
-    });
+    const { candidateId, ...payload } = JSON.parse(row.payload_json) as { candidateId?: string };
+    return this.handOut(
+      clientDeliverySchema.parse({
+        schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+        deliveryId: row.delivery_id,
+        voiceSessionId: row.session_id,
+        recipientId: row.recipient_id,
+        owner: row.owner,
+        connectionEpoch: row.connection_epoch,
+        threadGeneration: row.thread_generation,
+        contextEpoch: row.context_epoch,
+        cursor: row.cursor,
+        payload,
+        createdAt: row.created_at,
+      }),
+      candidateId,
+    );
   }
 
   private mapClientDeliveryReceipt(row: ClientDeliveryReceiptRow): ClientDeliveryReceipt {

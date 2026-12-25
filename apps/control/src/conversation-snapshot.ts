@@ -29,6 +29,7 @@ export const callKey = (sessionId: string, callId: string) => JSON.stringify([se
 export type Position = { at: number; sessionId: string; sequence: number; key: string };
 
 const VERSION = "2";
+const CHECK = /^[\w-]{22}$/u;
 const openSchema = z.array(z.tuple([z.string().min(1), z.string().min(1)]));
 
 /** Hundreds of legs have to fit in a query, so each takes a byte or two. */
@@ -64,6 +65,7 @@ export function decodeSnapshot(value: string): Checked | undefined {
     !at ||
     !connection ||
     !check ||
+    !CHECK.test(check) ||
     legs === undefined ||
     open === undefined
   )
@@ -94,8 +96,14 @@ export function decodeSnapshot(value: string): Checked | undefined {
     const unsettled = openSchema.parse(
       open ? JSON.parse(Buffer.from(open, "base64url").toString()) : [],
     );
-    if ([calls, ...[...last].flat()].every(Number.isSafeInteger) && new Date(time).toISOString())
-      return { snapshot: { at: time, last, calls, open: unsettled }, check };
+    const snapshot = { at: time, last, calls, open: unsettled };
+    // Decoding forgives characters that no position has, and the check does not cover them.
+    if (
+      [time, calls, ...[...last].flat()].every(Number.isSafeInteger) &&
+      new Date(time).toISOString() &&
+      encodeSnapshot(snapshot, check) === value
+    )
+      return { snapshot, check };
   } catch {
     // Not one of ours.
   }
@@ -122,7 +130,9 @@ export function decodeBefore(value: string): (Checked & { position: Position }) 
     const [at, sessionId, sequence, key] = positionSchema.parse(
       JSON.parse(Buffer.from(last, "base64url").toString()),
     );
-    return { ...checked, position: { at, sessionId, sequence, key } };
+    const position = { at, sessionId, sequence, key };
+    if (encodeBefore(checked.snapshot, position, checked.check) === value)
+      return { ...checked, position };
   } catch {
     // Not one of ours.
   }

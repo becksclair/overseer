@@ -92,8 +92,9 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
 }
 
 /**
- * Records what a thread is about to open, together with what that work was given by others. What is
- * the session's own is not recorded, and what the work may never have been given stays uncertain.
+ * Records what a thread is about to open, together with what that work was given by others. Of what is
+ * the session's own, only a recap is recorded, which can be found to be kept out later. What the work
+ * may never have been given stays uncertain.
  */
 export function recordLegReads(
   database: Database,
@@ -110,14 +111,24 @@ export function recordLegReads(
   // The first read counts, so a later one changes nothing but what was uncertain.
   const record = database.query(`
     INSERT INTO leg_reads
-    SELECT ?1, ?2, ?3, ?4, ?5, 0 WHERE ?4 <> ?1
+    SELECT ?1, ?2, ?3, ?4, ?5, 0 WHERE ?4 <> ?1 OR ?7
     UNION SELECT ?1, ?2, ?3, source_session_id, pointer_id, uncertain FROM leg_reads
-      WHERE thread_id = ?6 AND source_session_id <> ?1
+      WHERE thread_id = ?6
     ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
   `);
   database.transaction(() => {
-    for (const { pointerId, parentSessionId, ...work } of opened)
-      record.run(sessionId, threadId, after, parentSessionId, pointerId, workThread(work));
+    for (const { pointerId, parentSessionId, ...work } of opened) {
+      const isRecap = work.kind === "episode" || work.kind === "live_fork";
+      record.run(
+        sessionId,
+        threadId,
+        after,
+        parentSessionId,
+        pointerId,
+        workThread(work),
+        Number(isRecap),
+      );
+    }
   })();
 }
 
@@ -255,7 +266,8 @@ function cutThread(database: Database, threadId: string, after: number): void {
 
 /** A leg was cleared, withheld or removed, so nothing that was read of it before may stay. */
 export function withdrawLeg(database: Database, sessionId: string): void {
-  withdraw(database, "source_session_id = ?", sessionId);
+  // What the session's own threads read of it stays: a Reset gives them up, and nothing else closes it.
+  withdraw(database, "source_session_id = ? AND session_id <> source_session_id", sessionId);
   takers.get(database)?.(sessionId);
 }
 
@@ -270,6 +282,13 @@ export function withdrawDeletedLegs(database: Database, sessionIds: readonly str
   for (const sessionId of sessionIds) takers.get(database)?.(sessionId);
 }
 
-/** What a pointer opens to is kept out now, or was written again without a part of it. */
-export const withdrawPointer = (database: Database, pointerId: string): void =>
-  withdraw(database, "pointer_id = ?", pointerId);
+/**
+ * What a pointer opens to is kept out now, or was written again without a part of it. With
+ * `keepsOwn`, the pointer stays open to its own session, so what that one read of it stays too.
+ */
+export const withdrawPointer = (database: Database, pointerId: string, keepsOwn = false): void =>
+  withdraw(
+    database,
+    keepsOwn ? "pointer_id = ? AND session_id <> source_session_id" : "pointer_id = ?",
+    pointerId,
+  );

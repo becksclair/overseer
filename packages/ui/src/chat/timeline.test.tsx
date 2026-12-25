@@ -308,7 +308,7 @@ const answers = (task: string, text = task) =>
   [`${task} answer`, "AssistantTurnFinal", { turnId: task, text }] as const;
 const ends = (task: string, summary = task) =>
   [`${task} ends`, "TaskCompleted", { summary }] as const;
-/** A call that was given these answers, each named by its events. */
+/** A call on which these answers were told, each named by its events. */
 const given = (...events: string[][]) =>
   call("call", local(28, 9, 10), { answers: events.map((eventIds) => ({ eventIds })) });
 /** What the chat shows, and the rows of each answer in the card. */
@@ -321,12 +321,12 @@ const placed = (rows: readonly IdentifiedRow[], known: SessionCall) => {
   };
 };
 
-test("an answer the call was given is a row of its card, with its work, live and after a reload", () => {
+test("an answer she told is a row of its card, with its work, and a message until that is known", () => {
   const all = [starts("ferry"), step("ferry"), answers("ferry"), ends("ferry")] as const;
   const ids = ["ferry starts", "ferry step", "ferry answer", "ferry ends"];
   const known = given(["ferry answer", "ferry ends"]);
 
-  // The chat shows it while it runs, until the ledger has the handover, and with an older daemon.
+  // The chat shows it while it runs, until the brief is written, and with an older daemon.
   expect(placed(stored(...all.slice(0, 2)), given()).chat).toEqual(ids.slice(0, 2));
   expect(placed(stored(...all), given())).toEqual({ chat: ids, card: [] });
   expect(placed(stored(...all), call("call", local(28, 9, 10))).chat).toEqual(ids);
@@ -335,6 +335,23 @@ test("an answer the call was given is a row of its card, with its work, live and
   // The transcript has all of it, also if the record of the call ends too early.
   const early = { ...known, endedAt: local(28, 9, 10) };
   expect(callTranscript(stored(...all), early).map(({ id }) => id)).toEqual(ids);
+});
+
+test("when the brief comes, an answer she never told stays where it was", () => {
+  const rows = stored(
+    starts("ferry"),
+    answers("ferry"),
+    ends("ferry"),
+    starts("hotel"),
+    answers("hotel"),
+    ends("hotel"),
+  );
+  const during = placed(rows, given());
+  expect(during.card).toEqual([]);
+  expect(placed(rows, given(["ferry answer", "ferry ends"]))).toEqual({
+    chat: during.chat.filter((id) => id.startsWith("hotel")),
+    card: [["ferry answer"]],
+  });
 });
 
 test("what an answer has beside its words stays in the chat with the work around it", () => {
