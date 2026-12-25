@@ -25,6 +25,8 @@ async function fixture(
     cards?: boolean;
     exclude?: boolean;
     text?: string;
+    /** As in the running daemon, the request stays the owner's while their app is away. */
+    isKept?: boolean;
   } = {},
 ) {
   const ledger = new Ledger(":memory:");
@@ -55,6 +57,19 @@ async function fixture(
     ledger,
     authenticate: () => ({ kind: "admin" }),
     prepareSession: async () => ({ commit() {}, rollback() {} }),
+    decide: ({ commandId, taskId }) =>
+      options.isKept
+        ? [
+            {
+              type: "TaskAccepted",
+              eventId: `accepted:${commandId}`,
+              source: "operator",
+              ingestionPolicy: "eligible",
+              taskId,
+              payload: {},
+            },
+          ]
+        : [],
     afterCommit(_, __, scope) {
       if (scope) active = scope;
     },
@@ -63,7 +78,6 @@ async function fixture(
     judgeToolIntent: options.judge,
   });
   const sessionId = "fixture";
-  const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`);
   type Frame = {
     type: string;
     connectionEpoch: number;
@@ -71,25 +85,30 @@ async function fixture(
     commandId?: string;
   };
   const frames: Frame[] = [];
-  socket.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
-  socket.addEventListener("open", () =>
+  let socket!: WebSocket;
+  /** Connects a desktop app, which takes the conversation over from the one before. */
+  async function open(type: "start" | "resume") {
+    socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`);
+    socket.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
     socket.send(
       JSON.stringify({
-        type: "start",
+        type,
         sessionId,
         provider: "openai",
         owner: "desktop",
         actionApprovalCards: 1,
         codingApprovalCards: options.cards === false ? undefined : 1,
       }),
-    ),
-  );
+    );
+    return (await next((f) => f.type === "session")).connectionEpoch;
+  }
   async function next(predicate: (frame: Frame) => boolean): Promise<Frame> {
     const frame = await until(() => frames.find(predicate), "a frame");
     frames.splice(frames.indexOf(frame), 1);
     return frame;
   }
-  const { connectionEpoch } = await next((f) => f.type === "session");
+  const connectionEpoch = await open("start");
   const envelope = {
     protocolVersion: 1,
     sessionId,
@@ -118,6 +137,7 @@ async function fixture(
     binding,
     frames,
     ledger,
+    takeOver: () => open("resume"),
     invalidate() {
       active = undefined;
     },
@@ -148,6 +168,28 @@ async function fixture(
     },
   };
 }
+
+test("needs a card for the owner's exact task once another app took the conversation over", async () => {
+  let takeOver: (() => Promise<number>) | undefined;
+  let connectionEpoch = 0;
+  await using f = await fixture({
+    isKept: true,
+    async judge() {
+      connectionEpoch = await takeOver!();
+      return "aligned";
+    },
+  });
+  takeOver = f.takeOver;
+  const result = f.tools.invoke("delegate_coding", { task: instruction }, tainted);
+  const card = await Promise.race([f.card(), result]);
+  expect(card).toMatchObject({ state: "pending" });
+  expect(f.effects).toEqual([]);
+
+  const { approvalId } = card as CodingApproval;
+  await f.decide(approvalId, "approve", "approve", { connectionEpoch });
+  expect(await result).toMatchObject({ status: "started" });
+  expect(f.effects).toEqual(["launch", instruction]);
+});
 
 test("classifies only eligible calls and releases only the owner's exact task", async () => {
   const requests: Parameters<ToolIntentJudge>[0][] = [];

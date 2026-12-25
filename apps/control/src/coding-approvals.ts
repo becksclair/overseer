@@ -16,11 +16,12 @@ export type CodingAction = {
   [K in CodingApproval["tool"]]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
 }[CodingApproval["tool"]];
 
+/** Whether the owner approved this on its card, or their own words already ask for exactly it. */
 export type CodingConsent = (
   action: CodingAction,
   target: CodingWorkerTarget,
   context: { sources: readonly string[]; mayClassify: boolean; signal?: AbortSignal },
-) => Promise<boolean>;
+) => Promise<"approved" | "asked" | undefined>;
 
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
 const knownSources = new Set([
@@ -123,6 +124,8 @@ export class CodingApprovals {
     current: () => boolean,
     canShow: () => boolean,
     refresh: () => void,
+    /** Whether a call may go without a card. */
+    mayActAlone: () => boolean,
   ): CodingConsent {
     return async (
       action,
@@ -134,9 +137,15 @@ export class CodingApprovals {
         ? AbortSignal.any([callSignal, this.#shutdown.signal])
         : this.#shutdown.signal;
       const valid = () => !signal.aborted && current();
-      if (!valid() || this.#pending.has(session)) return false;
-      if (mayClassify && (await this.#aligned(scope, action, sources, signal))) return valid();
-      if (!valid() || !canShow() || this.#pending.has(session)) return false;
+      if (!valid() || this.#pending.has(session)) return;
+      if (
+        mayClassify &&
+        mayActAlone() &&
+        (await this.#aligned(scope, action, sources, signal)) &&
+        mayActAlone()
+      )
+        return "asked";
+      if (!valid() || !canShow() || this.#pending.has(session)) return;
 
       const card: CodingApproval = {
         ...action,
@@ -150,7 +159,7 @@ export class CodingApprovals {
             ? "Kate proposed several actions together. Review this one separately."
             : "Kate saw outside content. Confirm this exact action before it goes to T3.",
       };
-      return new Promise<boolean>((resolve) => {
+      return new Promise((resolve) => {
         const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
         const cancel = () => finish(false);
         const timer = setInterval(() => {
@@ -160,7 +169,7 @@ export class CodingApprovals {
           clearInterval(timer);
           signal.removeEventListener("abort", cancel);
           this.#pending.delete(session);
-          resolve(approved);
+          resolve(approved ? "approved" : undefined);
           if (!this.#shutdown.signal.aborted) refresh();
         };
         this.#pending.set(session, {

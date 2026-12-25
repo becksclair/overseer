@@ -7424,6 +7424,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
           ? createReminderTool
           : undefined;
+      // A coding call without a card needs the app that asked too, which may be away.
+      const codesAlone = () => cardsContinue() && stillBound();
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
       const coding =
@@ -7439,7 +7441,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   !pluginApprovals.currentCard(expected) &&
                   daemonTools.currentCard(expected, expected)?.state !== "pending",
                 refreshCards,
+                codesAlone,
               ),
+              codesAlone,
             )
           : undefined;
       const desktopBrainTools = desktopBrain
