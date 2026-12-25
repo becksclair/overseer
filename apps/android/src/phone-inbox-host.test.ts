@@ -477,6 +477,7 @@ describe("createAndroidPhoneInboxHost", () => {
     const item = {
       ...itemSnapshot.items[0]!,
       kind: "job_result" as const,
+      state: "unread" as "unread" | "acted",
       dedupeKey: "job:tea:card:lamps",
     };
     client.getSnapshot = mock(async () => ({ ...itemSnapshot, items: [item] }));
@@ -496,7 +497,9 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(showCard.mock.calls).toEqual([["lamps"], ["lamps"]]);
     expect(mounts[0]!.controller.open).not.toHaveBeenCalled();
 
+    // It was answered on another device before the tap.
     isWaiting = false;
+    item.state = "acted";
     expect(await host.openNotificationTarget({ action: "open", itemId: "item-1" })).toBe(true);
     expect(mounts[0]!.controller.open).toHaveBeenCalledWith({ itemId: "item-1" });
     for (const act of [client.reply, client.review, client.remove])

@@ -109,7 +109,10 @@ export function phoneInboxNotificationTargetMatches(
       (item) =>
         item.itemId === target.itemId &&
         // Reconnecting to its conversation marks a job's result read before the tap is handled.
-        (item.state === "unread" || (item.job && item.state === "read")),
+        (item.state === "unread" ||
+          (item.job && item.state === "read") ||
+          // It says that the card was answered in the meantime.
+          alertedCard(item) !== undefined),
     );
   }
   if (target.cardId !== undefined) {

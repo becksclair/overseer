@@ -29,12 +29,15 @@ export function DraftCard({
   draft,
   actions,
   decided,
+  opening,
   onEdit,
 }: {
   draft: DraftCardState;
   actions: DraftCardActions;
   /** What was decided elsewhere. It takes the place of the buttons. */
   decided?: string;
+  /** Changes when it is open again because an answer was not taken after all. */
+  opening?: number;
   /** Whether the owner has typed something that is not in the draft. */
   onEdit?: (draftId: string, isUnsaved: boolean) => void;
 }) {
@@ -68,6 +71,10 @@ export function DraftCard({
     return () => clearTimeout(timer);
   }, [expiresAt]);
   useEffect(() => onEdit?.(draft.draftId, isUnsaved), [onEdit, draft.draftId, isUnsaved]);
+  useEffect(() => {
+    submitting.current = undefined;
+    setAttempt(undefined);
+  }, [opening]);
   // It is saved, so a later change by another device leaves nothing behind.
   const isSaved = edit !== undefined && !editing;
   useEffect(() => {

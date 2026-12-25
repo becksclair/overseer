@@ -4,12 +4,13 @@ import type {
   ConversationCard,
   WithheldCard,
 } from "@overseer/protocol";
-import { beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { elementTree, mountComponent, recordRoots, settle } from "./component-fixture.ts";
 
 const roots = recordRoots();
 const { mountOwnerCards } = await import("./owner-cards.tsx");
 beforeEach(() => roots.reset());
+afterEach(() => void jest.useRealTimers());
 
 const mac = { sessionId: "mac", kind: "desktop" as const, name: "Studio Mac" };
 const phone = { sessionId: "phone", kind: "phone" as const };
@@ -283,6 +284,27 @@ test("after a lost connection it asks what became of the same answer, and says i
   expect(button("Allow once")!.props.disabled).toBe(false);
 });
 
+test("without a reply on a good connection it asks what became of the answer, and then says that it does not know", async () => {
+  jest.useFakeTimers();
+  const { snapshot, press, html, sent, button } = app();
+  snapshot([purchase]);
+  press("Allow once");
+  jest.advanceTimersByTime(9_999);
+  expect(sent).toHaveLength(1);
+  jest.advanceTimersByTime(1);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toEqual({ ...sent[0]!, lookup: true });
+  expect(button("Allow once")!.props.disabled).toBe(true);
+
+  jest.advanceTimersByTime(10_000);
+  for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+  expect(html()).toContain("Overseer has not confirmed your answer.");
+  expect(button("Allow once")!.props.disabled).toBe(false);
+  press("Allow once");
+  expect(sent[2]!.command.commandId).not.toBe(sent[0]!.command.commandId);
+  expect(sent[2]!.lookup).toBeUndefined();
+});
+
 test("an answer that was surely not sent can be given again", async () => {
   const { snapshot, press, html, button } = app({ sent: false });
   snapshot([purchase]);
@@ -336,6 +358,16 @@ test("a card of this device that was answered on another one says so once", () =
   expect(told).toEqual([`elsewhere ${purchase.cardId}`]);
   expect(html()).toContain("Approved on Studio Mac.");
   expect(html()).not.toContain("Asked on");
+});
+
+test("a question of this device that is asked again is not called answered any more", () => {
+  const { snapshot, cards, html, host } = app();
+  cards.own(question as never);
+  snapshot([], [decision({ ...question, sessionId: "phone" }, "answered", mac)]);
+  expect(html()).toContain("Answered on Studio Mac.");
+  cards.own(question as never);
+  expect(host.hidden).toBe(true);
+  expect(cards.tells(question.cardId)).toBe(false);
 });
 
 test("what this device answered of its own is not told a second time", () => {
@@ -416,6 +448,28 @@ test("text typed for a draft stays when another device changes or answers it", a
   expect(html()).not.toContain("Lunch at one, my place?");
   press("Close");
   expect(host.hidden).toBe(true);
+});
+
+test("text typed for a draft stays when the draft closes and opens again, and Send works again", async () => {
+  const { snapshot, press, type, html, sent, button } = app();
+  snapshot([draft]);
+  press("Edit");
+  type(6, "Lunch at one, my place?");
+  snapshot([]);
+  expect(html()).toContain("What you typed here was not in it");
+  snapshot([draft]);
+  expect(html()).toContain("Lunch at one, my place?");
+  press("Discard edits");
+
+  // This answer was not taken after all.
+  press("Send");
+  await settle();
+  snapshot([], [decision(draft, "sending", phone)]);
+  snapshot([draft]);
+  expect(button("Send")!.props.disabled).toBe(false);
+  press("Send");
+  await settle();
+  expect(sent).toHaveLength(2);
 });
 
 test("an edit that was saved is not mistaken for new text when another device changes the draft", () => {

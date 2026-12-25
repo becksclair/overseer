@@ -30,6 +30,10 @@ export type OwnCard = { cardId: string } & (ConversationCard extends infer C
 const AWAY = "Not connected right now. You can answer as soon as the connection is back.";
 const GONE = "This is not open any more.";
 const NOT_ARRIVED = "Your answer did not arrive. Please answer again.";
+const UNCERTAIN =
+  "Overseer has not confirmed your answer. You can answer again. Only the first answer counts.";
+/** How long an answer may take before this asks what became of it. */
+const REPLY_MS = 10_000;
 
 /** What the owner decided and, if it was not here, where. */
 function decisionText({ outcome, device }: CardDecision, isHere: boolean): string {
@@ -59,12 +63,14 @@ function decisionText({ outcome, device }: CardDecision, isHere: boolean): strin
 function CardBody({
   card,
   decided,
+  opening,
   answer,
   files,
   onEdit,
 }: {
   card: ConversationCard;
   decided?: string;
+  opening: number;
   answer: AnswerCard;
   files: ApprovalFiles;
   onEdit: (draftId: string, isUnsaved: boolean) => void;
@@ -87,6 +93,7 @@ function CardBody({
         <DraftCard
           draft={card.card}
           decided={decided}
+          opening={opening}
           onEdit={onEdit}
           actions={{
             // The revision that is on this screen, and no later one.
@@ -159,10 +166,41 @@ export function mountOwnerCards(
   let focused: string | undefined;
   /** Counts how often a card was opened again, so that its buttons work again. */
   let openings = new Map<string, number>();
+  const openingOf = (cardId: string) => openings.get(cardId) ?? 0;
   const awaited = new Map<
     string,
-    { message: ConversationAnswer; isLookup: boolean; settle(error?: Error): void }
+    {
+      message: ConversationAnswer;
+      isLookup: boolean;
+      settle(error?: Error): void;
+      timer?: ReturnType<typeof setTimeout>;
+    }
   >();
+
+  /** The reply can be lost although the connection stays. */
+  function expectReply(commandId: string) {
+    const waiting = awaited.get(commandId);
+    if (!waiting) return;
+    clearTimeout(waiting.timer);
+    waiting.timer = setTimeout(() => {
+      // The next connection asks.
+      if (isAway) return;
+      if (waiting.isLookup) waiting.settle(new Error(UNCERTAIN));
+      else askWhatBecame(commandId);
+    }, REPLY_MS);
+  }
+  function askWhatBecame(commandId: string) {
+    const waiting = awaited.get(commandId);
+    if (!waiting) return;
+    waiting.isLookup = true;
+    expectReply(commandId);
+    void options.send({ ...waiting.message, lookup: true }).then(
+      ({ sent, uncertain }) => {
+        if (!sent && !uncertain) awaited.get(commandId)?.settle(new Error(NOT_ARRIVED));
+      },
+      () => undefined,
+    );
+  }
 
   const isHere = ({ cardId, device }: CardDecision) =>
     answered.has(cardId) || (device !== undefined && device.sessionId === own);
@@ -190,11 +228,13 @@ export function mountOwnerCards(
       message,
       isLookup: false,
       settle(error) {
+        clearTimeout(awaited.get(commandId)?.timer);
         awaited.delete(commandId);
         if (error) reply.reject(error);
         else reply.resolve();
       },
     });
+    expectReply(commandId);
     void options.send(message).then(
       ({ sent, reason, uncertain }) => {
         // It can have arrived. The next connection asks what became of it.
@@ -236,7 +276,11 @@ export function mountOwnerCards(
     root.render(
       <>
         {shown.map(({ card, decided, isClosed }) => (
-          <div key={`${card.cardId} ${openings.get(card.cardId) ?? 0}`} className="owner-card">
+          <div
+            // A draft can have text of the owner in it, so it stays and frees its buttons itself.
+            key={card.kind === "draft" ? card.cardId : `${card.cardId} ${openingOf(card.cardId)}`}
+            className="owner-card"
+          >
             {card.sessionId !== own && (
               <p className="owner-card__place">Asked {placeOf(card.device)}</p>
             )}
@@ -248,6 +292,7 @@ export function mountOwnerCards(
             <CardBody
               card={card}
               decided={decided}
+              opening={openingOf(card.cardId)}
               answer={answer}
               files={options.files}
               onEdit={onEdit}
@@ -309,7 +354,7 @@ export function mountOwnerCards(
     for (const cardId of isOpen)
       if (closed.delete(cardId)) {
         answered.delete(cardId);
-        openings.set(cardId, (openings.get(cardId) ?? 0) + 1);
+        openings.set(cardId, openingOf(cardId) + 1);
       }
     open = next;
     withheld = frames.flatMap((frame) => frame.withheld);
@@ -365,15 +410,7 @@ export function mountOwnerCards(
       own = sessionId;
       isAway = false;
       render();
-      for (const [commandId, waiting] of awaited) {
-        waiting.isLookup = true;
-        void options.send({ ...waiting.message, lookup: true }).then(
-          ({ sent, uncertain }) => {
-            if (!sent && !uncertain) awaited.get(commandId)?.settle(new Error(NOT_ARRIVED));
-          },
-          () => undefined,
-        );
-      }
+      for (const commandId of awaited.keys()) askWhatBecame(commandId);
     },
     disconnected() {
       isAway = true;
@@ -383,6 +420,8 @@ export function mountOwnerCards(
     /** The app shows this card of its own leg now. */
     own(card: OwnCard) {
       ownCards.set(card.cardId, card);
+      // It is asked again, so nothing is decided.
+      if (closed.delete(card.cardId)) render();
     },
     /** Whether this says what was decided about a card of its own leg. */
     tells: (cardId: string) => closed.has(cardId),

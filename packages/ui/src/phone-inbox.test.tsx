@@ -144,6 +144,18 @@ const job = (status: "finished" | "failed" | "needs_decision") =>
   makeItem({ kind: "job_result", errandId: undefined, job: { status }, actions: [] });
 
 describe("PhoneInbox rendering", () => {
+  test("a card that was answered does not ask for it any more", () => {
+    const summary = "Open the conversation to answer.";
+    const card = { ...job("needs_decision"), dedupeKey: "job:tea:card:lamps", summary };
+    const shown = (state: "unread" | "acted", item: PhoneInboxItem = card) =>
+      renderToStaticMarkup(<PhoneInboxItemCard item={{ ...item, state }} />);
+    expect(shown("unread")).toContain(summary);
+    expect(shown("acted")).toContain("This does not wait for you any more.");
+    expect(shown("acted")).not.toContain(summary);
+    expect(shown("acted")).not.toContain("Job needs you");
+    expect(shown("acted", { ...card, dedupeKey: "job:tea" })).toContain(summary);
+  });
+
   test("renders nothing without a snapshot", () => {
     expect(renderInbox(null)).toBe("");
   });
