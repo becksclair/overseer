@@ -1463,8 +1463,7 @@ export function bindDesktop(
           "UnknownCommand",
           "You had not read the menu commands from this same turn yet, so nothing was pressed. Choose from them, or list them first if there are none.",
         );
-      // Any of these can come back with commands under new ids.
-      if (name === MENU || name === OBSERVE || !isRead(name)) group.menuListed = true;
+      if (name === MENU || name === OBSERVE) group.menuListed = true;
     }
     if (oneLook && observed && name !== INSPECT)
       return skipped(

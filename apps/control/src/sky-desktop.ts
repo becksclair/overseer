@@ -157,10 +157,7 @@ export type SkyDesktopResult =
       /** Shown windows that overlap the observed one, nearest first. */
       inFront?: SkyDesktopWindow[];
       behind?: SkyDesktopWindow[];
-      /**
-       * Commands listed for the previous look at this window that its app still has, and the one
-       * that shows a state of the window.
-       */
+      /** Commands listed for the previous look at this window that its app still has. */
       menuCommands?: SkyDesktopMenuCommand[];
       menuNote?: string;
     }
@@ -197,9 +194,6 @@ export type SkyDesktopResult =
       alertShown?: string;
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
-      /** The command that shows a state of the window, if its app has one. */
-      menuCommands?: SkyDesktopMenuCommand[];
-      menuNote?: string;
       /** Windows of the app, when the action opened or closed one. */
       windows?: SkyDesktopWindow[];
       /** How many more there were. `desktop_list_windows` lists them. */
@@ -543,7 +537,7 @@ export function skyDesktop(
     if ("code" in found) return refused(found.code, attached(found.windows));
     const earlier = latest;
     const { observed, png } = await see(found.window, live);
-    const menu = await listWith(observed, earlier, live);
+    const menu = await listAgain(observed, earlier, live);
     if (!isLive(live)) {
       png.fill(0);
       return cancelled(false);
@@ -556,37 +550,21 @@ export function skyDesktop(
     };
   }
 
-  /**
-   * Reads the commands she already chose from again, so another look does not take them away.
-   * Adds the command that shows a state of this window, if its app has one.
-   */
-  async function listWith(observed: Observed, earlier: Observed | undefined, live: Live) {
+  /** Reads the commands she already chose from again, so another look does not take them away. */
+  async function listAgain(observed: Observed, earlier: Observed | undefined, live: Live) {
     const { window, shot } = observed;
+    if (!earlier?.menu?.shown.size || windowKey(earlier.window) !== windowKey(window)) return;
     if (!shot.capabilities.has("mac.menu.v1")) return;
-    const state = menuStates.get(window.appId.toLowerCase());
-    const same = earlier && windowKey(earlier.window) === windowKey(window);
-    const { commands, shown } = (same && earlier.menu) || { commands: [], shown: [] };
+    const { commands, shown } = earlier.menu;
     const listed = new Set([...shown].map((id) => commands[id]!.path.join(" > ")));
-    if (!listed.size && !state) return;
     // The look itself succeeded, so a slow or refused menu must not hold it up.
     const signal = AbortSignal.any([live.signal, AbortSignal.timeout(MENU_AGAIN_MS)]);
     const menu = await native.menu(window, shot, { ...live, signal }).catch(() => undefined);
     if (!menu)
       return {
-        menuNote: [
-          state?.unread,
-          listed.size > 0 &&
-            "The menu commands listed before could not be read again. List them again.",
-        ]
-          .filter(Boolean)
-          .join(" "),
+        menuNote: "The menu commands listed before could not be read again. List them again.",
       };
-    const all = menuRows(menu);
-    const switches = all.filter(({ shortcut }) => state && shortcut === state.shortcut);
-    const rows = [
-      ...switches,
-      ...all.filter((row) => listed.has(row.command) && !switches.includes(row)),
-    ];
+    const rows = menuRows(menu).filter(({ command }) => listed.has(command));
     const page = pageRows(rows, menu);
     observed.menu = {
       ...menu,
@@ -594,17 +572,15 @@ export function skyDesktop(
       // She did not ask for this list, so a request for one can try to get all of it.
       ...(!menu.complete && { outdated: true }),
     };
-    const found = new Set(rows.map(({ command }) => command));
-    const gone = [...listed].filter((command) => !found.has(command)).length;
+    const gone = listed.size - new Set(rows.map(({ command }) => command)).size;
     const menuNote = [
-      switches.length ? state?.note : state?.unread,
       gone > 0 &&
         (menu.complete
           ? `Menu commands listed before that are gone or have another title now: ${gone}.`
           : `Menu commands listed before that this read did not find: ${gone}. They may still exist.`),
       page.remaining > 0 &&
         `Commands listed before that are not repeated here: ${page.remaining}. List them again to use one.`,
-      (page.commands.length > 0 || gone > 0) && page.note,
+      (page.commands.length > 0 || !menu.complete) && page.note,
     ]
       .filter(Boolean)
       .join(" ");
@@ -724,16 +700,7 @@ export function skyDesktop(
     onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult> {
     const sent = await send(call, live, onCause);
-    if (!("outcome" in sent)) return sent;
-    const result = await settle(sent, live);
-    if (result.kind !== "action" || !result.observation) return result;
-    const seen = findObservation(result.observation.id);
-    if (!seen) return result;
-    const menu = await listWith(seen, undefined, live);
-    if (isLive(live)) return { ...result, ...menu };
-    result.observation.png.fill(0);
-    keep(undefined);
-    return cancelled(true);
+    return "outcome" in sent ? settle(sent, live) : sent;
   }
 
   /** Delivers the input, or says why nothing more was sent. */
@@ -2706,18 +2673,27 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
   ].map(Math.round) as [number, number, number, number];
 }
 
-/** A state that an app shows only in its menu bar, by bundle ID, and the command that has it. */
-const menuStates = new Map([
-  [
-    "com.apple.textedit",
-    {
-      shortcut: "Shift+Cmd+T",
-      note: "TextEdit saves a document only in formats of its current kind. Make Rich Text in menuCommands means that it is plain text now, and Make Plain Text that it is rich text now.",
-      unread:
-        "TextEdit saves a document only in formats of its current kind, plain or rich text. The kind could not be read here. The Format menu shows it.",
-    },
-  ],
-]);
+/**
+ * TextEdit offers only formats of the document's kind to save in. The title of the menu command
+ * that switches it can lag behind, but only an editable rich text window has font controls.
+ */
+function textKind({ appId }: SkyWindow, { elements }: Observed["shot"]) {
+  if (
+    appId.toLowerCase() !== "com.apple.textedit" ||
+    !elements.some((element) =>
+      isIdentified(element, { role: "AXTextArea", identifier: "First Text View" }),
+    )
+  )
+    return;
+  const sheets = nativeSheets(elements);
+  const rich = elements.some(({ role }, index) => role === "combo_box" && sheets[index] === -1);
+  return (
+    "TextEdit saves a document only in formats of its current kind. " +
+    (rich
+      ? "This one is rich text now: it has font controls. Make Plain Text in the Format menu (Shift+Cmd+T) switches it while no dialog is open."
+      : "This one has no font controls, so it is plain text now unless it is read-only.")
+  );
+}
 
 function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
@@ -2763,12 +2739,14 @@ function view(observed: Observed, png: Uint8Array, find?: string) {
   const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find, window);
+  const notes = [textKind(window, shot), listed.note].filter(Boolean).join(" ");
   return {
     id,
     window: describe({ ...window, title: shot.title }),
     width,
     height,
     ...listed,
+    ...(notes && { note: notes }),
     accessibility,
     ...(canCheck(observed) && { canPlan: true as const }),
     png,
@@ -2852,7 +2830,7 @@ function pageRows(rows: SkyDesktopMenuCommand[], menu: SkyMenu) {
   const remaining = rows.length - commands.length;
   const notes = [
     !menu.focused &&
-      "This window does not have the keyboard, so titles, disabled and mark can describe another window of the app. They are checked again before a press.",
+      "This window does not have the keyboard, so disabled and mark can describe another window of the app. They are checked again before a press.",
     !menu.complete && "The app did not show all of its menus, so a command can be missing here.",
   ].filter((text) => typeof text === "string");
   return {

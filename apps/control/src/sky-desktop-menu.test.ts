@@ -249,42 +249,41 @@ test("only a Mac offers the menu tools", () => {
   elsewhere.dispose();
 });
 
-const look = async () => {
-  const result = await invoke("desktop_observe", { pid: 42, window_id: 7 });
-  if (result.kind !== "observation") throw new Error(result.kind);
-  return result;
-};
+const note = async () => (await observe({ pid: 42, window_id: 7 })).note ?? "";
 
-test("a TextEdit window comes with the command that shows its kind of text", async () => {
-  expect(await invoke("desktop_observe", {})).not.toHaveProperty("menuNote");
+test("a TextEdit window comes with the kind of its document, whatever a dialog in it shows", async () => {
+  const base = service.elements[4]!;
+  const element = (role: string, parent: number | null, extra: Json = {}) => ({
+    ...base,
+    element_index: elements.length,
+    parent_index: parent,
+    role,
+    ...extra,
+  });
+  const elements: typeof service.elements = [];
+  const add = (...args: Parameters<typeof element>) => elements.push(element(...args)) - 1;
+  const window = add("window", null);
+  add("text", window, { description: "ax_role=AXTextArea identifier=First Text View" });
+  const sheet = add("dialog", window);
+  add("combo_box", sheet);
+  service.elements = elements;
+
+  expect(await note()).not.toContain("kind");
   service.windows[0]!.app_id = "com.apple.TextEdit";
-  const rich = { id: 2, command: "Format > Make Rich Text", shortcut: "Shift+Cmd+T" };
-  const shown = {
-    menuCommands: [rich],
-    menuNote: expect.stringContaining("Make Rich Text in menuCommands means that it is plain"),
-  };
-  const first = await look();
-  expect(first).toMatchObject(shown);
-
-  // It comes along with what was listed, once and first, and can be pressed like it.
-  await invoke(LIST, { observation: first.observation.id, find: "Save" });
-  const again = await look();
-  expect(again.menuCommands?.map(({ id }) => id)).toEqual([2, 0]);
-  const pressed = await invoke(PRESS, { observation: again.observation.id, command: 2 });
-  expect(pressed).toMatchObject({ completed: true, ...shown });
+  expect(await note()).toContain("plain text now unless it is read-only");
+  add("combo_box", window);
+  expect(await note()).toContain("This one is rich text now");
+  elements.splice(1, 1, element("text", window, { element_index: 1 }));
+  expect(await note()).not.toContain("kind");
 });
 
-test("a kind of text that could not be read is not implied, and can be read by listing", async () => {
-  service.windows[0]!.app_id = "com.apple.TextEdit";
-  const { commands } = service.menus;
-  Object.assign(service.menus, { commands: [], complete: false });
-  const partial = await look();
-  expect(partial).not.toHaveProperty("menuCommands");
-  expect(partial.menuNote).toContain("could not be read here");
-  Object.assign(service.menus, { commands, complete: true });
-  observation = partial.observation.id;
-  expect(await found("Rich Text")).toEqual([2]);
-
-  service.menu = () => refusal("InvalidRequest", "no menu");
-  expect((await look()).menuNote).toContain("could not be read here");
+test("a list that came incomplete with a look is read again when asked for", async () => {
+  await invoke(LIST, { observation, find: "PDF" });
+  service.menus.complete = false;
+  const { id } = await observe();
+  service.menus.complete = true;
+  const read = listings().length;
+  const again = await invoke(LIST, { observation: id, find: "PDF" });
+  expect(again).not.toHaveProperty("note");
+  expect(listings()).toHaveLength(read + 1);
 });
