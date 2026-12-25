@@ -375,7 +375,6 @@ import {
   voiceNoteTag,
   wholeReply,
   withoutVoiceTags,
-  withVoiceNote,
   type Reply,
 } from "./voice-note.ts";
 
@@ -8721,10 +8720,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         verdict = await options.judgeReply(
           {
             asked: [task.instruction, ...(task.additions ?? [])],
-            reply: withVoiceNote(
-              { text: task.replyText!, forVoice: voiceNotesOf(task) },
-              task.sessionId,
-            ),
+            reply: task.replyText!,
+            // Said apart, or the judge asks the operator for what the voice is about to answer.
+            leftToVoice: voiceNotesOf(task) || undefined,
           },
           taskUsageCall(task),
         );

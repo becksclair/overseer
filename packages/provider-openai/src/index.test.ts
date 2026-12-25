@@ -3268,6 +3268,29 @@ describe("Decisions judges", () => {
     expect(errors).toHaveLength(1);
   });
 
+  test("the reply judge is told what was left to the voice, apart from the reply", async () => {
+    const { bodies, fetcher } = answering([{ choice: "complete", confidence: 0.9 }]);
+    const judge = createReplyJudge({ apiKey: "key", fetch: fetcher });
+    const asked = ["Count the files", "And when is the dentist?"];
+    const leftToVoice = "The dentist is in your calendar, so please say when.";
+    await judge({ asked, reply: "Two hundred", leftToVoice });
+    await judge({ asked, reply: "", leftToVoice });
+    const [beside, alone] = bodies.map((body) =>
+      body.input.slice(1 + asked.length).map((message: any) => ({
+        role: message.role,
+        text: typeof message.content === "string" ? message.content : message.content[0].text,
+      })),
+    );
+    const handover = {
+      role: "developer",
+      text: expect.stringContaining("leaves to the voice assistant"),
+    };
+    const note = { role: "assistant", text: leftToVoice };
+    expect(beside).toEqual([{ role: "assistant", text: "Two hundred" }, handover, note]);
+    // A reply that was all for the voice adds no empty message of its own.
+    expect(alone).toEqual([handover, note]);
+  });
+
   test("a spoken answer is matched to the choices offered, question by question", async () => {
     const questions = [
       { question: "Which checkout?", options: ["overseer", "brave"] },

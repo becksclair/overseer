@@ -47,9 +47,3 @@ export function splitVoiceNote(reply: string, sessionId: string): Reply {
   const forVoice = notes.filter(Boolean).join("\n\n");
   return { text: rest.trim() ? rest : "", ...(forVoice && { forVoice }) };
 }
-
-/** A recorded reply as the operator wrote it. */
-export const withVoiceNote = ({ text, forVoice }: Reply, sessionId: string) => {
-  const tag = voiceNoteTag(sessionId);
-  return forVoice ? `${text}\n\n<${tag}>${forVoice}</${tag}>`.trimStart() : text;
-};
