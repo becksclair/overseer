@@ -2245,7 +2245,8 @@ const PARTNER_FRAMING = defineLocaleCatalog({
     named: (name: string, brief: string) =>
       `Your name is ${name}. Introduce yourself by that name.\n\n${brief}`,
     instructions: (scene: string, assistantName: string) =>
-      `${scene.trim()}\n\nYou are on a voice call with ${assistantName}. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
+      `${scene.trim()}\n\nYou are on a voice call with ${assistantName}. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.\n\nDelegation policy: never delegate. There is nothing behind you to hand work to. You are only a person talking on a call.`,
+    unheard: "Nothing was handed on. There is nobody to hand it to.",
     opening: (assistantName: string) =>
       `${assistantName} just picked up and said hello. Open the call in character now.`,
     resuming: "The line dropped for a moment and is back. Go on in character from where you were.",
@@ -2254,7 +2255,8 @@ const PARTNER_FRAMING = defineLocaleCatalog({
     named: (name: string, brief: string) =>
       `Tu nombre es ${name}. Preséntate con ese nombre.\n\n${brief}`,
     instructions: (scene: string, assistantName: string) =>
-      `${scene.trim()}\n\nEstás en una llamada de voz con ${assistantName}. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.`,
+      `${scene.trim()}\n\nEstás en una llamada de voz con ${assistantName}. Mantén tu personaje todo el tiempo y habla en español peninsular natural como una persona real por teléfono: turnos cortos, reacciones naturales y déjala hablar. Nunca digas que eres una IA ni menciones una escena, una prueba ni estas instrucciones.\n\nPolítica de delegación: no delegues nunca. No tienes nada detrás a lo que pasar trabajo. Solo eres una persona hablando por teléfono.`,
+    unheard: "No se ha pasado nada. No hay a quién pasarlo.",
     opening: (assistantName: string) =>
       `${assistantName} acaba de descolgar y saludar. Empieza la llamada en personaje ahora.`,
     resuming: "La línea se ha cortado un momento y ya ha vuelto. Sigue en personaje donde estabas.",
@@ -2276,6 +2278,10 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
       // Only the main call is recorded. It already has both voices.
       store: false,
       instructions: framing.instructions(scene, assistantName),
+      // A Live session always delegates to someone, and by default says at once that it will see to
+      // it. This side has nobody, so it takes the longest wait the API allows, in which
+      // `partnerDelegationAnswer` calls that off.
+      delegation: { type: "client", acknowledgement_delay_ms: 800 },
       audio: { output: { voice: formatOpenAiLiveVoice(resolvedVoice) } },
       input: [
         // To the partner, the assistant is the one who was heard.
@@ -2299,6 +2305,25 @@ export function partnerSessionPayload(partner: PartnerSessionInput) {
   };
 }
 
+/**
+ * In the app page, once the partner's data channel exists: calls off the spoken acknowledgement of
+ * anything the partner tries to hand over. Left to itself it says "sure, I'll check that", which is
+ * the assistant's line in the caller's mouth.
+ */
+export const partnerDelegationAnswer = (content: string) => `(() => {
+  const channel = window.__partnerEvents;
+  channel.addEventListener("message", (message) => {
+    const event = JSON.parse(message.data);
+    if (event.type !== "session.delegation.created") return;
+    channel.send(JSON.stringify({
+      type: "session.thinking.append",
+      event_id: "partner_unheard_" + event.delegation.id,
+      delegation_id: event.delegation.id,
+      content: ${JSON.stringify(content)},
+    }));
+  });
+})()`;
+
 /** Start a GPT-Live session that plays the other side of the call, briefed by a scene. */
 export async function startPartner(
   page: { evaluate<T>(expression: string): Promise<T> },
@@ -2309,6 +2334,8 @@ export async function startPartner(
 ) {
   const payload = partnerSessionPayload(partner);
   const sdp = await page.evaluate<string>(buildPartnerOfferExpression(partner.audio));
+  const framing = forLocale(PARTNER_FRAMING, resolveVoiceLocale(partner.language));
+  await page.evaluate(partnerDelegationAnswer(framing.unheard));
   const response = await fetch(`${origin}/v1/live/sessions`, {
     method: "POST",
     headers: {
