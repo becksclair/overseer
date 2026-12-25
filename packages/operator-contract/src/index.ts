@@ -160,11 +160,6 @@ export type OperatorEvent =
       message: string;
       verbatim?: unknown;
       lastPromptId?: string;
-      /**
-       * Set when a restart ended this work and the run before it was stopped by itself, with
-       * `source-withdrawn`: the last prompt that run took up.
-       */
-      withdrawnPromptId?: string;
     }
   | {
       kind: "cancelled";
@@ -445,6 +440,12 @@ export interface OperatorContract {
    * prompt was not taken up, and an abort needs no receipt to be safe.
    */
   readonly durableReceipts?: boolean;
+  /**
+   * With `durableReceipts`, what came of a prompt before the restart: every event since it was
+   * accepted, in order, or nothing if it never was. Each ending names the last prompt it closed,
+   * and the last ending closes them all.
+   */
+  history?(promptId: string): OperatorEvent[];
   /**
    * Live events from subscription onward. With `resume`, used when the daemon recovers an
    * outstanding task, the latest run is replayed from its first item and always ends in a

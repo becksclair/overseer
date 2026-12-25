@@ -171,9 +171,12 @@ class LateAnswerOperator extends HeldSendOperator {
   }
 }
 
-/** A Brain task with one accepted addition, whose next sends are answered only by `answerPrompt`. */
-const lateAnswers = async (options: Parameters<typeof voiceTask>[1] = {}) => {
-  const operator = new LateAnswerOperator();
+/** A Brain task, by default with one accepted addition, whose next sends only `answerPrompt` answers. */
+const lateAnswers = async (
+  options: Parameters<typeof voiceTask>[1] = {},
+  operator = new LateAnswerOperator(),
+  isAdded = true,
+) => {
   operator.target.projectId = BRAIN_PROJECT_ID;
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
@@ -189,7 +192,7 @@ const lateAnswers = async (options: Parameters<typeof voiceTask>[1] = {}) => {
       name: "steer_operator",
       instruction: `Also count ${providerCallId}`,
     });
-  await add("tests");
+  if (isAdded) await add("tests");
   const [first, addition] = operator.actions.map(({ commandId }) => commandId);
   operator.isHolding = true;
   const events = () => ledger.replay("voice-1", 0).events;
@@ -234,6 +237,35 @@ const lateAnswers = async (options: Parameters<typeof voiceTask>[1] = {}) => {
       ledger.close();
     },
   };
+};
+
+/** A task that was sent, without an answer that says whether the operator took it up. */
+const uncertainTask = async (operator: HeldSendOperator) => {
+  const runtime = await createT3OperatorRuntime({
+    operators: managerFor(operator),
+    resetWaitMs: 100,
+  });
+  const { inbox, session } = await startSession(runtime);
+  const epoch = session.connectionEpoch;
+  const send = (command: unknown) => inbox.socket.send(JSON.stringify(command));
+  send(taskCommand("voice-1", epoch, "c1"));
+  await until(() => operator.actions.length === 1);
+  operator.answerPrompt("c1", "indeterminate");
+  await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "indeterminate");
+  return { runtime, inbox, epoch, send };
+};
+
+/** Resets, and shows that another command is answered before the Reset is refused. */
+const resetIsRefused = async ({
+  inbox,
+  epoch,
+  send,
+}: Awaited<ReturnType<typeof uncertainTask>>) => {
+  send(resetCommand("voice-1", epoch, "reset"));
+  send(taskCommand("voice-1", epoch, "meanwhile"));
+  const first = await inbox.type("error");
+  const second = await inbox.type("error");
+  expect([first.commandId, second.commandId]).toEqual(["meanwhile", "reset"]);
 };
 
 describe("sending work back to the operator", () => {
@@ -1946,6 +1978,30 @@ describe("sending work back to the operator", () => {
       },
     );
 
+    test("of an earlier part is told as soon as an addition is accepted, before its answer", async () => {
+      const operator = new LateAnswerOperator();
+      const task = await lateAnswers({}, operator, false);
+      const { first, messages, last, close } = task;
+      try {
+        const second = await task.sending(() => task.add("ferns"));
+        const third = await task.sending(() => task.add("boats"));
+        await task.end("cancelled", first);
+        expect(messages()).not.toContain(firstPartWithdrawn);
+        operator.answerPrompt(second, "accepted");
+        await until(() => messages().includes(firstPartWithdrawn));
+        operatorReply(operator, "answer", "Forty ferns");
+        await task.end("completed", second);
+        operator.answerPrompt(third, "rejected");
+        await until(() => isOver(last()?.type));
+        expect(last()).toMatchObject({
+          type: "TaskCompleted",
+          payload: { summary: `${firstPartWithdrawn}\n\nForty ferns` },
+        });
+      } finally {
+        await close();
+      }
+    });
+
     test("with two additions on their way waits for both answers", async () => {
       const task = await lateAnswers();
       const { operator, ledger, first, messages, last, close } = task;
@@ -1974,6 +2030,62 @@ describe("sending work back to the operator", () => {
         });
       } finally {
         await close();
+      }
+    });
+  });
+
+  describe("a Reset while it is not known whether the task was taken up", () => {
+    test("is refused, and stops nothing, if the operator has no durable receipts", async () => {
+      const operator = new HeldSendOperator();
+      operator.reconciliations.set("c1", { kind: "accepted", commandId: "c1" });
+      const { runtime, inbox, epoch, send } = await uncertainTask(operator);
+      try {
+        send(resetCommand("voice-1", epoch, "reset"));
+        const { error } = await inbox.type("error");
+        expect(error.message).toContain("blocked by outstanding operator work");
+        expect(operator.sent()).toEqual(["prompt:c1"]);
+        expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("indeterminate");
+      } finally {
+        inbox.socket.close();
+        await runtime.close();
+      }
+    });
+
+    test("ends when the Cancel is never answered", async () => {
+      class SilentAbortOperator extends HeldSendOperator {
+        readonly durableReceipts = true;
+        override dispatch(action: OperatorAction): Promise<OperatorResult> {
+          if (action.kind !== "abort") return super.dispatch(action);
+          this.actions.push(action);
+          return new Promise(() => {});
+        }
+      }
+      const operator = new SilentAbortOperator();
+      const task = await uncertainTask(operator);
+      try {
+        await resetIsRefused(task);
+        expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt", "abort"]);
+      } finally {
+        task.inbox.socket.close();
+        await task.runtime.close();
+      }
+    });
+
+    test("ends when the stopped turn does not, and works once it has", async () => {
+      const operator = Object.assign(new HeldSendOperator(), { durableReceipts: true });
+      const task = await uncertainTask(operator);
+      const { ledger } = task.runtime;
+      try {
+        await resetIsRefused(task);
+        expect(ledger.taskDispatchForCommand("c1")?.state).toBe("cancelled");
+        const { threadId } = operator.target;
+        operator.emit({ kind: "cancelled", eventId: "late", threadId });
+        await until(() => !ledger.operatorSettling());
+        task.send(resetCommand("voice-1", task.epoch, "reset-2"));
+        await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      } finally {
+        task.inbox.socket.close();
+        await task.runtime.close();
       }
     });
   });

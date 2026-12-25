@@ -69,7 +69,7 @@ export interface ControlPrompts {
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
-  /** Said with a request's result: a restart left it open whether its latest addition arrived. */
+  /** Said with a request's result: a restart lost something that was added to it. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
   readonly visualNoScreenText: string;
@@ -247,7 +247,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
-  additionUnconfirmed: "What you added last may not have been taken up. You can ask for it again.",
+  additionUnconfirmed:
+    "Something you added may not have been taken up. You can ask again for anything that is missing.",
   failureWithoutReason: "It stopped without saying why",
   visualUnavailable: "Visual inspection is unavailable right now.",
   visualNoScreenText: "I couldn't read any text from that screen.",

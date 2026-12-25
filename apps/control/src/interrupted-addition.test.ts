@@ -1,86 +1,103 @@
+/** What a restart does with a task whose additions, withdrawal or Cancel were not settled yet. */
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
-import type { OperatorAction, OperatorManagerContract } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { command, task } from "./brain-driver-fixture.ts";
+import { task } from "./brain-driver-fixture.ts";
+import {
+  ADDITION,
+  cancel,
+  endings,
+  FIRST,
+  isWithdrawn,
+  runningTask,
+  SESSION,
+  states,
+  taskIdOf,
+} from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { reset as resetSource, saveCall, startSession } from "./main-conversation-fixture.ts";
+import { reset as resetSource } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 
 const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
-const FIRST = "Look at the surprise";
-const ADDITION = "Also water the ferns";
-const SESSION = "voice-1";
+const SECOND = "And feed the cat";
+const NEXT = "What is the capital of Peru";
+type Running = Awaited<ReturnType<typeof runningTask>>;
+type Commit = Parameters<Ledger["brainTranscripts"]["transcripts"]["commit"]>[1];
 
 useBrainDaemon();
 
-const endings = (ledger: Ledger) =>
-  ledger
-    .replay(SESSION, 0)
-    .events.filter(({ type }) => ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type));
-const states = (ledger: Ledger) =>
-  ledger.database
-    .query<{ state: string }, []>("SELECT state FROM task_dispatches ORDER BY rowid")
-    .all()
-    .map(({ state }) => state);
-
-/** A voice task that is still running, whose additions `sendAddition` lets through to the Brain. */
-async function runningTask(sendAddition: () => Promise<unknown>) {
-  const parts = await daemonParts(() => ({ kind: "admin" }));
-  const { fixture } = parts;
-  const ledger = parts.openLedger("brain");
-  const holdAdditions = (manager: OperatorManagerContract) => {
-    const create = manager.create.bind(manager);
-    manager.create = async (...args) => {
-      const operator = await create(...args);
-      const dispatch = operator.dispatch.bind(operator);
-      operator.dispatch = async (action: OperatorAction, context) => {
-        if (action.kind === "prompt" && action.delivery === "steer") await sendAddition();
-        return dispatch(action, context);
-      };
-      return operator;
-    };
-  };
-  const { runtime } = await parts.start(ledger, undefined, true, undefined, holdAdditions, {
-    openAiRealtime: new FakePhoneRealtime(),
-  });
-  const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
-  await openCall(runtime, SESSION, owner.epoch, { sessionChannel: "standard" });
-  startSession(ledger, "source");
-  const { pointerId } = saveCall(ledger, "source", "a surprise", { summary: "A marzipan boat." });
-  const say = (
-    providerCallId: string,
-    name: "delegate_to_operator" | "steer_operator",
-    instruction: string,
-  ) =>
-    runtime.handleOpenAiFunctionCall({
-      voiceSessionId: SESSION,
-      providerSessionId: `rtc_${SESSION}`,
-      providerCallId,
-      name,
-      instruction,
-    });
-
-  fixture.answerTools("Looked at it.");
-  fixture.callToolFor(FIRST, "peek_context", { pointerId });
-  fixture.pause({ after: 1 });
-  await say("first", "delegate_to_operator", FIRST);
-  await fixture.paused();
+/** Holds back what waits for it, and says when something does. */
+function gate() {
+  const reached = Promise.withResolvers<void>();
+  const open = Promise.withResolvers<void>();
   return {
-    ...parts,
+    reached: reached.promise,
+    open: open.resolve,
+    fail: open.reject,
+    wait() {
+      reached.resolve();
+      return open.promise;
+    },
+  };
+}
+
+/** Runs `then` once the Brain has saved the first record that `matches`. */
+function afterRecord(
+  { brainTranscripts: { transcripts } }: Ledger,
+  matches: (record: Commit) => boolean,
+  then: () => void,
+) {
+  const commit = transcripts.commit.bind(transcripts);
+  let isDone = false;
+  transcripts.commit = (thread, record) => {
+    const saved = commit(thread, record);
+    if (!isDone && matches(record)) {
+      isDone = true;
+      then();
+    }
+    return saved;
+  };
+}
+const isAdmissionOf = (text: string) => (record: Commit) =>
+  record.kind === "admission" && record.payload.includes(text);
+
+/** Starts another daemon on the ledger that an ended one left. */
+async function restarted(
+  { openLedger, start, fixture }: Pick<Running, "openLedger" | "start" | "fixture">,
+  path: string,
+) {
+  const sent = fixture.requests.length;
+  const ledger = openLedger("brain", path);
+  const { runtime } = await start(ledger);
+  const owner = await connect(runtime.port!, SESSION);
+  return {
     ledger,
     owner,
-    add: () => say("addition", "steer_operator", ADDITION),
-    /** Copies the ledger as a daemon that ends now would leave it. */
-    crash() {
-      const path = join(parts.directory, "crashed.sqlite");
-      ledger.database.run("VACUUM INTO ?", [path]);
-      return path;
+    additions: () => ledger.delegationSteers().map(({ state }) => state),
+    /** The result, reason or failure that the first task ended with. */
+    async ending() {
+      await until(() => endings(ledger).length > 0);
+      const { type, payload } = endings(ledger)[0]! as {
+        type: string;
+        payload: { summary?: string; reason?: string; message?: string };
+      };
+      return { type, text: payload.summary ?? payload.reason ?? payload.message };
+    },
+    /** What the model was asked since the restart. */
+    asked: () => fixture.requests.slice(sent).map(({ lastUserText }) => lastUserText),
+    /** Something new is asked, and gets its own answer. */
+    async goesOn(id = "next") {
+      const { length } = endings(ledger);
+      owner.send(task(SESSION, owner.epoch, id, NEXT));
+      await until(() => endings(ledger).length === length + 1);
+      expect(endings(ledger).at(-1)).toMatchObject({
+        type: "TaskCompleted",
+        payload: { summary: `Echo: ${NEXT}` },
+      });
+      expect(owner.errors).toEqual([]);
     },
     async close() {
-      fixture.resume();
       owner.close();
       await runtime.close();
       ledger.close();
@@ -88,86 +105,55 @@ async function runningTask(sendAddition: () => Promise<unknown>) {
   };
 }
 
-/** The ledger of a daemon that ended while an addition was on its way to the Brain. */
-async function endedWhileAdding(
-  prepare?: (running: Awaited<ReturnType<typeof runningTask>>) => unknown,
-) {
-  const sending = Promise.withResolvers<void>();
-  const held = Promise.withResolvers<void>();
-  const running = await runningTask(() => {
-    sending.resolve();
-    return held.promise;
+/** A daemon that ended while its additions were on their way to the Brain. */
+async function endedWhileAdding(additions = [ADDITION], prepare?: (running: Running) => unknown) {
+  const sending = gate();
+  let sends = 0;
+  const running = await runningTask({
+    sendAddition() {
+      sends += 1;
+      return sending.wait();
+    },
   });
-  const adding = running.add();
-  await sending.promise;
+  const adding = additions.map((text) => running.add(text));
+  await until(() => sends === additions.length);
   await prepare?.(running);
   const path = running.crash();
-  held.resolve();
-  await adding;
+  sending.open();
+  await Promise.all(adding);
   await running.close();
-  return { ...running, path, sent: running.fixture.requests.length };
+  return { running, path };
 }
 
-/** The Brain has recorded that the run stopped because of the withdrawal. */
-const isWithdrawn = ({ ledger }: { ledger: Ledger }) =>
-  ledger.database
-    .query("SELECT 1 FROM brain_transcript_entries WHERE kind = 'event' AND payload LIKE ?")
-    .get("%source-withdrawn%") !== null;
+const withdraw = async ({ ledger }: Running) => {
+  resetSource(ledger, "source");
+  await until(() => isWithdrawn(ledger));
+};
 
-const cancel = (epoch: number, taskId: string) => ({
-  ...command(SESSION, epoch, "cancel"),
-  taskId,
-  type: "TaskCancel" as const,
-  payload: {},
-});
-const taskIdOf = (ledger: Ledger) =>
-  ledger.database.query<{ task_id: string }, []>("SELECT task_id FROM task_dispatches").get()!
-    .task_id;
+describe("a daemon that ends before the Brain has taken up", () => {
+  test.each([
+    ["an addition", [ADDITION], false],
+    ["an addition to a withdrawn part", [ADDITION], true],
+    ["two additions", [ADDITION, SECOND], false],
+  ])("%s ends the task, says so once and goes on", async (_name, texts, isStopped) => {
+    const { running, path } = await endedWhileAdding(texts, (one) => isStopped && withdraw(one));
+    const next = await restarted(running, path);
+    try {
+      const { type, text } = await next.ending();
+      expect(text!.split(additionUnconfirmed)).toHaveLength(2);
+      if (isStopped) expect(text).toBe(`${sourceWithdrawn}\n\n${additionUnconfirmed}`);
+      expect(type).toBe(isStopped ? "TaskCancelled" : "TaskCompleted");
+      await next.goesOn();
+      for (const lost of [FIRST, ...texts]) expect(next.asked()).not.toContain(lost);
+      expect(next.additions()).toEqual(texts.map(() => "failed"));
+    } finally {
+      await next.close();
+    }
+  });
 
-describe("a daemon that ends before the Brain has taken up an addition", () => {
-  test.each([false, true])(
-    "ends the task, says so and goes on (its first part was withdrawn: %p)",
-    async (withdrawn) => {
-      const { path, sent, fixture, openLedger, start } = await endedWhileAdding(async (running) => {
-        if (!withdrawn) return;
-        resetSource(running.ledger, "source");
-        await until(() => isWithdrawn(running));
-      });
-      const ledger = openLedger("brain", path);
-      const { runtime } = await start(ledger);
-      const owner = await connect(runtime.port!, SESSION);
-      try {
-        await until(() => endings(ledger).length === 1);
-        const [ended] = endings(ledger);
-        expect(JSON.stringify(ended!.payload)).toContain(additionUnconfirmed);
-        expect(ended).toMatchObject(
-          withdrawn
-            ? {
-                type: "TaskCancelled",
-                payload: { reason: `${sourceWithdrawn}\n\n${additionUnconfirmed}` },
-              }
-            : { type: "TaskCompleted" },
-        );
-        owner.send(task(SESSION, owner.epoch, "next", "What is the capital of Peru"));
-        await until(() => endings(ledger).length === 2);
-        expect(endings(ledger)[1]).toMatchObject({
-          type: "TaskCompleted",
-          payload: { summary: "Echo: What is the capital of Peru" },
-        });
-        const texts = fixture.requests.slice(sent).map(({ lastUserText }) => lastUserText);
-        expect(texts).not.toContain(ADDITION);
-        expect(texts).not.toContain(FIRST);
-      } finally {
-        owner.close();
-        await runtime.close();
-        ledger.close();
-      }
-    },
-  );
-
-  test("leaves a ledger whose earlier Cancel changed nothing, and the next start ends it", async () => {
-    const { path, sent, fixture, openLedger, start } = await endedWhileAdding();
-    const stuck = openLedger("brain", path);
+  test("an addition, and left a Cancel open, ends the task at the next start", async () => {
+    const { running, path } = await endedWhileAdding();
+    const stuck = running.openLedger("brain", path);
     // What earlier versions left behind: they asked for a receipt that nobody can ever give.
     expect(stuck.recoverTaskDispatches()[0]?.state).toBe("indeterminate");
     stuck.recoverDelegationSteers();
@@ -181,71 +167,314 @@ describe("a daemon that ends before the Brain has taken up an addition", () => {
     stuck.transitionOperatorAction("cancel", "dispatching", "indeterminate");
     stuck.close();
 
-    const ledger = openLedger("brain", path);
-    const { runtime } = await start(ledger);
-    const owner = await connect(runtime.port!, SESSION);
+    const next = await restarted(running, path);
     try {
-      await until(() => states(ledger)[0] === "cancelled" && !ledger.operatorSettling());
-      expect(endings(ledger).map(({ type }) => type)).toEqual(["TaskCancelled"]);
-      expect(fixture.requests).toHaveLength(sent);
+      expect((await next.ending()).type).toBe("TaskCancelled");
+      expect(next.asked()).toEqual([]);
       // The addition no longer counts as outstanding either.
-      const { threadGeneration } = ledger.operatorGeneration(SESSION)!;
-      owner.send(reset(SESSION, owner.epoch, "reset", threadGeneration));
-      await until(() => ledger.operatorGeneration(SESSION)!.threadGeneration > threadGeneration);
+      const { threadGeneration } = next.ledger.operatorGeneration(SESSION)!;
+      next.owner.send(reset(SESSION, next.owner.epoch, "reset", threadGeneration));
+      await until(
+        () => next.ledger.operatorGeneration(SESSION)!.threadGeneration > threadGeneration,
+      );
     } finally {
-      owner.close();
-      await runtime.close();
-      ledger.close();
+      await next.close();
     }
   });
 });
 
-test("a part that was withdrawn is not started again when the daemon ends as its addition is taken up", async () => {
-  const sending = Promise.withResolvers<void>();
-  const held = Promise.withResolvers<void>();
-  const running = await runningTask(() => {
-    sending.resolve();
-    return held.promise;
-  });
-  const { ledger: first, fixture, openLedger, start } = running;
-  let path: string | undefined;
-  const store = first.brainTranscripts.transcripts;
-  const commit = store.commit.bind(store);
-  store.commit = (thread, record) => {
-    const saved = commit(thread, record);
-    if (record.kind === "admission" && record.payload.includes(ADDITION)) path ??= running.crash();
-    return saved;
-  };
-  const adding = running.add();
-  await sending.promise;
-  resetSource(first, "source");
-  await until(() => isWithdrawn(running));
-  held.resolve();
-  await adding;
-  await running.close();
-  const sent = fixture.requests.length;
+/** A claimed task that the Brain never admitted, on a thread that has worked before. */
+async function unsent() {
+  const parts = await daemonParts();
+  const ledger = parts.openLedger("brain");
+  const { runtime } = await parts.start(ledger);
+  const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
+  owner.send(task(SESSION, owner.epoch, "previous", "A previous question"));
+  await until(() => states(ledger)[0] === "completed");
+  owner.close();
+  await runtime.close();
+  ledger.commitCommand(task(SESSION, owner.epoch, "unsent", "This is cancelled"));
+  expect(ledger.claimTaskDispatch("unsent")?.state).toBe("dispatching");
+  ledger.commitCommand(cancel(owner.epoch, "task-unsent"));
+  return { ...parts, ledger };
+}
 
-  const ledger = openLedger("brain", path!);
-  const { runtime } = await start(ledger);
-  try {
-    await until(() => endings(ledger).length === 1);
-    expect(endings(ledger)[0]).toMatchObject({
-      type: "TaskFailed",
-      payload: { message: expect.stringContaining(firstPartWithdrawn) },
-    });
-    expect(fixture.requests).toHaveLength(sent);
-  } finally {
+describe("a Cancel left open by a restart", () => {
+  test("is carried out although the daemon ends again before its interrupt", async () => {
+    const parts = await unsent();
+    const { ledger, directory, start } = parts;
+    const path = `${directory}/again.sqlite`;
+    const record = ledger.recordInterrupt.bind(ledger);
+    ledger.recordInterrupt = (...args) => {
+      record(...args);
+      ledger.database.run("VACUUM INTO ?", [path]);
+    };
+    const { runtime } = await start(ledger);
+    await until(() => states(ledger)[1] === "cancelled");
     await runtime.close();
     ledger.close();
+
+    const next = await restarted(parts, path);
+    try {
+      await until(() => states(next.ledger)[1] === "cancelled");
+      await next.goesOn();
+    } finally {
+      await next.close();
+    }
+  });
+
+  test("is carried out although the Brain cannot record its interrupt", async () => {
+    const { ledger, start } = await unsent();
+    const { transcripts } = ledger.brainTranscripts;
+    const commit = transcripts.commit.bind(transcripts);
+    let isRefused = false;
+    transcripts.commit = (thread, record) => {
+      if (record.kind !== "abort" || isRefused) return commit(thread, record);
+      isRefused = true;
+      throw new Error("The disk is busy");
+    };
+    const { runtime } = await start(ledger);
+    try {
+      await until(() => states(ledger)[1] === "cancelled");
+      expect(isRefused).toBe(true);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("does not call an addition lost that the Brain had answered", async () => {
+    const answer = gate();
+    const running = await runningTask({ answered: answer.wait });
+    const { ledger, fixture, owner } = running;
+    const adding = running.add();
+    await answer.reached;
+    fixture.resume();
+    await until(() => fixture.requests.some(({ lastUserText }) => lastUserText === ADDITION));
+    owner.send(cancel(owner.epoch, taskIdOf(ledger)));
+    await until(() => ledger.taskCancelRequested(SESSION, taskIdOf(ledger)));
+    const path = running.crash();
+    answer.open();
+    await adding;
+    await running.close();
+
+    const next = await restarted(running, path);
+    try {
+      expect((await next.ending()).type).toBe("TaskCancelled");
+      expect(next.additions()).toEqual(["completed"]);
+    } finally {
+      await next.close();
+    }
+  });
+});
+
+test.each([false, true])(
+  "a part that was withdrawn is not started again when the daemon ends as its addition is taken up (and again once the Brain has closed the addition: %p)",
+  async (isAgain) => {
+    const sending = gate();
+    const running = await runningTask({ sendAddition: sending.wait });
+    const copy = (ledger: Ledger) => {
+      const at = `${running.directory}/${crypto.randomUUID()}.sqlite`;
+      ledger.database.run("VACUUM INTO ?", [at]);
+      return at;
+    };
+    let path: string;
+    afterRecord(running.ledger, isAdmissionOf(ADDITION), () => (path = copy(running.ledger)));
+    const adding = running.add();
+    await sending.reached;
+    await withdraw(running);
+    sending.open();
+    await adding;
+    await running.close();
+
+    if (isAgain) {
+      const ledger = running.openLedger("brain", path!);
+      let closed: unknown;
+      const closing = ({ kind, payload }: Commit) => {
+        if (kind === "interrupted") closed = JSON.parse(payload).event;
+        return closed !== undefined;
+      };
+      afterRecord(ledger, closing, () => (path = copy(ledger)));
+      const { runtime } = await running.start(ledger);
+      await until(() => endings(ledger).length > 0);
+      await runtime.close();
+      ledger.close();
+      // Earlier versions left just this, which does not say that a part was withdrawn before.
+      expect(closed).toEqual({
+        kind: "failed",
+        eventId: expect.any(String),
+        threadId: expect.any(String),
+        message: "The brain run was interrupted before it answered",
+      });
+    }
+
+    const next = await restarted(running, path!);
+    try {
+      const { type, text } = await next.ending();
+      expect(type).toBe("TaskFailed");
+      expect(text).toContain(firstPartWithdrawn);
+      expect(next.asked()).toEqual([]);
+    } finally {
+      await next.close();
+    }
+  },
+);
+
+/** The Brain has saved that the run is complete. */
+const isEnd = ({ kind, payload }: Commit) =>
+  kind === "event" && JSON.parse(payload).event?.kind === "completed";
+
+test.each([false, true])(
+  "a restart just before the end keeps every reply (a second addition was on its way: %p)",
+  async (isMore) => {
+    const sending = gate();
+    const running = await runningTask({
+      sendAddition: (text) => (text === SECOND ? sending.wait() : undefined),
+    });
+    await running.add();
+    const more = isMore ? running.add(SECOND) : undefined;
+    if (isMore) await sending.reached;
+    const crashed = Promise.withResolvers<string>();
+    afterRecord(running.ledger, isEnd, () => crashed.resolve(running.crash()));
+    running.fixture.resume();
+    const path = await crashed.promise;
+    sending.open();
+    await more;
+    await running.close();
+
+    const next = await restarted(running, path);
+    try {
+      const { text } = await next.ending();
+      expect(text).toBe(
+        ["Looked at it.", `Echo: ${ADDITION}`, ...(isMore ? [additionUnconfirmed] : [])].join(
+          "\n\n",
+        ),
+      );
+    } finally {
+      await next.close();
+    }
+  },
+);
+
+test("the stop of a first part is told when one addition was answered and another was lost", async () => {
+  const sending = gate();
+  const running = await runningTask({
+    sendAddition: (text) => (text === SECOND ? sending.wait() : undefined),
+  });
+  const { ledger, fixture } = running;
+  await running.add();
+  const more = running.add(SECOND);
+  await sending.reached;
+  await withdraw(running);
+  fixture.resume();
+  await until(() =>
+    ledger.replay(SESSION, 0).events.some(({ type }) => type === "AssistantTurnFinal"),
+  );
+  const path = running.crash();
+  sending.open();
+  await more;
+  await running.close();
+
+  const next = await restarted(running, path);
+  try {
+    expect((await next.ending()).text).toBe(
+      [firstPartWithdrawn, `Echo: ${ADDITION}`, additionUnconfirmed].join("\n\n"),
+    );
+  } finally {
+    await next.close();
   }
 });
 
-test.each(["Cancel", "Reset"] as const)(
-  "%s frees a task when the Brain never answered for an addition",
-  async (way) => {
-    const running = await runningTask(async () => {
+/** The daemon ends as the addition is saved. */
+const crashWhenSaved = (running: Pick<Running, "ledger" | "crash">, before?: () => void) => {
+  const crashed = Promise.withResolvers<string>();
+  const commit = running.ledger.commitDelegationSteer.bind(running.ledger);
+  running.ledger.commitDelegationSteer = (input) => {
+    const saved = commit(input);
+    before?.();
+    crashed.resolve(running.crash());
+    return saved;
+  };
+  return crashed.promise;
+};
+
+describe("an addition that was saved, but not sent", () => {
+  test("is still answered when the first part was withdrawn", async () => {
+    const running = await runningTask();
+    const crashed = crashWhenSaved(running, () => resetSource(running.ledger, "source"));
+    await running.add();
+    const path = await crashed;
+    await running.close();
+    const next = await restarted(running, path);
+    try {
+      expect((await next.ending()).text).toBe(`${firstPartWithdrawn}\n\nEcho: ${ADDITION}`);
+      await next.goesOn();
+    } finally {
+      await next.close();
+    }
+  });
+
+  test("keeps the task until it is answered, although the first answer was complete", async () => {
+    const parts = await daemonParts(() => ({ kind: "admin" }));
+    const ledger = parts.openLedger("brain");
+    const verdict = gate();
+    const { runtime } = await parts.start(
+      ledger,
+      undefined,
+      true,
+      async () => (await verdict.wait(), "complete"),
+      undefined,
+      { openAiRealtime: new FakePhoneRealtime() },
+    );
+    const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
+    await openCall(runtime, SESSION, owner.epoch, { sessionChannel: "standard" });
+    const say = (name: "delegate_to_operator" | "steer_operator", instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: SESSION,
+        providerSessionId: `rtc_${SESSION}`,
+        providerCallId: name,
+        name,
+        instruction,
+      });
+    const path = `${parts.directory}/crashed.sqlite`;
+    const crash = () => (ledger.database.run("VACUUM INTO ?", [path]), path);
+    await say("delegate_to_operator", FIRST);
+    await verdict.reached;
+    const crashed = crashWhenSaved({ ledger, crash });
+    await say("steer_operator", ADDITION);
+    await crashed;
+    verdict.open();
+    await until(() => endings(ledger).length > 0);
+    owner.close();
+    await runtime.close();
+    ledger.close();
+
+    parts.fixture.pause();
+    const next = await restarted(parts, path);
+    try {
+      await parts.fixture.paused();
+      // The operator is not free yet, so the next request waits instead of getting this answer.
+      expect(endings(next.ledger)).toEqual([]);
+      parts.fixture.resume();
+      expect((await next.ending()).text).toBe(`Echo: ${FIRST}\n\nEcho: ${ADDITION}`);
+      await next.goesOn();
+    } finally {
+      await next.close();
+    }
+  });
+});
+
+/** A running task whose addition gets lost on its way to the Brain. */
+const lost = () =>
+  runningTask({
+    sendAddition() {
       throw new Error("lost");
-    });
+    },
+  });
+
+describe("a task whose addition the Brain never answered for", () => {
+  test.each(["Cancel", "Reset"] as const)("is freed by %s", async (way) => {
+    const running = await lost();
     const { ledger, owner, fixture } = running;
     try {
       await running.add();
@@ -261,11 +490,55 @@ test.each(["Cancel", "Reset"] as const)(
         await until(() => ledger.operatorGeneration(SESSION)!.threadGeneration > threadGeneration);
       expect(owner.errors).toEqual([]);
       fixture.resume();
-      owner.send(task(SESSION, owner.epoch, "next", "What is the capital of Peru"));
+      owner.send(task(SESSION, owner.epoch, "next", NEXT));
       await until(() => states(ledger)[1] === "completed");
       expect(fixture.requests.map(({ lastUserText }) => lastUserText)).not.toContain(ADDITION);
     } finally {
       await running.close();
     }
-  },
-);
+  });
+
+  test.each(["its context is stale", "another request waits"])(
+    "goes on if the Reset is refused because %s",
+    async (why) => {
+      const running = await lost();
+      const { ledger, owner } = running;
+      try {
+        await running.add();
+        const { threadGeneration } = ledger.operatorGeneration(SESSION)!;
+        const command = reset(SESSION, owner.epoch, "reset", threadGeneration);
+        if (why === "another request waits") {
+          owner.send(task(SESSION, owner.epoch, "next", NEXT));
+          await until(() => states(ledger)[1] === "queued");
+        }
+        const { payload } = command;
+        const expectedContextEpoch =
+          payload.expectedContextEpoch + (why === "its context is stale" ? 1 : 0);
+        owner.send({ ...command, payload: { ...payload, expectedContextEpoch } });
+        await until(() => owner.errors.length > 0);
+        expect(states(ledger)[0]).toBe("indeterminate");
+        expect(ledger.taskCancelRequested(SESSION, taskIdOf(ledger))).toBe(false);
+      } finally {
+        await running.close();
+      }
+    },
+  );
+});
+
+test("an addition that fails after a voice Cancel is not announced", async () => {
+  const sending = gate();
+  const running = await runningTask({ sendAddition: sending.wait });
+  const { ledger, realtime } = running;
+  try {
+    const adding = running.add();
+    await sending.reached;
+    await running.cancelByVoice();
+    sending.fail(new Error("lost"));
+    await adding;
+    await until(() => states(ledger)[0] === "cancelled");
+    const told = realtime.outputs.map(({ output }) => (output as { status?: string }).status);
+    expect(told).not.toContain("steer_unconfirmed");
+  } finally {
+    await running.close();
+  }
+});
