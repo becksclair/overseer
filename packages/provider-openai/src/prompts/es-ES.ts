@@ -266,6 +266,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     not_queued: "No se ha reservado nada para más tarde. No digas que sí.",
     cancellation_requested:
       "Se ha pedido la cancelación. No digas que se ha detenido hasta que se confirme.",
+    cancellation_settled:
+      "El trabajo que te ha pedido cancelar ya ha terminado. Cómo ha terminado se te comunica aparte, y esa es toda la respuesta. No hace falta una respuesta aparte.",
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
   },
   notWork:

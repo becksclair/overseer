@@ -10370,7 +10370,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         type: "TaskCancel",
         payload: { reason: "User explicitly requested cancellation by voice" },
       });
-      const status = outcome === "rejected" ? "cancellation_refused" : "cancellation_requested";
+      // Work that has not reached the operator, or stops at once, ends before this receipt. How it
+      // ended is then told on her original request, so asking her to await that would contradict it.
+      const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+      const settled =
+        delegation?.providerSessionId === call.providerSessionId &&
+        (delegation.callbackState === "eligible" ||
+          delegation.callbackState === "sending" ||
+          delegation.callbackState === "sent");
+      const status = settled
+        ? "cancellation_settled"
+        : outcome === "rejected"
+          ? "cancellation_refused"
+          : "cancellation_requested";
       await delivered(status, () =>
         options.openAiRealtime!.sendFunctionOutput({
           voiceSessionId: call.voiceSessionId,

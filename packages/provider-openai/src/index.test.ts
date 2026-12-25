@@ -2593,6 +2593,7 @@ describe("OpenAiLiveGateway", () => {
 
   test.each([
     ["cancellation_requested", "Cancellation was requested"],
+    ["cancellation_settled", "has already ended"],
     ["cancellation_refused", "The cancellation request failed."],
   ] as const)("a disconnected %s releases its native id on reattach", async (status, message) => {
     const live = harness({ intent: "cancel", timing: { reconnectMinMs: 40, reconnectMaxMs: 40 } });

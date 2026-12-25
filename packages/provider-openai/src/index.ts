@@ -8061,6 +8061,7 @@ export class OpenAiLiveGateway {
     else if (
       output.status === "not_queued" ||
       output.status === "cancellation_requested" ||
+      output.status === "cancellation_settled" ||
       output.status === "cancellation_refused"
     )
       deliver("conclude", prompts.acknowledged[output.status]);
