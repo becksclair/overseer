@@ -975,6 +975,19 @@ type PreAnalysisSnapshot = {
   callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
 };
 
+/** Background that waits to be sent. */
+type BackgroundPart = {
+  content: string;
+  redactDiagnostic?: boolean;
+  volatile?: boolean;
+  withdraws?: boolean;
+  /** Neither the owner's own memory nor the daemon's words, so the call is not to be forked. */
+  isPrivate?: boolean;
+  isCurrent?: () => boolean;
+  sources: Sources;
+  onSent?: () => void;
+};
+
 type ActiveCall = {
   reply?: CausalReply;
   exchange: Exchange;
@@ -1180,19 +1193,7 @@ type ActiveCall = {
    * it is sent, so state restated after a compaction is current when she hears it.
    */
   backgroundTimer?: Timer;
-  background: Array<
-    | string
-    | (() => string)
-    | {
-        content: string;
-        redactDiagnostic?: boolean;
-        volatile?: boolean;
-        withdraws?: boolean;
-        isCurrent?: () => boolean;
-        sources: Sources;
-        onSent?: () => void;
-      }
-  >;
+  background: Array<string | (() => string) | BackgroundPart>;
   /** Watches context use, to notice when Live compacts the conversation. */
   meter: LiveContextMeter;
   /** Estimated tokens appended since Live last reported its context use. */
@@ -1647,6 +1648,9 @@ export type LiveCallStart = {
   greetingHint: string | undefined;
   ownerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
   startup: { sources: Sources };
+  /** The dialogue and tasks as they stand now, since what may be told of them can change. */
+  contextSnapshot: ContextSnapshot;
+  priorDialogueAgeMs?: number;
 };
 
 /** What memory has to hear about a call besides its turns. */
@@ -2024,10 +2028,6 @@ export class OpenAiLiveGateway {
         ? { kind: rawCallDevice.kind, name: rawCallDevice.name }
         : { kind: rawCallDevice.kind }
       : undefined;
-    const effectiveTasks =
-      swapMode === "exit"
-        ? (snapshot?.tasks ?? preSnapshot?.tasks ?? swapFrom?.initialTasks)
-        : snapshot?.tasks;
     const restoredRegister: Register =
       swapMode === "exit"
         ? (preSnapshot?.register ?? swapFrom?.register.current ?? "friendly")
@@ -2035,24 +2035,34 @@ export class OpenAiLiveGateway {
     const exitCapabilitiesNote =
       swapMode === "exit" && swapFrom ? this.capabilitiesNote(swapFrom) : undefined;
     const resets = this.resets.get(input.voiceSessionId);
-    // The snapshot lists dialogue newest first; a Live session wants it oldest first.
-    const dialogue: Dialogue = swapMode
-      ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
-          cloneDialogueTurn,
-        )
-      : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
-    // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
-    const reconnected =
-      !swapMode &&
-      dialogue.length > 0 &&
-      (input.isMediaReconnect ??
-        (input.priorDialogueAgeMs !== undefined && input.priorDialogueAgeMs < RECONNECT_WINDOW_MS));
-    // Replayed speech may confidently name an earlier device. Put the current fact after it.
-    const deviceNote =
-      dialogue.length && effectiveCallDevice
-        ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
-        : "";
-    const history = formatLiveDialogueHistory(dialogue, locale);
+    /** What the call starts with of the conversation. It is taken again from each newer snapshot. */
+    const readConversation = () => {
+      const effectiveTasks =
+        swapMode === "exit"
+          ? (snapshot?.tasks ?? preSnapshot?.tasks ?? swapFrom?.initialTasks)
+          : snapshot?.tasks;
+      // The snapshot lists dialogue newest first; a Live session wants it oldest first.
+      const dialogue: Dialogue = swapMode
+        ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
+            cloneDialogueTurn,
+          )
+        : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
+      // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
+      const reconnected =
+        !swapMode &&
+        dialogue.length > 0 &&
+        (input.isMediaReconnect ??
+          (input.priorDialogueAgeMs !== undefined &&
+            input.priorDialogueAgeMs < RECONNECT_WINDOW_MS));
+      // Replayed speech may confidently name an earlier device. Put the current fact after it.
+      const deviceNote =
+        dialogue.length && effectiveCallDevice
+          ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
+          : "";
+      const history = formatLiveDialogueHistory(dialogue, locale);
+      return { effectiveTasks, dialogue, reconnected, deviceNote, history };
+    };
+    let { effectiveTasks, dialogue, reconnected, deviceNote, history } = readConversation();
     const opening = () => ({
       instructions: snapshot?.tasks.length
         ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
@@ -2104,9 +2114,11 @@ export class OpenAiLiveGateway {
       if (!input.current) return;
       const current = input.current();
       if (!current) throw new Error("The conversation changed while the call was starting");
-      const { effectiveLiveInstructions, ...told } = current;
+      const { effectiveLiveInstructions, contextSnapshot, ...told } = current;
       ({ briefing } = current);
       input = { ...input, ...told, persona: { ...input.persona, effectiveLiveInstructions } };
+      snapshot = contextSnapshotSchema.parse(contextSnapshot);
+      ({ effectiveTasks, dialogue, reconnected, deviceNote, history } = readConversation());
       ({ instructions, sessionInput } = start());
     };
     const generation = this.shutdownGeneration;
@@ -6859,6 +6871,11 @@ export class OpenAiLiveGateway {
     volatile?: boolean;
     /** Takes back facts she was given, so no answer may rest on them while it waits. */
     withdraws?: boolean;
+    /**
+     * Whether a part is still to be told. Asked right before its bytes go, after every wait and
+     * gate, so the sender can record there what the call is told. It is also asked of a waiting
+     * withdrawal that holds back an answer, so a withdrawal's check must record nothing.
+     */
     isCurrent?: () => boolean;
     /** Fired after the final queued part actually reaches the socket. */
     onSent?: () => void;
@@ -6882,7 +6899,6 @@ export class OpenAiLiveGateway {
     if (!brief) return;
     const isTrusted = input.trust === "owner_memory" || input.trust === "daemon";
     const sources = input.sources ?? (isTrusted ? [] : "unknown");
-    if (!isTrusted) delete call.onStored;
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
@@ -6905,6 +6921,7 @@ export class OpenAiLiveGateway {
         isCurrent: input.isCurrent,
         ...(input.volatile && { volatile: true, redactDiagnostic: true }),
         ...(input.withdraws && { withdraws: true }),
+        ...(!isTrusted && { isPrivate: true }),
         sources,
         onSent: index === parts.length - 1 ? input.onSent : input.onPartial,
       });
@@ -6962,10 +6979,6 @@ export class OpenAiLiveGateway {
     if (call.closed || call.open.assistant || call.analysis || call.privateExit) return;
     while (call.background.length > 0) {
       const next = call.background[0]!;
-      if (typeof next === "object" && next.isCurrent && !next.isCurrent()) {
-        call.background.shift();
-        continue;
-      }
       const content =
         typeof next === "function" ? next() : typeof next === "string" ? next : next.content;
       const redactDiagnostic =
@@ -6987,20 +7000,28 @@ export class OpenAiLiveGateway {
         call.backgroundTimer.unref?.();
         return;
       }
-      if (
-        !this.append(
-          call,
-          volatile ? "thinking" : "instructions",
-          undefined,
-          content,
-          sources,
-          redactDiagnostic,
-        )
-      )
-        return;
+      let isStale = false;
+      const isSent = this.append(
+        call,
+        volatile ? "thinking" : "instructions",
+        undefined,
+        content,
+        sources,
+        redactDiagnostic,
+        undefined,
+        typeof next === "object" ? () => !(isStale = !this.mayTell(call, next)) : undefined,
+      );
+      if (!isSent && !isStale) return;
       call.background.shift();
-      if (typeof next === "object") next.onSent?.();
+      if (isSent && typeof next === "object") next.onSent?.();
     }
+  }
+
+  /** The last question before a waiting part is sent. A private one ends the call's checkpoint. */
+  private mayTell(call: ActiveCall, part: BackgroundPart): boolean {
+    if (part.isCurrent?.() === false) return false;
+    if (part.isPrivate) delete call.onStored;
+    return true;
   }
 
   /**
@@ -7021,14 +7042,20 @@ export class OpenAiLiveGateway {
       const next = call.background[index];
       if (typeof next !== "object") return true;
       const { content, redactDiagnostic, sources } = next;
-      const isCurrent = next.isCurrent?.() !== false;
-      if (
-        isCurrent &&
-        !this.append(call, "thinking", undefined, content, sources, redactDiagnostic)
-      )
-        return false;
+      let isStale = false;
+      const isSent = this.append(
+        call,
+        "thinking",
+        undefined,
+        content,
+        sources,
+        redactDiagnostic,
+        undefined,
+        () => !(isStale = !this.mayTell(call, next)),
+      );
+      if (!isSent && !isStale) return false;
       call.background.splice(index, 1);
-      if (isCurrent) next.onSent?.();
+      if (isSent) next.onSent?.();
     }
   }
 
@@ -8703,6 +8730,8 @@ export class OpenAiLiveGateway {
     /** Describes the room, so the log keeps only its length. */
     scene = false,
     analysis = call.analysis === true,
+    /** Asked once nothing else holds it back. If false, nothing is recorded and nothing is sent. */
+    isWanted?: () => boolean,
   ): boolean {
     // Never mix normal background/task content into a disposable readout. A native
     // delegation still needs its own silent release before the peer is retired.
@@ -8724,6 +8753,7 @@ export class OpenAiLiveGateway {
       told(false);
       return false;
     }
+    if (isWanted && !isWanted()) return false;
     call.sources.add(sources);
     // A native delegation holds Live awake until its own commentary, even for
     // cancelled or folded work. A local action has no hold to release. Keep

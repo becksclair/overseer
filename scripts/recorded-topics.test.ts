@@ -107,6 +107,7 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       providerSessionId,
       role: "user",
       text,
+      sources: [],
       startMs: 100,
     });
     runtime.recordVoiceTurn({
@@ -114,6 +115,7 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
       providerSessionId,
       role: "assistant",
       text: "I have noted this release decision.",
+      sources: [],
       startMs: 240,
     });
   };

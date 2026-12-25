@@ -14,9 +14,11 @@ export function createCallLimits(database: Database): void {
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
       -- The connection on which it came up. It holds for the whole call.
       provider_session_id TEXT NOT NULL,
-      -- 'context': the call was given something that may not be named. 'reset': it still knows what
-      -- was cleared, so the owner's words stay out too. Otherwise the ID of a turn that may be about
-      -- the screen. Only a verdict that it was not removes a row, and only that one.
+      -- 'context': the call was given something that may not be named. 'unrecorded': it was given
+      -- something from before sources were recorded, which only memory has to leave out. 'reset': it
+      -- still knows what was cleared, so the owner's words stay out too. Otherwise the ID of a turn
+      -- that may be about the screen. Only a verdict that it was not removes a row, and only that
+      -- one.
       cause TEXT NOT NULL,
       -- The last event before it came up.
       after_sequence INTEGER NOT NULL,
@@ -53,7 +55,7 @@ export function limitCall(
   database: Database,
   sessionId: string,
   providerSessionId: string,
-  cause: "context" | { turnId: string },
+  cause: "context" | "unrecorded" | { turnId: string },
 ): void {
   if (!hasLimits(database)) return;
   database
@@ -61,7 +63,7 @@ export function limitCall(
       INSERT OR IGNORE INTO ${LIMITS}
       SELECT session_id, ?, ?, last_event_sequence FROM sessions WHERE session_id = ?
     `)
-    .run(providerSessionId, cause === "context" ? cause : cause.turnId, sessionId);
+    .run(providerSessionId, typeof cause === "string" ? cause : cause.turnId, sessionId);
   sourcesChanged(database, sessionId);
 }
 
@@ -127,23 +129,49 @@ export const resetConnections = (
         .all(sessionId)
     : [];
 
-/** The last events of a call up to which memory may keep what each speaker said. */
-export type CallLimit = { user: number; assistant: number };
-const UNLIMITED: CallLimit = { user: Infinity, assistant: Infinity };
+/**
+ * The last events of a call up to which memory may keep what each speaker said. Up to `keptOut`,
+ * her replies hold nothing that a later model may not be told.
+ */
+export type CallLimit = { user: number; assistant: number; keptOut: number };
+const UNLIMITED: CallLimit = { user: Infinity, assistant: Infinity, keptOut: Infinity };
 
 /** The earliest limits from any connection of a call. */
 export function callLimit(database: Database, sessionId: string, callId: string): CallLimit {
   if (!hasLimits(database)) return UNLIMITED;
-  const { user, assistant } = database
-    .query<{ user: number | null; assistant: number | null }, [string, string]>(`
+  const { user, assistant, keptOut } = database
+    .query<Record<keyof CallLimit, number | null>, [string, string]>(`
       SELECT min(l.after_sequence) FILTER (WHERE l.cause = 'reset') AS user,
-        min(l.after_sequence) AS assistant
+        min(l.after_sequence) AS assistant,
+        min(l.after_sequence) FILTER (WHERE l.cause <> 'unrecorded') AS keptOut
       FROM ${LIMITS} l LEFT JOIN voice_call_usage u
         ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
       WHERE l.session_id = ? AND COALESCE(u.logical_call_id, l.provider_session_id) = ?
     `)
     .get(sessionId, callId)!;
-  return { user: user ?? Infinity, assistant: assistant ?? Infinity };
+  return {
+    user: user ?? Infinity,
+    assistant: assistant ?? Infinity,
+    keptOut: keptOut ?? Infinity,
+  };
+}
+
+/** For every limited call of a session at once: up to where her replies may be told later. */
+export function keptOutLimits(database: Database, sessionId: string): Map<string, number> {
+  if (!hasLimits(database)) return new Map();
+  return new Map(
+    database
+      .query<{ callId: string; keptOut: number }, [string]>(`
+        SELECT COALESCE(u.logical_call_id, l.provider_session_id) AS callId,
+          min(l.after_sequence) AS keptOut
+        FROM ${LIMITS} l LEFT JOIN voice_call_usage u
+          ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
+        WHERE l.session_id = ? AND l.cause <> 'unrecorded'
+        GROUP BY 1
+      `)
+      .all(sessionId)
+      .map(({ callId, keptOut }) => [callId, keptOut]),
+  );
 }
 
 /** The same for the call that a connection belongs to. One from before logical calls is its own. */
@@ -158,20 +186,24 @@ export function legLimit(database: Database, sessionId: string, leg: string): Ca
   return callLimit(database, sessionId, call?.callId ?? leg);
 }
 
-/** Whether this is a spoken reply from after the limit of its call. */
-export function isLimitedReply(database: Database, sessionId: string, eventId: string): boolean {
+/** What a limit of its call makes of a spoken reply from after it. */
+export function replyLimit(
+  database: Database,
+  sessionId: string,
+  eventId: string,
+): "kept-out" | "unknown" | undefined {
   const leg = voiceTurnLeg(eventId);
-  if (leg === undefined) return false;
-  const { assistant } = legLimit(database, sessionId, leg);
-  return (
-    assistant < Infinity &&
-    database
-      .query(`
-        SELECT 1 FROM session_events
-        WHERE event_id = ? AND event_type = 'AssistantTurnFinal' AND sequence > ?
-      `)
-      .get(eventId, assistant) !== null
-  );
+  if (leg === undefined) return;
+  const { assistant, keptOut } = legLimit(database, sessionId, leg);
+  if (assistant === Infinity) return;
+  const reply = database
+    .query<{ sequence: number }, [string, number]>(`
+      SELECT sequence FROM session_events
+      WHERE event_id = ? AND event_type = 'AssistantTurnFinal' AND sequence > ?
+    `)
+    .get(eventId, assistant);
+  if (!reply) return;
+  return reply.sequence > keptOut ? "kept-out" : "unknown";
 }
 
 /**

@@ -28,6 +28,7 @@ import {
   saveCall,
   startSession,
 } from "./main-conversation-fixture.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -349,7 +350,8 @@ test("what was read of itself, or of a third session before, stays", async () =>
   reset(ledger, "third");
   expect(kept()).toContain("They talked about the greenhouse.");
   expect(kept()).not.toContain("They talked about the orchard.");
-  expect(reads()).toEqual([]);
+  // Its own recap stays on record, since it can still be found to be kept out.
+  expect(reads()).toHaveLength(1);
 });
 
 test.each([
@@ -1230,4 +1232,191 @@ test("a thread that read nothing of others is sent as it always was", async () =
   expect(lastRequest().signedReasoning).toHaveLength(2);
   expect(new Set(fixture.requests.map(({ promptCacheKey }) => promptCacheKey)).size).toBe(1);
   expect(reads()).toEqual([]);
+});
+
+/** A recap of the reader's own, written from one of its tasks. */
+const ownRecap = () => {
+  const summary = `They planned the ${SECRET}.`;
+  const pointer = saveCall(ledger, "reader", "a surprise", { summary });
+  const taskId = exchange(ledger, "reader", "Plan the surprise", "Done.");
+  linkWork(ledger.database, { sessionId: "reader", kind: "episode", refId: pointer.refId }, [
+    taskId,
+  ]);
+  return { pointer, taskId };
+};
+
+const waysToReadItsOwn: [string, (recap: Shared) => Promise<unknown>][] = [
+  [
+    "which it opened",
+    async (recap) => {
+      await reopen({ foregroundPointerIndex: undefined });
+      fixture.answerTools("Looked.");
+      await peek(recap);
+    },
+  ],
+  ["which its prompt listed", () => ask("Morning")],
+];
+
+/** Has the ledger be a file, so that it can be opened again. */
+async function onDisk() {
+  const directory = mkdtempSync(join(tmpdir(), "leg-reads-upgrade-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "ledger.sqlite");
+  await brain.close();
+  ledger.close();
+  ledger = new Ledger(path);
+  startSession(ledger, "source");
+  startSession(ledger, "reader");
+  await open();
+  return path;
+}
+
+/**
+ * As the version before left it: nothing on record of what a session read itself, and the recap
+ * labelled as kept out, if one is given.
+ */
+async function upgrade(path: string, keptOut?: Pick<Shared, "pointer">) {
+  if (keptOut)
+    ledger.database
+      .query(`UPDATE context_pointers SET sources = '"kept-out"' WHERE pointer_id = ?`)
+      .run(keptOut.pointer.pointerId);
+  ledger.database.exec(`
+    DELETE FROM leg_reads;
+    ALTER TABLE conversation_legs DROP COLUMN archived_held_back;
+    PRAGMA user_version = 87;
+  `);
+  await coordinator?.close();
+  coordinator = undefined;
+  await brain.close();
+  ledger.close();
+  ledger = new Ledger(path);
+  await open();
+}
+
+test.each(waysToReadItsOwn)(
+  "a late verdict takes a recap of the session's own out of its thread, %s",
+  async (_, read) => {
+    const recap = ownRecap();
+    await read(recap);
+    expect(kept()).toContain(SECRET);
+
+    recordTaskSources(ledger.database, "reader", recap.taskId, "kept-out");
+
+    expect(kept()).not.toContain(SECRET);
+    await ask("Next");
+    expect(JSON.stringify(lastRequest())).not.toContain(SECRET);
+  },
+);
+
+test.each(waysToReadItsOwn)(
+  "the upgrade takes a kept-out recap of the session's own out of its thread, %s",
+  async (_, read) => {
+    const path = await onDisk();
+    const recap = ownRecap();
+    await read(recap);
+    const replies = conversation().filter((line) => line.startsWith("assistant: Echo"));
+
+    await upgrade(path, recap);
+
+    expect(kept()).not.toContain(SECRET);
+    for (const reply of replies) expect(conversation()).toContain(reply);
+    await ask("Next");
+    expect(JSON.stringify(lastRequest())).not.toContain(SECRET);
+  },
+);
+
+test.each(waysToReadItsOwn)(
+  "a verdict after the upgrade still takes a recap of the session's own out of its thread, %s",
+  async (_, read) => {
+    const path = await onDisk();
+    const recap = ownRecap();
+    await read(recap);
+
+    await upgrade(path);
+    expect(kept()).toContain(SECRET);
+    recordTaskSources(ledger.database, "reader", recap.taskId, "kept-out");
+
+    expect(kept()).not.toContain(SECRET);
+    await ask("Next");
+    expect(JSON.stringify(lastRequest())).not.toContain(SECRET);
+  },
+);
+
+test("the upgrade takes nothing from a thread whose prompt only named a recap by its handle", async () => {
+  const path = await onDisk();
+  // Written from a call that heard others, so the prompt never has its words.
+  const recap = { pointer: saveCall(ledger, "reader", "a surprise", { trusted: false }) };
+  await ask("Morning");
+  withHelpers();
+  await call("spawn_agent", { task_name: "About the ferns", message: "Look into the ferns" });
+  ledger.database
+    .query(`
+      INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+        instance_id, model, thread_id, state, created_at)
+      VALUES ('later', 'reader', 1, 'name', 'project', 'instance', 'model', 'later', 'open', ?)
+    `)
+    .run(Date.now() + 60_000);
+  expect(JSON.stringify(lastRequest())).toContain(recap.pointer.pointerId);
+
+  await upgrade(path, recap);
+
+  expect(helpers().map(({ taskName }) => taskName)).toEqual(["About the ferns"]);
+  expect(
+    ledger.database.query("SELECT 1 FROM work_sources WHERE kind = 't3_thread'").all(),
+  ).toEqual([]);
+});
+
+test("the upgrade removes the helper that was instructed after such a recap was read", async () => {
+  const path = await onDisk();
+  await reopen({ foregroundPointerIndex: undefined });
+  withHelpers();
+  await call("spawn_agent", { task_name: "About the ferns", message: "Look into the ferns" });
+  const [ferns] = helpers();
+  const recap = ownRecap();
+  await peek(recap);
+  await call("spawn_agent", { task_name: "About the suits", message: "Look into the suits" });
+  expect(helpers()).toHaveLength(2);
+  // However fast the machine is, the first one was instructed before the recap was read.
+  for (const table of ["brain_subagents SET created_at", "brain_subagent_entries SET committed_at"])
+    ledger.database
+      .query(`UPDATE ${table} = '2000-01-01T00:00:00.000Z' WHERE agent_id = ?`)
+      .run(ferns!.agentId);
+
+  await upgrade(path, recap);
+
+  expect(helpers().map(({ taskName }) => taskName)).toEqual(["About the ferns"]);
+});
+
+test("the upgrade hides the coding jobs that may have been told such a recap", async () => {
+  const path = await onDisk();
+  await reopen({ foregroundPointerIndex: undefined });
+  const job = ledger.database.query(`
+    INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+      instance_id, model, thread_id, state, created_at)
+    VALUES (?1, 'reader', 1, 'name', 'project', 'instance', 'model', ?1, 'open', ?2)
+  `);
+  const [before, after] = [0, Date.now() + 60_000];
+  job.run("untouched", before);
+  job.run("sent-more", before);
+  const recap = ownRecap();
+  await peek(recap);
+  job.run("begun-since", after);
+  await call("note", { text: "Tell sent-more to go on" });
+
+  await upgrade(path, recap);
+
+  expect(
+    ledger.database
+      .query("SELECT ref_id AS id FROM work_sources WHERE kind = 't3_thread' AND source = ''")
+      .all(),
+  ).toEqual([{ id: "begun-since" }, { id: "sent-more" }]);
+});
+
+test("what keeps a recap from the others leaves its own session what it read of it", async () => {
+  const recap = ownRecap();
+  await ask("Morning");
+
+  excludeTask(ledger, "reader", recap.taskId);
+
+  expect(kept()).toContain(SECRET);
 });
