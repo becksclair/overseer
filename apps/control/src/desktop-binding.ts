@@ -1232,6 +1232,8 @@ export function bindDesktop(
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
+        // There is no tool to press them with.
+        ...(oneLook && { menuCommands: undefined, menuNote: undefined }),
         ...observationOnly(),
         ...(mayHaveSaved && { filesWritten: written?.list() }),
         ...(replan && { repeatedRoute: true }),
@@ -1461,7 +1463,8 @@ export function bindDesktop(
           "UnknownCommand",
           "You had not read the menu commands from this same turn yet, so nothing was pressed. Choose from them, or list them first if there are none.",
         );
-      if (name === MENU || name === OBSERVE) group.menuListed = true;
+      // Any of these can come back with commands under new ids.
+      if (name === MENU || name === OBSERVE || !isRead(name)) group.menuListed = true;
     }
     if (oneLook && observed && name !== INSPECT)
       return skipped(

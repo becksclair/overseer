@@ -36,7 +36,7 @@ beforeEach(async () => {
   service.menus.commands = [
     command("File/Save…", { shortcut: "Cmd+S" }),
     command("File/Export as PDF…"),
-    command("Format/Make Rich Text", { shortcut: "Cmd+Shift+T" }),
+    command("Format/Make Rich Text", { shortcut: "Shift+Cmd+T" }),
     command("Format/Font/Bold", { mark: "✓" }),
     command("Edit/Paste", { enabled: false }),
   ];
@@ -51,7 +51,7 @@ test("commands are listed with their menus, shortcuts and states, for the observ
     commands: [
       { id: 0, command: "File > Save…", shortcut: "Cmd+S" },
       { id: 1, command: "File > Export as PDF…" },
-      { id: 2, command: "Format > Make Rich Text", shortcut: "Cmd+Shift+T" },
+      { id: 2, command: "Format > Make Rich Text", shortcut: "Shift+Cmd+T" },
       { id: 3, command: "Format > Font > Bold", mark: "✓" },
       { id: 4, command: "Edit > Paste", disabled: true },
     ],
@@ -67,7 +67,7 @@ test("commands are listed with their menus, shortcuts and states, for the observ
 test("find keeps each command's id, takes either ellipsis, and reads the menus once", async () => {
   expect(await found("export as pdf...")).toEqual([1]);
   expect(await found("format >")).toEqual([2, 3]);
-  expect(await found("cmd+shift+t")).toEqual([2]);
+  expect(await found("shift+cmd+t")).toEqual([2]);
   expect(await found("Print")).toEqual([]);
   expect(listings()).toHaveLength(1);
 });
@@ -256,24 +256,35 @@ const look = async () => {
 };
 
 test("a TextEdit window comes with the command that shows its kind of text", async () => {
-  expect((await observe()).note ?? "").not.toContain("Make Plain Text");
+  expect(await invoke("desktop_observe", {})).not.toHaveProperty("menuNote");
   service.windows[0]!.app_id = "com.apple.TextEdit";
   const rich = { id: 2, command: "Format > Make Rich Text", shortcut: "Shift+Cmd+T" };
-  service.menus.commands[2] = command("Format/Make Rich Text", { shortcut: "Shift+Cmd+T" });
-  const plain = await look();
-  expect(plain.observation.note).toContain("Make Rich Text means that it is plain text now");
-  expect(plain.menuCommands).toEqual([rich]);
-  expect(plain).not.toHaveProperty("menuNote");
+  const shown = {
+    menuCommands: [rich],
+    menuNote: expect.stringContaining("Make Rich Text in menuCommands means that it is plain"),
+  };
+  const first = await look();
+  expect(first).toMatchObject(shown);
 
-  // It comes along with what was listed, once, and can be pressed like it.
-  await invoke(LIST, { observation: plain.observation.id, find: "Save" });
+  // It comes along with what was listed, once and first, and can be pressed like it.
+  await invoke(LIST, { observation: first.observation.id, find: "Save" });
   const again = await look();
-  expect(again.menuCommands?.map(({ id }) => id)).toEqual([0, 2]);
-  expect(again).not.toHaveProperty("menuNote");
-  expect(await invoke(PRESS, { observation: again.observation.id, command: 2 })).toMatchObject({
-    completed: true,
-  });
+  expect(again.menuCommands?.map(({ id }) => id)).toEqual([2, 0]);
+  const pressed = await invoke(PRESS, { observation: again.observation.id, command: 2 });
+  expect(pressed).toMatchObject({ completed: true, ...shown });
+});
+
+test("a kind of text that could not be read is not implied, and can be read by listing", async () => {
+  service.windows[0]!.app_id = "com.apple.TextEdit";
+  const { commands } = service.menus;
+  Object.assign(service.menus, { commands: [], complete: false });
+  const partial = await look();
+  expect(partial).not.toHaveProperty("menuCommands");
+  expect(partial.menuNote).toContain("could not be read here");
+  Object.assign(service.menus, { commands, complete: true });
+  observation = partial.observation.id;
+  expect(await found("Rich Text")).toEqual([2]);
 
   service.menu = () => refusal("InvalidRequest", "no menu");
-  expect(await look()).not.toHaveProperty("menuNote");
+  expect((await look()).menuNote).toContain("could not be read here");
 });

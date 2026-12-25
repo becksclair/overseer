@@ -197,6 +197,9 @@ export type SkyDesktopResult =
       alertShown?: string;
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
+      /** The command that shows a state of the window, if its app has one. */
+      menuCommands?: SkyDesktopMenuCommand[];
+      menuNote?: string;
       /** Windows of the app, when the action opened or closed one. */
       windows?: SkyDesktopWindow[];
       /** How many more there were. `desktop_list_windows` lists them. */
@@ -560,7 +563,7 @@ export function skyDesktop(
   async function listWith(observed: Observed, earlier: Observed | undefined, live: Live) {
     const { window, shot } = observed;
     if (!shot.capabilities.has("mac.menu.v1")) return;
-    const state = menuState(window)?.shortcut;
+    const state = menuStates.get(window.appId.toLowerCase());
     const same = earlier && windowKey(earlier.window) === windowKey(window);
     const { commands, shown } = (same && earlier.menu) || { commands: [], shown: [] };
     const listed = new Set([...shown].map((id) => commands[id]!.path.join(" > ")));
@@ -569,19 +572,32 @@ export function skyDesktop(
     const signal = AbortSignal.any([live.signal, AbortSignal.timeout(MENU_AGAIN_MS)]);
     const menu = await native.menu(window, shot, { ...live, signal }).catch(() => undefined);
     if (!menu)
-      return (
-        listed.size > 0 && {
-          menuNote: "The menu commands listed before could not be read again. List them again.",
-        }
-      );
-    const rows = menuRows(menu).filter(
-      ({ command, shortcut }) => listed.has(command) || (state && shortcut === state),
-    );
+      return {
+        menuNote: [
+          state?.unread,
+          listed.size > 0 &&
+            "The menu commands listed before could not be read again. List them again.",
+        ]
+          .filter(Boolean)
+          .join(" "),
+      };
+    const all = menuRows(menu);
+    const switches = all.filter(({ shortcut }) => state && shortcut === state.shortcut);
+    const rows = [
+      ...switches,
+      ...all.filter((row) => listed.has(row.command) && !switches.includes(row)),
+    ];
     const page = pageRows(rows, menu);
-    observed.menu = { ...menu, shown: new Set(page.commands.map(({ id }) => id)) };
+    observed.menu = {
+      ...menu,
+      shown: new Set(page.commands.map(({ id }) => id)),
+      // She did not ask for this list, so a request for one can try to get all of it.
+      ...(!menu.complete && { outdated: true }),
+    };
     const found = new Set(rows.map(({ command }) => command));
     const gone = [...listed].filter((command) => !found.has(command)).length;
     const menuNote = [
+      switches.length ? state?.note : state?.unread,
       gone > 0 &&
         (menu.complete
           ? `Menu commands listed before that are gone or have another title now: ${gone}.`
@@ -708,7 +724,16 @@ export function skyDesktop(
     onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult> {
     const sent = await send(call, live, onCause);
-    return "outcome" in sent ? settle(sent, live) : sent;
+    if (!("outcome" in sent)) return sent;
+    const result = await settle(sent, live);
+    if (result.kind !== "action" || !result.observation) return result;
+    const seen = findObservation(result.observation.id);
+    if (!seen) return result;
+    const menu = await listWith(seen, undefined, live);
+    if (isLive(live)) return { ...result, ...menu };
+    result.observation.png.fill(0);
+    keep(undefined);
+    return cancelled(true);
   }
 
   /** Delivers the input, or says why nothing more was sent. */
@@ -2687,11 +2712,12 @@ const menuStates = new Map([
     "com.apple.textedit",
     {
       shortcut: "Shift+Cmd+T",
-      note: "TextEdit saves a document only in formats of its current kind. The Format menu shows the kind: Make Rich Text means that it is plain text now, and Make Plain Text that it is rich text now.",
+      note: "TextEdit saves a document only in formats of its current kind. Make Rich Text in menuCommands means that it is plain text now, and Make Plain Text that it is rich text now.",
+      unread:
+        "TextEdit saves a document only in formats of its current kind, plain or rich text. The kind could not be read here. The Format menu shows it.",
     },
   ],
 ]);
-const menuState = ({ appId }: SkyWindow) => menuStates.get(appId.toLowerCase());
 
 function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
@@ -2737,14 +2763,12 @@ function view(observed: Observed, png: Uint8Array, find?: string) {
   const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find, window);
-  const notes = [menuState(window)?.note, listed.note].filter(Boolean).join(" ");
   return {
     id,
     window: describe({ ...window, title: shot.title }),
     width,
     height,
     ...listed,
-    ...(notes && { note: notes }),
     accessibility,
     ...(canCheck(observed) && { canPlan: true as const }),
     png,

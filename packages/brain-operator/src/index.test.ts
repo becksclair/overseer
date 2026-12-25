@@ -4315,13 +4315,16 @@ describe("Fireworks foreground Brain", () => {
     };
     const { history } = await actionSequence([
       ["observe", {}, again],
+      ["press_menu_command", { observation: again.observation.id, command: 31 }, again],
       ["press_menu_command", { observation: again.observation.id, command: 31 }],
       ["observe", {}, observedView("Draft")],
     ]);
-    expect(history.at(-1)?.at(-1)).toMatchObject({
-      input: "press_menu_command",
-      control: "Export as PDF",
-    });
+    const pressed = { input: "press_menu_command", control: "Export as PDF" };
+    expect(history.at(-1)).toMatchObject([
+      { input: "observe", menuCommands: ["Export as PDF"] },
+      { ...pressed, menuCommands: ["Export as PDF"] },
+      pressed,
+    ]);
   });
 
   test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {

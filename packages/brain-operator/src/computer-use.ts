@@ -965,10 +965,8 @@ const menuBarNote =
 /** What a search or an open menu offered. The next step no longer sees it, and without this
  * she looks for the same missing choice again. The count covers names that are left out. */
 function choicesSeen({ original, data }: Frame, name: (label: string) => string | undefined) {
-  const { kind, commands, elements, remaining, next, observation } = (data ?? {}) as Record<
-    string,
-    unknown
-  >;
+  const { kind, commands, menuCommands, elements, remaining, next, observation } = (data ??
+    {}) as Record<string, unknown>;
   const labels = (rows: unknown[], key: "command" | "label") =>
     rows.slice(0, 12).flatMap((row) => {
       const label = (row as Record<string, unknown> | null)?.[key];
@@ -981,27 +979,33 @@ function choicesSeen({ original, data }: Frame, name: (label: string) => string 
     });
   const { find, skip, cursor } = original.arguments;
   const searchedFor = typeof find === "string" ? name(find) : undefined;
-  if (kind === "menu" && Array.isArray(commands)) {
+  const titles = (rows: { disabled?: unknown }[]) => {
     const [on, off] = [false, true].map((disabled) =>
-      commands.filter((row) => (row?.disabled === true) === disabled),
+      labels(
+        rows.filter((row) => (row?.disabled === true) === disabled),
+        "command",
+      ),
     );
+    return { menuCommands: on, unavailableMenuCommands: off };
+  };
+  if (kind === "menu" && Array.isArray(commands))
     return {
       searchedFor,
       matches: Number(skip ?? 0) + commands.length + Number(remaining ?? 0),
-      menuCommands: labels(on!, "command"),
-      unavailableMenuCommands: labels(off!, "command"),
+      ...titles(commands),
     };
-  }
   if (kind === "elements" && searchedFor && Array.isArray(elements) && !next && !cursor)
     return { searchedFor, matches: elements.length };
   const offered = openChoices(data);
   // A search or a crowded window lists only some of the choices.
   const whole = !find && !(observation as { omitted?: unknown } | undefined)?.omitted;
-  if (offered.length)
-    return {
+  return {
+    ...(Array.isArray(menuCommands) && titles(menuCommands)),
+    ...(offered.length && {
       choiceCount: whole ? offered.length : undefined,
       offeredChoices: labels(offered, "label"),
-    };
+    }),
+  };
 }
 
 function pixel(value: unknown) {
@@ -3114,12 +3118,12 @@ export class ObservationRun {
   /** A command's id means nothing once its list is gone, so keep its title with the press. */
   #nameMenuCommands({ data }: Frame, next: Slot[]) {
     const row = (data ?? {}) as Record<string, unknown>;
-    const looked = row.kind === "observation";
+    const looked = row.kind !== "menu";
     const commands = looked ? row.menuCommands : row.commands;
     const observationId = looked
       ? (row.observation as { id?: unknown } | undefined)?.id
       : row.observationId;
-    if ((!looked && row.kind !== "menu") || !Array.isArray(commands)) return;
+    if (!Array.isArray(commands)) return;
     for (const { call } of next) {
       const { name, arguments: args } = call.original;
       if (name !== PRESS_MENU_COMMAND || args.observation !== observationId) continue;
