@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { heicToJpeg, isHeic } from "./heic.ts";
 
 export const DEFAULT_IMAGE_FIT_MAX_DIMENSION = 1568;
 export const DEFAULT_IMAGE_FIT_MAX_BYTES = 1_500_000;
@@ -46,6 +47,10 @@ type SharpMetadata = {
   orientation?: number;
   hasAlpha?: boolean;
   format?: string;
+  exif?: Buffer;
+  xmp?: Buffer;
+  iptc?: Buffer;
+  comments?: unknown[];
 };
 
 type SharpOutputInfo = {
@@ -57,6 +62,7 @@ type SharpOutputInfo = {
 
 type SharpInstance = {
   metadata(): Promise<SharpMetadata>;
+  stats(): Promise<{ isOpaque: boolean }>;
   rotate(): SharpInstance;
   resize(options: {
     width?: number;
@@ -371,4 +377,111 @@ export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult
     resized,
     oriented: needsOrient,
   };
+}
+
+/** What messaging services take as a photo. A larger picture goes out as a file. */
+const PHOTO_MAX_SIDE = 4096;
+const PHOTO_MAX_PIXELS = 8_000_000;
+const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+/** JPEG quality and scale, tried in turn until the copy is small enough. */
+const PHOTO_STEPS = [
+  [90, 1],
+  [75, 1],
+  [75, 0.7],
+  [75, 0.5],
+  [75, 0.35],
+] as const;
+
+export type PhotoCopy = {
+  bytes: Uint8Array;
+  mime: "image/jpeg" | "image/png";
+  width: number;
+  height: number;
+  /** The size of the original, as it is meant to be seen. */
+  original: { width: number; height: number };
+};
+
+/** Whether a JPEG has more in it than the picture: camera details, comments, or another file. */
+function jpegHidesData(jpeg: Buffer): boolean {
+  let at = 2;
+  while (jpeg[at] === 0xff && jpeg[at + 1] !== 0xda) {
+    const marker = jpeg[at + 1]!;
+    // Any number of these may stand before a marker.
+    if (marker === 0xff) {
+      at++;
+      continue;
+    }
+    const segment = jpeg.subarray(at + 4, at + 16).toString("latin1");
+    const drawing = marker === 0xe0 || marker === 0xee || segment.startsWith("ICC_PROFILE\0");
+    if (marker === 0xfe || (marker >= 0xe0 && marker <= 0xef && !drawing)) return true;
+    at += 2 + jpeg.readUInt16BE(at + 2);
+  }
+  // Within the picture's own data this mark cannot occur, so the first one is its end.
+  return jpeg.indexOf("ffd9", at, "hex") + 2 < jpeg.length;
+}
+
+/** Whether a PNG goes on after its end, as cropped screenshots of some phones do. */
+function pngGoesOn(png: Buffer): boolean {
+  let at = 8;
+  while (at + 12 < png.length && png.toString("latin1", at + 4, at + 8) !== "IEND")
+    at += 12 + png.readUInt32BE(at);
+  return at + 12 < png.length;
+}
+
+/**
+ * A copy of a still picture that can go out as a photo: JPEG, or PNG where parts are transparent,
+ * upright, within the usual limits and without location or other details the camera stored.
+ * Undefined if the original already is all of that, or is no still picture that could be. Throws if
+ * the original is not fit to go out as a photo and no copy can be made.
+ */
+export async function photoCopy(
+  bytes: Uint8Array,
+  {
+    maxBytes = PHOTO_MAX_BYTES,
+    sharpModulePath,
+  }: { maxBytes?: number; sharpModulePath?: string } = {},
+): Promise<PhotoCopy | undefined> {
+  const sharp = loadSharp(sharpModulePath);
+  if (!sharp) throw new Error("Image processing is unavailable on this computer.");
+  const heic = isHeic(bytes);
+  const source = Buffer.from(heic ? await heicToJpeg(bytes) : bytes);
+  const { format, pages = 1, orientation = 1, hasAlpha, ...about } = await sharp(source).metadata();
+  if (!["jpeg", "png", "webp", "heif", "tiff"].includes(format ?? "") || pages > 1)
+    return undefined;
+  const [across = 0, down = 0] = SWAPPED_ORIENTATIONS.has(orientation)
+    ? [about.height, about.width]
+    : [about.width, about.height];
+  const fit = Math.min(
+    1,
+    PHOTO_MAX_SIDE / Math.max(across, down),
+    Math.sqrt(PHOTO_MAX_PIXELS / (across * down)),
+  );
+  const details = about.exif ?? about.xmp ?? about.iptc ?? about.comments;
+  const ready =
+    (format === "jpeg" && !heic && !jpegHidesData(source)) ||
+    (format === "png" && !pngGoesOn(source));
+  if (ready && !details && fit === 1 && source.byteLength <= maxBytes) return undefined;
+
+  const transparent = hasAlpha === true && !(await sharp(source).stats()).isOpaque;
+  for (const [quality, step] of PHOTO_STEPS) {
+    const upright = sharp(source)
+      .rotate()
+      .resize({
+        width: Math.max(1, Math.floor(across * fit * step)),
+        height: Math.max(1, Math.floor(down * fit * step)),
+        fit: "fill",
+      });
+    const { data, info } = await (
+      transparent ? upright.png({ compressionLevel: 9 }) : upright.jpeg({ quality })
+    ).toBuffer({ resolveWithObject: true });
+    if (data.byteLength > maxBytes) continue;
+    return {
+      bytes: data,
+      mime: transparent ? "image/png" : "image/jpeg",
+      width: info.width,
+      height: info.height,
+      original: { width: across, height: down },
+    };
+  }
+  throw new Error("The picture stays too large.");
 }

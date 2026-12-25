@@ -67,6 +67,7 @@ import {
   handFiles,
   workerFiles,
   workerFilesRule,
+  withPhotoCopies,
   type HandedFile,
   type ReadUpload,
 } from "./worker-files.ts";
@@ -156,7 +157,7 @@ const spawnAgentArgsSchema = z.strictObject({
     .max(10)
     .optional()
     .describe(
-      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself.',
+      'Files that a plugin worker needs to pass on, such as a photo to send. For a file on this computer give its absolute path, or one that starts with "~/". A general worker can find one whose exact name you do not know. For a file the owner attached in the app give its reference, which starts with "overseer-file:". Name only what the owner\'s request calls for. The worker gets a reference to each, and the plugin gets the file itself. For a photo it also gets a copy that fits the usual limits for sending photos, is upright and has no location in it. If the owner wants the original quality, say in the message to send the original as a file.',
     ),
   profile: z
     .enum(SPAWN_PROFILE_IDS)
@@ -1495,10 +1496,10 @@ export class BrainSubagentCoordinator {
         const result = await handFiles(input.files, parentSignal, async (id) =>
           this.#options.readUpload?.(sessionId, id),
         );
+        if ("files" in result) handed = await withPhotoCopies(result.files);
         if (isSpawnInvalidated() || !this.#filesResults(sessionId, sessionContext))
           return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
         if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
-        handed = result.files;
       }
 
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -1602,6 +1603,14 @@ export class BrainSubagentCoordinator {
         requestedTier: chosen?.requestedTier,
         taskId,
       });
+      const photoCopies = handed
+        .filter(({ photo, noPhoto }) => photo ?? noPhoto)
+        .map(({ name, photo, noPhoto }) =>
+          photo
+            ? { name, width: photo.width, height: photo.height, original: photo.original }
+            : { name, failed: noPhoto },
+        );
+      const madeCopies = photoCopies.length > 0 && { photoCopies };
       if (input.wait === false) {
         const record = this.#options.store.get(agentId);
         if (!record)
@@ -1609,7 +1618,7 @@ export class BrainSubagentCoordinator {
         return {
           kind: "untrusted" as const,
           source: "portable-mcp",
-          data: this.#summary(record, sessionContext, parentSignal?.aborted),
+          data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
         };
       }
 
@@ -1621,7 +1630,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: this.#summary(record, sessionContext, parentSignal?.aborted),
+        data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
       };
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);

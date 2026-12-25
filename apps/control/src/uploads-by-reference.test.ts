@@ -26,6 +26,7 @@ import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 
 useBrainDaemon();
@@ -49,9 +50,13 @@ async function startUploads() {
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
     workers.at(-1)!.task = given;
     const call = { to: given, caption: "Here", media: { mime_type: "text/plain" } };
+    const { prompt } = workers.at(-1)!;
+    const [original, photo] = [/overseer-file:[^ ]+/, /overseer-file:[^ ]+-photo/].map((ref) =>
+      ref.exec(prompt),
+    );
     const media = {
       ...call.media,
-      data_base64: /overseer-file:[^ ]+/.exec(workers.at(-1)!.prompt)![0],
+      data_base64: (given.includes("original") ? original : (photo ?? original))![0],
     };
     const code = `return await tools.messenger.attach(${JSON.stringify({ ...call, media })});`;
     const run = await (tools as OperatorToolBinding).invoke(
@@ -557,6 +562,72 @@ test("audio and video are passed on unread, and never opened", async () => {
   expect(opened?.tools).toContain("spawn_agent");
   expect(uploads.received).toEqual([clip.toString("base64")]);
 }, 20_000);
+
+test.skipIf(!sharp)(
+  "a phone photo goes out ready to send, and as it is only if asked",
+  async () => {
+    const uploads = await startUploads();
+    const owner = await uploads.owner("photo");
+    const photo = await phonePhoto(3000, 4000);
+    const id = await owner.upload("IMG_1.jpg", photo);
+    const ref = `overseer-file:${id}`;
+
+    const turn = owner.say("photo", "Send this to Ana", [id], [send("Ana", ref)]);
+    const card = await owner.card();
+    expect(JSON.stringify(card)).toContain(
+      "IMG_1.jpg (attached in the app), copy to send as a photo",
+    );
+    owner.approve(card);
+    const requests = await turn;
+    const sent = await lookOf(Buffer.from(uploads.received[0]!, "base64"));
+    expect(sent).toMatchObject({ format: "jpeg", exif: undefined, redOnTop: true });
+    expect(sent.width * sent.height).toBeLessThanOrEqual(8_000_000);
+    // The worker and she both know that it is smaller.
+    expect(uploads.workers[0]?.prompt).toContain("smaller than the original, which is 3000 × 4000");
+    expect(requests.at(-1)?.text).toMatch(
+      new RegExp(`photoCopies.{0,60}IMG_1.{0,20}width.{0,6}${sent.width}`),
+    );
+
+    const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
+    owner.approve(await owner.card(card));
+    await again;
+    expect(uploads.received[1]).toBe(photo.toString("base64"));
+  },
+  30_000,
+);
+
+test.skipIf(!sharp || !decodesHeic)(
+  "a HEIC photo can go out as a photo or as it is",
+  async () => {
+    const uploads = await startUploads();
+    const owner = await uploads.owner("heic");
+    const response = await owner.post("IMG_2.HEIC", new Uint8Array(HEIC_PHOTO));
+    const { attachment } = (await response.json()) as { attachment: { id: string } };
+    // The apps get a picture that they can show.
+    expect(attachment).toMatchObject({ filename: "IMG_2.HEIC.jpg", mime: "image/jpeg" });
+    const ref = `overseer-file:${attachment.id}`;
+
+    const turn = owner.say("heic", "Send this", [attachment.id], [send("Ana", ref)]);
+    const card = await owner.card();
+    owner.approve(card);
+    await turn;
+    expect(uploads.workers[0]?.prompt).toContain(`${ref} is "IMG_2.HEIC" (image/heic`);
+    const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
+    owner.approve(await owner.card(card));
+    await again;
+
+    const [photo, original] = uploads.received;
+    expect(await lookOf(Buffer.from(photo!, "base64"))).toMatchObject({
+      format: "jpeg",
+      width: 64,
+      height: 96,
+      exif: undefined,
+      redOnTop: true,
+    });
+    expect(original).toBe(HEIC_PHOTO.toString("base64"));
+  },
+  30_000,
+);
 
 test("the app can tell a file she cannot take from an upload that went wrong", async () => {
   const uploads = await startUploads();
