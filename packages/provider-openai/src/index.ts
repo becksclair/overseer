@@ -860,6 +860,8 @@ type WatchFact = {
   bare?: boolean;
   /** Still to be said at the next pause, as it holds by then. */
   toSay?: () => string | undefined;
+  /** About the connection it was told to. One that takes its place does not get it from here. */
+  thisConnectionOnly?: boolean;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -1715,6 +1717,8 @@ export class OpenAiLiveGateway {
    */
   forgetConversation(voiceSessionId: string): void {
     this.resets.set(voiceSessionId, (this.resets.get(voiceSessionId) ?? 0) + 1);
+    const left = this.leftOver.get(voiceSessionId);
+    if (left) this.forgetBareFacts(left);
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     call.dialogue = [];
@@ -1722,12 +1726,7 @@ export class OpenAiLiveGateway {
     call.sentResults.clear();
     call.heardMeanwhile = [];
     call.lastUserTurn = undefined;
-    // What came of the owner's own request, unlike news from outside.
-    for (const [key, { bare }] of call.watchFacts)
-      if (bare) {
-        call.watchFacts.delete(key);
-        call.watchPending.delete(key);
-      }
+    this.forgetBareFacts(call);
     call.initialTasks = undefined;
     call.asked = undefined;
     call.lateRequest = undefined;
@@ -1854,6 +1853,14 @@ export class OpenAiLiveGateway {
   private readonly closeDrains = new Map<Socket, Timer>();
   /** How many Resets each session had. It outlives a call, whose last words may still be judged. */
   private readonly resets = new Map<string, number>();
+  /**
+   * What a closed call had to tell about what she watches, and what was noted since, for a new
+   * connection that takes its place.
+   */
+  private readonly leftOver = new Map<
+    string,
+    Pick<ActiveCall, "providerSessionId" | "watchFacts" | "watchPending" | "idleNudges">
+  >();
   /** Last words of calls the provider ended. An app closes its media before it reports the hang-up. */
   private readonly lastWords = new Map<
     string,
@@ -2549,6 +2556,8 @@ export class OpenAiLiveGateway {
         call.sources.add("kept-out");
         this.diagnose(call, "call.forked", { providerSessionId });
       }
+      if (input.isMediaReconnect) this.carryOver(call);
+      this.leftOver.delete(input.voiceSessionId);
       if (!input.isMediaReconnect) this.armSelftestCheckpoint(call, forkedFrom ? "fork" : "fresh");
       this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId, ...(forkedFrom && { forkedFrom }) };
@@ -7289,6 +7298,32 @@ export class OpenAiLiveGateway {
     };
   }
 
+  /** What came of the owner's own request, unlike news from outside, goes with a Reset. */
+  private forgetBareFacts(of: Pick<ActiveCall, "watchFacts" | "watchPending">): void {
+    for (const [key, { bare }] of of.watchFacts)
+      if (bare) {
+        of.watchFacts.delete(key);
+        of.watchPending.delete(key);
+      }
+  }
+
+  /**
+   * The same call on a new connection. It has been told nothing of this yet, and what she still has
+   * to say is said there, at a pause.
+   */
+  private carryOver(call: ActiveCall): void {
+    const left = this.leftOver.get(call.voiceSessionId);
+    if (!left) return;
+    for (const [key, fact] of left.watchFacts) {
+      if (fact.thisConnectionOnly) continue;
+      call.watchFacts.set(key, fact);
+      call.watchPending.add(key);
+    }
+    call.idleNudges.push(...left.idleNudges);
+    this.flushWatch(call);
+    this.scheduleIdleNudge(call);
+  }
+
   /** What stops a message from going out now, until she has been told of it as one was asked for. */
   private blockedSend(call: ActiveCall): WatchFact | undefined {
     if (call.analysis || call.privateExit || this.isExternalPhone(call)) return;
@@ -7361,9 +7396,12 @@ export class OpenAiLiveGateway {
     standing?: StandingRule;
     bare?: boolean;
     toSay?: () => string | undefined;
+    thisConnectionOnly?: boolean;
   }): boolean {
-    const call = this.calls.get(input.voiceSessionId);
-    if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
+    const live = this.calls.get(input.voiceSessionId);
+    // Between two connections of a call, it is kept for the next one.
+    const call = live ?? this.leftOver.get(input.voiceSessionId);
+    if (!call || live?.closed || call.providerSessionId !== input.providerSessionId) return false;
     // A bare fact is Overseer's own and goes whole. The append says so if it has to cut one.
     const brief = input.bare ? trimmed(input.brief) : trimmed(input.brief).slice(0, 600);
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS);
@@ -7378,6 +7416,7 @@ export class OpenAiLiveGateway {
       ...(input.standing && { standing: input.standing }),
       ...(input.bare && { bare: true }),
       ...(input.toSay && { toSay: input.toSay }),
+      ...(input.thisConnectionOnly && { thisConnectionOnly: true }),
     });
     for (;;) {
       // What she still has to say is no history, so it takes no room there and is not pushed out.
@@ -7389,7 +7428,7 @@ export class OpenAiLiveGateway {
       call.watchPending.delete(oldest);
     }
     call.watchPending.add(key);
-    this.flushWatch(call);
+    if (live) this.flushWatch(live);
     return true;
   }
 
@@ -8558,7 +8597,7 @@ export class OpenAiLiveGateway {
   }
 
   /** Drop updates about `key` that have not reached the voice model yet: a newer one is here. */
-  private supersedeWatch(call: ActiveCall, key: string): void {
+  private supersedeWatch(call: Pick<ActiveCall, "watchPending" | "idleNudges">, key: string): void {
     call.watchPending.delete(key);
     call.idleNudges = call.idleNudges.filter((nudge) => nudge.key !== key);
   }
@@ -9465,6 +9504,13 @@ export class OpenAiLiveGateway {
       return hungUp ? this.finishCall(ended.call, ended.unrouted, true) : ended.settled;
     }
     this.calls.delete(voiceSessionId);
+    this.leftOver.set(voiceSessionId, {
+      providerSessionId: call.providerSessionId,
+      watchFacts: call.watchFacts,
+      // The next connection has been told none of them, so it marks its own.
+      watchPending: new Set(),
+      idleNudges: [...call.idleNudges],
+    });
     this.clearPrivateExit(call);
     this.closedObserver?.(voiceSessionId, call.providerSessionId);
     this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
