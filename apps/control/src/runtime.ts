@@ -2027,6 +2027,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
     void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
   };
+  /** Keeps subagents from before a Reset out of Analysis Mode. */
+  const currentGeneration = (sessionId: string) => {
+    const threadGeneration = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    return threadGeneration === undefined ? {} : { threadGeneration };
+  };
+  /** What Analysis Mode can look up about the conversation. */
+  const clearDiagnostics = (sessionId: string) => {
+    options.analysisMode?.spatialTrace?.clearSession(sessionId);
+    options.analysisMode?.flightRecorder?.clearSession(sessionId);
+    turnLedger?.clearSession(sessionId);
+    contextLedger?.clearSession(sessionId);
+    analysisSelfDiagnostics?.clearSession(sessionId);
+  };
   options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
     const connection = openAiConnections.get(sessionId);
     if (connection?.providerSessionId !== providerSessionId) return;
@@ -3767,6 +3780,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
     options.openAiRealtime?.forgetConversation?.(sessionId);
+    clearDiagnostics(sessionId);
+    // A call that is in Analysis Mode stays in it, with a Brain that was asked nothing yet.
+    if (connection && options.analysisMode && analysisCoordinator?.isActive(sessionId)) {
+      const epoch = analysisEpochBySession.get(sessionId);
+      analysisCoordinator.enter(sessionId, options.analysisMode.model, sessionLocale(sessionId), {
+        reset: true,
+      });
+      if (epoch !== undefined)
+        activateAnalysisCompanion(sessionId, connection.connectionEpoch, epoch);
+    }
   };
 
   function startEventLoop(
@@ -4286,11 +4309,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       finishPhoneObservation(connection, "disconnected");
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
-      options.analysisMode?.spatialTrace?.clearSession(sessionId);
-      options.analysisMode?.flightRecorder?.clearSession(sessionId);
-      turnLedger?.clearSession(sessionId);
-      contextLedger?.clearSession(sessionId);
-      analysisSelfDiagnostics?.clearSession(sessionId);
+      clearDiagnostics(sessionId);
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
     }
@@ -8201,6 +8220,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             })),
             activeSubagents: options.brainSubagents
               .listSubagents(sessionId, {
+                ...currentGeneration(sessionId),
                 includeClosed: false,
                 isPhoneCallSession: isPhoneCallSessionId(sessionId),
               })
@@ -12192,11 +12212,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 list: (sid, opts) =>
                   options.brainSubagents!.listSubagents(sid, {
                     ...opts,
+                    ...currentGeneration(sid),
                     isPhoneCallSession: isPhoneCallSessionId(sid),
                   }),
                 inspect: (sid, aid, opts) =>
                   options.brainSubagents!.inspectSubagent(sid, aid, {
                     ...opts,
+                    ...currentGeneration(sid),
                     isPhoneCallSession: isPhoneCallSessionId(sid),
                   }),
               }

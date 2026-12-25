@@ -421,6 +421,18 @@ test("clearSession drops its ring and task mappings; close wipes everything", ()
   expect(recorder.query("other").retained).toBe(0);
 });
 
+test("an answer to what a judge was asked before clearSession is not kept", () => {
+  let now = 1_000;
+  const recorder = createRecorder({ now: () => now });
+  recorder.clearSession("voice");
+  now += 50;
+  note("judge", { session: "voice", input: "The kayak is in the boathouse.", latencyMs: 80 });
+  note("judge", { session: "voice", input: "What is a good soup?", latencyMs: 20 });
+  expect(recorder.query("voice").events.map(({ fields }) => fields.input)).toEqual([
+    "What is a good soup?",
+  ]);
+});
+
 test("captures gateway turn and analysis.trigger while skipping analysis-flagged turns, told, and analysis.query", () => {
   const recorder = createRecorder();
   note("turn", { session: "voice", role: "user", text: "Cate, please, all motor functions" });

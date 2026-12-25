@@ -3,7 +3,13 @@ import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { budget } from "./gateway-fixture.ts";
-import { OpenAiLiveGateway, type FunctionCall, type LiveTurn, type TurnIntent } from "./index.ts";
+import {
+  OpenAiLiveGateway,
+  type FunctionCall,
+  type LiveDiagnostic,
+  type LiveTurn,
+  type TurnIntent,
+} from "./index.ts";
 
 ownClock();
 
@@ -17,6 +23,7 @@ async function call({
   turnGapMs = 1,
   desktopMode,
   connecting,
+  analysis = async () => "Done.",
 }: {
   judge?: (text: string) => TurnIntent | Promise<TurnIntent>;
   mayInspect?: boolean;
@@ -28,12 +35,14 @@ async function call({
   desktopMode?: "read";
   /** Runs while the call connects. */
   connecting?: (gateway: OpenAiLiveGateway) => void;
+  analysis?: () => Promise<string>;
 } = {}) {
   const given: string[] = [];
   const give = (kind: string, input: unknown) => given.push(`${kind}: ${JSON.stringify(input)}`);
   const requests: FunctionCall[] = [];
   const turns: LiveTurn[] = [];
   const sent: Record<string, unknown>[] = [];
+  const noted: LiveDiagnostic[] = [];
   const socket: Record<string, any> = {
     readyState: 1,
     send: (data: string) => void sent.push(JSON.parse(data)),
@@ -75,6 +84,11 @@ async function call({
       give("last words", dialogue);
       return true;
     },
+    onAnalysisQuestion: ({ text }) => {
+      give("analysis", text);
+      return analysis();
+    },
+    onDiagnostic: (event) => void noted.push(event),
     onMemoryRecall: async (input) => void give("memory", input),
     onFunctionCall: async (request) => {
       give("request", request);
@@ -107,6 +121,7 @@ async function call({
     requests,
     turns,
     sent,
+    noted,
     emit,
     say: (text: string) => speak("input", text),
     reply: (text: string) => speak("output", text),
@@ -311,5 +326,104 @@ test("a request that waits for earlier work to start is not sent after a Reset",
   expect(c.requests.map(({ instruction }) => instruction)).toEqual([
     "Look up a recipe for leek soup.",
   ]);
+  c.gateway.closeCall("session");
+});
+
+test.each([
+  ["waits for its delegation", false],
+  ["is held up by work that starts, and would wait only after the Reset", true],
+] as const)(
+  "a request after a Reset keeps its delegation, also if an older turn %s",
+  async (...row) => {
+    const [, isHeldUp] = row;
+    const started = Promise.withResolvers<void>();
+    const c = await call({ judge: () => "unsure", startGate: started.promise });
+    const heard = (text: string) =>
+      until(() => c.given.some((line) => line.startsWith("memory") && line.includes(text)));
+    if (isHeldUp) {
+      c.say("Look up a recipe for leek soup.");
+      c.handOff("item_soup");
+      await until(() => c.requests.length === 1);
+    } else started.resolve();
+    c.say("Nice weather.");
+    await heard("weather");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    c.reset();
+    started.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    c.say("Check whether the boathouse is open.");
+    await heard("boathouse");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    c.handOff("item_boathouse");
+    await until(() => c.requests.some(({ instruction }) => instruction?.includes("boathouse")));
+    expect(c.requests.at(-1)).toMatchObject({
+      name: "delegate_to_operator",
+      providerCallId: "item_boathouse",
+      instruction: "Check whether the boathouse is open.",
+    });
+    c.gateway.closeCall("session");
+  },
+);
+
+test("a late delegation for words from before a Reset does not cost the next request its work", async () => {
+  const c = await call({ judge: () => "unsure" });
+  c.say("Nice weather.");
+  await until(() => c.given.some((line) => line.startsWith("memory")));
+  c.reset();
+  c.handOff("item_weather");
+  c.say("Check whether the boathouse is open.");
+  c.handOff("item_boathouse");
+  await until(() => c.requests.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  expect(c.requests.map(({ instruction }) => instruction)).toEqual([
+    "Check whether the boathouse is open.",
+  ]);
+  c.gateway.closeCall("session");
+});
+
+test("a question for the analysis that is still judged at a Reset is not asked", async () => {
+  const verdict = Promise.withResolvers<TurnIntent>();
+  const c = await call({
+    judge: (text) => (text.includes("kayak") ? verdict.promise : "none"),
+  });
+  c.gateway.setAnalysisMode("session", true);
+  c.say("Why did you buy the kayak?");
+  await until(() => c.given.some((line) => line.startsWith("intent")));
+  const since = c.reset();
+  verdict.resolve("none");
+  // Questions are asked in the order they were said.
+  c.say("Which model hears me?");
+  await until(() => since().some((line) => line.startsWith("analysis")));
+  expect(since().filter((line) => line.includes("kayak"))).toEqual([]);
+  c.gateway.closeCall("session");
+});
+
+test("the answer to a question for the analysis is not read out after a Reset", async () => {
+  const answer = Promise.withResolvers<string>();
+  const c = await call({ analysis: () => answer.promise });
+  const ended: string[] = [];
+  c.gateway.subscribeAnalysisTelemetry(({ kind }) => ended.push(kind));
+  c.gateway.setAnalysisMode("session", true);
+  c.say("Why did you buy the kayak?");
+  await until(() => c.given.some((line) => line.startsWith("analysis")));
+  c.reset();
+  expect(ended).toContain("query_superseded");
+  answer.resolve("The kayak was on sale.");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(JSON.stringify(c.sent)).not.toContain("on sale");
+  c.gateway.closeCall("session");
+});
+
+test("the end of an older turn is noted after a Reset without its words", async () => {
+  const c = await call({ judge: () => "unsure" });
+  c.say("The kayak is in the boathouse.");
+  await until(() => c.given.some((line) => line.startsWith("memory")));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const before = c.noted.length;
+  c.reset();
+  const after = () => c.noted.slice(before);
+  await until(() => after().some(({ type }) => type === "turn.routed"));
+  expect(JSON.stringify(after())).not.toContain("kayak");
   c.gateway.closeCall("session");
 });

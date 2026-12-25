@@ -1711,8 +1711,12 @@ export class OpenAiLiveGateway {
     call.asked = undefined;
     call.lateRequest = undefined;
     call.recentDesktopAction = undefined;
+    // A turn that waited for its delegation would take the one of the next request.
+    this.dropUnclaimed(call);
+    this.cancelAnalysisQuestion(call);
     call.analysisHeard = undefined;
     call.analysisPending = undefined;
+    call.analysisTriggerTrace.length = 0;
     call.exitSwapTakeaway = undefined;
     call.preAnalysisAsked = undefined;
     call.preAnalysisResults = undefined;
@@ -1721,6 +1725,32 @@ export class OpenAiLiveGateway {
         Object.assign(snapshot, { dialogue: [], tasks: undefined, asked: undefined, results: [] });
     // The last request to the desktop is a reference for the next one.
     if (!call.desktopWork) call.desktopRequest = undefined;
+  }
+
+  /** The turns that still wait for a delegation do so no more, and nothing comes of them. */
+  private dropUnclaimed(call: ActiveCall): void {
+    for (const waiting of call.unclaimed?.splice(0) ?? []) {
+      clearTimeout(waiting.timer);
+      waiting.settle();
+    }
+  }
+
+  /** The answer to a question that is still with the analysis is not read out. */
+  private cancelAnalysisQuestion(call: ActiveCall): boolean {
+    const querySeq = call.activeAnalysisQuerySeq;
+    if (querySeq === undefined) return false;
+    call.activeAnalysisQuerySeq = undefined;
+    call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
+    this.emitAnalysisTelemetry({
+      kind: "query_superseded",
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      analysisEpoch: call.analysisEpoch,
+      querySeq,
+      reason: "cancelled",
+      atMs: Date.now(),
+    });
+    return true;
   }
 
   /** Whether a finished turn is from before the last Reset. */
@@ -5469,6 +5499,8 @@ export class OpenAiLiveGateway {
           folded,
         );
       }
+      // A Reset came while something was awaited above. The next delegation is not for these words.
+      if (this.isForgotten(call, request.turn)) return;
       // The delegation may still be on its way. If none comes, check that the voice model did
       // not answer by itself something that needed the computer. Each turn waits on its own, so
       // a quick "thanks" does not push out the request before it. Routing ends once a late
@@ -5526,7 +5558,8 @@ export class OpenAiLiveGateway {
         });
       this.diagnose(call, "turn.routed", {
         startMs: turn.startMs,
-        text: turn.text,
+        // Analysis Mode reads what is noted from now on.
+        ...(!this.isForgotten(call, turn) && { text: turn.text }),
         acted: call.claimed.has(turn),
         heldBack: call.heldBack.get(turn),
         screen: !!turn.visual,
@@ -7642,10 +7675,7 @@ export class OpenAiLiveGateway {
         call.watchTimer = undefined;
       }
       call.sources.add("kept-out");
-      for (const waiting of call.unclaimed?.splice(0) ?? []) {
-        clearTimeout(waiting.timer);
-        waiting.settle();
-      }
+      this.dropUnclaimed(call);
       call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
       call.pendingAnalysisAudioOnset = undefined;
       call.activeSpokenAnalysisReadout = undefined;
@@ -7755,26 +7785,15 @@ export class OpenAiLiveGateway {
       if (options.forget) openTurn.analysisForgotten = true;
     }
     const exitingEpoch = call.analysisEpoch;
-    const exitingInFlightSeq = call.activeAnalysisQuerySeq;
+    const hadOpenQuestion = this.cancelAnalysisQuestion(call);
     const exitingPendingAudio = call.pendingAnalysisAudioOnset;
     call.analysis = false;
     call.privateExit = "sealed";
     call.analysisEpoch = undefined;
     call.analysisSwapOutcome = undefined;
-    call.activeAnalysisQuerySeq = undefined;
     call.pendingAnalysisAudioOnset = undefined;
     call.activeSpokenAnalysisReadout = undefined;
-    if (exitingInFlightSeq !== undefined) {
-      this.emitAnalysisTelemetry({
-        kind: "query_superseded",
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        analysisEpoch: exitingEpoch,
-        querySeq: exitingInFlightSeq,
-        reason: "cancelled",
-        atMs: Date.now(),
-      });
-    } else if (exitingPendingAudio) {
+    if (!hadOpenQuestion && exitingPendingAudio) {
       this.emitAnalysisTelemetry({
         kind: "query_superseded",
         voiceSessionId: call.voiceSessionId,
@@ -8049,6 +8068,9 @@ export class OpenAiLiveGateway {
     timing: { recognitionCompletedAtMs: number; cancelledAudio?: number },
   ): void {
     const epoch = call.analysisEpoch;
+    // Leaving, entering again, hanging up or a Reset meanwhile retires these words.
+    const isRetired = () =>
+      call.closed || !call.analysis || call.analysisEpoch !== epoch || this.isForgotten(call, turn);
     const heard = (call.analysisHeard ??= []);
     heard.push(turn.text);
     if (heard.length > 4) heard.shift();
@@ -8078,8 +8100,7 @@ export class OpenAiLiveGateway {
         latencyMs: Math.round(performance.now() - started),
       });
       const prompts = openAiPrompts(call.locale);
-      // Leaving, entering again or hanging up meanwhile retires these words.
-      if (call.closed || !call.analysis || call.analysisEpoch !== epoch) {
+      if (isRetired()) {
         if (delegationId) this.tell(call, delegationId, prompts.folded, "conclude", true);
         return;
       }
@@ -8102,7 +8123,7 @@ export class OpenAiLiveGateway {
             };
           });
         call.analysisNewer = undefined;
-        if (call.closed || !call.analysis || call.analysisEpoch !== epoch) {
+        if (isRetired()) {
           if (delegationId) this.tell(call, delegationId, prompts.folded, "conclude", true);
           return;
         }
