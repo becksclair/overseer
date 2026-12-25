@@ -369,6 +369,7 @@ import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts"
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
+import { splitVoiceNote, VOICE_NOTE_TAG, withoutVoiceTags, withVoiceNote } from "./voice-note.ts";
 
 const isEnding = (
   event: OperatorEvent,
@@ -1291,6 +1292,10 @@ function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): str
     : "The operator rejected the dispatch";
 }
 
+/** All of a result, for the voice: what the owner reads and what was left for it alone. */
+const wholeResult = ({ summary, forVoice }: { summary?: string; forVoice?: string }) =>
+  [summary, forVoice].filter(Boolean).join("\n\n");
+
 /** T3 already separates display and speech. The Brain keeps the full reply for chat and review. */
 function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
   if (ledger.operatorGeneration(sessionId)?.driver !== "brain") return text;
@@ -1304,13 +1309,13 @@ function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
 
 function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): TerminalOutput {
   switch (event.type) {
-    case "TaskCompleted":
+    case "TaskCompleted": {
+      const result = wholeResult(event.payload);
       return {
         status: "completed",
-        ...(event.payload.summary
-          ? { summary: voiceSummary(ledger, event.sessionId, event.payload.summary) }
-          : {}),
+        ...(result ? { summary: voiceSummary(ledger, event.sessionId, result) } : {}),
       };
+    }
     case "TaskFailed":
       return {
         status: "failed",
@@ -1610,9 +1615,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
   const toldEarlier = new Map<string, string[]>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
-    if (scenes && event.type === "TaskCompleted" && event.payload.summary) {
-      const summary = scenes.forSpeech(event.payload.summary);
-      if (summary !== event.payload.summary) {
+    if (scenes && event.type === "TaskCompleted") {
+      const result = wholeResult(event.payload);
+      const summary = result && scenes.forSpeech(result);
+      if (summary !== result) {
         if (event.taskId) toldEarlier.delete(event.taskId);
         return { status: "completed", summary };
       }
@@ -1623,7 +1629,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     toldEarlier.delete(event.taskId!);
     return {
       status: "completed",
-      summary: voiceSummary(ledger, event.sessionId, rest.join("\n\n")),
+      summary: voiceSummary(ledger, event.sessionId, withoutVoiceTags(rest.join("\n\n"))),
       earlierPartsTold: true,
     };
   };
@@ -3183,8 +3189,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const slots = voice?.ambient?.slots;
     let calendar: string | undefined;
     if (slots?.knowledge().complete.includes("deviceCalendar"))
-      calendar =
-        "The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. If a question is about those days and your tools do not show them, your whole reply is a note to the voice assistant: it holds the answer in that calendar and should give it now. Do not write that you cannot see a calendar.";
+      calendar = `The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. What only the voice assistant should read goes inside <${VOICE_NOTE_TAG}> and </${VOICE_NOTE_TAG}>, which keeps it out of the owner's chat. If a question is about those days and your tools do not show them, leave that question to the voice assistant there: it holds the answer in that calendar and should give it now. Answer anything else outside the tags. Do not write that you cannot see a calendar.`;
     else if (slots?.withdrawn("deviceCalendar"))
       calendar =
         "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer. If a question rests on those plans, use another calendar if your tools have one. If they have none, say right away that the plans cannot be checked now. Anywhere else you could look is an offer, not something to keep Bex waiting for.";
@@ -8376,11 +8381,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Parts already spoken are not spoken again: the voice gets only the rest.
     if (task.spokenReplies && task.replies)
       toldEarlier.set(task.taskId, task.replies.slice(task.spokenReplies));
-    append(
-      task,
-      { ...base, type: "TaskCompleted", payload: { summary: task.replyText! } },
-      "completed",
-    );
+    const { text, forVoice } = forOwner(task, task.replyText!);
+    const payload = forVoice ? { ...(text && { summary: text }), forVoice } : { summary: text };
+    append(task, { ...base, type: "TaskCompleted", payload }, "completed");
     slot.endTask(task);
     slot.settled();
     reviewRecovery(task);
@@ -8462,38 +8465,50 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     schedulePartial(task);
   }
 
-  /** Tell the voice model about work that is still running. Best effort; false when not told. */
-  async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
-    if (!options.openAiRealtime) return false;
+  /** The call that handed this task over, while it still waits for the result. */
+  function listeningCall(task: ActiveTask) {
     let delegation;
     try {
       delegation = ledger.delegationForTask(task.sessionId, task.taskId);
     } catch (error) {
       // The ledger closes with the runtime; there is no call left to tell.
       options.onError?.(error);
-      return false;
+      return;
     }
     const connection = openAiConnections.get(task.sessionId);
-    if (
-      !delegation ||
-      delegation.callbackState !== "waiting_terminal" ||
-      connection?.providerSessionId !== delegation.providerSessionId ||
-      (output.status === "partial" && connection.standby)
-    )
-      return false;
+    return delegation?.callbackState === "waiting_terminal" &&
+      connection?.providerSessionId === delegation.providerSessionId
+      ? { delegation, connection }
+      : undefined;
+  }
+
+  /**
+   * A reply as the record holds it. A note for the voice is set apart only while the call that asked
+   * can still be told. Without one, the owner gets every word.
+   */
+  const forOwner = (task: ActiveTask, reply: string): { text: string; forVoice?: string } =>
+    listeningCall(task) ? splitVoiceNote(reply) : { text: withoutVoiceTags(reply) };
+
+  /** Tell the voice model about work that is still running. Best effort; false when not told. */
+  async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
+    if (!options.openAiRealtime) return false;
+    const listening = listeningCall(task);
+    if (!listening || (output.status === "partial" && listening.connection.standby)) return false;
+    const { delegation, connection } = listening;
+    const said = typeof output.summary === "string" ? withoutVoiceTags(output.summary) : undefined;
     try {
       await options.openAiRealtime.sendFunctionOutput({
         voiceSessionId: delegation.sessionId,
         providerSessionId: delegation.providerSessionId,
         providerCallId: delegation.providerCallId,
         output:
-          typeof output.summary === "string"
+          said !== undefined
             ? {
                 ...output,
                 summary: voiceSummary(
                   ledger,
                   task.sessionId,
-                  connection.scenes?.forSpeech(output.summary) ?? output.summary,
+                  connection.scenes?.forSpeech(said) ?? said,
                 ),
               }
             : output,
@@ -8910,7 +8925,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           taskId: undefined,
           payload: {
             turnId: event.messageID,
-            text: event.text,
+            ...forOwner(task, event.text),
             ...(event.displayed ? { displayed: true } : {}),
           },
         });
@@ -9039,7 +9054,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // An earlier task of the conversation may have had the same ID.
     const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
     for (const event of events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1)) {
-      if (event.type === "AssistantTurnFinal") takeReply(task, event.payload.text);
+      if (event.type === "AssistantTurnFinal")
+        takeReply(task, withVoiceNote(event.payload.text, event.payload.forVoice));
       else if (event.type === "TaskDisplay") {
         (task.publishedDisplayEvents ??= new Set()).add(event.eventId);
         for (const asset of event.payload.assets)

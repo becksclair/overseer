@@ -184,7 +184,8 @@ export function projectSessionChatMessages(
       }
       case "AssistantTurnFinal": {
         const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
-        if (taskId) {
+        // A reply that was all for the voice says nothing here.
+        if (taskId && event.payload.text) {
           const parts = replies.get(taskId);
           if (parts) parts.push(event.payload.text);
           else replies.set(taskId, [event.payload.text]);

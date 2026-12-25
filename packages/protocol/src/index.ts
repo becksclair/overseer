@@ -2077,6 +2077,8 @@ const eventPayloadSchemas = {
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
     text: z.string(),
+    /** What an operator left for the voice alone. It is no part of what the owner reads. */
+    forVoice: z.string().min(1).optional(),
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
   }),
@@ -2147,7 +2149,10 @@ const eventPayloadSchemas = {
     uri: z.string().min(1),
     title: z.string().min(1).optional(),
   }),
-  TaskCompleted: z.object({ summary: z.string().optional() }),
+  TaskCompleted: z.object({
+    summary: z.string().optional(),
+    forVoice: z.string().min(1).optional(),
+  }),
   TaskFailed: z.object({
     code: z.string().min(1),
     message: z.string().min(1),

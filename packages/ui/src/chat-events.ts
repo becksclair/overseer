@@ -94,6 +94,8 @@ export function createChatProjection() {
       case "UserTurnFinal":
         return [{ ...key, ...spoken, role: "user", text: event.payload.text }];
       case "AssistantTurnFinal": {
+        // A reply that was all for the voice says nothing here.
+        if (!event.payload.text) return [];
         const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
         if (taskId) {
           const parts = replies.get(taskId);

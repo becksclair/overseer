@@ -61,6 +61,25 @@ test("preserves independent completion text and suppresses accumulated replies a
   }
 });
 
+test("a reply that was all for the voice adds no row and repeats no result", () => {
+  const feed = createChatProjection();
+  feed.rows(event("TaskAccepted", { title: "Investigate" }));
+  const rows = [
+    { text: "First" },
+    { text: "", forVoice: "Give the pickup time from your calendar." },
+    { text: "Second" },
+  ].flatMap((reply, index) =>
+    feed.rows({
+      ...event("AssistantTurnFinal", { ...reply, turnId: `turn-${index}` }, `turn-${index}`),
+      taskId: undefined,
+    }),
+  );
+  expect(rows.map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect(feed.rows(event("TaskCompleted", { summary: "First\n\nSecond" }))[0]?.text).toBe(
+    "Completed",
+  );
+});
+
 test("associates taskless operator replies only with the current task", () => {
   const feed = createChatProjection();
   const reply = {
