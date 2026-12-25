@@ -10,6 +10,7 @@ import {
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
   requestedScopesForAuth,
+  shareTokenRefreshes,
   startPortableMcpOAuthConnect,
 } from "./portable-mcp-oauth.ts";
 
@@ -450,4 +451,40 @@ test("external HTTPS callback surfaces token exchange failure and authorization 
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("a spent refresh token keeps its answer, and one that still works is sent again", async () => {
+  const sent: string[] = [];
+  const share = shareTokenRefreshes(async (_resource, init) => {
+    const token = new URLSearchParams(String(init?.body)).get("refresh_token")!;
+    sent.push(token);
+    const answer = { access_token: `access-${sent.length}` };
+    return Response.json(
+      token === "one-time"
+        ? { ...answer, refresh_token: "next" }
+        : { ...answer, refresh_token: token },
+    );
+  });
+  const refresh = async (token: string, signal?: AbortSignal) => {
+    const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: token });
+    const response = await share("https://auth.example.test/token", {
+      method: "POST",
+      body,
+      signal,
+    });
+    return ((await response.json()) as { access_token: string }).access_token;
+  };
+
+  // The first caller's deadline passing takes nothing from a later one.
+  const deadline = new AbortController();
+  expect(await refresh("one-time", deadline.signal)).toBe("access-1");
+  deadline.abort();
+  expect(await refresh("one-time")).toBe("access-1");
+
+  expect(await Promise.all([refresh("lasting"), refresh("lasting")])).toEqual([
+    "access-2",
+    "access-2",
+  ]);
+  expect(await refresh("lasting")).toBe("access-3");
+  expect(sent).toEqual(["one-time", "lasting", "lasting"]);
 });

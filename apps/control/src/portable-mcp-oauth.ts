@@ -8,6 +8,7 @@ import type {
   OAuthClientMetadata,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { isSafePluginAuthorizationUrl } from "@overseer/protocol";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -337,6 +338,56 @@ export function createRuntimeOAuthProvider(options: {
     ...options,
     interactive: false,
   });
+}
+
+const SPENT_REFRESH_TOKEN_MS = 60_000;
+
+/**
+ * Sends each refresh token once at a time. The MCP client starts a refresh for every request that
+ * meets an expired token, and an authorization server that sees a spent refresh token revokes the
+ * sign-in. Requests holding the same token share the first one's answer. When that answer replaced
+ * the token, it is kept for a while, because a request may have read the stored token just before
+ * the new one was saved.
+ */
+export function shareTokenRefreshes(baseFetch: FetchLike): FetchLike {
+  const refreshes = new Map<string, Promise<() => Response>>();
+  return async (resource, init) => {
+    const form = init?.body instanceof URLSearchParams ? init.body : undefined;
+    const token =
+      form?.get("grant_type") === "refresh_token" ? form.get("refresh_token") : undefined;
+    if (!token) return baseFetch(resource, init);
+
+    const key = `${String(resource)} ${token}`;
+    const forget = () => refreshes.delete(key);
+    const send = async () => {
+      const response = await baseFetch(resource, init);
+      const { ok, status, headers } = response;
+      const body = await response.text();
+      if (ok && replacesRefreshToken(body, token)) {
+        setTimeout(forget, SPENT_REFRESH_TOKEN_MS).unref();
+      } else {
+        forget();
+      }
+      return () => new Response(body, { status, headers });
+    };
+
+    let refresh = refreshes.get(key);
+    if (!refresh) {
+      refresh = send();
+      refreshes.set(key, refresh);
+      refresh.catch(forget);
+    }
+    return (await refresh)();
+  };
+}
+
+function replacesRefreshToken(body: string, token: string): boolean {
+  try {
+    const next = (JSON.parse(body) as { refresh_token?: unknown } | null)?.refresh_token;
+    return typeof next === "string" && next !== token;
+  } catch {
+    return false;
+  }
 }
 
 export type OAuthConnectSession = {
