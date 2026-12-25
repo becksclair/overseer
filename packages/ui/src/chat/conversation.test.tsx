@@ -24,8 +24,15 @@ const lines = (): string[] => {
   return [...all, ...(notice ? [notice] : empty && !all.length ? [empty] : [])];
 };
 
-function setup(overrides: { readingSince?: () => number | undefined } = {}) {
-  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+function setup({
+  daemon = createFakeConversation({ leg: { sessionId: "phone" } }),
+  page: readPage = (request) => daemon.page(request),
+  ...overrides
+}: {
+  daemon?: ReturnType<typeof createFakeConversation>;
+  page?: ConversationOptions["page"];
+  readingSince?: () => number | undefined;
+} = {}) {
   const container = {
     textContent: "",
     classList: { add() {}, remove() {} },
@@ -49,7 +56,7 @@ function setup(overrides: { readingSince?: () => number | undefined } = {}) {
   const received = new Map<string, number>();
   const conversation = createConversation({
     timeline: { ...timeline, ...overrides },
-    page: (request) => reach(() => daemon.page(request)),
+    page: (request) => reach(() => readPage(request)),
     updates: (after) => reach(() => daemon.updates(after)),
     onNewest: (...page) => newest.push(page),
     onReceived: (...event) => received.set(...event),
@@ -294,6 +301,68 @@ test("the leg to go on with is asked for again, with what the chat already has o
   });
   await calm();
   expect(lines()).toEqual(["First", "One", "Elsewhere", "Two"]);
+});
+
+test("the open work of the leg includes what arrived while the newest page was read", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  const { conversation, newest } = setup({
+    daemon,
+    page: async (request) => {
+      const page = await daemon.page(request);
+      if (newest.length === 1)
+        conversation.event(daemon.add("phone", "TaskCompleted", {}, { taskId: "Job" }));
+      return page;
+    },
+  });
+  daemon.ask("phone", "Job");
+  await conversation.open();
+  await conversation.connected("phone");
+  conversation.message({ type: "conversation.reload" });
+  await calm();
+  expect(newest.map(([, events]) => events.map(({ type }) => type))).toEqual([
+    ["TaskAccepted"],
+    ["TaskAccepted", "TaskCompleted"],
+  ]);
+});
+
+test("another leg with history brings its open work, a new one has none", async () => {
+  const { daemon, conversation, newest } = setup();
+  daemon.ask("phone", "Here", "Yes");
+  daemon.ask("phone-2", "Still going");
+  await conversation.open();
+
+  daemon.leg = { sessionId: "phone-2" };
+  expect(await conversation.next()).toMatchObject({ sessionId: "phone-2", afterSequence: 1 });
+  expect(newest).toHaveLength(2);
+  expect(newest[1]![1].map(({ taskId }) => taskId)).toEqual(["Still going"]);
+
+  daemon.add("phone-2", "TaskCompleted", {}, { taskId: "Still going" });
+  daemon.leg = { sessionId: "phone-3", mode: "start" };
+  expect(await conversation.next()).toMatchObject({ sessionId: "phone-3", afterSequence: 0 });
+  expect(newest).toHaveLength(2);
+  await calm();
+  expect(lines()).toEqual(["Here", "Yes", "Still going"]);
+});
+
+test("a connected device gets the open work of its own leg until it connects to the next one", async () => {
+  const { daemon, conversation, newest } = setup();
+  daemon.ask("phone", "Old work");
+  daemon.ask("phone-2", "New work");
+  await conversation.open();
+  await conversation.connected("phone");
+  const told = () => newest.map(([leg, events]) => [leg.sessionId, events[0]?.taskId]);
+
+  daemon.leg = { sessionId: "phone-2" };
+  conversation.message({ type: "conversation.reload" });
+  await calm();
+  expect(told()).toEqual([
+    ["phone", "Old work"],
+    ["phone-2", "Old work"],
+  ]);
+  await conversation.next();
+  expect(newest).toHaveLength(2);
+  await conversation.connected("phone-2");
+  expect(told()[2]).toEqual(["phone-2", "New work"]);
 });
 
 test("what a notification is about is found, also far back, and said to be gone", async () => {

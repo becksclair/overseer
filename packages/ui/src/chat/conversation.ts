@@ -34,8 +34,9 @@ export interface ConversationOptions {
   page(request: { limit: number; before?: string }): Promise<ConversationPage>;
   updates(after: string): Promise<ConversationUpdates>;
   /**
-   * The newest page was read, at first and after each reload. `events` are those of the leg, also of
-   * its open work, which the connection does not send again.
+   * The newest page was read: at first, after each reload and for another leg that has history.
+   * `leg` is the one to go on with. `events` are those of the leg that this device writes to, also
+   * of its open work and what arrived during the reading. The connection does not send them again.
    */
   onNewest?: (leg: ConversationLeg, events: readonly EventEnvelope[]) => void;
   /** The chat has everything of this leg up to this event. */
@@ -112,6 +113,8 @@ export function createConversation(options: ConversationOptions) {
   let leg: ConversationLeg | undefined;
   /** The leg this device writes to: the one it is connected to, or else the one it was given. */
   let own: string | undefined;
+  /** The leg whose events the app got last. */
+  let told: string | undefined;
   let connected = false;
   let through: string | undefined;
   let before: string | null = null;
@@ -174,6 +177,8 @@ export function createConversation(options: ConversationOptions) {
     timeline.setLegs(own);
     showElsewhere();
   }
+  /** The app has none of the open work of this leg yet. */
+  const isNewToApp = (sessionId: string) => sessionId !== told && known.has(sessionId);
   /** Returns whether anything is new, so that rows that name a device can be shown again. */
   function learnDevices(found: readonly ConversationDevice[]) {
     let isNew = false;
@@ -232,9 +237,13 @@ export function createConversation(options: ConversationOptions) {
     const { sessionId, afterSequence } = leg;
     known.set(sessionId, Math.max(known.get(sessionId) ?? 0, afterSequence));
     setOwn(connected ? own : sessionId);
+    const arrived = waiting.flatMap((message) =>
+      message.type === "conversation.event" ? message.event : [],
+    );
+    told = own;
     options.onNewest?.(
       leg,
-      events.filter((event) => event.sessionId === sessionId),
+      bySequence([...events, ...arrived]).filter((event) => event.sessionId === own),
     );
     for (const received of known) options.onReceived?.(...received);
   }
@@ -400,7 +409,10 @@ export function createConversation(options: ConversationOptions) {
           leg = newest.leg;
           // Events of a leg that is new here can be later than the updates that were just read.
           if (!known.has(leg.sessionId)) await catchUp();
-          if (!connected) setOwn(leg.sessionId);
+          if (!connected) {
+            setOwn(leg.sessionId);
+            if (isNewToApp(leg.sessionId)) await load();
+          }
         }
       }
       for (;;) {
@@ -417,7 +429,7 @@ export function createConversation(options: ConversationOptions) {
       isBehind = true;
       setOwn(sessionId);
       again?.();
-      return catchUp();
+      return !loading && isNewToApp(sessionId) ? load() : catchUp();
     },
     /** The connection is gone, so messages of other legs are missed from now on. */
     lost() {
@@ -481,7 +493,7 @@ export function createConversation(options: ConversationOptions) {
       say(undefined);
       forget();
       devices.clear();
-      leg = through = own = undefined;
+      leg = through = own = told = undefined;
       before = null;
       since = Number.NEGATIVE_INFINITY;
       connected = olderFailed = false;
