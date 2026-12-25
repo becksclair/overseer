@@ -322,7 +322,7 @@ import {
   recallVoiceTurns,
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
-import { refreshScopedPointers } from "./context-pointer-sources.ts";
+import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
@@ -1706,7 +1706,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
   });
   const reminders = new ReminderClock(ledger.reminders, {
     routineTandems: options.routineTandems,
-    onFired: () => inboxDelivery.wake(),
+    onFired: () => {
+      inboxDelivery.wake();
+      try {
+        refreshOpenPointers(ledger);
+      } catch (error) {
+        options.onError?.(error);
+      }
+    },
     onSettled: () => routines.drain(),
     onError: options.onError,
   });

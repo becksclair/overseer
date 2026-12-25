@@ -22,12 +22,40 @@ import {
   saveCall,
   startSession,
 } from "./main-conversation-fixture.ts";
+import { linkWork } from "./main-conversation.ts";
+import { createControlService } from "./service.ts";
 
 let ledger: Ledger;
 beforeEach(() => {
   ledger = new Ledger(":memory:");
 });
 afterEach(() => ledger.close());
+
+const helper = (sessionId: string, agentId: string, taskId?: string) =>
+  ledger.subagents.create({
+    agentId,
+    voiceSessionId: sessionId,
+    threadGeneration: 1,
+    agentType: "general",
+    taskName: "Compare beekeeping suits",
+    plugins: [],
+    model: { instanceId: "brain", model: "test", options: [] },
+    ...(taskId && { taskId }),
+  });
+
+/** A reminder that a task of the session `monday` made, and that is due. */
+function schedule(taskId: string) {
+  const { reminder } = ledger.reminders.create(
+    { title: "Air the tent", dueAt: new Date(Date.now() - 1_000).toISOString(), timezone: "UTC" },
+    Date.now() - 60_000,
+  );
+  ledger.database.run(
+    `INSERT INTO daemon_reminder_creates (approval_id, dispatch_id, session_id, owner_id,
+       scope_key, title, run_at, timezone, created_at, expires_at, status, reminder_id)
+     VALUES (?1, 'dispatch', 'monday', 'owner', ?2, 'Air the tent', 1, 'UTC', 1, 1, 'created', ?3)`,
+    [`approval-${taskId}`, JSON.stringify(["monday", taskId, "dispatch", 1]), reminder.id],
+  );
+}
 
 /** Every way a session reaches a pointer. */
 async function reach(sessionId: string, pointerId: string, words: string) {
@@ -222,7 +250,7 @@ describe("pointers across legs", () => {
     startSession(ledger, "friday");
     const accept = (taskId: string) =>
       append(ledger, "monday", { type: "TaskAccepted", payload: { title: "Job" }, taskId });
-    const helper = (agentId: string, taskName: string, taskId: string) => {
+    const start = (agentId: string, taskName: string, taskId: string) => {
       ledger.subagents.create({
         agentId,
         voiceSessionId: "monday",
@@ -242,16 +270,16 @@ describe("pointers across legs", () => {
 
     accept("open");
     accept("private");
-    helper("shared", "Compare beekeeping suits", "open");
-    helper("reused", "Compare gloves", "open");
-    helper("early", "Read marzipan messages", "private");
+    start("shared", "Compare beekeeping suits", "open");
+    start("reused", "Compare gloves", "open");
+    start("early", "Read marzipan messages", "private");
     expect(await seen("early", "marzipan messages")).toEqual([onRequest, everywhere]);
 
     ledger.subagents.contribute({ agentId: "reused", voiceSessionId: "monday" }, "private");
     ledger.subagents.updateStatus("reused", "completed", { summary: "Marzipan gloves" });
     refreshScopedPointers(ledger, "monday", 1);
     excludeTask(ledger, "monday", "private");
-    helper("late", "Sort marzipan messages", "private");
+    start("late", "Sort marzipan messages", "private");
 
     // Both tasks were open at the same time. Only what they did counts.
     expect(await seen("shared", "beekeeping suits")).toEqual([onRequest, everywhere]);
@@ -263,35 +291,87 @@ describe("pointers across legs", () => {
   test("a routine run is as private as the task that scheduled it", () => {
     startSession(ledger, "monday");
     startSession(ledger, "friday");
-    const schedule = (taskId: string) => {
-      ledger.database.run(
-        `INSERT INTO routines (routine_id, kind, title, timezone, run_at, created_at)
-         VALUES (?, 'once', 'Air the tent', 'UTC', 1, 1)`,
-        [taskId],
-      );
-      ledger.database.run(
-        `INSERT INTO daemon_reminder_creates (approval_id, dispatch_id, session_id, owner_id,
-           scope_key, title, run_at, timezone, created_at, expires_at, status, reminder_id)
-         VALUES (?1, 'dispatch', 'monday', 'owner', ?2, 'Air the tent', 1, 'UTC', 1, 1, 'created', ?1)`,
-        [taskId, JSON.stringify(["monday", taskId, "dispatch", 1])],
-      );
-      // The run comes long after the task, while others are open.
-      ledger.database.run(
-        `INSERT INTO routine_runs (run_id, routine_id, occurrence_key, due_at, state, claimed_at)
-         VALUES (?1, ?1, 'once', 1, 'claimed', ?2)`,
-        [taskId, Date.now()],
-      );
-    };
     append(ledger, "monday", { type: "TaskAccepted", payload: { title: "a" }, taskId: "open" });
     append(ledger, "monday", { type: "TaskAccepted", payload: { title: "b" }, taskId: "private" });
     schedule("open");
     schedule("private");
-    refreshScopedPointers(ledger, "monday", 1);
-    const runs = () =>
-      ledger.contextPointers.listPointers("friday").map((pointer) => pointer.refId);
-    expect(runs().toSorted()).toEqual(["open", "private"]);
+    // The runs come long after the tasks, while nobody uses their session.
+    const service = createControlService({ port: 0, ledger });
+    try {
+      const runs = () =>
+        ledger.contextPointers.listPointers("friday").map((pointer) => {
+          const { scope_key } = ledger.database
+            .query<{ scope_key: string }, [string]>(`
+              SELECT c.scope_key FROM routine_runs r
+              JOIN daemon_reminder_creates c ON c.reminder_id = r.routine_id WHERE r.run_id = ?
+            `)
+            .get(pointer.refId)!;
+          return [JSON.parse(scope_key)[1], pointer.state];
+        });
+      expect(runs().toSorted()).toEqual([
+        ["open", "completed"],
+        ["private", "completed"],
+      ]);
+      excludeTask(ledger, "monday", "private");
+      expect(runs()).toEqual([["open", "completed"]]);
+    } finally {
+      service.close();
+    }
+  });
+
+  test("work that began or ended before a restart is known to the other sessions", () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    startSession(ledger, "cleared");
+    helper("monday", "helper");
+    helper("cleared", "gone");
+    reset(ledger, "cleared");
+    ledger.database.run(`
+      INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+        instance_id, model, thread_id, stock_full_access, state, created_at)
+      VALUES ('job', 'monday', 1, 'test', 'test', 'test', 'test', 'thread', 1, 'open', 1)
+    `);
+    schedule("task");
+    ledger.reminders.fireDue(Date.now(), 0);
+    // Nothing looked at the session before the daemon stopped.
+    const states = () => {
+      refreshOpenPointers(ledger);
+      return Object.fromEntries(
+        ledger.contextPointers.listPointers("friday").map(({ kind, state }) => [kind, state]),
+      );
+    };
+    expect(states()).toEqual({ subagent: "parked", t3_thread: "active", routine_run: "completed" });
+    ledger.subagents.updateStatus("helper", "closed");
+    ledger.database.run("UPDATE coding_worker_jobs SET state = 'stopped'");
+    expect(states()).toMatchObject({ subagent: "completed", t3_thread: "cancelled" });
+  });
+
+  test("private work stays hidden when the daemon stops while its pointer is written", () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    append(ledger, "monday", { type: "TaskAccepted", payload: { title: "a" }, taskId: "private" });
     excludeTask(ledger, "monday", "private");
-    expect(runs()).toEqual(["open"]);
+    helper("monday", "helper", "private");
+    ledger.database.run(`
+      INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+        instance_id, model, thread_id, stock_full_access, state, created_at)
+      VALUES ('job', 'monday', 1, 'test', 'test', 'test', 'test', 'thread', 1, 'open', 1)
+    `);
+    const thread = { sessionId: "monday", kind: "t3_thread", refId: "thread" } as const;
+    linkWork(ledger.database, thread, ["private"]);
+    schedule("private");
+    ledger.reminders.fireDue(Date.now(), 0);
+
+    // Every pointer is written, but nothing that would follow in a second step.
+    ledger.database.run(`
+      CREATE TEMP TRIGGER stopped BEFORE UPDATE OF kept_out ON main.context_pointers
+      BEGIN SELECT RAISE(IGNORE); END
+    `);
+    refreshScopedPointers(ledger, "monday", 1);
+    ledger.database.run("DROP TRIGGER stopped");
+    refreshOpenPointers(ledger);
+    expect(ledger.contextPointers.listPointers("monday")).toHaveLength(3);
+    expect(ledger.contextPointers.listPointers("friday")).toEqual([]);
   });
 
   test("a search checks its results again after it last waited", async () => {

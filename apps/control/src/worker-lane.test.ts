@@ -1427,3 +1427,50 @@ test("a coding thread is hidden from other sessions once any task that instructe
   excludeTask(ledger, "voice-1", "private");
   expect(isLent()).toBe(false);
 });
+
+test("only a task that may have reached a coding thread is linked to it", async () => {
+  using local = fixture();
+  const { ledger } = local;
+  startSession(ledger, "friday");
+  const lane = await local.lane();
+  const during = (taskId: string) => {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+    return lane.bind({ ...local.scope(), taskId }, () => true)!;
+  };
+  // The other sessions learn of the thread, and of its end, although nobody looks at this one.
+  const states = () => ledger.contextPointers.listPointers("friday").map(({ state }) => state);
+  const { jobId } = (await during("first").invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  expect(states()).toEqual(["active"]);
+
+  /** `happens` once the request may use the tool, and before T3 answers. */
+  const steer = (taskId: string, happens: () => void) => {
+    const tools = during(taskId);
+    happens();
+    return tools.invoke("coding_steer", { jobId, message: "Read the diary" }, call(taskId));
+  };
+  const refusals = {
+    refused: () => (local.fail.send = "definite"),
+    unreachable: () => (local.fail.send = "unreachable"),
+    unsent: () => (local.state.binding = { ...workerBinding, canSend: false }),
+  };
+  for (const [taskId, refuse] of Object.entries(refusals)) {
+    expect(await steer(taskId, refuse)).toEqual({
+      kind: "denied",
+      reason: "The coding worker did not receive it",
+    });
+    excludeTask(ledger, "voice-1", taskId);
+    expect(states()).toEqual(["active"]);
+    local.state.binding = workerBinding;
+    delete local.fail.send;
+    await lane.start();
+  }
+
+  const unclear = await steer("unclear", () => (local.fail.send = "ambiguous"));
+  expect(unclear).toMatchObject({ status: "unconfirmed" });
+  excludeTask(ledger, "voice-1", "unclear");
+  expect(states()).toEqual([]);
+});

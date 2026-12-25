@@ -3,7 +3,7 @@ import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-op
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
-import { linkWork } from "./main-conversation.ts";
+import { linkWork, withdrawLinks } from "./main-conversation.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -365,14 +365,17 @@ export class BrainSubagentStore {
     return this.get(input.agentId)!;
   }
 
-  /** Records a task before the subagent works for it, so that it is as private as each of them. */
+  /**
+   * Records a task before the subagent works for it, so that it is as private as each of them. The
+   * returned call takes that back, for a request that certainly never reached the subagent.
+   */
   contribute(
     { agentId, voiceSessionId }: { agentId: string; voiceSessionId: string },
     taskId: string,
-  ): void {
-    linkWork(this.#ready(), { sessionId: voiceSessionId, kind: "subagent", refId: agentId }, [
-      taskId,
-    ]);
+  ): () => void {
+    const work = { sessionId: voiceSessionId, kind: "subagent", refId: agentId } as const;
+    const added = linkWork(this.#ready(), work, [taskId]);
+    return () => withdrawLinks(this.database, work, added);
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {

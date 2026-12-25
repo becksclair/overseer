@@ -33,8 +33,7 @@ export const isSharedEvent = (event: string, leg: string) => `
  */
 export type WorkKind = "subagent" | "t3_thread" | "routine_run" | "episode";
 
-const WORK_KIND = (pointer: string) =>
-  `CASE ${pointer}.kind WHEN 'live_fork' THEN 'episode' ELSE ${pointer}.kind END`;
+const WORK_KIND = (kind: string) => `CASE ${kind} WHEN 'live_fork' THEN 'episode' ELSE ${kind} END`;
 
 /** Whether a task or turn that is kept out of memory contributed to a piece of work. */
 export const isPrivateWork = (sessionId: string, kind: string, refId: string) => `EXISTS (
@@ -44,6 +43,10 @@ export const isPrivateWork = (sessionId: string, kind: string, refId: string) =>
     OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
       WHERE hidden.session_id = w.session_id AND ${EXCLUDED("hidden")}
         AND ${EVENT_TASK("hidden")} = w.source)))`;
+
+/** The same for a pointer, given its own columns. */
+export const isPrivatePointer = (sessionId: string, kind: string, refId: string) =>
+  isPrivateWork(sessionId, WORK_KIND(kind), refId);
 
 /** Whether another leg may see a pointer. Expects the pointer and its own leg under these names. */
 export const isSharedPointer = (pointer: string, leg: string) =>
@@ -181,23 +184,27 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
   database
     .query(`
       UPDATE context_pointers AS p
-      SET kept_out = ${isPrivateWork("p.parent_session_id", WORK_KIND("p"), "p.ref_id")}
-      WHERE p.parent_session_id = ? AND ${WORK_KIND("p")} = ? AND p.ref_id = ?
+      SET kept_out = ${isPrivatePointer("p.parent_session_id", "p.kind", "p.ref_id")}
+      WHERE p.parent_session_id = ? AND ${WORK_KIND("p.kind")} = ? AND p.ref_id = ?
     `)
     .run(sessionId, kind, refId);
 }
 
 /**
- * Records that tasks or voice turns contribute to a piece of work. Belongs before the work can use
- * them. Does nothing until the main conversation exists: the move then infers what came before.
+ * Records that tasks or voice turns contribute to a piece of work, and returns those that were new.
+ * Belongs before the work can use them. Does nothing until the main conversation exists: the move
+ * then infers what came before.
  */
-export function linkWork(database: Database, work: Work, sources: Iterable<string>): void {
-  if (!tableExists(database, "work_sources")) return;
+export function linkWork(database: Database, work: Work, sources: Iterable<string>): string[] {
+  if (!tableExists(database, "work_sources")) return [];
   const link = database.query(`
     INSERT OR IGNORE INTO work_sources (session_id, kind, ref_id, source) VALUES (?, ?, ?, ?)
   `);
-  for (const source of sources) link.run(work.sessionId, work.kind, work.refId, source);
+  const added = [...sources].filter(
+    (source) => link.run(work.sessionId, work.kind, work.refId, source).changes > 0,
+  );
   settleWork(database, work);
+  return added;
 }
 
 /** Forgets what a recap was written from. Belongs in the transaction that writes it again. */
@@ -206,6 +213,19 @@ export function unlinkWork(database: Database, { sessionId, kind, refId }: Work)
     database
       .query("DELETE FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ?")
       .run(sessionId, kind, refId);
+}
+
+/**
+ * Takes back links that `linkWork` just added, because what the tasks sent certainly never reached
+ * the work. When that is not certain, the links stay.
+ */
+export function withdrawLinks(database: Database, work: Work, added: readonly string[]): void {
+  if (added.length === 0) return;
+  const unlink = database.query(
+    "DELETE FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ? AND source = ?",
+  );
+  for (const source of added) unlink.run(work.sessionId, work.kind, work.refId, source);
+  settleWork(database, work);
 }
 
 /** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
@@ -311,18 +331,5 @@ export class MainConversation {
       this.#database
         .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
         .run(sessionId);
-  }
-
-  /** Legs whose pointers still say that work is open. */
-  legsWithOpenWork(): string[] {
-    if (!this.id) return [];
-    return this.#database
-      .query<{ session_id: string }, []>(`
-        SELECT DISTINCT leg.session_id FROM context_pointers p
-        JOIN conversation_legs leg ON leg.session_id = p.parent_session_id
-        WHERE p.state IN ('active', 'waiting')
-      `)
-      .all()
-      .map((row) => row.session_id);
   }
 }

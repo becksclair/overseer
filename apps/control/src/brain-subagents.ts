@@ -1760,7 +1760,6 @@ export class BrainSubagentCoordinator {
       }
 
       live.currentAuthorize = authorizePluginCall;
-      if (taskId) this.#options.store.contribute(live, taskId);
       this.#options.store.appendEvent(live.agentId, sessionId, "input", {
         interrupt: input.interrupt === true,
         messagePreview: sanitizeText(input.message.slice(0, 240)),
@@ -2127,6 +2126,7 @@ export class BrainSubagentCoordinator {
         const events = await live.operator.events(abort.signal);
         iterator = events[Symbol.asyncIterator]();
         const initialSkillOverride = live.pluginRuntime?.consumeInitSkillOverride();
+        const withdraw = details.taskId && this.#options.store.contribute(live, details.taskId);
         const dispatch = await live.operator.dispatch(
           {
             kind: "prompt",
@@ -2143,6 +2143,7 @@ export class BrainSubagentCoordinator {
         );
         if (dispatch.kind !== "accepted") {
           settled = true;
+          if (withdraw) withdraw();
           const reason = sanitizeText(`Subagent dispatch rejected: ${dispatch.reason}`);
           this.#options.store.updateStatus(live.agentId, "failed", { lastError: reason });
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {

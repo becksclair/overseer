@@ -58,7 +58,7 @@ import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
-import { linkWork, settleWork, unlinkWork } from "./main-conversation.ts";
+import { linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -2101,7 +2101,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           createdAt: episode.startedAt,
           completedAt: episode.endedAt,
         });
-        settleWork(ledger.database, recap);
       } catch (error) {
         options.onError?.(error);
       }

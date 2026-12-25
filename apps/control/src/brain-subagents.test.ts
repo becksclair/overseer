@@ -1305,3 +1305,80 @@ test("a helper is hidden from other sessions once any task that used it is kept 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a request that a helper refused does not make it private", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-refusal-"));
+  const ledger = new Ledger(":memory:");
+  startSession(ledger, "monday");
+  startSession(ledger, "friday");
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: dir,
+    roots: [],
+  });
+  const works = makeFakeBrainFactory((_id, prompt) => `handled: ${prompt}`);
+  let refuses = false;
+  const brain: SubagentBrainFactory = {
+    ...works,
+    async createSubagent(...args) {
+      const operator = await works.createSubagent(...args);
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async (command, options) =>
+        refuses && command.kind === "prompt"
+          ? { kind: "rejected", commandId: command.commandId, reason: "no usable brain credential" }
+          : dispatch(command, options);
+      return operator;
+    },
+  };
+  const coordinator = new BrainSubagentCoordinator({
+    brain,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: dir,
+    pluginsRoots: [],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    const during = (taskId: string) => {
+      append(ledger, "monday", { type: "TaskAccepted", payload: { title: taskId }, taskId });
+      return coordinator.bind({
+        sessionId: "monday",
+        threadGeneration: 1,
+        taskId,
+        isCurrent: () => true,
+      });
+    };
+    const { data } = (await during("first").invoke(
+      "spawn_agent",
+      { task_name: "Compare suits", message: "Compare suits" },
+      { toolCallId: "spawn" },
+    )) as { data: { agentId: string } };
+    const instruct = (taskId: string) =>
+      during(taskId).invoke(
+        "send_input",
+        { target: data.agentId, message: "Now the diary" },
+        { toolCallId: taskId },
+      );
+    const isLent = () => {
+      refreshScopedPointers(ledger, "monday", 1);
+      return ledger.contextPointers.listPointers("friday").length === 1;
+    };
+
+    refuses = true;
+    expect(await instruct("refused")).toMatchObject({ data: { status: "failed" } });
+    excludeTask(ledger, "monday", "refused");
+    expect(isLent()).toBe(true);
+
+    refuses = false;
+    expect(await instruct("accepted")).toMatchObject({ data: { status: "completed" } });
+    excludeTask(ledger, "monday", "accepted");
+    expect(isLent()).toBe(false);
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

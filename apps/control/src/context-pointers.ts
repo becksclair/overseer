@@ -3,7 +3,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
-import { isSharedPointer, readableConversation, tableExists } from "./main-conversation.ts";
+import {
+  isPrivatePointer,
+  isSharedPointer,
+  readableConversation,
+  tableExists,
+} from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
 
 export const CONTEXT_POINTER_KINDS = [
@@ -1917,13 +1922,16 @@ export class ContextPointerStore {
       completedAt,
     });
 
+    // Written at once with the pointer, so that private work is never there without it.
+    const keepsOut = tableExists(this.#database, "work_sources");
     this.#database
       .query(`
         INSERT INTO context_pointers (
           pointer_id, parent_session_id, kind, ref_id, provider_session_id, parent_pointer_id,
           title, summary, open_loops_json, topics_json, state, forkable, trust,
-          created_at, updated_at, last_touched_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, last_touched_at, completed_at${keepsOut ? ", kept_out" : ""}
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+          ${keepsOut ? `, ${isPrivatePointer("?2", "?3", "?4")}` : ""})
         ON CONFLICT(parent_session_id, kind, ref_id) DO UPDATE SET
           provider_session_id = excluded.provider_session_id,
           parent_pointer_id = excluded.parent_pointer_id,
@@ -1937,6 +1945,7 @@ export class ContextPointerStore {
           updated_at = excluded.updated_at,
           last_touched_at = excluded.last_touched_at,
           completed_at = excluded.completed_at
+          ${keepsOut ? ", kept_out = excluded.kept_out" : ""}
       `)
       .run(
         validated.pointerId,
