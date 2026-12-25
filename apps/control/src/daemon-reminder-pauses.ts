@@ -253,11 +253,13 @@ class DaemonReminderChanges {
         }
         if (!reminder) return "unavailable";
         const approvalId = `${PREFIX[proposal.action]}${randomUUID()}`;
-        // A move's card closes before either slot arrives: after that it can only be stale.
-        const expiresAt =
-          target === null
-            ? now + CHANGE_LIFETIME_MS
-            : Math.min(now + CHANGE_LIFETIME_MS, reminder.nextDueAt, target);
+        // A card closes before the slot it would change, or move to, arrives: after that it can
+        // only be stale.
+        const expiresAt = Math.min(
+          now + CHANGE_LIFETIME_MS,
+          reminder.nextDueAt,
+          target ?? Infinity,
+        );
         this.database
           .query(
             `INSERT INTO daemon_reminder_pauses
