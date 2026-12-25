@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
 import { createCaptionPresenter, createChatProjection, createHeldTasks } from "./chat-events";
+import { readable, type IdentifiedRow } from "./chat/model.ts";
 
 ownClock();
 
@@ -36,11 +37,10 @@ test("projects Kate's inline display once while preserving the separate spoken f
   const feed = createChatProjection();
   const rows = events.flatMap(feed.rows);
   expect(rows.map(({ role, text }) => [role, text])).toEqual([
-    ["activity", "Started working"],
     ["assistant", "By month"],
     ["activity", "Completed"],
   ]);
-  expect(rows[1]?.assets).toEqual([asset]);
+  expect(rows[0]?.assets).toEqual([asset]);
   feed.clear();
   expect(events.flatMap(feed.rows)).toEqual(rows);
 });
@@ -70,20 +70,19 @@ test("shows a message that the daemon wrote for the owner, without a trace in th
   const feed = createChatProjection();
   const live = events.flatMap(feed.rows);
   expect(live.map(({ text }) => text)).toEqual([
-    "Started working",
     "First",
     "Taller Norte (Confirmed)",
     // Its words are none of the task's, or the result would be told again here.
     "Completed",
   ]);
-  expect(live[2]).toMatchObject({
+  expect(live[1]).toMatchObject({
     id: "owner-msg:turn:errand",
     role: "assistant",
     speaker: "Call report",
     // It can tell what a stranger said.
     verbatim: true,
   });
-  expect(live[2]!.taskId).toBeUndefined();
+  expect(live[1]!.taskId).toBeUndefined();
   // Loaded again it has the same ID, which is one row in the chat.
   feed.clear();
   expect(events.flatMap(feed.rows)).toEqual(live);
@@ -163,6 +162,48 @@ test("a reply that was all for the voice adds no row and repeats no result", () 
   expect(feed.rows(event("TaskCompleted", { summary: "First\n\nSecond" }))[0]?.text).toBe(
     "Completed",
   );
+});
+
+/** What the owner reads of these events. */
+const read = (...events: EventEnvelope[]) =>
+  readable(events.flatMap(createChatProjection().rows) as IdentifiedRow[]).map(({ text }) => text);
+
+test("a request that ended well leaves only its answer to read, and any other says how it ended", () => {
+  const submission = { text: "Send this to Ana", attachments: [] };
+  const asked = event("TaskAccepted", { title: "Send this to Ana", submission }, "asked");
+  const queued = { title: "Send this to Ana", submission, queued: true };
+  const held = [
+    event("TaskAccepted", queued, "asked"),
+    event("TaskProgress", { message: "Waiting for its turn" }, "queued:c"),
+  ];
+  const started = event("TaskProgress", { message: "Sent to Brain", started: true }, "started:c");
+  const reply = event("AssistantTurnFinal", { text: "Sent.", turnId: "turn" }, "reply");
+  const done = (summary?: string) => event("TaskCompleted", { summary }, "done");
+  const request = submission.text;
+
+  expect(read(asked)).toEqual([request]);
+  expect(read(asked, reply, done())).toEqual([request, "Sent."]);
+  expect(read(asked, reply, done("Sent."))).toEqual([request, "Sent."]);
+  expect(read(asked, done("Sent."))).toEqual([request, "Sent."]);
+  expect(read(...held)).toEqual([request, "Waiting for its turn"]);
+  expect(read(...held, started)).toEqual([request]);
+  expect(read(...held, started, reply, done())).toEqual([request, "Sent."]);
+
+  // Nothing ends without a word.
+  expect(read(asked, done())).toEqual([request, "Completed"]);
+  expect(read(...held, event("TaskCancelled", {}))).toEqual([request, "Cancelled"]);
+  expect(read(asked, reply, event("TaskCancelled", { reason: "Stopped" }))).toEqual([
+    request,
+    "Sent.",
+    "Stopped",
+  ]);
+  const failure = { code: "operator_failed", message: "No signal", retryable: false };
+  expect(read(asked, event("TaskFailed", failure))).toEqual([request, "No signal"]);
+  const unclear = { message: "It is not certain that this was sent", started: true };
+  expect(read(...held, event("TaskProgress", unclear, "dispatch-recovery:c"))).toEqual([
+    request,
+    unclear.message,
+  ]);
 });
 
 test("associates taskless operator replies only with the current task", () => {

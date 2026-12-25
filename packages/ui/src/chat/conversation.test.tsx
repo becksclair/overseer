@@ -520,6 +520,8 @@ test("what a notification is about is found, also far back, and said to be gone"
   expect(await conversation.find(place)).toBe("unreachable");
   network.isUp = true;
   expect(await conversation.find(place)).toBe("shown");
+  // Its end is not shown, but its answer is.
+  expect(await conversation.find({ ...place, sequence: asked!.sequence + 2 })).toBe("shown");
   expect(await conversation.find({ ...place, sessionId: "deleted" })).toBe("gone");
 });
 
