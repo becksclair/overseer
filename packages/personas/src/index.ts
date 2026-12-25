@@ -19,9 +19,9 @@ import {
   personaContracts,
   type PersonaContracts,
 } from "./contracts/index.ts";
-import { renderIdentity } from "./identity.ts";
+import { OWNER_NAME, renderIdentity } from "./identity.ts";
 
-export { PERSONA_CONTRACTS_BY_LOCALE, personaContracts, type PersonaContracts };
+export { OWNER_NAME, PERSONA_CONTRACTS_BY_LOCALE, personaContracts, type PersonaContracts };
 export { kateTextPrompt } from "./text.ts";
 
 export const PERSONA_SCHEMA_VERSION = 1 as const;
@@ -380,7 +380,7 @@ export const loadPersonaPackage = (
   if (manifestText.includes("\0")) throw new Error("Persona manifest contains NUL");
   const manifest = parseManifest(JSON.parse(manifestText));
   const live = renderIdentity(readPrompt(packageDirectory, manifest.prompts.live));
-  const operator = readPrompt(packageDirectory, manifest.prompts.operator);
+  const operator = renderIdentity(readPrompt(packageDirectory, manifest.prompts.operator));
   const effectiveOperator = `${operator}\n\n${OPERATOR_RUNTIME_CONTRACT}`;
   const hashes = {
     manifest: sha256(stableManifest(manifest)),
