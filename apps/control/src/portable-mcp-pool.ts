@@ -190,6 +190,10 @@ async function listAllTools(client: Client, signal?: AbortSignal): Promise<Tool[
   }
 }
 
+function eitherSignal(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  return a && b ? AbortSignal.any([a, b]) : (a ?? b);
+}
+
 function serverKey(id: PortableMcpServerId): string {
   return `${id.plugin}\0${id.server}`;
 }
@@ -254,6 +258,13 @@ type PooledConnection = {
   closed: boolean;
   dirtyCatalog: boolean;
 };
+
+/**
+ * What Overseer does with a plugin for itself, with nobody waiting for the outcome. A replacement
+ * ends work that it makes pointless, and lets the rest finish before it starts.
+ */
+type BackgroundWork = { abort?: AbortController };
+type Work = { done: Promise<void>; background?: BackgroundWork };
 
 type InFlightConnect = {
   promise: Promise<PooledConnection>;
@@ -360,7 +371,7 @@ export class PortableMcpPool {
   readonly #allConnecting = new Set<Promise<PooledConnection>>();
   readonly #evictEpoch = new Map<string, number>();
   readonly #pluginEvictEpoch = new Map<string, number>();
-  readonly #activeWork = new Map<string, number>();
+  readonly #activeWork = new Map<string, Set<Work>>();
   readonly #replacements = new Map<string, Promise<void>>();
   #closed = false;
 
@@ -380,23 +391,35 @@ export class PortableMcpPool {
     this.#eventCache = options.eventCache;
   }
 
-  /** Whether a tool call (including one awaiting approval) or event request is in progress. */
+  /**
+   * Whether someone is using the plugin, as with a tool call (including one awaiting approval).
+   * Overseer's own background work does not count.
+   */
   hasActiveWork(plugin: string): boolean {
-    return this.#activeWork.has(plugin);
+    return [...(this.#activeWork.get(plugin) ?? [])].some(({ background }) => !background);
   }
 
   /**
    * Reserve an idle plugin while its package is swapped. New work waits for the returned release,
-   * then runs against the new version. Returns undefined while the plugin is busy.
+   * then runs against the new version. Returns undefined while the plugin is busy. Wait for
+   * `backgroundWorkDone` before changing anything.
    */
   beginReplacement(plugin: string): (() => void) | undefined {
     if (this.hasActiveWork(plugin) || this.#replacements.has(plugin)) return undefined;
+    for (const { background } of this.#activeWork.get(plugin) ?? [])
+      background?.abort?.abort(new PortableMcpError("The plugin is being replaced."));
     const { promise, resolve } = Promise.withResolvers<void>();
     this.#replacements.set(plugin, promise);
     return () => {
       this.#replacements.delete(plugin);
       resolve();
     };
+  }
+
+  /** Settles when the background work that is under way has ended. It has time limits of its own. */
+  async backgroundWorkDone(plugin: string, signal?: AbortSignal): Promise<void> {
+    const work = [...(this.#activeWork.get(plugin) ?? [])].filter(({ background }) => background);
+    await awaitWithAbort(Promise.all(work.map(({ done }) => done)), signal);
   }
 
   /** Settles when the current replacements of these plugins end. Undefined when there are none. */
@@ -410,19 +433,27 @@ export class PortableMcpPool {
     plugin: string,
     signal: AbortSignal | undefined,
     work: () => Promise<T>,
+    background?: BackgroundWork,
   ): Promise<T> {
     for (let swap; (swap = this.#replacements.get(plugin));) await awaitWithAbort(swap, signal);
-    return this.#trackWork(plugin, work);
+    return this.#trackWork(plugin, work, background);
   }
 
-  async #trackWork<T>(plugin: string, work: () => Promise<T>): Promise<T> {
-    this.#activeWork.set(plugin, (this.#activeWork.get(plugin) ?? 0) + 1);
+  async #trackWork<T>(
+    plugin: string,
+    work: () => Promise<T>,
+    background?: BackgroundWork,
+  ): Promise<T> {
+    const { promise: done, resolve } = Promise.withResolvers<void>();
+    const entry: Work = { done, background };
+    const active = this.#activeWork.get(plugin) ?? new Set();
+    this.#activeWork.set(plugin, active.add(entry));
     try {
       return await work();
     } finally {
-      const remaining = this.#activeWork.get(plugin)! - 1;
-      if (remaining > 0) this.#activeWork.set(plugin, remaining);
-      else this.#activeWork.delete(plugin);
+      active.delete(entry);
+      if (active.size === 0) this.#activeWork.delete(plugin);
+      resolve();
     }
   }
 
@@ -437,21 +468,28 @@ export class PortableMcpPool {
 
   /**
    * Return model-visible tools for an enabled MCP server, using the SQLite cache when valid or
-   * connecting lazily to inspect and populate the cache.
+   * connecting lazily to inspect and populate the cache. `background` marks a request that Overseer
+   * makes for itself, and says what replacing the plugin does with it.
    */
   async listTools(
     id: PortableMcpServerId,
-    options: { refresh?: boolean; signal?: AbortSignal } = {},
+    options: { refresh?: boolean; signal?: AbortSignal; background?: "cancel" | "finish" } = {},
   ): Promise<CachedMcpTool[]> {
-    return this.#admitWork(id.plugin, options.signal, async () => {
-      const cached = options.refresh ? undefined : this.getCachedTools(id);
-      if (cached) return cached;
-      const conn = await this.#ensureConnected(id, {
-        forceRefreshCatalog: options.refresh === true,
-        signal: options.signal,
-      });
-      return conn.tools;
-    });
+    const abort = options.background === "cancel" ? new AbortController() : undefined;
+    return this.#admitWork(
+      id.plugin,
+      options.signal,
+      async () => {
+        const cached = options.refresh ? undefined : this.getCachedTools(id);
+        if (cached) return cached;
+        const conn = await this.#ensureConnected(id, {
+          forceRefreshCatalog: options.refresh === true,
+          signal: eitherSignal(options.signal, abort?.signal),
+        });
+        return conn.tools;
+      },
+      options.background && { abort },
+    );
   }
 
   /**
@@ -462,13 +500,14 @@ export class PortableMcpPool {
     id: PortableMcpServerId,
     options: { signal?: AbortSignal } = {},
   ): Promise<{ changed: boolean } | undefined> {
-    if (this.hasActiveWork(id.plugin) || this.#replacements.has(id.plugin)) return undefined;
-    return this.#trackWork(id.plugin, async () => {
+    if (this.#activeWork.has(id.plugin) || this.#replacements.has(id.plugin)) return undefined;
+    const abort = new AbortController();
+    const refresh = async () => {
       const saved = () => this.#stateStore.getCachedTools(id.plugin, id.server);
       const before = saved();
       await this.#ensureConnected(id, {
         forceRefreshCatalog: true,
-        signal: options.signal,
+        signal: eitherSignal(options.signal, abort.signal),
       });
       const after = saved();
       // This version may also read more from an unchanged list than the one that saved it.
@@ -477,7 +516,8 @@ export class PortableMcpPool {
           after?.toolsRevision !== before?.toolsRevision ||
           !isDeepStrictEqual(after?.tools, before?.tools),
       };
-    });
+    };
+    return this.#trackWork(id.plugin, refresh, { abort });
   }
 
   /** Read cached event descriptors for an enabled server without opening a connection. */
@@ -528,7 +568,7 @@ export class PortableMcpPool {
     id: PortableMcpServerId,
     options: { refresh?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<PortableMcpListEventsResult> {
-    return this.#admitWork(id.plugin, options.signal, () => this.#listEvents(id, options));
+    return this.#admitWork(id.plugin, options.signal, () => this.#listEvents(id, options), {});
   }
 
   async #listEvents(
@@ -615,8 +655,11 @@ export class PortableMcpPool {
     params: PortableMcpSubscribeEventParams,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<PortableMcpSubscribeEventResult> {
-    return this.#admitWork(id.plugin, options.signal, () =>
-      this.#subscribeEvent(id, params, options),
+    return this.#admitWork(
+      id.plugin,
+      options.signal,
+      () => this.#subscribeEvent(id, params, options),
+      {},
     );
   }
 
@@ -808,7 +851,7 @@ export class PortableMcpPool {
     params: PortableMcpUnsubscribeEventParams,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<void> {
-    return this.#trackWork(id.plugin, () => this.#unsubscribeEvent(id, params, options));
+    return this.#trackWork(id.plugin, () => this.#unsubscribeEvent(id, params, options), {});
   }
 
   async #unsubscribeEvent(
@@ -902,7 +945,12 @@ export class PortableMcpPool {
       includeFile?: boolean;
     } = {},
   ): Promise<PortableMcpCallOutcome> {
-    return this.callTool(id, toolName, input, { ...options, readOnlyOnly: true });
+    return this.#admitWork(
+      id.plugin,
+      options.signal,
+      () => this.#callTool(id, toolName, input, { ...options, readOnlyOnly: true }),
+      {},
+    );
   }
 
   /** Invoke one tool on a pooled MCP server with schema validation and permission tier checks. */
@@ -1325,6 +1373,9 @@ export class PortableMcpPool {
     const resolved = await resolvePortableMcpTarget(id, this.#stateDirectory, this.#roots).catch(
       () => undefined,
     );
+    // The files may be half swapped by now, which says nothing about this grant.
+    if (this.#currentEpoch(id) !== connectEpoch)
+      throw new PortableMcpError("The MCP server connection was evicted.");
     if (!resolved || resolved.revision !== initialGrant.transportRevision) {
       this.#grants.invalidate(id, initialGrant);
       throw new PortableMcpError("The MCP transport changed. Enable the server again.");

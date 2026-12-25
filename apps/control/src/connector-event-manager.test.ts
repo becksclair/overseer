@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   connectorEventsSnapshotSchema,
   pluginsSnapshotSchema,
@@ -1606,19 +1606,37 @@ test("an update waits for an unsubscribe that is in progress", async () => {
     });
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
+    const order: string[] = [];
     h.mockServer.behavior.onUnsubscribe = async () => {
       started.resolve();
       await finish.promise;
+      order.push("unsubscribed");
       return { removed: true };
     };
+    // The server answers once the update either waits for it or goes ahead without it.
+    const { backgroundWorkDone, evict } = h.pool;
+    spyOn(h.pool, "backgroundWorkDone").mockImplementation((...args) => {
+      const done = backgroundWorkDone.apply(h.pool, args);
+      finish.resolve();
+      return done;
+    });
+    spyOn(h.pool, "evict").mockImplementation((id) => {
+      order.push("replaced");
+      finish.resolve();
+      return evict.call(h.pool, id);
+    });
+
     const removal = h.manager.unsubscribe(sub.id);
     await started.promise;
-    expect(h.pool.beginReplacement("whatsapp")).toBeUndefined();
-    finish.resolve();
-    await removal;
-    const release = h.pool.beginReplacement("whatsapp");
-    expect(release).toBeDefined();
-    release!();
+    const source = join(h.root, "newer");
+    writeTestPlugin(source, "whatsapp", "connector", h.mockServer.url);
+    const update = h.pluginManager.install(
+      { source: join(source, "whatsapp"), replace: true, enable: true },
+      { allowLocalPaths: true },
+    );
+    await Promise.all([removal, update]);
+    expect(order.slice(0, 2)).toEqual(["unsubscribed", "replaced"]);
+    expect(h.ledger.connectorEvents.listSubscriptions()).toEqual([]);
   } finally {
     await h.close();
   }

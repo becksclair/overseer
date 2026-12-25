@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -330,6 +330,47 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     rmSync(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("a server is not switched off by a load that reads its files while they are being replaced", async () => {
+  using mockServer = startMockMcpHttpServer();
+  const root = mkdtempSync(join(tmpdir(), "overseer-pool-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const id = { plugin: "mock-bifrost", server: "bifrost" };
+
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+  });
+
+  try {
+    writeTestPlugin(pluginsRoot, mockServer.url);
+    const resolved = await resolvePortableMcpTarget(id, stateDir, [pluginsRoot]);
+    grants.enable(id, resolved.revision);
+    ledger.plugins.upsertInstallation({
+      plugin: id.plugin,
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+
+    const files = join(pluginsRoot, id.plugin);
+    const load = pool.listTools(id);
+    void pool.evict({ plugin: id.plugin });
+    renameSync(files, `${files}.old`);
+    await expect(load).rejects.toThrow("evicted");
+    // The replacement failed, so the old version came back.
+    renameSync(`${files}.old`, files);
+    expect(await pool.listTools(id)).not.toEqual([]);
+  } finally {
+    await pool.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequiredError when disconnected, and auto-refreshes expired tokens", async () => {
   let activeAccessToken = "initial-access-token";

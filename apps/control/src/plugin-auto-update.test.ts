@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PLUGIN_UPDATE_CHECK_MS, PluginAutoUpdater } from "./plugin-auto-update.ts";
@@ -434,14 +435,15 @@ const describeTool = (name: string) => ({
   ...(name === "send_draft" && { _meta: { "heliasar/message-review": review } }),
 });
 
-/** An MCP server with one `send` tool. */
 /** Serves the tools it is told to. Undefined means it is down. */
-function toolServer(tools: () => string[] | undefined = () => ["send"]): string {
+function toolServer(
+  tools: () => string[] | undefined | Promise<string[]> = () => ["send"],
+): string {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     async fetch(request) {
-      const names = tools();
+      const names = await tools();
       if (!names) return new Response(null, { status: 503 });
       if (request.method !== "POST") return new Response(null, { status: 405 });
       const body = (await request.json()) as { id?: number; method: string };
@@ -617,6 +619,64 @@ test("does not interrupt a tool call, including one waiting for approval", async
   expect(updated.version).toBe("1.1.0");
   // The new version's tools are ready before anyone asks for them.
   expect(updated.mcpServers[0]!.cachedToolCount).toBe(1);
+});
+
+/** A server that answers what it is asked for only once `open` is called. */
+function slowToolServer(tools: string[]) {
+  const asked = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const url = toolServer(async () => {
+    asked.resolve();
+    await gate.promise;
+    return tools;
+  });
+  cleanups.push(() => gate.resolve());
+  return { servers: http(url), asked: asked.promise, open: gate.resolve };
+}
+
+test("an update does not wait for the tools that Overseer is still loading from the last one", async () => {
+  const w = workspace();
+  await w.install("mail");
+  const slow = slowToolServer(["send"]);
+  w.publish("mail", { version: "1.1.0", servers: slow.servers });
+  await w.update("mail");
+  await slow.asked;
+
+  w.publish("mail", { version: "1.2.0", servers: http(toolServer(() => ["reply"])) });
+  await w.update("mail");
+  expect((await w.summary("mail")).version).toBe("1.2.0");
+  await until(() => savedTools(w, "mail"));
+  // What the old version's server says after all is not mistaken for the new version's tools.
+  slow.open();
+  await w.pool.close();
+  expect(savedTools(w, "mail")).toEqual(["reply"]);
+});
+
+test("an update does not wait for the hourly look at a server's tools", async () => {
+  const w = workspace();
+  let server = Promise.resolve(["send"]);
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<string[]>();
+  cleanups.push(() => answer.resolve([]));
+  const servers = http(
+    toolServer(() => {
+      if (server === answer.promise) asked.resolve();
+      return server;
+    }),
+  );
+  await w.install("mail", { version: "1.0.0", servers });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  server = answer.promise;
+  const look = w.manager.refreshTools();
+  await asked.promise;
+
+  server = Promise.resolve(["reply"]);
+  w.publish("mail", { version: "1.1.0", servers });
+  await w.update("mail");
+  expect((await w.summary("mail")).version).toBe("1.1.0");
+  await look;
+  await until(() => savedTools(w, "mail"));
+  expect(savedTools(w, "mail")).toEqual(["reply"]);
 });
 
 test("one broken package keeps its old version and does not hold up the others", async () => {

@@ -699,6 +699,7 @@ export class PluginManager {
         context.admit?.(replacement);
         release = this.options.pool.beginReplacement(pluginName);
         if (!release) throw new PluginBusyError(IN_USE);
+        await this.options.pool.backgroundWorkDone(pluginName, context.signal);
         unchanged = replacement.unchanged;
         const before = secretRecipients(installed);
         const after = secretRecipients(staged);
@@ -959,7 +960,7 @@ export class PluginManager {
     const pkg = await this.#requirePackage(plugin).catch(() => undefined);
     await Promise.allSettled(
       (pkg?.components.mcpServers ?? []).map(({ name }) =>
-        this.options.pool.listTools({ plugin, server: name }),
+        this.options.pool.listTools({ plugin, server: name }, { background: "cancel" }),
       ),
     );
     if (!this.#closed) await this.#emitChange();
@@ -1461,7 +1462,7 @@ export class PluginManager {
     await this.options.pool.evict({ plugin, server });
     if (this.options.grants.get({ plugin, server })) {
       await this.options.pool
-        .listTools({ plugin, server }, { refresh: true })
+        .listTools({ plugin, server }, { refresh: true, background: "cancel" })
         .catch(() => undefined);
     }
   }

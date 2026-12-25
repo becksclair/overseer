@@ -1133,7 +1133,7 @@ export class ConnectorEventDispatcher {
     try {
       const serverTools = await this.#pool.listTools(
         { plugin: subscription.plugin, server: subscription.server },
-        { signal: runSignal },
+        { signal: runSignal, background: "finish" },
       );
       if (this.#closed || shutdownSignal.aborted) {
         throw new DispatcherClosedError();
