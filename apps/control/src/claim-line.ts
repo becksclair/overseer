@@ -65,12 +65,12 @@ const kindOnly = ({ kind, isCarried }: SourceLabel): SourceLabel => ({
 });
 
 /**
- * The line to put before a text that memory keeps. An ordinary text gets none, unless it begins
- * like one: then an empty line comes first, so that no reply or message can pass for a label.
+ * The line to put before a text that memory keeps, and before each part of a long one. An ordinary
+ * text gets none, unless it quotes one: a part could begin with that, so an empty line comes first
+ * and no reply or message can pass for a label.
  */
 export function claimLine(text: string, sources: readonly SourceLabel[]): string {
-  if (!sources.length)
-    return text.trimStart().startsWith(PREFIX) ? written({ read: [], earlier: [] }) : "";
+  if (!sources.length) return text.includes(PREFIX) ? written({ read: [], earlier: [] }) : "";
   const fitting = [
     sources,
     sources.map((label) => (label.isCarried ? kindOnly(label) : label)),

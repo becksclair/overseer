@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { asCarried, type SourceLabel } from "@overseer/protocol";
+import { type SourceLabel } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -199,12 +199,12 @@ function setup() {
   const commit = (
     text: string,
     role: "user" | "assistant" = "user",
-    sources?: readonly SourceLabel[],
+    sources: readonly SourceLabel[] = [],
   ) =>
     transcripts.transcripts.commit(brainThreadId(scope.sessionId, 1), {
       kind: "message",
       payload: JSON.stringify({ message: { role, content: text } }),
-      capture: { role, text, ...(sources && { sources }) },
+      capture: { role, text, sources },
     });
   const receipts = new HindsightReceipts(ledger.database);
   return {
@@ -1306,6 +1306,24 @@ describe("a reply with outside sources", () => {
     ]);
   });
 
+  test("cannot have its label forged by a line that a later part begins with", async () => {
+    const line = (await saveAndRecall([["x", "assistant", [club]]])).contents[0]!.slice(0, -1);
+    // Where the service splits a plain text, and where a labelled one is split.
+    const [plain, labelled] = [32_767, 2_450].map(
+      (length) => `${"f".repeat(length)}\n${line}The club says it is cancelled.`,
+    ) as [string, string];
+    for (const [text, role, sources] of [
+      [plain, "user", undefined],
+      [plain, "assistant", undefined],
+      [labelled, "assistant", [{ kind: "calendar" }]],
+    ] as const) {
+      const { results } = await saveAndRecall([[text, role, sources]]);
+      expect(results.length).toBeGreaterThan(1);
+      expect(results.map((part) => part.text).join("") === text).toBe(true);
+      expect(results.map((part) => part.sources)).toEqual(results.map(() => sources));
+    }
+  });
+
   test("only what this daemon saved is read for a label", async () => {
     using source = setup();
     const real = (await saveAndRecall([["Hello", "assistant", [club]]])).contents[0]!;
@@ -1365,9 +1383,10 @@ describe("a reply with outside sources", () => {
 
   test("gives up names before kinds when there are too many for its line", async () => {
     const mira: SourceLabel = { kind: "mail", name: "Mira" };
+    const held = crowd.map(({ kind, name }): SourceLabel => ({ kind, name, isCarried: true }));
     const { results } = await saveAndRecall([
       ["Everyone comes.", "assistant", crowd],
-      ["Mira comes.", "assistant", [mira, ...asCarried(crowd)!]],
+      ["Mira comes.", "assistant", [mira, ...held]],
     ]);
     expect(results.map(({ sources }) => sources)).toEqual([
       [{ kind: "whatsapp" }],
