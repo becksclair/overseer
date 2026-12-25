@@ -1,8 +1,15 @@
 import { z } from "zod";
 import { createReminderInput } from "./daemon-reminder-creates.ts";
-import type { ReminderClock } from "./reminders.ts";
+import { wallClock, type ReminderClock } from "./reminders.ts";
 
 const saveReminderInput = createReminderInput.extend({
+  asksFor: z
+    .enum(["new", "existing", "another"])
+    .describe(
+      "'existing' if they speak of a reminder as one they already have, such as 'the reminder to " +
+        "call' or one to move. 'new' if they ask for one to be made. 'another' only if they want " +
+        "it beside one that has the same title.",
+    ),
   settledBy: z
     .string()
     .trim()
@@ -27,21 +34,10 @@ export const saveReminderTool = {
     "has already passed or could be either of two, find out which one they mean first. " +
     "Your answer has to let them notice a time they did not mean, down to the part of the day. " +
     "It is saved only if the result says so. Repeating reminders are not possible here. This " +
-    "always adds one, so a reminder that already exists is not moved with it.",
+    "always adds one: change_reminder moves one that they have.",
   inputSchema: saveReminderInput,
   validateRawArguments: true,
 } as const;
-
-/** The wall-clock time at an instant in a zone, as `2026-12-24T18:00:00`. */
-function wallClock(instant: number, timeZone: string) {
-  return new Intl.DateTimeFormat("sv-SE", {
-    timeZone,
-    dateStyle: "short",
-    timeStyle: "medium",
-  })
-    .format(instant)
-    .replace(" ", "T");
-}
 
 /** Why an instant is not the local time it was written as, or nothing. */
 export function offsetFault(dueAt: string, timezone: string) {
@@ -69,7 +65,7 @@ const refused = (reason: string) => ({
 
 /** Saves the reminder, or says why not. A repeat of the same request saves nothing new. */
 export function saveReminder(
-  reminders: Pick<ReminderClock, "saveOnce" | "now">,
+  reminders: Pick<ReminderClock, "list" | "saveOnce" | "now">,
   args: unknown,
   requestId: string,
 ):
@@ -81,7 +77,14 @@ export function saveReminder(
       parsed.error.issues.map(({ path, message }) => [...path, message].join(": ")).join("; ") +
         ".",
     );
-  const { title, dueAt, timezone, settledBy }: z.infer<typeof saveReminderInput> = parsed.data;
+  const { title, dueAt, timezone, settledBy, asksFor }: z.infer<typeof saveReminderInput> =
+    parsed.data;
+  // Saved beside the one they meant to move, it would ring at both times.
+  if (asksFor === "existing")
+    return refused(
+      "Look for the one they have in list_reminders and use change_reminder. If it is not there, " +
+        "save it as 'new'.",
+    );
   const runAt = Date.parse(dueAt);
   const fault = offsetFault(dueAt, timezone);
   if (fault) return refused(fault);
@@ -90,6 +93,20 @@ export function saveReminder(
     return refused(
       `They could mean ${spokenTime(Math.min(runAt, other), timezone)} or ` +
         `${spokenTime(Math.max(runAt, other), timezone)}. Ask which one.`,
+    );
+  const standing = reminders
+    .list()
+    .reminders.find(
+      (one) =>
+        one.title.toLowerCase() === title.toLowerCase() &&
+        one.dueAt &&
+        Date.parse(one.dueAt) !== runAt,
+    );
+  if (standing && asksFor === "new")
+    return refused(
+      `They have one with this title for ${spokenTime(Date.parse(standing.dueAt!), standing.timezone)}: ` +
+        `reminderId ${standing.id}, revision ${standing.revision}. If they mean that one, use ` +
+        "change_reminder. If both should ring, save it as 'another'.",
     );
   const { status, now } = reminders.saveOnce({ title, runAt, timezone, requestId });
   if (status === "elapsed")

@@ -205,6 +205,8 @@ test("all she can change is on the list she reads, with what a change needs", ()
     revision: 1,
     cron: "0 20 * * *",
   });
+  // As the owner says it: read as UTC, a move to "quarter to seven" lands hours off.
+  expect(reminders.entries.find(({ title }) => title === "Fixture 0")!.dueAt).toBe(six);
 });
 
 const names = reminderChangeTools.map(({ name }) => name);

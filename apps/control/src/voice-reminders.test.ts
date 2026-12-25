@@ -19,6 +19,7 @@ const vet = {
   dueAt: "2030-01-03T18:00:00+01:00",
   timezone: "Europe/Madrid",
   settledBy: "at six this evening" as string | null,
+  asksFor: "new",
 };
 
 function open(path = ":memory:") {
@@ -50,6 +51,23 @@ test("a bare hour is enough when only one of the two is still ahead", () => {
   expect(save({ ...vet, settledBy: null })).toMatchObject({ saved: true });
 });
 
+test("one with the title of another is saved only if both should ring", () => {
+  const { clock, save } = open();
+  save(vet);
+  const [first] = clock.list().reminders;
+  const later = { ...vet, title: "call the vet", dueAt: "2030-01-03T19:00:00+01:00" };
+
+  expect(save(later, "second")).toEqual({
+    kind: "denied",
+    reason:
+      "Nothing was saved. They have one with this title for Thursday, 3 January 2030 at 18:00: " +
+      `reminderId ${first!.id}, revision 1. If they mean that one, use change_reminder. If both ` +
+      "should ring, save it as 'another'.",
+  });
+  expect(save({ ...later, asksFor: "another" }, "third")).toMatchObject({ saved: true });
+  expect(clock.list().reminders).toHaveLength(2);
+});
+
 test("a retry of the same request saves one reminder", () => {
   const { clock, save } = open();
   expect(save(vet)).toMatchObject({ saved: true });
@@ -57,7 +75,9 @@ test("a retry of the same request saves one reminder", () => {
   expect(save(vet, "voice:2")).toMatchObject({ saved: true });
   expect(clock.list().reminders).toHaveLength(1);
   // Another time, or another thing at the same time, is another reminder.
-  expect(save({ ...vet, dueAt: "2030-01-03T19:00:00+01:00" }, "voice:3")).toMatchObject({
+  expect(
+    save({ ...vet, title: "Call the plumber", dueAt: "2030-01-03T19:00:00+01:00" }, "voice:3"),
+  ).toMatchObject({
     saved: true,
   });
   expect(save({ ...vet, title: "Feed the cat" }, "voice:4")).toMatchObject({ saved: true });
@@ -96,6 +116,8 @@ test.each([
     "at 08:00 or",
   ],
   ["a bare hour that has passed", { dueAt: "2030-01-03T05:00:00+01:00", settledBy: null }, "It is"],
+  ["one they speak of as theirs", { asksFor: "existing" }, "use change_reminder"],
+  ["no word on whether it is a new one", { asksFor: undefined }, "asksFor"],
   ["no word on what settles the time", { settledBy: undefined }, "settledBy"],
 ])("saves nothing for %s and says why", (_name, change, reason) => {
   const { clock, save } = open();
@@ -109,9 +131,12 @@ test.each([
 test("either side of a repeated hour is a real time", () => {
   const { clock, save } = open();
   for (const [index, offset] of ["+02:00", "+01:00"].entries())
-    expect(save({ ...vet, dueAt: `2030-10-27T02:30:00${offset}` }, `voice:${index}`)).toMatchObject(
-      { saved: true },
-    );
+    expect(
+      save(
+        { ...vet, title: `Reset clock ${index}`, dueAt: `2030-10-27T02:30:00${offset}` },
+        `voice:${index}`,
+      ),
+    ).toMatchObject({ saved: true });
   expect(
     clock
       .list()
@@ -176,6 +201,7 @@ test.each(["desktop", "android"] as const)(
       dueAt,
       timezone: "UTC",
       settledBy: "tomorrow at this time",
+      asksFor: "new",
     };
     const tryIt = async (tools: ReturnType<typeof bind>) => ({
       offered: tools.tools.some(({ name }) => name === saveReminderTool.name),

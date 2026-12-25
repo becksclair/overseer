@@ -284,9 +284,42 @@ function foregroundPage<Row, Entry>(
   return { entries: rows.slice(0, limit).map(project), hasMore: rows.length > limit };
 }
 
+/** The wall-clock time at an instant in a zone, as `2026-12-24T18:00:00`. */
+export function wallClock(instant: number, timeZone: string) {
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone,
+    dateStyle: "short",
+    timeStyle: "medium",
+  })
+    .format(instant)
+    .replace(" ", "T");
+}
+
+/** The instant in the reminder's own zone, as a change has to write it: `2026-12-24T18:00:00+01:00`. */
+function zonedIso(at: string, timeZone: string): string {
+  const instant = Date.parse(at);
+  try {
+    const offset = new Intl.DateTimeFormat("en-US", { timeZone, timeZoneName: "longOffset" })
+      .formatToParts(instant)
+      .find(({ type }) => type === "timeZoneName")!.value;
+    return wallClock(instant, timeZone) + (offset.slice("GMT".length) || "+00:00");
+  } catch {
+    // One row with a zone this machine cannot read must not cost the owner the whole list.
+    return at;
+  }
+}
+
 function foregroundDefinition(reminder: ReminderDefinition) {
   const { id, revision, title, kind, dueAt, cron, timezone } = reminder;
-  return { id, revision, ...foregroundTitle(title), kind, dueAt, cron, timezone };
+  return {
+    id,
+    revision,
+    ...foregroundTitle(title),
+    kind,
+    dueAt: dueAt && zonedIso(dueAt, timezone),
+    cron,
+    timezone,
+  };
 }
 
 /** With the `u` flag a valid surrogate pair is one code point, so this matches only lone halves. */
@@ -1270,7 +1303,7 @@ export class ReminderStore {
         ({ id, title, dueAt, timezone, overdue }) => ({
           id,
           ...foregroundTitle(title),
-          dueAt,
+          dueAt: zonedIso(dueAt, timezone),
           timezone,
           overdue,
         }),
