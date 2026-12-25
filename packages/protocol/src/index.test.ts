@@ -1225,9 +1225,8 @@ describe("protocol envelopes", () => {
     expect(resume(true)).toEqual({ afterSequence: 4, visit: true });
     expect(() => resume("yes")).toThrow();
     const payload = { owner: "desktop", resumed: true, replayFrom: 4, visit: true };
-    expect(
-      parseEventEnvelope({ ...base, sequence: 1, type: "SessionReady", payload }).payload,
-    ).toEqual(payload);
+    const ready = parseEventEnvelope({ ...base, sequence: 1, type: "SessionReady", payload });
+    expect<unknown>(ready.payload).toEqual(payload);
   });
 
   test("rejects a client-assigned event sequence", () => {

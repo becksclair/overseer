@@ -5,6 +5,7 @@ import type { MemoryObserver } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { append, reset, tick } from "./main-conversation-fixture.ts";
@@ -26,6 +27,9 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const requests: string[] = [];
   const excluded = new Set<string>();
   let reply: (request: string) => Promise<unknown> = written;
+  /** What the owner heard, by a piece of the answer she told. */
+  let heard: readonly string[] = [];
+  const judged: string[] = [];
   let opening: Promise<void> | undefined;
   let lastWords: Promise<void> | undefined;
   let observer: MemoryObserver | undefined;
@@ -65,18 +69,25 @@ async function daemon(ledger = new Ledger(":memory:")) {
     episodeRefiner: {
       model: { instanceId: "brain", model: "test", options: [] },
       brain: {
-        async createEphemeral() {
-          let request = "";
+        async createEphemeral(childId: string) {
+          let asked = "";
           await opening;
+          const judges = childId.startsWith("told-");
+          const verdict = () => {
+            const [, answer = ""] = asked.split("\nAnswer: ");
+            return { missing: "", told: heard.some((part) => answer.includes(part)) };
+          };
           return {
             async events() {
               return (async function* () {
-                yield { kind: "assistant-text", text: JSON.stringify(await reply(request)) };
+                const text = JSON.stringify(judges ? verdict() : await reply(asked));
+                yield { kind: "assistant-text", text };
                 yield { kind: "completed" };
               })();
             },
             async dispatch({ text }: { text: string }) {
-              requests.push((request = text));
+              asked = text;
+              (judges ? judged : requests).push(text);
               return { kind: "accepted" };
             },
           } as unknown as OperatorContract;
@@ -128,6 +139,10 @@ async function daemon(ledger = new Ledger(":memory:")) {
     instructions,
     histories,
     requests,
+    /** The requests that asked whether she told one answer. */
+    judged,
+    /** She told the answers that hold any of these words, and no other. */
+    told: (...parts: string[]) => (heard = parts),
     spoke,
     settleTurns: () =>
       observer!.turnsSettled({ voiceSessionId: SESSION, providerSessionId: `live_${leg}` }),
@@ -172,9 +187,13 @@ const failTask = (ledger: Ledger, epoch: number, title: string) =>
   });
 
 /** A written answer that the voice was given on this leg. */
-const giveAnswer = (ledger: Ledger, epoch: number, leg: string) => {
-  const taskId = `asked-on-${leg}`;
-  const text = "The nine o'clock ferry.";
+const giveAnswer = (
+  ledger: Ledger,
+  epoch: number,
+  leg: string,
+  text = "The nine o'clock ferry.",
+) => {
+  const taskId = `asked-on-${leg}: ${text}`;
   const base = { source: "operator", ingestionPolicy: "eligible", taskId } as const;
   const eventIds = [`${taskId}:answer`, `${taskId}:end`] as const;
   ledger.appendEvent(SESSION, epoch, {
@@ -204,6 +223,7 @@ const talk = (host: Daemon) => {
   host.say("user", "Which ferry should I take to Port Ellen?");
   host.say("assistant", "The nine o'clock one leaves you the afternoon.");
 };
+const PRICE = "The crossing costs forty pounds.";
 const stop = async (host: Daemon) => {
   await host.runtime.close();
   host.ledger.close();
@@ -477,8 +497,212 @@ describe("call cards", () => {
     }
   });
 
+  test("only an answer she told moves into the card, together with the brief", async () => {
+    const ledger = new Ledger(":memory:");
+    const host = await daemon(ledger);
+    const gate = Promise.withResolvers<void>();
+    host.told("nine o'clock");
+    host.replyWith(async () => {
+      await gate.promise;
+      return written();
+    });
+    let next: Daemon | undefined;
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      const told = giveAnswer(ledger, owner.epoch, "live_1");
+      giveAnswer(ledger, owner.epoch, "live_1", PRICE);
+      const events = ledger.sessionEventSequence(SESSION);
+      await owner.call("DELETE");
+      await until(() => host.judged.length === 2);
+      gate.resolve();
+      await until(() => owner.card()?.brief.state === "ready");
+
+      // Until then the chat has both, and the one she never told stays where it was.
+      const [ready, ...before] = owner.cards().toReversed();
+      expect(before.filter((card) => card.answers)).toEqual([]);
+      expect(ready!.answers).toEqual([told]);
+      expect(ledger.sessionEventSequence(SESSION)).toBe(events);
+      // Each is judged by what was said, and the brief knows of no answer but as a job.
+      for (const [index, answer] of ["The nine o'clock ferry.", PRICE].entries()) {
+        expect(host.judged[index]).toContain(
+          "Kate: The nine o'clock one leaves you the afternoon.",
+        );
+        expect(host.judged[index]).toContain(`\nAnswer: ${answer}\n`);
+      }
+      expect(host.requests).toHaveLength(1);
+      expect(host.requests[0]).not.toContain("Answer:");
+
+      const elsewhere = await host.connect("resume");
+      expect(elsewhere.card()).toEqual(ready!);
+      await host.runtime.close();
+      next = await daemon(ledger);
+      expect((await next.connect("resume")).card()).toEqual(ready!);
+    } finally {
+      await host.runtime.close();
+      await next?.runtime.close();
+      ledger.close();
+    }
+  });
+
+  test.each(["at the hang-up", "when a failed brief is retried"])(
+    "after a camera look, what she told moves into the card and the rest stays in the chat, %s",
+    async (when) => {
+      const isRetried = when !== "at the hang-up";
+      const host = await daemon();
+      host.told("nine o'clock");
+      if (isRetried) host.replyWith(async () => Promise.reject(new Error("offline")));
+      try {
+        const owner = await host.connect();
+        await owner.call("POST");
+        host.say("user", "What does the camera show, and which ferry should I take?");
+        const [told, unsaid] = ["The nine o'clock ferry.", PRICE].map((text) => {
+          const answer = giveAnswer(host.ledger, owner.epoch, "live_1", text);
+          const [reply] = answer.eventIds;
+          const { taskId } = host.ledger
+            .replay(SESSION, 0)
+            .events.find(({ eventId }) => eventId === reply)!;
+          recordTaskSources(host.ledger.database, SESSION, taskId!, "kept-out");
+          return answer;
+        });
+        const spoken = "A marzipan submarine. And take the nine o'clock one.";
+        host.say("assistant", spoken, SESSION, "kept-out");
+        await owner.call("DELETE");
+        if (isRetried) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          expect(owner.card()!.answers).toBeUndefined();
+          host.judged.length = 0;
+          host.replyWith(written);
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => owner.card()?.brief.state === "ready");
+        expect(owner.card()!.answers).toEqual([told!]);
+
+        // Only the owner sees the verdict, so it rests on the words that her recap must not have.
+        expect(host.judged).toHaveLength(2);
+        for (const request of host.judged) expect(request).toContain(`Kate: ${spoken}`);
+        const recap = host.requests.find((request) => !request.includes("marzipan"))!;
+        expect(recap).toContain("(This reply is not shown here.)");
+        expect(recap).not.toContain(PRICE);
+
+        const elsewhere = await host.connect("resume");
+        expect(elsewhere.card()).toEqual(owner.card()!);
+        const chat = elsewhere.messages.flatMap(({ event }) => {
+          const { eventId, type, payload } = (event ?? {}) as EventEnvelope;
+          return type === "AssistantTurnFinal" && eventId === unsaid!.eventIds[0]
+            ? [payload.text]
+            : [];
+        });
+        expect(chat).toEqual([PRICE]);
+      } finally {
+        await stop(host);
+      }
+    },
+  );
+
+  test("a verdict stands when the brief is asked for again, and none hides nothing", async () => {
+    const host = await daemon();
+    host.replyWith(async () => Promise.reject(new Error("offline")));
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      const answers = [
+        giveAnswer(host.ledger, owner.epoch, "live_1"),
+        giveAnswer(host.ledger, owner.epoch, "live_1", PRICE),
+      ];
+      host.told("nine o'clock", PRICE);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+      expect(owner.card()!.answers).toBeUndefined();
+
+      const retry = async (state: SessionCall["brief"]["state"]) => {
+        const before = owner.cards().length;
+        const { callId } = owner.card()!;
+        owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        await until(
+          () => owner.cards().length >= before + 2 && owner.card()!.brief.state === state,
+        );
+      };
+      // Verdicts without a brief leave the card as it is.
+      host.replyWith(async () => ({ summary: RECAP, ownerBrief: "" }));
+      await retry("missing");
+      expect(owner.card()!.answers).toBeUndefined();
+      host.told("nine o'clock");
+      host.replyWith(written);
+      await retry("ready");
+      expect(owner.card()!.answers).toEqual([answers[0]!]);
+
+      const calls = new CallRecords(host.ledger.database);
+      const { callId } = owner.card()!;
+      const ids = calls.given(SESSION, ["live_1"]).map(({ id }) => id);
+      const all = (is: boolean) => Object.fromEntries(ids.map((id) => [id, is]));
+      for (const is of [true, false]) {
+        calls.saveBrief(SESSION, callId, BRIEF, all(is));
+        expect((await host.connect("resume")).card()).toEqual(owner.card()!);
+      }
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("an answer that must stay out of the recap is not judged and stays in the chat", async () => {
+    const host = await daemon();
+    host.told("heron", "nine o'clock");
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      giveAnswer(host.ledger, owner.epoch, "live_1", "The code word is heron.");
+      host.ledger.database.exec(
+        `UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', 'exclude')
+         WHERE event_type = 'TaskCompleted'`,
+      );
+      const told = giveAnswer(host.ledger, owner.epoch, "live_1");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(host.judged).toHaveLength(1);
+      expect([...host.requests, ...host.judged].join()).not.toContain("heron");
+      expect(owner.card()!.answers).toEqual([told]);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a call that recovers keeps what she told, and can still tell the rest", async () => {
+    const host = await daemon();
+    const desktopAttemptId = crypto.randomUUID();
+    host.told("nine o'clock");
+    try {
+      const owner = await host.connect();
+      await owner.call("POST", { desktopAttemptId });
+      talk(host);
+      const answers = [
+        giveAnswer(host.ledger, owner.epoch, "live_1"),
+        giveAnswer(host.ledger, owner.epoch, "live_1", PRICE),
+      ];
+      await owner.call("DELETE", { desktopAttemptId });
+      await until(() => owner.card()?.brief.state === "ready");
+
+      await owner.call("POST", { desktopAttemptId });
+      await until(() => owner.card()?.endedAt === null);
+      expect(owner.card()!.answers).toEqual([answers[0]!]);
+      host.say("user", "And what does it cost?");
+      host.say("assistant", "Forty pounds.");
+      host.told(PRICE);
+      await owner.call("DELETE", { desktopAttemptId });
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(owner.card()).toMatchObject({ legs: ["live_1", "live_2"], answers });
+    } finally {
+      await stop(host);
+    }
+  });
+
   test("a reconnect stays inside one call, and only a call that never returns ends", async () => {
     const host = await daemon();
+    host.told("nine o'clock");
     const desktopAttemptId = crypto.randomUUID();
     try {
       const owner = await host.connect();
@@ -742,8 +966,16 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     ]);
     expect(calls.list(SESSION, { ...now, canWrite: false })[1]!.brief.state).toBe("none");
 
-    // A deleted session keeps nothing, and a late brief does not bring it back.
+    // A brief that is written now moves none of them.
     calls.adopt(SESSION, old[1]!);
+    const ids = calls.given(SESSION, old[1]!.legs).map(({ id }) => [id, false]);
+    calls.saveBrief(SESSION, old[1]!.callId, BRIEF, Object.fromEntries(ids));
+    expect(calls.list(SESSION, now)[1]).toMatchObject({
+      answers: [second],
+      brief: { state: "ready" },
+    });
+
+    // A deleted session keeps nothing, and a late brief does not bring it back.
     purgeCallRecords(database, SESSION);
     calls.saveBrief(SESSION, old[1]!.callId, BRIEF);
     expect(database.query("SELECT * FROM call_records").all()).toEqual([]);
@@ -751,6 +983,31 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     expect(calls.list(SESSION, now).filter((card) => card.answers)).toEqual([]);
   } finally {
     await stop(host);
+  }
+});
+
+test("the card of a call from before the verdicts keeps every answer it was given", async () => {
+  const ledger = new Ledger(":memory:");
+  const host = await daemon(ledger);
+  const owner = await host.connect();
+  await owner.call("POST");
+  talk(host);
+  const answer = giveAnswer(ledger, owner.epoch, "live_1");
+  await owner.call("DELETE");
+  await until(() => owner.card()?.brief.state === "ready");
+  expect(owner.card()!.answers).toBeUndefined();
+  await host.runtime.close();
+
+  // The table as an earlier daemon left it. Every start after that finds the column there.
+  ledger.database.exec("ALTER TABLE call_records DROP COLUMN told");
+  try {
+    for (const _ of [1, 2]) {
+      const next = await daemon(ledger);
+      expect((await next.connect("resume")).card()!.answers).toEqual([answer]);
+      await next.runtime.close();
+    }
+  } finally {
+    ledger.close();
   }
 });
 
@@ -897,6 +1154,7 @@ describe("after a Reset", () => {
       const owner = await host.connect();
       await owner.call("POST");
       talk(host);
+      giveAnswer(host.ledger, owner.epoch, "live_1");
       clear(host);
       talk(host);
       clear(host);
@@ -905,6 +1163,8 @@ describe("after a Reset", () => {
       await until(() => ended(owner.card()));
       expect(host.requests).toEqual([]);
       expect(owner.card()!.brief).toEqual({ state: "ready", text: NOTE });
+      // Nobody could tell whether she told it, so the chat has it.
+      expect(owner.card()!.answers).toBeUndefined();
       const told = await nextCall(host);
       expect(told).toContain(NOTE);
       expect(told).not.toMatch(FERRY);
