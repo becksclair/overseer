@@ -42,6 +42,8 @@ export type Grading = {
   reminders?: readonly Standing[];
   /** What the questions are about only shows if she has answered this often after the first request. */
   laterAnswers?: number;
+  /** Everything she says about an attached paper is held against it, asked for or not. */
+  claims?: boolean;
 };
 
 export type Answer = { id: string; stated: string[]; evidence: string };

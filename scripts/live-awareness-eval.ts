@@ -75,6 +75,7 @@ import { callerLines, readCaller, type CallerSlip } from "./live-awareness-calle
 import { failedSends } from "./failed-send.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
+import { claimCheck, claimJudgeKey, judgeClaims } from "./paper-claims.ts";
 import {
   readAnswers,
   readingChecks,
@@ -370,6 +371,8 @@ type TypedRecord = {
   turns: {
     text: string;
     files: string[];
+    /** What the attached files say, for holding her claims against them. */
+    papers?: string[];
     askedAt: number;
     outcome: string;
     /** The reminders that should stand after it, and those that did. */
@@ -428,6 +431,32 @@ async function gradingChecks(
     readAnswers(readingKey(), grading.questions, facts, spent),
   );
   return readingChecks(grading, answers, facts);
+}
+
+/** Holds each answer against every paper she had been shown by then. */
+async function claimsAbout(
+  folder: string,
+  { turns }: TypedRecord,
+  replies: readonly (readonly { text: string }[])[],
+) {
+  const verdicts = await readOnce(join(folder, "claims.json"), async () => {
+    const key = await claimJudgeKey();
+    return Promise.all(
+      turns.map(async ({ text, askedAt }, index) => ({
+        turn: index + 1,
+        ...(await judgeClaims(key, {
+          today: dayOf(askedAt),
+          paper: turns
+            .slice(0, index + 1)
+            .flatMap(({ papers }) => papers ?? [])
+            .join("\n\n"),
+          said: text,
+          answer: replies[index]!.map((reply) => reply.text).join("\n\n"),
+        })),
+      })),
+    );
+  });
+  return claimCheck(verdicts);
 }
 
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
@@ -550,6 +579,7 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
       detail: fault ?? leaves.map(({ about, at }) => `${about} at ${at}`).join(", "),
     });
   }
+  if (record.grading.claims) checks.push(await claimsAbout(folder, record, replies));
   const unanswered = record.turns.flatMap(({ outcome }, index) =>
     outcome === "TaskCompleted" && replies[index]!.length ? [] : `${index + 1}: ${outcome}`,
   );
@@ -737,6 +767,7 @@ async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"
       sent.push({
         text: turn.text,
         files: turn.files?.map(({ name }) => name) ?? [],
+        ...(turn.files && { papers: turn.files.map(({ name, html }) => `${name}:\n${html}`) }),
         askedAt,
         outcome,
         ...(turn.leaves && {
