@@ -1161,24 +1161,24 @@ export class PortableMcpPool {
     if (options.authorize) {
       let refusal: string | undefined;
       let allowed = false;
-      // The owner may take minutes to answer, and the approved call needs this connection.
-      conn.inFlightCalls += 1;
-      this.#clearIdleTimer(conn);
       try {
-        card = await readCard(conn);
-        allowed = await options.authorize({
-          plugin: id.plugin,
-          server: id.server,
-          tool,
-          arguments: structuredClone(args.shown),
-          permissionTier: installation.permissionTier,
-          decision,
-          ...card.reviewed,
-          ...(card.details && { details: card.details }),
-          refuse: (reason) => {
-            refusal = reason;
-          },
-          ...(options.signal && { signal: options.signal }),
+        // The owner may take minutes to answer, and the approved call needs this connection.
+        allowed = await this.#use(conn, async () => {
+          card = await readCard(conn);
+          return options.authorize!({
+            plugin: id.plugin,
+            server: id.server,
+            tool,
+            arguments: structuredClone(args.shown),
+            permissionTier: installation.permissionTier,
+            decision,
+            ...card.reviewed,
+            ...(card.details && { details: card.details }),
+            refuse: (reason) => {
+              refusal = reason;
+            },
+            ...(options.signal && { signal: options.signal }),
+          });
         });
       } catch (error) {
         if (error instanceof MessageReviewError) {
@@ -1186,9 +1186,6 @@ export class PortableMcpPool {
           throw new PortableMcpError(`MCP tool "${toolName}" did not run. ${reason}`);
         }
         throw error;
-      } finally {
-        conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
-        this.#touchIdleTimer(conn);
       }
       if (options.signal?.aborted) {
         throw new PortableMcpError(`MCP tool "${toolName}" was aborted.`);
@@ -1329,32 +1326,41 @@ export class PortableMcpPool {
     }
   }
 
+  /** Keeps a connection from counting as idle until the work is done. Nothing else counts its use. */
+  async #use<T>(conn: PooledConnection, work: () => Promise<T>): Promise<T> {
+    conn.inFlightCalls += 1;
+    this.#clearIdleTimer(conn);
+    try {
+      return await work();
+    } finally {
+      conn.inFlightCalls -= 1;
+      this.#touchIdleTimer(conn);
+    }
+  }
+
   /**
    * Makes one call over a connection. Others may be using it, or have a card with the owner, so a
    * call that fails only closes it when the connection itself no longer works.
    */
-  async #call<T>(
+  #call<T>(
     conn: PooledConnection,
     send: () => Promise<T>,
     signal: AbortSignal | undefined,
   ): Promise<T> {
-    conn.inFlightCalls += 1;
-    this.#clearIdleTimer(conn);
-    try {
-      const answer = await makeCall(send, signal);
-      conn.unanswered = false;
-      return answer;
-    } catch (error) {
-      if (!isOpen(conn)) await this.#closeConnection(conn);
-      else if (!signal?.aborted) {
-        if (ranOutOfTime(error)) conn.unanswered = true;
-        else if (!leavesConnection(error)) await this.#closeConnection(conn);
+    return this.#use(conn, async () => {
+      try {
+        const answer = await makeCall(send, signal);
+        conn.unanswered = false;
+        return answer;
+      } catch (error) {
+        if (!isOpen(conn)) await this.#closeConnection(conn);
+        else if (!signal?.aborted) {
+          if (ranOutOfTime(error)) conn.unanswered = true;
+          else if (!leavesConnection(error)) await this.#closeConnection(conn);
+        }
+        throw error;
       }
-      throw error;
-    } finally {
-      conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
-      this.#touchIdleTimer(conn);
-    }
+    });
   }
 
   /** Close and evict one pooled server (or all servers belonging to a plugin). */
@@ -1748,9 +1754,6 @@ export class PortableMcpPool {
           options.secret,
         ),
       );
-    } finally {
-      conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
-      this.#touchIdleTimer(conn);
     }
   }
 

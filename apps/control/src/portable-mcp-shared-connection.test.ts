@@ -77,6 +77,7 @@ function pluginServer() {
         });
       }
       if (method === "tools/list") return reply({ tools });
+      if (method === "events/unsubscribe" && params.name === "accepted") return reply({});
       if (params.name === "refuse")
         return { jsonrpc: "2.0", id, error: { code: -32000, message: "Not now" } };
       const text = await run(id, params.name, params.arguments);
@@ -109,7 +110,7 @@ type Transport = "http" | "stdio";
 
 const declaredSignIn = { "com.openai": { auth: { type: "oauth", client: { mode: "dcr" } } } };
 
-async function connectedPlugin(transport: Transport, { signIn = false } = {}) {
+async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs = 60_000 } = {}) {
   const root = mkdtempSync(join(tmpdir(), "overseer-shared-"));
   const server = pluginServer();
   const web = {
@@ -214,6 +215,7 @@ async function connectedPlugin(transport: Transport, { signIn = false } = {}) {
     stateStore: ledger.plugins,
     stateDirectory,
     roots: [pluginsRoot],
+    idleTtlMs,
   });
 
   const call = async (
@@ -233,6 +235,12 @@ async function connectedPlugin(transport: Transport, { signIn = false } = {}) {
           names.every((name) => server.state.looked.includes(name)) || (await seen(names)),
         `the plugin to look up ${names.join(", ")}`,
       ),
+    /** Sends an event request, which the plugin takes when it is named "accepted". */
+    unsubscribe: (name: string) =>
+      pool.unsubscribeEvent(id, {
+        name,
+        delivery: { mode: "webhook", url: "https://overseer.example.test/hook" },
+      }),
     /** Starts a send, and answers once its card is up. */
     async send(signal?: AbortSignal) {
       const card = Promise.withResolvers<string>();
@@ -246,6 +254,7 @@ async function connectedPlugin(transport: Transport, { signIn = false } = {}) {
       return { shown: await card.promise, approve: () => answer.resolve(true), result };
     },
     evict: () => pool.evict(id),
+    connections: () => pool.activeConnectionCount(),
     signOut: () => disconnectPortableMcpOAuth(stateDirectory, id, url),
     async [Symbol.asyncDispose]() {
       await pool.close();
@@ -309,6 +318,39 @@ describe.each<Transport>(["http", "stdio"])("over %s", (transport) => {
     // A new process has looked nothing up. The HTTP plugin counts its connections.
     const { looked, connections } = await plugin.state();
     expect([looked.length, connections]).toEqual(transport === "http" ? [3, 2] : [0, 1]);
+  });
+
+  test("an event request that ends leaves an open card its connection", async () => {
+    await using plugin = await connectedPlugin(transport, { idleTtlMs: 1_000 });
+    using timers = stoppedClock();
+    const before = plugin.call("look_up", "before");
+    await plugin.looked("before");
+    await plugin.call("answer", "before");
+    await before;
+    const sending = await plugin.send();
+    await plugin.unsubscribe("accepted");
+    await timers.pass(1_500);
+    sending.approve();
+    await sending.result;
+    // A new process would not know the first lookup, and a new connection would be counted.
+    expect(await plugin.state()).toMatchObject({ looked: ["before"], sent: 1, connections: 1 });
+  });
+
+  test("an event request that fails leaves a running call its connection", async () => {
+    await using plugin = await connectedPlugin(transport, { idleTtlMs: 1_000 });
+    using timers = stoppedClock();
+    const other = plugin.call("look_up", "other");
+    other.catch(() => {});
+    await plugin.looked("other");
+    await expect(plugin.unsubscribe("refuse")).rejects.toThrow("Not now");
+    await timers.pass(1_500);
+    await plugin.call("answer", "other");
+    expect(await other).toBe("Found other");
+    expect(await plugin.state()).toMatchObject({ looked: ["other"], connections: 1 });
+
+    // Once nobody uses it, it still goes.
+    await timers.pass(1_000);
+    await until(() => plugin.connections() === 0, "the idle connection to close");
   });
 
   test("an answer that refuses a call leaves the others alone", async () => {
