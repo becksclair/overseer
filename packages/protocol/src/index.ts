@@ -592,6 +592,7 @@ export {
   phoneErrandAcceptedTermsSchema,
   phoneErrandAlternateVenueSchema,
   phoneErrandAttemptSchema,
+  PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
   phoneErrandBriefSnapshotSchema,
   phoneErrandMandateSchema,
   type PhoneErrandMandate,
