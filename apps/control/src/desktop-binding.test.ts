@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { OpenAiLiveGateway, type TurnIntent, type VisualQuestion } from "@overseer/provider-openai";
@@ -114,7 +115,9 @@ async function setup(
   );
 
   const events: OperatorEvent[] = [];
-  const stream = await operator.events(AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]));
+  const stream = await operator.events(
+    AbortSignal.any([stop.signal, AbortSignal.timeout(GIVE_UP_MS)]),
+  );
   const sent = await operator.dispatch(
     { kind: "prompt", commandId: "look", text: "Which windows are open?" },
     { tools: bound ?? listing },
@@ -1477,8 +1480,7 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   const speak = (delta: string) =>
     socket.onmessage?.({ data: JSON.stringify({ type: "session.input_transcript.delta", delta }) });
   speak("Open the export settings");
-  await Bun.sleep(30);
-  expect(action).toBeDefined();
+  await until(() => action, "the request");
   action!.onDesktopStep!("action");
   intent = "status";
   let elements = dialog.elements;
@@ -1518,6 +1520,7 @@ test("Live status follows the latest readback and never volunteers a dialog", as
     expect(await p.binding.desktop!.beforeSend()).toBe(true);
     const count = held ? before : spoken().length;
     if (!held) speak("Any progress?");
+    await until(() => spoken().length > count, "a status");
     await Bun.sleep(30);
     expect(spoken()).toHaveLength(count + 1);
     const status = spoken().at(-1)!.content;

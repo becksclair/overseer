@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeCodexCredentials } from "@overseer/brain-operator/testing";
 import { Ledger } from "./ledger.ts";
-import { freePort } from "@overseer/test-support";
+import { arrival, freePort, until } from "@overseer/test-support";
 
 const entrypoint = join(import.meta.dir, "main.ts");
 
@@ -72,25 +72,16 @@ async function serveDaemon(environment: Record<string, string>) {
   });
   const stderr = new Response(child.stderr).text();
   try {
-    const health = async () => {
-      for (const deadline = Date.now() + 10_000; Date.now() < deadline; await Bun.sleep(20)) {
-        const body = await fetch(`http://127.0.0.1:${port}/health`).then(
-          (response) => (response.ok ? response.json() : undefined),
-          () => undefined,
-        );
-        if (body && body.operator?.status !== "connecting") return body;
-      }
-      throw new Error("overseerd did not report its operator state");
-    };
-    const body = await health();
+    const body = await until(async () => {
+      const read = await fetch(`http://127.0.0.1:${port}/health`).then(
+        (response) => (response.ok ? response.json() : undefined),
+        () => undefined,
+      );
+      return read && read.operator?.status !== "connecting" && read;
+    }, "overseerd to report its operator state");
     child.kill("SIGTERM");
     // A daemon that ignores SIGTERM fails here, and `finally` kills it.
-    const deadline = Promise.withResolvers<undefined>();
-    const timer = setTimeout(() => deadline.resolve(undefined), 5_000);
-    const exitCode = await Promise.race([child.exited, deadline.promise]).finally(() =>
-      clearTimeout(timer),
-    );
-    if (exitCode === undefined) throw new Error("overseerd did not exit within 5 s of SIGTERM");
+    const exitCode = await arrival(child.exited, "overseerd to exit after SIGTERM");
     return { body, exitCode, stderr: await stderr };
   } finally {
     if (child.exitCode === null) child.kill("SIGKILL");
@@ -126,7 +117,7 @@ describe("overseerd startup without T3 Code", () => {
     expect(stderr).not.toContain("T3 Code");
     expect(stderr).not.toContain("    at ");
     expect(exitCode).toBe(0);
-  }, 30_000);
+  });
 
   test("serves with a malformed credential, including valid JSON of the wrong shape", async () => {
     for (const contents of ["{", "null"]) {
@@ -135,7 +126,7 @@ describe("overseerd startup without T3 Code", () => {
       expect(body.operator).toEqual({ status: "unavailable", reason: "credential-missing" });
       expect(stderr).not.toContain(credential.path);
     }
-  }, 30_000);
+  });
 
   test("serves while T3 is unreachable, with or without a configured project", async () => {
     for (const project of [{}, { OVERSEER_T3_PROJECT_ID: "project-1" }] as Record<
@@ -151,7 +142,7 @@ describe("overseerd startup without T3 Code", () => {
       expect(stderr).not.toContain("T3 Code");
       expect(exitCode).toBe(0);
     }
-  }, 30_000);
+  });
 });
 
 const operatorStatus = async (port: number) =>
@@ -308,7 +299,6 @@ describe("overseerd route validation", () => {
           await fixture.close();
         }
       },
-      15_000,
     );
   }
 
@@ -346,14 +336,17 @@ describe("overseerd route validation", () => {
       }
       expect(output).toContain("quietPrep sends conversation excerpts to Ollama Cloud");
       expect(output).toContain("quietPrep sends conversation excerpts to the brain");
-      while ((await operatorStatus(fixture.port)) === "connecting") await Bun.sleep(20);
+      await until(
+        async () => (await operatorStatus(fixture.port)) !== "connecting",
+        "the operator to connect",
+      );
       expect(await operatorStatus(fixture.port)).toBe("available");
       accepted.kill("SIGTERM");
       expect(await accepted.exited).toBe(0);
     } finally {
       await fixture.close();
     }
-  }, 15_000);
+  });
 });
 
 describe("overseerd listener ownership", () => {
@@ -369,7 +362,10 @@ describe("overseerd listener ownership", () => {
         expect(new TextDecoder().decode(first.value)).toContain(
           `overseerd listening on 127.0.0.1:${fixture.port}`,
         );
-        while ((await operatorStatus(fixture.port)) === "connecting") await Bun.sleep(20);
+        await until(
+          async () => (await operatorStatus(fixture.port)) !== "connecting",
+          "the operator to connect",
+        );
         expect(await operatorStatus(fixture.port)).toBe("available");
         expect(fixture.requests).toBe(0);
         const otherProject = join(fixture.home, "competing-project");
@@ -434,7 +430,10 @@ describe("overseerd listener ownership", () => {
       expect(new TextDecoder().decode((await reader.read()).value)).toContain(
         "overseerd listening",
       );
-      while ((await operatorStatus(fixture.port)) === "connecting") await Bun.sleep(20);
+      await until(
+        async () => (await operatorStatus(fixture.port)) !== "connecting",
+        "the operator to connect",
+      );
       expect(await (await fetch(`http://127.0.0.1:${fixture.port}/health`)).json()).toEqual({
         ok: true,
         operator: { status: "available" },

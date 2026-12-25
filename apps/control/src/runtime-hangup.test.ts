@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -14,7 +15,6 @@ import {
   Inbox,
   managerFor,
   openAiCall,
-  until,
 } from "./runtime-fixture.ts";
 
 /** A job the owner delegated by voice, with the tools it was given and the call still up. */

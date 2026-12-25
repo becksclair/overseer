@@ -3,6 +3,7 @@ import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/ope
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
@@ -17,7 +18,6 @@ import {
   cleanUpRuntimeDatabases,
   operatorFinish,
   operatorReply,
-  until,
   voiceTask,
 } from "./runtime-fixture.ts";
 import {

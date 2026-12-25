@@ -122,4 +122,4 @@ test("one eligible Brain turn reaches private capture and a new process recalls 
     server.stop(true);
     await rm(dir, { recursive: true, force: true });
   }
-}, 90_000);
+});

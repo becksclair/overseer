@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import {
   createDecisionsClassifier,
   createToolIntentJudge,
@@ -32,7 +33,7 @@ test("WhatsApp checks both call relevance and the incoming answer in one decisio
       { choice: reply, confidence: 0.98 },
     ]);
     const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
-    const result = await judge(input, AbortSignal.timeout(1000));
+    const result = await judge(input, AbortSignal.timeout(GIVE_UP_MS));
     expect(mock.bodies).toHaveLength(1);
     expect(mock.bodies).toMatchObject([{ questions: [{ name: "context" }, { name: "reply" }] }]);
     return result;
@@ -67,7 +68,7 @@ test("a clear WhatsApp answer with uncertain call context gets an independent re
       Response.json({ answers: [{ choice, confidence }] }),
     );
     const judge = createWhatsAppReplyJudge({ apiKey: "dummy-key", fetch: mock.fetcher });
-    expect(await judge(input, AbortSignal.timeout(1000))).toBe(expected);
+    expect(await judge(input, AbortSignal.timeout(GIVE_UP_MS))).toBe(expected);
     const { chat, outgoing, ownerTurns } = input;
     expect(mock.bodies[1]).toMatchObject({
       input: [
@@ -92,7 +93,7 @@ test("a clear WhatsApp answer with uncertain call context gets an independent re
     fetch: failed.fetcher,
     onError: (error) => errors.push(error),
   });
-  expect(await judge({ ...input, quoted: true }, AbortSignal.timeout(1000))).toBeFalse();
+  expect(await judge({ ...input, quoted: true }, AbortSignal.timeout(GIVE_UP_MS))).toBeFalse();
   expect(errors).toHaveLength(1);
 });
 

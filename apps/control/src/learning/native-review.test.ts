@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { command } from "../brain-driver-fixture.ts";
 import {
   health,
@@ -309,9 +310,7 @@ test.each(["reset", "deletion", "newer request", "lost owner", "newer proof", "a
       writing = reviewBrainTask(paths, explicit, () => live);
       // writeSkill prepares the target directory before waiting for this lock.
       const directory = join(workspace, ".agents", "skills", modelSkill);
-      const end = Date.now() + 1500;
-      while (!existsSync(directory) && Date.now() < end) await Bun.sleep(5);
-      expect(existsSync(directory)).toBe(true);
+      await until(() => existsSync(directory), "the skill to be prepared");
       switch (change) {
         case "reset":
           ledger.commitSessionReset({
@@ -526,10 +525,10 @@ test("triage invalid output, errors, timeouts and aborts fail open to normal rev
     triageSignal: controller.signal,
     triage: () => {
       abortedCalls++;
+      queueMicrotask(() => controller.abort());
       return new Promise(() => {});
     },
   });
-  setTimeout(() => controller.abort(), 10);
   expect(await pending).toEqual({ status: "saved" });
   expect(abortedCalls).toBe(1);
   expect(await listSkills(aborted.workspace)).toHaveLength(1);

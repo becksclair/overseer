@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { androidEnrollmentQrSchema, reminderListResponseSchema } from "@overseer/protocol";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -705,7 +705,7 @@ describe("one-shot reminders", () => {
       body: JSON.stringify({ title: "Past", dueAt: "2020-01-01T00:00:00Z" }),
     });
     expect(past.status).toBe(400);
-    const dueAt = new Date(Date.now() + 2_000).toISOString();
+    const dueAt = new Date(Date.now() + 60_000).toISOString();
     const body = JSON.stringify({
       title: "Take the bread out",
       dueAt,
@@ -740,7 +740,8 @@ describe("one-shot reminders", () => {
     ledger.close();
 
     // Stopped across the due time.
-    await Bun.sleep(Date.parse(dueAt) - Date.now() + 200);
+    setSystemTime(Date.parse(dueAt) + 200);
+    cleanups.push(() => void setSystemTime());
     ledger = new Ledger(path);
     ({ service, base } = start());
     cleanups.push(async () => {
@@ -1915,7 +1916,7 @@ describe("pausing and enabling", () => {
     // and deleting it stops it once.
     const soonBody = JSON.stringify({
       title: "Soon",
-      dueAt: new Date(Date.now() + 1500).toISOString(),
+      dueAt: new Date(Date.now() + 60_000).toISOString(),
       clientRequestId: "soon",
     });
     const soon = (await (
@@ -1927,7 +1928,8 @@ describe("pausing and enabling", () => {
     expect(await replay.json()).toMatchObject({
       reminder: { id: soon.reminder.id, pausedAt: expect.any(String) },
     });
-    await Bun.sleep(1600);
+    setSystemTime(Date.now() + 61_000);
+    cleanups.push(() => void setSystemTime());
     const late = await patch(soon.reminder.id, { revision: 2, enabled: true });
     expect(late.status).toBe(400);
     expect(await late.json()).toMatchObject({ error: { code: "invalid_request" } });

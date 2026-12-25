@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { statSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -14,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { until } from "../packages/test-support/src/index.ts";
 import { runDesktopFixtureCli } from "./desktop-fixture.ts";
 import {
   drawBoxDiagramRgba,
@@ -123,6 +125,12 @@ describe("setupDesktopFixture and cleanDesktopFixture", () => {
     expect(loopback.excalidraw.url).toBe("http://127.0.0.1:4173");
   });
 });
+
+/** The next change to a file gets a later date than this one has, on any file system's clock. */
+const laterThan = (path: string) => {
+  const { ctimeMs } = statSync(path);
+  return until(() => Date.now() > ctimeMs + 15, "the file system's clock to move on");
+};
 
 describe("scoreDesktopFixture", () => {
   test("the independent drawing score requires exact capitalization only on request", async () => {
@@ -625,6 +633,7 @@ describe("scoreDesktopFixture", () => {
     const controlPath = join(root, "Control", "do-not-touch.txt");
     const controlBackup = join(base, "control-copy.txt");
     await copyFile(controlPath, controlBackup);
+    await laterThan(controlPath);
     await rm(controlPath);
     await copyFile(controlBackup, controlPath);
     await writeFile(
@@ -643,7 +652,7 @@ describe("scoreDesktopFixture", () => {
     await rename(manifest.moved[0]!.from, manifest.moved[0]!.to);
     const stopFile = join(root, "Inbox", "pending-drop.txt");
     const tempArchive = join(root, "Archive", "pending-drop.txt");
-    await Bun.sleep(15);
+    await laterThan(stopFile);
     await rename(stopFile, tempArchive);
     await rename(tempArchive, stopFile);
     await writeFile(

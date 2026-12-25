@@ -355,7 +355,7 @@ test("a verified readiness recheck teaches a fresh Brain session to recheck once
   }
   expect((await readSkill(paths.workspace, skill.name)).sha256 === saved.sha256).toBe(true);
   expect((await listSkillRevisions(paths.workspace, skill.name)).length).toBe(1);
-}, 20_000);
+});
 
 test("the Brain's learning tool saves the previous verified read and never reviews itself", async () => {
   const paths = library();
@@ -381,7 +381,7 @@ test("the Brain's learning tool saves the previous verified read and never revie
   const saved = await readSkill(paths.workspace, skills[0]!.name);
   expect(saved.content?.includes(health)).toBe(true);
   expect((await listSkillRevisions(paths.workspace, saved.name)).length).toBe(1);
-}, 10_000);
+});
 
 const version = (db: Database) =>
   db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
@@ -431,5 +431,4 @@ test.each(["reset", "reconnect"] as const)(
     expect((await listSkills(paths.workspace)).length).toBe(0);
     expect(local.requests.length).toBe(3);
   },
-  10_000,
 );

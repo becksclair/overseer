@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { bundledPortablePluginRoots, type discoverPortablePlugins } from "./portable-plugins.ts";
 
 const schema = "https://agent-plugins.org/schemas/1.0.0/";
@@ -35,7 +36,7 @@ function fixture() {
         },
         stdout: "pipe",
         stderr: "pipe",
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(GIVE_UP_MS),
       });
       const [stdout, stderr, status] = await Promise.all([
         new Response(child.stdout).text(),
@@ -167,7 +168,7 @@ test("lists all three portable formats from the default roots without activating
   expect(stdout).not.toContain(marker);
   expect(existsSync(marker)).toBe(false);
   expect(requests).toBe(0);
-}, 15_000);
+});
 
 test("explicit roots replace defaults and resolve precedence without reading escaped files", async () => {
   using local = fixture();
@@ -209,7 +210,7 @@ test("explicit roots replace defaults and resolve precedence without reading esc
     expect.stringContaining('Ignored duplicate plugin "duplicate"'),
   ]);
   expect(stdout).not.toContain("malformed-fixture-secret");
-}, 15_000);
+});
 
 test("catalogs declared Cursor globs and Codex hook arrays while skipping invalid Agent MCP entries", async () => {
   using local = fixture();
@@ -269,7 +270,7 @@ test("catalogs declared Cursor globs and Codex hook arrays while skipping invali
     ["cursor", [], ["policies/suggest.mdc", "team/.shared/group.mdc"], []],
   ]);
   expect(catalog.diagnostics).toHaveLength(6);
-}, 15_000);
+});
 
 test("discovers OpenAI interface/auth extensions, .claude-plugin manifests, and reads contained skills and references", async () => {
   const {

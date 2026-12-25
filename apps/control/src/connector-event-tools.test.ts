@@ -4,6 +4,7 @@ import type { ConnectorEventSubscriptionSummary, PluginMcpApproval } from "@over
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { z } from "zod";
 import type { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { DeferredToolRegistry, TOOL_SEARCH_TOOL_NAME } from "./brain-tool-search.ts";
@@ -174,16 +175,10 @@ async function createServiceHarness(
     ),
   );
 
-  async function nextFrame(predicate: (frame: WsFrame) => boolean, timeoutMs = 2_000) {
-    const deadline = performance.now() + timeoutMs;
-    while (performance.now() < deadline) {
-      const index = frames.findIndex(predicate);
-      if (index >= 0) return frames.splice(index, 1)[0]!;
-      await Bun.sleep(5);
-    }
-    throw new Error(
-      `Timed out waiting for WS frame. Seen: ${frames.map((f) => f.type).join(", ")}`,
-    );
+  async function nextFrame(predicate: (frame: WsFrame) => boolean) {
+    const frame = await until(() => frames.find(predicate), "a frame");
+    frames.splice(frames.indexOf(frame), 1);
+    return frame;
   }
 
   const sessionFrame = await nextFrame((frame) => frame.type === "session");
@@ -200,14 +195,13 @@ async function createServiceHarness(
     contextEpoch: generation.contextEpoch,
   };
 
-  async function waitForApprovalCard(timeoutMs = 2_000): Promise<PluginMcpApproval> {
+  async function waitForApprovalCard(): Promise<PluginMcpApproval> {
     const frame = await nextFrame(
       (entry) =>
         entry.type === "action.approval" &&
         entry.approval !== undefined &&
         entry.approval !== null &&
         entry.approval.tool === "plugin_mcp_call",
-      timeoutMs,
     );
     return frame.approval!;
   }

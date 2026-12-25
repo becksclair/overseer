@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { until } from "../packages/test-support/src/index.ts";
 import {
   createReader,
   RehearsalLine,
@@ -65,7 +66,14 @@ async function openLine(read: Reader) {
 }
 
 const says = (say: string, hand_over = false): Reply => ({ say, hand_over });
+/** Time in which a side that has something more to say would say it. */
 const settled = () => Bun.sleep(900);
+/** A side says this, and then no more. */
+async function saysOnly(side: { said: () => string }, text: string) {
+  await until(() => side.said() === text, `"${text}"`);
+  await settled();
+  expect(side.said()).toBe(text);
+}
 
 test("she hears a scripted caller, answers, and hands the request over", async () => {
   const { line, connect } = await openLine(async (_, history) =>
@@ -75,8 +83,7 @@ test("she hears a scripted caller, answers, and hands the request over", async (
   assistant.pickUp();
   await line.callerSays("Check the build");
   await assistant.seen("session.delegation.created");
-  await settled();
-  expect(assistant.said()).toBe("On it.");
+  await saysOnly(assistant, "On it.");
   const heard = assistant.events.filter(({ type }) => type === "session.input_transcript.delta");
   expect(heard.map(({ delta }) => delta).join("")).toBe("Check the build");
 });
@@ -98,9 +105,7 @@ test("an answer is dropped when the other side spoke while it was being thought 
   await asked.promise;
   await line.callerSays("Wait");
   first.resolve();
-  await assistant.seen("session.output_transcript.delta");
-  await settled();
-  expect(assistant.said()).toBe("Fresh");
+  await saysOnly(assistant, "Fresh");
 });
 
 test("a silent note informs her without making her speak, and a commentary makes her speak", async () => {
@@ -132,10 +137,10 @@ test("both sides hear each other, and a muted caller is not heard", async () => 
   // The other side hears a laugh. It does not read its name.
   expect(heard.delta).toBe("Hi.");
   line.callerMuted = true;
-  const before = caller.said();
+  await until(() => caller.said() === "[laughs] Hi.");
   caller.send({ type: "session.commentary.append", content: "Hello." });
   await settled();
-  expect(caller.said()).toBe(before);
+  expect(caller.said()).toBe("[laughs] Hi.");
 });
 
 test("a side that cannot answer ends the rehearsal instead of leaving a silence", async () => {
@@ -168,8 +173,7 @@ test("a recited line replaces what the caller was about to say", async () => {
   await settled();
   await line.recite("Where are we eating?");
   thinking.resolve();
-  await settled();
-  expect(caller.said()).toBe("Where are we eating?");
+  await saysOnly(caller, "Where are we eating?");
 });
 
 test("a caller takes its turn when something happens on its side", async () => {
@@ -181,9 +185,7 @@ test("a caller takes its turn when something happens on its side", async () => {
   await settled();
   expect(caller.said()).toBe("");
   line.prompt("The assistant pressed the digits 2");
-  await caller.seen("session.output_transcript.delta");
-  await settled();
-  expect(caller.said()).toBe("Connecting you.");
+  await saysOnly(caller, "Connecting you.");
 });
 
 test("a reply without a message is asked for again", async () => {
@@ -208,8 +210,7 @@ test("a caller given a line while she is speaking says it once and then listens"
   assistant.pickUp();
   await assistant.seen("session.output_transcript.delta");
   await line.recite("Where to?");
-  await settled();
-  expect(caller.said()).toBe("Where to?");
+  await saysOnly(caller, "Where to?");
 });
 
 test("the page hears of what she was told before its channel opened", async () => {

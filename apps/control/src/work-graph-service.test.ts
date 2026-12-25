@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { roundTrip } from "@overseer/test-support";
 import {
   workGraphChangedControlMessageSchema,
   workGraphSnapshotSchema,
@@ -168,7 +169,7 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
       activeTask = false;
       projector.markDirty("sess-a");
       projector.flush("sess-a");
-      await Bun.sleep(40);
+      for (const { ws } of [sockA, sockB]) await roundTrip(ws);
 
       const updatesA = sockA.messages.filter(
         (m) => m.type === "WorkGraphChanged",
@@ -352,7 +353,7 @@ test("bindOperatorTools wires deferred tool_search and gates node_repl strictly 
           },
         }),
       );
-      await Bun.sleep(40);
+      await roundTrip(sock.ws);
       expect(closedSessions).toContain("sess-tools");
       expect(deferredTools.loadedTools("sess-tools", gen)).toEqual([]);
     } finally {

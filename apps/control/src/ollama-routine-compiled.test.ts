@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import {
   fixtureOllamaCredentials,
@@ -36,7 +37,7 @@ beforeAll(async () => {
   ]);
   expect(compiled.stderr.toString()).not.toContain("error:");
   expect(compiled.exitCode).toBe(0);
-}, 120_000);
+});
 afterAll(() => rm(work, { recursive: true, force: true }));
 
 let cleanups: Array<() => unknown> = [];
@@ -130,7 +131,7 @@ async function harness() {
     }
   };
   const finish = async (child: ReturnType<typeof start>) => {
-    const killer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    const killer = setTimeout(() => child.kill("SIGKILL"), GIVE_UP_MS);
     let output: [string, string, number];
     try {
       output = await Promise.all([
@@ -214,7 +215,7 @@ test("the compiled routine runner sends one capped toolless request and keeps it
   expect(await h.run("reconcile")).toEqual({ state: "completed", error: null });
   expect(h.occurrence()).toEqual({ state: "completed", settled: 1 });
   expect(h.fixture.requests).toHaveLength(1);
-}, 60_000);
+});
 
 test("the compiled routine runner sends nothing without its own key", async () => {
   const h = await harness();
@@ -222,7 +223,7 @@ test("the compiled routine runner sends nothing without its own key", async () =
   expect(result).toEqual({ state: "failed", error: "no usable brain credential" });
   expect(h.fixture.requests).toHaveLength(0);
   expect(h.read().receipt.admitted).toEqual([]);
-}, 60_000);
+});
 
 test("a compiled run killed mid-request is recovered as indeterminate and never resent", async () => {
   const h = await harness();
@@ -254,4 +255,4 @@ test("a compiled run killed mid-request is recovered as indeterminate and never 
   // Draining again claims nothing new and resends nothing.
   expect(await h.run("run")).toMatchObject({ state: "indeterminate" });
   expect(h.fixture.requests).toHaveLength(1);
-}, 60_000);
+});
