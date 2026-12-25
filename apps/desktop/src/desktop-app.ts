@@ -1599,7 +1599,8 @@ function noteInput() {
 for (const eventName of ["pointerdown", "pointermove", "wheel", "keydown"] as const)
   window.addEventListener(eventName, noteInput, { passive: true });
 const chatTimeline = mountChatTimeline(timeline, {
-  composer: taskForm,
+  // With its cards. One level above the chat's view, so that the chat hears of both in one frame.
+  composer: element(".composer"),
   searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
   githubPreview: (href) => window.overseer.githubPreview(href),
@@ -3010,10 +3011,11 @@ function queueCommand<T>(send: () => Promise<T>) {
   return operation;
 }
 
+/** A lookup cannot wait for a request that runs or for a message that is not there yet. */
+const canLookUp = () => !activeTaskId() && outbox.isEmpty();
 async function delegateLookup(lookup: string, submit: (taskId: string) => Promise<unknown>) {
   await ensureComposerControl();
-  if (activeTaskId() || outbox.waiting().length)
-    throw new Error("Wait until the current work is done, then try again.");
+  if (!canLookUp()) throw new Error("Wait until the current work is done, then try again.");
   const taskId = crypto.randomUUID();
   pendingLookupTaskId = taskId;
   updateComposerAvailability();
@@ -3560,13 +3562,11 @@ async function ensureControl(): Promise<OwningClientSession> {
  */
 async function askForControl(): Promise<OwningClientSession> {
   await lifecycleTask;
-  const isReached = await inReach(async () => {
-    await legConnection.check();
-    return true;
-  });
-  const named = callLeg?.sessionId ?? conversation.named();
-  if (!isReached || !identity || identity.sessionId !== named) throw outOfReach();
-  return identity;
+  const isCertain = await inReach(() => legConnection.check());
+  if (isCertain && identity) return identity;
+  // A call that begins ends the wait, and nobody knows its part yet.
+  if (running && !callLeg) throw new Error("A call is starting. Try again in a moment.");
+  throw outOfReach();
 }
 
 const isOver = (call: number) => !running || call !== callGeneration;
@@ -4830,7 +4830,7 @@ async function submitLookup(
   lookup: NonNullable<ReturnType<typeof lookupCommand>>,
   instruction: string,
 ) {
-  if (activeTaskId()) throw new Error(`Send ${lookup} again once she is done. It cannot wait.`);
+  if (!canLookUp()) throw new Error(`Send ${lookup} again once she is done. It cannot wait.`);
 
   const owner = await askForControl();
   if (

@@ -320,7 +320,13 @@ select {
   grid-area: timeline;
   position: relative;
   min-height: 0;
+  /* It ends above the composer, and so does a scrollbar that is always visible. */
+  margin-bottom: var(--chat-composer-height, 0px);
   overflow: hidden;
+}
+/* So the composer covers nothing of the chat. */
+.conversation > * {
+  --chat-composer-height: 0px;
 }
 .timeline {
   display: block;

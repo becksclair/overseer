@@ -109,7 +109,8 @@ export async function serveConversation(page, daemon) {
     served.daemon.add(sessionId, type, payload, { source: "system", ...extra }),
   );
   await page.exposeFunction("followLeg", (sessionId) => {
-    served.daemon.leg = { sessionId };
+    // With another voice it still names the next leg, whoever asks for something in an earlier one.
+    if (!served.daemon.hasNewSettings) served.daemon.leg = { sessionId };
   });
   /** What of this leg still waits for the owner, which the daemon says with each connection. */
   await page.exposeFunction("openPrompt", (sessionId) => {

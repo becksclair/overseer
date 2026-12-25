@@ -53,7 +53,7 @@ export async function coordinateWarmAssistantResume(options: {
   startAssistantVoice: (captureId?: string) => boolean;
   discardCapture?: (id: string) => void;
   awaitEnding: () => Promise<void>;
-  reconnectThread: () => Promise<void>;
+  reconnectThread: () => Promise<unknown>;
   visibilityTimeoutMs?: number;
 }) {
   const cancelled = () => options.signal?.aborted === true || options.isSuspended();

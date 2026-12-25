@@ -128,10 +128,12 @@ export function createLegConnection(options: {
   return {
     /**
      * Asks which leg to go on with and connects to it, trying until it works. Call it whenever a
-     * connection is allowed again, and when the daemon may choose another leg now.
+     * connection is allowed again, and when the daemon may choose another leg now. Resolves with
+     * whether something new can go out here: the daemon named this leg just now, or a call keeps it.
      */
-    async check(): Promise<void> {
-      await ask();
+    async check(): Promise<boolean> {
+      const isCertain = (await ask()) || options.held() !== undefined;
+      return isCertain && open() !== undefined;
     },
     /** Connects if there is no connection. */
     async keep(): Promise<void> {

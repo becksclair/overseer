@@ -161,7 +161,8 @@ export function installDesktop(data) {
       qa.sent.push(message);
       const command = message.command ?? message;
       if (message.type === "SessionReset") qa.resetIn = connected;
-      if (command.type === "TaskCancel") await qa.slowReceipt;
+      if (command.type === "TaskCancel" && (await qa.slowReceipt) === "lost")
+        return { sent: false, uncertain: true, reason: "Nobody answered." };
       if (command.type !== "TaskSteer") return { sent: true };
       const { taskId, payload } = command;
       const taken =
@@ -327,6 +328,19 @@ const connects = (page) => page.evaluate(() => window.qaCall.connects);
 const connectsIn = (page, count) =>
   page.waitForFunction((wanted) => window.qaCall.connects.length >= wanted, count);
 
+const isAtEnd = () => {
+  const { scrollHeight, scrollTop, clientHeight } = document.querySelector("#timeline");
+  return scrollHeight - scrollTop - clientHeight < 2;
+};
+/** The chat ends above the composer and still shows its newest message. */
+const endsAbove = () => {
+  const timeline = document.querySelector("#timeline");
+  const { bottom } = timeline.getBoundingClientRect();
+  const { top } = document.querySelector(".composer").getBoundingClientRect();
+  const below = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight;
+  return bottom <= top + 1 && bottom > top - 20 && below < 2;
+};
+
 /** The daemon names the leg for each call and message, and a break never ends a call. */
 export async function proveLegs(page, { served, theme, picture, closeSettings }) {
   const NEW = "with-new-settings";
@@ -416,6 +430,14 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   await page.locator('.attachment-chip[data-state="missing"]').getByText("plan.pdf").waitFor();
   assert.equal(await input.inputValue(), "Here is the plan");
   assert.equal(await isSent("Here is the plan"), false);
+  // However high the composer is, and while a long draft is written.
+  await page.waitForFunction(endsAbove);
+  await input.fill("Bring\nthe\nplan\nfor\nthe");
+  await input.press("End");
+  await input.pressSequentially(" pier");
+  await page.waitForFunction(endsAbove);
+  await input.fill("Here is the plan");
+  await page.waitForFunction(endsAbove);
   for (const mode of ["light", "dark"]) {
     await theme(mode);
     await page.waitForTimeout(500);
@@ -496,6 +518,31 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   daemon.add(OWN, "TaskCancelled", { reason: "Cancelled from desktop" }, { taskId: "ice" });
   await event("TaskCompleted", {}, later.taskId);
 
+  // A Stop worked, but its answer was lost. The app goes back to its part to ask, though another one
+  // is next by now. That is no way for a side question.
+  await event("TaskAccepted", { title: "Look up the fog" }, "fog");
+  await page.evaluate(() => (window.qaCall.slowReceipt = Promise.resolve("lost")));
+  name(OWN);
+  daemon.hasNewSettings = true;
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  const before = (await connects(page)).length;
+  await page.locator("#cancel-task").click();
+  await page.locator('#connection-status[data-online="false"]').waitFor({ state: "attached" });
+  await write("/btw Is it foggy there?");
+  const dialog = page.getByRole("dialog", { name: "Side question" });
+  await dialog.getByText("Thinking…").waitFor();
+  daemon.add(NEW, "TaskCancelled", { reason: "Cancelled from desktop" }, { taskId: "fog" });
+  await page.evaluate(() => {
+    window.qaCall.slowReceipt = undefined;
+    window.qaCall.refusesReads = undefined;
+  });
+  await dialog.getByRole("alert").getByText("Try again in a moment.").waitFor();
+  assert.equal((await connects(page))[before].sessionId, NEW);
+  assert.equal(await input.inputValue(), "/btw Is it foggy there?");
+  daemon.hasNewSettings = false;
+  await input.fill("");
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
+
   // What does not go through the outbox asks as well, and the lookup does so before its dialog.
   const aside = page.getByRole("dialog", { name: "Side question" });
   /** Answers the side question, which was asked in this leg. */
@@ -558,7 +605,8 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   ]);
   await page.getByRole("button", { name: "Dismiss side question" }).click();
 
-  // A side question does not wait for a message whose file takes long.
+  // A side question does not wait for a message whose file takes long. A lookup says at once that
+  // it cannot, and opens nothing.
   await attach("timetable.pdf");
   await page.evaluate(() => {
     window.qaCall.slowUpload = new Promise((resolve) => (window.qaCall.endUpload = resolve));
@@ -566,6 +614,10 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   name(OWN);
   await write("Here is the timetable");
   await page.waitForFunction(() => window.qaCall.uploads.includes("timetable.pdf"));
+  await write("/contact");
+  await chat.getByText("Send /contact again once she is done. It cannot wait.").waitFor();
+  assert.equal(await page.locator("#contact-dialog").isVisible(), false);
+  assert.equal(await input.inputValue(), "/contact");
   await write("/btw Is there a bus?");
   await answer("Is there a bus?", OWN, "Every hour.");
   assert.equal(await isSent("Here is the timetable"), false);
@@ -598,13 +650,29 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   await event("TaskCompleted", {}, lookup.taskId);
   name(OWN);
 
+  // Only Chromium can make calls here. WebKit loads no audio worklet from the `data:` address of the
+  // stand-in and may have no audio output, and the desktop app runs on Chromium only.
+  if (page.context().browser().browserType().name() === "webkit") return;
+
   // A call asks as well, also with a file that was not sent, and keeps its leg over a break.
   await attach("chart.pdf");
   name(NEW);
   const press = () => page.locator("#start-session").evaluate((button) => button.click());
+
+  // A side question that waits while the call begins goes nowhere, and then to the part of the call.
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  await write("/btw Is there snow?");
+  await aside.getByText("Thinking…").waitFor();
   await press();
+  await aside.getByText("A call is starting. Try again in a moment.").waitFor();
+  await page.evaluate(() => (window.qaCall.refusesReads = undefined));
   await page.waitForFunction(() => window.qaCall.provider);
   assert.equal(await last(), NEW);
+  assert.equal(await input.inputValue(), "/btw Is there snow?");
+  await input.press("Enter");
+  await answer("Is there snow?", NEW, "Not yet.");
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
+
   await page.locator('.attachment-chip[data-state="ready"]').getByText("chart.pdf").waitFor();
   const calls = (await connects(page)).length;
   name(OWN);
@@ -627,6 +695,41 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   const [target] = await page.evaluate(() => window.qaCall.hangUps);
   assert.deepEqual([target.sessionId, target.connectionEpoch], [NEW, calls]);
   assert(target.desktopAttemptId);
+}
+
+/**
+ * The composer shrinks when a long draft is sent, while the chat lays out its rows anew. That is not
+ * the reader going up, whichever comes first, so the chat stays at its end each time. Both come
+ * together when the newest rows fill the window about three times, as such short ones do at 760.
+ */
+export async function proveFollowing(page, { served }) {
+  const daemon = sampleConversation(MAC, PHONE);
+  for (let day = 1; day <= 80; day++) daemon.ask(OWN, `Day ${day}?`, "Nine.");
+  served.serve(daemon);
+  // Chromium tells only the page when a change of size has to wait for the next frame.
+  await page.addInitScript(() => {
+    window.lateSizes = 0;
+    window.addEventListener("error", ({ message }) => {
+      if (message.startsWith("ResizeObserver loop")) window.lateSizes++;
+    });
+  });
+  await page.reload();
+  await connectsIn(page, 1);
+  const input = page.locator("#task-form textarea");
+  for (let time = 1; time <= 20; time++) {
+    await input.fill(`Bring\nthe\nplan\nfor\npier ${time}`);
+    await input.press("Enter");
+    const found = await page.waitForFunction(
+      (end) => window.qaCall.sent.find(({ payload }) => payload?.instruction?.endsWith(end)),
+      `pier ${time}`,
+    );
+    const { taskId } = await found.jsonValue();
+    await page.evaluate((id) => window.qaCall.event("TaskCompleted", {}, { taskId: id }), taskId);
+    await page.waitForFunction(isAtEnd).catch((cause) => {
+      throw new Error(`The chat lost its end with message ${time}`, { cause });
+    });
+  }
+  assert.equal(await page.evaluate(() => window.lateSizes), 0);
 }
 
 /** What is written comes back after a restart, and goes to no other Overseer. */
@@ -677,7 +780,10 @@ export async function proveUnsent(page, { served }) {
   await isIdle(undefined);
   await page.evaluate(() => window.qaCall.attach("scan.pdf"));
   await has(1, 1);
-  for (const state of ["missing", "ready"]) await chips(state).getByRole("button").click();
+  // The other one moves when the first is gone, so a click has to wait for that.
+  await chips("missing").getByRole("button").click();
+  await has(0, 1);
+  await chips("ready").getByRole("button").click();
   await has(0, 0);
   await page.evaluate(() => {
     const { setItem } = Storage.prototype;

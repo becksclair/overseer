@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { createPickedFiles, type UploadConnection } from "./picked-files.ts";
 
 const WINDOW = 1;
@@ -12,7 +12,10 @@ beforeEach(async () => {
   path = join(folder, "chart.pdf");
   await writeFile(path, "Four pages");
 });
-afterEach(() => rm(folder, { recursive: true }));
+afterEach(async () => {
+  setSystemTime();
+  await rm(folder, { recursive: true });
+});
 
 function start() {
   const app = {
@@ -92,19 +95,40 @@ test.each([403, 503])(
   async (status) => {
     const { app, files } = start();
     const { uploadId } = files.add(WINDOW, path);
-    const states = async (tries: number) => {
+    const at = async (...seconds: number[]) => {
       const found: string[] = [];
-      while (found.length < tries) found.push((await files.upload(WINDOW, uploadId)).state);
-      return found;
+      for (const second of seconds) {
+        setSystemTime(Date.UTC(2030, 0, 1, 9) + second * 1_000);
+        found.push((await files.upload(WINDOW, uploadId)).state);
+      }
+      return found.join(" ");
     };
+    const reconnect = (connectionEpoch: number) =>
+      (app.connection = { sessionId: "monday", connectionEpoch });
     app.refusal = { reason: "Not now", status };
-    expect(await states(2)).toEqual(["ready", "ready"]);
-    app.connection = { sessionId: "monday", connectionEpoch: 2 };
-    expect(await states(3)).toEqual(["ready", "ready", "failed"]);
+    expect(await at(0, 0.5, 1.5, 3.5)).toBe("ready ready ready ready");
+
+    // As the outbox tries it. Both a few answers and some time have to pass.
+    reconnect(2);
+    expect(await at(40, 40.5, 41.5, 43.5, 47.5, 55.5)).toBe("ready ready ready ready ready ready");
+    expect(await at(71.5)).toBe("failed");
     expect(await files.upload(WINDOW, uploadId)).toMatchObject({ error: "Not now" });
 
+    // It worked meanwhile, so the next time counts from its own beginning.
     app.refusal = undefined;
-    expect((await files.upload(WINDOW, uploadId)).attachment).toBeDefined();
+    expect(await at(100)).toBe("ready");
+    app.refusal = { reason: "Not now", status };
+    expect(await at(101, 101.5, 102.5)).toBe("ready ready ready");
+    // An old failure does not use up the time of the next ones.
+    expect(await at(140, 140.5, 141.5, 143.5)).toBe("ready ready ready ready");
+
+    // Also when the outbox waits long each time, it ends.
+    reconnect(3);
+    expect(await at(200, 231, 262)).toBe("ready ready failed");
+
+    // A clock that is set back in between takes nothing off.
+    reconnect(4);
+    expect(await at(4_000, 4_015, 415, 430)).toBe("ready ready ready failed");
   },
 );
 

@@ -12,6 +12,7 @@ import {
 import {
   installDesktop,
   proveCallElsewhere,
+  proveFollowing,
   proveJobOpensInChat,
   proveLegs,
   provePatience,
@@ -267,6 +268,7 @@ try {
     proveOnDesktop(proveLegs, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
     proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveFollowing, "desktop", { width: 1194, height: 760 }),
     proveOnDesktop(provePatience, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsAnywhere, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardAlert, "desktop", { width: 1194, height: 834 }),

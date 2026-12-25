@@ -13,6 +13,9 @@ function setup() {
     isAllowed: true,
     current: undefined as string | undefined,
     connection: undefined as object | undefined,
+    held: undefined as string | undefined,
+    /** The leg of a command that has no answer yet. The app stays there, whatever is named. */
+    kept: undefined as string | undefined,
     connected: [] as string[],
     asked: 0,
     onAsked: () => {},
@@ -20,7 +23,7 @@ function setup() {
   const connection = createLegConnection({
     async next(): Promise<ConversationLeg> {
       phone.asked += 1;
-      const sessionId = phone.named;
+      const sessionId = phone.kept ?? phone.named;
       phone.onAsked();
       if (!phone.isReachable) throw new Error("offline");
       return { sessionId, provider: "openai", mode: "resume", afterSequence: 0 };
@@ -33,7 +36,7 @@ function setup() {
     current: () => phone.current,
     connection: () => phone.connection,
     named: () => phone.named,
-    held: () => undefined,
+    held: () => phone.held,
     isAllowed: () => phone.isAllowed,
   });
   return { phone, connection };
@@ -103,6 +106,36 @@ test("nothing connects during a call or in the background", async () => {
   connection.wake();
   await connecting;
   expect(phone.connected).toEqual([]);
+});
+
+test("a check says whether the leg is certain, also when a call ends the wait", async () => {
+  const { phone, connection } = setup();
+  expect(await connection.check()).toBe(true);
+
+  // The daemon names another leg meanwhile, and nobody could ask it.
+  phone.named = "two";
+  phone.isReachable = false;
+  const waiting = connection.check();
+  await Bun.sleep(10);
+  phone.isAllowed = false;
+  connection.wake();
+  expect(await waiting).toBe(false);
+
+  phone.held = "two";
+  expect(await connection.check()).toBe(true);
+});
+
+test("a check is not certain while the app stays on another leg than the one that is named", async () => {
+  const { phone, connection } = setup();
+  await connection.check();
+  phone.kept = "one";
+  phone.named = "two";
+  expect(await connection.check()).toBe(false);
+  expect(phone.connected).toEqual(["one"]);
+
+  phone.kept = undefined;
+  expect(await connection.check()).toBe(true);
+  expect(phone.connected).toEqual(["one", "two"]);
 });
 
 test("a visit waits for the message that is on its way, and new ones wait for the visit", async () => {
