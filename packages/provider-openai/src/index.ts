@@ -1604,8 +1604,15 @@ export type LiveCallStart = {
 export type MemoryObserver = {
   /** The call now holds something that may not be named, so none of her replies may be kept. */
   contextUnnamed(call: SessionIds): void;
-  /** Nothing is open any more about whether a turn belongs in the conversation. */
+  /** A turn may be about the screen. If nobody can decide that any more, it was. */
+  turnUndecided(call: SessionIds): void;
+  /**
+   * Nothing is open any more about whether a turn belongs in the conversation. If one was about the
+   * screen, `contextUnnamed` came first.
+   */
   turnsSettled(call: SessionIds): void;
+  /** The provider ended the call before its last turns were settled. */
+  lastWords(call: SessionIds, settled: Promise<void>): void;
 };
 
 export class OpenAiLiveGateway {
@@ -1645,9 +1652,26 @@ export class OpenAiLiveGateway {
     );
   }
 
-  /** What a call left open when it ended is settled by `closeCall`. */
+  /** What a call left open when it ended is settled by `settleLastWords`. */
   private noteSettled(call: ActiveCall) {
-    if (!call.closed && !this.hasUnsettledTurns(call)) this.memoryObserver?.turnsSettled(call);
+    if (!call.closed && !this.hasUnsettledTurns(call)) this.settleTurns(call);
+  }
+
+  /**
+   * A turn that nobody found to be ordinary counts as one about the screen. What she said since may
+   * draw on it, and was labelled before that was known.
+   */
+  private settleTurns(call: ActiveCall) {
+    const visual = call.provisional.find((turn) => turn.visual);
+    if (visual) {
+      call.sources.add("kept-out");
+      for (const reply of call.dialogue.slice(call.dialogue.indexOf(visual) + 1)) {
+        if (reply.role !== "assistant" || !areNamed(reply.sources ?? "unknown")) continue;
+        reply.sources = "kept-out";
+        if (reply.recorded) this.publish(call, reply, !!reply.withheld);
+      }
+    }
+    this.memoryObserver?.turnsSettled(call);
   }
 
   private judging(turn: DialogueTurn): Promise<unknown>[] {
@@ -3853,7 +3877,10 @@ export class OpenAiLiveGateway {
       sources: role === "user" ? [] : isVisualAssistant ? "kept-out" : call.sources.current,
     };
     if (role === "assistant") call.sources.carry();
-    if (provisionalVisual) call.provisional.push(finished);
+    if (provisionalVisual) {
+      call.provisional.push(finished);
+      this.memoryObserver?.turnUndecided(call);
+    }
     const exchanges =
       role === "user" || !(isVisualAssistant || isAnalysisTurn || turn.analysisForgotten)
         ? (turn.exchanges ?? [])
@@ -4907,6 +4934,7 @@ export class OpenAiLiveGateway {
     if (isReplaced()) return;
     // Nothing more can settle the words these answered.
     for (const answer of call.heldAnswers) this.recordAnswer(call, answer, true);
+    this.settleTurns(call);
     if (!call.provisional.length) return;
     const counts = { ordinary: 0, screen: 0, unsure: 0, failed: 0, unjudged: 0 };
     for (const turn of call.provisional) {
@@ -5589,8 +5617,6 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.causal.get(request.turn)?.sink({ type: "status", status: "failed" });
       this.opts.onError?.(error);
-    } finally {
-      if (request.turn.visual) call.sources.add("kept-out");
     }
   }
 
@@ -6541,7 +6567,6 @@ export class OpenAiLiveGateway {
     const isTrusted = input.trust === "owner_memory" || input.trust === "daemon";
     const sources = input.sources ?? (isTrusted ? [] : "unknown");
     if (!isTrusted) delete call.onStored;
-    if (!areNamed(sources)) call.sources.add(sources);
     // Bound each complete, independently fenced append. Queue every part for
     // this same call so a broken socket never drops the end of a finding.
     const prompts = openAiPrompts(call.locale);
@@ -9084,6 +9109,7 @@ export class OpenAiLiveGateway {
       const timer = setTimeout(() => this.takeLastWords(voiceSessionId), this.timing.lateHangUpMs);
       timer.unref?.();
       this.lastWords.set(voiceSessionId, { call, unrouted: routable, settled, timer });
+      if (settled) this.memoryObserver?.lastWords(call, settled);
     }
     call.closed = true;
     call.pendingSwap = undefined;

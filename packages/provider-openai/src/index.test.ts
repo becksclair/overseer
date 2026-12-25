@@ -333,6 +333,8 @@ describe("what memory may keep of a call", () => {
     const settled: boolean[] = [];
     r.gateway.setMemoryObserver({
       contextUnnamed() {},
+      turnUndecided() {},
+      lastWords() {},
       turnsSettled: () => settled.push(!r.gateway.hasUnsettledTurns(ids)),
     });
     r.pair();
@@ -386,6 +388,8 @@ describe("what memory may keep of a call", () => {
     r.gateway.setMemoryObserver({
       contextUnnamed: (call) => void unnamed.push(call),
       turnsSettled() {},
+      turnUndecided() {},
+      lastWords() {},
     });
     await r.start();
     const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
@@ -402,6 +406,8 @@ describe("what memory may keep of a call", () => {
       sources: [{ kind: "mail" }],
       isCurrent: () => false,
     });
+    // It never reaches the call, so it does not matter that nobody knows where it is from.
+    r.gateway.addBackground({ ...ids, brief: "Withdrawn", isCurrent: () => false });
     r.pair(300);
     await Bun.sleep(100);
     r.gateway.noteWatch({ ...ids, key: "chat", brief: "New", sources: [{ kind: "whatsapp" }] });

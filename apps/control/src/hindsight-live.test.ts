@@ -8,7 +8,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
-import { HindsightSpeech, keepRepliesOut, type OpenCall } from "./hindsight-live.ts";
+import { HindsightSpeech, keepRepliesOut, settleReplies, type OpenCall } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION, type EventDraft } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
@@ -597,6 +597,31 @@ test("what a connection may not name keeps out the replies on those that take ov
     ["user", "And the market?"],
     ["user", "Good morning"],
     ["assistant", "Morning!"],
+  ]);
+  await memory.close();
+});
+
+test("replies since a turn that nobody could judge stay out, and one verdict ends no other limit", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  const { database } = f.ledger;
+  for (const call of ["ordinary", "stopped", "seen"]) {
+    f.connect(call, call);
+    f.turn("assistant", `Before on ${call}`, { call });
+    if (call === "seen") keepRepliesOut(database, sessionId, call);
+    keepRepliesOut(database, sessionId, call, "undecided");
+    f.turn("assistant", `Since on ${call}`, { call });
+    if (call !== "stopped") settleReplies(database, sessionId, call);
+    f.connect(`${call} again`, call);
+    f.turn("assistant", `After on ${call}`, { call: `${call} again` });
+  }
+  await save(memory);
+  expect(f.saved.map(([, text]) => text)).toEqual([
+    "Before on ordinary\nSince on ordinary",
+    "After on ordinary",
+    "Before on stopped",
+    // Its label says whether a reply on this connection may be kept.
+    "Before on seen\nSince on seen",
   ]);
   await memory.close();
 });

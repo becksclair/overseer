@@ -93,7 +93,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { callLimits, keepRepliesOut, type OpenCall } from "./hindsight-live.ts";
+import { callLimits, keepRepliesOut, settleReplies, type OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
   buildDeterministicCallEpisode,
@@ -1951,7 +1951,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.onError?.(error);
       }
     },
-    turnsSettled: ({ voiceSessionId }) => options.hindsight?.spoke(voiceSessionId),
+    turnUndecided({ voiceSessionId, providerSessionId }) {
+      try {
+        keepRepliesOut(ledger.database, voiceSessionId, providerSessionId, "undecided");
+      } catch (error) {
+        options.onError?.(error);
+      }
+    },
+    turnsSettled({ voiceSessionId, providerSessionId }) {
+      try {
+        settleReplies(ledger.database, voiceSessionId, providerSessionId);
+      } catch (error) {
+        options.onError?.(error);
+      }
+      options.hindsight?.spoke(voiceSessionId);
+    },
+    lastWords({ voiceSessionId }, settled) {
+      if (!closing) awaitLastWords(voiceSessionId, settled);
+    },
   });
   const callConnectLatency = new CallConnectLatencyStore();
   /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
@@ -2551,6 +2568,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   /** Calls that ended while it was still open whether their last words belong in the conversation. */
   const lastWords = new Map<string, Set<Promise<void>>>();
+  const awaitLastWords = (sessionId: string, settled: Promise<void>) => {
+    const outstanding = lastWords.get(sessionId) ?? new Set();
+    const done = settled.finally(() => {
+      outstanding.delete(done);
+      if (outstanding.size === 0) lastWords.delete(sessionId);
+      options.hindsight?.spoke(sessionId);
+    });
+    outstanding.add(done);
+    lastWords.set(sessionId, outstanding);
+  };
   /** The call a session is on, for as long as its turns can change or more can follow. */
   const openCall = (sessionId: string): OpenCall | undefined => {
     const connection = openAiConnections.get(sessionId);
@@ -4090,20 +4117,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (wasOwnerStandardCall) recordClosedCallEpisode(sessionId, connection, endingRegister);
     };
     if (settled && !closing) {
-      const outstanding = lastWords.get(sessionId) ?? new Set();
-      const recorded = settled
-        .then(record)
-        .catch((error: unknown) => {
-          options.onError?.(error);
-          briefSettled(sessionId, connection);
-        })
-        .finally(() => {
-          outstanding.delete(recorded);
-          if (outstanding.size === 0) lastWords.delete(sessionId);
-          options.hindsight?.spoke(sessionId);
-        });
-      outstanding.add(recorded);
-      lastWords.set(sessionId, outstanding);
+      const recorded = settled.then(record).catch((error: unknown) => {
+        options.onError?.(error);
+        briefSettled(sessionId, connection);
+      });
+      awaitLastWords(sessionId, recorded);
     } else {
       record();
       options.hindsight?.spoke(sessionId);
@@ -12491,7 +12509,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       options.openAiRealtime?.setCallClosedObserver?.(undefined);
-      options.openAiRealtime?.setMemoryObserver?.(undefined);
       if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
       turnLedger?.close();
       unsubscribeAnalysisTelemetry?.();
@@ -12517,6 +12534,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       options.openAiRealtime?.closeAll();
+      // Until here a call can still see something, and what it leaves undecided stays recorded.
+      options.openAiRealtime?.setMemoryObserver?.(undefined);
       for (const [sessionId, connection] of openAiConnections)
         if (connection.state === "ready") endCallCard(sessionId, connection, false);
       ownerBriefingBuilder.invalidateCaches();

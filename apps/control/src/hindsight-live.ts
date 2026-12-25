@@ -34,7 +34,9 @@ export function migrateHindsightLive(database: Database) {
       provider_session_id TEXT NOT NULL,
       -- The last event before it did.
       after_sequence INTEGER NOT NULL,
-      keeps TEXT NOT NULL CHECK (keeps IN ('owner', 'nothing')),
+      -- The owner's words, or nothing. While it is undecided whether a turn was about the screen,
+      -- the row stands for the owner's words, and an ordinary verdict removes it.
+      keeps TEXT NOT NULL CHECK (keeps IN ('undecided', 'owner', 'nothing')),
       PRIMARY KEY (session_id, provider_session_id)
     ) STRICT;
   `);
@@ -84,19 +86,38 @@ export function keepCallsOut(database: Database, sessionId: string) {
     .run(sessionId);
 }
 
-/** The call holds something without a name, so memory keeps only the owner's words from here on. */
-export function keepRepliesOut(database: Database, sessionId: string, providerSessionId: string) {
+/**
+ * The call holds something without a name, so memory keeps only the owner's words from here on. It
+ * is `undecided` while nobody knows whether a turn was about the screen.
+ */
+export function keepRepliesOut(
+  database: Database,
+  sessionId: string,
+  providerSessionId: string,
+  keeps: "undecided" | "owner" = "owner",
+) {
   if (!tableExists(database, LIMITS)) return;
   database
     .query(`
       INSERT INTO ${LIMITS}
-      SELECT session_id, ?, last_event_sequence, 'owner' FROM sessions WHERE session_id = ?
-      ON CONFLICT DO NOTHING
+      SELECT session_id, ?, last_event_sequence, ? FROM sessions WHERE session_id = ?
+      ON CONFLICT DO UPDATE SET keeps = excluded.keeps WHERE keeps = 'undecided'
     `)
-    .run(providerSessionId, sessionId);
+    .run(providerSessionId, keeps, sessionId);
 }
 
-type CallLimit = { leg: string; after: number; keeps: "owner" | "nothing" };
+/** Every turn of the connection is decided. One that was about the screen has left its limit. */
+export function settleReplies(database: Database, sessionId: string, providerSessionId: string) {
+  if (!tableExists(database, LIMITS)) return;
+  database
+    .query(`
+      DELETE FROM ${LIMITS}
+      WHERE session_id = ? AND provider_session_id = ? AND keeps = 'undecided'
+    `)
+    .run(sessionId, providerSessionId);
+}
+
+type CallLimit = { leg: string; after: number; keeps: "undecided" | "owner" | "nothing" };
 
 /** What came up on any connection of a call. One from before logical calls has only itself. */
 export function callLimits(database: Database, sessionId: string, callId: string): CallLimit[] {
@@ -284,13 +305,16 @@ export class HindsightSpeech {
         event.ingestionPolicy === "eligible" &&
         !event.taskId &&
         !(event.type === "AssistantTurnFinal" && event.payload.displayed) &&
-        // Replies on the connection where it came up have a label of their own that says so.
+        // Replies on the connection where it came up have a label of their own that says so, unless
+        // the daemon stopped before it was decided.
         !limits
           .get(leg)!
           .some(
             (limit) =>
               limit.keeps === "nothing" ||
-              (!isUser && limit.leg !== leg && limit.after < row.sequence),
+              (!isUser &&
+                (limit.leg !== leg || limit.keeps === "undecided") &&
+                limit.after < row.sequence),
           );
       yield { sequence: row.sequence, leg, kept: mayKeep && isMemorable(turn) ? turn : undefined };
     }
