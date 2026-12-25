@@ -155,6 +155,7 @@ import {
 } from "@overseer/provider-openai";
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
+import { readAnswer } from "./conversation-answer.ts";
 import { openPrompt, type OpenPrompt } from "./open-prompt.ts";
 import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
@@ -1543,21 +1544,11 @@ const chatTimeline = mountChatTimeline(timeline, {
   },
 });
 
-/** The daemon's answer to a read, or why there is none. */
-async function readConversation<T>(
-  read: ReturnType<typeof window.overseer.conversation.updates>,
-  schema: { parse(input: unknown): T },
-) {
-  const result = await read;
-  if (!result.available) throw new Error(result.reason);
-  return schema.parse(result.body);
-}
 const conversation = createConversation({
   timeline: chatTimeline,
-  page: (request) =>
-    readConversation(window.overseer.conversation.page(request), conversationPageSchema),
+  page: (request) => readAnswer(window.overseer.conversation.page(request), conversationPageSchema),
   async updates(after) {
-    const updates = await readConversation(
+    const updates = await readAnswer(
       window.overseer.conversation.updates(after),
       conversationUpdatesSchema,
     );
