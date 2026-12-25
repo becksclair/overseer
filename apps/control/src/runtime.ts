@@ -2718,6 +2718,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const markPhoneCall = (sessionId: string) => {
     phoneCallSessions.add(sessionId);
     ledger.conversation.leave(sessionId);
+    service.leftConversation(sessionId);
   };
   const activePhoneCalls = new Map<string, ActivePhoneCallRuntimeRecord>();
   const isPhoneCallSessionId = (sessionId: string): boolean => {
@@ -4238,14 +4239,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         type: "TaskProgress",
         payload: {
           message: heldByApproval()
-            ? "Waiting for its turn. Earlier work needs your approval on your phone or tablet."
+            ? "Waiting for its turn. Earlier work needs your approval."
             : "Waiting for its turn",
         },
       },
     ];
   };
 
-  /** The task that holds the operator while its card waits for the owner's phone or tablet. */
+  /** The task that holds the operator while its card waits for the owner. */
   const heldByApproval = () => {
     const holder = slot.task;
     if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
@@ -5222,6 +5223,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed,
         ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active"),
       );
+      // The operator can ask before its receipt arrives, and no other device shows that until now.
+      service.cardsMoved(claimed.sessionId);
       return;
     }
     if (result.kind === "indeterminate") {
@@ -5354,10 +5357,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
     }
+    // What was answered no longer waits on any device, unless the operator refuses the answer.
+    service.cardsMoved(claimed.sessionId);
     const outcome = await controlTask(claimed, task);
-    // An answered question no longer waits on the phone.
     if (outcome === "accepted") jobAlerts.changed(claimed.sessionId, claimed.taskId);
     return outcome;
+  };
+
+  /** The operator refused the owner's answer, so its request waits again, also where it had gone. */
+  const reopenRequest = (task: ActiveTask, { commandId, requestId }: DurableOperatorAction) => {
+    const waiting = ledger.projectedTaskRequest(task.sessionId, task.taskId);
+    if (!requestId || waiting?.requestId !== requestId) return;
+    const { type, payload, ingestionPolicy } = waiting.event;
+    append(task, {
+      eventId: `asked-again:${commandId}`,
+      source: "operator",
+      ingestionPolicy,
+      type,
+      payload,
+    } as EventDraft);
   };
 
   /** Sends a claimed control action for the task holding the operator, and records its answer. */
@@ -5473,6 +5491,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         type: "TaskProgress",
         payload: { message: safeFailure(result) },
       });
+      reopenRequest(task, claimed);
       const deferredFailure = failuresDuringAbort.get(task.taskId);
       failuresDuringAbort.delete(task.taskId);
       if (deferredFailure)
@@ -6117,7 +6136,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!slot.free) {
         answer(
           heldByApproval()
-            ? "Earlier work is waiting for your approval on your phone or tablet. I haven't started a new desktop action."
+            ? "Earlier work is waiting for your approval. I haven't started a new desktop action."
             : "The previous task is still settling. I haven't started a new desktop action.",
         );
         run.finish();
@@ -9728,6 +9747,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // A Cancel may have settled it while the receipts were read.
       if (!isActive(task)) return;
       Object.assign(task, ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"));
+      service.cardsMoved(task.sessionId);
     }
     // As the send-back's own progress event would have recorded, had it been written. Its reply
     // is kept: a Cancel can withhold that event, and the retry's answer may already be saved.
@@ -9981,6 +10001,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
   jobAlerts.start();
   service.resumeCardAlerts();
+  // A question outlives a restart, also on the devices that did not ask it.
+  if (slot.task) service.cardsMoved(slot.task.sessionId);
 
   /** Commit and dispatch a control command the user gave by voice for the active task. */
   const commitVoiceControl = async (
@@ -11817,19 +11839,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         recordTold(task, ledger.operatorGeneration(call.voiceSessionId)?.driver, [
           askedSources(ledger.database, call.voiceSessionId, call.providerSessionId),
         ]);
-        const answered = await commitVoiceControl(call, connection.connectionEpoch, task, {
-          type: "QuestionRespond",
-          payload: {
-            questionId: waiting.requestId,
-            answers,
-          },
-        });
+        const isOpen = () => {
+          const open = ledger.pendingTaskRequest(task.sessionId, task.taskId);
+          return open?.requestId === waiting.requestId;
+        };
+        // Meanwhile it can have been answered on a screen.
+        const answered = isOpen()
+          ? await commitVoiceControl(call, connection.connectionEpoch, task, {
+              type: "QuestionRespond",
+              payload: {
+                questionId: waiting.requestId,
+                answers,
+              },
+            })
+          : "rejected";
         // Refused outright: the question may still be open, so it is asked again and her next
         // answer is claimed again. Only once, since T3 also refuses a question already answered
         // in T3 Code, and never over a newer question the operator asked meanwhile.
         const refused = answered === "rejected" && isActive(task);
         const askAgain =
-          refused && task.question === undefined && task.refusedQuestionId !== waiting.requestId;
+          refused &&
+          isOpen() &&
+          task.question === undefined &&
+          task.refusedQuestionId !== waiting.requestId;
         if (askAgain) {
           task.question = waiting;
           task.refusedQuestionId = waiting.requestId;

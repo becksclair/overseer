@@ -5,7 +5,7 @@ import { sharedWaiterRegistry, waitForChange, type WaiterRegistry } from "./appr
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 import type { WatchRule, WatchRulesBroker } from "./watch-rules.ts";
 
-const APPROVAL_LIFETIME_MS = 2 * 60 * 1_000;
+export const APPROVAL_LIFETIME_MS = 2 * 60 * 1_000;
 /** A card that every device of the owner can answer also waits for them to come back to one. */
 export const RETURN_APPROVAL_LIFETIME_MS = 60 * 60 * 1_000;
 

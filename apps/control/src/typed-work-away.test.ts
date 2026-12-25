@@ -236,7 +236,7 @@ test("what is asked elsewhere meanwhile learns that the phone's approval holds i
     .replay("desk", 0)
     .events.find(({ type, taskId }) => type === "TaskProgress" && taskId === "task-typed");
   expect(notice?.payload).toEqual({
-    message: "Waiting for its turn. Earlier work needs your approval on your phone or tablet.",
+    message: "Waiting for its turn. Earlier work needs your approval.",
   });
 
   const back = await away.open();

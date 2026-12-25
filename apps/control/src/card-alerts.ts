@@ -142,7 +142,12 @@ export class CardAlerts {
   revoked(deviceId: string): void {
     this.#used.delete(deviceId);
     this.#asked.delete(deviceId);
-    for (const alert of this.#alerts.values()) if (alert.on.delete(deviceId)) this.#arm(alert);
+    for (const alert of this.#alerts.values()) {
+      if (!alert.on.delete(deviceId)) continue;
+      clearTimeout(alert.timer);
+      delete alert.timer;
+      this.#arm(alert);
+    }
   }
 
   /** A device asks for its alerts. */
@@ -238,7 +243,12 @@ export class CardAlerts {
   #inUse(): Recipient[] {
     const now = Date.now();
     const { ledger, callsUp } = this.options;
-    const used = new Map([...this.#used].filter(([, at]) => now - at < IN_USE_MS));
+    const used = new Map(
+      [...this.#used].filter(
+        ([recipient, at]) =>
+          now - at < IN_USE_MS && (!isDesktop(recipient) || this.#runs(recipient)),
+      ),
+    );
     for (const sessionId of callsUp())
       for (const recipient of this.#recipients(ledger.sessionDeviceId(sessionId) ?? undefined))
         used.set(recipient, now);
@@ -248,13 +258,15 @@ export class CardAlerts {
   /** The device itself, or the desktop app that asked for its alerts last if it still runs. */
   #recipients(deviceId: string | undefined): Recipient[] {
     if (deviceId !== undefined) return [deviceId];
-    const now = Date.now();
     return [...this.#asked]
-      .filter(([recipient, { at }]) => isDesktop(recipient) && now - at < RUNS_MS)
+      .filter(([recipient]) => isDesktop(recipient) && this.#runs(recipient))
       .toSorted(([, a], [, b]) => b.at - a.at)
       .map(([recipient]) => recipient)
       .slice(0, 1);
   }
+
+  #runs = (recipient: Recipient) =>
+    Date.now() - (this.#asked.get(recipient)?.at ?? -Infinity) < RUNS_MS;
 
   /** A tap has to lead to the card, so an older app gets only those of its own leg. */
   #mayAlert(recipient: Recipient, card: ConversationCard): boolean {

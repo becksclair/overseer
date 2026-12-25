@@ -1868,11 +1868,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
     !deviceId && readableConversation(ledger.database, sessionId)
       ? { holder: "desktop" as const }
       : undefined;
-  /** The same scope, as its session is held now. */
+  /** The same scope, as its session is held now. One from before its request was saved lacks that. */
   function heldScope(scope: DaemonToolScope): DaemonToolScope {
     const session = ledger.actionSession(scope.sessionId);
     const { holder: _before, ...rest } = scope;
-    return { ...rest, ...(session && desktopHolder(session)) };
+    const requestEpoch = scope.requestEpoch ?? keptRequestEpoch(scope.sessionId, scope.dispatchId);
+    return {
+      ...rest,
+      ...(requestEpoch !== undefined && { requestEpoch }),
+      ...(session && desktopHolder(session)),
+    };
   }
   function daemonToolContext(
     sessionId: string,
@@ -8369,13 +8374,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     daemonToolScopeForDispatch,
     keptRequestEpoch,
-    /** The card of this typed request that waits for its owner, whether or not they are there. */
+    cardsMoved,
+    /** This session became a phone call, so what waits on its cards ends. */
+    leftConversation(sessionId: string) {
+      notifyDecisionWaiters();
+      cardsChanged(sessionId);
+    },
     /** Now a card can alert them, or a question that she could have asked on the call. */
     callEnded: (sessionId: string) => cardAlerts.changed(sessionId),
     cardsSeen: (sessionId: string, throughSequence: number) =>
       cardAlerts.seen(sessionId, throughSequence),
     /** Follows the alerts that an earlier run of the daemon left. */
     resumeCardAlerts: () => cardAlerts.start(),
+    /** The card of this request that waits for its owner, whether or not they are there. */
     waitingApproval(sessionId: string, taskId: string, dispatchId: string) {
       if (keptRequestEpoch(sessionId, dispatchId) === undefined) return;
       return openCards(sessionId).find(

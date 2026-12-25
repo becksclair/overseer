@@ -110,19 +110,22 @@ export class OwnerCards {
 
   /** Carries out an answer, which the others then see with the name of this device. */
   async answer<T>(from: Pick<CardListener, "sessionId">, command: CommandEnvelope, run: () => T) {
+    const { commandId, sessionId } = command;
     const cardId = answeredCard(command)!;
-    const isFirst = !this.#answeredFrom.has(cardId);
-    if (isFirst) this.#answeredFrom.set(cardId, from.sessionId);
-    this.#underWay.add(command.commandId);
+    const changed = () => {
+      // Another device was faster, or this only edited the draft.
+      if (this.#receipt(sessionId, cardId)?.commandId === commandId)
+        this.#answeredFrom.set(cardId, from.sessionId);
+      this.options.onChange(sessionId);
+    };
+    this.#underWay.add(commandId);
     try {
       const result = run();
-      this.options.onChange(command.sessionId);
+      changed();
       return await result;
     } finally {
-      this.#underWay.delete(command.commandId);
-      // It was refused, or it only edited the draft.
-      if (isFirst && !this.#receipt(command.sessionId, cardId)) this.#answeredFrom.delete(cardId);
-      this.options.onChange(command.sessionId);
+      this.#underWay.delete(commandId);
+      changed();
     }
   }
 
@@ -196,7 +199,10 @@ export class OwnerCards {
     return this.options.conversation.devices([sessionId])[0];
   }
 
-  /** The first answer to a card. The ledger keeps it, so this also holds after a restart. */
+  /**
+   * The first answer to a card, which the ledger keeps, so this also holds after a restart. One that
+   * the operator refused is none: its question or approval waits again.
+   */
   #receipt(sessionId: string, cardId: string): Receipt | null {
     return this.options.ledger.database
       .query<Receipt, [string, string]>(`
@@ -207,6 +213,9 @@ export class OwnerCards {
           AND command_type IN ('ApprovalRespond', 'DraftRespond', 'QuestionRespond')
           AND ?2 IN (envelope_json ->> '$.payload.approvalId', envelope_json ->> '$.payload.draftId',
             envelope_json ->> '$.payload.questionId')
+          AND NOT EXISTS (
+            SELECT 1 FROM operator_actions action
+            WHERE action.command_id = command_receipts.command_id AND action.state = 'failed')
         ORDER BY received_at LIMIT 1
       `)
       .get(sessionId, cardId);

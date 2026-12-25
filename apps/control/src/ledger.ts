@@ -4668,6 +4668,15 @@ export class Ledger {
           : [];
 
       const decided = decide(command);
+      // Two devices can answer the same request. The operator gets the first answer it takes.
+      const request =
+        command.type === "ApprovalRespond"
+          ? command.payload.approvalId
+          : command.type === "QuestionRespond"
+            ? command.payload.questionId
+            : undefined;
+      if (request && this.answerTo(command.sessionId, command.taskId!, request))
+        throw new Error("This request was already answered");
       // A Cancel also calls off what the request still waits to tell a coding job.
       const dropped =
         command.type === "TaskCancel"
@@ -4789,11 +4798,7 @@ export class Ledger {
             command.sessionId,
             command.taskId!,
             kind,
-            command.type === "ApprovalRespond"
-              ? command.payload.approvalId
-              : command.type === "QuestionRespond"
-                ? command.payload.questionId
-                : null,
+            request ?? null,
             command.type === "QuestionRespond" ? JSON.stringify(command.payload.answers) : null,
             completedAt,
             completedAt,
@@ -8741,14 +8746,17 @@ export class Ledger {
   projectedTaskRequest(sessionId: string, taskId: string) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
     if (!request) return null;
-    const action = this.database
+    return this.answerTo(sessionId, taskId, request.requestId) ? null : request;
+  }
+
+  /** The answer to a request of the operator. One that it refused is none. */
+  private answerTo(sessionId: string, taskId: string, requestId: string) {
+    return this.database
       .query<{ command_id: string }, [string, string, string]>(`
         SELECT command_id FROM operator_actions
         WHERE session_id = ? AND task_id = ? AND request_id = ? AND state != 'failed' LIMIT 1
       `)
-      .get(sessionId, taskId, request.requestId);
-    if (action) return null;
-    return request;
+      .get(sessionId, taskId, requestId);
   }
 
   private session(sessionId: string): SessionRow {
