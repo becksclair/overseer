@@ -17,6 +17,7 @@ import {
   settleSource,
   tableExists,
 } from "./main-conversation.ts";
+import { forgetInObjectives } from "./objective-store.ts";
 import { recordedSources, recordSources } from "./source-labels.ts";
 
 type Recap = { summary: string; openLoops: string[]; topics: string[] };
@@ -207,6 +208,7 @@ export function settleIngestion(
 ): void {
   if (eventId) settleSource(database, sessionId, eventId);
   if (taskId) settleSource(database, sessionId, taskId);
+  forgetInObjectives(database, sessionId);
 
   const isArchived = database
     .query(`

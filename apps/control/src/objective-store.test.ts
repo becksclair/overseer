@@ -1,0 +1,710 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type {
+  Objective,
+  ObjectiveCreate,
+  ObjectiveResult,
+  ObjectiveUpdate,
+  SourceLabel,
+} from "@overseer/protocol";
+import { searchPointersArgsSchema } from "./context-pointer-peek.ts";
+import { renderLivePointerIndex } from "./context-pointers.ts";
+import { readConversationHistory } from "./conversation-history.ts";
+import { Ledger } from "./ledger.ts";
+import {
+  append,
+  beginDeletion,
+  exchange,
+  excludeTask,
+  pointerTools,
+  reset,
+  startSession,
+} from "./main-conversation-fixture.ts";
+import type { ObjectiveAuthor } from "./objective-changes.ts";
+import { ObjectiveStore } from "./objective-store.ts";
+
+const NOW = "2026-03-02T09:00:00.000Z";
+const at = (time: string) => new Date(time).toISOString();
+const mail: SourceLabel = { kind: "mail", ref: "mail-7", name: "Lamp shop" };
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+function open() {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-objectives-"));
+  const path = join(directory, "ledger.sqlite");
+  let ledger = new Ledger(path);
+  cleanups.push(() => {
+    ledger.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  startSession(ledger, "today");
+  const now = { value: NOW };
+  const storeOf = () => new ObjectiveStore(ledger.database, { now: () => new Date(now.value) });
+  let store = storeOf();
+
+  /** Kate, who answers a request of the owner. */
+  const asked = (text: string, sources: SourceLabel[] = [], sessionId = "today") => {
+    const turn = { sessionId, id: exchange(ledger, sessionId, text, "I will.") };
+    return { by: "kate" as const, turn, sources };
+  };
+  const create = (author: ObjectiveAuthor, input: Partial<ObjectiveCreate> = {}) =>
+    done(
+      store.create(
+        {
+          title: "Return the lamp",
+          goal: "The refund for the lamp has arrived",
+          next: { kind: "wake", at: "2026-03-05T09:00:00Z" },
+          seenOpen: store.list({ isOpen: true }).map(({ id }) => id),
+          ...input,
+        },
+        author,
+      ),
+    );
+  return {
+    now,
+    asked,
+    create,
+    get ledger() {
+      return ledger;
+    },
+    get store() {
+      return store;
+    },
+    update: (objective: Objective, changes: Omit<ObjectiveUpdate, "expectedRevision">, by = kate) =>
+      done(store.update(objective.id, { expectedRevision: objective.revision, ...changes }, by)),
+    restart() {
+      ledger.close();
+      ledger = new Ledger(path);
+      store = storeOf();
+    },
+    pointer: ({ id }: Objective) => ledger.contextPointers.getByRef(id, "objective", id)!,
+  };
+}
+
+const kate: ObjectiveAuthor = { by: "kate" };
+const owner: ObjectiveAuthor = { by: "user" };
+
+function done<T>(result: ObjectiveResult<T>) {
+  if (!result.ok) throw new Error(JSON.stringify(result));
+  return result.objective;
+}
+const refused = (result: ObjectiveResult) => (result.ok ? "accepted" : result.reason);
+
+describe("changes", () => {
+  test("an objective with its limits, steps, evidence and origin is there after a restart", () => {
+    const world = open();
+    const author = world.asked("Follow the return of my lamp until the money is back.", [mail]);
+    const { id } = world.create(author, {
+      until: "2026-04-01T00:00:00Z",
+      limits: [
+        {
+          op: "add",
+          id: "cost",
+          text: "Up to €10 for postage",
+          spend: { max: 10, currency: "EUR" },
+        },
+      ],
+      evidence: [{ id: "label", text: "The shop sent a label", sources: [mail], at: NOW }],
+      steps: [
+        { op: "add", id: "send", text: "Send the parcel", evidence: ["label"] },
+        { op: "add", id: "refund", text: "Check for the refund", dependsOn: ["send"] },
+      ],
+      latest: { text: "The label is here", evidence: ["label"] },
+    });
+    const before = world.store.read(id)!;
+
+    world.restart();
+    const objective = world.store.read(id)!;
+    expect(objective).toEqual(before);
+    expect(objective).toMatchObject({
+      revision: 1,
+      state: "active",
+      nextWakeAt: at("2026-03-05T09:00:00Z"),
+      limits: [{ id: "cost", spend: { max: 10, currency: "EUR" } }],
+      steps: [{ id: "send", evidence: ["label"] }, { dependsOn: ["send"] }],
+      evidence: [{ id: "label", sources: [mail], at: NOW, from: [author.turn] }],
+      origin: author.turn,
+      sources: [mail],
+    });
+    expect(world.store.origin(objective)).toEqual({
+      text: "Follow the return of my lamp until the money is back.",
+      at: expect.any(String),
+      isSpoken: false,
+    });
+    expect(world.store.list()).toMatchObject([
+      { id, latest: "The label is here", progress: { done: 0, total: 2 } },
+    ]);
+  });
+
+  test("it can start from a spoken turn, but not from Kate's own words", () => {
+    const world = open();
+    const { ledger, store } = world;
+    append(ledger, "today", {
+      type: "UserTurnFinal",
+      eventId: "voice:call-1:item-1",
+      payload: { turnId: "item-1", text: "Keep an eye on the parcel." },
+    } as Parameters<typeof append>[2]);
+    append(ledger, "today", {
+      type: "AssistantTurnFinal",
+      eventId: "reply-1",
+      payload: { turnId: "item-2", text: "I will." },
+    } as Parameters<typeof append>[2]);
+    const spoken = world.create({
+      by: "kate",
+      turn: { sessionId: "today", id: "voice:call-1:item-1" },
+    });
+    expect(store.origin(spoken)?.text).toBe("Keep an eye on the parcel.");
+
+    const input: ObjectiveCreate = {
+      title: "Parcel",
+      goal: "It is here",
+      next: { kind: "wake" },
+      seenOpen: [spoken.id],
+    };
+    for (const author of [kate, { ...kate, turn: { sessionId: "today", id: "reply-1" } }])
+      expect(refused(store.create(input, author))).toBe("needs_owner");
+    expect(store.list()).toHaveLength(1);
+  });
+
+  test("a change from an old state is refused, so that Kate and the owner do not overwrite each other", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    world.update(first, { title: "Return the red lamp" }, owner);
+
+    const { id, revision: expectedRevision } = first;
+    const late = world.store.update(id, { expectedRevision, title: "Lamp" }, kate);
+    expect(late).toMatchObject({
+      ok: false,
+      reason: "conflict",
+      current: { title: "Return the red lamp", updatedBy: "user", revision: 2 },
+    });
+    const { store } = world;
+    const result = { text: "Over" };
+    for (const other of [
+      store.pause(id, { expectedRevision }, kate),
+      store.end(id, { expectedRevision, state: "done", result }, kate),
+    ])
+      expect(refused(other)).toBe("conflict");
+    expect(store.read(id)).toMatchObject({ title: "Return the red lamp", revision: 2 });
+  });
+
+  test("a new objective needs a look at the open ones first", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const again = world.asked("Did the lamp money come?");
+    const input: ObjectiveCreate = {
+      title: "Lamp refund",
+      goal: "The refund has arrived",
+      next: { kind: "wake" },
+      seenOpen: [],
+    };
+    expect(world.store.create(input, again)).toMatchObject({
+      ok: false,
+      reason: "unseen",
+      open: [{ id: first.id, title: "Return the lamp" }],
+    });
+    expect(refused(world.store.create({ ...input, seenOpen: [first.id] }, again))).toBe("accepted");
+  });
+
+  test("only the owner sets or lifts a limit", () => {
+    const world = open();
+    const first = world.create(world.asked("Find a gift for under €50"), {
+      limits: [{ op: "add", id: "price", text: "Under €50" }],
+    });
+    const { id, revision: expectedRevision } = first;
+    const lift = { expectedRevision, limits: [{ op: "remove" as const, id: "price" }] };
+    expect(refused(world.store.update(id, lift, kate))).toBe("needs_owner");
+    expect(world.store.read(id)!.limits).toHaveLength(1);
+
+    const next = world.update(
+      first,
+      {
+        limits: [
+          { op: "remove", id: "price" },
+          { op: "add", id: "price", text: "Under €60", spend: { max: 60, currency: "EUR" } },
+          { op: "add", text: "Nothing with wool" },
+        ],
+      },
+      world.asked("€60 is fine too, but nothing with wool"),
+    );
+    expect(next.limits.map(({ text }) => text)).toEqual(["Under €60", "Nothing with wool"]);
+  });
+
+  test("steps cannot depend on each other in a circle, or cite evidence that is not there", () => {
+    const world = open();
+    const first = world.create(world.asked("Plan the trip"), {
+      steps: [
+        { op: "add", id: "a", text: "Book the train" },
+        { op: "add", id: "b", text: "Book the hotel", dependsOn: ["a"] },
+      ],
+    });
+    const { id, revision: expectedRevision } = first;
+    for (const steps of [
+      [{ op: "update" as const, id: "a", dependsOn: ["b"] }],
+      [{ op: "update" as const, id: "a", evidence: ["nothing"] }],
+      [{ op: "update" as const, id: "missing", status: "done" as const }],
+      [{ op: "remove" as const, id: "a" }],
+    ])
+      expect(refused(world.store.update(id, { expectedRevision, steps }, kate))).toBe("invalid");
+    expect(world.store.read(id)).toEqual(first);
+  });
+
+  test("a step whose results went out stays, so that a correction still finds them", () => {
+    const world = open();
+    const first = world.create(world.asked("Find the way"), {
+      steps: [{ op: "add", id: "route", text: "Send the route" }],
+    });
+    const sent = world.update(first, {
+      steps: [{ op: "output", id: "route", kind: "route", text: "Tram 4", ref: "message-9" }],
+    });
+    const { id, revision: expectedRevision } = sent;
+    const steps = [{ op: "remove" as const, id: "route" }];
+    expect(refused(world.store.update(id, { expectedRevision, steps }, kate))).toBe("invalid");
+  });
+});
+
+describe("what keeps it going", () => {
+  test("an open objective has a next wake or says what it waits for", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const waiting = world.update(first, {
+      next: { kind: "waiting", for: "person", text: "The shop answers the mail" },
+    });
+    expect(waiting).toMatchObject({ state: "waiting", waitingFor: { kind: "person" } });
+    expect(waiting.nextWakeAt).toBeUndefined();
+
+    const { database } = world.ledger;
+    const set = (sql: string) => () => database.run(`UPDATE objectives SET ${sql}`);
+    expect(set("state = 'active'")).toThrow("CHECK");
+    expect(set("body = json_remove(body, '$.waitingFor')")).toThrow("CHECK");
+
+    const active = world.update(waiting, { next: { kind: "wake" } });
+    expect(active).toMatchObject({ state: "active", nextWakeAt: NOW });
+    expect(active.waitingFor).toBeUndefined();
+    const { id, revision: expectedRevision } = active;
+    const past = { kind: "wake" as const, at: "2026-03-01T09:00:00Z" };
+    expect(refused(world.store.update(id, { expectedRevision, next: past }, kate))).toBe("invalid");
+  });
+
+  test("it is looked at when its date has come, whatever it waits for", () => {
+    const world = open();
+    const until = at("2026-03-10T00:00:00Z");
+    const first = world.create(world.asked("Follow the return until the 10th"), {
+      until,
+      next: { kind: "waiting", for: "event", text: "The refund arrives" },
+    });
+    expect(first.nextWakeAt).toBe(until);
+    const later = world.update(first, { next: { kind: "wake", at: "2026-03-20T00:00:00Z" } });
+    expect(later.nextWakeAt).toBe(until);
+
+    world.now.value = until;
+    const over = world.update(later, { next: { kind: "wake", at: "2026-03-20T00:00:00Z" } });
+    expect(over.nextWakeAt).toBe(at("2026-03-20T00:00:00Z"));
+  });
+
+  test("a paused one is not woken, and goes on only when the owner says so", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"), { until: "2026-03-10T00:00:00Z" });
+    const paused = done(world.store.pause(first.id, { expectedRevision: 1 }, owner));
+    expect(paused).toMatchObject({
+      state: "waiting",
+      isPaused: true,
+      waitingFor: { kind: "owner" },
+    });
+    expect(paused.nextWakeAt).toBeUndefined();
+
+    const next = { kind: "wake" as const };
+    expect(refused(world.store.update(first.id, { expectedRevision: 2, next }, kate))).toBe(
+      "needs_owner",
+    );
+    const on = world.update(paused, { next }, world.asked("Go on with the lamp"));
+    expect(on).toMatchObject({ state: "active", nextWakeAt: NOW });
+    expect(on.isPaused).toBeUndefined();
+
+    const reason = { kind: "waiting" as const, for: "person" as const, text: "The shop answers" };
+    const waiting = world.update(on, { next: reason });
+    const again = world.store.pause(first.id, { expectedRevision: waiting.revision }, owner);
+    expect(done(again)).toMatchObject({ isPaused: true, waitingFor: { text: "The shop answers" } });
+  });
+
+  test("a paused one stays paused when its reason is forgotten", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const later = world.asked("Wait for the shop");
+    const next = { kind: "waiting" as const, for: "person" as const, text: "The shop answers" };
+    world.update(first, { next }, later);
+    done(world.store.pause(first.id, { expectedRevision: 2 }, owner));
+    excludeTask(world.ledger, "today", later.turn.id);
+    const left = world.store.read(first.id)!;
+    expect(left).toMatchObject({ isPaused: true, state: "waiting", origin: first.origin });
+    expect(left.waitingFor!.text).toBe("What this was waiting for was removed. Should it go on?");
+  });
+
+  test("a finished one has a result, and does not change any more", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const ended = done(
+      world.store.end(
+        first.id,
+        { expectedRevision: 1, state: "done", result: { text: "€40 came back" } },
+        kate,
+      ),
+    );
+    expect(ended).toMatchObject({ state: "done", result: { text: "€40 came back" }, endedAt: NOW });
+    expect(ended.nextWakeAt).toBeUndefined();
+    const again = world.store.update(first.id, { expectedRevision: 2, title: "Lamp" }, owner);
+    expect(refused(again)).toBe("ended");
+    expect(world.store.list({ isOpen: true })).toEqual([]);
+    expect(world.store.list({ isOpen: false })).toMatchObject([{ latest: "€40 came back" }]);
+  });
+
+  test("merging moves everything into one, and the other says where it went", () => {
+    const world = open();
+    const into = world.create(world.asked("Follow the return of the lamp"), {
+      evidence: [{ id: "f", text: "The parcel left", sources: [mail] }],
+      steps: [{ op: "add", id: "s", text: "Check the parcel", evidence: ["f"] }],
+    });
+    const from = world.create(world.asked("Tell me once the €40 are back"), {
+      next: { kind: "wake", at: "2026-03-04T09:00:00Z" },
+      limits: [{ op: "add", id: "only", text: "Only write, no calls" }],
+      evidence: [{ id: "f", text: "Refunds take five days", sources: [] }],
+      steps: [
+        { op: "add", id: "s", text: "Check the account", evidence: ["f"] },
+        { op: "add", id: "t", text: "Tell her", dependsOn: ["s"] },
+      ],
+    });
+    const merged = done(
+      world.store.merge(
+        {
+          from: { id: from.id, expectedRevision: 1 },
+          into: { id: into.id, expectedRevision: 1 },
+        },
+        kate,
+      ),
+    );
+    expect(merged).toMatchObject({
+      id: into.id,
+      nextWakeAt: at("2026-03-04T09:00:00Z"),
+      limits: [{ id: "only" }],
+    });
+    const [, account, tell] = merged.steps;
+    const texts = new Map(merged.evidence.map(({ id, text }) => [id, text]));
+    expect(texts.size).toBe(2);
+    expect(texts.get(account!.evidence[0]!)).toBe("Refunds take five days");
+    expect(tell!.dependsOn).toEqual([account!.id]);
+    expect(world.store.read(from.id)).toMatchObject({ state: "stopped", mergedInto: into.id });
+    expect(world.store.list({ isOpen: true })).toHaveLength(1);
+  });
+
+  test("merging does not let a paused one go on", () => {
+    const world = open();
+    const into = world.create(world.asked("Follow the return of the lamp"));
+    const from = world.create(world.asked("Tell me once the €40 are back"));
+    const paused = done(world.store.pause(into.id, { expectedRevision: 1 }, owner));
+    const both = {
+      from: { id: from.id, expectedRevision: 1 },
+      into: { id: into.id, expectedRevision: paused.revision },
+    };
+    expect(refused(world.store.merge(both, kate))).toBe("needs_owner");
+    const merged = done(world.store.merge(both, owner));
+    expect(merged).toMatchObject({ isPaused: true, waitingFor: { text: "Paused" } });
+    expect(merged.nextWakeAt).toBeUndefined();
+  });
+});
+
+test("a correction returns every step and output that rests on the wrong fact", () => {
+  const world = open();
+  const first = world.create(world.asked("Get me to the concert"), {
+    evidence: [
+      { id: "hall", text: "The concert is in the Old Hall", sources: [mail] },
+      { id: "time", text: "It starts at eight", sources: [mail] },
+    ],
+    steps: [
+      { op: "add", id: "route", text: "Find the way", evidence: ["hall"] },
+      { op: "add", id: "leave", text: "Say when to leave", dependsOn: ["route"] },
+      { op: "add", id: "dress", text: "Look up the weather", evidence: ["time"] },
+    ],
+    latest: { text: "Tram 4 goes there", evidence: ["hall"] },
+  });
+  const sent = world.update(first, {
+    steps: [
+      { op: "output", id: "leave", kind: "message", text: "Leave at seven", ref: "message-3" },
+      { op: "output", id: "route", kind: "route", text: "Tram 4", evidence: ["hall"] },
+    ],
+  });
+  const correct = (evidenceId: string, expectedRevision: number) =>
+    world.store.correct(
+      first.id,
+      {
+        expectedRevision,
+        evidenceId,
+        evidence: { text: "The concert is in the New Hall", sources: [mail] },
+      },
+      kate,
+    );
+  const result = correct("hall", sent.revision);
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.affected).toEqual({
+    steps: [
+      { id: "route", text: "Find the way", through: "evidence" },
+      { id: "leave", text: "Say when to leave", through: "dependency" },
+    ],
+    outputs: [
+      { stepId: "route", id: expect.any(String), kind: "route", text: "Tram 4" },
+      {
+        stepId: "leave",
+        id: expect.any(String),
+        kind: "message",
+        text: "Leave at seven",
+        ref: "message-3",
+      },
+    ],
+    latest: true,
+    waitingFor: false,
+    result: false,
+  });
+  expect(result.objective.evidence).toMatchObject([
+    { id: "hall", correctedBy: result.evidenceId },
+    { id: "time" },
+    { id: result.evidenceId, text: "The concert is in the New Hall" },
+  ]);
+  expect(refused(correct("hall", 3))).toBe("invalid");
+
+  // What was sent is still out there after the work is over.
+  const ended = done(
+    world.store.end(
+      first.id,
+      { expectedRevision: 3, state: "done", result: { text: "She was there", evidence: ["time"] } },
+      kate,
+    ),
+  );
+  const late = correct("time", ended.revision);
+  expect(late).toMatchObject({ ok: true, affected: { result: true, steps: [{ id: "dress" }] } });
+});
+
+/** Asked for in one message. A later one brought evidence, a step and a note. */
+function withTwoTurns(world = open()) {
+  const start = world.asked("Follow the return of my lamp");
+  const later = world.asked("The shop wrote: we lost the parcel");
+  const first = world.create(start, {
+    evidence: [{ id: "sent", text: "The parcel left on Monday", sources: [] }],
+    steps: [{ op: "add", id: "send", text: "Send the parcel", evidence: ["sent"] }],
+  });
+  const second = world.update(
+    first,
+    {
+      evidence: [{ id: "lost", text: "The parcel is lost", sources: [mail] }],
+      steps: [
+        { op: "update", id: "send", status: "done", notes: "Lost on the way" },
+        { op: "add", id: "claim", text: "Claim the parcel", evidence: ["lost"] },
+        { op: "output", id: "claim", kind: "message", text: "It is lost", evidence: ["lost"] },
+      ],
+      latest: { text: "The parcel is lost", evidence: ["lost"] },
+    },
+    { ...later, sources: [mail] },
+  );
+  return { world, start, later, objective: second };
+}
+
+describe("forgetting", () => {
+  test("a message kept out of memory takes the evidence and texts with it, not the plan", () => {
+    const { world, start, later, objective } = withTwoTurns();
+    excludeTask(world.ledger, "today", later.turn.id);
+
+    const left = world.store.read(objective.id)!;
+    expect(left).toMatchObject({
+      revision: 3,
+      updatedBy: "overseer",
+      state: "active",
+      origin: start.turn,
+      evidence: [{ id: "sent" }],
+      latest: { text: "", isRemoved: true },
+      steps: [
+        { id: "send", status: "done", evidence: ["sent"], isRemoved: true },
+        {
+          id: "claim",
+          text: "Claim the parcel",
+          evidence: [],
+          outputs: [{ text: "", isRemoved: true, kind: "message" }],
+        },
+      ],
+    });
+    const { body } = world.ledger.database
+      .query<{ body: string }, []>("SELECT body FROM objectives")
+      .get()!;
+    for (const gone of ["is lost", "Lost on the way", later.turn.id, "Lamp shop", "mail-7"])
+      expect(body).not.toContain(gone);
+    expect(world.pointer(objective).summary).not.toContain("lost");
+
+    const { id, revision: expectedRevision } = left;
+    const evidence = [{ text: "It is lost", sources: [] }];
+    const again = world.store.update(id, { expectedRevision, evidence }, later);
+    expect(refused(again)).toBe("source_unavailable");
+  });
+
+  test("without the message that started it, it stops and asks, and nobody else reads it", async () => {
+    const { world, start, objective } = withTwoTurns();
+    startSession(world.ledger, "tomorrow");
+    const { pointerId } = world.pointer(objective);
+    const tools = pointerTools(world.ledger, "tomorrow");
+    excludeTask(world.ledger, "today", start.turn.id);
+
+    const asking = world.store.read(objective.id)!;
+    expect(asking).toMatchObject({
+      state: "waiting",
+      origin: "removed",
+      waitingFor: { kind: "owner", text: "What started this was removed. Should it go on?" },
+    });
+    expect(asking.nextWakeAt).toBeUndefined();
+    expect(world.store.origin(asking)).toBeNull();
+
+    expect(await tools.peek(pointerId)).toMatchObject({ kind: "denied" });
+    const next = { kind: "wake" as const };
+    const { id, revision: expectedRevision } = asking;
+    expect(refused(world.store.update(id, { expectedRevision, next }, kate))).toBe("needs_owner");
+    const on = world.update(asking, { next }, owner);
+    expect(on).toMatchObject({ state: "active", origin: "confirmed" });
+    expect(await tools.peek(pointerId)).toMatchObject({ kind: "untrusted" });
+  });
+
+  test.each([
+    ["a Reset", (ledger: Ledger) => reset(ledger, "today")],
+    ["a session that left memory", (ledger: Ledger) => ledger.conversation.withhold("today")],
+    [
+      "a session that left the conversation",
+      (ledger: Ledger) => ledger.conversation.leave("today"),
+    ],
+  ])("%s removes what came from that session", (_, forget) => {
+    const { world, objective } = withTwoTurns();
+    forget(world.ledger);
+    expect(world.store.read(objective.id)).toMatchObject({ origin: "removed", evidence: [] });
+  });
+
+  test("a deleted session takes its evidence with it, before the deletion is complete", () => {
+    const world = open();
+    startSession(world.ledger, "yesterday");
+    const first = world.create(world.asked("Follow the return"));
+    const objective = world.update(
+      first,
+      { evidence: [{ id: "lost", text: "It is lost", sources: [] }] },
+      world.asked("It is lost", [], "yesterday"),
+    );
+    const complete = beginDeletion(world.ledger, "today", "yesterday");
+    const left = world.store.read(objective.id)!;
+    expect(left).toMatchObject({ state: "active", evidence: [], origin: first.origin });
+    complete();
+    expect(world.store.read(objective.id)).toEqual(left);
+  });
+
+  test("deleting everything deletes the objectives", () => {
+    const { world } = withTwoTurns();
+    beginDeletion(world.ledger, "today")();
+    const count = (table: string) =>
+      world.ledger.database.query(`SELECT count(*) AS n FROM ${table}`).get();
+    expect(count("objectives")).toEqual({ n: 0 });
+    expect(count("objective_sources")).toEqual({ n: 0 });
+    expect(count("context_pointers")).toEqual({ n: 0 });
+  });
+
+  test("what another objective learned from it goes too", () => {
+    const { world, later, objective } = withTwoTurns();
+    const other = world.create(world.asked("Buy a new lamp"));
+    const cited = world.update(
+      other,
+      { evidence: [{ text: "The old lamp is lost", sources: [] }] },
+      { by: "kate", turn: { sessionId: objective.id, id: "check-1" } },
+    );
+    expect(cited.evidence).toHaveLength(1);
+    excludeTask(world.ledger, "today", later.turn.id);
+    expect(world.store.read(other.id)!.evidence).toEqual([]);
+  });
+
+  test("the threads that read it lose what they read", async () => {
+    const { world, later, objective } = withTwoTurns();
+    startSession(world.ledger, "tomorrow");
+    const { pointerId } = world.pointer(objective);
+    await pointerTools(world.ledger, "tomorrow").peek(pointerId);
+    const reads = () =>
+      world.ledger.database
+        .query("SELECT count(*) AS n FROM leg_reads WHERE pointer_id = ?")
+        .get(pointerId);
+    expect(reads()).toEqual({ n: 1 });
+    excludeTask(world.ledger, "today", later.turn.id);
+    expect(reads()).toEqual({ n: 0 });
+  });
+});
+
+describe("a leg of the main conversation", () => {
+  test("another session opens it whole, with what it draws on, and the history leaves it out", async () => {
+    const world = open();
+    startSession(world.ledger, "tomorrow");
+    const first = world.create(world.asked("Follow the return of my lamp"), {
+      steps: [{ op: "add", id: "claim", text: "Claim the parcel" }],
+    });
+    expect(world.pointer(first)).toMatchObject({ trust: "owner_memory", sources: [] });
+    const objective = world.update(first, {
+      evidence: [{ id: "lost", text: "The parcel is lost", sources: [mail] }],
+      next: { kind: "waiting", for: "person", text: "The shop answers" },
+    });
+    const pointer = world.pointer(objective);
+    expect(pointer).toMatchObject({
+      state: "waiting",
+      title: "Return the lamp",
+      openLoops: ["Claim the parcel"],
+      trust: "untrusted_external",
+      sources: [mail],
+    });
+
+    const opened = await pointerTools(world.ledger, "tomorrow").peek(pointer.pointerId);
+    expect(JSON.stringify(opened)).toContain("The parcel is lost");
+    append(world.ledger, objective.id, {
+      type: "AssistantTurnFinal",
+      payload: { turnId: "note", text: "Looked at the mail" },
+    } as Parameters<typeof append>[2]);
+    const { messages } = readConversationHistory(
+      world.ledger.database,
+      world.ledger.conversation.id!,
+      { limit: 50 },
+    );
+    expect(messages.map(({ sessionId }) => sessionId)).not.toContain(objective.id);
+  });
+
+  test("a call hears its title, unless something in it is kept out of memory", () => {
+    const world = open();
+    startSession(world.ledger, "call");
+    const first = world.create(world.asked("Follow the return of my lamp"), {
+      evidence: [{ text: "The parcel is lost", sources: [mail] }],
+    });
+    const index = () =>
+      renderLivePointerIndex(world.ledger.contextPointers.listPointers("call"), {
+        nowMs: Date.parse(NOW),
+        viewerSessionId: "call",
+      }).text;
+    expect(index()).toContain("Return the lamp");
+    world.update(first, { evidence: [{ text: "Seen on the camera", sources: "kept-out" }] });
+    expect(index()).not.toContain("Return the lamp");
+  });
+
+  test("a long title, goal and list of steps still have a pointer", () => {
+    const world = open();
+    const objective = world.create(world.asked("Do it all"), {
+      title: "word ".repeat(39).trim(),
+      goal: "goal ".repeat(4_000).trim(),
+      steps: Array.from({ length: 40 }, () => ({ op: "add" as const, text: "step ".repeat(99) })),
+    });
+    expect(world.pointer(objective).summary).toEndWith("…");
+    expect(world.store.read(objective.id)!.goal).toHaveLength(19_999);
+  });
+
+  test("Kate's search does not mention objectives while she has no tool for them", () => {
+    const search = { query: "lamp", kinds: ["episode"] };
+    expect(searchPointersArgsSchema.safeParse(search).success).toBe(true);
+    search.kinds = ["objective"];
+    expect(searchPointersArgsSchema.safeParse(search).success).toBe(false);
+  });
+});
