@@ -1,0 +1,39 @@
+# Desktop conversation acceptance
+
+The desktop shows the owner's one conversation ([ADR 0005](../adr/0005-one-continuous-conversation.md)). The daemon keeps it in sessions and names the one that this computer goes on with. All computers of the owner share theirs.
+
+## User contract
+
+- The app opens at the newest message of any device. Typing and Start voice go on from there. Nobody chooses, resumes or starts anything.
+- What waits on another device shows its state and place, without buttons.
+- The chat says when it loads, is offline or cannot reach Overseer. It never looks empty because of that.
+- A message written meanwhile waits in sight, can be taken back and is sent once. A half-written one survives a reload and a restart.
+- When another computer goes on, this one keeps reading and takes the conversation back only when the owner uses it. During a call on another computer it waits for the end of the call.
+- Reset and deletion are under **History** in Settings. It never continues an old conversation. It lists the parts from the owner's computers. **Delete everything** covers all devices and says so.
+- A part with outstanding work can be neither reset nor deleted. A deletion that failed or stays uncertain remains visible and can be tried again. Success is shown only after the backend and the ledger confirm it.
+
+## Verification
+
+Run the focused contracts from the repository root:
+
+```sh
+bun test apps/desktop/src packages/ui/src/chat packages/ui/src/history-panel.test.tsx apps/control/src/conversation-reader.test.ts apps/control/src/control-takeover.test.ts
+```
+
+Check the page in both color modes, wide and narrow, against a synthetic daemon:
+
+```sh
+bun run --cwd apps/desktop build && bun run --cwd apps/android build
+node scripts/check-halo-workspace.mjs
+```
+
+`mise run desktop:qa` runs Electron against the real control service in the worktree's guest, with a temporary ledger and profile. Its conversation began on a phone and on this computer. Only the answers are synthetic. The run:
+
+1. opens at the newest message and shows the phone's approval without buttons;
+2. gets an answer, and reads back to the first day;
+3. stops the daemon, writes, reloads the window and starts the daemon again: the message arrives once and the draft is still there;
+4. lets a second computer take over, reads what it says and takes the conversation back;
+5. is kept out by a call on that computer and sends the waiting message after it;
+6. opens History.
+
+It saves the screenshots, a recording and the session that the daemon named. For a manual take, `sky-box up` leaves the same app open. Release the lease afterwards.
