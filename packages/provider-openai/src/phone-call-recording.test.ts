@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   openAiPrompts,
   OpenAiLiveGateway,
   type FunctionCall,
   type LiveDiagnostic,
 } from "./index.ts";
+
+ownClock();
 
 class FakeSocket {
   readonly sent: Array<Record<string, unknown>> = [];

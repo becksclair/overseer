@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { OpenAiLiveGateway } from "./index.ts";
+
+const clock = ownClock();
 
 const input = {
   voiceSessionId: "thread",
@@ -111,7 +114,7 @@ for (const completeBody of [true, false]) {
       timing: { startupMs: 120, answerDrainMs: completeBody ? 1_000 : 20 },
       fetch: (_url, init) => {
         requestSignal = init?.signal;
-        return fetch(server.url, init);
+        return clock.hold(fetch(server.url, init));
       },
       socketFactory: async (url) => ({
         on(kind, handler) {
@@ -130,7 +133,7 @@ for (const completeBody of [true, false]) {
       if (completeBody) {
         stream.enqueue(encoder.encode('{"id":"late-real"},"transport":{"sdp":"v=0"}}'));
         stream.close();
-        expect(await hungUp.promise).toBe("late-real");
+        expect(await clock.hold(hungUp.promise)).toBe("late-real");
       } else {
         await disconnected.promise;
         expect(requestSignal?.aborted).toBeTrue();

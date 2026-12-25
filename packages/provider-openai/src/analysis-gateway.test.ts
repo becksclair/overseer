@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { formatAnalysisReadoutCommentary } from "./analysis-voice.ts";
 import {
   OpenAiLiveGateway,
@@ -15,6 +16,8 @@ import {
   LiveSessionRateLimit,
   liveSessionRefusal,
 } from "./live-session-rate-limit.ts";
+
+ownClock();
 
 /**
  * The turn judge's verdicts for the utterances these scenes speak. Entering is judged on

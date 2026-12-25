@@ -6,6 +6,7 @@ import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer
 import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { onOwnClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { Ledger } from "./ledger.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
@@ -1192,8 +1193,10 @@ test("a provider context-window drop restores current ambient facts and hot and 
     usage(0.92);
     expect(sent.join("")).not.toContain(warm.pointerId);
     reminders[0]!.title = "FRESH_REMINDER";
-    usage(0.31);
-    await Bun.sleep(20);
+    await onOwnClock(async () => {
+      usage(0.31);
+      await Bun.sleep(20);
+    });
     const thinking = sent
       .map((s) => JSON.parse(s))
       .filter((e) => e.type === "session.thinking.append")
@@ -1232,13 +1235,15 @@ test("a provider context-window drop restores current ambient facts and hot and 
       }
     ).calls.get(sessionId)!;
     expect(leg.ownerBriefingCovers).toEqual(["memory", "reminders"]);
-    leg.ackDueUntil = Date.now() + 35;
     const blocked = pointer("PENDING_CANARY", true, 0);
     reminders[0]!.title = "REVOKED_REMINDER";
-    runtime.handleOpenAiContextCompacted(identity);
-    await Bun.sleep(5);
-    excluded = true;
-    await Bun.sleep(65);
+    await onOwnClock(async () => {
+      leg.ackDueUntil = Date.now() + 35;
+      runtime.handleOpenAiContextCompacted(identity);
+      await Bun.sleep(5);
+      excluded = true;
+      await Bun.sleep(65);
+    });
     expect(sent.join("")).not.toContain(blocked.pointerId);
     expect(sent.join("")).not.toContain("REVOKED_REMINDER");
     expect(leg.ownerBriefingCovers).toBeUndefined();

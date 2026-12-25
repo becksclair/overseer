@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   type DesktopPhrase,
   type DesktopRouteReason,
@@ -8,6 +9,8 @@ import {
   type TurnIntent,
   type VisualQuestion,
 } from "./index.ts";
+
+ownClock();
 
 const ids = { voiceSessionId: "voice", providerSessionId: "live_phrase" };
 const open: OpenAiLiveGateway[] = [];

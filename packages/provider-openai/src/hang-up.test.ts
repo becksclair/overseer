@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import {
   OpenAiLiveGateway,
@@ -7,6 +8,8 @@ import {
   type WaitingTask,
 } from "./index.ts";
 import type { LastWordsJudge, TurnIntentRequest } from "./intent.ts";
+
+ownClock();
 
 const ASK = "Look up whether the museum is open on Friday. I'm off, bye!";
 
