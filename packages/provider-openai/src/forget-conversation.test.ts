@@ -107,6 +107,7 @@ async function call({
     requests,
     turns,
     sent,
+    emit,
     say: (text: string) => speak("input", text),
     reply: (text: string) => speak("output", text),
     handOff: (id = "item_handoff") => emit("session.delegation.created", { delegation: { id } }),
@@ -171,6 +172,28 @@ test("a call that was connecting at a Reset leaves behind what it was to start w
   await until(() => c.requests.length > 0);
   expect(c.given.filter((line) => line.includes("boathouse"))).toEqual([]);
   c.gateway.closeCall("session");
+});
+
+test("the state of a card from before a Reset is not told again after a compaction", async () => {
+  const live = await call();
+  const note = (key: string, brief: string, bare: boolean) =>
+    live.gateway.noteWatch({
+      voiceSessionId: "session",
+      providerSessionId: "provider",
+      key,
+      brief,
+      bare,
+    });
+  note("reminder-card:1", "The card to water the plants is done.", true);
+  note("inbox", "The parcel arrived.", false);
+  await until(() => live.sent.some(({ content }) => String(content).includes("parcel")));
+  live.gateway.forgetConversation("session");
+  const before = live.sent.length;
+  for (const usage_ratio of [0.92, 0.31])
+    live.emit("session.usage.updated", { context_window: { usage_ratio } });
+  const restated = JSON.stringify(live.sent.slice(before));
+  expect(restated).toContain("The parcel arrived.");
+  expect(restated).not.toContain("water the plants");
 });
 
 test.each([

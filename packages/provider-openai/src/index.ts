@@ -1698,6 +1698,15 @@ export class OpenAiLiveGateway {
     if (!call) return;
     call.dialogue = [];
     call.results = [];
+    call.sentResults.clear();
+    call.heardMeanwhile = [];
+    call.lastUserTurn = undefined;
+    // What came of the owner's own request, unlike news from outside.
+    for (const [key, { bare }] of call.watchFacts)
+      if (bare) {
+        call.watchFacts.delete(key);
+        call.watchPending.delete(key);
+      }
     call.initialTasks = undefined;
     call.asked = undefined;
     call.lateRequest = undefined;
