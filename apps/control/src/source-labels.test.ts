@@ -238,6 +238,9 @@ test("what a call is told of its own accord brings the labels of what it was mad
     ledger.contextPointers.getPointer(recapOf(ledger, "today", topic, tasks).pointerId)!.refId;
   const labelled = recap("climbing", [club]);
   const old = recap("kites", []);
+  const unrecorded = recap("knots", []);
+  // A recap from before labels has nothing in the column. One written since says "unknown".
+  database.query("UPDATE context_pointers SET sources = NULL WHERE ref_id = ?").run(old);
   const told = (source: AmbientSource, ...keys: string[]) =>
     ambientSources(
       database,
@@ -247,6 +250,7 @@ test("what a call is told of its own accord brings the labels of what it was mad
     );
   expect(told("episodes", labelled, old)).toEqual([chat]);
   expect(told("episodes", old)).toEqual([]);
+  expect(told("episodes", labelled, unrecorded)).toBe("unknown");
 
   // Each report brings what its helper had read. One without that does not count as clean.
   const mail = { key: "helper-1", sources: [{ kind: "mail" as const }] };

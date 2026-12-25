@@ -80,11 +80,11 @@ export function ambientSources(
     return joinSources(
       items.map(({ key }) => {
         const found = recap.get(sessionId, key);
-        const sources = parseSources(found?.sources ?? null);
-        // The owner's own recaps never ended the capture of replies, so one from before labels
-        // does not either.
-        if (sources === "unknown") return [];
-        return found?.isOwn ? sources : lentSources(sources);
+        // The owner's own recaps never ended the capture of replies, so one from before labels,
+        // which says nothing, does not either. One written since can say that it is unknown.
+        if (!found || found.sources === null) return [];
+        const sources = parseSources(found.sources);
+        return found.isOwn ? sources : lentSources(sources);
       }),
     );
   }

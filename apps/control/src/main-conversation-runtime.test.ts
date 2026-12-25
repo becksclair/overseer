@@ -731,6 +731,30 @@ test("work from before labels is told as before, and keeps her replies out of me
   expect(dialogueOf(2)).toContain("Let us start with the shelves.");
 });
 
+test("a recap of unrecorded material keeps the replies of a call that hears it out of memory", async () => {
+  const connectionEpoch = await connect("voice-1");
+  const jars = "There are two walrus jars.";
+  append(ledger, "voice-1", { type: "AssistantTurnFinal", payload: { turnId: "old", text: jars } });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "How many jars were there?", 1_000, []);
+  await say("assistant", "You had two walrus jars.", 1_500, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")!.sources).toBe("unknown");
+
+  startSession(ledger, "friday");
+  realtime.providerSessionId = "rtc_friday";
+  await openAiCall(runtime, "POST", {
+    sessionId: "friday",
+    connectionEpoch: await connect("friday", { type: "resume" }),
+  });
+  expect(JSON.stringify(realtime.created.at(-1))).toContain("two walrus jars");
+  expect(
+    ledger.database
+      .query("SELECT cause FROM hindsight_call_limits WHERE session_id = 'friday'")
+      .all(),
+  ).toEqual([{ cause: "unrecorded" }]);
+});
+
 test("a typed request that takes the words of a call along to a T3 worker has their sources", async () => {
   ledger.operatorDriver = "t3";
   operator.target.projectId = "/project";
