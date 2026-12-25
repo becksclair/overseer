@@ -1,6 +1,7 @@
 /**
- * Counts, with the real classifier and no call, how often it looks at the screen when nobody asked
- * and how often it misses a request to look. Costs a fraction of a cent a run.
+ * Counts, with the real classifier and no call, how often it looks at the screen when nobody asked,
+ * how often it misses a request to look, and on a Mac how often it misses one to do something.
+ * Costs a fraction of a cent a run.
  *
  * Usage: bun scripts/screen-look-eval.ts [--runs 3] [--group tuning|held] [--verbose]
  */
@@ -11,14 +12,20 @@ import {
   type TurnIntentRequest,
 } from "../packages/provider-openai/src/intent.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { SCREEN_TURNS, type ScreenTurn } from "./screen-look-set.ts";
+import { MAC_TURNS, SCREEN_TURNS, type ScreenTurn } from "./screen-look-set.ts";
 
-/** The calls a screen can be looked at on: without Computer Use, briefed at the start, and with it. */
+const BRIEFED = {
+  ownerBriefingCovers: ["episodes", "calendar", "reminders", "now_md", "memory"],
+} as const;
+/** The calls a screen can be looked at on. A call on the Mac starts with Computer Use off. */
 export const CALLS: Record<string, Partial<TurnIntentRequest>> = {
   plain: {},
   "phone screen offered": { screenOffered: true },
-  briefed: { ownerBriefingCovers: ["episodes", "calendar", "reminders", "now_md", "memory"] },
+  briefed: BRIEFED,
+  Mac: { desktopMode: "read", assistantName: "Kate" },
+  "Mac, briefed": { desktopMode: "read", assistantName: "Kate", ...BRIEFED },
   "Computer Use": { desktopMode: "on", assistantName: "Kate" },
+  "Computer Use, briefed": { desktopMode: "on", assistantName: "Kate", ...BRIEFED },
 };
 
 export const asRequest = (turn: ScreenTurn, call: Partial<TurnIntentRequest>) => ({
@@ -33,8 +40,18 @@ export const asRequest = (turn: ScreenTurn, call: Partial<TurnIntentRequest>) =>
   allowHangup: true,
   analysis: "available" as const,
   ...(turn.activeTask && { activeTask: turn.activeTask }),
+  // The gateway passes on what she just asked only while she may operate the Mac.
+  ...(call.desktopMode === "on" &&
+    turn.before.at(-1)!.includes("?") && { assistantAsked: turn.before.at(-1)! }),
   ...call,
 });
+
+/** An action that was only looked at counts as a look nobody asked for. */
+const faultOf = ({ look, action }: ScreenTurn, intent: string) => {
+  if (look) return intent === "visual" ? undefined : "missed";
+  if (intent === "visual") return "unasked";
+  return action && intent !== "desktop" ? "undone" : undefined;
+};
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -46,7 +63,7 @@ if (import.meta.main) {
   });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
-  const turns = SCREEN_TURNS.filter(({ group }) => !values.group || group === values.group);
+  const inGroup = ({ group }: ScreenTurn) => !values.group || group === values.group;
   let failed = 0;
   const classify = createDecisionsClassifier({
     apiKey,
@@ -57,7 +74,8 @@ if (import.meta.main) {
     },
   });
   for (const [name, call] of Object.entries(CALLS)) {
-    const wrong = { unasked: [] as number[], missed: [] as number[] };
+    const turns = [...SCREEN_TURNS, ...(call.desktopMode ? MAC_TURNS : [])].filter(inGroup);
+    const wrong = { unasked: [] as number[], missed: [] as number[], undone: [] as number[] };
     const times: number[] = [];
     for (let run = 0; run < Number(values.runs); run++) {
       const verdicts: { turn: ScreenTurn; intent: string; answer?: TurnAnswer }[] = [];
@@ -76,12 +94,14 @@ if (import.meta.main) {
             }),
           )),
         );
-      const errors = verdicts.filter(({ turn, intent }) => (intent === "visual") !== turn.look);
-      wrong.unasked.push(errors.filter(({ turn }) => !turn.look).length);
-      wrong.missed.push(errors.filter(({ turn }) => turn.look).length);
+      const errors = verdicts.filter(({ turn, intent }) => faultOf(turn, intent));
+      for (const kind of ["unasked", "missed", "undone"] as const)
+        wrong[kind].push(
+          errors.filter(({ turn, intent }) => faultOf(turn, intent) === kind).length,
+        );
       for (const { turn, intent, answer } of values.verbose ? verdicts : run ? [] : errors)
         console.log(
-          `  ${(intent === "visual") === turn.look ? "ok " : turn.look ? "MISSED " : "UNASKED"} ${intent} ${JSON.stringify(turn.said)} ${Object.entries(
+          `  ${(faultOf(turn, intent) ?? "ok").toUpperCase().padEnd(7)} ${intent} ${JSON.stringify(turn.said)} ${Object.entries(
             answer?.probabilities ?? {},
           )
             .toSorted(([, a], [, b]) => b - a)
@@ -90,10 +110,11 @@ if (import.meta.main) {
             .join(", ")}`,
         );
     }
-    const ordinary = turns.filter(({ look }) => !look).length;
+    const looks = turns.filter(({ look }) => look).length;
+    const actions = turns.filter(({ action }) => action).length;
     times.sort((a, b) => a - b);
     console.log(
-      `${name}: looked unasked ${wrong.unasked.join(", ")} of ${ordinary}; missed a request ${wrong.missed.join(", ")} of ${turns.length - ordinary}; median ${Math.round(times[Math.floor(times.length / 2)]!)} ms`,
+      `${name}: looked unasked ${wrong.unasked.join(", ")} of ${turns.length - looks}; missed a request ${wrong.missed.join(", ")} of ${looks}; ${actions ? `did not take up an action ${wrong.undone.join(", ")} of ${actions}; ` : ""}median ${Math.round(times[Math.floor(times.length / 2)]!)} ms`,
     );
   }
   if (failed) throw new Error(`${failed} requests failed, so these counts are not complete`);
