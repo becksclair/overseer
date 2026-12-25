@@ -382,7 +382,7 @@ describe("createAndroidPhoneInboxHost", () => {
     for (const reason of [
       "Control suspended.",
       "Control disconnected.",
-      "Control session changed.",
+      "Control connection changed.",
       "Conversation changed.",
     ]) {
       host.deactivate(reason);

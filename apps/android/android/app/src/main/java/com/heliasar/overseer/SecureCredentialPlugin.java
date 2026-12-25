@@ -538,9 +538,8 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private Response openChatAsset(String sessionId, String assetId, java.util.Map<String, String> headers) throws Exception {
-        synchronized (this) {
-            if (resume == null || !resume.sessionId.equals(sessionId)) throw new IOException("Session changed");
-        }
+        // The chat shows files of every conversation. The daemon decides which ones this phone may read.
+        if (sessionId == null || sessionId.isBlank()) throw new IOException("Invalid asset");
         if (assetId == null || !assetId.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid asset");
         DeviceConfig device = config();
         Request.Builder request = new Request.Builder()
@@ -999,22 +998,35 @@ public class SecureCredentialPlugin extends Plugin {
         readCatalog(call, "/v1/sessions/" + encodePathComponent(sessionId) + "?view=library");
     }
 
-    static Long historyCursor(PluginCall call) {
-        Object value = call.getData().opt("beforeSequence");
-        if (value == null) return null;
-        return value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1L;
+    /** The path of one page of the shared conversation, or null for an invalid request. */
+    static String conversationPagePath(PluginCall call) {
+        Integer limit = call.getInt("limit");
+        if (limit == null || limit < 1 || limit > 100) return null;
+        String path = "/v1/conversation?limit=" + limit;
+        if (!call.getData().has("before")) return path;
+        String before = call.getString("before");
+        return before == null || before.isEmpty() ? null : path + "&before=" + encodePathComponent(before);
+    }
+
+    /** The path of what came after a position in the shared conversation, or null for an invalid request. */
+    static String conversationUpdatesPath(PluginCall call) {
+        String after = call.getString("after");
+        return after == null || after.isEmpty() ? null : "/v1/conversation/updates?after=" + encodePathComponent(after);
+    }
+
+    private void readConversation(PluginCall call, String path) {
+        if (path == null) call.reject("Invalid conversation request", "INVALID_ARGUMENT");
+        else readCatalog(call, path);
     }
 
     @PluginMethod
-    public void getSessionMessages(PluginCall call) {
-        String id = call.getString("sessionId");
-        Long before = historyCursor(call);
-        if (id == null || id.isBlank() || (before != null && before < 1)) {
-            call.reject("Invalid chat history request", "INVALID_ARGUMENT");
-            return;
-        }
-        String path = "/v1/sessions/" + encodePathComponent(id) + "/messages";
-        readCatalog(call, before == null ? path : path + "?beforeSequence=" + before);
+    public void getConversationPage(PluginCall call) {
+        readConversation(call, conversationPagePath(call));
+    }
+
+    @PluginMethod
+    public void getConversationUpdates(PluginCall call) {
+        readConversation(call, conversationUpdatesPath(call));
     }
 
     @PluginMethod

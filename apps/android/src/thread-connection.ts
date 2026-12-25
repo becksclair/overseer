@@ -15,20 +15,17 @@ export class AndroidThreadConnection {
     reject(error: Error): void;
   };
 
+  /** Hears when the connection is ready, and each time there is none any more. */
+  constructor(
+    private readonly hooks: { onReady?(session: OwningClientSession): void; onLost?(): void } = {},
+  ) {}
+
   get opening() {
     return this.#pending !== undefined;
   }
 
   get confirmedSessionId() {
     return this.#epoch > 0 ? this.target?.sessionId : undefined;
-  }
-
-  async resumeIfNeeded(
-    item: AndroidThread,
-    connect: (mode: "resume", target: AndroidThread) => Promise<unknown>,
-  ) {
-    if (this.ready && this.identity?.sessionId === item.sessionId) return;
-    await connect("resume", item);
   }
 
   async connect(
@@ -86,6 +83,7 @@ export class AndroidThreadConnection {
       this.ready = true;
       this.#pending.resolve(this.identity);
       this.#pending = undefined;
+      this.hooks.onReady?.(this.identity);
     }
     return true;
   }
@@ -95,6 +93,7 @@ export class AndroidThreadConnection {
     this.#pending = undefined;
     this.identity = undefined;
     this.ready = false;
+    this.hooks.onLost?.();
   }
 
   forget() {

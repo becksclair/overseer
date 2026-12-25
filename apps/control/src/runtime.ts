@@ -1934,6 +1934,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : undefined;
   };
   ledger.liveCallId = liveCallId;
+  /** A hang-up that the provider has yet to confirm is no call that anyone is in. */
+  const hasLiveCall = (sessionId: string) => {
+    const creating = creatingOpenAiCalls.get(sessionId);
+    return (
+      liveCallId(sessionId) !== undefined ||
+      (creating !== undefined && !creating.ended && !creating.retryHangup)
+    );
+  };
   /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
@@ -6278,6 +6286,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   try {
     service = createControlService({
       ...options,
+      hasLiveCall,
       sessionCalls: listCalls,
       conversation: conversationReader,
       retryCallBrief,

@@ -41,23 +41,29 @@ function readyEvent(session: OwningClientSession, sequence: number): EventEnvelo
 }
 
 const noop = async () => {};
-test("reopening a ready conversation preserves its control connection", async () => {
-  const thread = new AndroidThreadConnection();
+test("the chat hears when the connection is ready and each time it is gone", async () => {
+  const heard: string[] = [];
+  const thread = new AndroidThreadConnection({
+    onReady: ({ sessionId, connectionEpoch }) => heard.push(`${sessionId} ${connectionEpoch}`),
+    onLost: () => heard.push("lost"),
+  });
   const session = owner("one", 1);
-  const opened = thread.connect({ ...session, mode: "resume", afterSequence: 0 }, noop);
+  const opened = thread.connect({ ...session, mode: "start", afterSequence: 0 }, noop);
   thread.acceptSession(session);
-  thread.acceptEvent(readyEvent(session, 1), false);
+  thread.acceptEvent(readyEvent(session, 1), true);
+  expect(heard).toEqual(["lost"]);
+  thread.acceptEvent(readyEvent(session, 2), false);
   await opened;
-
-  const resumed: string[] = [];
-  const connect = async (mode: "resume", target: { sessionId: string }) =>
-    resumed.push(`${mode} ${target.sessionId}`);
-  await thread.resumeIfNeeded(session, connect);
-  expect(resumed).toEqual([]);
-  await thread.resumeIfNeeded(owner("two", 1), connect);
-  thread.disconnect();
-  await thread.resumeIfNeeded(session, connect);
-  expect(resumed).toEqual(["resume two", "resume one"]);
+  expect(heard).toEqual(["lost", "one 1"]);
+  // A native reconnect begins here, too, and what other devices add until it is ready is missed.
+  const again = owner("one", 2);
+  const reopened = thread.connect({ ...again, mode: "resume", afterSequence: 2 }, noop);
+  expect(heard).toEqual(["lost", "one 1", "lost"]);
+  thread.acceptSession(again);
+  thread.acceptEvent(readyEvent(again, 3), false);
+  await reopened;
+  thread.forget();
+  expect(heard).toEqual(["lost", "one 1", "lost", "one 2", "lost"]);
 });
 
 test("a silent thread waits for replay and resumes without projecting the same item twice", async () => {

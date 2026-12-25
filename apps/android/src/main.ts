@@ -17,16 +17,15 @@ import {
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
   dbToLinearGain,
-  deletionPreviewResponseSchema,
   owningClientSessionSchema,
   parseEventEnvelope,
   pluginsChangedControlMessageSchema,
   resolveVoiceOptionOutputGainDb,
-  sessionCatalogItemSchema,
-  sessionCatalogPageSchema,
-  sessionCatalogStatusSchema,
-  sessionDeletionStatusSchema,
   sessionCallControlMessageSchema,
+  conversationControlMessageSchema,
+  conversationPageSchema,
+  conversationUpdatesSchema,
+  waitingTasksControlMessageSchema,
   sessionPlanControlMessageSchema,
   sessionPlanMutationResultSchema,
   sessionPlanSuccessResultSchema,
@@ -37,64 +36,31 @@ import {
   voiceCallEndedControlMessageSchema,
   type CallConnectLatencySample,
   type CallConnectSurface,
+  type ConversationLeg,
   type DefaultSettingsRecord,
   type VoicePreviewRequest,
-  type DeletionPreviewResponse,
   type EventEnvelope,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_FILES,
   MAX_ATTACHMENT_TOTAL_BYTES,
   type OwningClientSession,
   type SessionModelUpdate,
+  type ConversationSeen,
+  type PhoneInboxItem,
   type PhoneInboxSnapshot,
   type ProblemReportRequest,
-  type SessionCatalogItem,
-  type SessionCatalogPage,
-  type SessionCatalogStatus,
-  type SessionDeletionStatus,
   type SettingsCapabilities,
   type VoiceProvider,
   type VoiceSettings,
 } from "@overseer/protocol";
-import {
-  createAndroidCommand,
-  AndroidCommandReceipts,
-  clearSessionCursor,
-  PendingCleanup,
-  writeSessionCursor,
-} from "./control.ts";
+import { createAndroidCommand, AndroidCommandReceipts, PendingCleanup } from "./control.ts";
 import { currentAppearance } from "./appearance.ts";
-import {
-  appendSessionCatalogPage,
-  beginSessionCatalogLoadMore,
-  beginSessionCatalogLookup,
-  beginSessionCatalogRefresh,
-  clearSessionCatalogLoadMore,
-  createSessionCatalogRequestFence,
-  globalDeleteAllDecision,
-  loadMoreVisible,
-  resetSessionCatalog,
-  SESSION_CATALOG_PAGE_LIMIT,
-  sessionCatalogLoadMoreIsCurrent,
-  sessionCatalogLookupIsCurrent,
-  sessionCatalogRefreshIsCurrent,
-  selectedSessionNeedsLookup,
-  setSelectedSessionRecord,
-  type AndroidSessionCatalogState,
-} from "./session-catalog.ts";
 import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
-import {
-  libraryRowText,
-  resumeCandidate,
-  sessionRow,
-  mountChatPreferences,
-  mountChatTimeline,
-  readOnlyReason,
-  showReadOnlyHistory,
-} from "@overseer/ui/chat";
+import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
+import { createConversation } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
@@ -102,12 +68,7 @@ import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountCallShell } from "./call-shell.ts";
 import { mountChatDrawer } from "./chat-drawer.ts";
 import { mountComposerAttachments, uploadProblem } from "./composer-attachments.ts";
-import {
-  createCaptionPresenter,
-  createChatProjection,
-  createHeldTasks,
-  mountWorkStatus,
-} from "@overseer/ui/chat-events";
+import { createCaptionPresenter, mountWorkStatus } from "@overseer/ui/chat-events";
 import { createWaitingMessages } from "@overseer/ui/waiting-messages";
 import "@fontsource-variable/dm-sans";
 import "./style.css";
@@ -118,7 +79,6 @@ import "./analysis-mode-ui.css";
 import "@overseer/ui/settings-workspace.css";
 import { mountSettingsWorkspace } from "@overseer/ui/settings-workspace";
 import {
-  DEFAULT_VOICE_PROVIDER,
   type ClientDeliveryControlClientMessage,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
@@ -134,7 +94,15 @@ import {
 } from "./assistant-launch.ts";
 import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
-import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
+import { AndroidThreadConnection } from "./thread-connection.ts";
+import { createLegConnection } from "@overseer/ui/leg-connection";
+import {
+  createOutbox,
+  deviceUnsentStore,
+  Interrupted,
+  type UnsentMessage,
+} from "@overseer/ui/outbox";
+import { createOwnWork } from "@overseer/ui/own-work";
 import { createCallAudioControls } from "./call-audio.ts";
 import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
@@ -167,6 +135,7 @@ import {
   mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
+  mountHistoryPanel,
   mountPhoneCallPanel,
   mountPhoneInbox,
   showOutsideCalls,
@@ -178,6 +147,8 @@ import {
   mountReminderStrip,
   rememberPersona,
   parseBtwCommand,
+  type HistoryChange,
+  type HistoryScope,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
 } from "@overseer/ui";
@@ -241,14 +212,12 @@ type NativeBridge = {
   status(): Promise<EnrollmentStatus>;
   firstScreenReady(): Promise<void>;
   revoke(): Promise<{ revoked: boolean }>;
-  getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<SessionCatalogPage>;
-  getSessionCatalogStatus(): Promise<SessionCatalogStatus>;
-  getSessionMessages(options: { sessionId: string; beforeSequence?: number }): Promise<unknown>;
-  getSessionCatalogItem(options: { sessionId: string }): Promise<SessionCatalogItem>;
-  previewHistoryDeletion(options: {
-    scope: { kind: "session"; sessionId: string } | { kind: "all" };
-  }): Promise<DeletionPreviewResponse>;
-  retryHistoryDeletion(options: { deletionOperationId: string }): Promise<SessionDeletionStatus>;
+  getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<unknown>;
+  getSessionCatalogStatus(): Promise<unknown>;
+  getConversationPage(options: { limit: number; before?: string }): Promise<unknown>;
+  getConversationUpdates(options: { after: string }): Promise<unknown>;
+  previewHistoryDeletion(options: { scope: HistoryScope }): Promise<unknown>;
+  retryHistoryDeletion(options: { deletionOperationId: string }): Promise<unknown>;
   getSettingsCapabilities(options?: {
     search?: string;
     includeFavorites?: boolean;
@@ -385,13 +354,8 @@ async function refreshPhoneLineRoleAndSync(): Promise<void> {
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const enrollment = $("#enrollment");
 const voice = $("#voice");
-const sessionsPanel = $("#sessions-panel");
 const conversationPanel = $("#conversation-panel");
 const settingsPanel = $("#settings-panel");
-const sessionsRoot = $("#sessions");
-const sessionLifecycleStatus = $("#session-lifecycle-status");
-const deleteAllSessionsButton = $("#delete-all-sessions") as HTMLButtonElement;
-const loadMoreSessionsButton = $("#load-more-sessions") as HTMLButtonElement;
 const revokeButton = $("#revoke") as HTMLButtonElement;
 const conversation = $("#conversation");
 const connection = $("#connection");
@@ -433,14 +397,13 @@ const questionForm = $("#question-form") as HTMLFormElement;
 const result = $("#result");
 enhanceNativeSelects(document);
 
-let catalog: SessionCatalogItem[] = [];
-let catalogStatus: SessionCatalogStatus | undefined;
-let catalogNextCursor: string | null = null;
-let catalogHasMore = false;
-let catalogLoadingMore = false;
-let selectedCatalogRecord: SessionCatalogItem | undefined;
-let catalogRequestFence = createSessionCatalogRequestFence();
-const thread = new AndroidThreadConnection();
+const thread = new AndroidThreadConnection({
+  onReady: onConnected,
+  onLost() {
+    isCaughtUp = false;
+    chat.lost();
+  },
+});
 const btwClient = createBtwControlClient({
   send: async (message) => {
     const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
@@ -484,8 +447,12 @@ window.setInterval(() => {
   });
 }, 2_000);
 let androidDeviceId: string | undefined;
-let selectedSessionId: string | undefined =
-  localStorage.getItem("overseer:android:selected-session") ?? undefined;
+/** Since this connection the chat has everything, so it shows whether a message arrived. */
+let isCaughtUp = false;
+/** Another leg that is connected only to be Reset. Nothing of it shows as this device's own. */
+let visiting: string | undefined;
+/** The daemon does not know this device any more. */
+let isSignedOut = false;
 let lifecycleBusy = false;
 let suspended = false;
 let enrolled = false;
@@ -553,12 +520,10 @@ phoneInboxHost = createAndroidPhoneInboxHost({
       open: () => chatDrawerController.open(),
       input: taskInput,
       hasAttachments: () => selectedFiles.size > 0,
-      openConversation: (sessionId) => void openConversation(sessionId).catch(showError),
-      hasConversation: (sessionId) =>
-        thread.identity?.sessionId === sessionId ||
-        catalog.some((item) => item.sessionId === sessionId),
+      openConversation: (sessionId, item) => void showInChat(sessionId, item).catch(showError),
       onSnapshot: showOutsideCalls(
-        () => thread.identity?.sessionId,
+        // Every device's part of the conversation is in this chat.
+        () => true,
         (calls) => chatTimeline.setOutsideCalls(calls),
       ),
     }),
@@ -582,11 +547,11 @@ const phoneInboxOpener = createPhoneInboxTargetOpener({
   onOpened: () => chatDrawerController.open(),
 });
 
-/** The app starts without a conversation, but the inbox needs one to connect through. */
+/** A reminder shows at once. Anything else waits for the connection, which the app always looks for. */
 async function openPhoneInboxAction(): Promise<void> {
-  if (thread.target || !enrolled || !Capacitor.isNativePlatform()) return phoneInboxOpener.run();
-  // A new thread, because resuming the last one would take it from the Mac it may be live on.
-  if (await phoneInboxOpener.take()) await openThread();
+  if (!enrolled || !Capacitor.isNativePlatform()) return;
+  if (!thread.ready) await phoneInboxOpener.take();
+  await phoneInboxOpener.run();
 }
 
 function renderConnectionBadge() {
@@ -615,6 +580,9 @@ function syncHealthPolling() {
       // Reconcile reminders acknowledged elsewhere while this phone could not reach the daemon.
       if (online && serviceOnline !== true) {
         reminderStrip.refresh();
+        chat.retry();
+        legConnection.wake();
+        void legConnection.keep();
         // A notification tapped while offline is still waiting to open.
         void openPhoneInboxAction().catch(showError);
       }
@@ -674,20 +642,19 @@ const acceptanceOpenAiOracle = {
   terminalResultSpoken: false,
 };
 let liveSpeaking: LiveSpeakingState | undefined;
-let activeTaskId: string | undefined;
-let acceptedTaskId: string | undefined;
-/** Requests that wait: they leave the composer free, and Stop can end each. */
-const heldTasks = createHeldTasks();
+const ownWork = createOwnWork();
+/** The leg that `ownWork` is about. */
+let workOf: string | undefined;
 const renderWaitingMessages = createWaitingMessages($("#waiting-messages"), async (taskId) => {
   try {
-    await sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId);
+    if (!outbox.has(taskId))
+      await sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId);
+    else if (!outbox.cancel(taskId)) throw new Error("This message is on its way already.");
   } catch (error) {
     showError(error);
     throw error;
   }
 });
-/** The message on its way, until the daemon has it. */
-let submittingTaskId: string | undefined;
 let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -747,7 +714,7 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
       thread.identity?.sessionId !== request.sessionId ||
       thread.identity.connectionEpoch !== request.connectionEpoch
     )
-      throw new Error("Stale session");
+      throw new Error("The connection changed");
     const { sent } = await Native.sendControl({ message: JSON.stringify(request) });
     if (!sent) throw new Error("Analysis action unavailable");
   },
@@ -758,7 +725,7 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
       !thread.ready ||
       !thread.identity
     ) {
-      throw new Error("No active voice session.");
+      throw new Error("No call is running.");
     }
     await analysisModeControl.select({
       requestId,
@@ -826,7 +793,7 @@ const analysisMode = createAnalysisModeController(
           mediaRecovery !== undefined ||
           thread.identity?.sessionId !== sessionId
         ) {
-          throw new Error("Voice session changed.");
+          throw new Error("The call changed meanwhile.");
         }
         if (!response.active) throw new Error("Analysis mode did not activate.");
         if (document.documentElement.dataset.panel) closePanel();
@@ -858,7 +825,7 @@ const analysisMode = createAnalysisModeController(
           mediaRecovery !== undefined ||
           thread.identity?.sessionId !== sessionId
         ) {
-          throw new Error("Voice session changed.");
+          throw new Error("The call changed meanwhile.");
         }
         if (response.active) throw new Error("Analysis mode did not exit.");
         analysisCompanion.clear();
@@ -888,7 +855,9 @@ function onVoicePhaseChanged() {
     voiceCallMinSequence = 0;
     syncVoiceOrb(false);
   }
-  renderCatalog();
+  renderControls();
+  // The daemon can choose another leg after a call, and never during one.
+  if (voiceCall.phase === "idle") void legConnection.check();
 }
 
 voiceCall = new AndroidVoiceLifecycle(onVoicePhaseChanged);
@@ -897,7 +866,6 @@ function currentScreenCall() {
     !thread.ready ||
     !thread.identity ||
     thread.identity.provider !== "openai" ||
-    selectedSessionId !== thread.identity.sessionId ||
     voiceCall.phase !== "active" ||
     !openAiMedia?.sessionStarted ||
     !openAiMedia.callId ||
@@ -1116,37 +1084,32 @@ $("#dismiss-result").addEventListener("click", () => setResult(""));
 function updateComposer() {
   const instruction = taskInput.value.trim();
   const btwQuestion = parseBtwCommand(instruction);
-  taskInput.disabled =
-    !enrolled ||
-    voiceCall.phase === "connecting" ||
-    lifecycleBusy ||
-    (!!thread.target && !thread.ready);
-  const running = !!acceptedTaskId && acceptedTaskId === activeTaskId;
-  const stop = stopTarget();
+  taskInput.disabled = !enrolled;
+  const { running } = ownWork;
+  const stop = ownWork.stopTarget();
   // A message sent while she works waits its turn.
-  sendTaskButton.hidden = running && !instruction;
+  sendTaskButton.hidden = !!running && !instruction;
   sendTaskButton.disabled =
-    taskInput.disabled || !instruction || (!!submittingTaskId && btwQuestion === null);
-  renderWaitingMessages(heldTasks.list());
+    !enrolled || !instruction || (!!composerMessage && btwQuestion === null);
+  const held = ownWork.waiting();
+  renderWaitingMessages([
+    ...held,
+    ...outbox.waiting().filter(({ taskId }) => !held.some((task) => task.taskId === taskId)),
+  ]);
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   const thinking =
     running && thread.ready && !pendingQuestion && !pendingApproval
-      ? (chatProjection.caption(activeTaskId) ?? "Thinking")
+      ? (chat.caption(running) ?? "Thinking")
       : undefined;
-  presentCaption(activeTaskId, thinking, voiceCall.phase === "active");
+  presentCaption(running, thinking, voiceCall.phase === "active");
   brainModel.setSession(
     thread.ready ? thread.identity?.sessionId : undefined,
     thread.identity?.threadGeneration,
   );
-  pickAttachments.disabled = taskInput.disabled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
-  if (!enrolled || submittingTaskId || lifecycleBusy) composerAttachments.close();
-}
-/** The task Stop cancels: the running one, otherwise the newest held request. */
-function stopTarget() {
-  return heldTasks.stopTarget(
-    acceptedTaskId && acceptedTaskId === activeTaskId ? activeTaskId : undefined,
-  );
+  pickAttachments.disabled =
+    !enrolled || !!composerMessage || selectedFiles.size >= MAX_ATTACHMENT_FILES;
+  if (!enrolled || composerMessage || lifecycleBusy) composerAttachments.close();
 }
 function renderActivity() {
   const value = voiceCall.phase === "ending" ? "ending" : currentActivity;
@@ -1169,25 +1132,24 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
   renderActivity();
   syncVoiceOrb();
 }
-const chatProjection = createChatProjection();
 const presentCaption = createCaptionPresenter((label) => {
   chatTimeline.setThinking(label, { onStage: voiceCall.phase === "active" });
-  workStatus.setTask(activeTaskId, voiceCall.phase === "active" ? label : undefined);
+  workStatus.setTask(ownWork.running, voiceCall.phase === "active" ? label : undefined);
 });
-const assetUrl = (id: string) => {
-  const sessionId = thread.target?.sessionId;
-  if (!sessionId) throw new Error("Open a session to view its media");
-  const origin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
-  return `${origin}/${encodeURIComponent(sessionId)}/${encodeURIComponent(id)}`;
-};
+const assetOrigin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
+const assetUrl = (id: string, sessionId?: string) =>
+  `${assetOrigin}/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
 const seenReporter = createSeenReporter({
   showing: () =>
     document.visibilityState === "visible" &&
     chatDrawer.dataset.open === "true" &&
     chatTimeline.atLatest(),
   report: (sessionId, throughSequence) => {
-    if (sessionId !== thread.identity?.sessionId) return;
-    void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => undefined);
+    if (!thread.ready) return;
+    if (sessionId === thread.identity?.sessionId)
+      return void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => undefined);
+    const seen: ConversationSeen = { type: "conversation.seen", sessionId, throughSequence };
+    void Native.sendControl({ message: JSON.stringify(seen) }).catch(() => undefined);
   },
 });
 const chatTimeline = mountChatTimeline(conversation, {
@@ -1195,9 +1157,8 @@ const chatTimeline = mountChatTimeline(conversation, {
   composer: taskForm,
   searchButton: $("#search-chat"),
   resolveAssetUrl: assetUrl,
-  downloadAsset: (asset) => {
-    const sessionId = thread.target?.sessionId;
-    if (!sessionId) return showError(new Error("Open a session to save its files"));
+  downloadAsset: (asset, sessionId) => {
+    if (!sessionId) return;
     void Native.saveChatAsset({
       sessionId,
       assetId: asset.id,
@@ -1205,21 +1166,52 @@ const chatTimeline = mountChatTimeline(conversation, {
       mime: asset.mime,
     }).catch(showError);
   },
+  onOlder: (all) => void chat.older(all),
+  elsewhere: (sessionId) => chat.elsewhere(sessionId),
   onPinnedChange: (pinned) => {
     $("#jump-latest").hidden = pinned;
     if (pinned) seenReporter.check();
   },
   onSubmitEditableTable: submitEditedTable,
-  onRetryBrief: async (callId) => {
+  onRetryBrief: async (callId, sessionId) => {
     const { sent } = await Native.sendControl({
       message: JSON.stringify({
         type: "session.call.brief",
-        sessionId: thread.identity?.sessionId,
+        sessionId,
         callId,
       }),
     });
     if (!sent) throw new Error("Control is disconnected");
   },
+});
+/** Reads the shared conversation. A device that was removed keeps nothing of it. */
+async function readConversation<T>(read: Promise<unknown>, schema: { parse(input: unknown): T }) {
+  try {
+    return schema.parse(await read);
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "HTTP_401" || code === "HTTP_403") signedOut();
+    throw error;
+  }
+}
+const chat = createConversation({
+  timeline: chatTimeline,
+  page: (request) => readConversation(Native.getConversationPage(request), conversationPageSchema),
+  updates: (after) =>
+    readConversation(Native.getConversationUpdates({ after }), conversationUpdatesSchema),
+  onNewest(leg, events) {
+    workOf = thread.ready ? thread.identity?.sessionId : leg.sessionId;
+    ownWork.restore(events);
+    updateComposer();
+  },
+  onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+});
+const legConnection = createLegConnection({
+  next: () => chat.next(),
+  connect: (leg) => connectThread(leg),
+  current: () => (thread.ready || thread.opening ? thread.target?.sessionId : undefined),
+  isAllowed: () =>
+    enrolled && !isSignedOut && !suspended && !lifecycleBusy && voiceCall.phase === "idle",
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
@@ -1238,14 +1230,10 @@ function setActiveAssistantName(displayName?: string, personaId?: string) {
   callShell.setPersona({ id: personaId, name });
   publishSettingsScope();
 }
+/** Who this device talks to, also while it is not connected. */
+let lastIdentity: OwningClientSession | undefined;
 function publishSettingsScope() {
-  const { identity, target } = thread;
-  const selected =
-    target &&
-    [...catalog, selectedCatalogRecord].find((item) => item?.sessionId === target.sessionId);
-  const open = identity
-    ? { ...identity, voice: identity.livePersona.voice }
-    : selected && { ...selected, voice: undefined };
+  const open = lastIdentity && { ...lastIdentity, voice: lastIdentity.livePersona.voice };
   settingsScopeFeed.set(settingsScope(voiceDefaults.view(), settingsCapabilities, open));
 }
 
@@ -1272,32 +1260,53 @@ const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
   defaultCollapsed: true,
 });
 
-function clearChat(keepComposer = false) {
+/** Drops what only the leg that this device writes to has. The chat itself stays. */
+function leaveLeg() {
   deactivatePhoneInbox("Conversation changed.");
-  if (!keepComposer) composerAttachments.reset();
-  if (!keepComposer && selectedFiles.size) {
-    selectedFiles.clear();
-    renderSelectedFiles();
-  }
+  liveCamera.invalidateOwnerProfile();
+  clearTask();
+  clearWorkStatus();
   presentCaption(undefined, undefined);
-  chatProjection.clear();
-  chatTimeline.clear();
   planChecklist.setSession(undefined);
   actionApprovalCard.show(null);
   draftCard.show(null);
   btwClient.rejectPending("Conversation changed before side question answered");
   btwDrawer.dismiss();
 }
+/** Nothing of the conversation stays on a device that may not see it any more. */
+function forgetChat(message?: string) {
+  thread.forget();
+  leaveLeg();
+  ownWork.clear();
+  lastIdentity = undefined;
+  publishSettingsScope();
+  chat.clear(message);
+}
+/** Nor does what the owner wrote and it did not send. */
+function forgetUnsent() {
+  outbox.clear();
+  composerAttachments.reset();
+  selectedFiles.clear();
+  taskInput.value = "";
+  saveDraft();
+  renderSelectedFiles();
+}
+function signedOut() {
+  if (isSignedOut) return;
+  isSignedOut = true;
+  forgetUnsent();
+  forgetChat(
+    `This ${isIPad ? "iPad" : "phone"} was removed from Overseer. To use it again, revoke it in Settings under Pairing and pair it anew.`,
+  );
+  void Native.disconnectControl().catch(() => undefined);
+}
 
-const resumeButton = $("#resume-last-thread");
 const chatDrawerController = mountChatDrawer(
   chatDrawer,
   chatDrawerToggle,
   chatThreadFeed,
   $(".page-header"),
   (open) => {
-    const resumeHost = open ? chatThreadFeed : voice;
-    if (resumeButton.parentElement !== resumeHost) resumeHost.append(resumeButton);
     callShell?.drawerOpened(open);
     if (!open) composerAttachments.close();
     void phoneInboxHost?.onDrawerOpenChange(open);
@@ -1419,257 +1428,26 @@ const brainModel = mountBrainModel($("#operator-picker-root"), async (sessionId,
   ),
 );
 
-function retryableDeletion(item: SessionCatalogItem | undefined) {
-  const deletion = item?.deletion;
-  return deletion?.state === "failed" || deletion?.state === "indeterminate" ? deletion : undefined;
+/** Goes to where a job or a message belongs in the conversation. */
+async function showInChat(sessionId: string, item: PhoneInboxItem) {
+  closePanel();
+  chatDrawerController.open();
+  const found = await chat.find({
+    sessionId,
+    at: Date.parse(item.createdAt),
+    sequence: item.job?.eventSequence,
+  });
+  if (found === "gone") setResult("This is no longer in your conversation.");
+  if (found === "unreachable")
+    setResult("Could not load that far back. Try again once you are connected.");
 }
 
-function lastResumableThread() {
-  const selected =
-    catalog.find((item) => item.sessionId === selectedSessionId) ?? selectedCatalogRecord;
-  return resumeCandidate(catalog, selected);
-}
-
-async function openCatalogItem(item: SessionCatalogItem) {
-  if (!readOnlyReason(item)) return openThread(item);
-  showReadOnlyHistory(item, (beforeSequence) =>
-    Native.getSessionMessages({ sessionId: item.sessionId, beforeSequence }),
-  );
-}
-
-/** Opens the conversation a job belongs to. */
-async function openConversation(sessionId: string) {
-  if (thread.identity?.sessionId === sessionId) return chatDrawerController.open();
-  if (voiceCall.phase !== "idle") throw new Error("End the call to open another conversation.");
-  const known = () => catalog.find((item) => item.sessionId === sessionId);
-  if (!known()) await refreshCatalog();
-  const item = known();
-  if (!item) throw new Error("This conversation is further back. Find it under Conversations.");
-  await openCatalogItem(item);
-}
-
-function renderCatalog() {
+function renderControls() {
   publishSettingsScope();
-  sessionsRoot.replaceChildren();
-  for (const item of catalog) {
-    const busy = voiceCall.phase !== "idle" || lifecycleBusy;
-    const deletion = retryableDeletion(item);
-    sessionsRoot.append(
-      sessionRow(item, {
-        selected: item.sessionId === selectedSessionId,
-        disabled: busy || item.deletion !== undefined,
-        open: () => void openCatalogItem(item).catch(showError),
-        actions: [
-          {
-            label: "Check results",
-            disabled: busy || !!readOnlyReason(item) || item.deletion !== undefined,
-            run(button) {
-              button.disabled = true;
-              sessionLifecycleStatus.textContent = "Checking this session for completed results…";
-              void withLifecycleControl(item, () => requestLateOutcome(), true)
-                .then((found) => {
-                  sessionLifecycleStatus.textContent = found
-                    ? "Recovered the newest completed result."
-                    : "No new completed results for this session.";
-                })
-                .catch(showLifecycleError);
-            },
-          },
-          {
-            label: "Reset",
-            disabled: busy || item.hasOutstandingWork || item.deletion !== undefined,
-            run: () => void resetSession(item).catch(showLifecycleError),
-          },
-          {
-            label: deletion?.scope.kind === "session" ? "Retry deletion" : "Delete",
-            disabled:
-              busy ||
-              item.hasOutstandingWork ||
-              (item.deletion !== undefined && deletion?.scope.kind !== "session"),
-            danger: true,
-            run: () =>
-              void deleteHistory({ kind: "session", sessionId: item.sessionId }).catch(
-                showLifecycleError,
-              ),
-          },
-        ],
-      }),
-    );
-  }
-  if (!catalog.length)
-    sessionsRoot.textContent = selectedCatalogRecord
-      ? "The selected session is outside the loaded page."
-      : "No previous voice sessions.";
-  const loadedAllRetry = catalog
-    .map((item) => retryableDeletion(item))
-    .find((deletion) => deletion?.scope.kind === "all");
-  const allDecision = globalDeleteAllDecision(catalogStatus, loadedAllRetry);
-  deleteAllSessionsButton.textContent = allDecision.retry ? "Retry delete all" : "Delete all";
-  deleteAllSessionsButton.disabled =
-    voiceCall.phase !== "idle" || lifecycleBusy || !allDecision.enabled;
-  deleteAllSessionsButton.title = allDecision.blocker ?? "Delete all saved voice sessions";
-  const state: AndroidSessionCatalogState = {
-    sessions: catalog,
-    nextCursor: catalogNextCursor,
-    hasMore: catalogHasMore,
-    loadingMore: catalogLoadingMore,
-    selectedRecord: selectedCatalogRecord,
-  };
-  loadMoreSessionsButton.hidden = !loadMoreVisible(state);
-  loadMoreSessionsButton.disabled = catalogLoadingMore || !loadMoreVisible(state);
-  const resumeLast = $("#resume-last-thread") as HTMLButtonElement;
-  const resumable = lastResumableThread();
-  resumeLast.hidden = !!thread.target || !resumable;
-  resumeLast.disabled = voiceCall.phase !== "idle" || lifecycleBusy;
-  const resumeTitle = resumeLast.querySelector<HTMLElement>(".resume-chip__title");
-  if (resumeTitle) resumeTitle.textContent = resumable ? libraryRowText(resumable).title : "";
   voiceToggle.disabled =
     lifecycleBusy || (voiceCall.phase !== "idle" && voiceCall.phase !== "active");
   revokeButton.disabled = lifecycleBusy;
   updateComposer();
-  $("#new-session").toggleAttribute("disabled", voiceCall.phase !== "idle" || lifecycleBusy);
-}
-
-async function refreshCatalog() {
-  const begun = beginSessionCatalogRefresh(catalogRequestFence);
-  catalogRequestFence = begun.fence;
-  const request = begun.request;
-  const loadingState = clearSessionCatalogLoadMore({
-    sessions: catalog,
-    nextCursor: catalogNextCursor,
-    hasMore: catalogHasMore,
-    loadingMore: catalogLoadingMore,
-    selectedRecord: selectedCatalogRecord,
-  });
-  catalogLoadingMore = loadingState.loadingMore;
-  renderCatalog();
-  try {
-    const [pageResult, statusResult] = await Promise.all([
-      Native.getSessionCatalogPage({ limit: SESSION_CATALOG_PAGE_LIMIT }),
-      Native.getSessionCatalogStatus(),
-    ]);
-    if (!sessionCatalogRefreshIsCurrent(catalogRequestFence, request)) return;
-    const page = sessionCatalogPageSchema.parse(pageResult);
-    catalogStatus = sessionCatalogStatusSchema.parse(statusResult);
-    const state = resetSessionCatalog(page);
-    catalog = state.sessions;
-    catalogNextCursor = state.nextCursor;
-    catalogHasMore = state.hasMore;
-    catalogLoadingMore = false;
-    selectedCatalogRecord = undefined;
-    if (selectedSessionNeedsLookup(catalog, selectedSessionId)) {
-      const selectedId = selectedSessionId;
-      const lookup = beginSessionCatalogLookup(catalogRequestFence);
-      catalogRequestFence = lookup.fence;
-      try {
-        const selectedResult = await Native.getSessionCatalogItem({ sessionId: selectedId });
-        if (
-          !sessionCatalogRefreshIsCurrent(catalogRequestFence, request) ||
-          !sessionCatalogLookupIsCurrent(catalogRequestFence, lookup.request) ||
-          selectedSessionId !== selectedId
-        )
-          return;
-        const selected = sessionCatalogItemSchema.parse(selectedResult);
-        const reconciled = setSelectedSessionRecord(
-          {
-            sessions: catalog,
-            nextCursor: catalogNextCursor,
-            hasMore: catalogHasMore,
-            loadingMore: catalogLoadingMore,
-            selectedRecord: undefined,
-          },
-          selected,
-        );
-        selectedCatalogRecord = reconciled.selectedRecord;
-      } catch (error) {
-        if (
-          !sessionCatalogRefreshIsCurrent(catalogRequestFence, request) ||
-          !sessionCatalogLookupIsCurrent(catalogRequestFence, lookup.request) ||
-          selectedSessionId !== selectedId
-        )
-          return;
-        if (isNotFoundError(error)) {
-          selectedSessionId = undefined;
-          selectedCatalogRecord = undefined;
-          localStorage.removeItem("overseer:android:selected-session");
-        } else throw error;
-      }
-    }
-    if (!sessionCatalogRefreshIsCurrent(catalogRequestFence, request)) return;
-    renderCatalog();
-    const deleteAll = globalDeleteAllDecision(catalogStatus, loadedDeleteAllRetry());
-    if (!deleteAll.enabled && deleteAll.blocker)
-      sessionLifecycleStatus.textContent = deleteAll.blocker;
-  } catch (error) {
-    if (sessionCatalogRefreshIsCurrent(catalogRequestFence, request)) throw error;
-  }
-}
-
-function loadedDeleteAllRetry(): SessionDeletionStatus | undefined {
-  return catalog
-    .map((item) => retryableDeletion(item))
-    .find((deletion) => deletion?.scope.kind === "all");
-}
-
-async function loadMoreCatalog() {
-  if (catalogLoadingMore || !catalogHasMore || catalogNextCursor === null) return;
-  const generation = catalogRequestFence.generation;
-  const cursor = catalogNextCursor;
-  const begun = beginSessionCatalogLoadMore(catalogRequestFence);
-  catalogRequestFence = begun.fence;
-  const request = begun.request;
-  catalogLoadingMore = true;
-  renderCatalog();
-  try {
-    const pageResult = await Native.getSessionCatalogPage({
-      limit: SESSION_CATALOG_PAGE_LIMIT,
-      cursor,
-    });
-    if (
-      !sessionCatalogLoadMoreIsCurrent(catalogRequestFence, request) ||
-      catalogRequestFence.generation !== generation ||
-      catalogNextCursor !== cursor
-    )
-      return;
-    const page = sessionCatalogPageSchema.parse(pageResult);
-    const state = appendSessionCatalogPage(
-      {
-        sessions: catalog,
-        nextCursor: cursor,
-        hasMore: catalogHasMore,
-        loadingMore: true,
-        selectedRecord: selectedCatalogRecord,
-      },
-      page,
-    );
-    catalog = state.sessions;
-    catalogNextCursor = state.nextCursor;
-    catalogHasMore = state.hasMore;
-    selectedCatalogRecord = state.selectedRecord;
-  } catch (error) {
-    if (
-      sessionCatalogLoadMoreIsCurrent(catalogRequestFence, request) &&
-      catalogRequestFence.generation === generation
-    )
-      throw error;
-  } finally {
-    if (
-      sessionCatalogLoadMoreIsCurrent(catalogRequestFence, request) &&
-      catalogRequestFence.generation === generation
-    ) {
-      catalogLoadingMore = false;
-      renderCatalog();
-    }
-  }
-}
-
-function isNotFoundError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    String((error as { code?: unknown }).code) === "HTTP_404"
-  );
 }
 
 async function sendCommandNow(
@@ -1677,7 +1455,7 @@ async function sendCommandNow(
   payload: unknown,
   taskId?: string,
 ) {
-  if (!thread.identity) throw new Error("Control session is not ready");
+  if (!thread.identity) throw new Error("Not connected right now. Try again in a moment.");
   const command = createAndroidCommand(thread.identity, type, payload, taskId);
   if (type === "ClientAck") {
     const sent = await Native.sendControl({ message: JSON.stringify(command) });
@@ -1732,19 +1510,21 @@ function sendCommand(
   return operation;
 }
 
+/** Takes back what waits for the owner's answer, of one task or of all. */
 function clearTask(taskId?: string) {
   actionApprovalCard.clearPending(taskId);
   draftCard.clearPending(taskId);
-  if (!taskId) heldTasks.clear();
-  if (taskId && activeTaskId !== taskId) return;
-  activeTaskId = undefined;
-  acceptedTaskId = undefined;
-  stoppingTaskId = undefined;
+  const isOver = (id: string | undefined) => taskId === undefined || id === taskId;
+  if (isOver(stoppingTaskId)) stoppingTaskId = undefined;
+  if (isOver(pendingApproval?.taskId)) {
+    pendingApproval = undefined;
+    approval.hidden = true;
+  }
+  if (isOver(pendingQuestion?.taskId)) {
+    pendingQuestion = undefined;
+    question.hidden = true;
+  }
   updateComposer();
-  pendingApproval = undefined;
-  pendingQuestion = undefined;
-  approval.hidden = true;
-  question.hidden = true;
 }
 
 function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
@@ -1822,19 +1602,14 @@ function showPendingPrompt(
 }
 
 function handleEvent(event: EventEnvelope, replay: boolean) {
+  if (visiting) return;
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
     acceptanceTaskEvents.record(event);
     if (acceptanceDurableEvents.length < 128) acceptanceDurableEvents.push(event.type);
   }
-  writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
-  for (const row of chatProjection.rows(event)) chatTimeline.append(row);
-  seenReporter.received(event.sessionId, event.sequence);
-  const started = heldTasks.apply(event);
-  if (started) {
-    acceptedTaskId = activeTaskId = started;
-    updateComposer();
-  }
+  chat.event(event);
+  ownWork.apply(event);
   switch (event.type) {
     case "VoiceAnalysisModeChanged": {
       if (
@@ -1883,11 +1658,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       return;
     }
     case "TaskProgress":
-      updateComposer();
-      return;
     case "TaskAccepted":
-      if (!event.payload.queued) acceptedTaskId = activeTaskId = event.taskId;
-      else if (activeTaskId === event.taskId) activeTaskId = undefined;
       updateComposer();
       break;
     case "TaskDisplay":
@@ -1902,13 +1673,8 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     case "TaskFailed":
     case "TaskCancelled":
       clearTask(event.taskId);
-      // A held request that ended leaves Stop to the next one.
-      updateComposer();
       break;
-    default:
-      return;
   }
-  if (!replay) void refreshCatalog().catch(() => undefined);
 }
 
 const approvalFiles = createApprovalFiles({
@@ -1918,7 +1684,7 @@ const approvalFiles = createApprovalFiles({
 const actionApprovalCard = mountActionApprovalCard(
   $("#action-approval-root"),
   async (pending, decision) => {
-    if (!thread.ready) throw new Error("Control session is not ready");
+    if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
       await sendCommand(
         "ApprovalRespond",
@@ -1950,7 +1716,7 @@ function receiveActionApproval(raw: unknown) {
 
 const draftCard = mountDraftCard($("#draft-card-root"), {
   async respond(pending, action) {
-    if (!thread.ready) throw new Error("Control session is not ready");
+    if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
       await sendCommand(
         "DraftRespond",
@@ -1968,7 +1734,7 @@ const draftCard = mountDraftCard($("#draft-card-root"), {
     }
   },
   async edit(pending, change) {
-    if (!thread.ready) throw new Error("Control session is not ready");
+    if (!thread.ready) throw new Error("Not connected right now. Try again in a moment.");
     try {
       await sendCommand(
         "DraftEdit",
@@ -2036,7 +1802,8 @@ async function onControlMessage(raw: string) {
   if (message.type === "session") {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
-    if (!thread.acceptSession(next)) return;
+    if (!thread.acceptSession(next) || visiting) return;
+    lastIdentity = next;
     setActiveAssistantName(next.persona.displayName, next.persona.id);
     planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
@@ -2052,7 +1819,7 @@ async function onControlMessage(raw: string) {
     }
     clearWorkStatus();
     void readWorkStatus().catch(showError);
-    deactivatePhoneInbox("Control session changed.");
+    deactivatePhoneInbox("Control connection changed.");
     if (thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
     void phoneCallPanel.refresh();
     return;
@@ -2076,7 +1843,17 @@ async function onControlMessage(raw: string) {
   }
   if (message.type === "session.call") {
     const parsed = sessionCallControlMessageSchema.parse(message);
-    if (parsed.sessionId === thread.identity?.sessionId) chatTimeline.setCall(parsed.call);
+    if (parsed.sessionId === thread.identity?.sessionId)
+      chat.call({ sessionId: parsed.sessionId, call: parsed.call });
+    return;
+  }
+  if (typeof message.type === "string" && message.type.startsWith("conversation.")) {
+    chat.message(conversationControlMessageSchema.parse(message));
+    return;
+  }
+  if (message.type === "waiting_tasks") {
+    ownWork.hold(waitingTasksControlMessageSchema.parse(message).tasks);
+    updateComposer();
     return;
   }
   if (message.type === "session.plan") {
@@ -2165,7 +1942,8 @@ async function onControlMessage(raw: string) {
     );
     rejectPendingLateOutcomeRequests(failure.message);
     // An error before the session frame is the daemon refusing the start or resume itself.
-    if (thread.opening) {
+    const wasOpening = thread.opening;
+    if (wasOpening) {
       thread.disconnect(failure.message);
       deactivatePhoneInbox("Control disconnected.");
     }
@@ -2176,11 +1954,11 @@ async function onControlMessage(raw: string) {
       acceptanceStartupEvents.length < 64
     )
       acceptanceStartupEvents.push(`control-error:${errorMessage}`);
-    if (
-      typeof message.commandId !== "string" ||
-      !commandReceipts.reject(message.commandId, errorMessage)
-    )
-      chatTimeline.append({ role: "error", text: errorMessage });
+    const isHandled =
+      typeof message.commandId === "string" &&
+      commandReceipts.reject(message.commandId, errorMessage);
+    // The next try can work. A call that could not begin says so itself.
+    if (!isHandled && !wasOpening) chatTimeline.append({ role: "error", text: errorMessage });
   }
 }
 
@@ -2597,95 +2375,66 @@ async function recoverOpenAiMedia() {
   }
 }
 
-function newThread(): AndroidThread {
-  return { sessionId: crypto.randomUUID(), provider: DEFAULT_VOICE_PROVIDER };
-}
-
 function connectedVoiceLabel() {
   if (voiceCall.phase === "active" && openAiMedia?.sessionStarted) return "Connected";
 }
 
-async function connectThread(
-  mode: "start" | "resume",
-  target: AndroidThread,
-  voiceCallId?: string,
-  captureId?: string,
-) {
-  const { provider } = target;
-  const forVoice = voiceCallId !== undefined;
-  const sameThread = thread.target?.sessionId === target.sessionId;
-  if (!sameThread) {
-    liveCamera.invalidateOwnerProfile();
-    clearChat(!thread.target);
-    clearTask();
-    clearWorkStatus();
+/** The connection is ready, whoever made it. */
+function onConnected(session: OwningClientSession) {
+  if (visiting) return;
+  void outbox.flush();
+  void chat.connected(session.sessionId).then(() => {
+    if (!thread.ready || thread.identity !== session) return;
+    isCaughtUp = true;
+    void outbox.flush();
+  });
+}
+
+async function connectThread(leg: ConversationLeg, voiceCallId?: string, captureId?: string) {
+  const { sessionId, provider, mode } = leg;
+  const isSameLeg = thread.target?.sessionId === sessionId;
+  const afterSequence = Math.max(leg.afterSequence, isSameLeg ? thread.sequence : 0);
+  if (!isSameLeg) {
+    leaveLeg();
+    if (workOf !== sessionId) ownWork.clear();
+    workOf = sessionId;
     if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1")
       acceptanceTaskEvents.clearForNewVoiceSession();
   }
   setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Connecting");
   commandReceipts.rejectAll("Control connection changed before acknowledgement");
-  const session = await thread.connect(
-    {
-      sessionId: target.sessionId,
-      provider,
-      mode,
-      afterSequence: sameThread ? thread.sequence : 0,
-    },
-    (request) => Native.connectControl({ ...request, provider, voiceCallId, captureId }),
-  );
-  selectedSessionId = target.sessionId;
-  localStorage.setItem("overseer:android:selected-session", target.sessionId);
-  setSessionConnection(forVoice ? "Connecting voice" : connectedVoiceLabel());
-  void phoneInboxHost?.sync().then(phoneInboxOpener.run);
-  return session;
-}
-
-async function openThread(item?: AndroidThread) {
-  if (voiceCall.phase !== "idle" || lifecycleBusy) return;
-  lifecycleBusy = true;
-  setResult("");
-  renderCatalog();
   try {
-    if (item) {
-      await thread.resumeIfNeeded(item, connectThread);
-    } else {
-      await voiceDefaults.settled();
-      await connectThread("start", newThread());
-    }
-    closePanel();
-    chatDrawerController.open();
-    void refreshCatalog().catch(showError);
+    const session = await thread.connect({ sessionId, provider, mode, afterSequence }, (request) =>
+      Native.connectControl({ ...request, provider, voiceCallId, captureId }),
+    );
+    setSessionConnection(voiceCallId === undefined ? connectedVoiceLabel() : "Connecting voice");
+    void phoneInboxHost?.sync().then(phoneInboxOpener.run);
+    return session;
   } catch (error) {
-    if (!thread.ready) {
-      thread.forget();
-      deactivatePhoneInbox("Control disconnected.");
-      await Native.disconnectControl();
-      setSessionConnection("Disconnected");
-    }
+    if (!thread.ready && !thread.opening) setSessionConnection();
     throw error;
   } finally {
-    lifecycleBusy = false;
-    renderCatalog();
+    renderControls();
   }
 }
 
-async function reconnectThread() {
-  const target = thread.target;
-  if (
-    !target ||
-    suspended ||
-    thread.ready ||
-    thread.opening ||
-    voiceCall.phase === "permission" ||
-    voiceCall.phase === "connecting" ||
-    lifecycleBusy ||
-    voiceCall.ending
-  )
-    return;
+/** A call does not wait for long to hear which leg it belongs to. The last one still works. */
+async function legForCall(): Promise<ConversationLeg> {
+  await voiceDefaults.settled();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Overseer is out of reach right now. Try again in a moment.")),
+      5_000,
+    );
+  });
   try {
-    await connectThread("resume", target);
+    return await Promise.race([chat.next(), late]);
+  } catch (error) {
+    if (!thread.target || !thread.confirmedSessionId) throw error;
+    return { ...thread.target, mode: "resume", afterSequence: thread.sequence };
   } finally {
-    renderCatalog();
+    clearTimeout(timer);
   }
 }
 
@@ -2705,7 +2454,6 @@ async function requestMicrophone(assistant = false) {
 
 async function startVoice(options?: { assistant?: boolean; captureId?: string }) {
   if (lifecycleBusy) return;
-  const target = thread.target;
   try {
     await voiceCall.start(
       () => requestMicrophone(options?.assistant === true),
@@ -2713,23 +2461,21 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         dismissCallReceipt();
         setResult("");
         setActivity("connecting");
-        if (!target) {
-          await voiceDefaults.settled();
-          voiceCall.assertCurrent(generation);
-        }
-        const destination = target ?? newThread();
         const id = crypto.randomUUID();
         const start = performance.now();
-        callShell.trackCost({ voiceSessionId: destination.sessionId, logicalCallId: id });
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
         const [current] = await Promise.all([
-          connectThread(target ? "resume" : "start", destination, id, options?.captureId).then(
-            (session) => {
+          legForCall()
+            .then((leg) => {
+              voiceCall.assertCurrent(generation);
+              callShell.trackCost({ voiceSessionId: leg.sessionId, logicalCallId: id });
+              return connectThread(leg, id, options?.captureId);
+            })
+            .then((session) => {
               timings.controlReady = Math.round(performance.now() - start);
               return session;
-            },
-          ),
+            }),
           callAudio.start(id).then(() => {
             timings.callAudioReady = Math.round(performance.now() - start);
           }),
@@ -2758,13 +2504,8 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
       () => releaseVoice(true, false),
     );
     screenShare.offer();
-    void refreshCatalog().catch(showError);
   } catch (error) {
     if (options?.captureId) screenShare.clearId(options.captureId);
-    if (!target && !thread.ready && voiceCall.phase === "idle") {
-      thread.forget();
-      deactivatePhoneInbox("Control disconnected.");
-    } else await reconnectThread().catch(showError);
     throw error;
   }
 }
@@ -2875,17 +2616,14 @@ async function releaseVoice(
   if (thread.ready || sessionConnectionLabel !== "Disconnected") setSessionConnection();
   if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
   setActivity("idle");
-  renderCatalog();
+  renderControls();
   // Once local audio is released, a signaling failure must not strand the queued selection.
   if (playbackAfterRelease)
     await playbackAfterRelease().catch((error: unknown) => {
       endError ??= error;
     });
-  await refreshCatalog().catch(() => undefined);
   if (endError) throw endError;
 }
-
-type HistoryScope = { kind: "session"; sessionId: string } | { kind: "all" };
 
 function feedbackMessage(error: unknown): string {
   if (error instanceof Error && error.name === "ZodError")
@@ -2895,256 +2633,59 @@ function feedbackMessage(error: unknown): string {
   return (typeof message === "string" && message.trim()) || "Something went wrong. Try again.";
 }
 
-function showLifecycleError(error: unknown) {
-  const message = feedbackMessage(error);
-  sessionLifecycleStatus.textContent = message;
-  setResult(message);
-  void refreshCatalog().catch(() => undefined);
-}
-
-async function withLifecycleControl<T>(
-  item: SessionCatalogItem,
-  operation: () => Promise<T>,
-  keepOpen = false,
-) {
-  if (voiceCall.phase !== "idle" || lifecycleBusy)
-    throw new Error("End voice before changing session history");
-  if (!keepOpen && item.hasOutstandingWork)
-    throw new Error("Finish or cancel outstanding work before Reset or deletion");
+/** Sends Reset or a deletion. The chat goes on by itself afterwards, in whatever leg is next. */
+async function changeHistory(change: HistoryChange): Promise<unknown> {
   lifecycleBusy = true;
-  renderCatalog();
+  renderControls();
   try {
-    await thread.resumeIfNeeded(item, connectThread);
-    return await operation();
+    const isElsewhere =
+      change.action === "reset" && change.item.sessionId !== thread.identity?.sessionId;
+    if (isElsewhere) {
+      const { sessionId, provider, lastSequence } = change.item;
+      visiting = sessionId;
+      await thread.connect(
+        { sessionId, provider, mode: "resume", afterSequence: lastSequence },
+        (request) => Native.connectControl({ ...request, provider }),
+      );
+    }
+    const { outcome } = await (change.action === "reset"
+      ? sendCommand("SessionReset", {
+          expectedThreadGeneration: change.item.threadGeneration,
+          expectedContextEpoch: change.item.contextEpoch,
+        })
+      : change.scope.kind === "all"
+        ? sendCommand("HistoryDeleteAll", { confirmationToken: change.confirmationToken })
+        : sendCommand("HistoryDeleteSession", {
+            targetSessionId: change.scope.sessionId,
+            confirmationToken: change.confirmationToken,
+          }));
+    if (change.action === "reset" && (outcome as { status?: unknown })?.status !== "succeeded")
+      throw new Error("That did not work. Nothing was changed.");
+    return outcome;
   } finally {
-    if (!keepOpen || !thread.ready) {
-      liveCamera.invalidateOwnerProfile();
-      await Native.disconnectControl().catch(() => ({ closed: false }));
-      thread.forget();
-      clearTask();
-      clearChat();
-      deliveryController.reset();
-      setSessionConnection();
-    }
+    await Native.disconnectControl().catch(() => undefined);
+    thread.forget();
+    visiting = undefined;
     lifecycleBusy = false;
-    renderCatalog();
+    setSessionConnection();
+    renderControls();
+    void legConnection.check();
   }
 }
-
-function resetOutcome(receipt: { outcome: unknown }, selected: SessionCatalogItem) {
-  const outcome = receipt.outcome as
-    | {
-        status?: unknown;
-        reset?: {
-          previousThreadGeneration?: unknown;
-          threadGeneration?: unknown;
-          previousContextEpoch?: unknown;
-          contextEpoch?: unknown;
-        };
-      }
-    | undefined;
-  const reset = outcome?.reset;
-  if (
-    outcome?.status !== "succeeded" ||
-    reset?.previousThreadGeneration !== selected.threadGeneration ||
-    reset.threadGeneration !== selected.threadGeneration + 1 ||
-    reset.previousContextEpoch !== selected.contextEpoch ||
-    reset.contextEpoch !== selected.contextEpoch + 1
-  )
-    throw new Error("Reset did not verify a new empty operator generation");
-  return reset;
-}
-
-async function resetSession(item: SessionCatalogItem) {
-  if (
-    !confirm(
-      "Reset this session? Earlier history stays available for audit, but all new work uses a brand-new empty operator thread.",
-    )
-  )
-    return;
-  sessionLifecycleStatus.textContent = "Resetting session…";
-  const reset = await withLifecycleControl(item, async () =>
-    resetOutcome(
-      await sendCommand("SessionReset", {
-        expectedThreadGeneration: item.threadGeneration,
-        expectedContextEpoch: item.contextEpoch,
-      }),
-      item,
-    ),
-  );
-  await refreshCatalog();
-  const current = catalog.find(({ sessionId }) => sessionId === item.sessionId);
-  if (
-    !current ||
-    current.threadGeneration !== reset.threadGeneration ||
-    current.contextEpoch !== reset.contextEpoch ||
-    current.contextStartSequence <= item.contextStartSequence
-  )
-    throw new Error("Reset generation was not published to the session catalog");
-  clearSessionCursor(localStorage, item.sessionId);
-  if (selectedSessionId === item.sessionId) {
-    deliveryController.reset();
-  }
-  clearWorkStatus();
-  clearChat();
-  sessionLifecycleStatus.textContent = `Generation ${current.threadGeneration} is ready. Its operator thread starts empty with the next task.`;
-}
-
-function finishLocalDeletion(scope: HistoryScope) {
-  if (scope.kind === "all") {
-    for (const item of catalog) clearSessionCursor(localStorage, item.sessionId);
-    selectedSessionId = undefined;
-    selectedCatalogRecord = undefined;
-    localStorage.removeItem("overseer:android:selected-session");
-  } else {
-    clearSessionCursor(localStorage, scope.sessionId);
-    if (selectedSessionId === scope.sessionId) {
-      selectedSessionId = undefined;
-      selectedCatalogRecord = undefined;
-      localStorage.removeItem("overseer:android:selected-session");
-    }
-  }
-  clearWorkStatus();
-  clearChat();
-  clearTask();
-}
-
-async function verifyLocalDeletion(scope: HistoryScope) {
-  await refreshCatalog();
-  let remaining: boolean;
-  if (scope.kind === "all") {
-    remaining = catalogStatus?.hasSessions !== false;
-  } else {
-    try {
-      await Native.getSessionCatalogItem({ sessionId: scope.sessionId });
-      remaining = true;
-    } catch (error) {
-      if (!isNotFoundError(error)) throw error;
-      remaining = false;
-    }
-  }
-  if (remaining) throw new Error("Deletion finalized but local session removal did not complete");
-  sessionLifecycleStatus.textContent =
-    scope.kind === "all"
-      ? "All history owned by this device was deleted and finalized."
-      : "Session history was deleted and finalized.";
-}
-
-async function applyDeletionResult(deletion: SessionDeletionStatus) {
-  if (deletion.state === "finalized") {
-    finishLocalDeletion(deletion.scope);
-    await verifyLocalDeletion(deletion.scope);
-    return;
-  }
-  await refreshCatalog();
-  sessionLifecycleStatus.textContent =
-    deletion.state === "failed"
-      ? "Deletion failed. The session is preserved; retry deletion."
-      : deletion.state === "indeterminate"
-        ? "Deletion is uncertain. The session is preserved; retry verification."
-        : "Deletion is still in progress.";
-}
-
-async function retryDeletion(deletion: SessionDeletionStatus) {
-  if (voiceCall.phase !== "idle" || lifecycleBusy)
-    throw new Error("End voice before changing session history");
-  lifecycleBusy = true;
-  renderCatalog();
-  try {
-    sessionLifecycleStatus.textContent = "Retrying coupled deletion verification…";
-    const retryResult = sessionDeletionStatusSchema.parse(
-      await Native.retryHistoryDeletion({
-        deletionOperationId: deletion.deletionOperationId,
-      }),
-    );
-    await applyDeletionResult(retryResult);
-  } finally {
-    lifecycleBusy = false;
-    renderCatalog();
-  }
-}
-
-function parseDeletionStatus(input: unknown): SessionDeletionStatus {
-  const value = input as Partial<SessionDeletionStatus> | undefined;
-  return sessionDeletionStatusSchema.parse({
-    deletionOperationId: value?.deletionOperationId,
-    scope: value?.scope,
-    state: value?.state,
-    sessionCount: value?.sessionCount,
-    targetCount: value?.targetCount,
-    counts: value?.counts,
-  });
-}
-
-async function deleteHistory(scope: HistoryScope) {
-  const allRetryCandidate =
-    scope.kind === "all"
-      ? catalog
-          .map((item) => retryableDeletion(item))
-          .find((deletion) => deletion?.scope.kind === "all")
-      : undefined;
-  const allDecision = globalDeleteAllDecision(catalogStatus, allRetryCandidate);
-  if (scope.kind === "all" && !allDecision.enabled)
-    throw new Error(allDecision.blocker ?? "Delete all is currently blocked");
-  const retry =
-    scope.kind === "all"
-      ? allDecision.retry
-      : catalog
-          .map((item) => retryableDeletion(item))
-          .find(
-            (deletion) =>
-              deletion?.scope.kind === scope.kind &&
-              deletion.scope.kind === "session" &&
-              deletion.scope.sessionId === scope.sessionId,
-          );
-  if (retry) {
-    await retryDeletion(retry);
-    return;
-  }
-  const affected =
-    scope.kind === "all"
-      ? catalog
-      : catalog
-          .filter(({ sessionId }) => sessionId === scope.sessionId)
-          .concat(
-            selectedCatalogRecord?.sessionId === scope.sessionId ? [selectedCatalogRecord] : [],
-          );
-  if (!affected.length) throw new Error("Select a saved session first");
-  if (affected.some((item) => item.hasOutstandingWork))
-    throw new Error("Finish or cancel outstanding work before Reset or deletion");
-  let preview: DeletionPreviewResponse;
-  try {
-    preview = deletionPreviewResponseSchema.parse(await Native.previewHistoryDeletion({ scope }));
-  } catch (error) {
-    await refreshCatalog().catch(() => undefined);
-    throw error;
-  }
-  if (
-    !confirm(
-      `${scope.kind === "all" ? "Delete all history owned by this device" : "Delete this session"}? This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and ${preview.targetCount} bound operator generation${preview.targetCount === 1 ? "" : "s"}. It cannot be undone.`,
-    )
-  ) {
-    await refreshCatalog();
-    return;
-  }
-  const anchor = affected[0]!;
-  sessionLifecycleStatus.textContent = "Deleting Overseer and operator history…";
-  const deletion = await withLifecycleControl(anchor, async () => {
-    const receipt = await sendCommand(
-      scope.kind === "all" ? "HistoryDeleteAll" : "HistoryDeleteSession",
-      scope.kind === "all"
-        ? { confirmationToken: preview.confirmationToken }
-        : {
-            targetSessionId: scope.sessionId,
-            confirmationToken: preview.confirmationToken,
-          },
-    );
-    const outcome = receipt.outcome as { deletion?: unknown } | undefined;
-    if (!outcome?.deletion) throw new Error("Deletion returned no operation status");
-    return parseDeletionStatus(outcome.deletion);
-  });
-  await applyDeletionResult(deletion);
-}
+mountHistoryPanel(
+  {
+    page: (request) => Native.getSessionCatalogPage(request),
+    status: () => Native.getSessionCatalogStatus(),
+    preview: (scope) => Native.previewHistoryDeletion({ scope }),
+    retry: (deletionOperationId) => Native.retryHistoryDeletion({ deletionOperationId }),
+    change: changeHistory,
+    blocked() {
+      if (voiceCall.phase !== "idle") return "End the call first.";
+      if (!thread.ready) return "Not connected right now. Try again in a moment.";
+    },
+  },
+  "panel",
+);
 
 function showError(error: unknown) {
   setResult(feedbackMessage(error));
@@ -3168,6 +2709,8 @@ const voiceDefaults = createVoiceDefaults({
   capabilities: () => settingsCapabilities!,
   onSaved() {
     showDefaultAssistantName();
+    // The daemon can go on in another leg for another persona or Brain.
+    void legConnection.check();
   },
 });
 voiceDefaults.subscribe(publishSettingsScope);
@@ -3179,7 +2722,7 @@ configureVoicePreview((input) =>
 
 function showDefaultAssistantName() {
   const personaId = voiceDefaults.view()?.saved.settings.persona_id;
-  if (!personaId || thread.identity || voiceCall.phase !== "idle") return;
+  if (!personaId || lastIdentity || voiceCall.phase !== "idle") return;
   const persona = settingsCapabilities?.personas.find((item) => item.id === personaId);
   setActiveAssistantName(persona?.displayName, personaId);
   if (persona) rememberPersona({ id: persona.id, name: persona.displayName });
@@ -3466,7 +3009,7 @@ function finishInitialScreen() {
 }
 
 function syncVoiceUiAfterAction() {
-  renderCatalog();
+  renderControls();
   if (voiceCall.phase === "active") {
     setActivity(
       openAiMedia?.sessionStarted ? (liveSpeaking?.activity ?? "listening") : "connecting",
@@ -3474,7 +3017,7 @@ function syncVoiceUiAfterAction() {
   } else setActivity("idle");
 }
 
-function assistantStarter(refreshCatalogOnError = false) {
+function assistantStarter() {
   // A slow permission/visibility or bridge response must not attach the invocation to a later call.
   const target = thread.target;
   const session = thread.identity;
@@ -3500,10 +3043,7 @@ function assistantStarter(refreshCatalogOnError = false) {
     closePanel();
     if (!active) {
       void startVoice({ assistant: true, captureId })
-        .catch((error) => {
-          showError(error);
-          if (refreshCatalogOnError) void refreshCatalog().catch(showError);
-        })
+        .catch(showError)
         .finally(syncVoiceUiAfterAction);
     }
     return true;
@@ -3526,13 +3066,12 @@ function consumeAndStartAssistantVoice(
     startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,
     awaitEnding: () => (voiceCall.ending ?? Promise.resolve()).catch(showError),
-    reconnectThread,
+    reconnectThread: legConnection.check,
   });
 }
 
-function startupBackgroundReads(includeCatalog: boolean) {
+function startupBackgroundReads() {
   return [
-    ...(includeCatalog ? [refreshCatalog().catch(showError)] : []),
     loadSettings().catch(showError),
     refreshMusicPlaybackAccess().catch(showError),
     refreshDefaultAssistantAccess().catch(showError),
@@ -3549,6 +3088,12 @@ function renderAndroidAppVersion(raw?: string) {
       : `v${version}`;
 }
 
+/** The app opens on the conversation. The assistant gesture opens a call instead. */
+function openChat() {
+  chatDrawerController.open();
+  void legConnection.check();
+}
+
 async function displayApp(status: EnrollmentStatus) {
   renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
@@ -3562,7 +3107,6 @@ async function displayApp(status: EnrollmentStatus) {
   if (!status.enrolled)
     deactivatePhoneInbox("Phone inbox unavailable.", { clearNotifications: true });
   voice.hidden = !status.enrolled;
-  sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
   settingsPanel.hidden = !status.enrolled;
   callShell.setEnrolled(enrolled);
@@ -3577,6 +3121,12 @@ async function displayApp(status: EnrollmentStatus) {
     void phoneLineController?.stop().catch(() => undefined);
   }
   syncHealthPolling();
+  if (enrolled) {
+    isSignedOut = false;
+    restoreDraft();
+    void outbox.restore();
+  }
+  if (isIPad && enrolled) openChat();
   finishInitialScreen();
   if (enrolled) void configureCalendar().catch(showError);
   if (isIPad) {
@@ -3589,7 +3139,7 @@ async function displayApp(status: EnrollmentStatus) {
       .catch(showError)
       .then(() => callAudio.offerNotifications())
       .catch(showError);
-    await Promise.all([refreshCatalog().catch(showError), loadSettings().catch(showError)]);
+    await loadSettings().catch(showError);
     await openPhoneInboxAction();
     return;
   }
@@ -3606,6 +3156,7 @@ async function displayApp(status: EnrollmentStatus) {
     onEnrolledReady: () => {
       renderConnectionBadge();
     },
+    openChat,
     offerLocation: async () => {
       await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
       await Native.callMotion?.({ offer: true }).then(renderCallMotion).catch(showError);
@@ -3614,14 +3165,14 @@ async function displayApp(status: EnrollmentStatus) {
       void Native.callLocation({}).then(renderCallLocation).catch(showError);
       void Native.callMotion?.({}).then(renderCallMotion).catch(showError);
     },
-    loadBackgroundReads: async (includeCatalog) => {
-      await Promise.all(startupBackgroundReads(includeCatalog));
+    loadBackgroundReads: async () => {
+      await Promise.all(startupBackgroundReads());
     },
-    startBackgroundReads: (includeCatalog) => {
-      void Promise.all(startupBackgroundReads(includeCatalog));
+    startBackgroundReads: () => {
+      void Promise.all(startupBackgroundReads());
     },
     offerNotifications: () => callAudio.offerNotifications(),
-    startAssistantVoice: assistantStarter(true),
+    startAssistantVoice: assistantStarter(),
     discardCapture: discardScreen,
   });
   await openPhoneInboxAction();
@@ -3645,9 +3196,9 @@ if (isIPad) {
       document.querySelector("dialog[open], :popover-open")
     )
       return;
-    if (event.key === "," || event.key.toLowerCase() === "l") {
+    if (event.key === ",") {
       event.preventDefault();
-      document.documentElement.dataset.panel = event.key === "," ? "settings" : "sessions";
+      document.documentElement.dataset.panel = "settings";
     } else if (event.key.toLowerCase() === "j") {
       event.preventDefault();
       closePanel();
@@ -3667,19 +3218,6 @@ scanButton.addEventListener("click", () => {
     })
     .catch(showError);
 });
-$("#new-session").addEventListener("click", () => void openThread().catch(showError));
-$("#resume-last-thread").addEventListener("click", () => {
-  const target = lastResumableThread();
-  if (target) void openThread(target).catch(showError);
-});
-deleteAllSessionsButton.addEventListener(
-  "click",
-  () => void deleteHistory({ kind: "all" }).catch(showLifecycleError),
-);
-loadMoreSessionsButton.addEventListener(
-  "click",
-  () => void loadMoreCatalog().catch(showLifecycleError),
-);
 function toggleVoice() {
   if (
     voiceCall.phase === "connecting" ||
@@ -3705,7 +3243,7 @@ interruptButton.addEventListener("click", () => {
   ).catch(showError);
 });
 cancelButton.addEventListener("click", () => {
-  const taskId = stopTarget();
+  const taskId = ownWork.stopTarget();
   if (cancelButton.disabled || !taskId) return;
   stoppingTaskId = taskId;
   updateComposer();
@@ -3726,7 +3264,7 @@ function renderSelectedFiles() {
       selectedFiles.delete(file);
       renderSelectedFiles();
     });
-    remove.disabled = !!submittingTaskId;
+    remove.disabled = !!composerMessage;
     pickedFiles.append(remove);
   }
   pickedFiles.hidden = !selectedFiles.size;
@@ -3772,62 +3310,104 @@ taskForm.addEventListener("submit", (event) => {
   chatDrawerController.open();
   void submitTypedTask().catch(showError);
 });
-async function submitInstruction(instruction: string, files: File[], clearComposerFor?: string) {
-  if (!thread.target) await openThread();
-  if (!thread.ready || submittingTaskId) return;
-  const taskId = crypto.randomUUID();
-  const session = thread.identity;
-  if (!session) return;
-  submittingTaskId = taskId;
-  activeTaskId ??= taskId;
+const DRAFT_KEY = "overseer:android:draft";
+/** What is typed but not sent stays, also when the app is closed. */
+function saveDraft() {
+  if (taskInput.value) localStorage.setItem(DRAFT_KEY, taskInput.value);
+  else localStorage.removeItem(DRAFT_KEY);
+}
+function restoreDraft() {
+  if (!taskInput.value) taskInput.value = localStorage.getItem(DRAFT_KEY) ?? "";
+  updateComposer();
+}
+/** This message is still in the composer, until it arrived or has to wait. */
+let composerMessage: UnsentMessage | undefined;
+function takeOutOfComposer({ text, files }: UnsentMessage) {
+  if (taskInput.value.trim() === text) taskInput.value = "";
+  for (const file of files) selectedFiles.delete(file);
+  saveDraft();
   renderSelectedFiles();
+}
+function putBackIntoComposer({ text, files }: UnsentMessage) {
+  taskInput.value = [text, taskInput.value.trim()].filter(Boolean).join("\n\n");
+  for (const file of files) selectedFiles.add(file);
+}
+
+const outbox = createOutbox({
+  store: deviceUnsentStore(),
+  // One that was on its way before can be in the chat already, once that has everything.
+  canSend: ({ isTried }) => thread.ready && !lifecycleBusy && (!isTried || isCaughtUp),
+  hasArrived: ({ taskId }) => chat.hasRequest(taskId),
+  send: sendMessage,
+  onChange() {
+    if (composerMessage && outbox.sending !== composerMessage) {
+      const message = composerMessage;
+      composerMessage = undefined;
+      takeOutOfComposer(message);
+    }
+    updateComposer();
+  },
+  onSettled(message, error) {
+    if (error === undefined) {
+      if (composerMessage === message) takeOutOfComposer(message);
+    } else {
+      if (composerMessage !== message) putBackIntoComposer(message);
+      saveDraft();
+      showError(error);
+    }
+    if (composerMessage === message) composerMessage = undefined;
+    renderSelectedFiles();
+  },
+});
+
+async function sendMessage({ taskId, text, files }: UnsentMessage) {
+  const session = thread.identity;
   try {
+    if (!session) throw new Error("Not connected");
     const attachmentIds = [];
     for (const file of files) attachmentIds.push(await uploadFile(file, session));
-    if (thread.identity !== session) throw new Error("Thread changed while preparing the message");
+    if (thread.identity !== session) throw new Error("The connection changed");
     await sendCommand(
       "TaskSteer",
-      { instruction, ...(attachmentIds.length ? { attachmentIds } : {}) },
+      { instruction: text, ...(attachmentIds.length ? { attachmentIds } : {}) },
       taskId,
     );
-    if (thread.identity?.sessionId === session.sessionId) {
-      if (clearComposerFor !== undefined && taskInput.value.trim() === clearComposerFor)
-        taskInput.value = "";
-      for (const file of files) selectedFiles.delete(file);
-    }
   } catch (error) {
-    clearTask(taskId);
-    throw error;
-  } finally {
-    submittingTaskId = undefined;
-    renderSelectedFiles();
+    if (thread.ready && thread.identity === session) throw error;
+    throw new Interrupted("The connection was lost. Try again in a moment.", { cause: error });
   }
 }
 async function submitTypedTask() {
   const instruction = taskInput.value.trim();
-  if (taskInput.disabled || !instruction) return;
+  if (!enrolled || !instruction) return;
   const btwQuestion = parseBtwCommand(instruction);
   if (btwQuestion !== null) {
-    chatDrawerController.open();
-    if (!thread.target) await openThread();
-    if (!thread.ready) throw new Error("Control session is not ready");
+    if (!thread.ready)
+      return setResult("A side question needs the connection. Yours stays here until it is back.");
     btwDrawer.ask(btwQuestion);
-    if (taskInput.value.trim() === instruction) {
-      taskInput.value = "";
-      updateComposer();
-    }
+    taskInput.value = "";
+    saveDraft();
+    updateComposer();
     return;
   }
-  await submitInstruction(instruction, [...selectedFiles], instruction);
+  if (composerMessage) return;
+  const message = outbox.add(instruction, [...selectedFiles]);
+  if (outbox.sending !== message) return takeOutOfComposer(message);
+  composerMessage = message;
+  // From here on the outbox keeps it.
+  localStorage.removeItem(DRAFT_KEY);
+  renderSelectedFiles();
 }
 async function submitEditedTable(markdown: string) {
-  chatDrawerController.open();
-  if (!thread.target) await openThread();
-  if (!thread.ready) throw new Error("Control session is not ready.");
-  if (activeTaskId) throw new Error("The operator is already handling a task.");
-  await submitInstruction(markdown, []);
+  if (!thread.ready)
+    throw new Error("Not connected right now. Your changes stay here, so try again in a moment.");
+  if (ownWork.running) throw new Error("The operator is already handling a task.");
+  await sendMessage({ taskId: crypto.randomUUID(), text: markdown, files: [] });
 }
-taskInput.addEventListener("input", updateComposer);
+taskInput.addEventListener("input", () => {
+  if (!composerMessage) saveDraft();
+  updateComposer();
+});
 taskInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
     event.preventDefault();
@@ -3840,7 +3420,6 @@ function respondToApproval(decision: "approve" | "deny") {
   void sendCommand("ApprovalRespond", { approvalId: pending.approvalId, decision }, pending.taskId)
     .then(() => {
       if (pendingApproval === pending) showPendingPrompt(null);
-      void refreshCatalog().catch(() => undefined);
     })
     .catch(showError);
 }
@@ -3867,13 +3446,12 @@ questionForm.addEventListener("submit", (event) => {
   )
     .then(() => {
       if (pendingQuestion === pending) showPendingPrompt(null);
-      void refreshCatalog().catch(() => undefined);
     })
     .catch(showError);
 });
 revokeButton.addEventListener("click", () => {
   if (lifecycleBusy) {
-    showLifecycleError(new Error("Wait for the current lifecycle operation before revoking"));
+    showError(new Error("Wait until your history is changed, then try again."));
     return;
   }
   if (!confirm("Revoke this device? A new one-time QR will be required.")) return;
@@ -3884,10 +3462,10 @@ revokeButton.addEventListener("click", () => {
       : Promise.resolve()
   )
     .then(() => {
-      liveCamera.invalidateOwnerProfile();
-      thread.forget();
-      clearTask();
-      clearChat();
+      // From here on nothing connects again.
+      isSignedOut = true;
+      forgetChat();
+      forgetUnsent();
       return Native.disconnectControl();
     })
     .then(() => Native.revoke())
@@ -3925,7 +3503,7 @@ void Native.addListener("controlStatus", (event) => {
       .then((session) => {
         setSessionConnection(mediaRecovery ? "Reconnecting voice" : connectedVoiceLabel());
         void phoneInboxHost?.sync().then(phoneInboxOpener.run);
-        renderCatalog();
+        renderControls();
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
         void recoverOpenAiMedia().catch(showError);
@@ -3966,11 +3544,13 @@ void Native.addListener("controlStatus", (event) => {
   if (event.terminal) {
     liveCamera.invalidateOwnerProfile();
     thread.forget();
-    commandReceipts.rejectAll("Control session refused");
+    commandReceipts.rejectAll("The connection was refused");
     setSessionConnection("Disconnected");
     if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
       void stopVoice().catch(showError);
     updateComposer();
+    // The leg can be gone. The daemon names another.
+    void legConnection.check();
     return;
   }
   if (
@@ -3980,7 +3560,7 @@ void Native.addListener("controlStatus", (event) => {
     voiceCall.phase !== "ending" &&
     !openAiMedia.survivesControlDisconnect
   ) {
-    void stopVoice().then(reconnectThread).catch(showError);
+    void stopVoice().catch(showError);
   }
   updateComposer();
   setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Disconnected");
@@ -3997,6 +3577,8 @@ void Native.addListener("foregroundLost", () => {
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;
+  chat.away();
+  legConnection.wake();
   syncHealthPolling();
   if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
     void stopVoice(true, true).catch(showError);
@@ -4013,6 +3595,8 @@ void Native.addListener("foregroundReady", (event) => {
   foregroundEpoch = new AbortController();
   const signal = foregroundEpoch.signal;
   suspended = false;
+  isSignedOut = false;
+  chat.back();
   reminderStrip.refresh();
   deactivatePhoneInbox("Device resumed.");
   if (enrolled && thread.ready) void phoneInboxHost?.sync().then(phoneInboxOpener.run);
@@ -4037,14 +3621,9 @@ void Native.addListener("foregroundReady", (event) => {
     return;
   }
   // The active service owns this socket even across an Activity resume.
-  if (voiceCall.phase === "active" || event.resuming) {
-    if (voiceCall.phase === "active") void liveCamera.syncAvailability();
-    return;
-  }
-  void (voiceCall.ending ?? Promise.resolve())
-    .catch(showError)
-    .then(reconnectThread)
-    .catch(showError);
+  if (voiceCall.phase === "active") void liveCamera.syncAvailability();
+  // Native restores the connection to the last leg itself, if that is still the one.
+  else void legConnection.check();
 });
 
 if (initialEnrollment) {

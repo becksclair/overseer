@@ -52,7 +52,8 @@ const snapshot = (...items: PhoneInboxItem[]): PhoneInboxSnapshot => ({
   updatedAt: at(14),
   recordCalls: false,
 });
-const calls = (...items: PhoneInboxItem[]) => outsideCalls(snapshot(...items), "owner-1", NOW);
+const calls = (...items: PhoneInboxItem[]) =>
+  outsideCalls(snapshot(...items), (id) => id === "owner-1", NOW);
 const row = (id: string, minute: number, text = id): IdentifiedRow => ({
   id,
   role: "assistant",
@@ -116,7 +117,7 @@ test("only calls of the open conversation that the inbox still has get a card", 
     { expiresAt: at(30) },
   ];
   for (const more of none) expect(calls(item(more))).toEqual([]);
-  expect(outsideCalls(snapshot(item({ sessionId: undefined })), undefined, NOW)).toEqual([]);
+  expect(outsideCalls(snapshot(item({ sessionId: undefined })), () => true, NOW)).toEqual([]);
   // A question that ended the call for now is one, too. The same kind without a call is not.
   expect(calls(item({ kind: "owner_decision" }))).toHaveLength(1);
 });
@@ -198,7 +199,7 @@ test("the cards go with the snapshot, and at the end of an item without a newer 
   const show = mock((_calls: readonly OutsideCall[]) => {});
   const shown = () => show.mock.lastCall![0].map(({ callId }) => callId);
   let sessionId: string | undefined = "owner-1";
-  const update = showOutsideCalls(() => sessionId, show);
+  const update = showOutsideCalls((id) => id === sessionId, show);
 
   const later = item({ itemId: "item-2", expiresAt: at(90) });
   update(snapshot(item(), later, item({ itemId: "far", expiresAt: "2099-01-01T00:00:00.000Z" })));

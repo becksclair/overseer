@@ -144,6 +144,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   let pluginMethods = methods([
     "status", "callLocation", "callCalendar", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
     "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
+    "getConversationPage", "getConversationUpdates",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
@@ -341,6 +342,8 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     }
   }
 
+  @objc func getConversationPage(_ call: CAPPluginCall) { execute(call) }
+  @objc func getConversationUpdates(_ call: CAPPluginCall) { execute(call) }
   @objc func getSessionCatalogStatus(_ call: CAPPluginCall) { execute(call) }
   @objc func getSessionCatalogPage(_ call: CAPPluginCall) { execute(call) }
   @objc func getSessionCatalogItem(_ call: CAPPluginCall) { execute(call) }

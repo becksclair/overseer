@@ -9,7 +9,6 @@ export function installCalls(catalogItem) {
       if (item.plugin === plugin && item.event === event) item.callback(structuredClone(data));
   };
   let epoch = 0;
-  let sequence = 10;
   const qa = (window.qaCall = {
     microphone: "granted",
     catalogItem,
@@ -19,10 +18,19 @@ export function installCalls(catalogItem) {
     hold: undefined,
     background: () => emit("SecureCredential", "foregroundLost", {}),
     foreground: () => emit("SecureCredential", "foregroundReady", { resuming: true }),
-    /** Sends what a page test stored in `history`: control messages and events, in order. */
-    history: [],
+    connects: [],
     sent: [],
     receive: (message) => control(message),
+    /** The network goes, and the native side finds it again. */
+    drop() {
+      qa.offline = true;
+      const { sessionId, provider } = session;
+      emit("SecureCredential", "controlStatus", { state: "reconnecting", sessionId, provider });
+    },
+    restore() {
+      qa.offline = false;
+      open();
+    },
     /** What the phone inbox has from now on. `null` ends this device's access to it. */
     setInbox(snapshot) {
       qa.inbox = snapshot;
@@ -33,36 +41,39 @@ export function installCalls(catalogItem) {
   const control = (message) =>
     emit("SecureCredential", "controlMessage", { message: JSON.stringify(message) });
   let session;
-  const event = (type, payload, extra) =>
-    control({
-      type: "event",
-      event: {
-        protocolVersion: 1,
-        sessionId: session.sessionId,
-        provider: session.provider,
-        connectionEpoch: epoch,
-        eventId: "qa-" + ++sequence,
-        sequence,
-        createdAt: new Date().toISOString(),
-        source: "system",
-        ingestionPolicy: "exclude",
-        type,
-        payload,
-        ...extra,
-      },
-    });
+  /** Something of this device's own leg, which the daemon numbers and keeps. */
+  const event = async (type, payload, extra) => {
+    const added = await window.addToConversation(type, payload, extra);
+    control({ type: "event", event: { ...added, connectionEpoch: epoch } });
+  };
   qa.event = event;
+  const reach = () => {
+    if (qa.offline) throw Object.assign(new Error("Overseer is unreachable."), { code: "OFFLINE" });
+    if (qa.revoked) throw Object.assign(new Error("Unauthorized"), { code: "HTTP_403" });
+  };
+  const open = () => {
+    session = { ...session, connectionEpoch: ++epoch };
+    control(session);
+    return event("SessionReady", { owner: "android", resumed: true });
+  };
   const native = {
+    getConversationPage(request) {
+      reach();
+      return window.readConversation("page", request);
+    },
+    getConversationUpdates({ after }) {
+      reach();
+      return window.readConversation("updates", after);
+    },
     checkPermissions: () => ({ microphone: qa.microphone }),
     requestPermissions: () => ({ microphone: qa.microphone }),
-    connectControl({ sessionId, provider }) {
-      if (qa.offline)
-        throw Object.assign(new Error("Overseer is unreachable."), { code: "OFFLINE" });
+    async connectControl({ sessionId, provider, mode, afterSequence }) {
+      reach();
+      qa.connects.push({ sessionId, mode, afterSequence });
       session = {
         type: "session",
         sessionId,
         provider,
-        connectionEpoch: ++epoch,
         recipientId: "android:test",
         owner: "android",
         threadGeneration: 1,
@@ -70,19 +81,20 @@ export function installCalls(catalogItem) {
         persona: catalogItem.persona,
         livePersona: { provider: "openai", voice: "marin" },
       };
-      control(session);
-      for (const item of qa.history) {
-        if (item.call) control(item);
-        else event(...item);
-      }
-      event("SessionReady", { owner: "android", resumed: true });
+      await open();
       return {};
     },
     getSessionCatalogItem: ({ sessionId }) => ({ ...qa.catalogItem, sessionId }),
     disconnectControl: () => ({ closed: true }),
-    sendControl({ message }) {
+    async sendControl({ message }) {
       const request = JSON.parse(message);
       qa.sent.push(request);
+      if (request.type === "TaskSteer") {
+        const { taskId, payload } = request;
+        const submission = { text: payload.instruction, attachments: [] };
+        await event("TaskAccepted", { title: payload.instruction, submission }, { taskId });
+        control({ type: "command", commandId: request.commandId, duplicate: false });
+      }
       if (request.type === "phone_inbox.request" && request.action === "get")
         control({
           type: "phone_inbox.response",
@@ -130,6 +142,7 @@ export function installCalls(catalogItem) {
     stop: () => ({}),
     removeListener: () => ({}),
     offerNotifications: () => ({}),
+    consumePhoneInboxAction: () => ({ target: null }),
   };
   const bridge = window.Capacitor;
   const methods = [
