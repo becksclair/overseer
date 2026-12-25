@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import { until } from "@overseer/test-support";
+import { CONTROL_TAKEN_OVER } from "@overseer/protocol";
+import { arrival, roundTrip, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -398,6 +399,33 @@ test("reconnecting keeps them, and handing the conversation to another owner end
   await job.connect({ type: "resume", lastEventSequence: 0, owner: "android" });
   expect(await job.remind("Cancel the hotel")).toMatchObject({ kind: "denied" });
   expect(job.reminders()).toEqual(["Book the hotel"]);
+});
+
+test("another desktop goes on with the job and the dropped call of the one it displaced", async () => {
+  await using job = await delegatedJob();
+  const displaced = Promise.withResolvers<{ code: number; reason: string }>();
+  job.inbox.socket.addEventListener("close", ({ code, reason }) =>
+    displaced.resolve({ code, reason }),
+  );
+  await openAiCall(job.runtime, "DELETE", {
+    connectionEpoch: job.connectionEpoch,
+    reason: "media-recovery",
+  });
+
+  const { inbox, connectionEpoch } = await job.connect({ type: "resume", lastEventSequence: 0 });
+  const recovered = await openAiCall(job.runtime, "POST", { connectionEpoch });
+  expect(recovered.ok).toBeTrue();
+  expect(await arrival(displaced.promise, "the close")).toEqual(CONTROL_TAKEN_OVER);
+  await roundTrip(inbox.socket);
+
+  expect(job.ledger.currentSessionConnection("voice-1")).toMatchObject({
+    connectionEpoch,
+    owner: "desktop",
+  });
+  expect(job.ledger.liveCallId("voice-1")).toBeDefined();
+  expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
+  await job.finish();
+  await until(() => job.ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskCompleted"));
 });
 
 test("what she asked for as she hung up reaches her phone if it cannot start", async () => {

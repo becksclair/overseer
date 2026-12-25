@@ -24,6 +24,7 @@ import {
   callConnectSurfaceSchema,
   analysisCompanionRequestSchema,
   type AnalysisActionClientMessage,
+  CONTROL_TAKEN_OVER,
   computerUseControlSchema,
   desktopSpeechSchema,
   ownerMessageEventId,
@@ -302,6 +303,7 @@ import {
   type PluginMcpApproval,
   type AnalysisReadoutControlMessage,
   callBriefRequestSchema,
+  conversationSeenSchema,
   type CallCostUpdatedControlMessage,
   type SessionCall,
   type SessionCallControlMessage,
@@ -337,6 +339,10 @@ import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-so
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
+import { createConversationFeed } from "./conversation-feed.ts";
+import type { ConversationReader, Reader } from "./conversation-reader.ts";
+import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
+import { readableConversation } from "./main-conversation.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -709,6 +715,8 @@ export type ControlServiceOptions = {
   phoneDataScrubber?: AsyncPersonalDataScrubber;
   /** The voice calls of a session, for the cards in its chat. */
   sessionCalls?: (sessionId: string) => SessionCall[];
+  /** The owner's one conversation, for all of their devices. */
+  conversation?: ConversationReader;
   /** Writes a missing brief. The changed call is broadcast. */
   retryCallBrief?: (sessionId: string, callId: string) => void;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
@@ -876,6 +884,8 @@ export type ControlServiceOptions = {
   displayAssetRoots?: DisplayAssetRoots;
 };
 
+const readerOf = (auth: AuthPrincipal): Reader =>
+  auth.kind === "device" ? { deviceId: auth.deviceId } : {};
 const sessionCallMessage = (sessionId: string, call: SessionCall) =>
   JSON.stringify({ type: "session.call", sessionId, call } satisfies SessionCallControlMessage);
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -1653,13 +1663,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
   function trackDeviceHttp(auth: AuthPrincipal, method: string, path: string) {
     if (auth.kind !== "device") return;
 
-    // The reminder strip, the iPad's alerts, the usage panel and post-call receipt refresh without user input.
+    // The reminder strip, the iPad's alerts, the usage panel, the post-call receipt and a chat that
+    // catches up refresh without user input.
     // Other reads (including the watch's mid-call enrollment check) still count.
     if (
       method === "GET" &&
       (path === "/v1/reminders" ||
         path === "/v1/alerts" ||
         path === "/v1/usage" ||
+        path === "/v1/conversation/updates" ||
         sessionUsagePath.test(path))
     )
       return;
@@ -2286,6 +2298,49 @@ export function createControlService(options: ControlServiceOptions = {}) {
     notifyDaemonDraftsChanged(ledger.database);
   };
 
+  /**
+   * Whether a desktop gave up this connection while its session was still being prepared. Starting
+   * it now would displace the connection that the same app has made since.
+   */
+  function isOutrun(socket: ServerWebSocket<SocketData>, sessionId: string): boolean {
+    const { clientId } = socket.data;
+    if (socket.data.principal.kind !== "admin") return false;
+    if (!clients.has(socket)) return true;
+    // In the order in which they were opened.
+    const opened = [...clients];
+    return opened
+      .slice(opened.findIndex(([other]) => other === socket) + 1)
+      .some(([, later]) => later.clientId === clientId && later.sessionId === sessionId);
+  }
+
+  /** The device behind a socket, if the session it is connected to opens the shared history to it. */
+  const conversationReader = (data: SocketData) =>
+    data.sessionId &&
+    data.sessionChannel !== "phone_call" &&
+    readableConversation(ledger.database, data.sessionId)
+      ? readerOf(data.principal)
+      : undefined;
+  const conversationFeed =
+    options.conversation &&
+    createConversationFeed({
+      ledger,
+      conversation: options.conversation,
+      *listeners() {
+        for (const [socket, data] of clients) {
+          const { sessionId, epoch } = data;
+          if (!sessionId || socket.readyState !== 1 || data.sessionChannel === "phone_call")
+            continue;
+          if (ledger.currentSessionConnection(sessionId)?.connectionEpoch !== epoch) continue;
+          yield {
+            ...readerOf(data.principal),
+            sessionId,
+            send: (message) => void socket.send(message),
+          };
+        }
+      },
+      onError: options.onError,
+    });
+
   const publish = (event: EventEnvelope) => {
     note("session.event", { session: event.sessionId, event });
     if (event.type === "SessionOwnerChanged") {
@@ -2316,6 +2371,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
     }
+    conversationFeed?.event(event);
     try {
       const batch = ledger.voiceUpdateProjectionForEvent(event);
       if (!batch) return;
@@ -2457,17 +2513,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
           store: ledger.objectives,
           readBody: readBoundedRequestBody,
         });
+      const conversationRoute = matchConversationRoute(url.pathname);
+      if (conversationRoute)
+        return handleConversationRoute({
+          request,
+          match: conversationRoute,
+          reader: readerOf(authenticated),
+          conversation: options.conversation,
+        });
       const assetMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/assets\/([a-zA-Z0-9-]+)$/);
       if (assetMatch && request.method === "GET") {
         try {
           const sessionId = decodeURIComponent(assetMatch[1]!);
-          if (authenticated.kind === "device")
+          const assetId = assetMatch[2]!;
+          // What the shared history shows, each of the owner's devices can open.
+          if (
+            authenticated.kind === "device" &&
+            !options.conversation?.showsAsset(readerOf(authenticated), sessionId, assetId)
+          )
             ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
-          return await attachments.assetResponse(
-            sessionId,
-            assetMatch[2]!,
-            request.headers.get("range"),
-          );
+          return await attachments.assetResponse(sessionId, assetId, request.headers.get("range"));
         } catch (error) {
           if (busy(error)) return ledgerBusy();
           return errorResponse("not_found", "Asset not found", 404);
@@ -5318,6 +5383,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.isPhoneCallSession?.(init.sessionId) === true;
             let epoch: number;
             try {
+              if (isOutrun(socket, init.sessionId))
+                throw new Error("This app has connected again in the meantime");
               // Reject a future cursor before the new epoch can supersede an active call.
               // Read the actual replay after commit so it includes events arriving during setup.
               if (init.mode === "resume" && init.afterSequence > 0) {
@@ -5435,6 +5502,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
+                // Older apps of enrolled devices do not know the code and could connect in a loop.
+                if (data.principal.kind === "admin" && prior.principal.kind === "admin")
+                  try {
+                    previous.close(CONTROL_TAKEN_OVER.code, CONTROL_TAKEN_OVER.reason);
+                  } catch {
+                    /* closed concurrently */
+                  }
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
@@ -6205,10 +6279,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (value?.type === "session.call.brief") {
             const { sessionId, callId } = callBriefRequestSchema.parse(value);
-            if (sessionId !== data.sessionId || !data.epoch)
+            const reader = conversationReader(data);
+            if (
+              sessionId !== data.sessionId &&
+              !(
+                reader &&
+                options.conversation
+                  ?.calls(reader, sessionId)
+                  .some((call) => call.callId === callId)
+              )
+            )
               throw new Error("The call belongs to another session");
-            ledger.assertCurrentConnection(sessionId, "openai", data.epoch);
+            if (!data.sessionId || !data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
             options.retryCallBrief?.(sessionId, callId);
+            return;
+          }
+          if (value?.type === "conversation.seen") {
+            const { sessionId, throughSequence } = conversationSeenSchema.parse(value);
+            const reader = conversationReader(data);
+            const through =
+              sessionId === data.sessionId || !reader
+                ? undefined
+                : options.conversation?.readThrough(reader, sessionId, throughSequence);
+            if (through === undefined) throw new Error("This leg is not part of the conversation");
+            options.onSeen?.(sessionId, through);
             return;
           }
           if (isBtwWsMessage(value)) {
@@ -8035,6 +8130,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }
       }
+      conversationFeed?.call(sessionId, call);
     },
     broadcastCallCostUpdated(voiceSessionId: string, logicalCallId?: string): void {
       const rollup = callUsage(voiceSessionId, logicalCallId);
@@ -8524,6 +8620,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       liveVideoTelemetry.clear();
       if (ownsPhoneLineControl) phoneLineControl.close();
       stopSessionPlanBroadcast();
+      conversationFeed?.close();
       stopInboxChanges();
       inboxDelivery.close();
       options.desktopAccess?.close();
