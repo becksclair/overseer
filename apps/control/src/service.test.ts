@@ -324,7 +324,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "marta",
-          revision: 9,
+          revision: 10,
           language: "es-ES",
           voices: [
             { id: "senda", label: "Senda", outputGainDb: 3.5 },
@@ -366,7 +366,7 @@ describe("control service", () => {
         }),
         expect.objectContaining({
           id: "sky",
-          revision: 20,
+          revision: 21,
           voices: kateVoices,
         }),
       ]);
@@ -2384,7 +2384,7 @@ describe("control service", () => {
           owner: scenario.owner,
           threadGeneration: 1,
           contextEpoch: 1,
-          persona: { id: "sky", revision: 20, displayName: "Kate" },
+          persona: { id: "sky", revision: 21, displayName: "Kate" },
         });
         expect(session.livePersona).toEqual({
           provider: "openai",

@@ -32,6 +32,7 @@ import {
   OnePasswordError,
   type OnePasswordSecretPlane,
 } from "./onepassword-secrets.ts";
+import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
 import type {
   CachedMcpTool,
   CachedMcpToolAnnotations,
@@ -351,6 +352,9 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
  */
 export type AllowedCallOutcome = "done" | "refused" | "not_run" | "unreadable" | "unknown";
 
+/** What the owner answered, or why not. `says` tells it to the model whose call it was. */
+export type OwnerAnswer = { outcome: PluginApprovalOutcome; to?: string; says: string };
+
 export type PortableMcpCallAuthorization = (invocation: {
   plugin: string;
   server: string;
@@ -372,6 +376,8 @@ export type PortableMcpCallAuthorization = (invocation: {
   subject?: readonly unknown[];
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
+  /** Says how it went with the owner. A call that needs no answer from them has nothing to say. */
+  answered?: (answer: OwnerAnswer) => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   signal?: AbortSignal;
