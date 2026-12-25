@@ -1313,7 +1313,8 @@ export class Ledger {
     if (version < 67 || !hasContextPointersFts)
       this.transaction(() => {
         migrateContextPointers(this.database);
-        this.database.exec("PRAGMA user_version = 67");
+        // A later ledger that only lost the search table keeps its version.
+        if (version < 67) this.database.exec("PRAGMA user_version = 67");
       });
     if (version < 68)
       this.transaction(() => {
@@ -1467,17 +1468,25 @@ export class Ledger {
           PRAGMA user_version = 80;
         `);
       });
-    if (version < 81 && !this.conversationMove.error)
-      try {
-        this.transaction(() => {
-          const unreadable = moveToMainConversation(this.database, new Date().toISOString());
-          if (unreadable.length > 0) this.conversationMove = { unreadableSessions: unreadable };
-          this.database.exec("PRAGMA user_version = 81");
-        });
-      } catch (error) {
-        if (version === 0) throw error;
-        this.conversationMove = { error };
-      }
+    if (version < 81 && !this.moveToMainConversation(version)) return;
+    // Add later versions below. They never run on a ledger whose move failed.
+  }
+
+  /** Returns false if the move failed. The ledger then keeps the version it had before. */
+  private moveToMainConversation(version: number): boolean {
+    if (this.conversationMove.error) return false;
+    try {
+      this.transaction(() => {
+        const unreadable = moveToMainConversation(this.database, new Date().toISOString());
+        if (unreadable.length > 0) this.conversationMove = { unreadableSessions: unreadable };
+        this.database.exec("PRAGMA user_version = 81");
+      });
+      return true;
+    } catch (error) {
+      if (version === 0) throw error;
+      this.conversationMove = { error };
+      return false;
+    }
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

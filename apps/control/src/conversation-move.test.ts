@@ -211,6 +211,25 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     }
   });
 
+  test("a lost search table is repaired without going back to an earlier version", () => {
+    const { path } = oldLedger();
+    const first = outcome(path);
+    using(path, (ledger) => ledger.database.exec("DROP TABLE context_pointers_fts"));
+    expect(outcome(path)).toEqual(first);
+
+    // A ledger from before the move keeps its version too while the move cannot be made.
+    const old = oldLedger();
+    mkdirSync(join(old.backup, "occupied"), { recursive: true });
+    {
+      using database = new Database(old.path);
+      database.exec("DROP TABLE context_pointers_fts");
+    }
+    using(old.path, (ledger) => {
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 80 });
+      expect(ledger.contextPointers.searchPointers("kate-desktop", "tortoise")).toHaveLength(1);
+    });
+  });
+
   test("the backup is a complete, private copy from before the first change, and stays", () => {
     const { directory, path, backup } = oldLedger();
     using(path, () => {});

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -16,7 +17,6 @@ import {
   managerFor,
   openAiCall,
   taskCommand,
-  until,
 } from "./runtime-fixture.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
