@@ -2000,7 +2000,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     currentDispatchScope(expected) !== undefined;
   /**
    * Whether the app that asked was also the last to have the conversation. What a request may read
-   * and do by itself needs this: a reconnect of that app keeps it, and a takeover ends it.
+   * and do by itself needs this: a reconnect of that app keeps it, and a takeover by another one
+   * suspends it.
    */
   const heldByAsker = (expected: DaemonToolScope) =>
     currentDispatchScope(expected)?.ownerId === expected.ownerId;
