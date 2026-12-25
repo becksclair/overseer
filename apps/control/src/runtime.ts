@@ -7011,15 +7011,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? knownCallId(continued)
                   : (voiceCallId ?? desktopAttemptId),
             };
-            const { snapshot: initialContext, allTasksTerminal } = ledger.captureContextSnapshot(
-              snapshotRequest,
-              later,
-            );
-            // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
-            const newestTurn = initialContext.dialogue[0];
-            const newestAt = newestTurn
-              ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
-              : Number.NaN;
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
             const drained = Promise.withResolvers<void>();
@@ -7264,6 +7255,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (ownerBriefing?.diagnosticSummary) {
                 console.log(`Owner briefing attached: ${ownerBriefing.diagnosticSummary}`);
               }
+              // Nothing below waits before the call is sent this, so its words and what is recorded
+              // for them are read at the same moment.
+              const { snapshot: initialContext, allTasksTerminal } = ledger.captureContextSnapshot(
+                snapshotRequest,
+                later,
+              );
+              // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
+              const newestTurn = initialContext.dialogue[0];
+              const newestAt = newestTurn
+                ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
+                : Number.NaN;
               // What such a call says is not the owner's own word alone, so its recap is outside
               // text for the calls after it, and no other call forks from it.
               const privateStartup = Boolean(

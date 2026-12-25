@@ -56,6 +56,8 @@ let operator: FakeOperator;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let memories: HindsightBackgroundItem[];
+/** Runs while the briefing of a call waits for what she recalls. */
+let onRecall: () => void;
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
@@ -64,6 +66,7 @@ beforeEach(async () => {
   realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
   memories = [];
+  onRecall = () => {};
   const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -82,7 +85,10 @@ beforeEach(async () => {
     hindsight: {
       bind: () => undefined,
       spoke() {},
-      recallBackground: async () => memories,
+      recallBackground: async () => {
+        onRecall();
+        return memories;
+      },
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
     isSessionExcludedFromHindsight: (id, generation) => excluded.has(`${id}/${generation}`),
@@ -792,6 +798,25 @@ test.each([
     );
   await until(() => operator.actions.length > 0);
   expect(recordedSources(ledger.database, "voice-1", steer.taskId!)).toEqual(expected);
+});
+
+test("a verdict that comes while a call is prepared changes its words and their labels alike", async () => {
+  const connectionEpoch = await connect("voice-1");
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    taskId: "shelf",
+    payload: { title: "Inventory the shelf" },
+  });
+  append(ledger, "voice-1", {
+    type: "AssistantTurnFinal",
+    taskId: "shelf",
+    payload: { turnId: "part", text: "A marzipan submarine." },
+  });
+  recordSources(ledger.database, "voice-1", "shelf", []);
+  onRecall = () => recordTaskSources(ledger.database, "voice-1", "shelf", "kept-out");
+  expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
+  expect(recordedSources(ledger.database, "voice-1", "shelf")).toBe("kept-out");
+  expect(JSON.stringify(realtime.created.at(-1)!.contextSnapshot)).not.toContain("marzipan");
 });
 
 test("the listed archive takes nothing that a model may not be shown, and search still has it", async () => {
