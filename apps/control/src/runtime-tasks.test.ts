@@ -26,6 +26,7 @@ import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-m
 import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { recordedSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -268,6 +269,47 @@ const resetIsRefused = async ({
   const second = await inbox.type("error");
   expect([first.commandId, second.commandId]).toEqual(["meanwhile", "reset"]);
 };
+
+test.each([
+  { drewOn: "a camera", sources: "kept-out", isUp: true, causes: ["context"] },
+  { drewOn: "a camera", sources: "kept-out", isUp: false, causes: ["context"] },
+  { drewOn: "nothing outside", sources: [], isUp: true, causes: [] },
+] as const)(
+  "a late result that drew on $drewOn limits the call that hears it (up as it comes: $isUp)",
+  async ({ sources, isUp, causes }) => {
+    const operator = new FakeOperator();
+    const gateway = new FakeOpenAiRealtime();
+    const job = await voiceTask(operator, { openAiRealtime: gateway });
+    const { runtime, session, types } = job;
+    const { ledger } = runtime;
+    const { connectionEpoch } = session;
+    try {
+      const { taskId } = ledger.replay("voice-1", 0).events.find((e) => e.type === "TaskAccepted")!;
+      recordTaskSources(ledger.database, "voice-1", taskId!, sources);
+      operatorReply(operator, "reply", "The shed holds a marzipan submarine.");
+      await until(() => types().includes("AssistantTurnFinal"));
+      await openAiCall(runtime, "DELETE", { connectionEpoch });
+      gateway.providerSessionId = "rtc_next";
+      if (isUp) await openAiCall(runtime, "POST", { connectionEpoch });
+      operatorFinish(operator, "done");
+      await until(() =>
+        Boolean(
+          ledger.database
+            .query("SELECT 1 FROM client_deliveries WHERE delivery_id LIKE 'late-outcome-%'")
+            .get(),
+        ),
+      );
+      if (!isUp) await openAiCall(runtime, "POST", { connectionEpoch });
+      expect(
+        ledger.database
+          .query("SELECT cause FROM hindsight_call_limits WHERE provider_session_id = 'rtc_next'")
+          .all(),
+      ).toEqual(causes.map((cause) => ({ cause })));
+    } finally {
+      await job.close();
+    }
+  },
+);
 
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {

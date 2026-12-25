@@ -1912,6 +1912,30 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
   /**
+   * A client speaks a late result into the call that is up, or else may into the next one. That
+   * call is limited by what the result drew on.
+   */
+  const lateResults = new Map<string, Set<"context" | "unrecorded">>();
+  const limitByLateResults = (sessionId: string, providerSessionId: string) => {
+    for (const cause of lateResults.get(sessionId) ?? [])
+      setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, cause));
+    lateResults.delete(sessionId);
+  };
+  ledger.onLateResult = (sessionId, information) => {
+    const sources = joinSources(
+      ledger
+        .lateResultTasks(sessionId, information)
+        .map((id) => recordedSources(ledger.database, sessionId, id)),
+    );
+    if (areNamed(sources)) return;
+    const waiting = lateResults.get(sessionId) ?? new Set();
+    // "unknown" is from before sources were recorded, which only memory has to leave out.
+    lateResults.set(sessionId, waiting.add(sources === "kept-out" ? "context" : "unrecorded"));
+    const connection = openAiConnections.get(sessionId);
+    if (connection && (connection.state !== "closed" || connection.pendingMediaReplacement))
+      limitByLateResults(sessionId, connection.providerSessionId);
+  };
+  /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
    * holds after a restart too. So is anything typed during a call, when only the voice speaks. That
@@ -7624,6 +7648,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
+              limitByLateResults(sessionId, connection.providerSessionId);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
               if (
                 rules &&

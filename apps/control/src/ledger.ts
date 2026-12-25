@@ -8219,7 +8219,7 @@ export class Ledger {
         JSON.stringify(delivery.payload),
         delivery.createdAt,
       );
-    return { duplicate: false, delivery };
+    return { duplicate: false, delivery: this.handOut(delivery) };
   }
 
   recoverPendingLateOutcomeDeliveries(input: unknown): ClientDelivery[] {
@@ -8481,20 +8481,46 @@ export class Ledger {
     }
   }
 
+  /**
+   * Told of a late result as it is handed out to a client, before the client has it. The runtime
+   * limits the call that hears it.
+   */
+  onLateResult: (sessionId: string, information: string) => void = () => {};
+
+  /** The tasks whose result a late delivery carries. It names none, so its words find them. */
+  lateResultTasks(sessionId: string, information: string): string[] {
+    return this.database
+      .query<{ taskId: string }, [string, string]>(`
+        SELECT task_id AS taskId FROM late_outcome_candidates
+        WHERE session_id = ? AND information = ?
+      `)
+      .all(sessionId, information)
+      .map(({ taskId }) => taskId);
+  }
+
+  /** Every delivery that a client is given passes here. */
+  private handOut(delivery: ClientDelivery): ClientDelivery {
+    if (delivery.payload.kind === "late_outcome")
+      this.onLateResult(delivery.voiceSessionId, delivery.payload.outcome.information);
+    return delivery;
+  }
+
   private mapClientDelivery(row: ClientDeliveryRow): ClientDelivery {
-    return clientDeliverySchema.parse({
-      schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
-      deliveryId: row.delivery_id,
-      voiceSessionId: row.session_id,
-      recipientId: row.recipient_id,
-      owner: row.owner,
-      connectionEpoch: row.connection_epoch,
-      threadGeneration: row.thread_generation,
-      contextEpoch: row.context_epoch,
-      cursor: row.cursor,
-      payload: JSON.parse(row.payload_json),
-      createdAt: row.created_at,
-    });
+    return this.handOut(
+      clientDeliverySchema.parse({
+        schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
+        deliveryId: row.delivery_id,
+        voiceSessionId: row.session_id,
+        recipientId: row.recipient_id,
+        owner: row.owner,
+        connectionEpoch: row.connection_epoch,
+        threadGeneration: row.thread_generation,
+        contextEpoch: row.context_epoch,
+        cursor: row.cursor,
+        payload: JSON.parse(row.payload_json),
+        createdAt: row.created_at,
+      }),
+    );
   }
 
   private mapClientDeliveryReceipt(row: ClientDeliveryReceiptRow): ClientDeliveryReceipt {
