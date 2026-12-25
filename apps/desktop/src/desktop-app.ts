@@ -1516,7 +1516,8 @@ const seenReporter = createSeenReporter({
   },
 });
 const chatTimeline = mountChatTimeline(timeline, {
-  composer: taskForm,
+  // With its cards. One level above the chat's view, so that the chat hears of both in one frame.
+  composer: element(".composer"),
   searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
   githubPreview: (href) => window.overseer.githubPreview(href),
@@ -2595,16 +2596,6 @@ commandButton.addEventListener("click", () => {
 commandDialog.addEventListener("cancel", chooser.cancel);
 element("#command-cancel").addEventListener("click", chooser.cancel);
 commandInsert.addEventListener("click", chooser.insert);
-
-/**
- * Keeps the room for the composer below the chat. The next frame sets it, because the chat measures
- * itself in this one. The composer cannot take that room in the layout: it is lower for a moment
- * whenever its height is measured, which would look as if the owner had scrolled up.
- */
-new ResizeObserver(([composer]) => {
-  const room = `${composer!.borderBoxSize[0]!.blockSize}px`;
-  requestAnimationFrame(() => conversationContainer.style.setProperty("--composer-room", room));
-}).observe(element(".composer"), { box: "border-box" });
 
 function resizeTaskInput() {
   taskInput.style.height = "auto";

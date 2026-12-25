@@ -325,6 +325,10 @@ const connects = (page) => page.evaluate(() => window.qaCall.connects);
 const connectsIn = (page, count) =>
   page.waitForFunction((wanted) => window.qaCall.connects.length >= wanted, count);
 
+const isAtEnd = () => {
+  const { scrollHeight, scrollTop, clientHeight } = document.querySelector("#timeline");
+  return scrollHeight - scrollTop - clientHeight < 2;
+};
 /** The chat ends above the composer and still shows its newest message. */
 const endsAbove = () => {
   const timeline = document.querySelector("#timeline");
@@ -688,6 +692,41 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   const [target] = await page.evaluate(() => window.qaCall.hangUps);
   assert.deepEqual([target.sessionId, target.connectionEpoch], [NEW, calls]);
   assert(target.desktopAttemptId);
+}
+
+/**
+ * The composer shrinks when a long draft is sent, while the chat lays out its rows anew. That is not
+ * the reader going up, whichever comes first, so the chat stays at its end each time. Both come
+ * together when the newest rows fill the window about three times, as such short ones do at 760.
+ */
+export async function proveFollowing(page, { served }) {
+  const daemon = sampleConversation(MAC, PHONE);
+  for (let day = 1; day <= 80; day++) daemon.ask(OWN, `Day ${day}?`, "Nine.");
+  served.serve(daemon);
+  // Chromium tells only the page when a change of size has to wait for the next frame.
+  await page.addInitScript(() => {
+    window.lateSizes = 0;
+    window.addEventListener("error", ({ message }) => {
+      if (message.startsWith("ResizeObserver loop")) window.lateSizes++;
+    });
+  });
+  await page.reload();
+  await connectsIn(page, 1);
+  const input = page.locator("#task-form textarea");
+  for (let time = 1; time <= 20; time++) {
+    await input.fill(`Bring\nthe\nplan\nfor\npier ${time}`);
+    await input.press("Enter");
+    const found = await page.waitForFunction(
+      (end) => window.qaCall.sent.find(({ payload }) => payload?.instruction?.endsWith(end)),
+      `pier ${time}`,
+    );
+    const { taskId } = await found.jsonValue();
+    await page.evaluate((id) => window.qaCall.event("TaskCompleted", {}, { taskId: id }), taskId);
+    await page.waitForFunction(isAtEnd).catch((cause) => {
+      throw new Error(`The chat lost its end with message ${time}`, { cause });
+    });
+  }
+  assert.equal(await page.evaluate(() => window.lateSizes), 0);
 }
 
 /** What is written comes back after a restart, and goes to no other Overseer. */
