@@ -159,7 +159,8 @@ describe("no source waits for another", () => {
       ["MILK", "LAMP"],
     );
     expect(withCard.started).toBeLessThan(35);
-    expect(withCard.MILK).toBeLessThan(35);
+    // A list that is ready soon after the profile is in the opening, not in a message after it.
+    expect(withCard.MILK).toBe(withCard.started!);
     expect(withCard.LAMP).toBeWithin(310, 320);
   });
 });

@@ -252,6 +252,31 @@ function harness(
   };
 }
 
+async function passTime(ms: number) {
+  for (let passed = 0; passed < ms; passed++) {
+    jest.advanceTimersByTime(1);
+    // What this millisecond set off runs to its end before the next one.
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/**
+ * A clock that moves only when the test says so. How busy the machine is then cannot decide
+ * whether a cue or an answer comes first. Set it up before the harness.
+ */
+function manualClock() {
+  jest.useFakeTimers();
+  return {
+    pass: passTime,
+    /** Lets time pass until `work` is done. */
+    async during<T>(work: Promise<T>) {
+      while (Bun.peek.status(work) === "pending") await passTime(1);
+      return work;
+    },
+    [Symbol.dispose]: () => void jest.useRealTimers(),
+  };
+}
+
 const earlierSnapshot: ContextSnapshot = {
   schemaVersion: 1,
   snapshotId: "snapshot-1",
@@ -1216,15 +1241,16 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("speaks results as commentary on the delegation and closes delegations folded into it", async () => {
+    using clock = manualClock();
     const live = harness({ intent: "steer" });
-    await live.start();
+    await clock.during(live.start());
     live.say("Which branch?");
     live.delegate("item_1");
-    await Bun.sleep(30);
+    await clock.pass(30);
     live.state.activeTask = "Which branch?";
     live.say("And the last commit.");
     live.delegate("item_2");
-    await Bun.sleep(30);
+    await clock.pass(30);
     await live.gateway.sendFunctionOutput({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
@@ -1460,18 +1486,22 @@ describe("OpenAiLiveGateway", () => {
   );
 
   test("a request that could not start is offered to be held, and her answer is acknowledged", async () => {
+    using clock = manualClock();
     const live = harness({ intent: "delegate", timing: { workingNudgeMs: [20] } });
-    await live.start();
+    await clock.during(live.start());
     live.say("Fix the build.");
     live.delegate("item_1");
-    await Bun.sleep(30);
+    await clock.pass(15);
+    // The work has begun and its first cue is still to come.
+    expect(live.calls).toMatchObject([{ name: "delegate_to_operator" }]);
+    expect(live.appends("commentary")).toEqual([]);
     await live.gateway.sendFunctionOutput({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
       providerCallId: "item_1",
       output: { status: "unavailable" },
     });
-    await Bun.sleep(40);
+    await clock.pass(100);
     expect(live.appends("commentary")).toMatchObject([
       {
         delegation_id: "item_1",
@@ -1811,11 +1841,12 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("long menu results arrive in order within Live's token limit and release the delegation once", async () => {
+    using clock = manualClock();
     const live = harness();
-    await live.start();
+    await clock.during(live.start());
     live.say("¿Qué nos recomiendas?");
     live.delegate("item_1");
-    await Bun.sleep(30);
+    await clock.pass(30);
     const summary =
       "Patatas bravas 8,50 € — buñuelos de bacalao 13,40 €.\n".repeat(40) +
       "Yo pediría las bravas.";
@@ -1883,13 +1914,14 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("a spoken acknowledgement or conversation fills the busy beat without an extra cue", async () => {
+    using clock = manualClock();
     const live = harness();
-    await live.start();
+    await clock.during(live.start());
     live.say("Find the menu.");
     live.delegate("item_1");
-    await Bun.sleep(30);
+    await clock.pass(30);
     live.reply("Ooh, let me have a look.");
-    await Bun.sleep(70);
+    await clock.pass(70);
     expect(live.appends("commentary")).toHaveLength(0);
   });
 
@@ -1961,11 +1993,12 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("tells the voice model about a retry silently, and speaks a question the work asks", async () => {
+    using clock = manualClock();
     const live = harness();
-    await live.start();
+    await clock.during(live.start());
     live.say("Do the thing.");
     live.delegate("item_1");
-    await Bun.sleep(30);
+    await clock.pass(30);
     const report = (output: unknown) =>
       live.gateway.sendFunctionOutput({
         voiceSessionId: "voice-1",
@@ -2000,7 +2033,7 @@ describe("OpenAiLiveGateway", () => {
       delegation_id: null,
       content: expect.stringContaining("did not get through"),
     });
-    await Bun.sleep(130);
+    await clock.pass(130);
     expect(live.appends("commentary")).toHaveLength(4);
   });
 
@@ -2495,20 +2528,21 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("talk during a lookup postpones the working sound without restarting the wait", async () => {
+    using clock = manualClock();
     const live = harness({ intent: "steer", timing: { workingNudgeMs: [300] } });
-    await live.start();
+    await clock.during(live.start());
     try {
       live.say("Find the cabin number.");
       live.delegate("item_1");
-      while (!live.calls.length) await Bun.sleep(1);
+      while (!live.calls.length) await clock.pass(1);
       live.state.activeTask = "Find the cabin number.";
-      await Bun.sleep(100);
+      await clock.pass(100);
       live.say("It is in an email.");
       const said = Date.now();
       // Still quiet for less than the wait when the first count from the handoff is up.
-      await Bun.sleep(260);
+      await clock.pass(260);
       expect(live.appends("commentary")).toBeEmpty();
-      while (!live.appends("commentary").length && Date.now() - said < 1_000) await Bun.sleep(5);
+      while (!live.appends("commentary").length && Date.now() - said < 1_000) await clock.pass(5);
       expect(live.appends("commentary")).toMatchObject([{ content: firstBusyCue }]);
       expect(Date.now() - said).toBeLessThan(450);
     } finally {
@@ -2517,13 +2551,14 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("a local handoff cannot queue a working sound during standby", async () => {
+    using clock = manualClock();
     const live = harness({ intent: "delegate", timing: { workingNudgeMs: [30] } });
-    await live.start();
+    await clock.during(live.start());
     try {
       live.say("Count the files.");
-      await Bun.sleep(40);
+      await clock.pass(40);
       live.push({ type: "session.paused" });
-      await Bun.sleep(120);
+      await clock.pass(120);
       expect(live.calls).toMatchObject([{ name: "delegate_to_operator" }]);
       expect(live.appends("commentary")).toBeEmpty();
     } finally {
@@ -2964,28 +2999,29 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("a follow-up while work is still starting steers it instead of starting more", async () => {
+    using clock = manualClock();
     const live = harness({ intent: "steer", timing: { workingNudgeMs: [90] } });
-    await live.start();
+    await clock.during(live.start());
     let started!: () => void;
     live.state.callGate = new Promise((resolve) => (started = resolve));
     live.say("Which branch?");
     live.delegate("item_1");
-    await Bun.sleep(30);
+    await clock.pass(30);
     expect(live.calls.map((call) => call.name)).toEqual(["delegate_to_operator"]);
     live.say("And the last commit.");
     live.delegate("item_2");
-    await Bun.sleep(30);
+    await clock.pass(30);
     // The task becomes active once its start returns.
     live.state.activeTask = "Which branch?";
     live.state.callGate = undefined;
     started();
-    await Bun.sleep(30);
+    await clock.pass(30);
     expect(live.calls.map((call) => [call.name, call.providerCallId])).toEqual([
       ["delegate_to_operator", "item_1"],
       ["steer_operator", "item_2"],
     ]);
     expect(live.appends("commentary")).toEqual([]);
-    await Bun.sleep(70);
+    await clock.pass(70);
     expect(live.appends("commentary").map((frame) => frame.content)).toEqual([firstBusyCue]);
   });
 
@@ -3009,12 +3045,13 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test("a second delegation for the same words is closed with the work it joined", async () => {
+    using clock = manualClock();
     const live = harness();
-    await live.start();
+    await clock.during(live.start());
     live.say("Which branch?");
     live.delegate("item_1");
     live.delegate("item_2");
-    await Bun.sleep(30);
+    await clock.pass(30);
     expect(live.calls.map((call) => call.providerCallId)).toEqual(["item_1"]);
     await live.gateway.sendFunctionOutput({
       voiceSessionId: "voice-1",
