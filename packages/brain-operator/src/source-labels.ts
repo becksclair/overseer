@@ -46,7 +46,10 @@ const KINDS: Readonly<Record<string, readonly SourceKind[]>> = {
   device: [],
 };
 
-/** Never kept in memory, whatever a result says. `node-repl` can return anything at all. */
+/**
+ * Never kept in memory, whatever a result says. A `node-repl` cell runs in a process of its own with
+ * files, network and a browser, and what earlier cells left in it. It reports nothing it opened.
+ */
 const KEPT_OUT: ReadonlySet<string> = new Set([
   COMPUTER_SOURCE,
   "onepassword",

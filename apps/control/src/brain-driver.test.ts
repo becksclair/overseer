@@ -4043,7 +4043,13 @@ describe("brain driver", () => {
       expect(wire[1]).toContain("unique file contents");
       if (files.length === 2) expect(wire[1]).toContain("data:image/png;base64,");
       expect(fireworks.requests[1]?.tools).toBe(0);
-      expect(captured(ledger, sessionId)).toEqual([]);
+      const kept = captured(ledger, sessionId);
+      expect(kept.map(({ role, text }) => [role, text])).toEqual([
+        ["user", "Compare these files"],
+        // With the call that opens them, and once she has seen them.
+        ["assistant", "Files inspected"],
+        ["assistant", "Files inspected"],
+      ]);
       // She is told why a file cannot be opened, and still has her tools.
       const unreadable = resolveSharpModulePath()
         ? "Cannot prepare this image"

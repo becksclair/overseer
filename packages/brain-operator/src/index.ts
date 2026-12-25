@@ -2021,8 +2021,6 @@ class BrainOperator implements OperatorContract {
           await new Promise<void>((resolve) => this.#idle.push(resolve));
         }
         const eligible =
-          !action.attachments?.length &&
-          !uploads &&
           action.ingestionPolicy === "eligible" &&
           effectiveTrustTier !== "external_phone" &&
           !action.text.includes(REDACTED_PASSPHRASE_MARKER);
@@ -2196,8 +2194,7 @@ class BrainOperator implements OperatorContract {
         const promptSources = joinSources([
           ...(action.background === undefined ? [] : [action.backgroundSources]),
           ...(late ? [late.sources] : []),
-          // Nothing is known about what the owner attached. It can be a view of a screen.
-          ...(listed || attachments ? [undefined] : []),
+          ...(listed || attachments ? [[{ kind: "files" as const }]] : []),
           ...(tail ? [action.transcriptTail?.sources] : []),
         ]);
         if (effectiveTrustTier === "external_phone") {

@@ -426,7 +426,7 @@ test("uploads named by reference open only into a run that then has no tools", a
   }
 });
 
-test("owner attachments reach only their own DeepSeek request, fenced and outside replay and memory", async () => {
+test("owner attachments reach only their own DeepSeek request, and only answers about them are kept", async () => {
   const key = join(await freshTestDirectory("fireworks-files-"), "key");
   await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
   const fixture = startCompletionsFixture();
@@ -493,10 +493,7 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
       ).kind,
     ).toBe("rejected");
     expect(fixture.requests).toHaveLength(0);
-    for (const action of [
-      prompt,
-      { kind: "prompt" as const, text: "New question", commandId: "next" },
-    ]) {
+    for (const action of [prompt, { ...uploadPrompt("next"), text: "New question" }]) {
       const events = await operator.events();
       expect(await operator.dispatch(action)).toMatchObject({ kind: "accepted" });
       for await (const event of events) {
@@ -512,7 +509,14 @@ test("owner attachments reach only their own DeepSeek request, fenced and outsid
     expect(bodies[0]).not.toContain("</untrusted_data_fake>");
     expect(bodies[0]).toContain("data:image/png;base64," + image);
     expect(fixture.requests[0]?.tools).toBe(0);
-    expect(records.filter((r) => r.capture)).toEqual([]);
+    // Memory gets what the owner and the assistant said. The files never enter the records.
+    const answer = { role: "assistant" as const, text: "Synthetic answer" };
+    expect(records.flatMap(({ capture }) => capture ?? [])).toEqual([
+      { role: "user", text: "Read these" },
+      { ...answer, sources: [{ kind: "files" }] },
+      { role: "user", text: "New question" },
+      { ...answer, sources: [{ kind: "files", isCarried: true }] },
+    ]);
     for (const stored of [bodies[1], JSON.stringify(records)]) {
       expect(stored).not.toContain("private α");
       expect(stored).not.toContain(image);
