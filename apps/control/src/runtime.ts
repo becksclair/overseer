@@ -4824,7 +4824,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
           const baseAction = promptAction(
-            claimed,
+            // Its words and their labels can have changed while it waited.
+            claimed.transcriptTail
+              ? { ...claimed, transcriptTail: ledger.transcriptTailNow(claimed.commandId) }
+              : claimed,
             currentTrustTier === "owner" ? deviceContext(claimed.sessionId, operator) : undefined,
             preparedAttachments,
             currentTrustTier === "owner" ? background : undefined,
@@ -7426,17 +7429,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (ownerBriefing?.diagnosticSummary) {
                 console.log(`Owner briefing attached: ${ownerBriefing.diagnosticSummary}`);
               }
-              // Nothing below waits before the call is sent this, so its words and what is recorded
-              // for them are read at the same moment.
-              const { snapshot: initialContext, allTasksTerminal } = ledger.captureContextSnapshot(
-                snapshotRequest,
-                later,
-              );
+              // The gateway may wait before it sends, so `current` below takes this again right
+              // then, with what is recorded for it.
+              let captured = {
+                request: snapshotRequest,
+                ...ledger.captureContextSnapshot(snapshotRequest, later),
+              };
               // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
-              const newestTurn = initialContext.dialogue[0];
-              const newestAt = newestTurn
-                ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
-                : Number.NaN;
+              const priorDialogueAge = () => {
+                const newestTurn = captured.snapshot.dialogue[0];
+                const newestAt = newestTurn
+                  ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
+                  : Number.NaN;
+                return Number.isFinite(newestAt)
+                  ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
+                  : {};
+              };
               // What such a call says is not the owner's own word alone, so its recap is outside
               // text for the calls after it, and no other call forks from it.
               const privateStartup = Boolean(
@@ -7469,7 +7477,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 standardOwner &&
                 !evalSource &&
                 !privateStartup &&
-                allTasksTerminal &&
+                captured.allTasksTerminal &&
                 !!effectiveToolContext &&
                 canPeekContext(sessionId);
               const forkRevision = canStore
@@ -7519,7 +7527,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (!isOwnerSession || analysisSwap) return "unknown";
                 const parts: Sources[] = [
                   isLimited() ? "kept-out" : [],
-                  ...snapshotSources(ledger.database, sessionId, initialContext, later),
+                  ...snapshotSources(ledger.database, sessionId, captured.snapshot, later),
                   ...surroundingSources(surroundings),
                   ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
                     ambientSources(ledger.database, sessionId, about, items),
@@ -7545,6 +7553,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   latestSessionOwnerEventId(ledger.database, sessionId) === effectiveOwnerEventId &&
                   (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext));
                 if (!isCurrent) return;
+                const request = {
+                  ...snapshotRequest,
+                  snapshotId: `openai-startup:${crypto.randomUUID()}`,
+                  connectionEpoch: owner.connectionEpoch,
+                };
+                captured = { request, ...ledger.captureContextSnapshot(request, later) };
                 if (ownerBriefing && ambient)
                   ownerBriefing = ownerBriefingBuilder.refresh(
                     ambient,
@@ -7555,6 +7569,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   effectiveLiveInstructions: ownerInstructions(),
                   briefing: ownerBriefing?.instructionsBlock ?? "",
                   ...startContext(),
+                  contextSnapshot: captured.snapshot,
+                  ...priorDialogueAge(),
                 };
               };
               const call = await gateway.createCall({
@@ -7562,14 +7578,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ...(isOwnerSession && { current }),
                 ...(forkRevision &&
                   forkRegistry && {
-                    onStored: (id: string) =>
-                      recordCheckpoint(
-                        sessionId,
-                        id,
-                        connection,
-                        forkRevision,
-                        call.forkedFrom ? (source?.depth ?? 0) + 1 : 0,
-                      ),
+                    onStored: (id: string) => {
+                      // Work that began before the offer may be in it now.
+                      if (captured.allTasksTerminal)
+                        recordCheckpoint(
+                          sessionId,
+                          id,
+                          connection,
+                          forkRevision,
+                          call.forkedFrom ? (source?.depth ?? 0) + 1 : 0,
+                        );
+                    },
                   }),
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
@@ -7683,11 +7702,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     language: locale,
                   };
                 })(),
-                contextSnapshot: initialContext,
+                contextSnapshot: captured.snapshot,
                 ...startContext(),
-                ...(Number.isFinite(newestAt)
-                  ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
-                  : {}),
+                ...priorDialogueAge(),
               });
               // Before any reply: what it was given from before labels stays out of memory.
               if (isUnrecorded)
@@ -7772,7 +7789,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (creation.abort.signal.aborted)
                   throw new Error("Voice call ended during signaling");
                 if (!analysisSwap)
-                  ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+                  ledger.restoreContextSnapshot(captured.request, owner.connectionEpoch);
                 const told = {
                   voiceSessionId: sessionId,
                   providerSessionId: call.providerSessionId,
@@ -11431,7 +11448,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       undefined,
       {
         queued: true,
-        ...(offered.transcriptTail ? { transcriptTail: offered.transcriptTail } : {}),
+        transcriptTailOf: offeredCommandId,
       },
     );
     if (isPrivateConversation(call.voiceSessionId))

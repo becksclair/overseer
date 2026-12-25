@@ -56,6 +56,7 @@ let ledger: Ledger;
 let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
 let realtime: FakeOpenAiRealtime;
 let operator: FakeOperator;
+let operators: ReturnType<typeof managerFor>;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let memories: HindsightBackgroundItem[];
@@ -80,7 +81,7 @@ beforeEach(async () => {
   operator.target.projectId = BRAIN_PROJECT_ID;
   runtime = await createOperatorRuntime({
     ledger,
-    operators: managerFor(operator),
+    operators: (operators = managerFor(operator)),
     openAiRealtime: realtime,
     liveForksEnabled: true,
     authenticate: () => ({ kind: "admin", ownedDesktop: true }),
@@ -1122,3 +1123,56 @@ test("a memory of what someone else claimed is told as their claim, never as the
     "untrusted_external",
   );
 });
+
+test("what is found to be kept out while the provider waits is not in the offer", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "What does the note say?", 1_000, []);
+  await say("assistant", "A marzipan submarine.", 1_500, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  let offered = "";
+  const create = realtime.createCall.bind(realtime);
+  realtime.createCall = async (input) => {
+    // The verdict on those words lands while the provider waits.
+    recordSources(ledger.database, "voice-1", "voice:rtc_voice_1:assistant:1500", "kept-out");
+    // As the gateway does, right before the offer.
+    const { effectiveLiveInstructions, ...start } = (input as { current?: () => LiveCallStart })
+      .current!();
+    offered = JSON.stringify({
+      ...input,
+      ...start,
+      persona: { ...input.persona, effectiveLiveInstructions },
+    });
+    return create(input);
+  };
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", {
+    connectionEpoch: await connect("voice-1", { type: "resume" }),
+  });
+  expect(offered).toContain(NOT_SHOWN);
+  expect(offered).not.toContain("submarine");
+});
+
+test.each(["brain", "t3"] as const)(
+  "a %s task takes the words along as they may be told when it is sent",
+  async (driver) => {
+    ledger.operatorDriver = driver;
+    if (driver === "t3") operator.target.projectId = "/project";
+    const connectionEpoch = await connect("voice-1");
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    await say("user", "What does the note say?", 1_000, []);
+    await say("assistant", "A marzipan submarine.", 1_500, []);
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    const create = operators.create.bind(operators);
+    operators.create = (...args) => {
+      // The verdict on that reply lands while the thread of the worker is made.
+      recordSources(ledger.database, "voice-1", "voice:rtc_voice_1:assistant:1500", "kept-out");
+      return create(...args);
+    };
+    typeRequest(connectionEpoch);
+    await until(() => operator.actions.length > 0);
+    expect(JSON.stringify(operator.actions[0])).toContain(NOT_SHOWN);
+    expect(JSON.stringify(operator.actions[0])).not.toContain("submarine");
+  },
+);

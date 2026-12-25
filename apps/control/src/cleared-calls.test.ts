@@ -4,6 +4,7 @@ import { readBtwContextSnapshot } from "./btw-mode.ts";
 import { readCleared } from "./call-limits.ts";
 import { fastPeekPointers, recallVoiceTurns } from "./context-pointer-peek.ts";
 import { Ledger } from "./ledger.ts";
+import { recordSources } from "./source-labels.ts";
 import {
   append,
   exchange,
@@ -382,4 +383,65 @@ describe("pointers of the session that had the Reset", () => {
       expect(await opened(recap.pointerId)).not.toContain("kayak");
     },
   );
+});
+
+const typed = (commandId: string) =>
+  ({
+    protocolVersion: 1,
+    sessionId: HOME,
+    provider: "openai",
+    connectionEpoch: epoch,
+    eventId: `event-${commandId}`,
+    commandId,
+    taskId: `task-${commandId}`,
+    source: "desktop",
+    ingestionPolicy: "eligible",
+    createdAt: new Date().toISOString(),
+    type: "TaskSteer",
+    payload: { instruction: "Plan the garden", includeTranscriptTail: true },
+  }) as const;
+const sentFor = (commandId: string) =>
+  ledger.transcriptTailNow(commandId)!.items.map(({ text }) => text);
+const replyId = () =>
+  ledger.replay(HOME, 0).events.findLast(({ type }) => type === "AssistantTurnFinal")!.eventId;
+
+describe("the transcript that a waiting task takes along", () => {
+  test("is read with its labels as it is sent, a held one included", () => {
+    connect("first", "call-1");
+    say("first", "user", "What does the note say?");
+    say("first", "assistant", "A marzipan submarine.");
+    ledger.commitCommand(typed("asked"), undefined, undefined, undefined, undefined, {
+      queued: true,
+    });
+    const frozen = ["What does the note say?", "A marzipan submarine."];
+    expect(sentFor("asked")).toEqual(frozen);
+
+    // Later turns are no part of it, and a verdict on one of its own reaches it.
+    const reply = replyId();
+    say("first", "assistant", "And a kayak.");
+    recordSources(ledger.database, HOME, reply, "kept-out");
+    expect(sentFor("asked")).toEqual([
+      "What does the note say?",
+      "(This reply is not shown here.)",
+    ]);
+    // The held request takes the same turns along.
+    ledger.commitCommand(typed("held"), undefined, undefined, undefined, undefined, {
+      queued: true,
+      transcriptTailOf: "asked",
+    });
+    expect(sentFor("held")).toEqual(sentFor("asked"));
+  });
+
+  test("gives no reply if it was stored before its turns were kept", () => {
+    connect("first", "call-1");
+    say("first", "user", "What does the note say?");
+    say("first", "assistant", "Ok.");
+    ledger.commitCommand(typed("old"), undefined, undefined, undefined, undefined, {
+      queued: true,
+    });
+    ledger.database.run(
+      "UPDATE task_dispatches SET transcript_tail_json = json_remove(transcript_tail_json, '$.from')",
+    );
+    expect(sentFor("old")).toEqual(["What does the note say?", "(This reply is not shown here.)"]);
+  });
 });

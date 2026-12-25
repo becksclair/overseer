@@ -1640,6 +1640,9 @@ export type LiveCallStart = {
   greetingHint: string | undefined;
   ownerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
   startup: { sources: Sources };
+  /** The dialogue and tasks as they stand now, since what may be told of them can change. */
+  contextSnapshot: ContextSnapshot;
+  priorDialogueAgeMs?: number;
 };
 
 /** What memory has to hear about a call besides its turns. */
@@ -2017,10 +2020,6 @@ export class OpenAiLiveGateway {
         ? { kind: rawCallDevice.kind, name: rawCallDevice.name }
         : { kind: rawCallDevice.kind }
       : undefined;
-    const effectiveTasks =
-      swapMode === "exit"
-        ? (snapshot?.tasks ?? preSnapshot?.tasks ?? swapFrom?.initialTasks)
-        : snapshot?.tasks;
     const restoredRegister: Register =
       swapMode === "exit"
         ? (preSnapshot?.register ?? swapFrom?.register.current ?? "friendly")
@@ -2028,24 +2027,34 @@ export class OpenAiLiveGateway {
     const exitCapabilitiesNote =
       swapMode === "exit" && swapFrom ? this.capabilitiesNote(swapFrom) : undefined;
     const resets = this.resets.get(input.voiceSessionId);
-    // The snapshot lists dialogue newest first; a Live session wants it oldest first.
-    const dialogue: Dialogue = swapMode
-      ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
-          cloneDialogueTurn,
-        )
-      : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
-    // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
-    const reconnected =
-      !swapMode &&
-      dialogue.length > 0 &&
-      (input.isMediaReconnect ??
-        (input.priorDialogueAgeMs !== undefined && input.priorDialogueAgeMs < RECONNECT_WINDOW_MS));
-    // Replayed speech may confidently name an earlier device. Put the current fact after it.
-    const deviceNote =
-      dialogue.length && effectiveCallDevice
-        ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
-        : "";
-    const history = formatLiveDialogueHistory(dialogue, locale);
+    /** What the call starts with of the conversation. It is taken again from each newer snapshot. */
+    const readConversation = () => {
+      const effectiveTasks =
+        swapMode === "exit"
+          ? (snapshot?.tasks ?? preSnapshot?.tasks ?? swapFrom?.initialTasks)
+          : snapshot?.tasks;
+      // The snapshot lists dialogue newest first; a Live session wants it oldest first.
+      const dialogue: Dialogue = swapMode
+        ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
+            cloneDialogueTurn,
+          )
+        : (snapshot?.dialogue ?? []).toReversed().map(({ role, text }) => ({ role, text }));
+      // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
+      const reconnected =
+        !swapMode &&
+        dialogue.length > 0 &&
+        (input.isMediaReconnect ??
+          (input.priorDialogueAgeMs !== undefined &&
+            input.priorDialogueAgeMs < RECONNECT_WINDOW_MS));
+      // Replayed speech may confidently name an earlier device. Put the current fact after it.
+      const deviceNote =
+        dialogue.length && effectiveCallDevice
+          ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
+          : "";
+      const history = formatLiveDialogueHistory(dialogue, locale);
+      return { effectiveTasks, dialogue, reconnected, deviceNote, history };
+    };
+    let { effectiveTasks, dialogue, reconnected, deviceNote, history } = readConversation();
     const opening = () => ({
       instructions: snapshot?.tasks.length
         ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
@@ -2097,9 +2106,11 @@ export class OpenAiLiveGateway {
       if (!input.current) return;
       const current = input.current();
       if (!current) throw new Error("The conversation changed while the call was starting");
-      const { effectiveLiveInstructions, ...told } = current;
+      const { effectiveLiveInstructions, contextSnapshot, ...told } = current;
       ({ briefing } = current);
       input = { ...input, ...told, persona: { ...input.persona, effectiveLiveInstructions } };
+      snapshot = contextSnapshotSchema.parse(contextSnapshot);
+      ({ effectiveTasks, dialogue, reconnected, deviceNote, history } = readConversation());
       ({ instructions, sessionInput } = start());
     };
     const generation = this.shutdownGeneration;
