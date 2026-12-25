@@ -33,13 +33,15 @@ function pluginServer() {
     sent: 0,
     connections: 0,
     pid: process.pid,
+    /** The process before this one was still running when this one started. */
+    alongside: false,
     draft: "Thursday works.",
   };
   let hangs = false;
   const annotations = { readOnlyHint: true };
   const inputSchema = { type: "object" };
   const tools = [
-    ...["look_up", "answer", "state", "show", "stop", "refuse", "hang"].map((name) => ({
+    ...["look_up", "answer", "state", "show", "stop", "refuse", "linger", "hang"].map((name) => ({
       name,
       inputSchema,
       annotations,
@@ -64,9 +66,9 @@ function pluginServer() {
     if (tool === "answer")
       for (const one of waiting.values()) if (one.name === name) one.answer(`Found ${name}`);
     if (tool === "stop") process.exit();
-    if (tool === "hang") {
-      hangs = true;
-      // It does not end by itself either.
+    if (tool === "linger" || tool === "hang") {
+      hangs = tool === "hang";
+      // It does not end by itself any more.
       setInterval(() => {}, 1_000);
     }
     if (tool === "send" || tool === "wipe") state.sent += 1;
@@ -115,9 +117,15 @@ function pluginServer() {
   };
 }
 
-const stdioSource = `#!${process.execPath}
+const stdioSource = (pidFile: string) => `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-const { handle } = (${pluginServer.toString()})();
+const { handle, state } = (${pluginServer.toString()})();
+try {
+  process.kill(Number(readFileSync(${JSON.stringify(pidFile)}, "utf8")), 0);
+  state.alongside = true;
+} catch {}
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 for await (const line of createInterface({ input: process.stdin }))
   void handle(JSON.parse(line)).then((reply) => reply && console.log(JSON.stringify(reply)));
 `;
@@ -206,7 +214,7 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     join(plugin, "plugin.json"),
     JSON.stringify({ $schema: `${schema}/plugin.schema.json`, name: "notes" }),
   );
-  writeFileSync(join(plugin, "server"), stdioSource, { mode: 0o700 });
+  writeFileSync(join(plugin, "server"), stdioSource(join(root, "pid")), { mode: 0o700 });
   const url = `http://127.0.0.1:${http.port}/mcp`;
   writeFileSync(
     join(plugin, "mcp.json"),
@@ -326,6 +334,7 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
       result.catch(card.reject);
       return { shown: await card.promise, approve: () => answer.resolve(true), result };
     },
+    disable: () => ledger.plugins.setEnabled("notes", false),
     evict: () => pool.evict(id),
     connections: () => pool.activeConnectionCount(),
     signOut: () => disconnectPortableMcpOAuth(stateDirectory, id, url),
@@ -607,6 +616,15 @@ describe("a card", () => {
     }
   });
 
+  test("sends nothing after its plugin was turned off, and says so", async () => {
+    await using plugin = await connectedPlugin("http");
+    const sending = await plugin.send();
+    plugin.disable();
+    sending.approve();
+    await expect(sending.result).rejects.toThrow(nothingSent);
+    expect(plugin.server.state.sent).toBe(0);
+  });
+
   test("sends nothing without a sign-in, and asks for one", async () => {
     await using plugin = await connectedPlugin("http", { signIn: true });
     const sending = await plugin.send();
@@ -626,6 +644,26 @@ describe("a card", () => {
     await sending.result;
     expect(plugin.web.sentAs).toEqual(["Bearer access-1"]);
   });
+});
+
+test("a call without a card uses a new sign-in at once", async () => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  await plugin.state();
+  await plugin.signInAs("account-B");
+  expect((await plugin.state()).connections).toBe(2);
+});
+
+test("a call is not made a third time when the sign-in changes again", async () => {
+  await using plugin = await connectedPlugin("http", { signIn: true });
+  await plugin.state();
+  let signIns = 0;
+  plugin.web.instead = async ({ method }) => {
+    if (method === "tools/list") await plugin.signInAs(`account-${(signIns += 1)}`);
+    return undefined as never;
+  };
+  await plugin.signInAs("account-B");
+  await expect(plugin.state()).rejects.toThrow("changed meanwhile");
+  expect(signIns).toBe(1);
 });
 
 describe("a card shown under one account does not send from another", () => {
@@ -691,16 +729,17 @@ describe("a card shown under one account does not send from another", () => {
 describe("a server that stopped answering", () => {
   type Plugin = Awaited<ReturnType<typeof connectedPlugin>>;
   type Clock = ReturnType<typeof stoppedClock>;
-  /** From now on it answers nothing, and one call has already waited for it in vain. */
-  const stuck = async (plugin: Plugin, timers: Clock) => {
+  /** Makes a call that gets no answer. `then` runs once it is on its way, as its time does. */
+  const loseOne = async <T>(plugin: Plugin, timers: Clock, then?: () => T) => {
     const failed = failure(plugin.call("look_up", "lost", { timeoutMs: 1_000 }));
-    // The call's own time only runs once it is on its way.
     await plugin.looked("lost");
-    const pings = plugin.stick();
+    const done = await then?.();
     await timers.pass(1_000);
     expect(await failed).toContain("timed out");
-    return pings;
+    return done!;
   };
+  /** From now on it answers nothing, and one call has already waited for it in vain. */
+  const stuck = (plugin: Plugin, timers: Clock) => loseOne(plugin, timers, () => plugin.stick());
   /** Lets the time go by in which it could have said that it still works. */
   const askInVain = async (pings: () => number, timers: Clock) => {
     await until(() => pings() > 0, "the server to be asked");
@@ -786,30 +825,132 @@ describe("a server that stopped answering", () => {
   });
 
   test("does not hold up the next call while it ends, but the end of the pool waits for it", async () => {
-    await using plugin = await connectedPlugin("stdio");
+    await using plugin = await connectedPlugin("http");
     using timers = stoppedClock();
-    const { pid } = await plugin.state();
-    const failed = failure(plugin.call("look_up", "lost", { timeoutMs: 1_000 }));
-    await plugin.looked("lost");
-    await plugin.call("hang");
-    await timers.pass(1_000);
-    expect(await failed).toContain("timed out");
-    // No time passes here, and the old process gets two seconds to end by itself.
-    expect((await plugin.state()).pid).not.toBe(pid);
-    const runs = () => {
-      try {
-        return process.kill(pid, 0);
-      } catch {
-        return false;
-      }
-    };
+    const closed = Promise.withResolvers<void>();
+    plugin.web.closing = () => closed.promise;
+    await stuck(plugin, timers);
+    expect((await plugin.state()).connections).toBe(2);
     let ended = false;
     const end = plugin.pool.close().then(() => (ended = true));
     await timers.pass(1_000);
-    expect([runs(), ended]).toEqual([true, false]);
-    await timers.pass(1_000);
+    expect(ended).toBe(false);
+    closed.resolve();
     await end;
-    expect(runs()).toBe(false);
+  });
+
+  test.each(["refuses a call", "gives no answer"])(
+    "never runs next to the program that replaces it after it %s",
+    async (how) => {
+      await using plugin = await connectedPlugin("stdio");
+      using timers = stoppedClock();
+      const { pid } = await plugin.state();
+      await plugin.call("linger");
+      if (how === "refuses a call") await expect(plugin.call("refuse")).rejects.toThrow("Not now");
+      else await loseOne(plugin, timers);
+      const next = plugin.state();
+      // A program that did not wait for it would have started by the time that others have.
+      for (let others = 0; others < 2; others += 1) {
+        await using other = await connectedPlugin("stdio");
+        await other.state();
+      }
+      // It has two seconds to end by itself, and then it is ended.
+      await timers.pass(2_000);
+      const { alongside, ...now } = await next;
+      expect(now.pid).not.toBe(pid);
+      expect(alongside).toBe(false);
+    },
+  );
+
+  test("gets no more calls while others still wait for it", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    let closings = 0;
+    plugin.web.closing = async () => void (closings += 1);
+    const other = plugin.call("look_up", "other");
+    await plugin.looked("other");
+    const pings = await stuck(plugin, timers);
+    const calls = [plugin.state(), plugin.state()];
+    await askInVain(pings, timers);
+    for (const { connections } of await Promise.all(calls)) expect(connections).toBe(2);
+    expect([pings(), closings]).toEqual([1, 0]);
+    // The call that was running keeps its connection, which then ends.
+    await plugin.server.answer("other");
+    expect(await other).toBe("Found other");
+    await until(() => closings === 1, "the old connection to end");
+    expect((await plugin.state()).connections).toBe(2);
+  });
+
+  test("is no longer used by the pool once that has closed, whatever still waits for it", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    const other = failure(plugin.call("look_up", "other"));
+    await plugin.looked("other");
+    const pings = await stuck(plugin, timers);
+    const next = plugin.state();
+    await askInVain(pings, timers);
+    await next;
+    await plugin.evict();
+    expect(await other).toContain("closed");
+  });
+
+  test("as a program, holds up a call for no longer than the call may take", async () => {
+    await using plugin = await connectedPlugin("stdio");
+    using timers = stoppedClock();
+    const { pid } = await plugin.state();
+    const other = failure(plugin.call("look_up", "other", { timeoutMs: 10_000 }));
+    await plugin.looked("other");
+    await loseOne(plugin, timers, () => plugin.call("hang"));
+    const next = plugin.state();
+    const short = failure(plugin.call("state", "", { timeoutMs: 2_000 }));
+    await timers.pass(5_000 + 2_000);
+    expect(await short).toContain("does not answer, and other calls still wait for it");
+    // The other call runs out of time, and the program with it.
+    await timers.pass(2_000);
+    expect(await other).toContain("timed out");
+    await timers.pass(2_000);
+    const { alongside, ...now } = await next;
+    expect(now.pid).not.toBe(pid);
+    expect(alongside).toBe(false);
+  });
+
+  test("as a program, stays when it was only busy", async () => {
+    await using plugin = await connectedPlugin("stdio");
+    using timers = stoppedClock();
+    const { pid } = await plugin.state();
+    const other = plugin.call("look_up", "other");
+    await plugin.looked("other");
+    await loseOne(plugin, timers, () => process.kill(pid, "SIGSTOP"));
+    const next = plugin.state();
+    await timers.pass(6_000);
+    process.kill(pid, "SIGCONT");
+    expect((await next).pid).toBe(pid);
+    await plugin.call("answer", "other");
+    expect(await other).toBe("Found other");
+    expect((await plugin.state()).pid).toBe(pid);
+  });
+
+  test("keeps its connection when it answers late, while others wait for it", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    const other = plugin.call("look_up", "other");
+    await plugin.looked("other");
+    await loseOne(plugin, timers);
+    const asked = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<undefined>();
+    plugin.web.instead = ({ method }) => {
+      if (method !== "ping") return undefined;
+      asked.resolve();
+      return answered.promise as Promise<never>;
+    };
+    const next = plugin.state();
+    await asked.promise;
+    await timers.pass(4_900);
+    answered.resolve(undefined);
+    expect((await next).connections).toBe(1);
+    await plugin.server.answer("other");
+    expect(await other).toBe("Found other");
+    expect((await plugin.state()).connections).toBe(1);
   });
 
   test("is replaced when it answers every call with an error", async () => {
