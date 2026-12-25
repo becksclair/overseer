@@ -130,7 +130,7 @@ import {
 } from "./conversation-archive.ts";
 import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
-import { withdrawKeptOutRecaps } from "./kept-out-recaps.ts";
+import { settleRecapReads } from "./kept-out-recaps.ts";
 import {
   createConversationTables,
   EVENT_TASK,
@@ -1656,7 +1656,7 @@ export class Ledger {
     if (version < 88)
       this.transaction(() => {
         rewriteKeptOutArchives(this.database);
-        withdrawKeptOutRecaps(this.database);
+        settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
   }

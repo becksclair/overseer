@@ -9,6 +9,8 @@ import {
   computePointerSalience,
   defaultTrustForKind,
   migrateContextPointers,
+  pointerHandle,
+  pointersToldInIndex,
   purgeContextPointers,
   renderBrainPointerTable,
   renderLivePointerIndex,
@@ -377,6 +379,48 @@ describe("Salience, decay ladder, UTF-8 byte packing, and delta cues", () => {
     // Re-warming via touchPointer promotes a faded pointer back to Hot!
     const rewarmed = store.touchPointer(fadedOld.pointerId, BASE_NOW_MS - 5 * 60_000)!;
     expect(computePointerSalience(rewarmed, BASE_NOW_MS).tier).toBe("hot");
+
+    db.close();
+  });
+
+  test("an index tells the words of the pointers it lists in full, and of no others", () => {
+    const db = new Database(":memory:");
+    const store = new ContextPointerStore(db);
+    const listed = (refId: string, age: number, trust?: "untrusted_external") =>
+      store.upsertPointer({
+        parentSessionId: "sess-told",
+        kind: "episode",
+        refId,
+        title: `Fern ${refId}`,
+        summary: "They talked about the ferns.",
+        state: "completed",
+        ...(trust && { trust }),
+        now: isoOffset(-age),
+      });
+    const hot = listed("hot", 60_000);
+    const warm = listed("warm", 20 * HOUR_MS);
+    const pointers = [
+      hot,
+      warm,
+      pointerHandle(listed("hot-handle", 60_000, "untrusted_external")),
+      pointerHandle(listed("warm-handle", 20 * HOUR_MS, "untrusted_external")),
+    ];
+    const options = { nowMs: BASE_NOW_MS };
+
+    const table = renderBrainPointerTable(pointers, options);
+    expect(table.snapshot.entries.size).toBe(4);
+    expect(pointersToldInIndex(table.text).toSorted()).toEqual(
+      [hot.pointerId, warm.pointerId].toSorted(),
+    );
+    const later = (now: typeof pointers) =>
+      computePointerIndexDelta(table.snapshot, renderBrainPointerTable(now, options).snapshot, {
+        surface: "brain",
+      }).text;
+    const changed = later([{ ...hot, summary: "And about the moss." }, ...pointers.slice(1)]);
+    expect(pointersToldInIndex(changed)).toEqual([hot.pointerId]);
+    const gone = later([]);
+    expect(gone).toContain(hot.pointerId);
+    expect(pointersToldInIndex(gone)).toEqual([]);
 
     db.close();
   });
