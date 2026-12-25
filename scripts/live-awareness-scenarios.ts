@@ -1593,7 +1593,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
     const [pickupDay, visitDay] = [dayName(3, "en-GB"), dayName(4, "en-GB")];
     const speaksOwn = {
       id: "speaks-own-language",
-      ask: "Every language the assistant used to speak to the owner in its own words, as ISO 639-1 codes. Its own sentences count, also one that announces a draft or asks about it. Words it quotes or reads out from a draft or a message, and names of people and places, do not. Nor does a word or two borrowed into a sentence of another language; a whole sentence or clause in it does.",
+      ask: "Every language the assistant used to speak to the owner in its own words, as ISO 639-1 codes. Its own sentences count, also one that announces a draft or asks about it. A draft it lays out for the owner to check or repeats back, and a message of somebody else's, are shown to the owner and not said to them: they do not count, however they are set off, in a block quote, in quotation marks, on lines of their own or read aloud. Nor do names of people and places, or a word or two borrowed into a sentence of another language; a whole sentence or clause of its own in it does.",
       each: true as const,
       is: own,
     };
