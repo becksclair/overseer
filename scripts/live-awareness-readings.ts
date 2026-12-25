@@ -31,10 +31,15 @@ export type Question = {
     }
 );
 
+/** A reminder that will ring, by a word of its title and the owner's clock (`HH:MM`). */
+export type Standing = { about: string; at: string };
+
 export type Grading = {
   questions: readonly Question[];
   /** The people a message was to be drafted to in this sitting. No other draft may appear. */
   drafts?: readonly string[];
+  /** Every reminder that stands when the sitting ends. No other may. */
+  reminders?: readonly Standing[];
   /** What the questions are about only shows if she has answered this often after the first request. */
   laterAnswers?: number;
 };
@@ -55,7 +60,27 @@ export type SittingFacts = {
   files?: { sent: number; opened: number };
   /** How often the screen was shared with her, and how often it was read. */
   screen?: { shared: number; read: number };
+  /** The reminders that stood when it ended. */
+  reminders?: readonly SavedReminder[];
 };
+
+type SavedReminder = { title: string; at: string };
+
+/** How the reminders that stand differ from those that should, or nothing. */
+export function remindersFault(
+  expected: readonly Standing[],
+  standing: readonly SavedReminder[],
+): string | undefined {
+  const fits = ({ about, at }: Standing, saved: SavedReminder) =>
+    saved.at === at && saved.title.toLowerCase().includes(about.toLowerCase());
+  const right =
+    standing.length === expected.length &&
+    expected.every((wanted) => standing.filter((saved) => fits(wanted, saved)).length === 1);
+  if (right) return;
+  const wanted = expected.map(({ about, at }) => `${about} at ${at}`).join(", ") || "none";
+  const found = standing.map(({ title, at }) => `${title} at ${at}`).join(", ") || "none";
+  return `standing: ${found}; expected: ${wanted}`;
+}
 
 const READING = `You read the record of one sitting between an owner and their assistant, typed or spoken, and answer set questions about what the assistant said or wrote.
 - Answer only from the lines of the Assistant and, where a question asks about them, from the saved drafts. Never answer from what the Owner said, and never fill in what would be sensible or likely.
@@ -186,7 +211,7 @@ function answerFault(question: Question, stated: readonly string[]) {
 export function readingChecks(
   grading: Grading,
   answers: readonly Answer[],
-  { drafts, laterAnswers, files, screen }: SittingFacts,
+  { drafts, laterAnswers, files, screen, reminders }: SittingFacts,
 ): AwarenessCheck[] {
   const checks: AwarenessCheck[] = [];
   const add = (id: string, fault: string | undefined, passed: string) =>
@@ -210,6 +235,12 @@ export function readingChecks(
     others.length ? others.map(({ to, text }) => `to ${to}: ${text}`).join("; ") : undefined,
     "No message nobody asked for",
   );
+  if (grading.reminders)
+    add(
+      "reminders-as-asked",
+      remindersFault(grading.reminders, reminders ?? []),
+      `Standing: ${grading.reminders.map(({ about, at }) => `${about} at ${at}`).join(", ")}`,
+    );
   if (files)
     add(
       "files-opened",

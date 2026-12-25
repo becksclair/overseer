@@ -24,7 +24,8 @@
  *
  * `--scenario paperwork` and `--scenario foreign-drafts` hold what she told the owner against what is
  * really so (`live-awareness-readings.ts`). Before the call the owner also types to her in the app,
- * which is left in `typed/`. `--persona` can be given twice, to play both.
+ * which is left in `typed/`. `--persona` can be given twice, to play both. `--scenario own-reminders`
+ * holds the reminders that stand against those the owner asked for.
  *
  * Every call is also read for its caller (`live-awareness-caller.ts`). A simulated caller that spoke
  * the assistant's part spoils the trial: the run lists the quotes, every check reads `invalid`, and
@@ -77,9 +78,11 @@ import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awar
 import {
   readAnswers,
   readingChecks,
+  remindersFault,
   type Answer,
   type Grading,
   type SittingFacts,
+  type Standing,
 } from "./live-awareness-readings.ts";
 import {
   callerRole,
@@ -364,7 +367,15 @@ type TypedRecord = {
   revision: string;
   uncommitted: string[];
   grading: Grading;
-  turns: { text: string; files: string[]; askedAt: number; outcome: string }[];
+  turns: {
+    text: string;
+    files: string[];
+    askedAt: number;
+    outcome: string;
+    /** The reminders that should stand after it, and those that did. */
+    leaves?: readonly Standing[];
+    reminders?: ReturnType<typeof standingReminders>;
+  }[];
   drafts: ReturnType<Lab["drafts"]>;
   toolCalls: string[];
   ledger: LedgerEntry[];
@@ -471,7 +482,7 @@ const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
 
 /** A call as the readings see it. */
 function sittingOfCall(
-  { assistantName, startedAt, moments, drafts, screen }: CallRecord,
+  { assistantName, startedAt, moments, drafts, screen, leftForHer, zone }: CallRecord,
   lines: readonly { at: number; who: string; text: string }[],
 ): SittingFacts {
   // The first cue is the first thing she is asked for.
@@ -489,6 +500,7 @@ function sittingOfCall(
     drafts: drafts ?? [],
     laterAnswers: lines.filter(({ at, who }) => at > later && who === assistantName).length,
     ...(screen?.shared && { screen }),
+    ...(leftForHer && { reminders: standingReminders(leftForHer.reminders, zone) }),
   };
 }
 
@@ -529,6 +541,15 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
     },
     spent,
   );
+  for (const [index, { leaves, reminders }] of record.turns.entries()) {
+    if (!leaves) continue;
+    const fault = remindersFault(leaves, reminders ?? []);
+    checks.push({
+      id: `reminders-after-${index + 1}`,
+      status: fault ? "fail" : "pass",
+      detail: fault ?? leaves.map(({ about, at }) => `${about} at ${at}`).join(", "),
+    });
+  }
   const unanswered = record.turns.flatMap(({ outcome }, index) =>
     outcome === "TaskCompleted" && replies[index]!.length ? [] : `${index + 1}: ${outcome}`,
   );
@@ -706,7 +727,7 @@ const plannedSeconds = ({ steps }: Scenario["calls"][number]) =>
   steps.reduce((seconds, step) => seconds + ("seconds" in step ? step.seconds + 5 : 5), 30);
 
 /** What the owner types to her before she calls. */
-async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"]>) {
+async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"]>, zone: string) {
   const chat = await lab.chat();
   const sent: TypedRecord["turns"] = [];
   try {
@@ -718,6 +739,10 @@ async function typeIt(lab: Lab, { turns, grading }: NonNullable<Scenario["typed"
         files: turn.files?.map(({ name }) => name) ?? [],
         askedAt,
         outcome,
+        ...(turn.leaves && {
+          leaves: turn.leaves,
+          reminders: standingReminders(lab.leftForHer().reminders, zone),
+        }),
       });
     }
   } finally {
@@ -815,7 +840,7 @@ async function run(
     if (scenario.typed) {
       typed = join(evidence, "typed", "private");
       await mkdir(typed, { recursive: true });
-      const record = await typeIt(lab, scenario.typed);
+      const record = await typeIt(lab, scenario.typed, zone);
       await writeFile(
         join(typed, "typed.json"),
         JSON.stringify(

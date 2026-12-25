@@ -10,6 +10,11 @@ useBrainDaemon();
 /** How often the daemon looks for the owner's answer to a card. */
 const DECISION_POLL_MS = 100;
 
+const read = ({ id, revision }: { id: string; revision: number }) => ({
+  reminderId: id,
+  revision,
+});
+
 describe("brain driver", () => {
   test("a desktop Brain task creates one reminder only after the owner allows its card, and it fires once", async () => {
     using timers = stoppedClock();
@@ -117,7 +122,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("a desktop Brain task moves a one-off reminder only after the owner allows its card, re-arming the clock", async () => {
+  test("a typed request moves and deletes reminders without a card, re-arming the clock", async () => {
     using timers = stoppedClock();
     const authorization = "Bearer synthetic-move-fixture";
     const { fixture, openLedger, start } = await daemonParts(
@@ -138,8 +143,12 @@ describe("brain driver", () => {
       { title: "Synthetic advanced", dueAt: second(60_000).toISOString(), timezone: "UTC" },
       now,
     );
+    const { reminder: dropped } = store.create(
+      { title: "Synthetic dropped", dueAt: second(6_000).toISOString(), timezone: "UTC" },
+      now,
+    );
     const { runtime, t3 } = await start(ledger);
-    const connectOwner = async (sessionId: string, cards: Record<string, 1>) => {
+    const connectOwner = async (sessionId: string) => {
       const socket = new (WebSocket as unknown as {
         new (url: string, options: { headers: Record<string, string> }): WebSocket;
       })(`ws://127.0.0.1:${runtime.port!}/v1/control`, { headers: { authorization } });
@@ -152,7 +161,6 @@ describe("brain driver", () => {
           sessionId,
           provider: "openai",
           owner: "desktop",
-          ...cards,
         }),
       );
       await until(() => messages.some((message) => message.type === "session"));
@@ -165,56 +173,29 @@ describe("brain driver", () => {
         .all()
         .map(({ title }) => title);
     try {
-      // A client that shows create cards but not move cards is never offered the tool.
-      const legacy = await connectOwner("move-legacy", { reminderCreateCards: 1 });
-      legacy.socket.send(
-        JSON.stringify(
-          task("move-legacy", legacy.connectionEpoch, "legacy", "call:list_reminders {}"),
-        ),
-      );
-      await until(() => outcomes(ledger, "move-legacy").length === 1);
-      expect(fixture.requests[0]!.tools).toContain("create_reminder");
-      expect(fixture.requests[0]!.tools).not.toContain("move_reminder");
-      expect(legacy.messages.some((message) => message.type === "reminder.move")).toBe(false);
-      legacy.socket.close();
-
       const sessionId = "move-owner";
-      const owner = await connectOwner(sessionId, { reminderCreateCards: 1, reminderMoveCards: 1 });
-      const cards = () =>
-        owner.messages.filter((m) => m.type === "reminder.move").map((m) => m.move);
-      const move = async (label: string, reminderId: string, dueAt: string, settled: number) => {
-        const before = fixture.requests.length;
-        const effect = task(
-          sessionId,
-          owner.connectionEpoch,
-          label,
-          `call:move_reminder ${JSON.stringify({ reminderId, dueAt })}`,
-        );
-        owner.socket.send(JSON.stringify(effect));
-        await until(() =>
-          cards().some((card) => card?.state === "pending" && card.taskId === effect.taskId),
-        );
-        expect(fixture.requests[before]!.tools).toContain("move_reminder");
-        const card = cards().findLast((pending) => pending?.taskId === effect.taskId)!;
-        expect(card).toMatchObject({ reminderId, toDueAt: dueAt, timezone: "UTC" });
-        owner.socket.send(
-          JSON.stringify({
-            ...command(sessionId, owner.connectionEpoch, `allow-${label}`),
-            taskId: effect.taskId,
-            type: "ApprovalRespond",
-            payload: { approvalId: card.approvalId, decision: "approve" },
-          }),
-        );
-        await timers.pass(DECISION_POLL_MS, owner.socket);
+      const owner = await connectOwner(sessionId);
+      let settled = 0;
+      const ask = async (name: string, args: object) => {
+        const words = `call:${name} ${JSON.stringify(args)}`;
+        const asked = task(sessionId, owner.connectionEpoch, `ask-${settled}`, words);
+        owner.socket.send(JSON.stringify(asked));
+        settled++;
         await until(() => outcomes(ledger, sessionId).length === settled);
-        const moved = { kind: "approval", approvalId: card.approvalId, outcome: "moved" };
-        expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(moved));
+        return fixture.requests.at(-1)!.toolOutputs.at(-1);
       };
 
       const postponedTo = second(120_000).toISOString();
-      await move("postpone", postponed.id, postponedTo, 1);
+      expect(await ask("change_reminder", { ...read(postponed), dueAt: postponedTo })).toContain(
+        '"changed":true',
+      );
       const advancedTo = new Date(Math.ceil((Date.now() + 4_000) / 1000) * 1000).toISOString();
-      await move("advance", advanced.id, advancedTo, 2);
+      expect(await ask("change_reminder", { ...read(advanced), dueAt: advancedTo })).toContain(
+        '"changed":true',
+      );
+      expect(await ask("delete_reminder", read(dropped))).toContain('"deleted":true');
+      expect(owner.messages.filter(({ type }) => type.startsWith("reminder."))).toEqual([]);
+      expect(store.scheduled()).toHaveLength(2);
       expect(store.scheduled()).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ id: postponed.id, dueAt: postponedTo }),
