@@ -1418,7 +1418,8 @@ class LookupHistory {
       }
       const key = this.#key(frame.original);
       const kind = lookupKind(frame, frame.fileStep);
-      let result = kind !== "other" || row?.kind === "elements" ? frame.read : undefined;
+      const reading = row?.kind === "elements" || row?.kind === "menu";
+      let result = kind !== "other" || reading ? frame.read : undefined;
       // A replacement can have identical contents. Compare its identity
       // for recurrence only. Fresh handles alone never earn a repair.
       if (kind === "listing" && listedChild(frame.original, row) !== undefined && result)

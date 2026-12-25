@@ -117,6 +117,17 @@ test("a command that was never listed for this observation is not sent", async (
   expect(service.actions()).toEqual([]);
 });
 
+test("only commands that were shown can be pressed", async () => {
+  await invoke(LIST, { observation, find: "PDF" });
+  expect(await invoke(PRESS, { observation, command: 0 })).toMatchObject({
+    kind: "refused",
+    code: "UnknownCommand",
+  });
+  expect(service.actions()).toEqual([]);
+  await invoke(LIST, { observation, find: "Save" });
+  expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject({ completed: true });
+});
+
 test("changed menus are refused and can be listed again for the same observation", async () => {
   await invoke(LIST, { observation });
   service.act = () => changed;
@@ -147,6 +158,8 @@ test("a command that went out of reach is explained, and another can follow", as
     reason: expect.stringContaining("does not offer this command at the moment"),
   });
   service.act = () => undefined;
+  await invoke(LIST, { observation });
+  expect(listings()).toHaveLength(2);
   expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject({ completed: true });
 });
 

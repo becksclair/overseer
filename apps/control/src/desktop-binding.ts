@@ -473,7 +473,9 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
       } else if (result.kind === "screen") {
         hash.update(JSON.stringify({ ...result.screen, png: undefined }));
       } else {
-        hash.update(JSON.stringify(result));
+        // A menu is listed anew for every observation, so its handle says nothing.
+        const same = result.kind === "menu" ? { ...result, observationId: undefined } : result;
+        hash.update(JSON.stringify(same));
       }
       const controls = hash.copy().digest("hex");
       const png = view?.png ?? (result.kind === "screen" ? result.screen.png : undefined);
@@ -827,6 +829,7 @@ function desktopProposal(size: number) {
     latest: undefined as string | undefined,
     refusal: undefined as string | undefined,
     spent: new Set<string>(),
+    menuListed: false,
     blocked: false,
     remaining: size,
     start(
@@ -1453,6 +1456,12 @@ export function bindDesktop(
           "StaleObservation",
           "That observation was already used. Check the latest readback.",
         );
+      if (name === PRESS_MENU && group.menuListed)
+        return skipped(
+          "UnknownCommand",
+          "You had not read the menu list from this same turn yet, so nothing was pressed. Choose from it now.",
+        );
+      if (name === MENU) group.menuListed = true;
     }
     if (oneLook && observed && name !== INSPECT)
       return skipped(

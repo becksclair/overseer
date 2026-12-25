@@ -252,8 +252,11 @@ type Observed = {
   speechEpoch: number;
   /** Where each cursor handed out for this observation continues. */
   pages: Map<string, Place>;
-  /** Read once, so a command keeps its id for as long as this observation holds. */
-  menu?: SkyMenu;
+  /**
+   * Read once, so a command keeps its id for as long as this observation holds. Only the ids in
+   * `shown` went to the model. `outdated` reads it again for the next list.
+   */
+  menu?: SkyMenu & { shown: Set<number>; outdated?: true };
 };
 /** `offset` counts into one element's text and actions, for an element larger than a page. */
 type Place = { find?: string; element: number; offset: number };
@@ -616,7 +619,8 @@ export function skyDesktop(
     if (!shot.capabilities.has("mac.menu.v1"))
       return refused("ActionUnsupportedForEnvironment", { reason: noMenus });
     try {
-      held.menu ??= await native.menu(window, shot, live);
+      if (!held.menu || held.menu.outdated)
+        held.menu = { ...(await native.menu(window, shot, live)), shown: new Set() };
     } catch (error) {
       if (!(error instanceof SkyRefusal)) throw error;
       if (error.code === "SnapshotStale") return refused("StaleObservation");
@@ -625,7 +629,9 @@ export function skyDesktop(
       throw error;
     }
     if (!isLive(live)) return cancelled(false);
-    return { kind: "menu", observationId: observation, ...pageMenu(held.menu, find, skip ?? 0) };
+    const page = pageMenu(held.menu, find, skip ?? 0);
+    for (const { id } of page.commands) held.menu.shown.add(id);
+    return { kind: "menu", observationId: observation, ...page };
   }
 
   async function act(
@@ -752,6 +758,7 @@ export function skyDesktop(
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
       const menu = because === "menu" ? undefined : before.menu;
+      if (menu && because === "command") menu.outdated = true;
       keep({ ...base, id: before.id, pages: before.pages, menu });
       if (call.name === "desktop_drag" || call.name === "desktop_draw") {
         // Both issue native drags. A fresh capture, changing coordinates or
@@ -1364,7 +1371,7 @@ function planned(call: ObservedAction, observed: Observed): Plan {
     case "desktop_press_menu_command": {
       const { menu } = observed;
       const { command } = call.args;
-      if (!menu?.commands[command]) return { code: "UnknownCommand" };
+      if (!menu?.shown.has(command)) return { code: "UnknownCommand" };
       return { steps: [input({ kind: "press_menu", menu_id: menu.menu_id, command })] };
     }
     case "desktop_type_text":
