@@ -617,6 +617,10 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   await event("TaskCompleted", {}, lookup.taskId);
   name(OWN);
 
+  // Only Chromium can make calls here. WebKit loads no audio worklet from the `data:` address of the
+  // stand-in and may have no audio output, and the desktop app runs on Chromium only.
+  if (page.context().browser().browserType().name() === "webkit") return;
+
   // A call asks as well, also with a file that was not sent, and keeps its leg over a break.
   await attach("chart.pdf");
   name(NEW);
@@ -708,7 +712,10 @@ export async function proveUnsent(page, { served }) {
   await isIdle(undefined);
   await page.evaluate(() => window.qaCall.attach("scan.pdf"));
   await has(1, 1);
-  for (const state of ["missing", "ready"]) await chips(state).getByRole("button").click();
+  // The other one moves when the first is gone, so a click has to wait for that.
+  await chips("missing").getByRole("button").click();
+  await has(0, 1);
+  await chips("ready").getByRole("button").click();
   await has(0, 0);
   await page.evaluate(() => {
     const { setItem } = Storage.prototype;
