@@ -741,6 +741,8 @@ export type ControlServiceOptions = {
   brainChoices?: () => BrainChoice[];
   generateVoicePreview?: GenerateVoicePreview;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
+  /** Ends work that would block this Reset although its outcome can no longer be known. */
+  beforeReset?: (command: Extract<CommandEnvelope, { type: "SessionReset" }>) => Promise<void>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
   executeDeletion?: (
@@ -6402,6 +6404,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (command.type === "SessionReset") {
+            await options.beforeReset?.(command);
             const result = ledger.commitSessionReset(command);
             if (!result.duplicate) {
               try {

@@ -4520,7 +4520,7 @@ describe("brain driver", () => {
     }
   });
 
-  test("Cancel reports unconfirmed Brain delivery after restarting from a legacy ledger", async () => {
+  test("a task claimed at a crash that the Brain never admitted ends unsent, and the next one runs", async () => {
     const { directory, fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
@@ -4539,33 +4539,21 @@ describe("brain driver", () => {
     }
 
     const recovered = openLedger("t3", crashed);
-    const interrupt = spyOn(recovered, "recordInterrupt");
     const { runtime: next, t3 } = await start(recovered);
     const control = await connect(next.port!, "voice-1");
     try {
-      expect(recovered.operatorGeneration("voice-1")?.driver).toBe("brain");
-      await until(() => recovered.taskDispatchForCommand("second")?.state === "indeterminate");
-      control.send({
-        ...command("voice-1", control.epoch, "cancel"),
-        taskId: "task-second",
-        type: "TaskCancel",
-        payload: {},
+      await until(() => recovered.taskDispatchForCommand("second")?.state === "failed");
+      expect(outcomes(recovered, "voice-1")[1]).toMatchObject({
+        type: "TaskFailed",
+        payload: { message: "Overseer stopped before the task was sent", retryable: true },
       });
-      const cancel = recovered.database.query<{ state: string; last_error: string }, []>(
-        "SELECT state, last_error FROM operator_actions WHERE command_id = 'cancel'",
-      );
-      await until(() => cancel.get()?.state === "indeterminate");
-      expect(recovered.taskDispatchForCommand("second")?.state).toBe("indeterminate");
-      expect(interrupt).not.toHaveBeenCalled();
-      expect(fixture.requests).toHaveLength(1);
+      control.send(task("voice-1", control.epoch, "third", "And now?"));
+      await until(() => recovered.taskDispatchForCommand("third")?.state === "completed");
+      expect(fixture.requests.map(({ lastUserText }) => lastUserText)).toEqual([
+        "What day is it?",
+        "And now?",
+      ]);
       expect(t3.actions).toEqual([]);
-      const message = "Overseer could not confirm delivery. No interrupt was sent.";
-      expect(cancel.get()?.last_error).toBe(message);
-      expect(
-        recovered
-          .replay("voice-1", 0)
-          .events.find((event) => event.eventId === "control-indeterminate:cancel"),
-      ).toMatchObject({ type: "TaskProgress", taskId: "task-second", payload: { message } });
     } finally {
       control.close();
       await next.close();

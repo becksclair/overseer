@@ -434,6 +434,10 @@ export interface OperatorContract {
   /**
    * True when `reconcile` without an action answers from receipts that survive a daemon restart.
    * Startup recovery reads them only then, so it never waits on an operator that has none.
+   *
+   * Such an operator records a prompt before it runs it, ends every run with the daemon, and lets
+   * an abort stop all prompts sent before it. So after a restart a missing receipt proves that the
+   * prompt was not taken up, and an abort needs no receipt to be safe.
    */
   readonly durableReceipts?: boolean;
   /**

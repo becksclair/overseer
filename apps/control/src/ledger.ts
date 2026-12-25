@@ -911,6 +911,19 @@ const INTERRUPT_OWNERS = `
     AND b.opencode_session_id = json_extract(i.target_json, '$.threadId')
 `;
 
+/** A restart ended the task before anything of it was handed to the operator. */
+export const notSentBeforeRestart = (commandId: string): EventDraft => ({
+  eventId: `dispatch-failed:${commandId}`,
+  source: "operator",
+  ingestionPolicy: "eligible",
+  type: "TaskFailed",
+  payload: {
+    code: "operator_unavailable",
+    message: "Overseer stopped before the task was sent",
+    retryable: true,
+  },
+});
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -4750,22 +4763,7 @@ export class Ledger {
       .all();
     for (const { command_id, queued_at } of unsent)
       if (queued_at !== null) this.requeueTaskDispatch(command_id);
-      else
-        this.appendTaskEvent(
-          command_id,
-          {
-            eventId: `dispatch-failed:${command_id}`,
-            source: "operator",
-            ingestionPolicy: "eligible",
-            type: "TaskFailed",
-            payload: {
-              code: "operator_unavailable",
-              message: "Overseer stopped before the task was sent",
-              retryable: true,
-            },
-          },
-          "failed",
-        );
+      else this.appendTaskEvent(command_id, notSentBeforeRestart(command_id), "failed");
     // A Cancel is acknowledged before the task it ends is recorded cancelled. Recorded or not, a
     // task that was never sent is ended here, before startup can send it. The same append
     // completes the Cancel.
@@ -5094,6 +5092,7 @@ export class Ledger {
               AND state IN ('pending','dispatching','indeterminate')
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
+        this.settleUncertainSteersInside();
         if (["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type)) {
           this.database
             .query(`
@@ -6524,8 +6523,27 @@ export class Ledger {
            WHERE state = 'dispatching' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)`,
         )
         .run(new Date().toISOString());
+      this.settleUncertainSteersInside();
       return this.delegationSteerRows();
     });
+  }
+
+  /** Nothing answers for an addition once its task has ended, so it may not block a Reset. */
+  private settleUncertainSteersInside(): void {
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers SET state = 'failed', updated_at = ?, completed_at = ?
+        WHERE state = 'indeterminate'
+          AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+          AND NOT EXISTS (
+            SELECT 1 FROM task_dispatches t
+            WHERE t.session_id = delegation_steers.session_id
+              AND t.task_id = delegation_steers.task_id
+              AND t.state IN ('queued','pending','dispatching','active','indeterminate')
+          )
+      `)
+      .run(now, now);
   }
 
   claimDelegationSteer(steerId: string): DurableDelegationSteer | null {

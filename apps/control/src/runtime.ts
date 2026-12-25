@@ -261,6 +261,7 @@ import {
 } from "./local-weather.ts";
 import {
   Ledger,
+  notSentBeforeRestart,
   type DurableDelegationSteer,
   type DurableOperatorAction,
   type EventDraft,
@@ -376,6 +377,10 @@ type ActiveTask = TaskDispatch & {
   narration?: string[];
   /** What the owner is told of a part that stopped, while an addition to it went on. */
   stoppedPart?: string;
+  /** Nothing was handed to the operator before the restart. */
+  isUnsent?: boolean;
+  /** A restart left it open whether the operator took up the latest addition. */
+  isAdditionUnconfirmed?: boolean;
   /** The operator has finished this round; its replies are now the result, not partials. */
   finishing?: boolean;
   /** A failed attempt was sent back once already. */
@@ -1333,22 +1338,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Ended first, then abandoned, so a stop between the two repeats only what is left.
     for (const { commandId, queued } of effortChoices.unsentReservations())
       if (queued) ledger.requeueTaskDispatch(commandId);
-      else
-        ledger.appendTaskEvent(
-          commandId,
-          {
-            eventId: `dispatch-failed:${commandId}`,
-            source: "operator",
-            ingestionPolicy: "eligible",
-            type: "TaskFailed",
-            payload: {
-              code: "operator_unavailable",
-              message: "Overseer stopped before the task was sent",
-              retryable: true,
-            },
-          },
-          "failed",
-        );
+      else ledger.appendTaskEvent(commandId, notSentBeforeRestart(commandId), "failed");
     // The choice is never asked about again.
     effortChoices.abandonUnsettled();
     recovered = ledger.recoverTaskDispatches();
@@ -1393,14 +1383,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
   for (const event of recoveredActive ? ledger.replay(recoveredActive.sessionId, 0).events : []) {
     if (!recoveredActive || event.taskId !== recoveredActive.taskId) continue;
-    if (event.type === "AssistantTurnFinal")
+    if (event.type === "AssistantTurnFinal") {
       recoveredActive.replyText =
         recoveredActive.accumulate &&
         recoveredActive.replyText !== undefined &&
         recoveredActive.replyText !== event.payload.text
           ? `${recoveredActive.replyText}\n\n${event.payload.text}`
           : event.payload.text;
-    else if (event.type === "TaskDisplay") {
+    } else if (event.type === "TaskDisplay") {
       (recoveredActive.publishedDisplayEvents ??= new Set()).add(event.eventId);
       for (const asset of event.payload.assets)
         (recoveredActive.displayedAssetIds ??= new Set()).add(asset.id);
@@ -1415,12 +1405,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
     : undefined;
   let desktopIdle: (() => void) | undefined;
+  const idleWaiters: (() => void)[] = [];
 
   /** Who holds the operator, and what may still reach its thread (see operator-slot.ts). */
   const slot = new OperatorSlot<ActiveTask>({
     persistSettling: (sessionId) => ledger.setOperatorSettling(sessionId),
     onIdle() {
       desktopIdle?.();
+      for (const resolve of idleWaiters.splice(0)) resolve();
       drainSoon();
     },
     onOrphanedAborts: () => reconcileAbortsSoon(),
@@ -1531,38 +1523,56 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId).includes(id)
       ? sharedReceipt(id, id, "report")
       : sharedReceipt(id, task.commandId, "task");
+  const additionsBeforeRestart = (task: ActiveTask) =>
+    recoveredSteers.filter(
+      ({ sessionId, taskId: steered }) => sessionId === task.sessionId && steered === task.taskId,
+    );
   /**
-   * An operator with durable receipts can confirm sends whose answer the daemon never recorded.
-   * When every send the recovered task is unsure of was accepted, it is active again and its
-   * outcome is read from the run, rather than waiting for a Cancel. A send-back it accepted is
-   * not sent twice. Only receipts are read: no action is passed, so nothing is sent.
+   * An operator with durable receipts can settle sends whose answer the daemon never recorded.
+   * When the task's prompt was taken up, it is active again and its outcome is read from the run,
+   * rather than waiting for a Cancel. Without a receipt the prompt was never sent, and the task
+   * ends (see `resumeRecoveredWork`). An addition without one is not sent again: the owner is told.
+   * A send-back it accepted is not sent twice. Only receipts are read: no action is passed, so
+   * nothing is sent.
    */
   const confirmRecovered = async (operator: OperatorContract, sessionId: string) => {
     const task = recoveredActive;
-    // A Cancel left outstanding settles the task itself, reading the same receipts first.
+    // A Cancel left outstanding settles the task itself (see `resumeRecoveredWork`).
     if (!task || task.sessionId !== sessionId || task.cancelledBy || !operator.durableReceipts)
       return;
-    // A receipt whose ID other work could own confirms nothing.
-    const accepted = (id: string) =>
-      sharedForTask(task, id)
-        ? Promise.resolve(false)
-        : operator.reconcile(id).then(
-            (receipt) => receipt?.commandId === id && receipt.kind === "accepted",
-            () => false,
-          );
+    const receipt = (id: string) =>
+      operator.reconcile(id).then(
+        (result) => {
+          if (!result || result.kind === "rejected") return "missing" as const;
+          // A receipt whose ID other work could own confirms nothing.
+          return result.kind === "accepted" && result.commandId === id && !sharedForTask(task, id)
+            ? ("accepted" as const)
+            : ("unknown" as const);
+        },
+        () => "unknown" as const,
+      );
+    const accepted = async (id: string) => (await receipt(id)) === "accepted";
     if (task.state === "indeterminate") {
-      const unsure = [
-        task.commandId,
-        ...ledger.followupSends(task.commandId),
-        ...ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId),
-      ];
-      for (const id of unsure) if (!(await accepted(id))) return;
+      const followups = ledger.followupSends(task.commandId);
+      const reports = ledger.unconfirmedCoordinatorReportSends(task.sessionId, task.taskId);
+      const prompt = await receipt(task.commandId);
+      // More is sent only to a task whose prompt was accepted.
+      task.isUnsent = prompt === "missing" && !followups.length && !reports.length;
+      if (prompt !== "accepted") return;
+      for (const id of followups) if ((await receipt(id)) === "unknown") return;
+      for (const id of reports) if (!(await accepted(id))) return;
       // A Cancel may have settled it while the receipts were read.
       if (ledger.taskDispatchForCommand(task.commandId)?.state !== "indeterminate") return;
       Object.assign(task, ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"));
       resume = true;
     }
     if (task.state !== "active") return;
+    for (const { steerId, state } of additionsBeforeRestart(task)) {
+      if (state !== "indeterminate") continue;
+      if (await accepted(steerId))
+        ledger.transitionDelegationSteer(steerId, "indeterminate", "completed");
+      else task.isAdditionUnconfirmed = true;
+    }
     // As the send-back's own progress event would have recorded, had it been written. Its reply
     // is kept: a Cancel can withhold that event, and the retry's answer may already be saved.
     if (!task.retried && (await accepted(`${task.commandId}:retry`)))
@@ -3466,6 +3476,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return { commit() {}, rollback() {} };
   };
 
+  /**
+   * Work whose outcome is unknown never ends by itself, so Reset cancels it first. If the operator
+   * may still be running it, the Cancel stays open and the Reset is refused as for any other work.
+   */
+  const beforeReset: ControlServiceOptions["beforeReset"] = async (command) => {
+    const { sessionId, connectionEpoch, payload } = command;
+    const task = slot.task;
+    if (
+      task?.sessionId !== sessionId ||
+      task.state !== "indeterminate" ||
+      ledger.operatorGeneration(sessionId)?.threadGeneration !== payload.expectedThreadGeneration
+    )
+      return;
+    const outcome = await commitVoiceControl({ voiceSessionId: sessionId }, connectionEpoch, task, {
+      type: "TaskCancel",
+      payload: { reason: "The owner reset the conversation." },
+    });
+    if (outcome === "accepted" && !slot.free)
+      await new Promise<void>((resolve) => idleWaiters.push(resolve));
+  };
+
   /** A committed Reset leaves the superseded generation's in-process state behind. */
   const afterReset = (sessionId: string) => {
     invalidateAmbient();
@@ -4775,7 +4806,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // including on a fresh process where the original send's answer is no longer cached.
     while (slot.state === "sending" && isActive(task)) await slot.afterSends();
     if (!isActive(task)) return;
-    if (abort && task.state === "indeterminate") {
+    if (abort && task.state === "indeterminate" && !operator?.durableReceipts) {
       // With no action, reconcile only reads the receipt. Passing the prompt here can send it.
       const followups = [
         ...ledger.followupSends(task.commandId),
@@ -4815,12 +4846,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
         return "indeterminate";
       }
-      if (task.state === "indeterminate")
-        Object.assign(
-          task,
-          ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"),
-        );
     }
+    // A durable operator needs no receipt here: its abort stops whatever was sent before it.
+    if (abort && task.state === "indeterminate")
+      Object.assign(task, ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"));
     let result: OperatorResult;
     if (!operator || !canStillReach(task, operator))
       result = { ...NOT_SENT, commandId: claimed.commandId };
@@ -5076,7 +5105,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger.transitionDelegationSteer(
         claimed.steerId,
         "dispatching",
-        "indeterminate",
+        isActive(task) ? "indeterminate" : "failed",
         safeFailure(result),
       );
       await notify("steer_unconfirmed");
@@ -6305,6 +6334,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return voice?.state === "ready" && voice.owner === owner;
       },
       prepareSession,
+      beforeReset,
       afterReset,
       ...(btwCoordinator && btwConfig
         ? {
@@ -8199,7 +8229,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     lastRecovery = new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
   }
 
+  /** A result that carries no replies, with what else the owner has to hear. */
+  function withNotices(task: ActiveTask, reason: string): string {
+    const { additionUnconfirmed } = controlPrompts(sessionLocale(task.sessionId));
+    return [reason, task.isAdditionUnconfirmed && additionUnconfirmed].filter(Boolean).join("\n\n");
+  }
+
   function completeTask(task: ActiveTask, base: OperatorEventBase) {
+    if (task.isAdditionUnconfirmed)
+      acceptReply(task, controlPrompts(sessionLocale(task.sessionId)).additionUnconfirmed, true);
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
     if (task.spokenReplies && task.replies)
@@ -8220,7 +8258,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       {
         ...base,
         type: "TaskFailed",
-        payload: { code: "operator_failed", message: reason, retryable: false },
+        payload: {
+          code: "operator_failed",
+          message: withNotices(task, reason),
+          retryable: false,
+        },
       },
       "failed",
     );
@@ -8789,10 +8831,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             payload: ledger.taskCancelRequested(task.sessionId, task.taskId)
               ? {}
               : {
-                  reason:
+                  reason: withNotices(
+                    task,
                     event.reason === "source-withdrawn"
                       ? controlPrompts(sessionLocale(task.sessionId)).sourceWithdrawn
                       : STOPPED_BY_ITSELF,
+                  ),
                 },
           },
           "cancelled",
@@ -8818,9 +8862,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** The recovery that sends to the operator, in order, once the recovered thread is subscribed. */
   const resumeRecoveredWork = () => {
-    if (slot.task?.state === "pending") void dispatchPending(slot.task);
+    const task = slot.task;
+    if (task?.state === "pending") void dispatchPending(task);
+    if (task?.isUnsent) {
+      append(task, notSentBeforeRestart(task.commandId), "failed");
+      slot.endTask(task);
+    }
     for (const action of recoveredActions) {
       if (action.state === "pending") void dispatchControl(action);
+      // An earlier Cancel that could not be confirmed. A durable operator needs no confirmation.
+      else if (
+        task?.state === "indeterminate" &&
+        task.cancelledBy === action.commandId &&
+        subscribedOperator?.durableReceipts
+      )
+        controlTask(action, task).catch((error: unknown) => options.onError?.(error));
     }
     for (const steer of recoveredSteers) {
       if (steer.state === "pending") void dispatchSteer(steer, false);
