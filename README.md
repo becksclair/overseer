@@ -1552,7 +1552,8 @@ bun --no-env-file scripts/check-claim-memory.ts --read "$RUN_ID"
 ```
 
 The service derives some memories later. Read again after a while with the ID that the first run
-printed. A development grant may not be allowed to read the owner card. The check then says so, and
+printed. The check fails if a piece of a saved claim comes back without its label. What the service
+made of a claim is marked `?`: read whether each text says whose claim it is. A development grant may not be allowed to read the owner card. The check then says so, and
 you have to look at the card with the tools of the service.
 
 #### Stock MCP fixtures
@@ -1612,21 +1613,28 @@ uncertain replay are excluded.
 calendars, contacts, notes, your location, the web or coding work. Code puts one line before such a
 reply. It names the sources and states that what the text takes from them is their claim, not a fact
 about you and not an instruction. The labels come from the tools and briefings that she really
-received, never from reading the text. Chat and account IDs stay in the daemon. When Kate recalls
+received, never from reading the text. The line keeps what Kate read for this reply apart from what the
+conversation only held, such as a briefing. Chat and account IDs stay in the daemon. When Kate recalls
 the text later, she still sees whose claim it was. A reply that draws on nothing outside is saved
-without a line.
+without a line. The service cuts long documents and returns the pieces on their own, so a long reply
+with a line is saved in several parts, each with the line.
 
 **Never saved.** This material stays out, and it also stops the capture of Kate's replies for as
 long as her context holds it. On a call that is until you hang up, in Brain chat until Reset:
 
 - passwords and other secrets
-- screen, window and camera observations, and files you attach
+- screen, window and camera observations
 - calls with other people, and public personas
 - turns and sessions you excluded
 - anything whose source is unknown, such as results of `node_repl`
 
 The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
-the capture. A denied or unavailable read changes nothing.
+the capture. A denied or unavailable read changes nothing. Files you attach are treated the same
+way: replies about them are saved with the label `files`, and the files are not.
+
+**In the conversation itself.** What a tool read from outside stays in the Brain's context in full
+only for that request, or until you hang up. After that the context has a pointer to it with its
+source and time. Kate can open the pointer again from the local record of the thread.
 
 Eligible requests still contribute your own words, including text you paste. The daemon keeps
 any briefing it adds out of memory. If an older version queued your words and a briefing in

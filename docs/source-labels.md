@@ -8,7 +8,7 @@ Design for the rest of the Foundation stage of [ADR 0005](adr/0005-one-continuou
 
 - `kind`: `calendar`, `notes`, `whatsapp`, `mail`, `contacts`, `location`, `web`, `files`, `coding`, `memory`, `session` (another session), `phone` (what an errand brought back) or `connector` (any other plugin).
 - `ref`: a stable ID, such as a chat or thread. It never leaves the daemon. `name` says whose chat it is. It is outside text, so it is scrubbed and fenced.
-- `isCarried`: not read in this turn, but the context still holds something drawn from it. Otherwise "so, one o'clock" a turn after a message would pass as the assistant's own knowledge.
+- `isCarried`: not read for this turn. An earlier one read it, or it came unasked, as in a briefing. Otherwise "so, one o'clock" a turn after a message would pass as the assistant's own knowledge. One turn later the label still has its name, and after that only its kind.
 
 The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. A helper's report carries the helper's labels, and a helper that read something kept out keeps out what the thread says after it. No text is inspected.
 
@@ -25,11 +25,23 @@ The code that reads a source attaches the label: the fence name on every tool re
 
 ### Memory
 
-A finished reply is saved with its labels, unless its context holds something kept out: secrets, screen or camera, a call with someone else, a public persona, an excluded turn, or an unknown source. That ends the capture of replies for as long as the context holds it. For a voice call this is the call, so a later call that receives none of it starts clean. For the Brain thread it is until Reset.
+A finished reply is saved with its labels, unless its context holds something kept out: secrets, screen or camera, a call with someone else, a public persona, an excluded turn, or an unknown source. A file that the owner attached is not kept out. It has the label `files`. That ends the capture of replies for as long as the context holds it. For a voice call this is the call, so a later call that receives none of it starts clean. For the Brain thread it is until Reset.
 
 **A task from a call.** The Brain's finished answer is saved. A spoken turn is skipped only when it is linked to the delivery of that task and to nothing else. A turn that may also hold something of its own is saved, because a duplicate is better than a loss.
 
+**`node_repl`** stays kept out, because its reach cannot be known. A cell runs in a process of its own. The daemon sends it code and gets text and images back, and never hears of a call that the cell makes. A cell has files, network, child processes and a browser, and what earlier cells left behind is still there. So a result can hold a password or a screenshot without saying so.
+
 **Claims.** Code writes one line in a fixed technical format before the reply. It names the sources and says that what they state is their claim, not a fact about the owner. The author stays the assistant. Recall turns the line back into labels, so a repeated claim stays a claim. It reads only the line that code wrote. Look-alike text in a reply or a message can neither forge nor remove a label.
+
+The line keeps what a reply read apart from what the conversation only held:
+
+```text
+OVERSEER SOURCES v1 {"read":[{"kind":"whatsapp","name":"Mira"}],"earlier":[{"kind":"notes"}]} What the text takes from "read" is the claim of its source, …
+```
+
+If nothing was read for a reply, `read` is empty and the line says so. Otherwise one briefing would mark every later reply as someone's claim, and the line would say little. The recalled text makes the same difference.
+
+**Long replies.** The service cuts a document after 3,000 characters, envelope included, and recall returns the pieces on their own. So a reply with a line is split into documents that stay below 2,800, between lines or sentences where possible, and each has the line. If names make the line longer than 1,000 bytes, the names of earlier sources go first, then all names. The kinds always stay.
 
 ### Index
 
@@ -49,17 +61,27 @@ Titles go into the voice context, fenced, and are checked again before every sen
 
 ## Raw outside text
 
-**Not built yet.** Replacing a tool result changes a thread that holds reasoning blocks. A real request to each provider must first show that it accepts such a thread, and that the model opens the handle when it needs the detail.
+When a request to the Brain begins, the outside tool results of earlier requests become stubs with source, time and a handle. `peek_context` opens the handle from the thread's own local record, so prompt and tool definitions stay the same. It returns the original label and fence, and still counts as outside text for authority. The record behind the stub goes when the thread is cut or the source is withdrawn. Helper reports and other results of the daemon stay. The prompt changes once, from that result on. Threads without outside results are untouched.
 
-After its turn, an outside tool result becomes a stub with source, time and a handle. `peek_context` opens the handle from the thread's own local record, so prompt and tool definitions stay the same. It returns the original label and fence, and still counts as outside text for authority. The record behind the stub goes when the thread is cut or the source is withdrawn. Helper reports stay. The prompt changes once, from that result on. Threads without outside results are untouched.
+A follow-up then costs an extra model step, which is audible on a call. So the text stays until hangup, and in typed chat until the next request. Each run records its call and that it stubs, so a restart builds the same prompt. An existing thread changes at its next request.
 
-A follow-up then costs an extra model step, which is audible on a call. So the text stays until hangup, and in typed chat until the next request.
+**The wording was tested.** Real requests to `gpt-6.1-terra`, `claude-sonnet-5-6` and `claude-opus-5-6` accepted threads with signed reasoning and stubs. With the note inside the fence, both Claude models took it after a few turns for all that the call had ever returned, and withdrew answers that were right. The note now stands before the fence and says that the daemon took the text out later. Test a change of this wording with a conversation of several turns.
+
+**Limits.** Only tool results become stubs. Host background inside a prompt stays. A summary may repeat what was still in full when it was written. After a summary, a handle is known only if the summary names it. A Brain run without `peek_context`, such as a helper or a desktop task, changes nothing.
 
 ## The memory service
 
 Its development source defines one record with fixed fields and refuses any other: system, original ID, text, scope, owner, author, observer, observed, recipient, session, kind, event time and time kind. Author, observer, observed and recipient must be known household names, so an outside person cannot be named as the source. That is why the label is a line in the text for now.
 
-The source does not contain the `/ext/overseer/v1` extension that Overseer talks to, nor the code that builds the owner card. **Open risk:** whether a claim can end up in the owner card can only be seen on a development bank, before release.
+The source does not contain the `/ext/overseer/v1` extension that Overseer talks to, nor the code that builds the owner card.
+
+Checked on the development bank with `scripts/check-claim-memory.ts` and invented text:
+
+- The service accepts the line, and recall returns the label with every piece of a claim, also of one with about 8,000 characters. Before replies were split, later pieces came back without it.
+- What the service derived from the claims named their source in words, as in "The WhatsApp source … claims that …". That is the work of a model, so it is no guarantee. The check prints these texts for a person to read.
+- Text in a reply that looks like a label did not become one.
+
+**Open risk:** whether a claim can end up in the owner card. The grant for the development bank may not read the card (403), so nobody has seen that yet.
 
 ## Migration
 
@@ -73,6 +95,7 @@ One additive step after the existing backup. Old pointers and recaps stay unknow
 4. Memory: the rule, the claim line, recall.
 5. Titles on calls.
 6. A check for a development memory bank.
-7. Update the README and this document.
-
-Raw outside text follows once the provider check above has passed.
+7. Attached files, and what was read apart from what was only held.
+8. Long replies in parts that keep their line.
+9. Raw outside text.
+10. Update the README and this document.
