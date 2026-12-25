@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceLocale } from "@overseer/protocol";
-import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import {
   callEpisodeSummarySchema,
@@ -73,6 +73,7 @@ export type LiveContextT3Thread = {
   title: string;
   status: string;
   pendingRequestCount?: number;
+  movedTo?: T3MovedTo;
   updatedAt?: string;
 };
 
@@ -978,6 +979,16 @@ function threadItems(
   locale: VoiceLocale = "en",
 ): AmbientItem[] {
   return threads.map((thread) => {
+    const project = thread.projectId ? `${clean(thread.projectId, 32)} / ` : "";
+    const name = `${project}${clean(thread.title, 90)}`;
+    if (thread.movedTo) {
+      // Its status and requests are those of the copy left here, so they are not passed on.
+      const moved = locale === "es-ES" ? "movido a" : "moved to";
+      return {
+        key: thread.threadId,
+        text: `[${moved} ${clean(thread.movedTo.label, 48)}] ${name}`,
+      };
+    }
     const requests = thread.pendingRequestCount ?? 0;
     const pending =
       requests > 0
@@ -985,12 +996,11 @@ function threadItems(
           ? ` (${requests} esperando aprobación/respuesta)`
           : ` (${requests} waiting for approval/input)`
         : "";
-    const project = thread.projectId ? `${clean(thread.projectId, 32)} / ` : "";
     const waiting =
       requests > 0 || /waiting|approval|input|question|esperando|aprobaci/iu.test(thread.status);
     return {
       key: thread.threadId,
-      text: `[${clean(thread.status, 24)}] ${project}${clean(thread.title, 90)}${pending}`,
+      text: `[${clean(thread.status, 24)}] ${name}${pending}`,
       ...(waiting && { waiting }),
     };
   });
@@ -1631,6 +1641,7 @@ export class LiveContextBriefingBuilder {
         ...(typeof thread.pendingRequestCount === "number" && {
           pendingRequestCount: thread.pendingRequestCount,
         }),
+        ...(thread.movedTo && { movedTo: thread.movedTo }),
         ...(thread.updatedAt && { updatedAt: thread.updatedAt }),
       });
     }

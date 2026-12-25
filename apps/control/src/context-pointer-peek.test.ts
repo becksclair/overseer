@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import type { T3MovedTo } from "@overseer/t3-operator";
 import { growth } from "@overseer/test-support";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import {
@@ -367,6 +368,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
         now: isoOffset(-6 * HOUR_MS),
       });
 
+      let movedTo: T3MovedTo | undefined;
       const sqliteResolvers = createSqliteContextPointerResolvers({
         database: ledger.database,
         subagents: ledger.subagents,
@@ -378,6 +380,7 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
               title: "Implement Wave 3A/3B",
               status: "running",
               pendingRequestCount: 1,
+              ...(movedTo && { movedTo }),
             },
             items: [
               {
@@ -469,6 +472,19 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
       expect(t3Res.data.excerpt).toMatch(UNTRUSTED_POINTER_FENCE_RE);
       expect(t3Res.data.excerpt).toContain("req-42");
       expect(t3Res.data.excerpt).toContain("Finished schema v67 migration");
+      expect(t3Res.data.excerpt).toContain("Live status: running");
+
+      // A moved thread keeps its history here, but its status and questions are out of date.
+      movedTo = { environmentId: "asgard", label: "Asgard", threadId: "t-continued" };
+      const movedRes = (await binding.invoke(
+        PEEK_CONTEXT_TOOL_NAME,
+        { pointerId: t3Ptr.pointerId },
+        { toolCallId: "tc-4b" },
+      )) as PeekContextUntrustedResult;
+      expect(movedRes.data.excerpt).toContain("continues on Asgard as thread t-continued");
+      expect(movedRes.data.excerpt).toContain("Finished schema v67 migration");
+      expect(movedRes.data.excerpt).not.toContain("Live status");
+      expect(movedRes.data.excerpt).not.toContain("req-42");
 
       // 5. phone_call (fenced_phone_caller -> random per-call nonce fence + passphrase/OTP redaction!)
       const phoneRes1 = (await binding.invoke(

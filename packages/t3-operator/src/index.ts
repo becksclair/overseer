@@ -32,6 +32,9 @@ export * from "./worker-host.ts";
 /** A known project or workspace conflict cannot be reconciled by retrying the same binding. */
 export class CodingTargetRejected extends Error {}
 
+/** Where a moved thread continues. The copy left here keeps an out-of-date status. */
+export type T3MovedTo = { environmentId: string; label: string; threadId: string };
+
 export interface T3ReadOnlyInspector {
   listThreads(input?: { limit?: number; projectId?: string }): Promise<{
     threads: Array<{
@@ -43,6 +46,7 @@ export interface T3ReadOnlyInspector {
       pendingRequestCount?: number;
       archived?: boolean;
       settled?: boolean;
+      movedTo?: T3MovedTo;
       updatedAt?: string;
     }>;
   }>;
@@ -61,6 +65,7 @@ export interface T3ReadOnlyInspector {
       pendingRequestCount?: number;
       archived?: boolean;
       settled?: boolean;
+      movedTo?: T3MovedTo;
     };
     items: Array<{
       itemId: string;

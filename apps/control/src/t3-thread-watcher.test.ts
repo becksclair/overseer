@@ -191,6 +191,12 @@ describe("T3ThreadWatcher (Phase 2)", () => {
             status: "completed",
             archived: true,
           },
+          {
+            threadId: "t-moved",
+            title: "moved work",
+            status: "running",
+            movedTo: { environmentId: "asgard", label: "Asgard", threadId: "t-continued" },
+          },
         ],
       }),
       readThreadActivity: async (threadId) => ({
@@ -257,6 +263,37 @@ describe("T3ThreadWatcher (Phase 2)", () => {
       "waiting_question",
       "completed",
     ]);
+  });
+
+  test("reports a move once and nothing from the copy it leaves behind", async () => {
+    let moved = false;
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        listThreads: async () => ({ threads: [] }),
+        readThreadActivity: async (threadId) => ({
+          thread: {
+            threadId,
+            title: "moving thread",
+            status: moved ? "completed" : "running",
+            latestRunId: "run-1",
+            pendingRequestCount: moved ? 1 : 0,
+            ...(moved && {
+              movedTo: { environmentId: "asgard", label: "Asgard", threadId: "t-continued" },
+            }),
+          },
+          items: [],
+        }),
+        listPendingQuestions: async () => ({ requestIds: ["q-1"] }),
+        readPendingQuestion: async () => ({ prompt: "Already answered elsewhere?" }),
+      },
+    });
+    watcher.watch("t-moving");
+    expect(await watcher.pollOnce()).toEqual([]);
+    moved = true;
+    expect(await watcher.pollOnce()).toMatchObject([
+      { threadId: "t-moving", kind: "moved", summary: expect.stringContaining("Asgard") },
+    ]);
+    expect(await watcher.pollOnce()).toEqual([]);
   });
 
   test("waits for all live work to clear even when status and run ID stay idle", async () => {

@@ -470,6 +470,14 @@ profile>>>`,
               status: "completed",
               archived: true,
             },
+            {
+              threadId: "t-3",
+              projectId: "overseer",
+              title: "Tidy the release notes",
+              status: "waiting",
+              pendingRequestCount: 2,
+              movedTo: { environmentId: "asgard", label: "Asgard", threadId: "t-continued" },
+            },
           ],
         }),
       },
@@ -551,6 +559,9 @@ profile>>>`,
     expect(block).toContain("Check Brave nightly crash regression");
     expect(block).toContain("Fix auth middleware fallback (1 waiting for approval/input)");
     expect(block).not.toContain("Archived old thread");
+    // The copy a moved thread leaves behind says nothing about whether it still waits on her.
+    expect(block).toContain("[moved to Asgard] overseer / Tidy the release notes");
+    expect(block).not.toContain("2 waiting for approval/input");
     expect(block).toContain("Pick up coffee beans before 6pm");
     // Waiting T3 approvals & urgent Now.md items rank ahead of later errands like coffee beans.
     expect(block.indexOf("Fix auth middleware fallback")).toBeLessThan(

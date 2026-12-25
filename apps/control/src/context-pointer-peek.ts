@@ -840,19 +840,24 @@ const composeT3Thread = (
   pendingQuestionIds: readonly string[],
   focus: string | undefined,
   omitted: boolean,
-): PeekText =>
-  composePeek(
+): PeekText => {
+  const movedTo = activity?.thread.movedTo;
+  return composePeek(
     [
       `T3 thread pointer: ${pointer.pointerId} (thread=${pointer.refId}, state=${pointer.state})`,
       `Title: ${activity?.thread.title ?? pointer.title}`,
       `Summary: ${pointer.summary}`,
+      movedTo &&
+        `Moved: this thread continues on ${movedTo.label} as thread ${movedTo.threadId}. What follows is from the copy left here.`,
       activity &&
+        !movedTo &&
         `Live status: ${activity.thread.status}` +
           (activity.thread.blockedOnThreadWait ? " (blocked on thread wait)" : "") +
           (activity.thread.pendingRequestCount
             ? ` (${activity.thread.pendingRequestCount} pending request(s))`
             : ""),
       activity &&
+        !movedTo &&
         pendingQuestionIds.length > 0 &&
         `Pending question request IDs: ${pendingQuestionIds.join(", ")}`,
       {
@@ -867,6 +872,7 @@ const composeT3Thread = (
     focus,
     omitted,
   );
+};
 
 const composePhoneCall = (
   pointer: ContextPointer,
