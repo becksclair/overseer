@@ -88,6 +88,19 @@ async function writeStoredState(path: string, state: StoredOAuthState): Promise<
   }
 }
 
+const changes = new Map<string, Promise<unknown>>();
+
+/** Reads and writes one stored sign-in with no other change to it in between. */
+async function changeStored<T>(path: string, change: () => Promise<T>): Promise<T> {
+  const turn = (changes.get(path) ?? Promise.resolve()).catch(() => undefined).then(change);
+  changes.set(path, turn);
+  try {
+    return await turn;
+  } finally {
+    if (changes.get(path) === turn) changes.delete(path);
+  }
+}
+
 export function requestedScopesForAuth(
   oauth: OpenAiMcpAuth | undefined,
   readOnly = false,
@@ -140,7 +153,8 @@ export async function disconnectPortableMcpOAuth(
   id: PortableMcpServerId,
   serverUrl: string,
 ): Promise<void> {
-  await rm(storageFile(stateDirectory, id, serverUrl), { force: true });
+  const path = storageFile(stateDirectory, id, serverUrl);
+  await changeStored(path, () => rm(path, { force: true }));
 }
 
 type ProviderOptions = {
@@ -153,6 +167,8 @@ type ProviderOptions = {
   onRedirect?: (authorizationUrl: URL) => void | Promise<void>;
   interactive: boolean;
   isCancelled?: () => boolean;
+  /** The tokens being renewed. Once they are no longer the stored ones, nothing is changed. */
+  renews?: OAuthTokens;
 };
 
 /**
@@ -225,13 +241,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveClientInformation(clientInformation: OAuthClientInformationMixed): Promise<void> {
-    this.#assertNotCancelled();
-    const existing = await this.#baseRecord();
-    this.#assertNotCancelled();
-    await writeStoredState(this.#path, {
-      ...existing,
-      clientInformation: clientInformation as Record<string, unknown>,
-    });
+    await this.#save({ clientInformation: clientInformation as Record<string, unknown> });
   }
 
   get signIn(): string {
@@ -240,18 +250,16 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
 
   async tokens(): Promise<OAuthTokens | undefined> {
     const stored = await readStoredState(this.#path);
-    return stored?.tokens as OAuthTokens | undefined;
+    return this.#overtaken(stored) ? undefined : (stored?.tokens as OAuthTokens | undefined);
+  }
+
+  /** The same sign-in, for as long as it still has these tokens. */
+  renewing(tokens: OAuthTokens): OverseerMcpOAuthProvider {
+    return new OverseerMcpOAuthProvider({ ...this.#options, renews: tokens });
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    this.#assertNotCancelled();
-    const existing = await this.#baseRecord();
-    this.#assertNotCancelled();
-    await writeStoredState(this.#path, {
-      ...existing,
-      tokens: tokens as StoredOAuthState["tokens"],
-      savedAtMs: Date.now(),
-    });
+    await this.#save({ tokens: tokens as StoredOAuthState["tokens"], savedAtMs: Date.now() });
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
@@ -281,13 +289,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
-    this.#assertNotCancelled();
-    const existing = await this.#baseRecord();
-    this.#assertNotCancelled();
-    await writeStoredState(this.#path, {
-      ...existing,
-      discoveryState: state as unknown as Record<string, unknown>,
-    });
+    await this.#save({ discoveryState: state as unknown as Record<string, unknown> });
   }
 
   #assertNotCancelled(): void {
@@ -303,33 +305,48 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
       this.#verifier = undefined;
       return;
     }
-    if (scope === "all") {
-      this.#verifier = undefined;
-      await rm(this.#path, { force: true });
-      return;
-    }
-    const existing = await readStoredState(this.#path);
-    if (!existing) return;
-    const updated: StoredOAuthState = { ...existing };
-    if (scope === "client") delete updated.clientInformation;
-    if (scope === "tokens") {
-      delete updated.tokens;
-      delete updated.savedAtMs;
-    }
-    if (scope === "discovery") delete updated.discoveryState;
-    await writeStoredState(this.#path, updated);
+    if (scope === "all") this.#verifier = undefined;
+    await changeStored(this.#path, async () => {
+      const existing = await readStoredState(this.#path);
+      if (this.#overtaken(existing)) return;
+      if (scope === "all") return rm(this.#path, { force: true });
+      if (!existing) return;
+      const updated: StoredOAuthState = { ...existing };
+      if (scope === "client") delete updated.clientInformation;
+      if (scope === "tokens") {
+        delete updated.tokens;
+        delete updated.savedAtMs;
+      }
+      if (scope === "discovery") delete updated.discoveryState;
+      await writeStoredState(this.#path, updated);
+    });
   }
 
-  async #baseRecord(): Promise<StoredOAuthState> {
-    const existing = await readStoredState(this.#path);
-    return (
-      existing ?? {
+  async #save(change: Partial<StoredOAuthState>): Promise<void> {
+    await changeStored(this.#path, async () => {
+      this.#assertNotCancelled();
+      const existing = await readStoredState(this.#path);
+      this.#assertNotCancelled();
+      if (this.#overtaken(existing)) return;
+      await writeStoredState(this.#path, {
         version: 1,
         plugin: this.#options.id.plugin,
         server: this.#options.id.server,
         serverUrl: this.#options.serverUrl,
         ...(this.#options.scope && { scope: this.#options.scope }),
-      }
+        ...existing,
+        ...change,
+      });
+    });
+  }
+
+  /** The owner signed in again, or out, while these tokens were being renewed. */
+  #overtaken(stored: StoredOAuthState | undefined): boolean {
+    const { renews } = this.#options;
+    return (
+      renews !== undefined &&
+      (stored?.tokens?.access_token !== renews.access_token ||
+        stored.tokens.refresh_token !== renews.refresh_token)
     );
   }
 }
@@ -397,7 +414,11 @@ function replacesRefreshToken(body: string, token: string): boolean {
 }
 
 /** A provider that names the stored sign-in it reads, which several connections can share. */
-export type StoredSignInProvider = OAuthClientProvider & { readonly signIn: string };
+export type StoredSignInProvider = OAuthClientProvider & {
+  readonly signIn: string;
+  /** The provider for renewing these tokens, which leaves a later sign-in alone. */
+  renewing(tokens: OAuthTokens): OAuthClientProvider;
+};
 
 const renewals = new Map<string, { rejected: string; result: Promise<string | undefined> }>();
 
@@ -426,7 +447,13 @@ async function replaceAccessToken(
     const stored = await provider.tokens();
     if (stored?.access_token !== rejected) return stored?.access_token;
     if (!stored.refresh_token) return;
-    await auth(provider, options);
+    try {
+      await auth(provider.renewing(stored), options);
+    } catch (error) {
+      // The renewal does not matter any more if the owner has signed in again meanwhile.
+      const now = await provider.tokens();
+      if (!now || now.access_token === rejected) throw error;
+    }
     return (await provider.tokens())?.access_token;
   };
   const result = replace().finally(() => renewals.delete(provider.signIn));

@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   requestedScopesForAuth,
   shareTokenRefreshes,
   startPortableMcpOAuthConnect,
+  type OAuthConnectSession,
   type StoredSignInProvider,
 } from "./portable-mcp-oauth.ts";
 
@@ -504,6 +505,7 @@ function rotatingSignIn(signIn: string) {
   };
   const provider: StoredSignInProvider = {
     signIn,
+    renewing: () => provider,
     redirectUrl: "http://127.0.0.1/callback",
     clientMetadata: { redirect_uris: ["http://127.0.0.1/callback"] },
     clientInformation: () => ({ client_id: "client" }),
@@ -639,4 +641,100 @@ test("a repeated request uses a sign-in that another request renewed meanwhile",
   expect(await send()).toBe(200);
   expect(await second).toBe(200);
   expect(state.spent).toEqual(["refresh-0", "refresh-1"]);
+});
+
+/** The owner approves a sign-in in the browser. */
+async function approve({ authorizationUrl, waitForCompletion }: OAuthConnectSession) {
+  expect((await fetch(authorizationUrl!)).status).toBe(200);
+  await waitForCompletion();
+}
+
+/** Renews a stored sign-in, but holds back the answer until the owner has done something else. */
+async function heldRenewal(refused: boolean) {
+  const server = startMockOAuthServer();
+  const stateDirectory = mkdtempSync(join(tmpdir(), "overseer-oauth-late-"));
+  const id = { plugin: "notes", server: "notes" };
+  const connect = () =>
+    startPortableMcpOAuthConnect({
+      stateDirectory,
+      id,
+      serverUrl: server.mcpUrl,
+      oauth: { type: "oauth", client: { mode: "dcr" } },
+      force: true,
+    });
+  await approve(await connect());
+
+  const asked = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<void>();
+  const refreshed: (string | null)[] = [];
+  const provider = createRuntimeOAuthProvider({ stateDirectory, id, serverUrl: server.mcpUrl });
+  const send = renewExpiredSignIn(provider, server.mcpUrl, async (resource, init) => {
+    if (String(resource) === server.mcpUrl) {
+      const expired = new Headers(init?.headers).get("authorization") === "Bearer access-1";
+      return new Response(null, { status: expired ? 401 : 200 });
+    }
+    if (!(init?.body instanceof URLSearchParams)) return fetch(resource, init);
+    refreshed.push(init.body.get("refresh_token"));
+    asked.resolve();
+    await answered.promise;
+    return refused
+      ? Response.json({ error: "invalid_grant" }, { status: 400 })
+      : Response.json({ access_token: "late", token_type: "Bearer", refresh_token: "late" });
+  });
+  const request = send(server.mcpUrl, { headers: { authorization: "Bearer access-1" } }).then(
+    ({ status }) => status,
+    (error: unknown) => error,
+  );
+  await asked.promise;
+
+  const folder = join(stateDirectory, "oauth");
+  return {
+    connect,
+    disconnect: () => disconnectPortableMcpOAuth(stateDirectory, id, server.mcpUrl),
+    stored: () => readdirSync(folder).map((file) => readFileSync(join(folder, file), "utf8")),
+    tokens: () => provider.tokens(),
+    refreshed,
+    /** What became of the request that needed the renewal. */
+    answer: () => {
+      answered.resolve();
+      return request;
+    },
+    [Symbol.dispose]() {
+      server[Symbol.dispose]();
+      rmSync(stateDirectory, { recursive: true, force: true });
+    },
+  };
+}
+
+describe.each([
+  ["successful", false],
+  ["refused", true],
+])("a late, %s renewal", (_answer, refused) => {
+  test("changes nothing once the owner has signed in again", async () => {
+    using late = await heldRenewal(refused);
+    await approve(await late.connect());
+    const stored = late.stored();
+    // The request goes on with the new sign-in, whose refresh token stays unspent.
+    expect(await late.answer()).toBe(200);
+    expect(late.stored()).toEqual(stored);
+    expect(await late.tokens()).toMatchObject({ access_token: "access-2" });
+    expect(late.refreshed).toEqual(["refresh-1"]);
+  });
+
+  test("changes nothing while the owner is signing in again", async () => {
+    using late = await heldRenewal(refused);
+    const session = await late.connect();
+    const stored = late.stored();
+    await late.answer();
+    expect(late.stored()).toEqual(stored);
+    await approve(session);
+    expect(await late.tokens()).toMatchObject({ access_token: "access-2" });
+  });
+
+  test("does not bring back a sign-in that the owner ended", async () => {
+    using late = await heldRenewal(refused);
+    await late.disconnect();
+    await late.answer();
+    expect(late.stored()).toEqual([]);
+  });
 });
