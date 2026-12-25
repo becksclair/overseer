@@ -41,6 +41,8 @@ public final class HandoffWorker extends Worker {
     private static final String TOKEN = "token";
     private static final String INBOX = "inbox";
     private static final String INBOX_NOTIFICATIONS = DEVICE + "/inbox-notifications";
+    /** This app shows the cards of the whole conversation, so a tap leads to any of them. */
+    private static final String SHOWS_CARDS = "?cards=1";
     /** With exponential backoff from 30 seconds, about four hours of a network that cannot reach Overseer. */
     private static final int INBOX_ATTEMPTS = 10;
     /** Room for as many entries as the inbox can hold, with the full title of every due reminder. */
@@ -169,7 +171,8 @@ public final class HandoffWorker extends Worker {
             IntSupplier beginRead, BiFunction<JSONObject, Integer, List<String>> show) throws Exception {
         for (int attempt = 0; attempt < INBOX_READS; attempt++) {
             int read = beginRead.getAsInt();
-            List<String> posted = show.apply(request(client, device, INBOX_NOTIFICATIONS, "GET", null), read);
+            List<String> posted = show.apply(
+                request(client, device, INBOX_NOTIFICATIONS + SHOWS_CARDS, "GET", null), read);
             if (posted == null) continue;
             if (!posted.isEmpty()) {
                 request(client, device, INBOX_NOTIFICATIONS + "/ack", "POST",

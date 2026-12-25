@@ -1,4 +1,10 @@
-import type { ConversationAttention, ConversationCard, PhoneInboxItem } from "@overseer/protocol";
+import {
+  alertedCard,
+  cardItemKey,
+  type ConversationAttention,
+  type ConversationCard,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import { saveJobItem } from "./job-items.ts";
 import type { Ledger } from "./ledger.ts";
 
@@ -38,10 +44,6 @@ export type AlertRequest = {
 };
 
 export type CardAlertTiming = { seenWaitMs?: number; firstWaitMs?: number };
-
-const ITEM_KEY = /^job:.*:card:(.*)$/s;
-export const alertedCard = ({ kind, dedupeKey }: PhoneInboxItem): string | undefined =>
-  kind === "job_result" ? ITEM_KEY.exec(dedupeKey)?.[1] : undefined;
 
 /**
  * Alerts the owner to a card that waits, on the one device they are at. If nobody shows that it was
@@ -184,7 +186,7 @@ export class CardAlerts {
     const alert: Alert = { card, on: new Set(), told: new Set(), isForAnyone: false };
     this.#alerts.set(card.cardId, alert);
     // A question outlives the daemon. The phones show it on without a second alert.
-    const saved = this.#items().find(({ dedupeKey }) => dedupeKey === itemKey(card));
+    const saved = this.#items().find(({ dedupeKey }) => dedupeKey === cardItemKey(card));
     if (saved?.state === "unread")
       for (const phone of this.options.phones()) {
         alert.told.add(phone);
@@ -327,7 +329,7 @@ export class CardAlerts {
     const isWhole = isShared(card);
     saveJobItem(ledger.phoneErrands, {
       sessionId,
-      dedupeKey: itemKey(card),
+      dedupeKey: cardItemKey(card),
       title: (isWhole && request) || "Your request",
       status: "needs_decision",
       // The inbox is the same on every device.
@@ -342,7 +344,7 @@ export class CardAlerts {
     if (!alert.told.size && !alert.isForAnyone) return;
     alert.on.clear();
     alert.isForAnyone = false;
-    const item = this.#items().find(({ dedupeKey }) => dedupeKey === itemKey(alert.card));
+    const item = this.#items().find(({ dedupeKey }) => dedupeKey === cardItemKey(alert.card));
     if (item) this.#settle(item, state);
   }
 
@@ -357,7 +359,6 @@ export class CardAlerts {
 }
 
 const HOW_TO_ANSWER = "Open the conversation to answer. Nothing is done until you do.";
-const itemKey = ({ taskId, cardId }: ConversationCard) => `job:${taskId}:card:${cardId}`;
 
 /** The operator asks these in words, so she can also ask them on a call. */
 const isAskedInWords = ({ kind }: ConversationCard) => kind === "question" || kind === "approval";

@@ -1,5 +1,5 @@
 import type { PhoneInboxApi, PhoneInboxController } from "@overseer/ui";
-import type { PhoneInboxSnapshot } from "@overseer/protocol";
+import { alertedCard, type PhoneInboxSnapshot } from "@overseer/protocol";
 import type { AndroidPhoneInboxClient } from "./phone-inbox-client.ts";
 
 export type AndroidPhoneInboxNotificationTarget = {
@@ -25,6 +25,8 @@ export type AndroidPhoneInboxHostOptions = {
   mount: (root: HTMLElement, api: PhoneInboxApi) => PhoneInboxController;
   /** Requires an enrolled owner device and active owner chat. The daemon scopes the snapshot. */
   checkEligibility: () => boolean | Promise<boolean>;
+  /** Shows a card that waits in the conversation. Returns whether it is still there. */
+  showCard?: (cardId: string) => boolean;
   /** Native private notification presentation; snapshots are passed in memory only. */
   notifications?: AndroidPhoneInboxNotificationBridge;
   /** The mounted inbox loaded a current snapshot. */
@@ -262,6 +264,9 @@ export function createAndroidPhoneInboxHost(
     const snapshot = await readSnapshot(token);
     if (controller === null || token !== mountToken) throw new Error(INTERRUPTED);
     if (!phoneInboxNotificationTargetMatches(snapshot, target)) return false;
+    const item = snapshot.items.find(({ itemId }) => itemId === target.itemId);
+    const cardId = item && alertedCard(item);
+    if (cardId !== undefined && options.showCard?.(cardId)) return true;
     controller.open(
       target.itemId !== undefined ? { itemId: target.itemId } : { cardId: target.cardId },
     );

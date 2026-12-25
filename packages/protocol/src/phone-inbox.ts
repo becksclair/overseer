@@ -151,6 +151,16 @@ export type DeviceHealthReport = z.infer<typeof deviceHealthReportSchema>;
 export const PhoneInboxItemSchema = phoneInboxItemSchema;
 export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
 
+/** The inbox has one item for a card that waits for the owner. Its key says which card. */
+export const cardItemKey = ({ taskId, cardId }: { taskId: string; cardId: string }) =>
+  `job:${taskId}:card:${cardId}`;
+const CARD_ITEM = /^job:.*:card:(.*)$/s;
+export const alertedCard = ({
+  kind,
+  dedupeKey,
+}: Pick<PhoneInboxItem, "kind" | "dedupeKey">): string | undefined =>
+  kind === "job_result" ? CARD_ITEM.exec(dedupeKey)?.[1] : undefined;
+
 export const PHONE_DECISION_CARD_STATES = ["pending", "answered", "expired", "superseded"] as const;
 export const phoneDecisionCardStateSchema = z.enum(PHONE_DECISION_CARD_STATES);
 export type PhoneDecisionCardState = z.infer<typeof phoneDecisionCardStateSchema>;

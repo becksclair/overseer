@@ -319,6 +319,15 @@ test("cards that come in parts are shown together", () => {
   expect(html()).toContain("May I run the export?");
 });
 
+test("the card that a notification leads to comes first", () => {
+  const { cards, snapshot, html } = app();
+  snapshot([purchase, others[1]!]);
+  expect(html().indexOf("May I run")).toBeGreaterThan(html().indexOf("desk lamps"));
+  expect(cards.focus("may-i")).toBe(true);
+  expect(html().indexOf("May I run")).toBeLessThan(html().indexOf("desk lamps"));
+  expect(cards.focus("gone")).toBe(false);
+});
+
 test("a card of this device that was answered on another one says so once", () => {
   const { cards, snapshot, html, told } = app();
   const own = { ...purchase, sessionId: "phone", device: phone };

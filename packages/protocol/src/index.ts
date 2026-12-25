@@ -667,6 +667,8 @@ export {
   phoneInboxPrioritySchema,
   callOutcomeTurnId,
   callQuestionTurnId,
+  alertedCard,
+  cardItemKey,
   ownerMessageEventId,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,

@@ -155,6 +155,8 @@ export function mountOwnerCards(
   let unsaved = new Set<string>();
   /** Cards that were answered here. */
   let answered = new Set<string>();
+  /** The card that the owner asked to see, which comes first. */
+  let focused: string | undefined;
   /** Counts how often a card was opened again, so that its buttons work again. */
   let openings = new Map<string, number>();
   const awaited = new Map<
@@ -227,7 +229,7 @@ export function mountOwnerCards(
         decided: decision ? decisionText(decision, isHere(decision)) : GONE,
         isClosed: true,
       })),
-    ];
+    ].toSorted((a, b) => Number(b.card.cardId === focused) - Number(a.card.cardId === focused));
     host.hidden = !shown.length && !withheld.length;
     // What is decided asks for nothing. The call and its analysis look at this.
     host.dataset.visible = String(open.length + withheld.length > 0);
@@ -316,6 +318,15 @@ export function mountOwnerCards(
   }
 
   return {
+    /** Puts a card first. Returns whether it is on the screen. */
+    focus(cardId: string): boolean {
+      if (!closed.has(cardId) && ![...open, ...withheld].some((card) => card.cardId === cardId))
+        return false;
+      focused = cardId;
+      render();
+      host.scrollTop = 0;
+      return true;
+    },
     /** Returns whether nobody else has to look at this message. */
     handleMessage(raw: Record<string, unknown>): boolean {
       if (raw.type === "conversation.cards") {
@@ -395,6 +406,7 @@ export function mountOwnerCards(
       unsaved = new Set();
       answered = new Set();
       openings = new Map();
+      focused = undefined;
       render();
     },
   };

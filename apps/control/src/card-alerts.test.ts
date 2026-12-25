@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { ConversationCard, PhoneInboxItem } from "@overseer/protocol";
+import { alertedCard, type ConversationCard, type PhoneInboxItem } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { enrollPhone } from "./brain-driver-daemon.ts";
-import { alertedCard, CardAlerts } from "./card-alerts.ts";
+import { CardAlerts } from "./card-alerts.ts";
 import { Ledger } from "./ledger.ts";
 
 ownClock();

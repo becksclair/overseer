@@ -34,6 +34,7 @@ import {
   problemReportResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  alertedCard,
   type CallConnectLatencySample,
   type CallConnectSurface,
   type ConversationLeg,
@@ -552,6 +553,7 @@ phoneInboxHost = createAndroidPhoneInboxHost({
       ),
     }),
   checkEligibility: phoneInboxEligible,
+  showCard: showWaitingCard,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
   onRefreshed: () => void phoneInboxOpener.refreshed(),
 });
@@ -1485,8 +1487,17 @@ const brainModel = mountBrainModel($("#operator-picker-root"), async (sessionId,
   ),
 );
 
+/** Goes to a card that waits for the owner, of any part of the conversation. */
+function showWaitingCard(cardId: string): boolean {
+  if (!ownCards().includes(cardId) && !ownerCards.focus(cardId)) return false;
+  closePanel();
+  chatDrawerController.open();
+  return true;
+}
 /** Goes to where a job or a message belongs in the conversation. */
 async function showInChat(sessionId: string, item: PhoneInboxItem) {
+  const cardId = alertedCard(item);
+  if (cardId !== undefined && showWaitingCard(cardId)) return;
   closePanel();
   chatDrawerController.open();
   const found = await chat.find({
