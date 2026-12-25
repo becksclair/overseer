@@ -93,6 +93,18 @@ Title and summary show on calls for the owner's own calls whose sources are know
 
 The Brain keeps today's handles, byte for byte. Its titles move to stage 3. Today it does legwork for the voice and has handles, peek and search. The index matters to it once it is the main thread, which gets its own shape then. Showing titles now would mean blanking inputs and reasoning run by run after a withdrawal, the piecemeal editing that #612 abandoned because it kept leaking. It would also add approval cards and block `node_repl`.
 
+### Said on other devices
+
+The owner has one conversation, and each session has a Brain thread of its own. Before a typed request the thread is given what was said elsewhere since it was last told (`said-elsewhere.ts`): what was typed in the other legs and her answers, what was said on calls there, and what was said on calls in its own session. It comes as a record with device, date and time. It holds no new request and gives no permission.
+
+- **Read as the request is admitted.** Words, stand-ins and labels are read in one step without waiting, through `readSharedTurns`, which is also behind `readSharedMessages`. So a withheld leg, the phone line, excluded tasks and what a Reset cleared are not in it, and kept-out words have their stand-in. A reply whose sources nobody recorded is named and not repeated, because the thread would then keep nothing more in memory. She can open it.
+- **How far a thread was told** is stored with the admission of the prompt that carried the text (`told`), as the last event for each leg. A prompt that is dropped or cut loses its mark along with the text, so the next one tells it again. A request without an answer and a reply that is still being judged are kept as open, and how they ended is told later. If nothing is new, nothing is added to the request.
+- **Taking back.** The words are recorded in `leg_reads` as `said:<session>:<events>`. A Reset, a deletion or a withheld leg takes back everything from it. A task or turn that is kept out later takes back the texts that held it (`said-reads.ts`), and so does a call that was told of a session which is then Reset.
+- **Size.** Up to 48,000 bytes are given word for word, newest first. A message over 12,000 bytes is shortened. The text says what was shortened or left out, lists the recaps of the calls in that time, and names a handle, `said_<from>_<to>`, which `peek_context` opens. A handle is only a stretch of time. What may be read is decided when it is opened, and only the words that a page shows are recorded.
+- **What it counts as.** It is `background` for `untrustedSources` only if something in it draws on outside sources, and `transcript` if something in it was spoken. What the owner typed and an answer from no source count as they do in the session where they were said.
+- **A call that starts** gets up to 4,000 bytes of what was last typed in the other sessions, read again right before each offer. Its own session and the recaps of other calls come as before. The sessions are recorded in `call_reads`, and a call that was told of one is no fork checkpoint.
+- **Not told:** delegated work, which brings the words of its call, and an addition to a task that is running.
+
 ### Authority
 
 Unchanged. The checks still see every outside source in the context, also once its text has become a pointer. No label, title or memory satisfies one.
