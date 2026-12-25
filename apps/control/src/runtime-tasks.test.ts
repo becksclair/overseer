@@ -111,6 +111,54 @@ class UnknownSteerOperator extends HeldSendOperator {
   }
 }
 
+/** A run that lost what it was using stops before it has taken up what the owner added. */
+const stopBeforeAddition = async (
+  options: Parameters<typeof voiceTask>[1] = {},
+  act?: (voice: Awaited<ReturnType<typeof voiceTask>>) => Promise<unknown>,
+) => {
+  const operator = new FakeOperator();
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const voice = await voiceTask(operator, { ledger, ...options });
+  const { runtime, voiceCall, types } = voice;
+  await runtime.handleOpenAiFunctionCall({
+    ...voiceCall,
+    providerCallId: "add",
+    name: "steer_operator",
+    instruction: "Also count tests",
+  });
+  const [first, addition] = operator.actions.map(({ commandId }) => commandId);
+  await act?.(voice);
+  operator.emit({
+    kind: "cancelled",
+    eventId: "run-1:cancelled",
+    threadId: operator.target.threadId,
+    reason: "source-withdrawn",
+    lastPromptId: first,
+  });
+  const ends = (kind: "completed" | "failed") =>
+    operator.emit({
+      ...(kind === "failed" ? { kind, message: "The line went dead" } : { kind }),
+      eventId: `run-2:${kind}`,
+      threadId: operator.target.threadId,
+      lastPromptId: addition,
+    });
+  const tasks = () => types().filter((type) => type.startsWith("Task"));
+  return {
+    ...voice,
+    operator,
+    ledger,
+    ends,
+    tasks,
+    last: () => ledger.replay("voice-1", 0).events.at(-1),
+    async close(keepsLedger = false) {
+      await voice.close();
+      if (!keepsLedger) ledger.close();
+    },
+  };
+};
+
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
     const operator = new FakeOperator();
@@ -1577,6 +1625,105 @@ describe("sending work back to the operator", () => {
     } finally {
       await close();
     }
+  });
+
+  describe("an addition to a run that lost what it was using", () => {
+    const { firstPartWithdrawn } = controlPrompts("en");
+    test.each([false, true])(
+      "is answered, and the owner hears what stopped (judged as narration: %p)",
+      async (isNarration) => {
+        let verdicts = 0;
+        const { operator, ends, tasks, last, openAiRealtime, close } = await stopBeforeAddition({
+          judgeNarration: async () => isNarration,
+          judgeReply: async () => (verdicts++, "partial"),
+          // Told with the result only.
+          partialReplyDelayMs: 600_000,
+        });
+        try {
+          await until(() => tasks().length > 1);
+          expect(tasks()).toEqual(["TaskAccepted", "TaskProgress"]);
+          operatorReply(operator, "answer", "Forty tests");
+          ends("completed");
+          await until(() => tasks().includes("TaskCompleted"));
+          const summary = `${firstPartWithdrawn}\n\nForty tests`;
+          expect(last()).toMatchObject({ type: "TaskCompleted", payload: { summary } });
+          await until(() =>
+            openAiRealtime.outputs.some(({ providerCallId }) => providerCallId === "delegate-call"),
+          );
+          expect(openAiRealtime.outputs.at(-1)).toMatchObject({
+            providerCallId: "delegate-call",
+            output: { status: "completed", summary },
+          });
+          // What stopped is not missing from the reply, so nobody asks for it.
+          expect(verdicts).toBe(0);
+          expect(operator.actions).toHaveLength(2);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test("hears of the stop at once if the addition takes a while", async () => {
+      const { openAiRealtime, operator, ends, tasks, close } = await stopBeforeAddition({
+        partialReplyDelayMs: 0,
+      });
+      try {
+        const told = (status: string) =>
+          openAiRealtime.outputs.find(({ output }) => (output as any).status === status)?.output;
+        await until(() => told("partial") !== undefined || tasks().includes("TaskCancelled"));
+        expect(told("partial")).toMatchObject({ summary: firstPartWithdrawn });
+        operatorReply(operator, "answer", "Forty tests");
+        ends("completed");
+        await until(() => tasks().includes("TaskCompleted") && told("completed") !== undefined);
+      } finally {
+        await close();
+      }
+    });
+
+    test.each([false, true])(
+      "does not start the first part again when it fails (after a restart: %p)",
+      async (isRestarted) => {
+        const { operator, ledger, ends, tasks, last, close } = await stopBeforeAddition();
+        let runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>> | undefined;
+        try {
+          await until(() => tasks().length > 1);
+          expect(tasks()).toEqual(["TaskAccepted", "TaskProgress"]);
+          if (isRestarted) {
+            await close(true);
+            const operators = Object.assign(managerFor(operator), { projectId: BRAIN_PROJECT_ID });
+            runtime = await createT3OperatorRuntime({ operators, ledger });
+          }
+          ends("failed");
+          await until(() => tasks().includes("TaskFailed"));
+          expect(last()).toMatchObject({ type: "TaskFailed" });
+          expect(operator.actions).toHaveLength(2);
+        } finally {
+          await runtime?.close();
+          if (runtime) ledger.close();
+          else await close();
+        }
+      },
+    );
+
+    test("ends with it if the owner cancels", async () => {
+      const { tasks, last, close } = await stopBeforeAddition(
+        {},
+        async ({ runtime, voiceCall }) => {
+          await runtime.handleOpenAiFunctionCall({
+            ...voiceCall,
+            providerCallId: "cancel-call",
+            name: "cancel_operator_task",
+          });
+        },
+      );
+      try {
+        await until(() => tasks().includes("TaskCancelled"));
+        expect(tasks()).not.toContain("TaskProgress");
+        expect(last()).toMatchObject({ type: "TaskCancelled", payload: {} });
+      } finally {
+        await close();
+      }
+    });
   });
 
   test("Cancel reads the voice steer's own receipt after uncertain delivery", async () => {

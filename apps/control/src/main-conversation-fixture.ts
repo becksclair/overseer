@@ -6,7 +6,8 @@ import {
 import type { EventDraft, Ledger } from "./ledger.ts";
 
 let count = 0;
-const unique = (name: string) => `${name}-${++count}`;
+/** An ID that the ledger of an older version, which tests open, cannot have. */
+const unique = (name: string) => `new-${name}-${++count}`;
 
 /** Starts a session of a persona, on an enrolled phone if one is named. */
 export function startSession(

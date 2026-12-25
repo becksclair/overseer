@@ -2491,7 +2491,7 @@ class BrainOperator implements OperatorContract {
       this.#steered.clear();
       if (this.#terminal)
         this.#emit(
-          this.#terminal.kind === "cancelled"
+          this.#terminal.kind === "cancelled" && !this.#terminal.reason
             ? this.#terminal
             : { ...this.#terminal, lastPromptId: this.#lastPromptId },
           { isTerminal: true },
@@ -2555,6 +2555,8 @@ class BrainOperator implements OperatorContract {
       case "message_end": {
         const message = event.message;
         const syntheticFailure = this.#internalThrowInMessageEnd && message.role === "assistant";
+        // Pi refused the call itself: an unknown tool, invalid arguments, or an abort before it.
+        const isRefused = message.role === "toolResult" && !FROM_ADAPTER.has(message.content);
         if (syntheticFailure) this.#internalThrowInMessageEnd = false;
         // Pi awaits this listener before reusing a result. If the owner, epoch, or window
         // changed during inference, discard it before it enters history or reaches the UI.
@@ -2584,8 +2586,8 @@ class BrainOperator implements OperatorContract {
         if (message.role === "assistant" && this.#deps.model.provider === FOREGROUND_PROVIDER)
           separateFireworksAnswer(message);
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
-          // Pi's own results (an unknown tool, invalid arguments, an abort) can echo what the model
-          // sent, unfenced. Pi sends this same object once this event settles.
+          // Such a result can echo what the model sent, unfenced. Pi sends this same object once
+          // this event settles.
           const { tools } = this.#agent.state;
           const refusal =
             this.#nonce && tools.some(({ name }) => name === message.toolName)
@@ -2618,7 +2620,9 @@ class BrainOperator implements OperatorContract {
           // record becomes a run of its own.
           if (message.role === "toolResult") {
             try {
-              this.#record("message", { removed: { result: resultOf(message) } satisfies Removed });
+              this.#record("message", {
+                removed: { result: resultOf(message, isRefused) } satisfies Removed,
+              });
             } catch (error) {
               this.#lose();
               throw error;
@@ -2636,6 +2640,13 @@ class BrainOperator implements OperatorContract {
           message.stopReason !== "error";
         const text = message.role === "user" ? userText(message) : final ? textOf(message) : "";
         const commandId = this.#commands.get(message);
+        const toolCalls =
+          message.role === "assistant" && final
+            ? message.content.filter((part) => part.type === "toolCall")
+            : [];
+        const maxTurns = this.#deps.maxTurns;
+        const isLastTurn =
+          maxTurns !== undefined && this.#turns + 1 >= maxTurns && toolCalls.length > 0;
         // A tool result reaches the model only after this message commits.
         const capturable =
           message.role === "user"
@@ -2644,7 +2655,11 @@ class BrainOperator implements OperatorContract {
         try {
           this.#record(
             "message",
-            { message, ...(commandId !== undefined && { commandId }) },
+            {
+              message,
+              ...(commandId !== undefined && { commandId }),
+              ...((isRefused || isLastTurn) && { neverRan: true }),
+            },
             // Whitespace stays in the message itself, but blank text is nothing to remember.
             text.trim() && capturable && (message.role === "user" || message.role === "assistant")
               ? { role: message.role, text }
@@ -2670,7 +2685,6 @@ class BrainOperator implements OperatorContract {
         // Pi awaits this listener before any tool starts. Throw outside the storage catch so
         // the recorded response survives and Pi ends the run without executing a partial batch.
         if (!final) return;
-        const toolCalls = message.content.filter((part) => part.type === "toolCall");
         // Pi starts parallel siblings before emitting any of their results.
         this.#batched = toolCalls.length > 1;
         try {
@@ -2680,8 +2694,7 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#turns++;
-        const maxTurns = this.#deps.maxTurns;
-        if (maxTurns !== undefined && this.#turns >= maxTurns && toolCalls.length > 0) {
+        if (isLastTurn) {
           this.#turnLimitReached = true;
           this.#internalThrowInMessageEnd = true;
           this.#deps.tap?.note("brain.turn_limit", { turns: this.#turns, maxTurns });
@@ -3418,9 +3431,8 @@ class BrainOperator implements OperatorContract {
       eventId: `${this.target.threadId}:interrupted:${restored.open}`,
       threadId: this.target.threadId,
     };
-    // Other prompts that waited are closed by the same event, and those were not cut.
-    const isCut = restored.isRunCut && !restored.unstarted.length;
-    const ended: OperatorEvent = isCut
+    const { isRunCut } = restored;
+    const ended: OperatorEvent = isRunCut
       ? { kind: "cancelled", ...ids, reason: "source-withdrawn" }
       : { kind: "failed", ...ids, message: "The brain run was interrupted before it answered" };
     try {
@@ -3441,7 +3453,7 @@ class BrainOperator implements OperatorContract {
         if (!restored.eligible.has(commandId) || background || personalRead(message))
           this.#excluded = true;
       }
-      if (isCut) {
+      if (isRunCut) {
         const { messages, allMessages } = restore(
           this.#deps.transcripts?.load(this.target.threadId) ?? [],
         );
@@ -4202,9 +4214,9 @@ type Removed = {
 };
 
 /** A refused call never ran. One that only broke off may have taken effect. */
-function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>) {
+function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>, neverRan: boolean) {
   const [first] = message.content;
-  const hasBrokenOff = first?.type === "text" && first.text === TOOL_FAILED;
+  const hasBrokenOff = !neverRan && first?.type === "text" && first.text === TOOL_FAILED;
   const outcome: ToolOutcome = !message.isError ? "finished" : hasBrokenOff ? "unknown" : "failed";
   return { id: message.toolCallId, outcome };
 }
@@ -4267,12 +4279,24 @@ const startedCalls = (message: AgentMessage) =>
       )
     : [];
 
-/** A message as it was said, without what was added to it or done for it; undefined if nothing was. */
+/**
+ * A message as it was said, without what was added to it or done for it; undefined if nothing was.
+ * That the owner had cancelled the request before is their own word, so it stays.
+ */
 function spoken(message: AgentMessage): AgentMessage | undefined {
   if (message.role === "system") return message;
   const { timestamp } = message;
   if (message.role === "user")
-    return { role: "user", content: [{ type: "text", text: userText(message) }], timestamp };
+    return {
+      role: "user",
+      content: [
+        { type: "text", text: userText(message) },
+        ...(typeof message.content === "string" ? [] : message.content.slice(1)).filter(
+          (part) => part.type === "text" && part.text === CANCELLED_BY_OWNER,
+        ),
+      ],
+      timestamp,
+    };
   if (message.role !== "assistant") return undefined;
   const { api, provider, model, stopReason } = message;
   const text = textOf(message);
@@ -4315,7 +4339,7 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
       case "message": {
         const message = record.message as AgentMessage;
         const said = spoken(message);
-        const calls = startedCalls(message);
+        const calls = record.neverRan ? [] : startedCalls(message);
         if (said) return { ...record, message: said, ...(calls.length && { removed: { calls } }) };
         const sources = new Set<string>();
         rememberSource(sources, message, nonce);
@@ -4323,7 +4347,9 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
           ...(personalRead(message) && { personal: true }),
           ...(sources.size && { sources: [...sources] }),
           ...(calls.length && { calls }),
-          ...(message.role === "toolResult" && { result: resultOf(message) }),
+          ...(message.role === "toolResult" && {
+            result: resultOf(message, record.neverRan === true),
+          }),
         };
         return { removed };
       }
@@ -4512,20 +4538,26 @@ function restore(records: readonly BrainTranscriptRecord[]) {
       }
       case "interrupted":
         abandonDesktop();
-        // An earlier recovery closed this work with the failure it records, and added to the
-        // context the prompts that had not reached it.
+        // An earlier recovery closed this work with the event it records, and added to the context
+        // the prompts that had not reached it. The run was cut, and not those that waited for it.
+        let isStopped = isStoppedByCut(payload.event as OperatorEvent | undefined);
+        const waiting = (payload.commandIds ?? []) as string[];
         for (const item of (payload.messages as Array<{
           commandId: string;
           message: AgentMessage;
         }>) ?? []) {
           if (desktop.has(item.commandId)) abandonedDesktop.push(item.message);
+          if (isStopped && waiting.includes(item.commandId)) {
+            trace.isStopped = true;
+            isStopped = false;
+          }
           settleTrace();
           deliver(item.message, item.commandId);
         }
-        for (const id of (payload.commandIds as string[] | undefined) ?? []) consumed.add(id);
+        for (const id of waiting) consumed.add(id);
         if (!payload.runOpen) run = [];
         if (payload.event) run.push(payload.event as OperatorEvent);
-        if (isStoppedByCut(payload.event as OperatorEvent | undefined)) trace.isStopped = true;
+        if (isStopped) trace.isStopped = true;
         settleTrace();
         openRun = 0;
         return;

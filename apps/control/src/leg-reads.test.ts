@@ -431,6 +431,56 @@ describe("the trace of what was done", () => {
     ]);
   });
 
+  test("does not say that a call may have taken effect if it never ran", async () => {
+    await peek(share());
+    await call("send_letter", { to: "Odette" });
+    await reopen({ maxTurns: 1 });
+    expect((await call("note", { text: "lantern" })).at(-1)).toMatchObject({ kind: "failed" });
+    expect(noted).toEqual([]);
+
+    reset(ledger, "source");
+    await reopen({});
+    await ask("And now?");
+    expect(traced()).toEqual([
+      trace(`Tools you called for the request above: peek_context (finished). ${MEANING}`),
+      trace(
+        "Tools you called for the request above: send_letter (failed). As above, only their details were removed.",
+      ),
+    ]);
+  });
+
+  test("leaves standing that the owner had cancelled a request, once for each", async () => {
+    await peek(share());
+    const cancel = async (text: string) => {
+      fixture.pause({ count: 1 });
+      const asked = ask(text);
+      await fixture.paused();
+      await operator.dispatch({
+        kind: "abort",
+        commandId: `stop-${prompts}`,
+        stopThread: true,
+      });
+      fixture.resume();
+      await asked;
+    };
+    const cancelled = () =>
+      lastRequest().unspoken.split("the owner cancelled the request before this one").length - 1;
+    await cancel("Send the letter");
+    await ask("What time is it?");
+    expect(cancelled()).toBe(1);
+    reset(ledger, "source");
+    await ask("Anything else?");
+    expect(cancelled()).toBe(1);
+
+    await peek(share());
+    await cancel("Send the parcel");
+    reset(ledger, "source");
+    await reopen({});
+    await ask("And after a restart?");
+    expect(cancelled()).toBe(2);
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+  });
+
   test("grows with a second cut that begins earlier", async () => {
     startSession(ledger, "third");
     fixture.answerTools("Looked.");
@@ -608,8 +658,12 @@ describe("a run in progress", () => {
       while (!kept().includes("And the ferns?")) await Bun.sleep(1);
       reset(ledger, "source");
       fixture.resume();
-      expect((await asked).at(-1)).toMatchObject(stopped);
-      expect(said(await next)).toEqual(["Echo: And the ferns?"]);
+      // Whoever waits for the answer to what came in must not take this for it.
+      const first = { ...stopped, lastPromptId: "prompt-2" };
+      expect((await asked).at(-1)).toMatchObject(first);
+      const events = await next;
+      expect(events.at(-1)).toMatchObject({ kind: "completed", lastPromptId: "prompt-3" });
+      expect(said(events)).toEqual(["Echo: And the ferns?"]);
       expect(lastRequest().userTexts).toEqual(["Please go on (0)", "First", "And the ferns?"]);
       expect(lastRequest().unspoken).not.toContain(SECRET);
     },
@@ -629,28 +683,40 @@ describe("a run in progress", () => {
     expect(lastRequest().userTexts).toEqual(["Please go on (0)", "First", "And now?"]);
   });
 
-  test("that was cut when the daemon stopped does not go on after the restart", async () => {
-    await peek(share());
-    fixture.pause({ count: 1 });
-    void ask("First").catch(() => undefined);
-    await fixture.paused();
-    // A second daemon on the same ledger is what is left after a crash: nobody told the first.
-    const crashed = brain;
-    reset(ledger, "source");
-    const { length } = fixture.requests;
-    await open();
-    fixture.resume();
-    await crashed.close();
-    expect(fixture.requests).toHaveLength(length);
-    expect(records().findLast(({ kind }) => kind === "interrupted").event).toMatchObject(stopped);
-    await ask("And now?");
-    expect(lastRequest().unspoken).not.toContain(SECRET);
-    expect(lastRequest().dialogue.slice(-3)).toEqual([
-      "user: First",
-      trace(`That request ${STOPPED}`),
-      "user: And now?",
-    ]);
-  });
+  test.each([
+    ["alone", []],
+    ["with a prompt that waited", ["Second"]],
+  ])(
+    "that was cut when the daemon stopped does not go on after the restart, %s",
+    async (_, waiting) => {
+      await peek(share());
+      fixture.pause({ count: 1 });
+      void ask("First").catch(() => undefined);
+      await fixture.paused();
+      for (const text of waiting)
+        await operator.dispatch(
+          { kind: "prompt", commandId: text, text, ingestionPolicy: "eligible" },
+          { tools: tools() },
+        );
+      // A second daemon on the same ledger is what is left after a crash: nobody told the first.
+      const crashed = brain;
+      reset(ledger, "source");
+      const { length } = fixture.requests;
+      await open();
+      fixture.resume();
+      await crashed.close();
+      expect(fixture.requests).toHaveLength(length);
+      expect(records().findLast(({ kind }) => kind === "interrupted").event).toMatchObject(stopped);
+      await ask("And now?");
+      expect(lastRequest().unspoken).not.toContain(SECRET);
+      expect(lastRequest().dialogue.slice(-3 - waiting.length)).toEqual([
+        "user: First",
+        trace(`That request ${STOPPED}`),
+        ...waiting.map((text) => `user: ${text}`),
+        "user: And now?",
+      ]);
+    },
+  );
 
   test("keeps how the tools ended that were under way", async () => {
     await peek(share());

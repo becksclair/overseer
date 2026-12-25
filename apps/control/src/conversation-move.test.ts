@@ -349,6 +349,20 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     }
   });
 
+  test("a task that a test adds never has the ID of an old one", () => {
+    const { path } = oldLedger();
+    using(path, (ledger) => {
+      startSession(ledger, "today");
+      const kind = exchange(ledger, "today", "Order the xylophone", "Ordered").replace(/\d+$/, "");
+      const sharing = ledger.database
+        .query(
+          "SELECT 1 FROM session_events WHERE session_id <> 'today' AND instr(envelope_json, ?)",
+        )
+        .all(`"taskId":"${kind}`);
+      expect(sharing).toEqual([]);
+    });
+  });
+
   test("a lost archive search comes back with what the sessions still share", async () => {
     const { path } = oldLedger();
     const before = using(path, (ledger) => {
