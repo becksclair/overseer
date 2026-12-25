@@ -19,11 +19,13 @@ import {
 } from "./conversation-fixture.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { Ledger } from "./ledger.ts";
+import { recordLegReads, withdrawPointer } from "./leg-reads.ts";
 import {
   append,
   beginDeletion,
   enrollPhone,
   reset,
+  saveCall,
   startSession,
   tick,
 } from "./main-conversation-fixture.ts";
@@ -211,7 +213,7 @@ function say(
   feed.event(added);
   return added;
 }
-const label = (sessionId: string, source: string, sources: Sources) =>
+const label = (sessionId: string, source: string, sources: Parameters<typeof recordSources>[3]) =>
   recordSources(ledger.database, sessionId, source, sources);
 
 function abandon(work: () => void) {
@@ -495,7 +497,7 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
       const sessionId = one(legs);
       const spoken = connections.filter((connection) => connection.sessionId === sessionId);
       const id = ++count;
-      const known: Sources[] = [[], "kept-out", [{ kind: "web" }]];
+      const known = [[], "kept-out", [{ kind: "web" }], "unrecorded"] as const;
       const mark = (source: string) => {
         sources.push({ sessionId, source });
         if (pick(2)) label(sessionId, source, one(known));
@@ -579,7 +581,12 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
           const { sessionId, connection } = one(connections);
           if (!legs.includes(sessionId)) return;
           const turnId = `about-${++count}`;
-          limitCall(ledger.database, sessionId, connection, pick(3) ? { turnId } : "context");
+          limitCall(
+            ledger.database,
+            sessionId,
+            connection,
+            pick(3) ? { turnId } : one(["context", "unrecorded"]),
+          );
           limits.push({ sessionId, connection, turnId });
         },
       ],
@@ -592,6 +599,21 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
         },
       ],
       [4, () => askForSecret(ledger, one(legs))],
+      [
+        2,
+        () => {
+          // What a thread read of a recap is cut from it, together with all that it asked for since.
+          const [sessionId, other] = [one(legs), one(legs)];
+          const { pointerId } = saveCall(ledger, other, "harbour");
+          const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
+          const thread = { sessionId, threadId: `${sessionId}/${threadGeneration}` };
+          recordLegReads(ledger.database, thread, [
+            { pointerId, parentSessionId: other, kind: "episode", refId: "harbour" },
+          ]);
+          askForSecret(ledger, sessionId);
+          withdrawPointer(ledger.database, pointerId);
+        },
+      ],
       [3, () => ledger.conversation.withhold(one(legs))],
       [2, () => abandon(() => ledger.conversation.withhold(one(legs)))],
       [4, () => reset(ledger, one(legs))],

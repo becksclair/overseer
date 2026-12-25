@@ -55,12 +55,12 @@ function begin(sessionId: string, device?: string) {
   );
   connected(sessionId);
 }
-function connected(sessionId: string) {
+function connected(sessionId: string, visit?: true) {
   tick();
   append(ledger, sessionId, {
     type: "SessionReady",
     source: "system",
-    payload: { owner: "desktop", resumed: false },
+    payload: { owner: "desktop", resumed: false, ...(visit && { visit }) },
   });
 }
 function change(settings: (now: VoiceSettings) => VoiceSettings) {
@@ -135,6 +135,69 @@ test("the leg that connected last is known also after the clock was set back", (
   expect(choose().sessionId).toBe("latest");
   connected("newer");
   expect(choose().sessionId).toBe("newer");
+});
+
+describe("a visit to an older leg", () => {
+  beforeEach(() => {
+    begin("oldest");
+    begin("older");
+    begin("current");
+  });
+
+  test("leaves the device where it was, also after another one and a restart", () => {
+    connected("older", true);
+    reset(ledger, "older");
+    expect(choose().sessionId).toBe("current");
+    connected("older", true);
+    connected("oldest", true);
+    expect(choose().sessionId).toBe("current");
+    ledger.close();
+    ledger = new Ledger(path);
+    expect(choose().sessionId).toBe("current");
+
+    connected("oldest");
+    expect(choose().sessionId).toBe("oldest");
+  });
+
+  test("takes nothing from the last use of that leg", () => {
+    connected("older");
+    connected("older", true);
+    connected("older", true);
+    expect(choose().sessionId).toBe("older");
+  });
+
+  test("is no visit any more once the owner writes or says something there", () => {
+    connected("older", true);
+    append(ledger, "older", {
+      type: "TaskAccepted",
+      taskId: "started-elsewhere",
+      source: "system",
+      payload: { title: "Compare tents" },
+    });
+    expect(choose().sessionId).toBe("current");
+    exchange(ledger, "older", "Compare two tents", "The lighter one is cheaper.");
+    expect(choose().sessionId).toBe("older");
+
+    connected("oldest", true);
+    expect(choose().sessionId).toBe("older");
+    append(ledger, "oldest", {
+      type: "UserTurnFinal",
+      source: "openai",
+      payload: { turnId: "turn", text: "And the stove?" },
+    });
+    connected("oldest", true);
+    expect(choose().sessionId).toBe("oldest");
+    connected("current");
+    expect(choose().sessionId).toBe("current");
+  });
+
+  test("keeps the recorded times apart while the clock was set back", () => {
+    setSystemTime(new Date("2026-03-01T09:00:00.000Z"));
+    connected("older", true);
+    connected("current");
+    exchange(ledger, "older", "Compare two tents", "The lighter one is cheaper.");
+    expect(choose().sessionId).toBe("current");
+  });
 });
 
 describe("a new leg begins", () => {

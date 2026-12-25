@@ -46,11 +46,17 @@ const HAS_ACTIVE_WORK = (leg: string) => `(
     AND status = 'running'))`;
 
 /** When a leg last connected, by a clock that `connectionTime` never lets go back. */
-const CONNECTED_AT = (session: string) => `COALESCE((
+const CONNECTED_AT = (session: string, which = "TRUE") => `COALESCE((
   SELECT created_at FROM session_events ready
-  WHERE ready.session_id = ${session}.session_id AND ready.event_type = 'SessionReady'
+  WHERE ready.session_id = ${session}.session_id AND ready.event_type = 'SessionReady' AND ${which}
   ORDER BY ready.sequence DESC LIMIT 1
 ), ${session}.created_at)`;
+/** A visit goes on with a leg only if the owner said or wrote something there after it began. */
+const GOES_ON = `(ready.envelope_json ->> '$.payload.visit' IS NULL OR EXISTS (
+  SELECT 1 FROM session_events said WHERE said.session_id = ready.session_id
+    AND said.sequence > ready.sequence AND (said.event_type = 'UserTurnFinal'
+      OR (said.event_type = 'TaskAccepted'
+        AND said.envelope_json ->> '$.payload.submission' IS NOT NULL))))`;
 
 /**
  * The time to record for a connection. It is later than that of each other leg of the device, also
@@ -126,7 +132,7 @@ export function chooseLeg(
       WHERE leg.conversation_id = ? AND s.android_device_id IS ? AND s.provider = ?
         AND ${isShownLeg("leg")}
         AND leg.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-      ORDER BY ${CONNECTED_AT("s")} DESC, leg.rowid DESC
+      ORDER BY ${CONNECTED_AT("s", GOES_ON)} DESC, leg.rowid DESC
     `)
     .all(ledger.conversation.id ?? "", deviceId ?? null, provider);
   const resume = ({ sessionId }: Candidate) => ({ sessionId, provider, mode: "resume" as const });
