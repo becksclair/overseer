@@ -226,10 +226,10 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       for (const id of ["ptr_telescopio01"])
         expect(await peek(id)).toMatchObject({ kind: "denied" });
 
-      // The session itself still has what it had.
-      expect(ledger.contextPointers.listPointers("marta-reset").map((p) => p.pointerId)).toContain(
-        "ptr_telescopio01",
-      );
+      // It was cleared, so it is closed to the session itself as well.
+      expect(
+        ledger.contextPointers.listPointers("marta-reset").map((p) => p.pointerId),
+      ).not.toContain("ptr_telescopio01");
       expect(existsSync(backup)).toBe(true);
     } finally {
       ledger.close();

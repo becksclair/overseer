@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
 import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
+import { readCleared } from "./call-limits.ts";
 
 export type BtwBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -102,6 +103,8 @@ export function readBtwContextSnapshot(
   database: Database,
   sessionId: string,
   maxItems = 12,
+  /** The call that is up, if any. It keeps what was said in it since a Reset. */
+  currentCallId?: string,
 ): BtwContextMessage[] {
   const limit = Math.max(1, Math.floor(maxItems));
   const binding = database
@@ -126,7 +129,7 @@ export function readBtwContextSnapshot(
   }
 
   const rows = database
-    .query<{ envelope_json: string }, [string, number, number]>(`
+    .query<{ envelope_json: string }, [string, number]>(`
       SELECT envelope_json
       FROM session_events
       WHERE session_id = ?
@@ -140,11 +143,12 @@ export function readBtwContextSnapshot(
         )
         AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
       ORDER BY sequence DESC
-      LIMIT ?
     `)
-    .all(sessionId, contextStartSequence, limit);
+    .iterate(sessionId, contextStartSequence);
 
+  const cleared = readCleared(database, sessionId, currentCallId);
   const newestFirst: BtwContextMessage[] = [];
+  let read = 0;
   for (const row of rows) {
     let parsed: EventEnvelope;
     try {
@@ -152,7 +156,8 @@ export function readBtwContextSnapshot(
     } catch {
       continue;
     }
-    if (parsed.ingestionPolicy === "exclude") continue;
+    if (parsed.ingestionPolicy === "exclude" || cleared.hides(parsed)) continue;
+    if (++read > limit) break;
     if (parsed.type === "UserTurnFinal") {
       const text = parsed.payload.text.trim();
       if (text) newestFirst.push({ role: "user", text });

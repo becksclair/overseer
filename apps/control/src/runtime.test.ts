@@ -81,6 +81,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { reset } from "./main-conversation-fixture.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -1127,6 +1128,9 @@ describe("local context at call startup", () => {
         text: "Read this private screen",
         visual: true,
       });
+      // A Reset clears what the owner said before it on the same call.
+      runtime.recordVoiceTurn({ ...turn, startMs: 60, text: "Meet at the old mill?" });
+      reset(ledger, "voice-1");
       runtime.recordVoiceTurn({ ...turn, visual: true });
       gateway.waitForTurnEligibility = async () => {
         runtime.recordVoiceTurn({ ...turn, visual: false });

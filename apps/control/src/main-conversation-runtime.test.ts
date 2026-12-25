@@ -328,11 +328,12 @@ test("the title of another call is never told again once that session takes it b
   expect(JSON.stringify(later)).not.toContain(old.pointerId);
 });
 
-test("a call that heard of another session is no start for a later one", async () => {
-  const checkpoints = async (type: "start" | "resume") => {
+test("a call that heard of another session, or had a Reset, is no start for a later one", async () => {
+  const checkpoints = async (type: "start" | "resume", during = () => {}) => {
     const connectionEpoch = await connect("voice-1", { type });
     await openAiCall(runtime, "POST", { connectionEpoch });
     talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+    during();
     await openAiCall(runtime, "DELETE", { connectionEpoch });
     const { onStored } = realtime.created.at(-1) as { onStored?: (id: string) => void };
     onStored!(call.providerSessionId);
@@ -341,6 +342,8 @@ test("a call that heard of another session is no start for a later one", async (
     return stored.length;
   };
   expect(await checkpoints("start")).toBe(1);
+  // A call that had a Reset still knows what was cleared.
+  expect(await checkpoints("resume", () => reset(ledger, "voice-1"))).toBe(0);
   startSession(ledger, "monday");
   saveCall(ledger, "monday", "beekeeping");
   expect(await checkpoints("resume")).toBe(0);

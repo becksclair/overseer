@@ -169,9 +169,13 @@ describe("a call that goes on", () => {
       const saved: readonly string[] = outcome(lost, what);
       expect(heard.toSorted()).toEqual(saved.toSorted());
       // The history that a later call starts with has the labels of the replies in it.
-      const isClean = saved.includes(after[1]) || !host.kept().includes(after[1]);
+      // After a Reset it is given none of them.
+      const isClean =
+        what.endsWith("reset") || saved.includes(after[1]) || !host.kept().includes(after[1]);
 
       await call("POST", { desktopAttemptId: crypto.randomUUID() });
+      if (what.endsWith("reset"))
+        for (const text of [...before, ...after]) expect(host.created.at(-1)).not.toContain(text);
       await speak(next);
       await call("DELETE", {});
       expect(host.remember()).toEqual(isClean ? [...next] : [next[0]]);

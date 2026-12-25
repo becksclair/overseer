@@ -179,6 +179,9 @@ export const eventSources = (
     }),
   );
 
+/** Which call reads what was said before. The replies of other calls can be hidden from it. */
+export type LaterCall = { callId?: string | undefined };
+
 /** What the dialogue and tasks that a new call starts with drew on. */
 export function snapshotSources(
   database: Database,

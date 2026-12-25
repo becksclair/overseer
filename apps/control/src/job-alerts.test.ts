@@ -9,6 +9,7 @@ import {
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
+import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
   cleanUpRuntimeDatabases,
@@ -129,6 +130,19 @@ describe("a delegated job", () => {
       { said: ["Take Hotel Sol, it costs 90 euros."], asked: ["Lovely, thanks."] },
     ]);
     expect(jobs(job.runtime.ledger)).toEqual([]);
+  });
+
+  test("asks no judge after a Reset, who would read what was cleared", async () => {
+    const job = await delegated(() => ({ told: true }));
+    await job.finish();
+    await until(() => job.openAiRealtime.outputs.length > 0);
+    job.says("Take Hotel Sol, it costs 90 euros.");
+    await Bun.sleep(2);
+    reset(job.runtime.ledger, "voice-1");
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged).toEqual([]);
+    expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: RESULT }]);
   });
 
   test("alerts if the call ended before she got to the result", async () => {

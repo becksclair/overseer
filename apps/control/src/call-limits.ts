@@ -138,3 +138,62 @@ export function isLimitedReply(database: Database, sessionId: string, eventId: s
       .get(eventId, assistant) !== null
   );
 }
+
+/**
+ * What a Reset cleared, for whoever reads a session on behalf of a model. A call that had one gives
+ * none of its words to a later model: those from before are cleared, and those after it may repeat
+ * them, because the call still knew them.
+ */
+export type Cleared = {
+  /** When the last Reset was. Empty if there was none. */
+  at: string;
+  /** The last event before it. */
+  through: number;
+  /** The connections of the calls that had a Reset. */
+  legs: ReadonlySet<string>;
+  hides(turn: { eventId: string; sequence: number }): boolean;
+};
+const NOTHING_CLEARED: Cleared = { at: "", through: 0, legs: new Set(), hides: () => false };
+
+/** `currentCallId` names the call that asks, if one does. It keeps what was said in it since. */
+export function readCleared(
+  database: Database,
+  sessionId: string,
+  currentCallId?: string,
+): Cleared {
+  if (!hasLimits(database)) return NOTHING_CLEARED;
+  const { at, through } =
+    database
+      .query<Pick<Cleared, "at" | "through">, [string]>(`
+      SELECT cleared_at AS at, cleared_through_sequence AS through
+      FROM conversation_legs WHERE session_id = ?
+    `)
+      .get(sessionId) ?? NOTHING_CLEARED;
+  // Every Reset leaves a row for each connection there was until then. A later one of the same call
+  // has none of its own.
+  const legs = new Set(
+    database
+      .query<{ leg: string }, [string, string | null]>(`
+        SELECT COALESCE(other.provider_session_id, l.provider_session_id) AS leg
+        FROM ${LIMITS} l
+        LEFT JOIN voice_call_usage u
+          ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
+        LEFT JOIN voice_call_usage other ON other.voice_session_id = l.session_id
+          AND COALESCE(other.logical_call_id, other.provider_session_id)
+            = COALESCE(u.logical_call_id, u.provider_session_id)
+        WHERE l.session_id = ? AND l.cause = 'reset'
+          AND COALESCE(u.logical_call_id, l.provider_session_id) IS NOT ?
+      `)
+      .all(sessionId, currentCallId ?? null)
+      .map(({ leg }) => leg),
+  );
+  return {
+    at,
+    through,
+    legs,
+    hides({ eventId, sequence }) {
+      const leg = voiceTurnLeg(eventId);
+      return sequence <= through || (leg !== undefined && legs.has(leg));
+    },
+  };
+}

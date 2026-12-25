@@ -93,7 +93,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { callLimit, limitCall } from "./call-limits.ts";
+import { callLimit, limitCall, readCleared } from "./call-limits.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
@@ -257,6 +257,7 @@ import {
   recordedSources,
   recordSources,
   snapshotSources,
+  type LaterCall,
 } from "./source-labels.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import {
@@ -1766,7 +1767,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     : undefined;
   const btwContextSnapshot = (sessionId: string): BtwContextSnapshot => {
     try {
-      return readBtwContextSnapshot(ledger.database, sessionId, 12);
+      return readBtwContextSnapshot(ledger.database, sessionId, 12, liveCallId(sessionId));
     } catch {
       return [];
     }
@@ -2175,7 +2176,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.onError?.(error);
       }
     });
-  /** What was said and worked on in one call. Work that began in it is followed past its end. */
+  /**
+   * What was said and worked on in one call. Work that began in it is followed past its end. After a
+   * Reset, only what was done since is told, and that something was said.
+   */
   const callConversation = (
     sessionId: string,
     legs: ReadonlySet<string>,
@@ -2197,7 +2201,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       return asked;
     };
-    for (const event of ledger.replay(sessionId, 0).events) {
+    const cleared = readCleared(ledger.database, sessionId);
+    for (const event of ledger.replay(sessionId, cleared.through).events) {
       if (throughSequence !== undefined && event.sequence > throughSequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
         excludedTaskIds.add(event.taskId);
@@ -2214,15 +2219,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         legs.has(leg) &&
         event.ingestionPolicy !== "exclude"
       ) {
-        turns.push({
-          role: event.type === "UserTurnFinal" ? "user" : "assistant",
-          text: event.payload.text,
-          createdAt: event.createdAt,
-        });
+        const role = event.type === "UserTurnFinal" ? "user" : "assistant";
+        if (cleared.hides(event)) {
+          turns.push({ role, text: "", createdAt: event.createdAt, isHidden: true });
+          continue;
+        }
+        turns.push({ role, text: event.payload.text, createdAt: event.createdAt });
         turnIds.push(event.eventId);
       } else if (
         event.taskId &&
         !excludedTaskIds.has(event.taskId) &&
+        // One from before a Reset can still end after it.
+        (cleared.through === 0 || taskTitles.has(event.taskId)) &&
         (tasksById.has(event.taskId) ||
           (event.createdAt >= startedAt && event.createdAt <= endedAt) ||
           wasAskedInCall(event.taskId))
@@ -2308,6 +2316,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const call = sessionCall(sessionId, callId);
     const startedAt = call?.startedAt ?? connection.startedAtIso;
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
+    const cleared = readCleared(ledger.database, sessionId);
+    if (endedAt <= cleared.at) return;
     const { conversation, sources } = callConversation(
       sessionId,
       new Set([
@@ -2316,10 +2326,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ]),
       { startedAt: startedAt ?? "", endedAt, throughSequence: connection.closedThroughSequence },
     );
+    const toldFrom = startedAt ?? conversation.turns[0]?.createdAt ?? endedAt;
     const baseline = buildDeterministicCallEpisode({
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
-      startedAt: startedAt ?? conversation.turns[0]?.createdAt ?? endedAt,
+      // A recap that covers what was cleared is told to nobody. This one begins after the Reset.
+      startedAt:
+        toldFrom > cleared.at ? toldFrom : new Date(Date.parse(cleared.at) + 1).toISOString(),
       endedAt,
       deviceKind: connection.callDevice?.kind,
       registerArc: endingRegister ?? "friendly",
@@ -2333,15 +2346,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
       return;
     }
+    if (cleared.legs.has(connection.providerSessionId)) {
+      // No model may read the call, so the owner gets what the recap says.
+      if (call) saveCallBrief(sessionId, call, baseline.summary);
+      return;
+    }
     const refiner = options.episodeRefiner;
     if (!refiner || closing) return;
     const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
+    const isCurrent = () => readCleared(ledger.database, sessionId).at < baseline.startedAt;
     const job = refineCallEpisodeWithBrain({
       usageCall,
       brain: refiner.brain,
       model: refiner.model,
       baseline,
       ...conversation,
+      mayAsk: isCurrent,
       signal: episodeRefinerAbort.signal,
     })
       .then((refined) => {
@@ -2357,7 +2377,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
           return;
-        if (refined.episode) saveIndexedEpisode(refined.episode, connection, sources);
+        // What was asked before a Reset still becomes the brief, which only the owner reads.
+        if (refined.episode && isCurrent())
+          saveIndexedEpisode(refined.episode, connection, sources);
         if (refined.ownerBrief && call) saveCallBrief(sessionId, call, refined.ownerBrief);
       })
       .catch(() => undefined);
@@ -2399,6 +2421,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       model: refiner.model,
       baseline,
       ...conversation,
+      mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
       signal: episodeRefinerAbort.signal,
     })
       .then((refined) => {
@@ -3060,6 +3083,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.privateStartup ||
       connection.heardOthers ||
       connection.providerSessionId !== id ||
+      readCleared(ledger.database, sessionId).legs.has(id) ||
       !canPeekContext(sessionId)
     )
       return;
@@ -6810,8 +6834,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
-            const { snapshot: initialContext, allTasksTerminal } =
-              ledger.captureContextSnapshot(snapshotRequest);
+            // A call that goes on after a Reset keeps what was said in it since. A new one does not
+            // hear it. The phone line is not part of the owner's conversation.
+            const continued = openAiConnections.get(sessionId);
+            const later: LaterCall | undefined =
+              resolvedSessionChannel === "phone_call"
+                ? undefined
+                : {
+                    callId:
+                      continued && (analysisSwap || continued.pendingMediaReplacement)
+                        ? knownCallId(continued)
+                        : (voiceCallId ?? desktopAttemptId),
+                  };
+            const { snapshot: initialContext, allTasksTerminal } = ledger.captureContextSnapshot(
+              snapshotRequest,
+              later,
+            );
             // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
             const newestTurn = initialContext.dialogue[0];
             const newestAt = newestTurn
@@ -10614,7 +10652,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           const ownerTurns = needsContext
             ? ledger
-                .replay(voiceSessionId, 0)
+                .replay(voiceSessionId, readCleared(ledger.database, voiceSessionId).through)
                 .events.flatMap((event) =>
                   event.type === "UserTurnFinal" &&
                   event.ingestionPolicy !== "exclude" &&

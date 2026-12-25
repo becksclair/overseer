@@ -6,6 +6,7 @@ import {
   type PhoneInboxItem,
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
+import { readCleared } from "./call-limits.ts";
 import type { Ledger } from "./ledger.ts";
 
 /** How long an open app gets to report that the owner has the result in front of them. */
@@ -250,18 +251,22 @@ export class JobAlerts {
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
-    const verdict = await this.options.judge?.(
-      {
-        request: this.#request(row),
-        result,
-        said: this.#saidSince(sessionId, since, "AssistantTurnFinal"),
-        asked: this.#saidSince(sessionId, since, "UserTurnFinal"),
-        callPlaced: ledger.phoneErrands
-          .listErrands({ sessionId })
-          .some(({ createdAt }) => createdAt >= since),
-      },
-      commandId,
-    );
+    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
+    const isCleared = readCleared(this.#database, sessionId).at >= since;
+    const verdict = isCleared
+      ? undefined
+      : await this.options.judge?.(
+          {
+            request: this.#request(row),
+            result,
+            said: this.#saidSince(sessionId, since, "AssistantTurnFinal"),
+            asked: this.#saidSince(sessionId, since, "UserTurnFinal"),
+            callPlaced: ledger.phoneErrands
+              .listErrands({ sessionId })
+              .some(({ createdAt }) => createdAt >= since),
+          },
+          commandId,
+        );
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
     // An errand reports its own outcome.

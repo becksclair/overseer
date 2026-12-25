@@ -31,6 +31,7 @@ import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
+  voiceTurnLeg,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
   clientDeliveryAckSchema,
@@ -194,11 +195,11 @@ import {
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
-import { limitCallsAtReset } from "./call-limits.ts";
+import { limitCallsAtReset, readCleared, type Cleared } from "./call-limits.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { createSourceLabels, eventSources } from "./source-labels.ts";
+import { createSourceLabels, eventSources, type LaterCall } from "./source-labels.ts";
 
 export { SCHEMA_VERSION };
 
@@ -4494,6 +4495,7 @@ export class Ledger {
           ? this.buildTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
+              command.source === "openai",
             )
           : undefined);
 
@@ -7584,6 +7586,7 @@ export class Ledger {
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
+    isSpoken: boolean,
   ): TaskSteerTranscriptTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7598,29 +7601,20 @@ export class Ledger {
     if (binding.context_start_sequence > capturedThroughSequence)
       throw new Error("TaskSteer transcript boundary exceeds the committed session timeline");
 
-    const candidates = this.database
-      .query<DialogueSnapshotRow, [string, number, number, number]>(`
-        SELECT envelope_json FROM session_events
-        WHERE session_id = ? AND sequence > ? AND sequence <= ?
-          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-        ORDER BY sequence DESC
-        LIMIT ?
-      `)
-      .all(
-        sessionId,
-        binding.context_start_sequence,
-        capturedThroughSequence,
-        TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-      )
-      .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)))
-      .filter(
-        (
-          event,
-        ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
-          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-          event.ingestionPolicy !== "exclude",
-      );
+    const start = binding.context_start_sequence;
+    const newestTurns = (limit: number, cleared?: Cleared) =>
+      this.newestTurnsInside(sessionId, start, capturedThroughSequence, limit, cleared);
+    // A call that goes on after a Reset keeps what was said in it since. It has the newest turn.
+    const [newest] = isSpoken ? newestTurns(1) : [];
+    const leg = newest && voiceTurnLeg(newest.eventId);
+    const callId = leg && (this.usage.logicalCallForLeg(sessionId, leg) ?? leg);
+    const candidates = newestTurns(
+      TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+      readCleared(this.database, sessionId, callId),
+    ).filter(
+      (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
+        event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",
+    );
     const eligibleCount = this.database
       .query<{ count: number }, [string, number, number]>(`
         SELECT COUNT(*) AS count FROM session_events
@@ -7678,7 +7672,11 @@ export class Ledger {
     });
   }
 
-  captureContextSnapshot(input: unknown): {
+  /** `later` names the call that will read it, if what other calls cleared is hidden from it. */
+  captureContextSnapshot(
+    input: unknown,
+    later?: LaterCall,
+  ): {
     duplicate: boolean;
     snapshot: ContextSnapshot;
     allTasksTerminal?: boolean;
@@ -7702,22 +7700,14 @@ export class Ledger {
         };
       }
 
-      const dialogueRows = this.database
-        .query<DialogueSnapshotRow, [string, number, number, number]>(`
-          SELECT envelope_json FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence <= ?
-            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-          ORDER BY sequence DESC
-          LIMIT ?
-        `)
-        .all(
-          request.voiceSessionId,
-          boundary,
-          session.last_event_sequence,
-          CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
-        )
-        .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)));
+      const cleared = later && readCleared(this.database, request.voiceSessionId, later.callId);
+      const dialogueRows = this.newestTurnsInside(
+        request.voiceSessionId,
+        boundary,
+        session.last_event_sequence,
+        CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
+        cleared,
+      );
       const dialogueCount = this.database
         .query<{ count: number }, [string, number, number]>(`
           SELECT COUNT(*) AS count FROM session_events
@@ -7736,6 +7726,10 @@ export class Ledger {
           WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
             AND json_type(envelope_json, '$.taskId') = 'text'
             AND json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'
+          UNION
+          -- A task from before the Reset can still end after it.
+          SELECT json_extract(envelope_json, '$.taskId') FROM session_events
+          WHERE session_id = ?1 AND event_type = 'TaskAccepted' AND sequence <= ?2
         ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id
@@ -7803,6 +7797,7 @@ export class Ledger {
         dialogueCount,
         taskRows,
         taskState.count,
+        cleared,
       );
       this.database
         .query(`
@@ -7883,19 +7878,35 @@ export class Ledger {
     return { session, boundary: row.context_start_sequence };
   }
 
-  /** The latest turn of the caller's that is part of the conversation between two events. */
-  private userTurnBetween(sessionId: string, after: number, before: number) {
-    const row = this.database
+  /** The newest turns that are part of the conversation after one event and up to another. */
+  private newestTurnsInside(
+    sessionId: string,
+    after: number,
+    through: number,
+    limit: number,
+    cleared?: Cleared,
+    types = "'UserTurnFinal', 'AssistantTurnFinal'",
+  ): EventEnvelope[] {
+    const newestFirst: EventEnvelope[] = [];
+    for (const row of this.database
       .query<DialogueSnapshotRow, [string, number, number]>(`
         SELECT envelope_json FROM session_events
-        WHERE session_id = ? AND sequence > ? AND sequence < ?
-          AND event_type = 'UserTurnFinal'
+        WHERE session_id = ? AND sequence > ? AND sequence <= ? AND event_type IN (${types})
           AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
         ORDER BY sequence DESC
-        LIMIT 1
       `)
-      .get(sessionId, after, before);
-    const event = row && parseEventEnvelope(JSON.parse(row.envelope_json));
+      .iterate(sessionId, after, through)) {
+      const event = parseEventEnvelope(JSON.parse(row.envelope_json));
+      if (cleared?.hides(event)) continue;
+      if (newestFirst.push(event) >= limit) break;
+    }
+    return newestFirst;
+  }
+
+  /** The latest turn of the caller's that is part of the conversation between two events. */
+  private userTurnBetween(sessionId: string, after: number, before: number, cleared?: Cleared) {
+    const user = "'UserTurnFinal'";
+    const [event] = this.newestTurnsInside(sessionId, after, before - 1, 1, cleared, user);
     return event?.type === "UserTurnFinal" ? event : undefined;
   }
 
@@ -7907,6 +7918,7 @@ export class Ledger {
     dialogueCount: number,
     taskRows: TaskSnapshotRow[],
     taskCount: number,
+    cleared?: Cleared,
   ): ContextSnapshot {
     const dialogueCandidates = dialogueEvents.filter(
       (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
@@ -7934,7 +7946,7 @@ export class Ledger {
     const oldest = dialogue.at(-1);
     const question =
       oldest?.role === "assistant" &&
-      this.userTurnBetween(request.voiceSessionId, boundary, oldest.sequence);
+      this.userTurnBetween(request.voiceSessionId, boundary, oldest.sequence, cleared);
     if (question) {
       const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
       const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
