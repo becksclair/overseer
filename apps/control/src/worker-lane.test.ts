@@ -1488,9 +1488,9 @@ async function readJob(local: ReturnType<typeof fixture>) {
   startSession(ledger, "friday");
   startSession(ledger, "source");
   const lane = await local.lane();
-  const during = (taskId: string) => {
+  const during = (taskId: string, from = lane) => {
     append(ledger, "voice-1", { type: "TaskAccepted", payload: { title: taskId }, taskId });
-    return lane.bind({ ...local.scope(), taskId }, () => true)!;
+    return from.bind({ ...local.scope(), taskId }, () => true)!;
   };
   const { jobId } = (await during("first").invoke(
     "delegate_coding",
@@ -1513,6 +1513,8 @@ async function readJob(local: ReturnType<typeof fixture>) {
     isShown: () => shown().length === 1,
     steer: (taskId: string) =>
       during(taskId).invoke("coding_steer", { jobId, message: "Go on" }, call(taskId)),
+    status: (from: typeof lane) =>
+      during("status", from).invoke("coding_status", { jobId }, call("status")),
     stop: () => during("stop").invoke("coding_cancel", { jobId }, call("stop")),
     /** The session of the job reads something that another session can take back. */
     readSource: () => read("voice-1", [saveCall(ledger, "source", "a surprise")]),
@@ -1584,4 +1586,30 @@ test("a coding thread that was told something of another session is withheld onc
   expect(job.withdrawn.toSorted()).toEqual(["friday/1", "t3_thread:worker-thread", "voice-1/1"]);
   refreshScopedPointers(local.ledger, "voice-1", 1);
   expect(job.isShown()).toBe(false);
+});
+
+test("an instruction that may have arrived is not sent again once its source is gone", async () => {
+  using local = fixture();
+  const job = await readJob(local);
+  job.readSource();
+  local.fail.send = "ambiguous";
+  expect(await job.steer("second")).toMatchObject({ status: "unconfirmed" });
+  const sent = () => local.names().filter((name) => name === "send").length;
+  const before = sent();
+  delete local.fail.send;
+
+  clearSession(local.ledger, "source");
+  expect(job.isShown()).toBe(false);
+  const { database } = local.ledger;
+  expect(JSON.stringify(database.query("SELECT * FROM coding_worker_jobs").all())).not.toContain(
+    "Go on",
+  );
+
+  job.lane[Symbol.dispose]();
+  const restarted = await local.lane();
+  // Nobody will ever know whether it arrived, and the owner is told so. The job itself goes on.
+  expect(await job.status(restarted)).toMatchObject({
+    data: { job: "open", earlierInstruction: "unknown" },
+  });
+  expect(sent()).toBe(before);
 });

@@ -161,6 +161,12 @@ function withdraw(database: Database, where: string, param: string): void {
       if (kind === "subagent") removeHelper(database, sessionId, refId);
       else if (kind === "t3_thread") {
         hideJob(database, sessionId, refId, uncertain);
+        // An instruction that may have arrived can repeat it, so it is not kept to be sent again.
+        database
+          .query(
+            "UPDATE coding_worker_jobs SET send_text = '' WHERE thread_id = ? AND send_text IS NOT NULL",
+          )
+          .run(refId);
         database
           .query(`DELETE FROM leg_reads WHERE ${where} AND thread_id = ?`)
           .run(param, threadId);

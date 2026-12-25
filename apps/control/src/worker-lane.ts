@@ -217,7 +217,7 @@ export function createCodingWorkerLane(options: {
     return undefined;
   }
   /** Dropping a pending send prevents replay but cannot establish whether T3 received it. */
-  function discardPending(job: JobRow, state: "manual" | "cancelling") {
+  function discardPending(job: JobRow, state: "open" | "manual" | "cancelling") {
     inOneTransaction(database, () => {
       update(job.job_id, {
         state,
@@ -246,6 +246,11 @@ export function createCodingWorkerLane(options: {
     fresh?: { id: string; text: string; taskId: string; authorized: () => boolean },
   ): Promise<Delivery> {
     if (!fresh && !job.send_id) return "sent";
+    // Its text was taken back, so nothing will ever tell whether it arrived.
+    if (!fresh && !job.send_text) {
+      discardPending(job, "open");
+      return "unknown";
+    }
     const current = await binding();
     if (!current) return fresh ? "stale" : "unconfirmed";
     if (current === "rejected" || !boundTo(job, current)) {
@@ -254,7 +259,10 @@ export function createCodingWorkerLane(options: {
       return fresh ? "stale" : "unknown";
     }
     if (!current.canSend) return fresh ? "stale" : "unconfirmed";
-    const authorized = () => !disposed && isCurrent(job) && (!fresh || fresh.authorized());
+    const authorized = () =>
+      !disposed &&
+      isCurrent(job) &&
+      (fresh ? fresh.authorized() : row(job.job_id)?.send_text === job.send_text);
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
     const thread = threadOf(job);
