@@ -3169,6 +3169,22 @@ export const conversationSeenSchema = z.strictObject({
 });
 export type ConversationSeen = z.infer<typeof conversationSeenSchema>;
 
+/**
+ * How the daemon closes a control connection once another one with the control token holds its leg.
+ * All desktop apps share the leg, so without this the earlier one could not know. An enrolled
+ * device never gets it.
+ */
+export const CONTROL_TAKEN_OVER = { code: 4009, reason: "Taken over" } as const;
+
+/**
+ * The error of a start or resume with the control token while another app has a call in that leg.
+ * The control connection stays open without a session, so the app can ask again after the call.
+ */
+export const CONTROL_CALL_ELSEWHERE = {
+  code: "call_elsewhere",
+  message: "Another computer is in a call",
+} as const;
+
 /** Counts requests, single messages and calls, not events. */
 export const CONVERSATION_PAGE_DEFAULT_LIMIT = 40;
 export const CONVERSATION_PAGE_MAX_LIMIT = 100;

@@ -24,6 +24,8 @@ import {
   callConnectSurfaceSchema,
   analysisCompanionRequestSchema,
   type AnalysisActionClientMessage,
+  CONTROL_CALL_ELSEWHERE,
+  CONTROL_TAKEN_OVER,
   computerUseControlSchema,
   desktopSpeechSchema,
   ownerMessageEventId,
@@ -399,6 +401,8 @@ type SocketData = {
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
   clientId: string;
+  /** The app gave its own client ID, so it is the same one after a reconnect. */
+  isNamed: boolean;
   principal: AuthPrincipal;
   actionProvider?: VoiceProvider;
   callLocality?: boolean;
@@ -419,6 +423,8 @@ type SocketData = {
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
+  /** Its camera, video and desktop access were given up, as it closed or was displaced. */
+  isReleased?: boolean;
   owner?: SessionOwner;
   sessionChannel?: SessionChannel;
 };
@@ -712,6 +718,8 @@ export type ControlServiceOptions = {
   outboundErrandTool?: OutboundErrandToolBindingFactory;
   /** Async passphrase scrubber for outbound phone escalation / safe personal-data outputs. */
   phoneDataScrubber?: AsyncPersonalDataScrubber;
+  /** Whether a voice call is up, starting or able to recover in this session. */
+  hasLiveCall?: (sessionId: string) => boolean;
   /** The voice calls of a session, for the cards in its chat. */
   sessionCalls?: (sessionId: string) => SessionCall[];
   /** The owner's one conversation, for all of their devices. */
@@ -945,6 +953,7 @@ const safeMessage = (error: unknown) => {
 const busy = (error: unknown) =>
   error instanceof SQLiteError &&
   /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "");
+class CallElsewhereError extends Error {}
 const ledgerBusy = () => errorResponse("unavailable", "The ledger is busy; retry the request", 503);
 /** A request that failed: ledger contention is a 503, anything else the given client error. */
 const requestFailure = (error: unknown, code: string, status = 400) =>
@@ -2296,6 +2305,48 @@ export function createControlService(options: ControlServiceOptions = {}) {
     notifyDaemonToolApprovalsChanged(ledger.database);
     notifyDaemonDraftsChanged(ledger.database);
   };
+
+  /** Gives up what belongs to one connection, once, whether it was displaced or closed first. */
+  function releaseConnection(data: SocketData): void {
+    const { sessionId, epoch, isReleased } = data;
+    if (!sessionId || !epoch || isReleased) return;
+    data.isReleased = true;
+    const hadScreen = hasScreenVideoOnEpoch(sessionId, epoch);
+    options.desktopAccess?.close(sessionId, epoch);
+    options.camera?.closeConnection(sessionId, epoch);
+    clearLiveVideoConnection(sessionId, epoch);
+    if (hadScreen && !(options.camera?.isOn(sessionId) ?? false))
+      options.onVideoSenderStopped?.(sessionId);
+  }
+
+  /**
+   * Which app with the control token last connected to each session. While a call is up, no other
+   * one gets in, so it is the app that has the call. A daemon that starts has no calls.
+   */
+  const holders = new Map<string, string>();
+  /** Refuses a connection that would take a session from an app that is still using it. */
+  function assertMayTake(socket: ServerWebSocket<SocketData>, sessionId: string): void {
+    if (socket.data.principal.kind !== "admin") return;
+    if (isOutrun(socket, sessionId))
+      throw new Error("This app has connected again in the meantime");
+    const holder = holders.get(sessionId);
+    if (holder && holder !== socket.data.clientId && options.hasLiveCall?.(sessionId))
+      throw new CallElsewhereError(CONTROL_CALL_ELSEWHERE.message);
+  }
+
+  /**
+   * Whether a desktop gave up this connection while its session was still being prepared. Starting
+   * it now would displace the connection that the same app has made since.
+   */
+  function isOutrun(socket: ServerWebSocket<SocketData>, sessionId: string): boolean {
+    const { clientId } = socket.data;
+    if (!clients.has(socket)) return true;
+    // In the order in which they were opened.
+    const opened = [...clients];
+    return opened
+      .slice(opened.findIndex(([other]) => other === socket) + 1)
+      .some(([, later]) => later.clientId === clientId && later.sessionId === sessionId);
+  }
 
   /** The device behind a socket, if the session it is connected to opens the shared history to it. */
   const conversationReader = (data: SocketData) =>
@@ -5253,7 +5304,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         request.headers.get("X-Overseer-OpenAI-Dcid") === String(OPENAI_WEBRTC_DATA_CHANNEL_ID);
       if (
         !bunServer.upgrade(request, {
-          data: { clientId, principal: authenticated, useOpenAiNegotiatedChannel },
+          data: {
+            clientId,
+            isNamed: authenticated.kind === "device" || !!request.headers.get("x-client-id"),
+            principal: authenticated,
+            useOpenAiNegotiatedChannel,
+          },
         })
       )
         return errorResponse("upgrade_failed", "WebSocket upgrade failed", 400);
@@ -5271,13 +5327,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (state) state.lastHttpAtMs = Date.now();
         }
         if (closedData.sessionId && closedData.epoch) {
-          const hadScreenOnEpoch = hasScreenVideoOnEpoch(closedData.sessionId, closedData.epoch);
-          options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
-          options.camera?.closeConnection(closedData.sessionId, closedData.epoch);
-          clearLiveVideoConnection(closedData.sessionId, closedData.epoch);
-          if (hadScreenOnEpoch && !(options.camera?.isOn(closedData.sessionId) ?? false)) {
-            options.onVideoSenderStopped?.(closedData.sessionId);
-          }
+          releaseConnection(closedData);
           options.onAnalysisCompanionDisconnect?.({
             sessionId: closedData.sessionId,
             connectionEpoch: closedData.epoch,
@@ -5356,6 +5406,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 callId: value.nativePhoneCallId,
               };
             }
+            assertMayTake(socket, init.sessionId);
             const prepared = options.prepareSession
               ? await (mark("session-prepare-start"), options.prepareSession(init))
               : undefined;
@@ -5367,6 +5418,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.isPhoneCallSession?.(init.sessionId) === true;
             let epoch: number;
             try {
+              // A call can have begun, or the app connected again, during the preparation.
+              assertMayTake(socket, init.sessionId);
               // Reject a future cursor before the new epoch can supersede an active call.
               // Read the actual replay after commit so it includes events arriving during setup.
               if (init.mode === "resume" && init.afterSequence > 0) {
@@ -5407,6 +5460,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             ledger.assertCurrentConnection(init.sessionId, init.provider, epoch);
             data.sessionId = init.sessionId;
             data.epoch = epoch;
+            if (data.principal.kind === "admin") {
+              // An app that did not name itself could not be told from another one later.
+              if (data.isNamed) holders.set(init.sessionId, data.clientId);
+              else holders.delete(init.sessionId);
+            }
             data.owner = init.owner;
             data.callDevice = readCallDevice(
               value.callDevice,
@@ -5473,17 +5531,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 prior.epoch !== epoch
               ) {
                 prior.androidScreen?.finish();
-                if (prior.epoch) {
-                  const hadScreenOnEpoch = hasScreenVideoOnEpoch(init.sessionId, prior.epoch);
-                  options.desktopAccess?.close(init.sessionId, prior.epoch);
-                  options.camera?.closeConnection(init.sessionId, prior.epoch);
-                  clearLiveVideoConnection(init.sessionId, prior.epoch);
-                  if (hadScreenOnEpoch && !(options.camera?.isOn(init.sessionId) ?? false)) {
-                    options.onVideoSenderStopped?.(init.sessionId);
-                  }
-                }
+                releaseConnection(prior);
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
+                // Older apps of enrolled devices do not know the code and could connect in a loop.
+                if (data.principal.kind === "admin" && prior.principal.kind === "admin")
+                  try {
+                    previous.close(CONTROL_TAKEN_OVER.code, CONTROL_TAKEN_OVER.reason);
+                  } catch {
+                    /* closed concurrently */
+                  }
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
@@ -6640,7 +6697,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               // command recovers by its receipt lookup, a partly opened session by resuming.
               error: busy(error)
                 ? { code: "unavailable", message: "The ledger is busy" }
-                : { code: "invalid_message", message: safeMessage(error) },
+                : error instanceof CallElsewhereError
+                  ? CONTROL_CALL_ELSEWHERE
+                  : { code: "invalid_message", message: safeMessage(error) },
             }),
           );
         }
