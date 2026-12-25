@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { OperatorContract, OperatorEvent } from "@overseer/operator-contract";
+import { untilTerminal } from "./testing/operator-fixture.ts";
+import type { OperatorContract } from "@overseer/operator-contract";
 import {
   AnthropicChildManager,
   brainRunReceipt,
@@ -67,16 +68,7 @@ async function run(operator: OperatorContract, text: string, commandId = RUN) {
     commandId,
     ingestionPolicy: "exclude",
   });
-  const seen: OperatorEvent[] = [];
-  if (result.kind === "accepted") {
-    const deadline = AbortSignal.timeout(5_000);
-    while (!deadline.aborted) {
-      const next = await events.next();
-      if (next.done) break;
-      seen.push(next.value);
-      if (["completed", "failed", "cancelled"].includes(next.value.kind)) break;
-    }
-  }
+  const seen = result.kind === "accepted" ? await untilTerminal(events) : [];
   controller.abort();
   return { result, terminal: seen.at(-1) };
 }

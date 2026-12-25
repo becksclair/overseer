@@ -79,7 +79,7 @@ export async function startFakeGateway(name: string) {
         existsSync(adminSock) &&
         /Device identity loaded: device_id=([a-zA-Z0-9_-]+) spki_sha256=([0-9a-f]{64})/.exec(logs),
       "the gateway's device identity",
-      { timeoutMs: 30_000, intervalMs: 50 },
+      { intervalMs: 50 },
     );
     const [, deviceId, spkiSha256] = identity as unknown as [string, string, string];
 

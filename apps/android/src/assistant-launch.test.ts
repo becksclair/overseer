@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   coordinateStartupAssistantLaunch,
   coordinateWarmAssistantResume,
@@ -6,6 +7,8 @@ import {
   type AssistantLaunchConsumption,
   type VoicePhase,
 } from "./assistant-launch.ts";
+
+ownClock();
 
 function fakeDocument(initialHidden: boolean) {
   const target = new EventTarget();

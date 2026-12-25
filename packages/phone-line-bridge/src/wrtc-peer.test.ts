@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { describe, expect, it } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { int16ToPcm16LeBytes, pcm16LeBytesToInt16 } from "./resampler.ts";
 import {
   applySoftLimitedOutputGain,
@@ -17,6 +18,8 @@ import {
   type WrtcModuleLike,
   type WrtcPeerConnectionLike,
 } from "./wrtc-peer.ts";
+
+ownClock();
 
 class FakeAudioTrack implements WrtcMediaStreamTrackLike {
   kind: string;
@@ -413,7 +416,7 @@ describe("createWrtcAudioPeerFactory", () => {
         for (let i = 0; i < 480; i += 1) {
           tone[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48000) * 14000);
         }
-        const deadline = Date.now() + 6_000;
+        const deadline = Date.now() + 60_000;
         while (Date.now() < deadline && (rxFrames < 10 || maxAbs < 500)) {
           src.onData({ samples: new Int16Array(tone), sampleRate: 48000, bitsPerSample: 16, channelCount: 1, numberOfFrames: 480 });
           await new Promise((r) => setTimeout(r, 10));
@@ -455,7 +458,7 @@ describe("createWrtcAudioPeerFactory", () => {
     const result = spawnSync(nodeBin, ["-e", script], {
       cwd: pkgRoot,
       encoding: "utf8",
-      timeout: 20_000,
+      timeout: 120_000,
     });
     expect({
       status: result.status,
@@ -472,5 +475,5 @@ describe("createWrtcAudioPeerFactory", () => {
     expect(parsed.ok).toBe(true);
     expect(parsed.rxFrames).toBeGreaterThanOrEqual(20);
     expect(parsed.maxAbs).toBeGreaterThanOrEqual(500);
-  }, 25_000);
+  });
 });

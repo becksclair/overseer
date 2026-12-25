@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { roundTrip, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorContract,
@@ -66,7 +67,6 @@ import {
   FakeOperatorManager,
   managerFor,
   createT3OperatorRuntime,
-  until,
   Inbox,
   FakeOpenAiRealtime,
   taskCommand,
@@ -319,6 +319,7 @@ async function quietPrepCall(
     openAiRealtime,
     runtime,
     session,
+    socket: inbox.socket,
     prepare,
     renewCall,
     release,
@@ -415,7 +416,7 @@ describe("the opt-in quietPrep child", () => {
   test("a child that finishes after the call changed owner adds nothing", async () => {
     const call = await quietPrepCall();
     call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -435,6 +436,7 @@ describe("the opt-in quietPrep child", () => {
         type: "SessionOwnerChanged",
         payload: { owner: "desktop" },
       });
+      call.fixture.resume();
       // The child receives its whole answer, and the lane drops it.
       await until(() => call.fixture.completed === 1);
       await Bun.sleep(100);
@@ -448,7 +450,7 @@ describe("the opt-in quietPrep child", () => {
   test("a child that finishes after its call was replaced adds nothing", async () => {
     const call = await quietPrepCall();
     call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -470,6 +472,7 @@ describe("the opt-in quietPrep child", () => {
         providerSessionId: "rtc_voice_2",
       });
       expect((await call.renewCall()).ok).toBeTrue();
+      call.fixture.resume();
       await until(() => call.fixture.completed + call.fixture.cancelled === 1);
       await Bun.sleep(100);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
@@ -481,7 +484,7 @@ describe("the opt-in quietPrep child", () => {
   test("shutting down while a child runs aborts it and adds nothing", async () => {
     const call = await quietPrepCall();
     call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(200);
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -497,7 +500,7 @@ describe("the opt-in quietPrep child", () => {
   test("once shutdown begins, a running child's answer is dropped and no new child starts", async () => {
     const call = await quietPrepCall();
     call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.pause();
     call.manager.holdClose();
     try {
       const started = call.fixture.nextRequest();
@@ -505,6 +508,7 @@ describe("the opt-in quietPrep child", () => {
       await started;
       // Shutdown is held before it aborts the quiet lanes, while the child finishes its answer.
       const closing = call.runtime.close();
+      call.fixture.resume();
       await until(() => call.fixture.completed === 1);
       await Bun.sleep(100);
       expect(call.fixture.cancelled).toBe(0);
@@ -671,7 +675,7 @@ describe("a quietPrep child on Ollama Cloud", () => {
   test("a hang-up while the child streams aborts it and adds nothing", async () => {
     const call = await quietPrepCall({ ollama: { withKey: true } });
     call.completions.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.completions.pace(100);
+    call.completions.pause();
     try {
       const started = call.completions.nextRequest();
       await call.prepare();
@@ -752,7 +756,7 @@ describe("a quietPrep child on Anthropic", () => {
   test("a hang-up while the child streams aborts it, once, and adds nothing", async () => {
     const call = await quietPrepCall({ anthropic: true });
     call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.messages.pace(100);
+    call.messages.pause();
     try {
       const started = call.messages.nextRequest();
       await call.prepare();
@@ -939,13 +943,14 @@ describe("a quietPrep child with a static fallback", () => {
     call.fixture.fail(500, "upstream down");
     try {
       await call.prepare(CONVERSATION, "overseer_emission-2");
-      await until(() => call.fixture.requests.length > 0);
+      const failovers = () =>
+        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all();
+      const failed = [{ route: "primary", outcome: "failed" }];
+      await until(() => Bun.deepEquals(failovers(), failed));
       await Bun.sleep(150);
       expect(call.messages.requests).toEqual([]);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
-      expect(
-        call.runtime.ledger.database.query("SELECT route, outcome FROM quiet_prep_failovers").all(),
-      ).toEqual([{ route: "primary", outcome: "failed" }]);
+      expect(failovers()).toEqual(failed);
     } finally {
       await call.close();
     }
@@ -1021,7 +1026,7 @@ describe("adaptive quietPrep selection on a call", () => {
   test("an owner change after the child's request began drops its answer", async () => {
     const call = await quietPrepCall({ pick: async () => "quiet-deep" });
     call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
-    call.fixture.pace(40);
+    call.fixture.pause();
     try {
       const started = call.fixture.nextRequest();
       await call.prepare();
@@ -1033,6 +1038,7 @@ describe("adaptive quietPrep selection on a call", () => {
         type: "SessionOwnerChanged",
         payload: { owner: "operator" },
       });
+      call.fixture.resume();
       await until(() => call.fixture.completed === 1);
       await Bun.sleep(100);
       // Sent before the change, so it was not stopped; its answer reaches no one.
@@ -1052,7 +1058,10 @@ describe("adaptive quietPrep selection on a call", () => {
       try {
         await call.prepare();
         await until(() => call.picks.length === 1);
-        if (end === "hang-up") call.release();
+        if (end === "hang-up") {
+          call.release();
+          await roundTrip(call.socket);
+        }
         if (end === "replacement") {
           const ended = await fetch(`http://127.0.0.1:${call.runtime.port}/v1/openai/calls`, {
             method: "DELETE",
@@ -1253,7 +1262,7 @@ describe("a Decisions-picked quietPrep tandem from the subagents file", () => {
   test("a late pick is cancelled at the deadline and the static tandem runs", async () => {
     const decisions = fakeDecisions(hanging);
     const call = await quietPrepCall({
-      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher },
+      decisions: { config: ADAPTIVE_SUBAGENTS, fetch: decisions.fetcher, pickTimeoutMs: 20 },
     });
     try {
       await call.prepare();

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { type OperatorToolBinding, desktopObservation } from "@overseer/operator-contract";
 import {
   SessionFlightRecorder,
@@ -10,6 +11,8 @@ import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
 import { diagnosticsOn, note, protectText, withDiagnosticScope } from "./diagnostic-note.ts";
 import { noteBrain, notedJudgeFetch } from "./diagnostic-sources.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
+
+ownClock();
 
 const cleanups: (() => unknown)[] = [];
 afterEach(() => {

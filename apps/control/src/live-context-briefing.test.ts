@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } fr
 import { mkdir, mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   configurePersonalReferenceRead,
@@ -277,6 +278,8 @@ profile>>>`,
   });
 
   test("local notes are read again only after an edit, for another session or after a reset", async () => {
+    // However long the disk takes, the call does not start without the notes.
+    using _ = stoppedClock();
     const root = await mkdtemp(join(tmpdir(), "owner-brief-"));
     const ref = join(root, PERSONAL_REFERENCE_NOTE_PATH),
       now = join(root, NOW_FOLLOWUP_NOTE_PATH);
@@ -838,8 +841,11 @@ profile>>>`,
         },
       },
     });
-    const { sent } = await startCall(slowPersonal, { personaId: undefined });
-    await Bun.sleep(80);
+    const { sent } = await onOwnClock(async () => {
+      const call = await startCall(slowPersonal, { personaId: undefined });
+      await Bun.sleep(80);
+      return call;
+    });
     expect(sent.map(({ source }) => source).toSorted()).toEqual(["now", "threads"]);
     expect(sent.every(({ trust }) => trust === "untrusted")).toBe(true);
   });
@@ -1023,6 +1029,8 @@ test("without a cached card, a ready memory releases startup during a slow refre
 });
 
 test("a private dashboard follows only active, allowlisted lists and revalidates completion", async () => {
+  // However long the disk takes, the call does not start without the notes.
+  using _ = stoppedClock();
   const root = await mkdtemp(join(tmpdir(), "owner-notes-"));
   try {
     await mkdir(dirname(join(root, NOW_FOLLOWUP_NOTE_PATH)), { recursive: true });

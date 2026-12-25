@@ -155,7 +155,6 @@ mac(
       "precondition(check(icons(many, [many[0]])) == nil)",
     );
   },
-  60_000,
 );
 
 mac(
@@ -232,122 +231,113 @@ mac(
       'precondition(check(moved + "/Downloads/report 😀.txt", folder: moved + "/Downloads", home: moved) == nil)',
     );
   },
-  60_000,
 );
 
-mac(
-  "provenance is Safari's record and one page's own blob on the same HTTPS origin",
-  async () => {
-    const id = "0f8fad5b-d9cb-469f-a165-70867728950e";
-    const accepted = [
-      [blob, page, "https://example.org"],
-      [
-        `blob:https://example.org:443/${id}`,
-        "https://EXAMPLE.org/board?tab=1#part",
-        "https://example.org",
-      ],
-      [
-        `blob:https://example.org:8443/${id}`,
-        "https://example.org:8443/",
-        "https://example.org:8443",
-      ],
-      [
-        `blob:https://xn--bcher-kva.example/${id}`,
-        "https://Bücher.example/",
-        "https://xn--bcher-kva.example",
-      ],
-    ];
-    const rejected = [
-      [],
-      [blob],
-      [blob, page, page],
-      [page, blob],
-      [page, page],
-      [blob, ""],
-      [blob, "https://other.example.org/"],
-      [blob, "https://example.org:8443/"],
-      [blob, "http://example.org/"],
-      [blob, "https://user@example.org/"],
-      [blob, "https://example.org\\@other.example/"],
-      [`blob:http://example.org/${id}`, "http://example.org/"],
-      [`blob:https://user:pass@example.org/${id}`, page],
-      [`blob:https:///${id}`, "https:///"],
-      [`blob:https://example.org/not-a-uuid`, page],
-      [`blob:https://example.org/${id}/more`, page],
-      [`blob:https://example.org/${id}?q=1`, page],
-      [`blob:null/${id}`, page],
-      [`blob:https://ex%61mple.org/${id}`, "https://ex%61mple.org/"],
-    ];
-    await swift(
-      "import CryptoKit",
-      "import Foundation",
-      between("func safariQuarantineTime(", "struct DownloadIdentity"),
-      "func time(_ text: String) -> Int? { safariQuarantineTime(Data(text.utf8)) }",
-      `precondition(time("0083;${stamp};Safari;any") == 0x${stamp})`,
-      `for text in ${list([
-        "",
-        `;${stamp};Safari;any`,
-        "0083;;Safari;any",
-        "0083;0;Safari;any",
-        "0083;+9413a80;Safari;any",
-        "0083;169413a80;Safari;any",
-        "zz;69413a80;Safari;any",
-        `0083;${stamp};safari;any`,
-        `0083;${stamp};Safari Technology Preview;any`,
-        `0083;${stamp};Safari`,
-        `0083;${stamp};Safari;any;more`,
-      ])} { precondition(time(text) == nil, text) }`,
-      "precondition(safariQuarantineTime(Data([0xff, 0xfe])) == nil)",
-      "func plist(_ value: Any, _ format: PropertyListSerialization.PropertyListFormat = .binary) -> Data {",
-      "    try! PropertyListSerialization.data(fromPropertyList: value, format: format, options: 0)",
-      "}",
-      ...accepted.map(
-        ([from, to, origin]) =>
-          `precondition(exportOrigin(plist(${list([from!, to!])})) == ${JSON.stringify(origin)}, ${JSON.stringify(to)})`,
-      ),
-      `precondition(originDigest("https://example.com") == "${sha256("https://example.com")}")`,
-      ...rejected.map(
-        (urls) =>
-          `precondition(exportOrigin(plist(${list(urls)} as [String])) == nil, ${JSON.stringify(urls.join(" "))})`,
-      ),
-      `precondition(exportOrigin(plist(${list([blob, page])}, .xml)) == nil)`,
-      `precondition(exportOrigin(plist(["a": "b"])) == nil)`,
-      `precondition(exportOrigin(plist([1, 2])) == nil)`,
-      "precondition(exportOrigin(Data([1, 2, 3])) == nil)",
-    );
-  },
-  60_000,
-);
+mac("provenance is Safari's record and one page's own blob on the same HTTPS origin", async () => {
+  const id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const accepted = [
+    [blob, page, "https://example.org"],
+    [
+      `blob:https://example.org:443/${id}`,
+      "https://EXAMPLE.org/board?tab=1#part",
+      "https://example.org",
+    ],
+    [
+      `blob:https://example.org:8443/${id}`,
+      "https://example.org:8443/",
+      "https://example.org:8443",
+    ],
+    [
+      `blob:https://xn--bcher-kva.example/${id}`,
+      "https://Bücher.example/",
+      "https://xn--bcher-kva.example",
+    ],
+  ];
+  const rejected = [
+    [],
+    [blob],
+    [blob, page, page],
+    [page, blob],
+    [page, page],
+    [blob, ""],
+    [blob, "https://other.example.org/"],
+    [blob, "https://example.org:8443/"],
+    [blob, "http://example.org/"],
+    [blob, "https://user@example.org/"],
+    [blob, "https://example.org\\@other.example/"],
+    [`blob:http://example.org/${id}`, "http://example.org/"],
+    [`blob:https://user:pass@example.org/${id}`, page],
+    [`blob:https:///${id}`, "https:///"],
+    [`blob:https://example.org/not-a-uuid`, page],
+    [`blob:https://example.org/${id}/more`, page],
+    [`blob:https://example.org/${id}?q=1`, page],
+    [`blob:null/${id}`, page],
+    [`blob:https://ex%61mple.org/${id}`, "https://ex%61mple.org/"],
+  ];
+  await swift(
+    "import CryptoKit",
+    "import Foundation",
+    between("func safariQuarantineTime(", "struct DownloadIdentity"),
+    "func time(_ text: String) -> Int? { safariQuarantineTime(Data(text.utf8)) }",
+    `precondition(time("0083;${stamp};Safari;any") == 0x${stamp})`,
+    `for text in ${list([
+      "",
+      `;${stamp};Safari;any`,
+      "0083;;Safari;any",
+      "0083;0;Safari;any",
+      "0083;+9413a80;Safari;any",
+      "0083;169413a80;Safari;any",
+      "zz;69413a80;Safari;any",
+      `0083;${stamp};safari;any`,
+      `0083;${stamp};Safari Technology Preview;any`,
+      `0083;${stamp};Safari`,
+      `0083;${stamp};Safari;any;more`,
+    ])} { precondition(time(text) == nil, text) }`,
+    "precondition(safariQuarantineTime(Data([0xff, 0xfe])) == nil)",
+    "func plist(_ value: Any, _ format: PropertyListSerialization.PropertyListFormat = .binary) -> Data {",
+    "    try! PropertyListSerialization.data(fromPropertyList: value, format: format, options: 0)",
+    "}",
+    ...accepted.map(
+      ([from, to, origin]) =>
+        `precondition(exportOrigin(plist(${list([from!, to!])})) == ${JSON.stringify(origin)}, ${JSON.stringify(to)})`,
+    ),
+    `precondition(originDigest("https://example.com") == "${sha256("https://example.com")}")`,
+    ...rejected.map(
+      (urls) =>
+        `precondition(exportOrigin(plist(${list(urls)} as [String])) == nil, ${JSON.stringify(urls.join(" "))})`,
+    ),
+    `precondition(exportOrigin(plist(${list([blob, page])}, .xml)) == nil)`,
+    `precondition(exportOrigin(plist(["a": "b"])) == nil)`,
+    `precondition(exportOrigin(plist([1, 2])) == nil)`,
+    "precondition(exportOrigin(Data([1, 2, 3])) == nil)",
+  );
+});
 
-mac(
-  "arguments are exact and two reads must agree",
-  async () => {
-    await swift(
-      between("func finderSelectionWindowId(", "/// The one file selected"),
-      between("func steady<", "func extractOriginHost("),
-      "func id(_ raw: String) -> Int? {",
-      '    finderSelectionWindowId(["finder-selection", "--window-id", raw], ["--window-id": raw])',
-      "}",
-      'precondition(id("42") == 42)',
-      'for raw in ["", "0", "-1", "+42", "042", "0x2a", " 42", "4.2", "4294967296", "any"] { precondition(id(raw) == nil, raw) }',
-      'let denied = ["--window-id": "42", "--denied-titles": "payroll"]',
-      'let full = ["finder-selection", "--window-id", "42", "--denied-titles", "payroll"]',
-      "precondition(finderSelectionWindowId(full, denied) == 42)",
-      "// A deny flag without its value, a repeated flag, and a flag this mode does not take.",
-      'precondition(finderSelectionWindowId(["finder-selection", "--window-id", "42", "--denied-titles"], ["--window-id": "42"]) == nil)',
-      'precondition(finderSelectionWindowId(full + ["--denied-titles", ""], denied) == nil)',
-      'precondition(finderSelectionWindowId(["finder-selection", "--window-id", "42", "--path", "/d"], ["--window-id": "42", "--path": "/d"]) == nil)',
-      'precondition(finderSelectionWindowId(["finder-selection"], [:]) == nil)',
+mac("arguments are exact and two reads must agree", async () => {
+  await swift(
+    between("func finderSelectionWindowId(", "/// The one file selected"),
+    between("func steady<", "func extractOriginHost("),
+    "func id(_ raw: String) -> Int? {",
+    '    finderSelectionWindowId(["finder-selection", "--window-id", raw], ["--window-id": raw])',
+    "}",
+    'precondition(id("42") == 42)',
+    'for raw in ["", "0", "-1", "+42", "042", "0x2a", " 42", "4.2", "4294967296", "any"] { precondition(id(raw) == nil, raw) }',
+    'let denied = ["--window-id": "42", "--denied-titles": "payroll"]',
+    'let full = ["finder-selection", "--window-id", "42", "--denied-titles", "payroll"]',
+    "precondition(finderSelectionWindowId(full, denied) == 42)",
+    "// A deny flag without its value, a repeated flag, and a flag this mode does not take.",
+    'precondition(finderSelectionWindowId(["finder-selection", "--window-id", "42", "--denied-titles"], ["--window-id": "42"]) == nil)',
+    'precondition(finderSelectionWindowId(full + ["--denied-titles", ""], denied) == nil)',
+    'precondition(finderSelectionWindowId(["finder-selection", "--window-id", "42", "--path", "/d"], ["--window-id": "42", "--path": "/d"]) == nil)',
+    'precondition(finderSelectionWindowId(["finder-selection"], [:]) == nil)',
 
-      "func reads(_ values: [Int?]) -> Int? { var left = values[...]; return steady { left.removeFirst() } }",
-      "precondition(reads([7, 7]) == 7)",
-      "precondition(reads([7, 8]) == nil)",
-      "precondition(reads([7, nil]) == nil)",
-      "precondition(reads([nil]) == nil)",
-    );
-  },
-  60_000,
-);
+    "func reads(_ values: [Int?]) -> Int? { var left = values[...]; return steady { left.removeFirst() } }",
+    "precondition(reads([7, 7]) == 7)",
+    "precondition(reads([7, 8]) == nil)",
+    "precondition(reads([7, nil]) == nil)",
+    "precondition(reads([nil]) == nil)",
+  );
+});
 
 test("the mode only reads: no input, scan, file content, Apple events, prompt or HOME", () => {
   const mode =

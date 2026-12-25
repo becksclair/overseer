@@ -2,6 +2,7 @@ import { afterEach, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { arrival, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorCatalog,
@@ -319,18 +320,10 @@ export class HeldSendOperator extends FakeOperator {
   }
 }
 
-export async function until(read: () => boolean): Promise<void> {
-  const deadline = Date.now() + 2_000;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(10);
-  }
-}
-
 export class Inbox {
   readonly socket: WebSocket;
   readonly #messages: Array<Record<string, any>> = [];
-  #wake: (() => void) | undefined;
+  readonly #wakes: Array<() => void> = [];
 
   private constructor(url: string, headers?: Record<string, string>) {
     this.socket = headers
@@ -340,8 +333,7 @@ export class Inbox {
       : new WebSocket(url);
     this.socket.addEventListener("message", (event) => {
       this.#messages.push(JSON.parse(String(event.data)) as Record<string, any>);
-      this.#wake?.();
-      this.#wake = undefined;
+      for (const wake of this.#wakes.splice(0)) wake();
     });
   }
 
@@ -354,18 +346,12 @@ export class Inbox {
   }
 
   async type(type: string): Promise<Record<string, any>> {
-    const deadline = Date.now() + 2_000;
-    for (;;) {
-      const index = this.#messages.findIndex((message) => message.type === type);
-      if (index >= 0) return this.#messages.splice(index, 1)[0]!;
-      if (Date.now() >= deadline) throw new Error(`timeout waiting for ${type}`);
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          this.#wake = resolve;
-        }),
-        Bun.sleep(10),
-      ]);
-    }
+    const found = await this.#wait(
+      () => this.#messages.find((message) => message.type === type),
+      type,
+    );
+    this.#messages.splice(this.#messages.indexOf(found), 1);
+    return found;
   }
 
   drain(): Array<Record<string, any>> {
@@ -373,17 +359,14 @@ export class Inbox {
   }
 
   async next(): Promise<Record<string, any>> {
-    const deadline = Date.now() + 2_000;
+    return this.#wait(() => this.#messages.shift(), "a websocket message");
+  }
+
+  async #wait<T>(read: () => T | undefined, what: string): Promise<T> {
     for (;;) {
-      const message = this.#messages.shift();
-      if (message) return message;
-      if (Date.now() >= deadline) throw new Error("timeout waiting for websocket message");
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          this.#wake = resolve;
-        }),
-        Bun.sleep(10),
-      ]);
+      const found = read();
+      if (found) return found;
+      await arrival(new Promise<void>((resolve) => this.#wakes.push(resolve)), what);
     }
   }
 }

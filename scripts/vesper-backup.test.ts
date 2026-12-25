@@ -624,6 +624,5 @@ printf '%s\\n' '-- direct postgres dump' 'CREATE TABLE hindsight(id int);'
         db.close();
       }
     },
-    30_000,
   );
 });

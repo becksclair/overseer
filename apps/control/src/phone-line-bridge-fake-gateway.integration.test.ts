@@ -23,7 +23,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
     let gateway: Awaited<ReturnType<typeof startFakeGateway>>;
     beforeAll(async () => {
       gateway = await startFakeGateway("overseer-control-skyphone-e2e");
-    }, 60_000);
+    });
     afterAll(() => gateway?.stop());
 
     it("bridges live cellular call with overseerd PhoneTrustGate, whisper-steer, one-tap hangup, and zero audio on disk", async () => {
@@ -141,7 +141,6 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
       const sessionAck = await until(
         () => controlMessages.find((m) => m.type === "session" && m.sessionId === sessionId),
         "the session to start",
-        { timeoutMs: 5_000 },
       );
       const connectionEpoch = Number(sessionAck.connectionEpoch);
 
@@ -199,7 +198,7 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
         expect(createCallLog).toEqual([
           { voiceSessionId: sessionId, sessionChannel: "phone_call", recordCalls: false },
         ]);
-        await until(() => callerChunks.length >= 4, "caller audio", { timeoutMs: 10_000 });
+        await until(() => callerChunks.length >= 4, "caller audio");
 
         const activeSnap = (await (await fetch(`${baseUrl}/v1/phone-line/active-call`)).json()) as {
           active: boolean;
@@ -246,6 +245,6 @@ describe.skipIf(!CAN_RUN_FAKE_GATEWAY)(
         await runtime.close();
         ledger.close();
       }
-    }, 30_000);
+    });
   },
 );

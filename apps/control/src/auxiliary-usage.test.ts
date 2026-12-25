@@ -1,5 +1,6 @@
 import { createVisionLane } from "./vision-lane.ts";
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createDecisionsClassifier,
   readMeteredResponse,
@@ -8,6 +9,8 @@ import {
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
 import { notedJudgeFetch } from "./diagnostic-sources.ts";
+
+ownClock();
 
 const leg = { voiceSessionId: "shared", providerSessionId: "leg-one" };
 const first = { voiceSessionId: "shared", logicalCallId: "origin" };

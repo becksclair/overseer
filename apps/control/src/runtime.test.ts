@@ -5,6 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { arrival, until } from "@overseer/test-support";
 import { z } from "zod";
 import type {
   OperatorAction,
@@ -59,7 +60,6 @@ import {
   DeferredAbortOperator,
   DeferredPromptOperator,
   HeldSendOperator,
-  until,
   Inbox,
   FakeOpenAiRealtime,
   taskCommand,
@@ -174,19 +174,12 @@ class StaleOnAbortOperator extends FakeOperator {
   }
 }
 
-async function nextMessage(socket: WebSocket): Promise<Record<string, any>> {
-  return await Promise.race([
-    new Promise<Record<string, any>>((resolve) => {
-      socket.addEventListener(
-        "message",
-        (event) => resolve(JSON.parse(String(event.data)) as Record<string, any>),
-        { once: true },
-      );
-    }),
-    Bun.sleep(2_000).then(() => {
-      throw new Error("websocket timeout");
-    }),
-  ]);
+function nextMessage(socket: WebSocket): Promise<Record<string, any>> {
+  const { promise, resolve } = Promise.withResolvers<Record<string, any>>();
+  socket.addEventListener("message", (event) => resolve(JSON.parse(String(event.data))), {
+    once: true,
+  });
+  return arrival(promise, "a websocket message");
 }
 
 class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {

@@ -6,6 +6,7 @@
  * `OLLAMA_CREDENTIALS`. Test support only; the daemon never imports it.
  */
 import { OllamaCloudChildManager } from "@overseer/brain-operator";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { ollamaRoutineExecutor } from "./ollama-routine-executor.ts";
 import { currentOwner } from "./routine-transcripts.ts";
@@ -44,7 +45,7 @@ if (mode === "reconcile") {
   await runner.reconcile();
 } else {
   runner.drain();
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + GIVE_UP_MS;
   while (["claimed", "starting", "running"].includes(execution().state)) {
     if (Date.now() > deadline) throw new Error("The routine run did not settle");
     await Bun.sleep(5);

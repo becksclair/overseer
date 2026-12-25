@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { createOwnerTracker } from "@overseer/camera-vision";
 import { createHeadPlace } from "./head-place.ts";
+
+ownClock();
 
 const at = (x: number, size = 0.3) => ({
   xMin: x - size / 3,

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   VoiceScenes,
   assistantSceneRequest,
@@ -7,6 +8,8 @@ import {
 } from "./voice-scenes.ts";
 import type { ApparitionLayout } from "@overseer/protocol";
 import { unavailable } from "./test-support.ts";
+
+ownClock();
 
 const id = crypto.randomUUID();
 const receiverId = crypto.randomUUID();

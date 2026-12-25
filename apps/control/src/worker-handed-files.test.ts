@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
@@ -10,7 +10,7 @@ import { installMessenger } from "./messenger-plugin-fixture.ts";
 import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 test("a plugin worker passes on a file it was handed, and only the plugin gets the bytes", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "overseer-handed-files-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "overseer-handed-files-")));
   const photo = Buffer.from(Array.from({ length: 40_000 }, (_, index) => index % 251));
   const path = join(dir, "red lighthouse.jpg");
   writeFileSync(path, photo);
@@ -122,4 +122,4 @@ test("a plugin worker passes on a file it was handed, and only the plugin gets t
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }
-}, 15_000);
+});

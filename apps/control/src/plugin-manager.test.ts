@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { pluginsSnapshotSchema, type PluginsChangedControlMessage } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
@@ -663,15 +664,10 @@ test("service routes unauthenticated GET /v1/plugins/oauth/callback to PluginMan
     expect(okCb.headers.get("referrer-policy")).toBe("no-referrer");
     expect(await okCb.text()).toContain("Connected to Overseer");
 
-    // Wait briefly for PluginManager's post-auth snapshot update.
-    let status: string | undefined;
-    for (let i = 0; i < 40; i++) {
+    await until(async () => {
       const snap = pluginsSnapshotSchema.parse(await manager.snapshot());
-      status = snap.plugins[0]?.mcpServers[0]?.oauthStatus;
-      if (status === "connected") break;
-      await Bun.sleep(25);
-    }
-    expect(status).toBe("connected");
+      return snap.plugins[0]?.mcpServers[0]?.oauthStatus === "connected";
+    }, "the snapshot after signing in");
   } finally {
     service.close();
     manager.close();

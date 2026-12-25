@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { ErrandReview } from "@overseer/provider-openai";
 import type { EventEnvelope, PhoneErrandMandate } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { OutboundErrandOrchestrator } from "./outbound-errand.ts";
 import { paCalendarCreateEventToolName } from "./phone-calendar-tools.ts";
+
+ownClock();
 
 const venueName = "Taberna del Mar";
 const phoneNumber = "+34960000000";

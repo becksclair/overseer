@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { roundTrip } from "@overseer/test-support";
 import {
   callCostUpdatedControlMessageSchema,
   callUsageRollupSchema,
@@ -118,7 +119,7 @@ test("/v1/usage, /v1/sessions/:id/usage, and session-scoped CallCostUpdated WS b
     const sockB = await openSocket(wsUrl, "sess-b");
     try {
       service.broadcastCallCostUpdated("sess-a", "call-a");
-      await Bun.sleep(40);
+      for (const { ws } of [sockA, sockB]) await roundTrip(ws);
       const updatesA = sockA.messages.filter(
         (m) => m.type === "CallCostUpdated",
       ) as CallCostUpdatedControlMessage[];

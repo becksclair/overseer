@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import type { OperatorContract, OperatorEvent } from "@overseer/operator-contract";
 import {
   ANTHROPIC_BASE_URL,
@@ -434,7 +435,7 @@ describe("Anthropic children", () => {
 
   test("closing the manager aborts a streaming child and waits for it", async () => {
     const { fixture, manager } = await setup();
-    fixture.pace(200);
+    fixture.pause();
     const child = await manager.createEphemeral("c", model("low"), PROMPT);
     const controller = new AbortController();
     const events = (await child.events(controller.signal))[Symbol.asyncIterator]();
@@ -447,8 +448,7 @@ describe("Anthropic children", () => {
     let last: OperatorEvent | undefined;
     for (let next = await events.next(); !next.done; next = await events.next()) last = next.value;
     expect(last?.kind).toBe("cancelled");
-    for (const deadline = Date.now() + 2_000; fixture.cancelled === 0 && Date.now() < deadline;)
-      await Bun.sleep(10);
+    await until(() => fixture.cancelled, "the provider to see the cancellation");
     expect(fixture.cancelled).toBe(1);
     expect(fixture.completed).toBe(0);
   });

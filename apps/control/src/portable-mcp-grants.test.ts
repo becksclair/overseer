@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
 import { SCHEMA_VERSION } from "./ledger.ts";
 import { migratePortableMcpGrants, PortableMcpGrants } from "./portable-mcp-grants.ts";
 
@@ -44,7 +45,7 @@ function fixture() {
         env: { HOME: home, OVERSEER_DATABASE: path, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 5000,
+        timeout: GIVE_UP_MS,
       },
     );
     expect(snapshot()).toEqual(before);

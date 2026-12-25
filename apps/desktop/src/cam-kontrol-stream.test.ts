@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { cameraStream } from "./cam-kontrol-stream.ts";
 
 const unixTest = test.skipIf(process.platform === "win32");
@@ -22,9 +23,14 @@ function record(seq: number, fields = {}, body = jpeg) {
 }
 
 async function fixture(
-  run: (source: ReturnType<typeof cameraStream>, peer: Promise<Socket>) => Promise<void>,
+  run: (
+    source: ReturnType<typeof cameraStream>,
+    peer: Promise<Socket>,
+    timers: ReturnType<typeof stoppedClock>,
+  ) => Promise<void>,
   session?: string,
 ) {
+  using timers = stoppedClock();
   const dir = mkdtempSync("/tmp/ov-stream-");
   const path = join(dir, "camera.sock");
   const connected = Promise.withResolvers<Socket>();
@@ -42,7 +48,7 @@ async function fixture(
   await once(server, "listening");
   const source = cameraStream(session, path);
   try {
-    await run(source, connected.promise);
+    await run(source, connected.promise, timers);
     expect(peers).toHaveLength(1);
     expect(request).toBe('{"op":"stream"}\n');
   } finally {
@@ -159,23 +165,23 @@ unixTest("reject bad headers and JPEG data before publication", async () => {
 });
 
 unixTest("time spent completing a partial JPEG counts toward freshness", async () => {
-  await fixture(async (source, peer) => {
+  await fixture(async (source, peer, timers) => {
     const first = source.read();
     const socket = await peer;
     const packet = record(1, { age_ms: 745 });
     socket.write(packet.subarray(0, -1));
-    await delay(40);
+    await timers.pass(40);
     socket.write(packet.subarray(-1));
-    await delay(15);
+    await timers.pass(15);
     socket.write(record(2, { age_ms: 751 }));
-    await delay(15);
+    await timers.pass(15);
     socket.write(record(3));
     expect(await first).toMatchObject({ moveId: 3 });
   });
 });
 
 unixTest("release an abandoned stream even when the camera keeps sending frames", async () => {
-  await fixture(async (source, peer) => {
+  await fixture(async (source, peer, timers) => {
     const first = source.read();
     const socket = await peer;
     socket.write(record(1));
@@ -184,7 +190,9 @@ unixTest("release an abandoned stream even when the camera keeps sending frames"
     const producer = setInterval(() => socket.write(record(++seq)), 45);
     try {
       // Not events.once, which rejects when a frame written during the hang-up fails first.
-      await new Promise((resolve) => socket.once("close", resolve));
+      const closed = new Promise((resolve) => socket.once("close", resolve));
+      await timers.pass(1_500);
+      await closed;
       expect(await source.read()).toBe("ended");
     } finally {
       clearInterval(producer);

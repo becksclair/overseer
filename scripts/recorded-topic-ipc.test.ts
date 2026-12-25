@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { until } from "../packages/test-support/src/index.ts";
 import { IdleOperatorManager, openSocket } from "../apps/control/src/live-context-test-support.ts";
 import { OpenAiLiveGateway } from "../packages/provider-openai/src/index.ts";
 import { Ledger } from "../apps/control/src/ledger.ts";
@@ -125,12 +126,10 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     await call("DELETE");
     expect(ledger.contextPointers.getByProviderSessionId("parent")?.forkable).toBe(false);
     finalized.resolve();
-    for (
-      let i = 0;
-      i < 50 && !ledger.contextPointers.getByProviderSessionId("parent")?.forkable;
-      i++
-    )
-      await Bun.sleep(5);
+    await until(
+      () => ledger.contextPointers.getByProviderSessionId("parent")?.forkable,
+      "the recorded call to be ready to fork",
+    );
     const parent = ledger.contextPointers.getByProviderSessionId("parent")!;
     expect(parent.forkable).toBe(true);
     socket.close();
@@ -240,15 +239,13 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     expect(sent.join("")).not.toContain("SUMMARY_hidden");
     say("child_4", "Keep the papaya migration together with next Tuesday's release.");
     await call("DELETE", { reason: "media-recovery" });
-    for (
-      let i = 0;
-      i < 50 &&
-      !ledger.database
-        .query("SELECT 1 FROM live_fork_checkpoints WHERE provider_id='child_4'")
-        .get();
-      i++
-    )
-      await Bun.sleep(5);
+    await until(
+      () =>
+        ledger.database
+          .query("SELECT 1 FROM live_fork_checkpoints WHERE provider_id='child_4'")
+          .get(),
+      "the checkpoint of the interrupted call",
+    );
     await call("POST");
     expect(offers[4]).toEndWith("/child_4/fork");
     say("child_5", "The papaya migration is scheduled for next Tuesday.");
@@ -285,9 +282,10 @@ test("only finalized recorded owner calls fork, with a child pointer back to the
     task("replacement-only", true);
     await call("DELETE");
     delayed.resolve();
-    for (let i = 0; i < 50 && !ledger.contextPointers.getByProviderSessionId("child_6"); i++)
-      await Bun.sleep(5);
-    const prior = ledger.contextPointers.getByProviderSessionId("child_6")!;
+    const prior = await until(
+      () => ledger.contextPointers.getByProviderSessionId("child_6"),
+      "the topic",
+    );
     expect(prior.summary).not.toContain("replacement-only");
     expect(Date.parse(prior.completedAt!)).toBeLessThanOrEqual(cutoff);
 

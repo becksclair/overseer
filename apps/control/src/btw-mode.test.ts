@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import {
@@ -169,7 +170,7 @@ describe("BtwCoordinator", () => {
       fixture.stop();
     });
 
-    fixture.pace(8);
+    fixture.pause({ count: 1 });
     const main = await manager.create(sessionId, 1, MODEL);
     const mainEvents = await main.events();
     const longPrompt = "M".repeat(180);
@@ -203,6 +204,7 @@ describe("BtwCoordinator", () => {
     expect(side.ok).toBe(true);
     if (side.ok) expect(side.answer).toBe("Echo: quick side?");
 
+    fixture.resume();
     const foreground = await mainSeen;
     expect(foreground).toEqual({ answer: `Echo: ${longPrompt}`, terminal: "completed" });
     expect(fixture.cancelled).toBe(0);
@@ -251,8 +253,7 @@ describe("BtwCoordinator", () => {
     expect(coordinator.isActive(sessionId)).toBe(false);
     expect(discarded).toHaveLength(1);
     expect(discarded[0]).toMatch(/^ephemeral:btw-btw-cancel-\d+$/u);
-    const deadline = Date.now() + 2_000;
-    while (fixture.cancelled === 0 && Date.now() < deadline) await Bun.sleep(10);
+    await until(() => fixture.cancelled, "the provider to see the cancellation");
     expect(fixture.cancelled).toBe(1);
   });
 

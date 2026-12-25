@@ -75,7 +75,7 @@ import {
 } from "./obsidian-business.ts";
 import { RecordingOperator, ControlSocket, toolNames } from "./phone-runtime-fixture.ts";
 import { FakeRealtime } from "./outbound-errand-fixture.ts";
-import { until } from "@overseer/test-support";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 
 const OWNER_NUMBER = DEFAULT_OWNER_PHONE_NUMBER;
 const PUBLIC_CALLER_NUMBER = "+34600111222";
@@ -307,10 +307,11 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
         );
       };
     }
+    const decided = Promise.withResolvers<void>();
     if (scenario === "late read") {
       const lookup = store.lookupBusinessByNameOrPhone.bind(store);
       store.lookupBusinessByNameOrPhone = async (q) => {
-        await Bun.sleep(45);
+        await decided.promise;
         return lookup(q);
       };
     }
@@ -320,7 +321,7 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       deliverOwnerChat: async () => makeChatDelivery({ sessionId: "owner" }),
-      researchTotalTimeoutMs: scenario === "late read" ? 5 : 1000,
+      researchTotalTimeoutMs: scenario === "late read" ? 5 : GIVE_UP_MS,
       preCallResearch: () => ({ obsidianStore: store }),
     });
     const result = await orch.executeOutboundErrand("owner", {
@@ -329,6 +330,7 @@ test.each(["shared alias", "inconsistent name", "late read", "directory drift", 
       venueName: scenario === "shared alias" ? "Garden Cafe" : "Garden Cafe South",
       ...(scenario === "inconsistent name" ? { phoneNumber: KEBAB_NUMBER } : {}),
     });
+    decided.resolve();
     expect(result.status).not.toBe("dialing");
     expect(control.placeCalls).toEqual([]);
   },
@@ -1533,14 +1535,14 @@ describe("missing-info escalation before and during calls", () => {
       phoneLineControl: control,
       researchSources: {},
       asyncScrubber: passphraseScrubber,
-      urgentEscalationChatWaitMs: 2_000,
+      // Only the reply can end the wait.
+      urgentEscalationChatWaitMs: 2 ** 31 - 1,
       deliverOwnerChat: async (input) => {
         chats.push(input);
         return makeChatDelivery({ sessionId: "owner-chat-urgent" });
       },
     });
 
-    const startedAt = Date.now();
     activateErrandForEscalation(orchestrator, "phone-active", {
       originatingSessionId: "owner-chat-urgent",
     });
@@ -1567,7 +1569,6 @@ describe("missing-info escalation before and during calls", () => {
     }
     const delivery = await escalationPromise;
 
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(delivery).toMatchObject({
       delivered: true,
       status: "delivered",
@@ -3762,14 +3763,14 @@ describe("Wave 4A security and correctness regressions", () => {
       getPhoneLineSettings: () => makeSettings(),
       phoneLineControl: control,
       researchSources: {},
-      urgentEscalationChatWaitMs: 10_000,
+      // Only the close can end the wait.
+      urgentEscalationChatWaitMs: 2 ** 31 - 1,
       deliverOwnerChat: async (input) => {
         chats.push(input);
         return makeChatDelivery({ sessionId: "owner-chat-wait" });
       },
     });
 
-    const startedAt = Date.now();
     activateErrandForEscalation(orchestrator, "phone-active", {
       originatingSessionId: "owner-chat-wait",
     });
@@ -3785,7 +3786,6 @@ describe("Wave 4A security and correctness regressions", () => {
     orchestrator.close();
     const delivery = await escalationPromise;
 
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(delivery).toMatchObject({
       delivered: true,
       status: "delivered",
@@ -3923,17 +3923,15 @@ describe("Wave 4A security and correctness regressions", () => {
     liveSocket.close();
     let noLive: OwnerChatDeliveryResult | undefined;
     let pollAttempt = 0;
-    const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline) {
+    await until(async () => {
       pollAttempt += 1;
       noLive = await fixture.runtime.deliverOwnerChatMessage({
         sessionId: "owner-origin-offline",
         text: "callback trigger message",
         turnId: `owner-msg-offline-${pollAttempt}`,
       });
-      if (noLive.liveClients === 0) break;
-      await Bun.sleep(5);
-    }
+      return noLive.liveClients === 0;
+    }, "the closed socket to be noticed");
     expect(noLive).toMatchObject({
       delivered: false,
       persisted: true,
@@ -4338,8 +4336,10 @@ describe("Wave 4A security and correctness regressions", () => {
       referencesTheUsual: true,
       emailReceiptKeywords: ["Uber Eats", "Glovo", "Just Eat"],
     };
-    expect(await daemonSources.email!(stopwordQuery, AbortSignal.timeout(2_000))).toEqual([]);
-    expect(await daemonSources.whatsapp!(stopwordQuery, AbortSignal.timeout(2_000))).toEqual([]);
+    expect(await daemonSources.email!(stopwordQuery, AbortSignal.timeout(GIVE_UP_MS))).toEqual([]);
+    expect(await daemonSources.whatsapp!(stopwordQuery, AbortSignal.timeout(GIVE_UP_MS))).toEqual(
+      [],
+    );
 
     // 2. When trusted Hindsight resolves a concrete venueName first, email re-tokenizes with it:
     // matching venue receipt is accepted while unrelated attacker receipt is still rejected.

@@ -1,6 +1,7 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, type Mock, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { learnFromPreviousToolName } from "./learning/brain-learning-tools.ts";
@@ -18,6 +19,13 @@ import type { RoutineClaim } from "./routine-runs.ts";
 import { routineThreadId } from "./routine-transcripts.ts";
 
 afterEach(cleanup);
+
+// No review here is about its time limit, so none of them comes any closer to it.
+let stopwatch: Mock<typeof performance.now>;
+beforeEach(() => {
+  stopwatch = spyOn(performance, "now").mockReturnValue(performance.now());
+});
+afterEach(() => stopwatch.mockRestore());
 
 const owner = { host: "fixture", instance: "instance", pid: 1, started: "fixture" };
 function fixture() {
@@ -358,9 +366,7 @@ test.each(["cancel", "owner", "deadline", "changed source"])(
           "skills",
           "check-current-model-and-session-voice",
         );
-        const end = Date.now() + 1500;
-        while (!existsSync(path) && Date.now() < end) await Bun.sleep(5);
-        expect(existsSync(path)).toBe(true);
+        await until(() => existsSync(path), "the skill to be prepared");
         expect(brainRunReceipt(run.records()).open).toBe(true);
         if (change === "cancel") h.controller.abort();
         if (change === "owner") h.ledger.database.exec("UPDATE routine_executions SET owner=NULL");

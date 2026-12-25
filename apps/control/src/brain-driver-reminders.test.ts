@@ -1,12 +1,18 @@
 /** Reminder cards that end in a delivery, which has to wait for the daemon's own clock. */
 import { describe, expect, test } from "bun:test";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { command, task } from "./brain-driver-fixture.ts";
-import { daemonParts, outcomes, until, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { daemonParts, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 
 useBrainDaemon();
 
+/** How often the daemon looks for the owner's answer to a card. */
+const DECISION_POLL_MS = 100;
+
 describe("brain driver", () => {
   test("a desktop Brain task creates one reminder only after the owner allows its card, and it fires once", async () => {
+    using timers = stoppedClock();
     const authorization = "Bearer synthetic-create-fixture";
     const { fixture, openLedger, start } = await daemonParts(
       (request) => request.headers.get("authorization") === authorization,
@@ -54,7 +60,6 @@ describe("brain driver", () => {
       const cards = () =>
         owner.messages.filter((m) => m.type === "reminder.create").map((m) => m.create);
       const before = fixture.requests.length;
-      // Due a few seconds out, so the daemon's own clock delivers it during the test.
       const dueAt = new Date(Math.ceil((Date.now() + 3_000) / 1000) * 1000).toISOString();
       const effect = task(
         sessionId,
@@ -83,6 +88,7 @@ describe("brain driver", () => {
           payload: { approvalId: card.approvalId, decision: "approve" },
         }),
       );
+      await timers.pass(DECISION_POLL_MS, owner.socket);
       await until(() => outcomes(ledger, sessionId).length === 1);
       expect(store.scheduled()).toMatchObject([
         { title: "Synthetic call back", kind: "once", dueAt, timezone: "UTC" },
@@ -96,8 +102,10 @@ describe("brain driver", () => {
       });
 
       // The re-armed clock delivers it once at its instant, and only once.
-      await until(() => items().length === 1, 10_000);
-      await Bun.sleep(1_500);
+      expect(items()).toEqual([]);
+      await timers.pass(Date.parse(dueAt) - Date.now());
+      await until(() => items().length === 1);
+      await timers.pass(1_500);
       expect(items()).toHaveLength(1);
       expect(store.scheduled()).toEqual([]);
       expect(t3.created).toEqual([]);
@@ -107,9 +115,10 @@ describe("brain driver", () => {
       await runtime.close();
       ledger.close();
     }
-  }, 20_000);
+  });
 
   test("a desktop Brain task moves a one-off reminder only after the owner allows its card, re-arming the clock", async () => {
+    using timers = stoppedClock();
     const authorization = "Bearer synthetic-move-fixture";
     const { fixture, openLedger, start } = await daemonParts(
       (request) => request.headers.get("authorization") === authorization,
@@ -196,6 +205,7 @@ describe("brain driver", () => {
             payload: { approvalId: card.approvalId, decision: "approve" },
           }),
         );
+        await timers.pass(DECISION_POLL_MS, owner.socket);
         await until(() => outcomes(ledger, sessionId).length === settled);
         const moved = { kind: "approval", approvalId: card.approvalId, outcome: "moved" };
         expect(fixture.requests.at(-1)!.toolOutputs.at(-1)).toContain(JSON.stringify(moved));
@@ -213,12 +223,14 @@ describe("brain driver", () => {
       );
 
       // The re-armed clock delivers the earlier move at its new instant, not a minute later.
-      await until(() => fired().length === 1, 8_000);
+      expect(fired()).toEqual([]);
+      await timers.pass(Date.parse(advancedTo) - Date.now());
+      await until(() => fired().length === 1);
       // Without a re-arm the clock would first wake at the postponed reminder's old instant.
       expect(Date.now()).toBeLessThan(Date.parse(postponedFrom));
       expect(fired()).toEqual(["Synthetic advanced"]);
       // The postponed one stays silent through its old instant.
-      await until(() => Date.now() > Date.parse(postponedFrom) + 1_500, 10_000);
+      await timers.pass(Date.parse(postponedFrom) + 1_500 - Date.now());
       expect(fired()).toEqual(["Synthetic advanced"]);
       expect(store.scheduled()).toMatchObject([{ id: postponed.id, dueAt: postponedTo }]);
       expect(t3.created).toEqual([]);
@@ -228,5 +240,5 @@ describe("brain driver", () => {
       await runtime.close();
       ledger.close();
     }
-  }, 30_000);
+  });
 });

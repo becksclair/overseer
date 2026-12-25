@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { eventEnvelopeSchema, type EventEnvelope } from "@overseer/protocol";
 import { createCaptionPresenter, createChatProjection, createHeldTasks } from "./chat-events";
+
+ownClock();
 
 function event(type: EventEnvelope["type"], payload: unknown, id = type as string): EventEnvelope {
   return eventEnvelopeSchema.parse({

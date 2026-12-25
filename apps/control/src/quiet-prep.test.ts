@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
+import { arrival } from "@overseer/test-support";
 import type { OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -409,16 +410,14 @@ describe("adaptive quietPrep selection", () => {
         asked.resolve();
         return new Promise<never>(() => {});
       },
-      { timeoutMs: 10_000 },
+      { timeoutMs: 2 ** 31 - 1 },
     );
     const abort = new AbortController();
     const run = prep.run(abort.signal);
     await asked.promise;
     expect(prep.picks).toHaveLength(1);
-    const aborted = Date.now();
     abort.abort();
     expect(await run).toEqual({ completed: false });
-    expect(Date.now() - aborted).toBeLessThan(1_000);
     expect(prep.created).toEqual([]);
   });
 
@@ -441,7 +440,7 @@ describe("adaptive quietPrep selection", () => {
       expect(entered).toHaveLength(1);
       abort.abort();
       expect(entered[0]?.aborted).toBeTrue();
-      expect(await Promise.race([run, Bun.sleep(500).then(() => "still waiting")])).toEqual({
+      expect(await arrival(run, "the end of the lane")).toEqual({
         completed: false,
       });
     } finally {
@@ -473,7 +472,7 @@ describe("adaptive quietPrep selection", () => {
     try {
       expect(entered).toBe(1);
       abort.abort();
-      expect(await Promise.race([run, Bun.sleep(500).then(() => "still waiting")])).toEqual({
+      expect(await arrival(run, "the end of the lane")).toEqual({
         completed: false,
       });
     } finally {

@@ -17,6 +17,7 @@ import {
   runDesktopTvLab,
   tvLabClient,
 } from "./voice-apparition.ts";
+import { GIVE_UP_MS } from "../packages/test-support/src/index.ts";
 import { parseVoiceSelftestOptions } from "./voice-selftest.ts";
 
 const id = "b51afa77-0c1e-4e8d-90b6-06f39ca904e4";
@@ -340,7 +341,7 @@ function desktopTvFixture(
         state: selected,
         sceneStartedAt,
         steps,
-        timeoutMs: 1_000,
+        timeoutMs: GIVE_UP_MS,
         recoveryQuietMs: 0,
         async speak(current, text) {
           beat = current;

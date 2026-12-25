@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import {
   sessionPlanConflictResultSchema,
   sessionPlanControlMessageSchema,
@@ -507,11 +508,7 @@ describe("session plan HTTP and WebSocket wiring", () => {
         owner: "desktop",
       }),
     );
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      if (sessionReady) break;
-      await Bun.sleep(10);
-    }
-    expect(sessionReady).toBe(true);
+    await until(() => sessionReady, "the session");
 
     try {
       const empty = await fetch(`${baseUrl}/v1/sessions/session-1/plan`, { headers });
@@ -574,10 +571,7 @@ describe("session plan HTTP and WebSocket wiring", () => {
         current: { revision: 2 },
       });
 
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if (plans.length >= 2) break;
-        await Bun.sleep(10);
-      }
+      await until(() => plans.length >= 2, "the second plan");
       expect(plans.map((plan) => plan.revision)).toEqual([1, 2]);
 
       const missingItem = await fetch(`${baseUrl}/v1/sessions/session-1/plan/items/missing-id`, {

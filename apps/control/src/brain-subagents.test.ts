@@ -5,6 +5,7 @@ import type { OperatorDispatchContext, OperatorModelSelection } from "@overseer/
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
@@ -536,18 +537,14 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
   );
 
   try {
-    const deadline = performance.now() + 2_000;
-    let epoch: number | undefined;
-    while (performance.now() < deadline && epoch === undefined) {
-      const found = frames.find((f) => f.type === "session");
-      if (found?.connectionEpoch !== undefined) epoch = found.connectionEpoch;
-      else await Bun.sleep(5);
-    }
-    expect(epoch).toBeDefined();
+    const epoch = await until(
+      () => frames.find((frame) => frame.type === "session")?.connectionEpoch,
+      "the session",
+    );
     const generation = ledger.operatorGeneration(sessionId)!;
     activeScope = {
       sessionId,
-      connectionEpoch: epoch!,
+      connectionEpoch: epoch,
       ownerId: "desktop-test",
       taskId: "task-voice-1",
       dispatchId: "dispatch-voice-1",
@@ -782,7 +779,7 @@ test("idle, completed and interrupted subagents survive a daemon restart and res
     firstLedger.close();
     rmSync(dir, { recursive: true, force: true });
   }
-}, 20_000);
+});
 
 test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/effort overrides and restores defaults on turn end", async () => {
   const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-skill-override-"));
@@ -916,7 +913,7 @@ test("plugin subagent applies single-skill and mid-turn load_plugin_skill model/
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }
-}, 25_000);
+});
 
 test("skill override respects model thinkingLevelMap when effort: off is unsupported on target model", async () => {
   const provider = reviewProvider([
@@ -985,7 +982,7 @@ test("skill override respects model thinkingLevelMap when effort: off is unsuppo
     await manager.close();
     await provider.stop();
   }
-}, 20_000);
+});
 
 test("skill override restores defaults after failed turn and evaluates compaction against the overridden model window", async () => {
   let turnIndex = 0;
@@ -1088,7 +1085,7 @@ test("skill override restores defaults after failed turn and evaluates compactio
     await manager.close();
     await provider.stop();
   }
-}, 25_000);
+});
 
 test("spawn_agent skills[] preloads matching multi-skill plugin skills on turn 0 and rejects invalid hints", async () => {
   const root = mkdtempSync(join(tmpdir(), "overseer-subagents-skills-"));
@@ -1239,4 +1236,4 @@ test("spawn_agent skills[] preloads matching multi-skill plugin skills on turn 0
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
-}, 20_000);
+});

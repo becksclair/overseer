@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@overseer/protocol";
 import { AndroidThreadConnection } from "./thread-connection.ts";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
+
+ownClock();
 
 function owner(
   sessionId: string,

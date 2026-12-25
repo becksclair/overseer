@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
+import { arrival, until } from "@overseer/test-support";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
 import { Ledger } from "./ledger.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
@@ -53,12 +54,10 @@ class SocketInbox {
     for (;;) {
       const message =
         this.#messages.shift() ??
-        (await Promise.race([
+        (await arrival(
           new Promise<Message>((resolve) => this.#waiters.push(resolve)),
-          Bun.sleep(2_000).then(() => {
-            throw new Error(`websocket timeout waiting for ${type ?? "next message"}`);
-          }),
-        ]));
+          type ?? "the next message",
+        ));
       if (!type || message.type === type) return message;
     }
   }
@@ -1115,8 +1114,7 @@ describe("control service", () => {
 
       mac.socket.send(JSON.stringify({ type: "device.time_zone", timeZone: "Not/AZone" }));
       mac.socket.send(JSON.stringify({ type: "device.time_zone", timeZone: "Asia/Tokyo" }));
-      for (let tries = 0; tries < 100 && !clock("mac-chat").includes("Asia/Tokyo"); tries += 1)
-        await Bun.sleep(5);
+      await until(() => clock("mac-chat").includes("Asia/Tokyo"), "the new time zone");
       expect(clock("mac-chat")).toContain("Time zone: Asia/Tokyo (UTC+09:00).");
       phone.socket.close();
       mac.socket.close();

@@ -6,7 +6,7 @@ import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer
 import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
-import { onOwnClock } from "@overseer/test-support/clock";
+import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { Ledger } from "./ledger.ts";
 import { OPERATOR_MODEL } from "./runtime-fixture.ts";
@@ -299,6 +299,7 @@ describe("GPT-Live owner context integration", () => {
   });
 
   test("OpenAiLiveGateway preserves bidirectional ordinary dialogue capture for owner_memory background while still tainting untrusted briefings", async () => {
+    using timers = stoppedClock();
     const settled: Array<{
       providerSessionId: string;
       userStartMs: number;
@@ -381,7 +382,7 @@ describe("GPT-Live owner context integration", () => {
       end_ms: 190,
       delta: "From Lisbon?",
     });
-    await Bun.sleep(60);
+    await timers.pass(60);
 
     // Next user turn sets the boundary for exchange 1 so it settles before any untrusted briefing arrives.
     push({
@@ -390,7 +391,7 @@ describe("GPT-Live owner context integration", () => {
       end_ms: 340,
       delta: "What else?",
     });
-    await Bun.sleep(30);
+    await timers.pass(30);
 
     // Untrusted briefing now taints subsequent assistant turns.
     gw.addBackground({
@@ -404,7 +405,7 @@ describe("GPT-Live owner context integration", () => {
       end_ms: 390,
       delta: "Not much.",
     });
-    await Bun.sleep(60);
+    await timers.pass(60);
     gw.closeCall("cap-1");
 
     expect(settled).toEqual([
@@ -428,6 +429,7 @@ describe("GPT-Live owner context integration", () => {
   });
 
   test("triggers immediate spoken-only onMemoryRecall even when macOS desktopMode provisionalVisual is active", async () => {
+    using timers = stoppedClock();
     const recalled: string[] = [];
     let push!: (frame: Record<string, unknown>) => void;
     const gw = new OpenAiLiveGateway({
@@ -468,7 +470,7 @@ describe("GPT-Live owner context integration", () => {
     });
     // Must fire immediately after userTurnGapMs (15ms), well before missedDelegationMs (250ms),
     // and without depending on judgeBackground (which returns false here).
-    await Bun.sleep(50);
+    await timers.pass(50);
     gw.closeCall("mac-1");
 
     expect(recalled).toHaveLength(1);

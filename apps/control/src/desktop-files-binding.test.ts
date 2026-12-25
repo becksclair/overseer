@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { GIVE_UP_MS, until } from "@overseer/test-support";
 import {
   chmodSync,
   existsSync,
@@ -1124,7 +1125,7 @@ test.skipIf(process.platform !== "darwin")(
       [move, { source, folder: entry(root, "Archive") }],
     );
     await Promise.race([started.promise, work]);
-    await Bun.sleep(2);
+    await until(() => p.events.length > 0, "the window lookup");
     expect(p.events).toEqual([windows]);
     p.access.speech(owner, "start");
     gate.resolve();
@@ -1211,7 +1212,7 @@ test.skipIf(process.platform !== "darwin").each(["destination-first", "source-fi
       model: FIREWORKS_BRAIN_MODEL,
       options: [{ id: "reasoningEffort", value: "high" }],
     });
-    const stream = await operator.events(AbortSignal.timeout(6000));
+    const stream = await operator.events(AbortSignal.timeout(GIVE_UP_MS));
     const result = await operator.dispatch(
       { kind: "prompt", commandId: "place", text: "Put Brief 350.txt in Ready." },
       { tools: p.binding },
@@ -1296,7 +1297,7 @@ test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
       model: FIREWORKS_BRAIN_MODEL,
       options: [{ id: "reasoningEffort", value: "high" }],
     });
-    const stream = await operator.events(AbortSignal.timeout(6000));
+    const stream = await operator.events(AbortSignal.timeout(GIVE_UP_MS));
     const result = await operator.dispatch(
       { kind: "prompt", commandId: "replace", text: "Use Ready instead for sample.txt." },
       { tools: p.binding },

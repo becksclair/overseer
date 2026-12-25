@@ -104,6 +104,9 @@
         "@overseer/protocol": "workspace:*",
         "zod": "4.6.7",
       },
+      "devDependencies": {
+        "@overseer/test-support": "workspace:*",
+      },
     },
     "packages/operator-contract": {
       "name": "@overseer/operator-contract",
@@ -161,6 +164,9 @@
       "dependencies": {
         "@overseer/operator-contract": "workspace:*",
         "@overseer/protocol": "workspace:*",
+      },
+      "devDependencies": {
+        "@overseer/test-support": "workspace:*",
       },
     },
     "packages/test-support": {

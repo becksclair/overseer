@@ -2,8 +2,9 @@ import { textPdf } from "./pdf-fixture.ts";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { expect, test } from "bun:test";
+import { onOwnClock } from "@overseer/test-support/clock";
+import { growth } from "@overseer/test-support";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
-import { fastestOf } from "./fastest-of.ts";
 import {
   PUBLIC_WEB_DEFAULT_MAX_LOOKUPS_PER_CALL,
   PUBLIC_WEB_MAX_EXTRACTED_TEXT_BYTES,
@@ -676,17 +677,20 @@ test("public_web_fetch enforces timeoutMs and aborts in-flight requests", async 
       });
     }) as unknown as typeof fetch,
   });
-  const startedAt = Date.now();
-  const result = await binding.invoke(
-    "public_web_fetch",
-    { url: "https://example.com/slow" },
-    call,
-  );
+  const { result, took } = await onOwnClock(async () => {
+    const startedAt = performance.now();
+    const answer = await binding.invoke(
+      "public_web_fetch",
+      { url: "https://example.com/slow" },
+      call,
+    );
+    return { result: answer, took: performance.now() - startedAt };
+  });
   expect(result).toMatchObject({
     kind: "denied",
     reason: expect.stringContaining("failed or timed out"),
   });
-  expect(Date.now() - startedAt).toBeLessThan(2_000);
+  expect(took).toBeWithin(25, 30);
 });
 
 test("public_web_fetch enforces the 256 KB raw response ceiling via streaming truncation", async () => {
@@ -1119,9 +1123,13 @@ test("extractPlainTextFromHtml handles unclosed 256 KB comments and scripts quic
   const scriptPayload = asciiHtmlPayloadOfBytes("<script>", `stealSecrets("${marker}"); `);
   for (const payload of [commentPayload, scriptPayload]) {
     expect(new TextEncoder().encode(payload).byteLength).toBe(PUBLIC_WEB_MAX_RESPONSE_BYTES);
-    const extract = () => extractPlainTextFromHtml(payload);
-    const extracted = extract();
-    expect(await fastestOf(extract)).toBeLessThan(250);
+    const extracted = extractPlainTextFromHtml(payload);
+    expect(
+      await growth(
+        (size) => extractPlainTextFromHtml(payload.slice(0, size)),
+        PUBLIC_WEB_MAX_RESPONSE_BYTES / 4,
+      ),
+    ).toBeLessThan(8);
     expect(extracted.text).not.toContain(marker);
     expect(extracted.text).not.toContain("hidden");
     expect(extracted.text).not.toContain("stealSecrets");
