@@ -3325,12 +3325,14 @@ class BrainOperator implements OperatorContract {
    */
   cut() {
     this.#isCut = true;
-    this.#deps.pointerIndex?.reset();
     this.#backgroundCompactionAbort?.abort();
     if (this.#piRun) this.#agent.abort();
-    if (this.#running) return;
-    this.#settleCut();
-    if (this.#storageLost) this.#retryRecovery();
+    if (!this.#running) {
+      this.#settleCut();
+      if (this.#storageLost) this.#retryRecovery();
+    }
+    // Last, because it belongs to the daemon and can fail.
+    this.#deps.pointerIndex?.reset();
   }
 
   /** Goes on from the cut records. A helper may have told a waiting prompt what was taken back. */

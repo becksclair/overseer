@@ -1128,6 +1128,36 @@ describe("a withdrawal", () => {
   });
 });
 
+test("a thread that cannot be told does not keep the others from hearing of it", async () => {
+  await reopen({
+    foregroundPointerIndex: (thread) => ({
+      ...brainPointerIndex(ledger, thread, () => true),
+      reset() {
+        throw new Error("disk full");
+      },
+    }),
+  });
+  cleanups.push(
+    onLegReadsWithdrawn(ledger.database, () => {
+      throw new Error("not listening");
+    }),
+  );
+  startSession(ledger, "other");
+  const readers = [operator, await brain.create("other", 1, MODEL, "full-access")];
+  const shared = share();
+  for (operator of readers) {
+    await peek(shared);
+    expect(lastRequest().unspoken).toContain(SECRET);
+  }
+
+  expect(() => reset(ledger, "source")).toThrow("could not be told");
+  expect(kept() + kept("other")).not.toContain(SECRET);
+  for (operator of readers) {
+    await ask("And now?");
+    expect(lastRequest().unspoken).not.toContain(SECRET);
+  }
+});
+
 test("a thread that read nothing of others is sent as it always was", async () => {
   fixture.sign();
   for (const text of ["One", "Two", "Three"]) await ask(text);

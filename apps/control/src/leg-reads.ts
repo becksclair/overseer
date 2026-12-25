@@ -72,8 +72,16 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
   }
   const withdrawn = untold.get(database);
   untold.delete(database);
+  const errors: unknown[] = [];
   for (const read of withdrawn?.values() ?? [])
-    for (const listener of listeners.get(database) ?? []) listener(read);
+    for (const listener of listeners.get(database) ?? [])
+      try {
+        listener(read);
+      } catch (error) {
+        // The others still use what was taken back, so they have to hear of it first.
+        errors.push(error);
+      }
+  if (errors.length > 0) throw new AggregateError(errors, "A running thread could not be told");
   return result;
 }
 

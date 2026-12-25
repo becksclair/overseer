@@ -585,11 +585,11 @@ export class BrainSubagentCoordinator {
   #forgetWithdrawn({ sessionId, threadId, helper }: WithdrawnRead) {
     if (this.#closed) return;
     if (helper === undefined) {
-      this.forgetTold(threadId);
       // An instruction from this thread that is still on its way may repeat it.
       for (const live of this.#live.values())
         if (brainThreadId(live.voiceSessionId, live.threadGeneration) === threadId)
           live.isDeliverable = false;
+      this.forgetTold(threadId);
       return;
     }
     const live = this.#live.get(helper);
