@@ -9467,8 +9467,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const brief = delta && !delta.truncated ? delta.text : index.text;
       if (brief) {
         if (index.hasUntrusted) connection.privateStartup = true;
+        const named = [...index.snapshot.entries.keys()];
         options.openAiRealtime.addBackground({
-          isCurrent: () => !closing && pointerConnection(call) === connection,
+          isCurrent() {
+            if (closing || pointerConnection(call) !== connection) return false;
+            if (ledger.contextPointers.areVisible(call.voiceSessionId, named)) return true;
+            // It waited while a leg was cleared. What she may see now is told from the start.
+            if (connection.pointerSnapshot) {
+              delete connection.pointerSnapshot;
+              queueMicrotask(() => sendPointerIndex(call, true));
+            }
+            return false;
+          },
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
           brief,
@@ -9840,8 +9850,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       if (connection.deliveredPeeks?.has(key)) return;
       if (!peek.preserveCapture) connection.privateStartup = true;
+      const found = peek.hits.map(({ pointer }) => pointer.pointerId);
       options.openAiRealtime.addBackground({
-        isCurrent: () => !closing && pointerConnection(call) === connection,
+        isCurrent() {
+          if (closing || pointerConnection(call) !== connection) return false;
+          if (ledger.contextPointers.areVisible(call.voiceSessionId, found)) return true;
+          connection.deliveredPeeks?.delete(key);
+          return false;
+        },
         voiceSessionId: call.voiceSessionId,
         providerSessionId: call.providerSessionId,
         brief: peek.thinkingAppendText,

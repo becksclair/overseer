@@ -1752,10 +1752,8 @@ export function createContextPointerToolBinding(
           salienceConfig: options.salienceConfig,
         });
 
-        let hasUntrusted = false;
-        const formattedMatches: Array<Record<string, unknown>> = [];
+        const checked: { match: (typeof matches)[number]; trust: ContextPointerTrust }[] = [];
         for (const match of matches) {
-          if (formattedMatches.length >= requestedLimit) break;
           let trust = effectiveTrustOf(match.pointer);
           if (match.pointer.kind === "subagent") {
             const meta =
@@ -1788,6 +1786,21 @@ export function createContextPointerToolBinding(
               trust = "untrusted_external";
             }
           }
+          checked.push({ match, trust });
+        }
+
+        // Nothing is awaited from here on. A Reset, a deletion, an exclusion or a revoked phone may
+        // have come before, so each pointer is read again as it is now.
+        let hasUntrusted = false;
+        const formattedMatches: Array<Record<string, unknown>> = [];
+        for (const { match: found, trust } of checked) {
+          if (formattedMatches.length >= requestedLimit) break;
+          const pointer = options.store.getVisiblePointer(
+            options.currentSessionId,
+            found.pointer.pointerId,
+          );
+          if (!pointer) continue;
+          const match = { ...found, pointer };
           if (isUntrustedPointerTrust(trust)) {
             hasUntrusted = true;
             const fencedSummary = fenceUntrustedPointerExcerpt(match.pointer.summary, {

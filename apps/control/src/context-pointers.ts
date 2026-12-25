@@ -1810,6 +1810,15 @@ export class ContextPointerStore {
     return undefined;
   }
 
+  /** Whether this session may see every one of these now. Ask before saying what waited to be said. */
+  areVisible(sessionId: string, pointerIds: readonly string[]): boolean {
+    const ids = [...new Set(pointerIds)];
+    const seen = this.#scopes(sessionId).flatMap((scope) =>
+      this.#select(scope, { where: [`cp.pointer_id IN (${marks(ids)})`], params: ids }),
+    );
+    return seen.length === ids.length;
+  }
+
   upsertPointer(rawInput: UpsertContextPointerInput): ContextPointer {
     const input = upsertContextPointerInputSchema.parse(rawInput);
     const now = input.now ?? input.updatedAt ?? new Date().toISOString();

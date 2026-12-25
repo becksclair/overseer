@@ -294,6 +294,34 @@ describe("pointers across legs", () => {
     expect(runs()).toEqual(["open"]);
   });
 
+  test("a search checks its results again after it last waited", async () => {
+    enrollPhone(ledger, "phone");
+    startSession(ledger, "desk");
+    startSession(ledger, "pocket", { device: "phone" });
+    saveCall(ledger, "desk", "beekeeping");
+    ledger.subagents.create({
+      agentId: "helper",
+      voiceSessionId: "desk",
+      threadGeneration: 1,
+      agentType: "general",
+      taskName: "Compare beekeeping suits",
+      plugins: [],
+      model: { instanceId: "brain", model: "test", options: [] },
+    });
+    refreshScopedPointers(ledger, "desk", 1);
+    const { search } = pointerTools(ledger, "pocket");
+    expect(JSON.stringify(await search("beekeeping"))).toContain("suits");
+
+    // Whether a helper belongs to the phone line is looked up, and the owner acts meanwhile.
+    for (const act of [() => revokePhone(ledger, "phone"), () => reset(ledger, "desk")]) {
+      ledger.database.run("UPDATE android_devices SET status = 'active'");
+      await Bun.sleep(2);
+      const searching = search("beekeeping");
+      act();
+      expect(await searching).toMatchObject({ kind: "ok", totalMatches: 0, matches: [] });
+    }
+  });
+
   test("a call opened from another leg leaves out the whole task of an excluded turn", async () => {
     startSession(ledger, "monday");
     startSession(ledger, "friday");

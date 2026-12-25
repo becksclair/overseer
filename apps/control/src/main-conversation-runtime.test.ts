@@ -208,6 +208,34 @@ test("a recap is told to nobody once a task in it is kept out of memory", async 
   expect([await briefed(), shared()]).toEqual([false, false]);
 });
 
+test("what waits to be said is dropped once its source is hidden, and the index is told again", async () => {
+  startSession(ledger, "monday");
+  const old = saveCall(ledger, "monday", "beekeeping");
+  const connectionEpoch = await connect("voice-1");
+  const own = saveCall(ledger, "voice-1", "marquetry");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const { backgrounds } = realtime;
+  const index = backgrounds.findLast(({ brief }) => brief.includes(old.pointerId))!;
+  expect(index.isCurrent!()).toBe(true);
+  hear("What did we say about beekeeping?");
+  const peek = backgrounds.at(-1)!;
+  expect(peek.brief).toContain("Silent context pointer peek");
+  expect(peek.brief).toContain(old.pointerId);
+  expect(peek.isCurrent!()).toBe(true);
+
+  const before = backgrounds.length;
+  await Bun.sleep(2);
+  reset(ledger, "monday");
+  expect(peek.isCurrent!()).toBe(false);
+  expect(index.isCurrent!()).toBe(false);
+  await until(() => backgrounds.length > before);
+  expect(backgrounds).toHaveLength(before + 1);
+  const again = backgrounds.at(-1)!;
+  expect(again.brief).toContain(own.pointerId);
+  expect(again.brief).not.toContain(old.pointerId);
+  expect(again.isCurrent!()).toBe(true);
+});
+
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {
   startSession(ledger, "monday");
   ledger.contextPointers.upsertPointer({
