@@ -7,7 +7,7 @@ import {
   TOOL_INTENT_LIMITS,
   type ToolIntentJudge,
 } from "./index.ts";
-import type { TurnIntentRequest } from "./intent.ts";
+import type { TurnAnswer, TurnIntentRequest } from "./intent.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
@@ -640,6 +640,74 @@ describe("createDecisionsClassifier hangup routing", () => {
     expect(noneChoice?.description).toContain("live-view question");
     expect(JSON.stringify(body.input)).toContain("sees the live view directly");
     expect(JSON.stringify(body.input)).toContain("restore the camera require computer work");
+  });
+});
+
+/** What a turn is taken for, with the answers to both questions. */
+const judgeScreenTurn = async (
+  choice: string,
+  needsScreen: string | undefined,
+  input: Partial<TurnIntentRequest> = {},
+) => {
+  const { bodies, fetcher } = answering([
+    { choice, confidence: 0.9 },
+    ...(needsScreen ? [{ choice: needsScreen, confidence: 0.8 }] : []),
+  ]);
+  let heard: TurnAnswer | undefined;
+  const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+    dialogue: [{ role: "user", text: "Make that a little warmer." }],
+    allowVisual: true,
+    allowHangup: true,
+    onAnswer: (answer) => (heard = answer),
+    ...input,
+  });
+  const { questions } = bodies[0] as {
+    questions: Array<{ name: string; choices: Array<{ value: string }> }>;
+  };
+  return {
+    intent,
+    asked: questions.some(({ name }) => name === "needs_screen"),
+    offered: questions[0]!.choices.some(({ value }) => value === "visual"),
+    heard,
+  };
+};
+
+test("whether to look at the screen is a question of its own, beside what the turn asks for", async () => {
+  // A look never competes with the other things a turn can ask for.
+  expect(await judgeScreenTurn("none", "no")).toMatchObject({
+    intent: "none",
+    asked: true,
+    offered: false,
+    heard: { choice: "none", needsScreen: { choice: "no", confidence: 0.8 } },
+  });
+  expect((await judgeScreenTurn("delegate", "no")).intent).toBe("delegate");
+  for (const choice of ["none", "offer", "delegate"])
+    expect((await judgeScreenTurn(choice, "yes")).intent).toBe("visual");
+  expect((await judgeScreenTurn("steer", "yes", { activeTask: "Find a hotel" })).intent).toBe(
+    "visual",
+  );
+  // Neither does pointing at something keep her from stopping, leaving or setting a rule.
+  expect((await judgeScreenTurn("cancel", "yes", { activeTask: "Find a hotel" })).intent).toBe(
+    "cancel",
+  );
+  expect((await judgeScreenTurn("hangup", "yes")).intent).toBe("hangup");
+  expect((await judgeScreenTurn("standing_instructions", "yes")).intent).toBe("delegate");
+  // Without an answer to it nothing is looked at, and with no screen there is nothing to ask.
+  expect((await judgeScreenTurn("none", undefined)).intent).toBe("none");
+  expect(await judgeScreenTurn("none", "yes", { allowVisual: false })).toMatchObject({
+    intent: "none",
+    asked: false,
+  });
+  // The camera and Computer Use have their own wording for a look.
+  expect(await judgeScreenTurn("visual", undefined, { cameraOn: true })).toMatchObject({
+    intent: "visual",
+    asked: false,
+    offered: true,
+  });
+  expect(await judgeScreenTurn("visual", undefined, { desktopMode: "on" })).toMatchObject({
+    intent: "visual",
+    asked: false,
+    offered: true,
   });
 });
 

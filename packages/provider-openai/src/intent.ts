@@ -129,6 +129,8 @@ export type TurnAnswer = {
   probabilities: Record<string, number>;
   /** What the judge found enough to settle the turn, where it was asked. */
   settledBy?: { choice: string; confidence: number };
+  /** Whether it takes a look at her screen to answer the turn, where it was asked. */
+  needsScreen?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -181,13 +183,30 @@ const SETTLED_BY: Question = {
   ],
 };
 
+/**
+ * Asked beside the intent while there is a screen to look at. As one more thing a turn could ask
+ * for, a look won with well under half of the probability on turns that only reworded a draft, and
+ * lost on real ones such as "what's this?". `scripts/screen-look-eval.ts` counts both.
+ */
+const NEEDS_SCREEN: Question = {
+  name: "needs_screen",
+  instructions: "Would the assistant have to see the user's screen to answer the user's last turn?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "Asks to have something in front of the user looked at, read, judged or explained, or points at it, and the conversation does not say what it is",
+    },
+    {
+      value: "no",
+      description:
+        "What it is about was said in the conversation, or is something to say, write, plan, remember, look up or do elsewhere. Includes sending, saving, changing or finding something",
+    },
+  ],
+};
+
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
-  {
-    value: "visual",
-    description:
-      "Asks the assistant to look at, critique, compare, or read what is currently visible or highlighted on her screen (such as 'what do you think of this?', 'why is this failing?', 'better or worse?', or 'read what I highlighted')",
-  },
   {
     value: "steer",
     description:
@@ -202,11 +221,6 @@ const ACTIVE_CHOICES = [
 const NEW_WORK =
   "Asks for work to be done, or asks about the current state of anything outside this conversation: her files, projects, repositories, builds, apps, mail, calendar, the web, the weather, the news. Or answers a question the assistant asked about such work";
 const IDLE_CHOICES = [
-  {
-    value: "visual",
-    description:
-      "Asks the assistant to look at, critique, compare, or read what is currently visible or highlighted on her screen (such as 'what do you think of this?', 'look at this', 'why is this failing?', 'better or worse?', or 'read what I highlighted')",
-  },
   {
     value: "delegate",
     description: `${NEW_WORK}, or accepts the assistant's offer to do it`,
@@ -223,7 +237,7 @@ const IDLE_CHOICES = [
   },
 ];
 
-/** Replaces the screen wording while her camera is on. Live-view questions stay `none` (native video). */
+/** Offered while her camera is on, in place of the screen question. Live-view questions stay `none` (native video). */
 const CAMERA_CHOICE = {
   value: "visual",
   description:
@@ -533,9 +547,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       );
     const enter = analysis === "available" ? [ANALYSIS_CHOICE] : [];
     const activeChoices = [
-      ...(allowVisual
-        ? ACTIVE_CHOICES
-        : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual")),
+      ...ACTIVE_CHOICES,
       ...(allowHangup ? [ACTIVE_HANGUP_CHOICE] : []),
       ...enter,
     ];
@@ -605,7 +617,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       : NEW_WORK;
     const idleChoices = [
       ...IDLE_CHOICES.flatMap((choice) => {
-        if (choice.value === "visual" && !allowVisual) return [];
         if (choice.value === "delegate") {
           if (waitingTask?.state === "offered")
             return [{ value: "delegate", description: effectiveNewWork }];
@@ -634,17 +645,19 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     let choices: Choice[] = activeTask ? activeChoices : idleChoices;
     const askCamera = cameraOn && allowVisual && !desktopMode;
     if (askCamera) {
-      choices = choices.map((choice) => {
-        if (choice.value === "visual") return CAMERA_CHOICE;
-        if (choice.value === "none") {
-          return {
-            value: "none",
-            description: `${choice.description}, or a live-view question about what is currently visible in her live camera right now (such as 'what am I holding?', 'what colour is this?', 'who is here?', or 'what do you think of this?')`,
-          };
-        }
-        return choice;
-      });
+      choices = [
+        CAMERA_CHOICE,
+        ...choices.map((choice) =>
+          choice.value === "none"
+            ? {
+                value: "none",
+                description: `${choice.description}, or a live-view question about what is currently visible in her live camera right now (such as 'what am I holding?', 'what colour is this?', 'who is here?', or 'what do you think of this?')`,
+              }
+            : choice,
+        ),
+      ];
     }
+    const askScreen = allowVisual && !cameraOn && !desktopMode;
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
@@ -808,7 +821,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? [
                 {
                   role: "developer" as const,
-                  text: "The user just offered her phone screen for this turn. A reference such as ‘what does this mean?’ about that screen is visual. Classify an unrelated request normally.",
+                  text: "The user just offered her phone screen for this turn, so a reference such as ‘what does this mean?’ is about that screen. Classify an unrelated request normally.",
                 },
               ]
             : []),
@@ -954,9 +967,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             : []),
           ...(hasBriefedCalendar ? [SETTLED_BY] : []),
           ...(onSendsMessage ? [SENDS_MESSAGE] : []),
+          ...(askScreen ? [NEEDS_SCREEN] : []),
         ],
         signal,
       );
+      const needsScreen = askScreen ? additional.pop() : undefined;
       const sends = onSendsMessage && additional.pop();
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
         onSendsMessage?.();
@@ -970,12 +985,24 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
       )
         onLookupMode?.(lookup.choice);
+      const verdictOf = ({ choice, confidence }: TurnAnswer) => ({ choice, confidence });
       onAnswer?.(
-        answer && settledBy
-          ? { ...answer, settledBy: { choice: settledBy.choice, confidence: settledBy.confidence } }
-          : answer,
+        answer && {
+          ...answer,
+          ...(settledBy && { settledBy: verdictOf(settledBy) }),
+          ...(needsScreen && { needsScreen: verdictOf(needsScreen) }),
+        },
       );
       if (!answer) return "unsure";
+      // Stopping, leaving and lasting rules are about the call, whatever else she points at.
+      if (
+        needsScreen?.choice === "yes" &&
+        (answer.choice === "none" ||
+          answer.choice === "offer" ||
+          answer.choice === "delegate" ||
+          answer.choice === "steer")
+      )
+        return "visual";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
       // or bypass the caller and connection checks at dispatch.
@@ -1086,6 +1113,52 @@ export function createScreenJudge(options: DecisionsOptions): ScreenJudge {
     if (!answer) throw new Error("The screen judge gave no answer");
     if (answer.choice === "screen") return "screen";
     return answer.confidence >= ORDINARY_MIN_CONFIDENCE ? "ordinary" : "unsure";
+  };
+}
+
+/** Whether what the assistant said to a turn leaves it open. Throws when there is no answer. */
+export type OpenTurnJudge = (
+  input: { said: string; reply: string },
+  owner?: UsageOwner,
+) => Promise<boolean>;
+
+/**
+ * Tells whether a look that failed is still worth a word. Her finished reply shows better than the
+ * words that led to the look whether they needed it, because an answer from the conversation is one.
+ */
+export function createOpenTurnJudge(options: DecisionsOptions): OpenTurnJudge {
+  return async ({ said, reply }, owner) => {
+    const [answer] = await decideWithConfidence(
+      { ...options, owner },
+      [
+        {
+          role: "developer",
+          text: "A voice call between a user and her assistant. The user's last turn follows, and what the assistant said to it.",
+        },
+        { role: "user", text: said },
+        { role: "assistant", text: reply },
+      ],
+      [
+        {
+          name: "reply",
+          instructions: "What does the assistant's reply to the user's last turn do?",
+          choices: [
+            {
+              value: "open",
+              description:
+                "Leaves it open. The assistant is still looking, cannot see what the user means, or has to ask what it is",
+            },
+            {
+              value: "answered",
+              description:
+                "Answers it, does it or takes it up, from what was said in the call or what the assistant knows",
+            },
+          ],
+        },
+      ],
+    );
+    if (!answer) throw new Error("The open turn judge gave no answer");
+    return answer.choice === "open";
   };
 }
 

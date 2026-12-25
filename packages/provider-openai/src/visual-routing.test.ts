@@ -29,6 +29,7 @@ async function setupCall(
     ) => Promise<boolean>;
     classify?: LiveGatewayOptions["classify"];
     judgeScreen?: LiveGatewayOptions["judgeScreen"];
+    judgeOpenTurn?: LiveGatewayOptions["judgeOpenTurn"];
     judgeLastWords?: LiveGatewayOptions["judgeLastWords"];
     onRequestDropped?: LiveGatewayOptions["onRequestDropped"];
     judgeRegister?: LiveGatewayOptions["judgeRegister"];
@@ -54,6 +55,7 @@ async function setupCall(
     snapshotConnectionEpoch: options.snapshotConnectionEpoch,
     classify: options.classify ?? (async () => "delegate"),
     judgeScreen: options.judgeScreen ?? (async () => "unsure"),
+    judgeOpenTurn: options.judgeOpenTurn,
     judgeLastWords: options.judgeLastWords,
     onRequestDropped: options.onRequestDropped,
     judgeRegister: options.judgeRegister,
@@ -111,6 +113,38 @@ async function setupCall(
     visualQuestions,
     turns,
     turnAndDelegationEvents,
+  };
+}
+
+const told = (socket: FakeSocket) =>
+  socket.sent
+    .filter(({ type }) => type === "session.commentary.append")
+    .map(({ content }) => String(content));
+
+/** A look for "Why is this failing?" that saw nothing, after what she said to those words. */
+async function missLook(options: Parameters<typeof setupCall>[0] = {}) {
+  const fixture = await setupCall({ classify: async () => "visual", ...options });
+  const { gateway, socket, visualQuestions } = fixture;
+  const say = (role: "input" | "output", delta: string, start_ms: number) =>
+    socket.emit({
+      type: `session.${role}_transcript.delta`,
+      delta,
+      start_ms,
+      end_ms: start_ms + 100,
+    });
+  say("input", "Why is this failing?", 100);
+  const { turnId } = await until(() => visualQuestions[0]);
+  return {
+    ...fixture,
+    reply: (text: string) => say("output", text, 900),
+    miss: () =>
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId,
+        summary: "Could not capture the window.",
+        failed: true,
+      }),
   };
 }
 
@@ -808,6 +842,138 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     // Voice-triggered visual turns start excluded provisionally and stay excluded without ever being emitted eligible.
     expect(turns.filter((t) => t.visual === true).map((t) => t.startMs)).toEqual([100, 400, 800]);
     expect(turns.filter((t) => t.visual !== true)).toHaveLength(0);
+    gateway.closeAll();
+  });
+
+  test("a failed look is told by the words that led to it, once she has said her piece", async () => {
+    const judged: unknown[] = [];
+    const { gateway, socket, reply, miss } = await missLook({
+      judgeOpenTurn: async (input) => {
+        judged.push(input);
+        return true;
+      },
+    });
+    reply("Hang on, let me ");
+    miss();
+    reply("have a look.");
+    expect(told(socket)).toEqual([]);
+
+    const note = await until(() => told(socket)[0]);
+    expect(judged).toEqual([
+      { said: "Why is this failing?", reply: "Hang on, let me have a look." },
+    ]);
+    expect(note).toContain('"Why is this failing?"');
+    expect(note).toContain("Could not capture the window.");
+    gateway.closeAll();
+  });
+
+  test.each(["before", "after"])(
+    "a failed look that she answered without is never mentioned, also to a handoff that came %s it",
+    async (when) => {
+      const judging = Promise.withResolvers<boolean>();
+      const { gateway, socket, reply, miss } = await missLook({
+        judgeOpenTurn: () => judging.promise,
+      });
+      const handOff = () =>
+        socket.emit({
+          type: "session.delegation.created",
+          delegation: { id: "del_missed", type: "client" },
+        });
+      reply("Two cups of flour is plenty.");
+      if (when === "before") {
+        handOff();
+        await Bun.sleep(60);
+      }
+      miss();
+      judging.resolve(false);
+      if (when === "after") {
+        await Bun.sleep(60);
+        expect(told(socket)).toEqual([]);
+        handOff();
+      }
+      // The handoff has to close, and that is heard.
+      expect(await until(() => told(socket)[0])).toBe("Mm.");
+      expect(told(socket)).toHaveLength(1);
+      gateway.closeAll();
+    },
+  );
+
+  test("a failed look is judged again if she goes on while her reply is judged", async () => {
+    const judged: string[] = [];
+    const first = Promise.withResolvers<boolean>();
+    const { gateway, socket, reply, miss } = await missLook({
+      judgeOpenTurn: ({ reply: said }) => {
+        judged.push(said);
+        return judged.length === 1 ? first.promise : Promise.resolve(false);
+      },
+    });
+    reply("Hang on.");
+    miss();
+    await until(() => judged[0]);
+    reply("Two cups of flour is plenty.");
+    first.resolve(true);
+    await Bun.sleep(100);
+    expect(judged).toEqual(["Hang on.", "Hang on. Two cups of flour is plenty."]);
+    expect(told(socket)).toEqual([]);
+    gateway.closeAll();
+  });
+
+  test("a Reset ends a failed look without repeating the words to any model", async () => {
+    const judged: unknown[] = [];
+    const { gateway, socket, reply, miss } = await missLook({
+      judgeOpenTurn: async (input) => {
+        judged.push(input);
+        return true;
+      },
+    });
+    reply("Let me have a look.");
+    gateway.forgetConversation("sess-vis");
+    miss();
+    await Bun.sleep(60);
+    expect(judged).toEqual([]);
+    expect(told(socket)).toEqual([]);
+    gateway.closeAll();
+  });
+
+  test("a failed look is told when nothing shows that she did without it", async () => {
+    // She has said nothing yet, so there is no reply to judge.
+    const silent = await missLook({ judgeOpenTurn: () => Promise.reject(new Error("not asked")) });
+    silent.miss();
+    expect(await until(() => told(silent.socket)[0])).toContain("Why is this failing?");
+    silent.gateway.closeAll();
+
+    // The judge cannot be reached, and the link comes back only later.
+    const failing = await missLook({ judgeOpenTurn: () => Promise.reject(new Error("offline")) });
+    failing.reply("Two cups of flour is plenty.");
+    failing.miss();
+    failing.socket.close();
+    const line = await until(() => failing.sockets[1]);
+    expect(await until(() => told(line)[0])).toContain("Why is this failing?");
+    failing.gateway.closeAll();
+  });
+
+  test("what the camera missed is not told as a look at the screen", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall({
+      classify: async () => "visual",
+      cameraOn: () => true,
+    });
+    socket.emit({
+      type: "session.input_transcript.delta",
+      delta: "Where did I leave the spoon?",
+      start_ms: 100,
+      end_ms: 200,
+    });
+    const { turnId } = await until(() => visualQuestions[0]);
+    gateway.deliverVisualAnswer({
+      voiceSessionId: "sess-vis",
+      providerSessionId: "live_vis_1",
+      turnId,
+      summary: "The view is gone.",
+      failed: true,
+    });
+    expect(socket.sent.find(({ type }) => type === "session.commentary.append")?.content).toBe(
+      "The view is gone.",
+    );
     gateway.closeAll();
   });
 

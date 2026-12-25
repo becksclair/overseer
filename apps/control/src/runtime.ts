@@ -910,6 +910,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       turnId: string;
       summary: string;
+      failed?: boolean;
     }): boolean;
     enqueueIdleNudge?(input: {
       voiceSessionId: string;
@@ -12525,14 +12526,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: question.voiceSessionId,
         providerSessionId: question.providerSessionId,
       };
-      const deliver = (summary: string) => {
+      const deliver = (summary: string, failed = false) => {
         options.openAiRealtime?.deliverVisualAnswer?.({
           voiceSessionId: question.voiceSessionId,
           providerSessionId: question.providerSessionId,
           turnId: question.turnId,
           summary,
+          ...(failed && { failed }),
         });
       };
+      const fail = (reason: string) => deliver(reason, true);
       const locale = sessionLocale(question.voiceSessionId);
       const visualCopy = controlPrompts(locale);
       try {
@@ -12549,7 +12552,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         }
         if (!options.visionLane) {
-          deliver(visualCopy.visualUnavailable);
+          fail(visualCopy.visualUnavailable);
           return;
         }
         const voice = openAiConnections.get(question.voiceSessionId);
@@ -12586,19 +12589,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (voice.owner === "desktop" && options.desktop) {
           // A scoped question would already have gone to spokenDesktopRequest. Missing
           // scope is not permission to capture a selection or send a stored snapshot.
-          deliver(visualCopy.visualDesktopRequired);
+          fail(visualCopy.visualDesktopRequired);
           return;
         }
         const currentConn = ledger.currentSessionConnection(question.voiceSessionId);
         if (!currentConn || currentConn.owner !== "desktop") {
-          deliver(visualCopy.visualNoDesktopConnection);
+          fail(visualCopy.visualNoDesktopConnection);
           return;
         }
         if (
           question.connectionEpoch !== undefined &&
           question.connectionEpoch !== currentConn.connectionEpoch
         ) {
-          deliver(visualCopy.visualDesktopChanged);
+          fail(visualCopy.visualDesktopChanged);
           return;
         }
         const startClearGen = snapshotClearGeneration.get(question.voiceSessionId) ?? 0;
@@ -12618,7 +12621,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const abortIfInvalid = () => {
           if (isStillValid()) return false;
           // No-op if Clear already invalidated the turn; otherwise resolves an epoch/owner change cleanly.
-          deliver(visualCopy.visualDesktopChanged);
+          fail(visualCopy.visualDesktopChanged);
           return true;
         };
         // The vision lane reads the question. For a spoken question it gets the selection and the
@@ -12659,14 +12662,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           if (!isStillValid()) {
             if (captured.status === "captured" && captured.snapshotId)
               snapshots.remove(question.voiceSessionId, captured.snapshotId);
-            deliver(visualCopy.visualDesktopChanged);
+            fail(visualCopy.visualDesktopChanged);
             return;
           }
           if (captured.status === "captured" && captured.snapshotId)
             snapshotId = captured.snapshotId;
           else if (selectedText) snapshotId = undefined;
           else {
-            deliver(captured.message ?? selectionMessage ?? visualCopy.visualCaptureFailed);
+            fail(captured.message ?? selectionMessage ?? visualCopy.visualCaptureFailed);
             return;
           }
         }
@@ -12675,7 +12678,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ? sameEpoch.findIndex((entry) => entry.snapshotId === snapshotId)
           : -1;
         if (targetIndex < 0 && !selectedText) {
-          deliver(visualCopy.visualNoActiveCapture);
+          fail(visualCopy.visualNoActiveCapture);
           return;
         }
         // Never a capture taken after the one the question is about.
@@ -12688,10 +12691,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           locale,
         });
         if (abortIfInvalid()) return;
-        deliver(result.ok ? result.summary : result.message);
+        if (result.ok) deliver(result.summary);
+        else fail(result.message);
       } catch (error) {
         options.onError?.(error);
-        deliver(visualCopy.visualUnavailable);
+        fail(visualCopy.visualUnavailable);
       }
     },
     issueCoordinatorWorkerTask(input: { workerTaskId: string; workerPrincipalId: string }) {
