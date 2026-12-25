@@ -24,12 +24,14 @@ import { dirname, join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
+import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
 import { freePort } from "../packages/test-support/src/index.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
+import { drawPaper, type Paper } from "./live-awareness-papers.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
@@ -248,6 +250,14 @@ async function collective(home: string, memories: readonly LabMemory[]) {
   };
 }
 
+/** What the owner types outside a call, with what they attach. */
+export type TypedTurn = {
+  text: string;
+  files?: readonly Paper[];
+  /** They approve the card that this brings up, if one does. */
+  approve?: true;
+};
+
 export type LabCaller = {
   brief: string;
   voice: string;
@@ -369,6 +379,9 @@ export async function openLab(options: {
         ...memory.env,
         HOME: home,
         TMPDIR: home,
+        // The daemon borrows its image library from Sky CUA under the owner's home, which the lab
+        // hides. Without it she can be sent a picture and cannot look at it.
+        SKY_CUA_ROOT: process.env.SKY_CUA_ROOT || join(homedir(), ".local", "share", "sky-cua"),
         TZ: zone,
         OVERSEER_PORT: String(port),
         OVERSEER_DATABASE: database,
@@ -492,12 +505,82 @@ export async function openLab(options: {
     let calendar = day.calendar;
     let shared = true;
     let shareCalendar: (() => void) | undefined;
+    let shareScreen: ((text: string) => void) | undefined;
+    const screenReads: number[] = [];
+    const screensShown: number[] = [];
     let pendingCard: (() => { approve(): void } | undefined) | undefined;
     let cardSeen = false;
     const card = async () => {
       const shown = await until("an approval card", 45_000, async () => pendingCard?.());
       cardSeen = true;
       return shown;
+    };
+
+    /** The app's control socket, opened by the lab's phone with its first message. */
+    async function connectPhone(sessionId: string, hello: Record<string, unknown>) {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
+        headers: { authorization: `Bearer ${credential}` },
+      } as never);
+      const control: { at: number; message: Record<string, unknown> }[] = [];
+      socket.addEventListener("message", ({ data }) =>
+        control.push({ at: Date.now(), message: JSON.parse(String(data)) }),
+      );
+      await new Promise((done, fail) => {
+        socket.addEventListener("open", done, { once: true });
+        socket.addEventListener("error", fail, { once: true });
+      });
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          owner: "android",
+          provider: "openai",
+          sessionId,
+          ...hello,
+        }),
+      );
+      /** The first message of a kind. An error or a lost socket ends the wait. */
+      const awaited = <T>(what: string, found: (message: any) => T | undefined) =>
+        until(what, 180_000, async () => {
+          for (const entry of control) {
+            if (entry.message.type === "error") throw new Error(JSON.stringify(entry.message));
+            const value = found(entry.message);
+            if (value !== undefined) return value;
+          }
+          if (socket.readyState > WebSocket.OPEN) throw new Error("The control socket closed");
+          return undefined;
+        });
+      const session = await awaited("a session", (m) => (m.type === "session" ? m : undefined));
+      const identity = {
+        sessionId,
+        provider: "openai" as const,
+        connectionEpoch: session.connectionEpoch as number,
+      };
+      /** The newest approval card on the owner's screen. */
+      const newestCard = () => {
+        const last = control.findLast(({ message }) => message.type === "action.approval");
+        const approval = last?.message.approval as {
+          approvalId: string;
+          taskId: string;
+        } | null;
+        if (!approval) return undefined;
+        const { approvalId, taskId } = approval;
+        const decision = { approvalId, decision: "approve" };
+        return {
+          approvalId,
+          approve: () =>
+            socket.send(
+              JSON.stringify(createAndroidCommand(identity, "ApprovalRespond", decision, taskId)),
+            ),
+        };
+      };
+      return { socket, control, awaited, identity, session, newestCard };
+    }
+
+    const cards = {
+      actionApprovalCards: 1,
+      pluginApprovalCards: 1,
+      messageApprovalCards: 1,
+      chatApprovalCards: 1,
     };
 
     return {
@@ -685,6 +768,108 @@ export async function openLab(options: {
         };
       },
 
+      /** The owner long-presses on the call to share what is on the phone's screen. */
+      showScreen(text: string) {
+        if (!shareScreen) throw new Error("A screen is shared during a call");
+        screensShown.push(Date.now());
+        shareScreen(text);
+      },
+      /** How often the screen was shared and then read, since a moment. */
+      screenUse(since: number) {
+        const after = (times: readonly number[]) => times.filter((at) => at >= since).length;
+        return { shared: after(screensShown), read: after(screenReads) };
+      },
+      /** The tools her own runs called in a session, in order. */
+      toolCalls(sessionId: string) {
+        using ledger = new Database(database, { readonly: true });
+        ledger.run("PRAGMA busy_timeout = 5000");
+        return ledger
+          .query<{ payload: string }, [string]>(
+            "SELECT payload FROM brain_transcript_entries WHERE voice_session_id = ? AND kind = 'message' ORDER BY thread_generation, sequence",
+          )
+          .all(sessionId)
+          .flatMap(({ payload }) => {
+            const { message } = JSON.parse(payload) as {
+              message: { content?: string | { type: string; name?: string }[] };
+            };
+            return Array.isArray(message.content)
+              ? message.content.flatMap(({ type, name }) => (type === "toolCall" ? name! : []))
+              : [];
+          });
+      },
+
+      /** The owner types to her on the phone, with no call up. */
+      async chat() {
+        const sessionId: string = crypto.randomUUID();
+        const phone = await connectPhone(sessionId, cards);
+        const page = await browser.newPage();
+        const attach = async (paper: Paper) => {
+          // A run without it would blame her for a fault of this machine.
+          if (paper.mime.startsWith("image/") && !resolveSharpModulePath())
+            throw new Error(
+              "Pictures need the sharp that Sky CUA installs, and there is none here",
+            );
+          const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${credential}`,
+              "x-connection-epoch": String(phone.identity.connectionEpoch),
+              "x-filename": paper.name,
+            },
+            body: new Uint8Array(await drawPaper(page, paper)),
+          });
+          const text = await response.text();
+          if (response.status !== 201)
+            throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
+          return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
+        };
+        return {
+          sessionId,
+          /** Sends one message and waits until her work on it has ended. */
+          async send({ text, files = [], approve }: TypedTurn) {
+            const attachmentIds: string[] = [];
+            for (const paper of files) attachmentIds.push(await attach(paper));
+            const taskId: string = crypto.randomUUID();
+            const before = phone.newestCard()?.approvalId;
+            const askedAt = Date.now();
+            phone.socket.send(
+              JSON.stringify(
+                createAndroidCommand(
+                  phone.identity,
+                  "TaskSteer",
+                  { instruction: text, attachmentIds },
+                  taskId,
+                ),
+              ),
+            );
+            const ended = (message: any) =>
+              message.type === "event" &&
+              message.event.taskId === taskId &&
+              /^Task(Completed|Failed|Cancelled)$/u.test(message.event.type)
+                ? (message.event.type as string)
+                : undefined;
+            const newCard = () => {
+              const newest = phone.newestCard();
+              return newest && newest.approvalId !== before ? newest : undefined;
+            };
+            if (approve) {
+              // She may answer without ever bringing up a card, which the checks then report.
+              const shown = await phone.awaited(
+                "a card or her answer",
+                (message) => newCard() ?? (ended(message) ? null : undefined),
+              );
+              shown?.approve();
+            }
+            const outcome = await phone.awaited("her answer", ended);
+            return { taskId, askedAt, outcome };
+          },
+          async close() {
+            phone.socket.close();
+            await page.close();
+          },
+        };
+      },
+
       /** Call her from the phone and put the simulated caller on the line. */
       async call(caller: LabCaller) {
         const sessionId: string = crypto.randomUUID();
@@ -696,54 +881,23 @@ export async function openLab(options: {
         await page.goto(pages.url.href);
         await page.addScriptTag({ content: script });
 
-        const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/control`, {
-          headers: { authorization: `Bearer ${credential}` },
-        } as never);
-        const control: { at: number; message: Record<string, unknown> }[] = [];
-        const ready = Promise.withResolvers<number>();
-        let epoch = 0;
-        let calendarGranted = false;
-        let assistantName = "Kate";
-        socket.addEventListener("message", ({ data }) => {
-          const message = JSON.parse(String(data)) as Record<string, unknown> & {
-            event?: { type?: string };
-            persona?: { displayName?: string };
-          };
-          control.push({ at: Date.now(), message });
-          if (message.type === "session") {
-            epoch = message.connectionEpoch as number;
-            calendarGranted = message.callCalendar === 1;
-            assistantName = message.persona?.displayName ?? assistantName;
-          } else if (message.type === "event" && message.event?.type === "SessionReady")
-            ready.resolve(epoch);
-          else if (message.type === "error") ready.reject(new Error(JSON.stringify(message)));
+        const phone = await connectPhone(sessionId, {
+          voiceCallId,
+          callCalendar: 1,
+          ...(caller.screen && cards),
+          callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
         });
-        socket.addEventListener("close", ({ code, reason }) =>
-          ready.reject(new Error(`The control socket closed: ${code} ${reason}`)),
+        const { socket, control } = phone;
+        const epoch = phone.identity.connectionEpoch;
+        await phone.awaited(
+          "the call to be ready",
+          (message) =>
+            (message.type === "event" && message.event.type === "SessionReady") || undefined,
         );
-        await new Promise((done, fail) => {
-          socket.addEventListener("open", done, { once: true });
-          socket.addEventListener("error", fail, { once: true });
-        });
-        socket.send(
-          JSON.stringify({
-            type: "start",
-            owner: "android",
-            provider: "openai",
-            sessionId,
-            voiceCallId,
-            callCalendar: 1,
-            ...(caller.screen && {
-              actionApprovalCards: 1,
-              pluginApprovalCards: 1,
-              messageApprovalCards: 1,
-              chatApprovalCards: 1,
-            }),
-            callDevice: { kind: "phone", name: "Lab phone", timeZone: zone },
-          }),
-        );
-        await ready.promise;
-        if (!calendarGranted) throw new Error("The daemon did not ask for the device calendar");
+        if (phone.session.callCalendar !== 1)
+          throw new Error("The daemon did not ask for the device calendar");
+        const assistantName =
+          (phone.session.persona as { displayName?: string })?.displayName ?? "Kate";
         shareCalendar = () =>
           socket.send(
             JSON.stringify({
@@ -755,20 +909,32 @@ export async function openLab(options: {
             }),
           );
         shareCalendar();
-        pendingCard = () => {
-          const last = control.findLast(({ message }) => message.type === "action.approval");
-          const approval = last?.message.approval as { approvalId: string; taskId: string } | null;
-          if (!approval) return undefined;
-          const { approvalId, taskId } = approval;
-          const identity = { sessionId, provider: "openai", connectionEpoch: epoch } as const;
-          const decision = { approvalId, decision: "approve" };
-          return {
-            approve: () =>
-              socket.send(
-                JSON.stringify(createAndroidCommand(identity, "ApprovalRespond", decision, taskId)),
-              ),
-          };
+        // The phone keeps the text of its screen until the daemon asks for it.
+        let screen: { captureId: string; text: string } | undefined;
+        const frame = (type: string, captureId: string) => ({
+          type,
+          sessionId,
+          connectionEpoch: epoch,
+          captureId,
+        });
+        shareScreen = (text) => {
+          screen = { captureId: crypto.randomUUID(), text };
+          socket.send(JSON.stringify(frame("android.screen.offer", screen.captureId)));
         };
+        socket.addEventListener("message", ({ data }) => {
+          const message = JSON.parse(String(data)) as Record<string, unknown>;
+          if (message.type !== "android.screen.read" || message.captureId !== screen?.captureId)
+            return;
+          screenReads.push(Date.now());
+          socket.send(
+            JSON.stringify({
+              ...frame("android.screen.result", screen!.captureId),
+              requestId: message.requestId,
+              text: screen!.text,
+            }),
+          );
+        });
+        pendingCard = phone.newestCard;
 
         await writeFile(opening, JSON.stringify(caller.opening ?? []));
         const startedAt = Date.now();
@@ -829,6 +995,7 @@ export async function openLab(options: {
           },
           async hangUp() {
             shareCalendar = undefined;
+            shareScreen = undefined;
             pendingCard = undefined;
             await page.evaluate("window.__partner?.close()");
             const last = await evidenceNow();
