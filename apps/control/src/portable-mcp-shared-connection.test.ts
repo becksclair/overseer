@@ -44,6 +44,12 @@ function pluginServer() {
   let hangs = false;
   const annotations = { readOnlyHint: true };
   const inputSchema = { type: "object" };
+  const send = {
+    name: "send",
+    inputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    _meta: { "heliasar/message-review": { tool: "show", arguments: ["name"], digest: "name" } },
+  };
   const tools = [
     ...["look_up", "answer", "state", "show", "stop", "refuse", "linger", "hang"].map((name) => ({
       name,
@@ -55,11 +61,15 @@ function pluginServer() {
       inputSchema,
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
+    send,
     {
-      name: "send",
-      inputSchema,
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-      _meta: { "heliasar/message-review": { tool: "show", arguments: ["name"], digest: "name" } },
+      ...send,
+      name: "send_checked",
+      outputSchema: {
+        type: "object",
+        properties: { status: { type: "string" } },
+        required: ["status"],
+      },
     },
   ];
   const run = async (id: number, tool: string, { name }: { name: string }) => {
@@ -605,6 +615,21 @@ describe("a card", () => {
     expect(said).toContain("No such chat");
     expect(said).not.toContain("no answer");
     expect(await sending.cameTo).toBe("refused");
+  });
+
+  test("hears that the plugin answered when Overseer cannot read the answer", async () => {
+    // The client refuses the first, the pool the second.
+    for (const result of [{ content: "Sent" }, { content: [], structuredContent: { sent: 1 } }]) {
+      await using plugin = await connectedPlugin("http");
+      const sending = await plugin.send(undefined, "send_checked");
+      plugin.web.instead = ({ id, method }) =>
+        method === "tools/call" ? Response.json({ jsonrpc: "2.0", id, result }) : undefined;
+      sending.approve();
+      const said = await sending.result.then(({ text }) => text, String);
+      expect(said).toContain("The plugin answered");
+      expect(said).toContain("may or may not have been sent");
+      expect(await sending.cameTo).toBe("unreadable");
+    }
   });
 
   test("does not take a lost connection or a call that ran out of time for an answer", async () => {

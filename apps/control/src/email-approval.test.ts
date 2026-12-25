@@ -1008,11 +1008,13 @@ for (const locale of ["en", "es-ES"] as const) {
       ["waiting", undefined],
       ["waiting", "not_run"],
       ["waiting", "refused"],
+      ["waiting", "unreadable"],
       ["waiting", "unknown"],
       ["approved", undefined],
       ["done", undefined],
       ["not_run", undefined],
       ["refused", undefined],
+      ["unreadable", undefined],
       ["unknown", undefined],
     ] as const) {
       for (const toSay of [undefined, "no card", "new card"] as const) {

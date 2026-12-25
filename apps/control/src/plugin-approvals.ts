@@ -89,7 +89,7 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
 export const cameToNothing = (
   state: PluginApprovalChange["state"],
 ): state is Exclude<AllowedCallOutcome, "done"> =>
-  state === "not_run" || state === "refused" || state === "unknown";
+  state === "not_run" || state === "refused" || state === "unreadable" || state === "unknown";
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 function ownerCardsBrief(cards: readonly OwnerCard[]): string {
@@ -106,6 +106,8 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
         done: "The plugin answered it, and the worker reports with what.",
         not_run: "It came to nothing before it reached the plugin, and that approval is used up.",
         refused: "The plugin answered it with an error.",
+        unreadable:
+          "The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through.",
         unknown: "No answer came back, so nobody knows whether it went through.",
       }[state];
       const unseen = cameToNothing(state)

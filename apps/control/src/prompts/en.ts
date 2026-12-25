@@ -230,13 +230,15 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
         case "waiting": {
+          const unsure =
+            "nobody knows whether that went through, so this one could do it a second time";
           const before =
             earlier &&
             {
               not_run: "that came to nothing before it reached the plugin",
               refused: "the plugin answered with an error",
-              unknown:
-                "nobody knows whether that went through, so this one could do it a second time",
+              unreadable: unsure,
+              unknown: unsure,
             }[earlier];
           return `Waiting for an answer: an approval card with ${subject}, in full, is on the owner's screen. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}. This is a new question, still unanswered: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
         }
@@ -248,8 +250,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It never reached the plugin. ${unseen} That approval is used up. If they want another try, you can have a new card put up for it.${say}`;
         case "refused":
           return `The owner approved it and the plugin answered with an error: ${subject}. ${unseen} What the plugin said is in the task's result.${say}`;
+        case "unreadable":
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. The plugin was asked and never answered. ${unseen} It is not tried again by itself, it could happen twice.${say}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. ${state === "unknown" ? "No answer came back from the plugin." : "The plugin's answer is unreadable."} ${unseen} It is not tried again by itself, it could happen twice.${say}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${undone}`;
         case "unanswered":
