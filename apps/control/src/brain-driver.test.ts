@@ -852,6 +852,8 @@ describe("brain driver", () => {
       expect(requests).toBe(sent ? 1 : 0);
       if (scenario === "admin") {
         expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
+        // Typed in the chat, so Kate answers it like any other request.
+        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt());
         const fence = /untrusted_data_[0-9a-f]{32}/.exec(
           fixture.requests[0]!.instructions.join("\n"),
         )?.[0];

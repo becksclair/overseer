@@ -1803,6 +1803,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice: it has a delegation, or brings what was just said. So is anything typed during a
    * call, when only the voice speaks. The ledger tells them apart, so it holds after a restart too.
+   * A look at a window goes through the computer-use route, which keeps its own prompt either way.
    */
   const isOwnerChat = (task: TaskDispatch) =>
     isPrivateConversation(task.sessionId) &&
@@ -4504,8 +4505,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             } else {
               const effort = taskEffort(claimed, operator);
               const usageCall = taskUsageCall(claimed);
-              const isChat =
-                driverOf(operator.target) === "brain" && !lookup && isOwnerChat(claimed);
+              const isChat = driverOf(operator.target) === "brain" && isOwnerChat(claimed);
               const binding = withToolDiagnostics(tools, claimed);
               if (
                 driverOf(operator.target) === "brain" &&
