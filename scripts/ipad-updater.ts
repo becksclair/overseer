@@ -19,20 +19,22 @@ import {
   rm,
   stat,
   unlink,
-  utimes,
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
+import type { DeviceHealthReport } from "../packages/protocol/src/phone-inbox.ts";
 import { resolveAndroidReleaseIdentity } from "./android-release-version";
 import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
 
 export const DAY_SEC = 86_400;
 export const RENEW_WINDOW_SEC = 2 * DAY_SEC;
 export const MIN_NEW_LIFE_SEC = 3 * DAY_SEC;
-export const ALERT_WINDOW_SEC = DAY_SEC;
-export const ALERT_COOLDOWN_SEC = 6 * 3600;
+/** A build that fails for an unknown reason is told once the app has less than this left. */
+const ALERT_WINDOW_SEC = DAY_SEC;
+/** How long an alert that nobody reads stays in the inbox after the app has expired. */
+const ALERT_KEEP_SEC = 30 * DAY_SEC;
 export const DEVICE_VERIFY_INTERVAL_SEC = 6 * 3600;
 export const RECENT_ACTIVITY_WINDOW_MS = 60_000;
 const PREPARE_REQUEST_MAX_AGE_MS = 30 * 60_000;
@@ -399,24 +401,92 @@ export function isXcodeSigningAccountError(reason: string): boolean {
   );
 }
 
-export function shouldNotifyIpadFailure(input: {
-  mode: UpdaterMode;
-  remainingSec: number;
-  reason: string;
-}): boolean {
-  if (input.mode !== "sync") return false;
-  if (input.remainingSec < ALERT_WINDOW_SEC) return true;
-  return isXcodeSigningAccountError(input.reason) && input.remainingSec <= RENEW_WINDOW_SEC;
-}
+/** A new signed build failed. What fails on the way to the iPad passes when the iPad is back. */
+export class IpadBuildError extends Error {}
 
-export function formatIpadFailureNotification(deviceName: string, reason: string): string {
-  if (isXcodeSigningAccountError(reason)) {
-    return `Sign into your Apple account in Xcode Settings → Accounts so Svartal can renew Overseer on ${deviceName}. Retrying automatically.`;
-  }
-  if (reason.toLowerCase().includes("active")) {
-    return `Close Overseer on ${deviceName} so Svartal can update and renew it. Retrying automatically.`;
-  }
-  return `Keep ${deviceName} on home Wi-Fi near Svartal and check Xcode signing if needed. Retrying automatically.`;
+/**
+ * Tells the owner what keeps the app from being renewed and only they can fix: once for each
+ * problem, and takes it back when the app on the iPad will last longer than it did then.
+ */
+export function renewalAlerts(options: {
+  statePath: string;
+  deviceName: string;
+  nowSec: () => number;
+  log: (message: string) => void;
+  /** Throws unless the daemon took it, and the next run tries again. */
+  report: (report: DeviceHealthReport) => Promise<void>;
+}) {
+  const { statePath, deviceName, log } = options;
+  /** What the owner has been told and is not yet over, and when the app expired then. */
+  const readTold = async (): Promise<{ keys: string[]; expires: number } | null> => {
+    try {
+      const told = JSON.parse(await readFile(statePath, "utf8"));
+      return Array.isArray(told.keys) ? told : null;
+    } catch {
+      return null;
+    }
+  };
+  const send = async (report: DeviceHealthReport) => {
+    try {
+      await options.report(report);
+      return true;
+    } catch (error) {
+      log(`Could not tell the owner: ${(error as Error).message}`);
+      return false;
+    }
+  };
+
+  /** A signature that expires then is at hand or installed. */
+  const renewed = async (expiresSec: number) => {
+    const told = await readTold();
+    if (!told || expiresSec <= told.expires) return;
+    for (const key of told.keys) if (!(await send({ key, alert: null }))) return;
+    await unlink(statePath).catch(() => {});
+  };
+
+  const failed = async (error: Error, receipt: IpadReceipt | null) => {
+    if (!receipt) return;
+    const now = options.nowSec();
+    const problem = isXcodeSigningAccountError(error.message)
+      ? "account"
+      : error instanceof IpadBuildError && receipt.expires - now < ALERT_WINDOW_SEC
+        ? "build"
+        : undefined;
+    if (!problem) return;
+    const key = `ipad-renewal:${problem}`;
+    const told = await readTold();
+    if (told?.keys.includes(key)) return;
+
+    const todo =
+      problem === "account"
+        ? "On Svartal, sign into your Apple account in Xcode → Settings → Accounts."
+        : "On Svartal, check Xcode signing. The log is ~/Library/Logs/Overseer/ipad-updater.log.";
+    const until = new Date(receipt.expires * 1000).toLocaleString("en-GB", {
+      dateStyle: "full",
+      timeStyle: "short",
+    });
+    const reason =
+      error.message.length > 2_000
+        ? `${error.message.slice(0, 2_000)} … (cut here, the rest is in the updater's log)`
+        : error.message;
+    const sent = await send({
+      key,
+      alert: {
+        title: `Overseer on ${deviceName} cannot be renewed`,
+        summary: [
+          `${todo} The updater then carries on by itself.`,
+          `The app on ${deviceName} ${receipt.expires > now ? "stops" : "stopped"} opening on ${until}.`,
+          `Svartal reported: ${reason}`,
+        ].join("\n\n"),
+        expiresAt: new Date((Math.max(receipt.expires, now) + ALERT_KEEP_SEC) * 1000).toISOString(),
+      },
+    });
+    if (!sent) return;
+    const keys = [...(told?.keys ?? []), key];
+    await writeFile(statePath, JSON.stringify({ keys, expires: receipt.expires }), { mode: 0o600 });
+  };
+
+  return { renewed, failed };
 }
 
 export function formatXcodebuildFailure(
@@ -538,7 +608,8 @@ export interface SyncDeps {
   log: (msg: string) => void;
   readReceipt: () => Promise<IpadReceipt | null>;
   writeReceipt: (receipt: IpadReceipt) => Promise<void>;
-  clearAlert: () => Promise<void>;
+  /** Takes back what the owner was told, if the app now lasts longer than it did then. */
+  clearAlert: (expiresSec: number) => Promise<void>;
   fetchStableRelease: () => Promise<StableReleaseRecord>;
   queryInstalledApp: () => Promise<InstalledIpadApp>;
   queryRunningProcesses: () => Promise<Array<{ executable?: string }>>;
@@ -643,6 +714,7 @@ export async function runIpadSync(
     };
     if (decision.knownExpirySec > 0) {
       await deps.writeReceipt(nextReceipt);
+      await deps.clearAlert(decision.knownExpirySec);
     }
     return {
       outcome: "noop",
@@ -653,14 +725,22 @@ export async function runIpadSync(
     };
   }
 
-  const prepared = await deps.prepareCandidate(decision);
-  const verifiedExpiry = await deps.verifyCandidate(prepared.appPath, {
-    version: decision.targetVersion,
-    buildNumber: decision.targetBuildNumber,
+  const build = async () => {
+    const candidate = await deps.prepareCandidate(decision);
+    const expires = await deps.verifyCandidate(candidate.appPath, {
+      version: decision.targetVersion,
+      buildNumber: decision.targetBuildNumber,
+    });
+    if (expires <= decision.minExpirySec) {
+      throw new Error("Prepared app provisioning profile is not newer or has too little time left");
+    }
+    return { ...candidate, verifiedExpiry: expires };
+  };
+  const { verifiedExpiry, ...prepared } = await build().catch((error: Error) => {
+    throw new IpadBuildError(error.message, { cause: error });
   });
-  if (verifiedExpiry <= decision.minExpirySec) {
-    throw new Error("Prepared app provisioning profile is not newer or has too little time left");
-  }
+  // Signing works, whether or not the iPad can take the build right now.
+  await deps.clearAlert(verifiedExpiry);
 
   if (options.mode === "prepare") {
     deps.log(
@@ -720,7 +800,6 @@ export async function runIpadSync(
     updatedAt: finishedNow,
     lastVerifiedAt: finishedNow,
   });
-  await deps.clearAlert();
   deps.log(
     `Installed verified ${decision.action} ${after.version} (${after.bundleVersion}) valid until ${new Date(verifiedExpiry * 1000).toISOString()}`,
   );
@@ -731,6 +810,26 @@ export async function runIpadSync(
     expiresSec: verifiedExpiry,
     reason: decision.reason,
   };
+}
+
+/** One run of the updater. Returns its exit code. */
+export async function syncAndAlert(
+  options: Parameters<typeof runIpadSync>[0],
+  deps: SyncDeps,
+  alerts: ReturnType<typeof renewalAlerts>,
+): Promise<number> {
+  try {
+    const res = await runIpadSync(options, deps);
+    if (res.outcome !== "skipped" && res.outcome !== "checked") {
+      deps.log(`Result: ${res.outcome} (${res.reason})`);
+    }
+    return 0;
+  } catch (error) {
+    const reason = (error as Error).message || String(error);
+    deps.log(`iPad sync deferred: ${reason}`);
+    if (options.mode === "sync") await alerts.failed(error as Error, await deps.readReceipt());
+    return 1;
+  }
 }
 
 function timestampLog(msg: string): void {
@@ -867,6 +966,25 @@ async function fetchDaemonActivity(
   } catch {
     return null;
   }
+}
+
+/** Puts a report in the inbox of the daemon on this Mac, which alerts the owner's devices. */
+export async function reportToDaemon(
+  daemonUrl: string,
+  report: DeviceHealthReport,
+  home = homedir(),
+): Promise<void> {
+  const tokenPath = resolveControlTokenPath(daemonUrl, home);
+  if (!tokenPath) throw new Error("No control token for the daemon");
+  const token = (await readFile(tokenPath, "utf8")).trim();
+  const response = await fetch(`${daemonUrl}/v1/phone-inbox/device-health`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify(report),
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error(`The daemon answered ${response.status}`);
 }
 
 async function fetchStableReleaseFromOrigin(origin: string): Promise<StableReleaseRecord> {
@@ -1502,22 +1620,13 @@ async function runCli(argv: string[]): Promise<number> {
     targetOverride = stable;
   }
 
-  const maybeNotifyExpiring = async (remainingSec: number, reason: string) => {
-    if (!shouldNotifyIpadFailure({ mode, remainingSec, reason })) return;
-    const now = Math.floor(Date.now() / 1000);
-    const alertStat = await stat(alertPath).catch(() => null);
-    if (alertStat && now - alertStat.mtimeMs / 1000 <= ALERT_COOLDOWN_SEC) return;
-    const msg = formatIpadFailureNotification(config.deviceName, reason);
-    await $`osascript -e ${`display notification ${JSON.stringify(msg)} with title "Overseer iPad update needs attention"`}`
-      .quiet()
-      .nothrow();
-    const t = new Date();
-    if (existsSync(alertPath)) {
-      await utimes(alertPath, t, t);
-    } else {
-      await writeFile(alertPath, "", { mode: 0o600 });
-    }
-  };
+  const alerts = renewalAlerts({
+    statePath: alertPath,
+    deviceName: config.deviceName,
+    nowSec: () => Math.floor(Date.now() / 1000),
+    log: timestampLog,
+    report: (report) => reportToDaemon(daemonUrl, report),
+  });
 
   const deps: SyncDeps = {
     nowSec: () => Math.floor(Date.now() / 1000),
@@ -1535,9 +1644,7 @@ async function runCli(argv: string[]): Promise<number> {
       await writeFile(tmp, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
       await rename(tmp, receiptPath);
     },
-    clearAlert: async () => {
-      await unlink(alertPath).catch(() => {});
-    },
+    clearAlert: alerts.renewed,
     fetchStableRelease: () => fetchStableReleaseFromOrigin(origin),
     queryInstalledApp: async () => {
       const result = await devicectlJson<{ apps: InstalledIpadApp[] }>(config.deviceId, [
@@ -1621,27 +1728,8 @@ async function runCli(argv: string[]): Promise<number> {
     },
   };
 
-  const sync = async () => {
-    try {
-      const res = await runIpadSync(
-        { mode, force, deviceName: config.deviceName, targetOverride },
-        deps,
-      );
-      if (res.outcome !== "skipped" && res.outcome !== "checked") {
-        timestampLog(`Result: ${res.outcome} (${res.reason})`);
-      }
-      return 0;
-    } catch (error) {
-      const reason = (error as Error).message || String(error);
-      timestampLog(`iPad sync deferred: ${reason}`);
-      const receipt = await deps.readReceipt();
-      if (receipt) {
-        const remainingSec = receipt.expires - Math.floor(Date.now() / 1000);
-        await maybeNotifyExpiring(remainingSec, reason);
-      }
-      return 1;
-    }
-  };
+  const sync = () =>
+    syncAndAlert({ mode, force, deviceName: config.deviceName, targetOverride }, deps, alerts);
   if (mode !== "sync" || targetTag) return sync();
 
   const requestPath = prepareRequestPath(stateDir);

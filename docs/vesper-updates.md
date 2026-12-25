@@ -136,6 +136,16 @@ The installer discovers the paired iPad UDID and local Apple Development team, w
 - Before installing, the updater checks `devicectl` running processes and local `overseerd` (`GET /v1/android/devices/activity`). Background-suspended apps with no active control session or recent HTTP activity update automatically; active calls or foreground sessions defer cleanly without interruption.
 - Useful diagnostics: `bun run ios:updater -- --check` (read-only status) and `bun run ios:updater -- --prepare` (build and verify `candidate.app` without installing).
 
+### When the iPad app cannot be renewed
+
+The updater tells you through the Phone inbox of the daemon on Svartal, which alerts the companion phone, the iPad and the Mac. The notification itself says only to open Overseer. The inbox item names the reason, what to do and when the app expires.
+
+- A lost or expired Apple account in Xcode is reported as soon as a build finds it.
+- Any other failed build is reported once less than a day is left.
+- An iPad that is away or in use is not reported.
+
+Each problem is reported once. The item goes when a signature that lasts longer is built or found on the iPad. If the daemon does not answer, the next run tries again.
+
 ## Switch an existing Mac to the bundled daemon
 
 Use this once when moving from a checkout-backed LaunchAgent to a release containing

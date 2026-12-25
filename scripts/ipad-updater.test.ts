@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import type { DeviceHealthReport } from "../packages/protocol/src/phone-inbox.ts";
 import { $ } from "bun";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ALERT_WINDOW_SEC,
   candidateMetadataMatches,
   canSkipDevicePoll,
   compareSemver,
@@ -13,7 +13,6 @@ import {
   decideIpadSyncAction,
   evaluateDeviceIdle,
   fingerprintArcoreKey,
-  formatIpadFailureNotification,
   formatXcodebuildFailure,
   isSingleDeviceLocalProfile,
   isXcodeSigningAccountError,
@@ -21,10 +20,12 @@ import {
   parseStableReleaseRecord,
   profileMatchesTarget,
   renderLaunchAgentPlist,
+  renewalAlerts,
+  reportToDaemon,
   RENEW_WINDOW_SEC,
   resolveGitCommitForTarget,
   runIpadSync,
-  shouldNotifyIpadFailure,
+  syncAndAlert,
   syncBuildWorkspace,
   syncUntilNoRequest,
   waitForPublishedRelease,
@@ -383,7 +384,7 @@ describe("ipad-updater pure logic", () => {
     expect(plist).toContain("<key>ProcessType</key>\n\t<string>Interactive</string>");
   });
 
-  test("formats xcodebuild failure errors cleanly, scrubs secrets, and classifies signing-account notifications", () => {
+  test("formats xcodebuild failure errors cleanly, scrubs secrets, and knows a lost account", () => {
     const formatted = formatXcodebuildFailure(
       65,
       [
@@ -409,37 +410,6 @@ describe("ipad-updater pure logic", () => {
 
     expect(isXcodeSigningAccountError(formatted)).toBe(true);
     expect(isXcodeSigningAccountError("Overseer has an active control session")).toBe(false);
-    expect(
-      shouldNotifyIpadFailure({
-        mode: "sync",
-        remainingSec: 1.5 * DAY_SEC,
-        reason: formatted,
-      }),
-    ).toBe(true);
-    expect(
-      shouldNotifyIpadFailure({
-        mode: "sync",
-        remainingSec: 1.5 * DAY_SEC,
-        reason: "Skadi unreachable on Wi-Fi",
-      }),
-    ).toBe(false);
-    expect(
-      shouldNotifyIpadFailure({
-        mode: "sync",
-        remainingSec: ALERT_WINDOW_SEC - 60,
-        reason: "Skadi unreachable on Wi-Fi",
-      }),
-    ).toBe(true);
-    expect(
-      shouldNotifyIpadFailure({
-        mode: "prepare",
-        remainingSec: 60,
-        reason: formatted,
-      }),
-    ).toBe(false);
-    expect(formatIpadFailureNotification("Skadi", formatted)).toContain(
-      "Xcode Settings → Accounts",
-    );
   });
 
   test("invalidates cached candidate reuse when ARCore iOS key presence or value changes", () => {
@@ -763,4 +733,184 @@ describe("runIpadSync orchestration", () => {
       ]),
     ).toEqual({ live: false, index: 1 });
   });
+});
+
+/** What xcodebuild printed on the release Mac when Xcode had no Apple account any more. */
+const noAccount = () =>
+  new Error(
+    formatXcodebuildFailure(
+      65,
+      "/tmp/build/App.xcodeproj: error: No Accounts: Add a new account in Accounts settings. (in target 'App' from project 'App')\n** BUILD FAILED **",
+      "",
+    ),
+  );
+const unreachable = () =>
+  new Error("devicectl info apps failed (1): ERROR: The specified device was not found.");
+
+/** The updater with a build about to expire, and a daemon that takes its reports. */
+async function updater(daysLeft: number) {
+  const directory = await mkdtemp(join(tmpdir(), "overseer-ipad-alerts-"));
+  const world = {
+    now: NOW,
+    build: undefined as Error | undefined,
+    device: undefined as Error | undefined,
+    isDaemonDown: false,
+    /** The app was renewed without the updater, which finds the newer profile. */
+    renewedByHand: false,
+  };
+  const reports: DeviceHealthReport[] = [];
+  const expires = NOW + daysLeft * DAY_SEC;
+  let app = makeInstalled("10.3.0", OLD_URL);
+  let built = app.bundleVersion;
+  const { deps, logs } = makeDeps({
+    nowSec: () => world.now,
+    fetchStableRelease: async () => makeStable("10.3.0", COMMIT_A),
+    queryInstalledApp: async () => {
+      if (world.device) throw world.device;
+      return world.renewedByHand ? { ...app, url: NEW_URL } : app;
+    },
+    newestCachedProfileExpiry: async () => (world.renewedByHand ? world.now + 7 * DAY_SEC : null),
+    prepareCandidate: async (plan) => {
+      if (world.build) throw world.build;
+      built = String(plan.targetBuildNumber);
+      return {
+        appPath: "/tmp/candidate.app",
+        expiresSec: world.now + 7 * DAY_SEC,
+        commit: plan.targetCommit,
+      };
+    },
+    verifyCandidate: async () => world.now + 7 * DAY_SEC,
+    installApp: async () => {
+      app = { ...app, bundleVersion: built, url: NEW_URL };
+      return NEW_URL;
+    },
+  });
+  await deps.writeReceipt({ ...(await deps.readReceipt())!, expires });
+  const alerts = renewalAlerts({
+    statePath: join(directory, "warning"),
+    deviceName: "Skadi",
+    nowSec: () => world.now,
+    log: (message) => logs.push(message),
+    report: async (report) => {
+      if (world.isDaemonDown) throw new Error("The daemon did not answer");
+      reports.push(report);
+    },
+  });
+  deps.clearAlert = alerts.renewed;
+  /** Every run of the updater, 15 minutes apart. */
+  const attempts = async (count = 1) => {
+    for (let attempt = 0; attempt < count; attempt++) {
+      world.now += 15 * 60;
+      await syncAndAlert({ mode: "sync", force: false, deviceName: "Skadi" }, deps, alerts);
+    }
+  };
+  return { world, reports, attempts, expires, deps };
+}
+
+describe("telling the owner that the app cannot be renewed", () => {
+  test("a lost Apple account is told once, with what to do and when the app expires", async () => {
+    const { world, reports, attempts, expires } = await updater(1.9);
+    world.build = noAccount();
+    await attempts(8);
+
+    expect(reports).toHaveLength(1);
+    const { key, alert } = reports[0]!;
+    expect(key).toBe("ipad-renewal:account");
+    expect(alert!.title).toBe("Overseer on Skadi cannot be renewed");
+    expect(alert!.summary).toContain("Settings → Accounts");
+    expect(alert!.summary).toContain("No Accounts: Add a new account in Accounts settings.");
+    expect(alert!.summary).toContain(
+      new Date(expires * 1000).toLocaleString("en-GB", { dateStyle: "full", timeStyle: "short" }),
+    );
+    expect(Date.parse(alert!.expiresAt)).toBeGreaterThan(expires * 1000);
+  });
+
+  test("it is told as soon as a build finds it, however long the app has left", async () => {
+    const { world, reports, attempts, deps } = await updater(6);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.build = noAccount();
+    await attempts();
+    expect(reports.map(({ key }) => key)).toEqual(["ipad-renewal:account"]);
+  });
+
+  test("renewal that works again takes the alert back, and a new problem is told again", async () => {
+    const { world, reports, attempts } = await updater(1.9);
+    world.build = noAccount();
+    await attempts(2);
+    world.build = undefined;
+    await attempts(3);
+    expect(reports.map(({ key, alert }) => [key, !!alert])).toEqual([
+      ["ipad-renewal:account", true],
+      ["ipad-renewal:account", false],
+    ]);
+
+    // The next signature is about to expire, and the account is gone again.
+    world.now += 6 * DAY_SEC;
+    world.build = noAccount();
+    await attempts(3);
+    expect(reports.slice(2).map(({ alert }) => !!alert)).toEqual([true]);
+  });
+
+  test("an app renewed without the updater takes the alert back", async () => {
+    const { world, reports, attempts } = await updater(1.9);
+    world.build = noAccount();
+    await attempts();
+    world.renewedByHand = true;
+    await attempts(2);
+    expect(reports.map(({ alert }) => !!alert)).toEqual([true, false]);
+  });
+
+  test("an iPad that is away is no alert, also when the app is about to expire", async () => {
+    const { world, reports, attempts } = await updater(0.1);
+    world.device = unreachable();
+    await attempts(8);
+    expect(reports).toEqual([]);
+  });
+
+  test("another build failure is told only once the app has less than a day left", async () => {
+    const { world, reports, attempts } = await updater(1.5);
+    world.build = new Error("xcodebuild failed (65): Command CompileSwift failed");
+    await attempts(4);
+    expect(reports).toEqual([]);
+
+    world.now += DAY_SEC;
+    await attempts(4);
+    expect(reports.map(({ key }) => key)).toEqual(["ipad-renewal:build"]);
+    expect(reports[0]!.alert!.summary).toContain("Command CompileSwift failed");
+  });
+
+  test("a report that does not arrive is sent with the next run, and then only once", async () => {
+    const { world, reports, attempts } = await updater(1.9);
+    world.build = noAccount();
+    world.isDaemonDown = true;
+    await attempts(3);
+    world.isDaemonDown = false;
+    await attempts(3);
+    expect(reports).toHaveLength(1);
+  });
+});
+
+test("a report goes to the daemon on this Mac, and only its yes counts as told", async () => {
+  const home = await mkdtemp(join(tmpdir(), "overseer-ipad-report-"));
+  await mkdir(join(home, ".overseer"));
+  const seen: unknown[] = [];
+  let status = 200;
+  using daemon = Bun.serve({
+    port: 0,
+    fetch: async (request) => {
+      const { pathname } = new URL(request.url);
+      seen.push([pathname, request.headers.get("authorization"), await request.json()]);
+      return new Response("{}", { status });
+    },
+  });
+  const url = `http://127.0.0.1:${daemon.port}`;
+  const report = { key: "ipad-renewal:account", alert: null };
+  await expect(reportToDaemon(url, report, home)).rejects.toThrow("No control token");
+
+  await writeFile(join(home, ".overseer", "control-token"), "test-token\n");
+  await reportToDaemon(url, report, home);
+  expect(seen).toEqual([["/v1/phone-inbox/device-health", "Bearer test-token", report]]);
+  status = 404;
+  await expect(reportToDaemon(url, report, home)).rejects.toThrow("404");
+  await rm(home, { recursive: true });
 });
