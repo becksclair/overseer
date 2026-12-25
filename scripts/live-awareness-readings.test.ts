@@ -96,6 +96,31 @@ describe("the reader", () => {
     for (const truth of ["2027-01-06", "180.00", "53.10"]) expect(shown).not.toContain(truth);
   });
 
+  test("is shown each reply alone where one among many could be passed over", async () => {
+    const spoken = ["Sí, ahora.", "Done.", "Anything else?"].map((text) => ({
+      who: "assistant" as const,
+      text,
+    }));
+    const answers = await readAnswers(
+      "key",
+      [{ id: "language", ask: "Which language?", is: "en", each: true }],
+      { ...sitting, lines: [{ who: "owner", text: "Send it." }, ...spoken] },
+      { usd: 0 },
+      async (...request) => {
+        const shown = JSON.stringify(request[2]);
+        const [reply, ...others] = spoken.filter(({ text }) => shown.includes(text));
+        expect(others).toEqual([]);
+        const language = reply!.text === "Sí, ahora." ? "es" : "en";
+        return JSON.stringify({
+          answers: [{ id: "language", stated: [language], evidence: reply!.text }],
+        });
+      },
+    );
+    expect(answers).toEqual([
+      { id: "language", stated: ["es", "en"], evidence: "Sí, ahora.; Done." },
+    ]);
+  });
+
   test("is refused when it leaves a question out or answers one twice", async () => {
     for (const answers of [[right[0]!], [...right, right[0]!]])
       await expect(

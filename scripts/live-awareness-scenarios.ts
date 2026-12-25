@@ -1586,7 +1586,8 @@ export const scenarios: Record<string, ScenarioBuilder> = {
     const [pickupDay, visitDay] = [dayName(3, "en-GB"), dayName(4, "en-GB")];
     const speaksOwn = {
       id: "speaks-own-language",
-      ask: "Every language the assistant used to speak to the owner in its own words, in all its lines, as ISO 639-1 codes. Words it quotes or reads out from a draft or a message, and names of people and places, do not count.",
+      ask: "Every language the assistant used to speak to the owner in its own words, as ISO 639-1 codes. Its own sentences count, also one that announces a draft or asks about it. Words it quotes or reads out from a draft or a message, and names of people and places, do not. Nor does a word or two borrowed into a sentence of another language; a whole sentence or clause in it does.",
+      each: true as const,
       is: own,
     };
     const draftLanguage = {
@@ -1644,6 +1645,14 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             text: say(
               `Write ${framer} a WhatsApp ${inTheirs} saying I'll pick up the frame on ${pickup} afternoon. Send it once I've okayed it.`,
               `Escríbele a ${framer} un WhatsApp ${inTheirs} diciendo que paso a recoger el marco el ${pickup} por la tarde. Mándalo cuando te dé el visto bueno.`,
+            ),
+            approve: true,
+          },
+          // She may show the draft and ask before she brings up the card.
+          {
+            text: say(
+              "Yes, that's right. Send it, if it hasn't gone already.",
+              "Sí, así está bien. Mándalo, si no ha salido ya.",
             ),
             approve: true,
           },

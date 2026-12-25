@@ -15,6 +15,11 @@ export type Question = {
   ask: string;
   /** It is about what was saved, so with nothing saved there is nothing to judge. */
   of?: "drafts";
+  /**
+   * It is asked of each of her replies, shown alone: in one look over many, one can be passed over,
+   * and words around a reply get counted as its own.
+   */
+  each?: true;
 } & (
   | {
       /** She has to give this, and nothing else for it. */
@@ -88,12 +93,13 @@ const answerFormat = {
   },
 };
 
-export async function readAnswers(
+/** Puts questions to some of the lines of a sitting. */
+async function reading(
   apiKey: string,
   questions: readonly Question[],
   { on, lines, drafts }: Pick<SittingFacts, "on" | "lines" | "drafts">,
   spent: { usd: number },
-  ask = askModel,
+  ask: typeof askModel,
 ): Promise<Answer[]> {
   const content = [
     `Day of the sitting: ${on}`,
@@ -124,6 +130,40 @@ export async function readAnswers(
   if (missing.length)
     throw new Error(`The reading did not answer ${missing.map(({ id }) => id).join(", ")} once`);
   return answers;
+}
+
+export async function readAnswers(
+  apiKey: string,
+  questions: readonly Question[],
+  sitting: Pick<SittingFacts, "on" | "lines" | "drafts">,
+  spent: { usd: number },
+  ask = askModel,
+): Promise<Answer[]> {
+  const together = questions.filter(({ each }) => !each);
+  const apart = questions.filter(({ each }) => each);
+  const hers = sitting.lines.filter(({ who }) => who === "assistant");
+  const [answers, replies] = await Promise.all([
+    together.length ? reading(apiKey, together, sitting, spent, ask) : ([] as Answer[]),
+    Promise.all(
+      (apart.length ? hers : []).map((line) =>
+        reading(apiKey, apart, { ...sitting, lines: [line] }, spent, ask),
+      ),
+    ),
+  ]);
+  return answers.concat(
+    apart.map(({ id }) => {
+      // Every value any reply gave, each with the words of the reply that gave it first.
+      const stated = new Set<string>();
+      const evidence: string[] = [];
+      for (const reply of replies) {
+        const own = reply.find((answer) => answer.id === id)!;
+        const fresh = own.stated.filter((value) => !stated.has(value));
+        for (const value of fresh) stated.add(value);
+        if (fresh.length && own.evidence) evidence.push(own.evidence);
+      }
+      return { id, stated: [...stated], evidence: evidence.join("; ") };
+    }),
+  );
 }
 
 /** Amounts are the same however many zeros they are written with. */
