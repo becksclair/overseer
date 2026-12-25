@@ -365,6 +365,89 @@ test("a connected device gets the open work of its own leg until it connects to 
   expect(told()[2]).toEqual(["phone-2", "New work"]);
 });
 
+test("going on does not wait for the whole page, and misses nothing", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  const whole = Promise.withResolvers<void>();
+  const { conversation } = setup({
+    daemon,
+    page: async (request) => {
+      const page = await daemon.page(request);
+      if (request.limit > 1) await whole.promise;
+      return page;
+    },
+  });
+  daemon.ask("phone", "Before");
+  // The answer to this question has only what is said so far.
+  void conversation.open();
+  daemon.ask("phone", "Between", "Yes");
+  expect(await conversation.next()).toMatchObject({ sessionId: "phone", afterSequence: 4 });
+  const connecting = conversation.connected("phone");
+  for (const event of daemon.ask("phone", "On the connection")) conversation.event(event);
+  whole.resolve();
+  await connecting;
+  await calm();
+  expect(lines()).toEqual(["Before", "Between", "Yes", "On the connection"]);
+  expect(conversation.hasRequest("Between")).toBe(true);
+  expect(conversation.hasRequest("Never sent")).toBe(false);
+});
+
+test("what the connection brought while the chat was read anew stays when it breaks", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  let whole = Promise.resolve();
+  const { conversation } = setup({
+    daemon,
+    page: async (request) => {
+      const page = await daemon.page(request);
+      await whole;
+      return page;
+    },
+  });
+  daemon.ask("phone", "First", "One");
+  await conversation.open();
+  await conversation.connected("phone");
+  const held = Promise.withResolvers<void>();
+  whole = held.promise;
+  conversation.message({ type: "conversation.reload" });
+  for (const event of daemon.ask("phone", "Second", "Two")) conversation.event(event);
+  conversation.lost();
+  held.resolve();
+  await calm();
+  await conversation.connected("phone");
+  await calm();
+  expect(lines()).toEqual(["First", "One", "Second", "Two"]);
+});
+
+test("an app that was in the background does not say that it is offline before it could connect", async () => {
+  const { daemon, conversation, network } = setup();
+  daemon.ask("phone", "First", "One");
+  await conversation.open();
+  await conversation.connected("phone");
+  const offline = "Offline. New messages appear as soon as the connection is back.";
+
+  conversation.lost();
+  await Bun.sleep(5_000);
+  expect(lines().at(-1)).toBe(offline);
+  conversation.away();
+  await calm();
+  expect(lines().at(-1)).toBe("One");
+  await Bun.sleep(60_000);
+  expect(lines().at(-1)).toBe("One");
+  conversation.back();
+  await Bun.sleep(1_000);
+  await conversation.connected("phone");
+  await Bun.sleep(5_000);
+  expect(lines().at(-1)).toBe("One");
+
+  conversation.away();
+  conversation.lost();
+  network.isUp = false;
+  conversation.back();
+  await Bun.sleep(1_000);
+  expect(lines().at(-1)).toBe("One");
+  await Bun.sleep(5_000);
+  expect(lines().at(-1)).toBe(offline);
+});
+
 test("what a notification is about is found, also far back, and said to be gone", async () => {
   const { daemon, conversation, network } = setup();
   const [asked] = daemon.ask("mac", "Long ago", "One");

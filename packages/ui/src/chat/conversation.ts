@@ -109,6 +109,8 @@ export function createConversation(options: ConversationOptions) {
   /** The last event of each leg that the chat has. */
   let known = new Map<string, number>();
   let tasks = new Map<string, OpenTask>();
+  /** Every request that the chat has something of. */
+  const requests = new Set<string>();
   const devices = new Map<string, ConversationDevice>();
   let leg: ConversationLeg | undefined;
   /** The leg this device writes to: the one it is connected to, or else the one it was given. */
@@ -116,6 +118,10 @@ export function createConversation(options: ConversationOptions) {
   /** The leg whose events the app got last. */
   let told: string | undefined;
   let connected = false;
+  /** The leg was named while the chat was still read, so the page has to reach as far as this. */
+  let named: ConversationLeg | undefined;
+  /** Nobody looks at the app. */
+  let isAway = false;
   let through: string | undefined;
   let before: string | null = null;
   let since = Number.NEGATIVE_INFINITY;
@@ -145,6 +151,7 @@ export function createConversation(options: ConversationOptions) {
   }
   function follow(event: EventEnvelope) {
     if (event.taskId === undefined) return;
+    requests.add(event.taskId);
     const next = openTask(event, tasks.get(event.taskId));
     if (next) tasks.set(event.taskId, next);
     else tasks.delete(event.taskId);
@@ -237,9 +244,10 @@ export function createConversation(options: ConversationOptions) {
     const { sessionId, afterSequence } = leg;
     known.set(sessionId, Math.max(known.get(sessionId) ?? 0, afterSequence));
     setOwn(connected ? own : sessionId);
-    const arrived = waiting.flatMap((message) =>
-      message.type === "conversation.event" ? message.event : [],
-    );
+    const arrived = waiting
+      .flatMap((message) => (message.type === "conversation.event" ? message.event : []))
+      .filter((event) => event.sessionId === own);
+    arrived.forEach(take);
     told = own;
     options.onNewest?.(
       leg,
@@ -265,14 +273,21 @@ export function createConversation(options: ConversationOptions) {
     notice = next;
     timeline.setNotice(notice);
   }
-  const outOfReach = () => say(through === undefined ? OUT_OF_REACH : OFFLINE);
+  function outOfReach() {
+    if (isAway) return say(through === undefined ? LOADING : undefined);
+    say(through === undefined ? OUT_OF_REACH : OFFLINE);
+  }
+  function expectConnection() {
+    clearTimeout(breakTimer);
+    breakTimer = setTimeout(outOfReach, BREAK_MS);
+  }
   /** A question was answered. Without a connection new messages still do not arrive. */
   function settled() {
     tryOlderAgain();
     if (connected) return say(undefined);
     if (notice === OFFLINE) return;
     say(undefined);
-    breakTimer = setTimeout(outOfReach, BREAK_MS);
+    expectConnection();
   }
   function tryOlderAgain() {
     if (!olderFailed) return;
@@ -280,16 +295,33 @@ export function createConversation(options: ConversationOptions) {
     timeline.setOlder("more");
   }
 
+  /** Whether this page has all that the connection to the named leg does not send. */
+  function reachesNamed({ leg: found, events, open }: ConversationPage) {
+    if (!named) return true;
+    const { sessionId, afterSequence } = named;
+    if (found.sessionId === sessionId && found.afterSequence >= afterSequence) return true;
+    return [...events, ...open].some(
+      (event) => event.sessionId === sessionId && event.sequence >= afterSequence,
+    );
+  }
+  async function readNewest() {
+    const limit = CONVERSATION_PAGE_DEFAULT_LIMIT;
+    const page = await options.page({ limit });
+    // Asked after the leg was named, a page has everything up to then.
+    return reachesNamed(page) ? page : options.page({ limit });
+  }
+
   /** Reads the conversation anew, back to where the reader is. Tries until it works. */
   function load(): Promise<void> {
     const run = ++reading;
     isBehind = true;
     readingOlder = undefined;
+    named = undefined;
     loading = (async () => {
       if (through === undefined) say(LOADING);
       for (let failures = 1; ; failures++) {
         try {
-          const newest = await options.page({ limit: CONVERSATION_PAGE_DEFAULT_LIMIT });
+          const newest = await readNewest();
           const pages: ConversationPage[] = [];
           const reached = () => pages.at(-1) ?? newest;
           for (;;) {
@@ -403,7 +435,18 @@ export function createConversation(options: ConversationOptions) {
      */
     async next(): Promise<ConversationLeg> {
       const life = lives;
-      if (leg && !loading) {
+      if (!leg || loading) {
+        // Going on does not wait for the whole page.
+        if (!loading) void load();
+        const found = await options.page({ limit: 1 }).then(
+          (page) => page.leg,
+          () => undefined,
+        );
+        if (life === lives && found && loading) {
+          leg = named = found;
+          if (!connected) setOwn(found.sessionId);
+        }
+      } else {
         const [newest] = await Promise.all([options.page({ limit: 1 }), catchUp()]);
         if (life === lives && !loading) {
           leg = newest.leg;
@@ -417,7 +460,7 @@ export function createConversation(options: ConversationOptions) {
       }
       for (;;) {
         if (life !== lives) throw new Error("This device was signed out");
-        if (leg && !loading) break;
+        if (leg && (!loading || leg === named)) break;
         await (loading ?? load());
       }
       const { sessionId, afterSequence } = leg;
@@ -436,8 +479,25 @@ export function createConversation(options: ConversationOptions) {
       if (!connected) return;
       connected = false;
       isBehind = true;
-      waiting = [];
-      breakTimer ??= setTimeout(outOfReach, BREAK_MS);
+      // The next connection does not send again what this one brought.
+      waiting = loading
+        ? waiting.filter(
+            (message) => message.type === "conversation.event" && message.event.sessionId === own,
+          )
+        : [];
+      if (breakTimer === undefined) expectConnection();
+    },
+    /** Nobody looks at the app now, so it does not say that the connection is gone. */
+    away() {
+      isAway = true;
+      if (notice !== undefined) outOfReach();
+    },
+    /** The app is in front again. A connection that is quickly back is not worth a word. */
+    back() {
+      isAway = false;
+      again?.();
+      tryOlderAgain();
+      if (!connected) expectConnection();
     },
     /** Tries at once what failed, for example when the network is back. */
     retry() {
@@ -463,6 +523,8 @@ export function createConversation(options: ConversationOptions) {
       receive(message);
       showElsewhere();
     },
+    /** Whether the chat has something of this request, so that it arrived. */
+    hasRequest: (taskId: string) => requests.has(taskId),
     /** What the task of this device's leg does now, in a few words. */
     caption: (taskId: string | undefined) =>
       own === undefined ? undefined : projections.get(own)?.caption(taskId),
@@ -493,7 +555,8 @@ export function createConversation(options: ConversationOptions) {
       say(undefined);
       forget();
       devices.clear();
-      leg = through = own = told = undefined;
+      requests.clear();
+      leg = named = through = own = told = undefined;
       before = null;
       since = Number.NEGATIVE_INFINITY;
       connected = olderFailed = false;
