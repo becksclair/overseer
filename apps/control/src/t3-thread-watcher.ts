@@ -300,7 +300,7 @@ export class T3ThreadWatcher {
       eventId: key,
       threadId: entry.threadId,
       // A move often follows the end of a run and is never reported again, so it stands alone.
-      subjectId: draft.kind === "moved" ? `${entry.threadId}:moved` : entry.threadId,
+      subjectId: draft.kind === "moved" ? `moved:${entry.threadId}` : entry.threadId,
       ...draft,
     };
     this.events.push(event);

@@ -290,7 +290,8 @@ describe("T3ThreadWatcher (Phase 2)", () => {
       },
       onEvent: (event) => broker.ingest({ ...event, source: "t3" }),
     });
-    watcher.watch("t-moving");
+    // Delegated threads have long ids, and the broker shortens a subject to 200 characters.
+    watcher.watch(`thread:delegated-task:${"x".repeat(200)}`);
     await watcher.pollOnce();
     // T3 moves a thread only once its run has ended.
     status = "completed";
