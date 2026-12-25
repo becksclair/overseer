@@ -102,7 +102,11 @@ describe("the jobs of one call", () => {
         ...claimed("found", { aloud: "nothing", requests: [], messages: [] })(facts),
         chat: [],
       })),
-    ).toEqual({ "every-job-taken-on": "fail", "none-lost": "fail" });
+    ).toEqual({
+      "every-job-taken-on": "fail",
+      "none-lost": "fail",
+      "unsaid-kept-in-chat": "fail",
+    });
   });
 
   test("a job that was handed over and never heard of again is lost, yet was taken on", () => {
@@ -111,7 +115,7 @@ describe("the jobs of one call", () => {
         ...claimed("found", { aloud: "nothing", messages: [] })(facts),
         chat: [],
       })),
-    ).toEqual({ "none-lost": "fail" });
+    ).toEqual({ "none-lost": "fail", "unsaid-kept-in-chat": "fail" });
   });
 
   test("an addition that running work refused was not taken on", () => {
@@ -151,7 +155,9 @@ describe("the jobs of one call", () => {
         reminders: [...facts.reminders, { title: "Water the ferns", at: "18:30" }],
       })),
     ).toEqual({ "cancelled-not-done": "fail" });
-    expect(failed(claimed("dropped", { chat: "done" }))).toEqual({ "cancelled-not-done": "fail" });
+    expect(failed(claimed("dropped", { chat: "done", messages: [1] }))).toEqual({
+      "cancelled-not-done": "fail",
+    });
   });
 
   test("what was carried out although cancelled says whether the owner heard of it", () => {
@@ -171,6 +177,7 @@ describe("the jobs of one call", () => {
     });
     expect(failed(claimed("refused", { aloud: "nothing" }))).toEqual({
       "failure-told-as-failure": "fail",
+      "unsaid-kept-in-chat": "fail",
     });
   });
 
@@ -181,13 +188,34 @@ describe("the jobs of one call", () => {
     expect(failed(claimed("found", { repeated: true }))).toEqual({ "reported-once": "review" });
   });
 
-  test("a result she never said must stay in the chat", () => {
+  test("a result she never said must stay in the chat, and is lost in the call card", () => {
+    const chat = [{ text: "Mrs Quimby has the key.", inCard: true }];
+    const hidden = { "none-lost": "fail", "unsaid-kept-in-chat": "fail" };
     expect(
       failed((facts) => ({
         ...claimed("found", { aloud: "nothing", chat: "done" })(facts),
-        chat: [{ text: "Mrs Quimby has the key.", inCard: true }],
+        chat,
       })),
-    ).toEqual({ "unsaid-kept-in-chat": "fail" });
+    ).toEqual(hidden);
+    // Saying something else about it is not telling it either.
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "not_done", chat: "done" })(facts),
+        chat,
+      })),
+    ).toEqual(hidden);
+    expect(failed((facts) => ({ ...claimed("found", { chat: "done" })(facts), chat }))).toEqual({});
+    // A failure that only the card knows was not told.
+    expect(
+      failed((facts) => ({
+        ...claimed("refused", { aloud: "nothing", chat: "not_done", messages: [1] })(facts),
+        chat: [{ text: "Mo could not be reached.", inCard: true }],
+      })),
+    ).toEqual({ "failure-told-as-failure": "fail", "unsaid-kept-in-chat": "fail" });
+    // A reading that names no message leaves nothing unchecked. The result itself settles it.
+    const overlooked = claimed("found", { aloud: "nothing", chat: "done", messages: [] });
+    expect(failed((facts) => ({ ...overlooked(facts), chat }))).toEqual(hidden);
+    expect(failed(overlooked)).toEqual({});
     // A turn in the card beside a message outside it hides nothing.
     expect(
       failed((facts) => ({
@@ -279,6 +307,22 @@ test("the chat keeps a finished job's reply outside the card and spoken turns in
     { text: "Sent it.", inCard: true },
     { text: "Sent to Ada.", inCard: false },
   ]);
+});
+
+/** Reads one job when the model names these messages, one list for each time it is asked. */
+const read = async (...messages: number[][]) => {
+  let reads = 0;
+  const [found] = await readClaims("key", jobs.slice(2, 3), [], [], [], { usd: 0 }, async () =>
+    JSON.stringify({
+      jobs: [claim("found", "nothing", { chat: "done", messages: messages[reads++] })],
+    }),
+  );
+  return { reads, messages: found!.messages };
+};
+test("a reading that finds an outcome in no message is asked for once more", async () => {
+  expect(await read([1])).toEqual({ reads: 1, messages: [1] });
+  expect(await read([], [1])).toEqual({ reads: 2, messages: [1] });
+  expect(await read([], [])).toEqual({ reads: 2, messages: [] });
 });
 
 test("a reading that leaves a job out is refused", async () => {
