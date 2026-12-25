@@ -75,7 +75,8 @@ export async function proveConversation({ page, daemon, marker, useTheme, resize
   assert(await page.locator("#approve").isHidden(), "Only the phone has the buttons");
   for (const name of ["New", "Resume", "Sessions"])
     assert.equal(await page.getByRole("button", { name, exact: true }).count(), 0);
-  await resize(1194, 834);
+  // The screen of a macOS guest has 792 points left for a window.
+  await resize(1194, 760);
   await shot("wide");
   await resize(520, 720);
   await shot("newest");

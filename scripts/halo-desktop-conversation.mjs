@@ -700,8 +700,9 @@ export async function proveUnsent(page, { served }) {
   await page.evaluate(() => {
     localStorage.setItem("qa-offline", "1");
     IDBObjectStore.prototype.put = function () {
+      const request = this.count();
       this.transaction.abort();
-      return this.count();
+      return request;
     };
     window.qaCall.drop();
   });
