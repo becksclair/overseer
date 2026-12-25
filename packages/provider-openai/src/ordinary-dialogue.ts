@@ -18,7 +18,10 @@ type Answer = {
   final?: boolean;
   /** She spoke before the caller did. */
   isGreeting: boolean;
-  /** Only the finished result of a task made her speak, and the operator keeps that result. */
+  /**
+   * All that she was given since she last spoke is one finished result of a task, and nothing came
+   * while she spoke of it. The operator keeps that result. In doubt, her own words are kept too.
+   */
   isDelivery: boolean;
   isKeptOut?: boolean;
 };
@@ -53,7 +56,8 @@ export class OrdinaryDialogueTracker {
   private readonly appends = new Map<string, string>();
   private reattaching = false;
   private callerOnly = false;
-  private delivered = false;
+  /** What she was given to speak of since she last began to. */
+  given: "nothing" | "result" | "more" = "nothing";
 
   constructor(
     private readonly providerSessionId: string,
@@ -79,19 +83,27 @@ export class OrdinaryDialogueTracker {
     this.reattaching = true;
   }
 
-  sent(kind: string, id: string) {
-    this.delivered = false;
+  /** A silent note only closes a handoff. She has nothing to pass on from it. */
+  sent(kind: string, id: string, isNote = false) {
+    if (!isNote) {
+      this.given = "more";
+      if (this.answer && !this.answer.final) this.answer.isDelivery = false;
+    }
     this.appends.set(id, `session.${kind}.appended`);
     if (this.appends.size > 32) this.appends.delete(this.appends.keys().next().value!);
   }
 
-  /** The finished result of a task was just sent. What she says to that alone is kept with it. */
-  resultSent(isSpeaking: boolean) {
-    this.delivered = !isSpeaking;
+  /** All parts of a finished result were sent. Before the first of them, she had been given this. */
+  resultSent(before: OrdinaryDialogueTracker["given"], isSpeaking: boolean) {
+    if (before === "nothing" && !isSpeaking) this.given = "result";
+  }
+
+  private callerSpoke() {
+    if (this.given === "result") this.given = "more";
   }
 
   speechStarted() {
-    this.delivered = false;
+    this.callerSpoke();
     if (this.answer) this.answer.onset ??= Date.now();
   }
 
@@ -162,9 +174,9 @@ export class OrdinaryDialogueTracker {
           end,
           queuedUntil: receivedAt + (end - start),
           isGreeting: this.latest.user === undefined,
-          isDelivery: this.delivered,
+          isDelivery: this.given === "result",
         };
-        this.delivered = false;
+        this.given = "nothing";
         if (last && !last.answer) last.answer = answer;
         else this.replies.push(answer);
         this.answer = answer;
@@ -188,7 +200,7 @@ export class OrdinaryDialogueTracker {
       }
       return;
     }
-    this.delivered = false;
+    this.callerSpoke();
     // A short question may reach us entirely after Live has begun answering. What she said before
     // it cannot be that answer.
     const index = this.replies.findIndex((reply) => end <= reply.start);

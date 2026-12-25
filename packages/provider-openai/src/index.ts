@@ -8407,6 +8407,7 @@ export class OpenAiLiveGateway {
     // results leave it open, just like the scheduled nudges.
     const pending =
       nativeId && (call.work?.callId === nativeId || call.work?.folded.includes(nativeId));
+    const isNote = kind === "conclude";
     if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
     try {
       const id = `overseer_${kind}_${++call.appends}`;
@@ -8421,7 +8422,7 @@ export class OpenAiLiveGateway {
       );
       call.unmeteredTokens += (byteLength(text) / MAX_APPEND_CHARS) * APPEND_TOKENS;
       if (kind === "commentary" && nativeId && !pending) call.delegations.set(nativeId, "released");
-      call.ordinary?.sent(kind, id);
+      call.ordinary?.sent(kind, id, isNote);
       if (kind === "commentary") call.lastTranscriptAt = Date.now();
       told(true);
       return true;
@@ -8467,6 +8468,7 @@ export class OpenAiLiveGateway {
       typeof input.output === "object" && input.output !== null ? input.output : {}
     ) as Record<string, unknown>;
     const id = input.providerCallId;
+    const givenBefore = call.ordinary?.given;
     // A result that does not reach the call is reported, so it is not recorded as delivered.
     const send = (
       kind: "commentary" | "thinking" | "conclude",
@@ -8551,8 +8553,8 @@ export class OpenAiLiveGateway {
         : [];
       deliverResult(outputPrompts.questionPrompt({ prompt: spoken(output.prompt), choices }));
     }
-    if (output.status === "completed" && trimmed(output.summary))
-      call.ordinary?.resultSent(!!call.open.assistant);
+    if (givenBefore && output.status === "completed" && trimmed(output.summary))
+      call.ordinary?.resultSent(givenBefore, !!call.open.assistant);
     if (
       call.pendingEnd?.waitingForResult &&
       (output.status === "completed" ||

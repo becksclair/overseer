@@ -712,6 +712,42 @@ describe("ordinary Live dialogue settlement", () => {
     },
   );
 
+  test.each(["a second result", "one while she speaks", "a briefing first"] as const)(
+    "what she says of a result is kept when more reached her (%s)",
+    async (more) => {
+      const r = dialogueHarness();
+      await r.start();
+      r.pair();
+      await Bun.sleep(100);
+      const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+      const finished = (providerCallId: string, summary: string) =>
+        r.gateway.sendFunctionOutput({
+          ...ids,
+          providerCallId,
+          output: { status: "completed", summary },
+          sources: [{ kind: "calendar" }],
+        });
+      if (more === "a briefing first")
+        r.gateway.addBackground({
+          ...ids,
+          brief: "Dinner is at eight.",
+          trust: "untrusted",
+          sources: [{ kind: "mail" }],
+        });
+      await finished("train", "The train leaves at nine.");
+      if (more === "one while she speaks") r.speak("assistant", 225, 245, "It leaves at nine. ");
+      if (more !== "a briefing first") await finished("dinner", "Dinner is at eight.");
+      r.speak("assistant", 250, 280, "So leave straight after dinner.");
+      await Bun.sleep(100);
+      r.gateway.closeCall("voice-1");
+
+      expect(r.settled.map(({ assistantStartMs }) => assistantStartMs)).toEqual([
+        155,
+        more === "one while she speaks" ? 225 : 250,
+      ]);
+    },
+  );
+
   test("each of her turns names the sources that were in the call by then", async () => {
     const r = dialogueHarness();
     await r.start();
