@@ -12,6 +12,7 @@ import {
   PersonaRegistry,
   applyPublicPersonaSurname,
   isPublicPersona,
+  kateTextPrompt,
   loadBundledPersonas,
   loadPersonaPackage,
   personaContracts,
@@ -93,6 +94,33 @@ describe("persona packages", () => {
       expect(personaLanguage(own)).toBe(personaLanguage(persona));
       expect(own.displayName).toBe(name);
     }
+  });
+
+  test("voice prompts are what they were before Kate's identity was shared with her text prompt", () => {
+    const spoken: Record<string, string> = {
+      "base:7": "14bf633e0f4303f40aabc9bd91918527e37e30d554e7b4ea70095731a8c87b70",
+      "kate-public:8": "74be685ca53bd697fcbb1c233b2d6938c0b7d3020dba60aa1a04ce7c42581f57",
+      "marta:9": "00c1b07f3a3bf40271e69af5010a593a69a145f94e0824401438e7fc51a93a77",
+      "marta-public:14": "478ba9f6e1bac7780bc37cb38654b7da4d7ff4bd7060ad8e331090ad72ff739d",
+      "sky:20": "3a6e81aa03735af27321446f16e79d7ab4cf4498463ac1902daf3909be0f7146",
+    };
+    const now = loadBundledPersonas()
+      .all()
+      .map(({ id, revision, raw }) => [
+        `${id}:${revision}`,
+        createHash("sha256").update(raw.live).digest("hex"),
+      ]);
+    expect(Object.fromEntries(now)).toEqual(spoken);
+  });
+
+  test("Kate is the same person in writing, without what only makes sense out loud", () => {
+    const text = kateTextPrompt();
+    const { live } = loadBundledPersonas().get("sky").raw;
+    const shared = text.split("\n\n").filter((part) => live.includes(part));
+    // Her character, judgement, honesty and manner are the very words of her voice prompt.
+    expect(shared.length).toBeGreaterThan(10);
+    expect(text).toStartWith(live.slice(0, live.indexOf("\n")));
+    expect(text).not.toMatch(/\{\{|How you sound|hands are full|on the call\b|hum a few notes/u);
   });
 
   test("loads the selectable Base, Kate, Marta, and public phone packages with distinct hashes", () => {
