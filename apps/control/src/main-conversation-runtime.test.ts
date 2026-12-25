@@ -678,6 +678,9 @@ test.each(["before", "after"])(
     expect(shared()).not.toContain("marzipan");
     expect(shared().includes("order the kayak")).toBe(when === "before");
     expect(next.startup?.sources).toEqual([]);
+    // Nor do the labels let one through that was stored before recaps were settled again.
+    ledger.database.run("UPDATE context_pointers SET kept_out = 0");
+    expect(shared()).not.toContain("marzipan");
     // The session that made the call cannot open the old recap either.
     expect(JSON.stringify(ledger.contextPointers.listPointers("voice-1"))).not.toContain(
       "marzipan",

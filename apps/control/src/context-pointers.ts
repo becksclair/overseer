@@ -1857,6 +1857,7 @@ export class ContextPointerStore {
    */
   #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
     // A recap that was written before what it holds was found to be kept out is given to nobody.
+    // Read from its labels, which also covers the recaps that were stored before this rule.
     const recapped = hasSourceLabels(this.#database)
       ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
       : "";
@@ -1871,7 +1872,7 @@ export class ContextPointerStore {
     const shared = {
       join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
       where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
-        ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
+        ${recapped} ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
       params: [conversationId, sessionId],
     };
     return [own, shared];
