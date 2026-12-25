@@ -92,7 +92,8 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   matches: readonly unknown[];
   /**
    * The state in which the operator last heard of it, and when. `by` is the prompt's command or the
-   * tool call that carried it there, and `isInDoubt` says that the thread was cut since.
+   * tool call that carried it there, and `isInDoubt` says that the thread may not have it: it is
+   * not known to be recorded yet, or the thread was cut since.
    */
   told?: { state: OwnerCard["state"]; at: number; by?: string; isInDoubt?: true };
 };
@@ -306,7 +307,10 @@ export class PluginApprovals {
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {
         const at = Date.now();
-        cards.forEach((card, index) => (card.told = { state: states[index]!, at, by }));
+        // In doubt until the thread has it: a cut may already have passed while it was on its way.
+        cards.forEach(
+          (card, index) => (card.told = { state: states[index]!, at, by, isInDoubt: true }),
+        );
       },
     };
   }

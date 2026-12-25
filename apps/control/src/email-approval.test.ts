@@ -1026,6 +1026,8 @@ test.each([
   ["in a tool result before the cut", false],
   ["in a tool result that the cut removed", true],
   ["in a tool result still under way at the cut", true],
+  ["in a tool result that comes back after the cut", true],
+  ["in a tool result that the cut removed, with the ID of an earlier one", true],
 ] as const)("after a thread was cut, a notice %s is told again: %p", async (place, isToldAgain) => {
   await using mail = await mailbox();
   const sending = mail.run(send);
@@ -1049,7 +1051,13 @@ test.each([
   const news = mail.news()!;
   const call = answer([{ type: "toolCall", id: "call-1", name: "wait_agent", arguments: {} }]);
   const done = answer([{ type: "text", text: "Done." }]);
-  news.accepted(place.includes("tool result") ? "call-1" : "command-1");
+  const accept = () => news.accepted(place.includes("tool result") ? "call-1" : "command-1");
+  if (!place.endsWith("after the cut")) accept();
+  if (place.endsWith("an earlier one")) {
+    record("message", call);
+    record("message", toolResult("call-1", "Nothing yet."));
+    record("message", done);
+  }
 
   if (place.endsWith("before the cut")) {
     if (place.includes("prompt")) record("message", promptWith("command-1", news.text));
@@ -1066,13 +1074,14 @@ test.each([
     if (place === "in a prompt that was still waiting")
       record("admission", { ...promptWith("command-1", news.text), eligible: false });
     if (place.includes("tool result")) record("message", call);
-    if (place === "in a tool result that the cut removed")
+    if (place.startsWith("in a tool result that the cut removed"))
       record("message", toolResult("call-1", news.text));
   }
   withdrawPointer(database, "ptr_elsewhere");
   // What a cut run still says of a call is only how it ended.
-  if (place === "in a tool result still under way at the cut")
+  if (place.endsWith("still under way at the cut") || place.endsWith("after the cut"))
     record("message", { removed: { result: { id: "call-1", outcome: "finished" } } });
+  if (place.endsWith("after the cut")) accept();
 
   expect(mail.news()?.text).toEqual(isToldAgain ? news.text : undefined);
   if (place === "in a prompt that was still waiting") {

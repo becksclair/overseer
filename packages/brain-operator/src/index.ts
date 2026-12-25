@@ -4783,7 +4783,8 @@ export function keepsDelivery(
   records: readonly BrainTranscriptRecord[],
   id: string,
 ): boolean | undefined {
-  for (const { kind, payload } of records) {
+  // The latest one counts, since a provider can use the ID of a call again.
+  for (const { kind, payload } of records.toReversed()) {
     if (kind !== "message") continue;
     const record = JSON.parse(payload) as {
       commandId?: string;
