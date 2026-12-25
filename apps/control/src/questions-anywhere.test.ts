@@ -197,7 +197,10 @@ test("waits again on every device when the operator refuses the answer", async (
   expect(await table.reply(second)).toMatchObject({ type: "command" });
   await until(() => answers().length === 2);
   await until(() => pocket.shown().decided.length === 1);
-  expect(pocket.shown()).toMatchObject({ open: [], decided: [{ outcome: "answered" }] });
+  // The answer that counted is the tablet's.
+  const [decided] = pocket.shown().decided;
+  expect(decided).toMatchObject({ outcome: "answered", device: { sessionId: "table" } });
+  expect(pocket.shown().open).toEqual([]);
 });
 
 test("comes to the others although the operator asks before it confirms the request", async () => {
