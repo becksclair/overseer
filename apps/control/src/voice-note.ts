@@ -4,28 +4,52 @@
  * reads. The operator decides what goes there; this only takes it out again.
  */
 
-/** Made anew by each daemon, so that no file or message can hold the tag beforehand. */
-export const VOICE_NOTE_TAG = `for-voice-${crypto.randomUUID().slice(0, 8)}`;
-/**
- * A note and the line breaks before it. Any daemon's tag counts, because a run can outlive the one
- * that told it the tag.
- */
-const NOTE = /(\n*)<(for-voice-[0-9a-f]{8})>([\s\S]*?)<\/\2>/g;
+import { createHash } from "node:crypto";
 
 /**
- * Nothing but the notes changes, so that replies split one by one still add up to the result split
- * whole. The chat knows a result it has already shown by exactly that.
+ * The tag of one conversation, the only one read in it. It is made from the conversation's ID, so a
+ * run that outlives its daemon still writes it, and nothing written outside the conversation, such
+ * as a message or a file that a reply quotes, can hold it beforehand.
  */
-export function splitVoiceNote(reply: string): { text: string; forVoice?: string } {
-  const notes = Array.from(reply.matchAll(NOTE), (match) => match[3]!.trim()).filter(Boolean);
-  if (!notes.length) return { text: reply };
-  const rest = reply.replace(NOTE, "").replace(/^\n+/, "");
-  return { text: rest.trim() ? rest : "", forVoice: notes.join("\n\n") };
-}
+export const voiceNoteTag = (sessionId: string) =>
+  `for-voice-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
+
+/** A reply, or a result, as the record holds it. */
+export type Reply = { text: string; forVoice?: string };
+
+/** All that it says: what the owner reads, then what was left for the voice. */
+export const wholeReply = (text: string | undefined, forVoice: string | undefined) =>
+  [text, forVoice].filter(Boolean).join("\n\n");
 
 /** The reply as words, for whoever reads all of it. */
-export const withoutVoiceTags = (reply: string) => reply.replace(NOTE, "$1$3");
+export const withoutVoiceTags = (reply: string, sessionId: string) =>
+  reply.replace(new RegExp(`</?${voiceNoteTag(sessionId)}>`, "g"), "");
+
+export function splitVoiceNote(reply: string, sessionId: string): Reply {
+  const tag = voiceNoteTag(sessionId);
+  // A note and the line breaks before it. The innermost pair first, so that a note inside a note
+  // leaves no tag behind.
+  const pair = new RegExp(`\\n*<${tag}>((?:(?!<${tag}>)[\\s\\S])*?)</${tag}>`, "g");
+  const notes: string[] = [];
+  let rest = reply;
+  let before;
+  do {
+    before = rest;
+    rest = rest.replace(pair, (_, note: string) => {
+      notes.push(note.trim());
+      return "";
+    });
+  } while (rest !== before);
+  // A tag without its other half marks nothing off, so its words stay the owner's.
+  rest = withoutVoiceTags(rest, sessionId);
+  if (rest === reply) return { text: reply };
+  rest = rest.replace(/^\n+/, "");
+  const forVoice = notes.filter(Boolean).join("\n\n");
+  return { text: rest.trim() ? rest : "", ...(forVoice && { forVoice }) };
+}
 
 /** A recorded reply as the operator wrote it. */
-export const withVoiceNote = (text: string, forVoice?: string) =>
-  forVoice ? `${text}\n\n<${VOICE_NOTE_TAG}>${forVoice}</${VOICE_NOTE_TAG}>`.trimStart() : text;
+export const withVoiceNote = ({ text, forVoice }: Reply, sessionId: string) => {
+  const tag = voiceNoteTag(sessionId);
+  return forVoice ? `${text}\n\n<${tag}>${forVoice}</${tag}>`.trimStart() : text;
+};

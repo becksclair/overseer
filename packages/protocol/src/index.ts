@@ -2157,8 +2157,12 @@ const eventPayloadSchemas = {
     code: z.string().min(1),
     message: z.string().min(1),
     retryable: z.boolean(),
+    forVoice: z.string().min(1).optional(),
   }),
-  TaskCancelled: z.object({ reason: z.string().optional() }),
+  TaskCancelled: z.object({
+    reason: z.string().optional(),
+    forVoice: z.string().min(1).optional(),
+  }),
   HistoryDeleted: z.discriminatedUnion("scope", [
     z.object({ scope: z.literal("session"), targetSessionId: z.string().min(1) }).strict(),
     z.object({ scope: z.literal("all"), targetSessionId: z.never().optional() }).strict(),

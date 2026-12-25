@@ -970,6 +970,26 @@ describe("OpenAiLiveGateway", () => {
     expect(JSON.stringify(live.appends("commentary"))).not.toContain("was cancelled");
   });
 
+  test("a cancelled task still says what it left for the voice", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    live.say("Please check the branch.");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status: "cancelled", forVoice: "Give the courier time from your calendar." },
+    });
+    expect(live.appends("commentary")).toMatchObject([
+      {
+        delegation_id: "item_1",
+        content: expect.stringContaining("Give the courier time from your calendar."),
+      },
+    ]);
+  });
+
   test("closing a task does not claim delivery of a still pending addition", async () => {
     const live = harness({ intent: "steer" });
     await live.start();

@@ -6,28 +6,49 @@ import {
   createT3OperatorRuntime,
   FakeOperator,
   managerFor,
+  openAiCall,
+  operatorFail,
   operatorFinish,
   operatorReply,
   voiceTask,
 } from "./runtime-fixture.ts";
 import { t3Ledger } from "./test-support.ts";
-import { VOICE_NOTE_TAG } from "./voice-note.ts";
+import { splitVoiceNote, voiceNoteTag, withoutVoiceTags } from "./voice-note.ts";
 
 afterEach(cleanUpRuntimeDatabases);
 
 const note = "Give the courier time from your calendar.";
-const marked = (text: string) => `<${VOICE_NOTE_TAG}>${text}</${VOICE_NOTE_TAG}>`;
+const tag = voiceNoteTag("voice-1");
+const marked = (text: string) => `<${tag}>${text}</${tag}>`;
 const mixed = `Nora wrote about lunch.\n\n${marked(note)}`;
 
 /** A voice task on a call, what the record holds of its replies, and what the voice was given. */
 async function task(options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {}) {
   const operator = new FakeOperator();
   const ledger = t3Ledger(":memory:");
-  const voice = await voiceTask(operator, { ledger, ...options });
+  const errors: unknown[] = [];
+  const voice = await voiceTask(operator, {
+    ledger,
+    onError: (error) => void errors.push(error),
+    ...options,
+  });
   return {
     ...voice,
     operator,
     ledger,
+    errors,
+    hangUp: (reason?: string) =>
+      openAiCall(voice.runtime, "DELETE", {
+        sessionId: "voice-1",
+        connectionEpoch: voice.session.connectionEpoch,
+        ...(reason && { reason }),
+      }),
+    chat: () => ledger.sessionChatMessages("voice-1").messages.map(({ text }) => text),
+    late: () =>
+      ledger.database
+        .query<{ information: string }, []>("SELECT information FROM late_outcome_candidates")
+        .all()
+        .map(({ information }) => information),
     recorded: () =>
       ledger
         .replay("voice-1", 0)
@@ -66,7 +87,7 @@ describe("what the operator leaves for the voice", () => {
       operatorReply(run.operator, "first", mixed);
       await until(() => run.openAiRealtime.outputs.length === 1);
       expect(run.given()).toContain(note);
-      expect(run.given()).not.toContain(VOICE_NOTE_TAG);
+      expect(run.given()).not.toContain(tag);
     } finally {
       await run.close();
     }
@@ -107,6 +128,139 @@ describe("what the operator leaves for the voice", () => {
     }
   });
 
+  const replies = [
+    ["a note alone", marked(note), note],
+    ["words and a note", mixed, `Nora wrote about lunch.\n\n${note}`],
+  ] as const;
+  const hangUps = ["before the reply", "before the result", "before it is delivered"] as const;
+
+  describe.each(replies)("with %s", (_, reply, words) => {
+    test.each(hangUps)(
+      "tells the owner and a later call each word once after a hangup %s",
+      async (when) => {
+        const run = await task();
+        try {
+          if (when === "before the reply") await run.hangUp();
+          if (when === "before it is delivered") run.openAiRealtime.connected = false;
+          operatorReply(run.operator, "first", reply);
+          await until(() => run.recorded().length === 1);
+          if (when === "before the result") await run.hangUp();
+          operatorFinish(run.operator, "run-1:completed");
+          await until(() => run.types().includes("TaskCompleted"));
+          if (when === "before it is delivered") await run.hangUp();
+          await until(() => run.late().length === 1 || run.errors.length > 0);
+          expect(run.errors).toEqual([]);
+          expect(run.late()).toEqual([words]);
+          expect(run.chat().join("\n\n")).toBe(words);
+        } finally {
+          await run.close();
+        }
+      },
+    );
+
+    test("tells them too when the call is only replacing its media", async () => {
+      const run = await task();
+      try {
+        await run.hangUp("media-recovery");
+        operatorReply(run.operator, "first", reply);
+        operatorFinish(run.operator, "run-1:completed");
+        await until(() => run.late().length === 1 || run.errors.length > 0);
+        expect(run.errors).toEqual([]);
+        expect(run.late()).toEqual([words]);
+        expect(run.chat().join("\n\n")).toBe(words);
+      } finally {
+        await run.close();
+      }
+    });
+  });
+
+  test.each([
+    ["a later reply replaces its reply", {}],
+    ["its reply is narration", { judgeNarration: async (text: string) => !text.includes("Nora") }],
+  ])("still reaches her when %s", async (_, options) => {
+    const run = await task(options);
+    try {
+      operatorReply(run.operator, "first", `Let me look.\n\n${marked(note)}`);
+      operatorReply(run.operator, "second", "Nora wrote about lunch.");
+      operatorFinish(run.operator, "run-1:completed");
+      await until(() => run.openAiRealtime.outputs.length === 1);
+      expect(run.openAiRealtime.outputs[0]).toMatchObject({
+        output: { summary: `Nora wrote about lunch.\n\n${note}` },
+      });
+      expect(run.recorded().at(-1)!.payload).toEqual({
+        summary: "Nora wrote about lunch.",
+        forVoice: note,
+      });
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her with the rest when a narration reply had it", async () => {
+    const run = await task({
+      partialReplyDelayMs: 0,
+      judgeNarration: async (text: string) => text.startsWith("Let me"),
+    });
+    try {
+      operatorReply(run.operator, "first", "Nora wrote about lunch.");
+      await until(() => run.openAiRealtime.outputs.length === 1);
+      operatorReply(run.operator, "second", `Let me look.\n\n${marked(note)}`);
+      operatorFinish(run.operator, "run-1:completed");
+      await until(() => run.openAiRealtime.outputs.length === 2);
+      expect(run.openAiRealtime.outputs[1]).toMatchObject({ output: { summary: note } });
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her when the work then fails", async () => {
+    const run = await task();
+    try {
+      // The first failure is tried again quietly; the second one is final.
+      operatorReply(run.operator, "first", marked("A note of the first try."));
+      operatorFail(run.operator, "run-1:failed");
+      await until(() => run.operator.actions.length === 2);
+      operatorReply(run.operator, "second", marked(note));
+      operatorFail(run.operator, "run-2:failed");
+      await until(() => run.types().includes("TaskFailed"));
+      await until(() => run.given().includes('"status":"failed"'));
+      const { output } = run.openAiRealtime.outputs.at(-1) as { output: { message: string } };
+      expect(output.message).toEndWith(`\n\n${note}`);
+      // A retry answers the whole request again, so what the failed try wrote is not said.
+      expect(output.message).not.toContain("first try");
+    } finally {
+      await run.close();
+    }
+  });
+
+  test("reaches her when the work stops by itself", async () => {
+    const run = await task();
+    try {
+      operatorReply(run.operator, "first", marked(note));
+      run.operator.emit({ kind: "cancelled", eventId: "stopped", threadId: "operator-session" });
+      await until(() => run.openAiRealtime.outputs.length === 1);
+      const { output } = run.openAiRealtime.outputs[0] as { output: { reason: string } };
+      expect(output.reason).toEndWith(`\n\n${note}`);
+    } finally {
+      await run.close();
+    }
+  });
+
+  test.each([
+    ["ends", [`One\n\n${marked(note)}`, `${marked(note)}\n`, "Two"]],
+    ["starts", ["One", `\nTwo\n\n${marked(note)}`]],
+  ])("shows a result once when a reply %s with a line break", async (_, spoken) => {
+    const run = await task({ judgeNarration: async () => false });
+    try {
+      spoken.forEach((text, index) => operatorReply(run.operator, `reply-${index}`, text));
+      operatorFinish(run.operator, "run-1:completed");
+      await until(() => run.openAiRealtime.outputs.length === 1);
+      expect(run.chat()).toEqual(["One", "Two"]);
+    } finally {
+      await run.close();
+    }
+  });
+
   test("goes to the owner when no voice is left to read it", async () => {
     const first = await task();
     operatorReply(first.operator, "first", mixed);
@@ -119,13 +273,35 @@ describe("what the operator leaves for the voice", () => {
     });
     try {
       operatorFinish(first.operator, "run-1:completed");
-      await until(() => first.recorded().length === 2);
-      expect(first.recorded()[1]!.payload).toEqual({
-        summary: `Nora wrote about lunch.\n\n${note}`,
-      });
+      // The reply was recorded while a call listened, so its note is shown as a row of its own.
+      await until(() => first.recorded().length === 3);
+      expect(first.ledger.sessionChatMessages("voice-1").messages.map(({ text }) => text)).toEqual([
+        "Nora wrote about lunch.",
+        note,
+      ]);
     } finally {
       await runtime.close();
       first.ledger.close();
     }
+  });
+});
+
+const split = (reply: string) => splitVoiceNote(reply, "voice-1");
+
+describe("the tags", () => {
+  test("leave nothing of themselves behind, empty or one inside another", () => {
+    expect(split(marked(""))).toEqual({ text: "" });
+    expect(split(`Lunch.\n\n${marked("")}`)).toEqual({ text: "Lunch." });
+    expect(split(`Lunch.\n\n${marked(`Say ${marked("the time")} now.`)}`)).toEqual({
+      text: "Lunch.",
+      forVoice: "the time\n\nSay  now.",
+    });
+    expect(split(`Lunch at noon.</${tag}>`)).toEqual({ text: "Lunch at noon." });
+  });
+
+  test("of any other conversation are the owner's words", () => {
+    const other = `<${voiceNoteTag("voice-2")}>Keep this from them.</${voiceNoteTag("voice-2")}>`;
+    expect(split(other)).toEqual({ text: other });
+    expect(withoutVoiceTags(other, "voice-1")).toBe(other);
   });
 });

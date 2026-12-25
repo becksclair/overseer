@@ -369,7 +369,14 @@ import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts"
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
-import { splitVoiceNote, VOICE_NOTE_TAG, withoutVoiceTags, withVoiceNote } from "./voice-note.ts";
+import {
+  splitVoiceNote,
+  voiceNoteTag,
+  wholeReply,
+  withoutVoiceTags,
+  withVoiceNote,
+  type Reply,
+} from "./voice-note.ts";
 
 const isEnding = (
   event: OperatorEvent,
@@ -408,8 +415,10 @@ type ActiveTask = TaskDispatch & {
   /** Counts everything sent to the operator, so a verdict on an older reply can be told apart. */
   round?: number;
   /** Every reply the operator posted for it, in order; how many were already spoken. */
-  replies?: string[];
+  replies?: Reply[];
   spokenReplies?: number;
+  /** Everything left for the voice, also by replies that are no part of the result. */
+  voiceNotes?: Set<string>;
   /** Speaks the latest replies as a partial result if the work is still going on. */
   partialTimer?: ReturnType<typeof setTimeout>;
   /** Replies still being judged, in order, and narration set aside in case nothing else comes. */
@@ -474,6 +483,15 @@ function keepAddition(task: ActiveTask, notice: string) {
   Object.assign(task, { retried: true, askedForRest: true, accumulate: true });
 }
 
+/** What the voice is told of some replies: their words and what was left for it. */
+const forSpeaking = (replies: readonly Reply[]) =>
+  replies
+    .map(({ text, forVoice }) => wholeReply(text, forVoice))
+    .filter(Boolean)
+    .join("\n\n");
+
+const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
+
 /** Only narration came back: that is all there is to say. */
 function narrationAsResult(task: ActiveTask) {
   if (!task.narration?.length) return;
@@ -481,8 +499,8 @@ function narrationAsResult(task: ActiveTask) {
   // Neither what a stopped part had said nor that it stopped answers what was added to it.
   if (stoppedPart ? task.hasAnswered : replyText !== undefined) return;
   const text = task.narration.join("\n\n");
-  task.replyText = replyText === undefined ? text : `${replyText}\n\n${text}`;
-  task.replies?.push(text);
+  task.replyText = replyText ? `${replyText}\n\n${text}` : text;
+  task.replies?.push({ text });
   task.narration = undefined;
 }
 
@@ -1292,10 +1310,6 @@ function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): str
     : "The operator rejected the dispatch";
 }
 
-/** All of a result, for the voice: what the owner reads and what was left for it alone. */
-const wholeResult = ({ summary, forVoice }: { summary?: string; forVoice?: string }) =>
-  [summary, forVoice].filter(Boolean).join("\n\n");
-
 /** T3 already separates display and speech. The Brain keeps the full reply for chat and review. */
 function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
   if (ledger.operatorGeneration(sessionId)?.driver !== "brain") return text;
@@ -1310,7 +1324,7 @@ function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
 function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): TerminalOutput {
   switch (event.type) {
     case "TaskCompleted": {
-      const result = wholeResult(event.payload);
+      const result = wholeReply(event.payload.summary, event.payload.forVoice);
       return {
         status: "completed",
         ...(result ? { summary: voiceSummary(ledger, event.sessionId, result) } : {}),
@@ -1320,14 +1334,16 @@ function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): Termina
       return {
         status: "failed",
         code: event.payload.code,
-        message: event.payload.message,
+        message: wholeReply(event.payload.message, event.payload.forVoice),
         retryable: event.payload.retryable,
       };
-    case "TaskCancelled":
+    case "TaskCancelled": {
+      const { reason, forVoice } = event.payload;
       return {
         status: "cancelled",
-        ...(event.payload.reason ? { reason: event.payload.reason } : {}),
+        ...(reason ? { reason: wholeReply(reason, forVoice) } : forVoice ? { forVoice } : {}),
       };
+    }
     default:
       throw new Error(`${event.type} is not a terminal task event`);
   }
@@ -1613,10 +1629,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   let service: ReturnType<typeof createControlService>;
   const seenListeners: SeenListeners = new Set();
   /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
-  const toldEarlier = new Map<string, string[]>();
+  const toldEarlier = new Map<string, Reply[]>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
     if (scenes && event.type === "TaskCompleted") {
-      const result = wholeResult(event.payload);
+      const result = wholeReply(event.payload.summary, event.payload.forVoice);
       const summary = result && scenes.forSpeech(result);
       if (summary !== result) {
         if (event.taskId) toldEarlier.delete(event.taskId);
@@ -1629,7 +1645,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     toldEarlier.delete(event.taskId!);
     return {
       status: "completed",
-      summary: voiceSummary(ledger, event.sessionId, withoutVoiceTags(rest.join("\n\n"))),
+      summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest)),
       earlierPartsTold: true,
     };
   };
@@ -3189,7 +3205,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const slots = voice?.ambient?.slots;
     let calendar: string | undefined;
     if (slots?.knowledge().complete.includes("deviceCalendar"))
-      calendar = `The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. What only the voice assistant should read goes inside <${VOICE_NOTE_TAG}> and </${VOICE_NOTE_TAG}>, which keeps it out of the owner's chat. If a question is about those days and your tools do not show them, leave that question to the voice assistant there: it holds the answer in that calendar and should give it now. Answer anything else outside the tags. Do not write that you cannot see a calendar.`;
+      calendar = `The voice assistant already has the calendar that this device shares with the call, from two days ago to three days ahead, and it stays current while shared. It can read that calendar, not change it. Its events are not included here. What only the voice assistant should read goes inside <${voiceNoteTag(sessionId)}> and </${voiceNoteTag(sessionId)}>, which keeps it out of the owner's chat. If a question is about those days and your tools do not show them, leave that question to the voice assistant there: it holds the answer in that calendar and should give it now. Answer anything else outside the tags. Do not write that you cannot see a calendar.`;
     else if (slots?.withdrawn("deviceCalendar"))
       calendar =
         "This device has stopped sharing its calendar with the call. The voice assistant can no longer check it either. What was said about its plans earlier may be out of date by now, so do not offer it as an answer. If a question rests on those plans, use another calendar if your tools have one. If they have none, say right away that the plans cannot be checked now. Anywhere else you could look is an offer, not something to keep Bex waiting for.";
@@ -3259,8 +3275,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
+  /** No call can be told now, so what was left for the voice is the owner's to read. */
+  const showVoiceNote = (event: EventEnvelope) => {
+    const forVoice = "forVoice" in event.payload ? event.payload.forVoice : undefined;
+    const current = ledger.currentSessionConnection(event.sessionId);
+    const turnId = `voice-note:${event.eventId}`;
+    if (!forVoice || !current || ledger.hasEvent(turnId)) return;
+    try {
+      ledger.appendEvent(
+        event.sessionId,
+        current.connectionEpoch,
+        {
+          eventId: turnId,
+          source: "operator",
+          ingestionPolicy: "exclude",
+          type: "AssistantTurnFinal",
+          taskId: event.taskId,
+          payload: { turnId, text: forVoice },
+        },
+        service.publish,
+      );
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
+    showVoiceNote(event);
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
@@ -3447,6 +3489,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...event,
         payload: { code: "desktop_incomplete", message: desktopFailure, retryable: false },
       };
+    // What was left for the voice is part of how the work ended, however it ended.
+    const forVoice = voiceNotesOf(task);
+    if (
+      forVoice &&
+      (event.type === "TaskCompleted" ||
+        event.type === "TaskFailed" ||
+        event.type === "TaskCancelled")
+    ) {
+      event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
+    }
     const committed = ledger.appendTaskEvent(
       task.commandId,
       isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
@@ -3459,8 +3511,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         spokenDesktop = undefined;
         let pending = false;
         try {
-          if (committed.type === "TaskCompleted" && committed.payload.summary)
-            pending = !deliver(committed.payload.summary, hostLabel);
+          const result =
+            committed.type === "TaskCompleted" &&
+            wholeReply(committed.payload.summary, committed.payload.forVoice);
+          if (result) pending = !deliver(result, hostLabel);
           else if (committed.type !== "TaskCancelled")
             pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
@@ -8376,13 +8430,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   function completeTask(task: ActiveTask, base: OperatorEventBase) {
     if (hasUnheardLoss(task))
-      acceptReply(task, controlPrompts(sessionLocale(task.sessionId)).additionUnconfirmed, true);
+      acceptReply(
+        task,
+        { text: controlPrompts(sessionLocale(task.sessionId)).additionUnconfirmed },
+        true,
+      );
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
     if (task.spokenReplies && task.replies)
       toldEarlier.set(task.taskId, task.replies.slice(task.spokenReplies));
-    const { text, forVoice } = forOwner(task, task.replyText!);
-    const payload = forVoice ? { ...(text && { summary: text }), forVoice } : { summary: text };
+    // Empty when the whole reply was for the voice.
+    const payload = task.replyText ? { summary: task.replyText } : {};
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
     slot.endTask(task);
     slot.settled();
@@ -8412,13 +8470,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * A reply that is part of the result. With `keepAll` every one is kept; otherwise a later one
    * replaces an earlier one unless more was sent to the operator.
    */
-  function acceptReply(task: ActiveTask, text: string, keepAll: boolean, isCurrent = true) {
+  function acceptReply(task: ActiveTask, reply: Reply, keepAll: boolean, isCurrent = true) {
     if (isCurrent) task.hasAnswered = true;
-    task.replyText =
-      (keepAll || task.accumulate) && task.replyText !== undefined && task.replyText !== text
-        ? `${task.replyText}\n\n${text}`
-        : text;
-    task.replies = [...(task.replies ?? []), text];
+    const { text } = reply;
+    // A reply that was all for the voice takes nothing from what the owner reads.
+    if (text || task.replyText === undefined)
+      task.replyText =
+        (keepAll || task.accumulate) && task.replyText && task.replyText !== text
+          ? `${task.replyText}\n\n${text}`
+          : text;
+    task.replies = [...(task.replies ?? []), reply];
     schedulePartial(task);
   }
 
@@ -8437,11 +8498,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const spoken = (task.spokenReplies = task.replies.length);
       // Replies that replaced one another until now are all parts of the result. A reply text
       // that holds more (recovered after a restart) already carries them.
-      const all = task.replies.join("\n\n");
+      const all = task.replies
+        .map(({ text }) => text)
+        .filter(Boolean)
+        .join("\n\n");
       if (all.endsWith(task.replyText ?? "")) task.replyText = all;
       // Later replies add to these rather than replacing them.
       task.accumulate = true;
-      void tellVoice(task, { status: "partial", summary: fresh.join("\n\n") }).then((told) => {
+      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((told) => {
         // Not spoken after all, so the end result still has to carry them.
         if (!told && task.spokenReplies === spoken) task.spokenReplies = before;
       });
@@ -8461,7 +8525,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       payload: { message: notice },
     });
     keepAddition(task, notice);
-    task.replies = [...(task.replies ?? []), notice];
+    task.replies = [...(task.replies ?? []), { text: notice }];
     schedulePartial(task);
   }
 
@@ -8475,9 +8539,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
       return;
     }
+    // A call that hung up stays listed, and can no longer be told.
     const connection = openAiConnections.get(task.sessionId);
     return delegation?.callbackState === "waiting_terminal" &&
-      connection?.providerSessionId === delegation.providerSessionId
+      connection?.state === "ready" &&
+      connection.providerSessionId === delegation.providerSessionId
       ? { delegation, connection }
       : undefined;
   }
@@ -8486,8 +8552,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * A reply as the record holds it. A note for the voice is set apart only while the call that asked
    * can still be told. Without one, the owner gets every word.
    */
-  const forOwner = (task: ActiveTask, reply: string): { text: string; forVoice?: string } =>
-    listeningCall(task) ? splitVoiceNote(reply) : { text: withoutVoiceTags(reply) };
+  const forOwner = (task: ActiveTask, reply: string): Reply =>
+    listeningCall(task)
+      ? splitVoiceNote(reply, task.sessionId)
+      : { text: withoutVoiceTags(reply, task.sessionId) };
 
   /** Tell the voice model about work that is still running. Best effort; false when not told. */
   async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
@@ -8495,20 +8563,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const listening = listeningCall(task);
     if (!listening || (output.status === "partial" && listening.connection.standby)) return false;
     const { delegation, connection } = listening;
-    const said = typeof output.summary === "string" ? withoutVoiceTags(output.summary) : undefined;
+    const { summary } = output;
     try {
       await options.openAiRealtime.sendFunctionOutput({
         voiceSessionId: delegation.sessionId,
         providerSessionId: delegation.providerSessionId,
         providerCallId: delegation.providerCallId,
         output:
-          said !== undefined
+          typeof summary === "string"
             ? {
                 ...output,
                 summary: voiceSummary(
                   ledger,
                   task.sessionId,
-                  connection.scenes?.forSpeech(said) ?? said,
+                  connection.scenes?.forSpeech(summary) ?? summary,
                 ),
               }
             : output,
@@ -8558,6 +8626,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task.replyText = undefined;
       task.replies = undefined;
       task.spokenReplies = undefined;
+      task.voiceNotes = undefined;
       task.narration = undefined;
     }
     let result: OperatorResult;
@@ -8616,7 +8685,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         verdict = await options.judgeReply(
           {
             asked: [task.instruction, ...(task.additions ?? [])],
-            reply: task.replyText!,
+            reply: withVoiceNote(
+              { text: task.replyText!, forVoice: voiceNotesOf(task) },
+              task.sessionId,
+            ),
           },
           taskUsageCall(task),
         );
@@ -8763,8 +8835,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
 
   /** Takes one reply of the operator into the result, once it is known not to be narration. */
-  function takeReply(task: ActiveTask, text: string) {
-    if (isVisualTask(task) || !options.judgeNarration) return acceptReply(task, text, false);
+  function takeReply(task: ActiveTask, reply: Reply) {
+    const { text, forVoice } = reply;
+    // Kept whatever becomes of the reply: the voice was asked to answer from it.
+    if (forVoice) (task.voiceNotes ??= new Set()).add(forVoice);
+    if (isVisualTask(task) || !options.judgeNarration) return acceptReply(task, reply, false);
     // Judged one at a time, so the replies keep their order.
     const judge = options.judgeNarration;
     // A reply from an attempt that failed meanwhile is not part of the retry's result. One
@@ -8772,13 +8847,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { attempt, stoppedPart } = task;
     task.pendingReplyChecks = (task.pendingReplyChecks ?? 0) + 1;
     task.replyChecks = (task.replyChecks ?? Promise.resolve())
-      .then(() => judge(text, taskUsageCall(task)).catch(() => false))
+      // Nothing the owner would read is nothing to judge.
+      .then(() => Boolean(text) && judge(text, taskUsageCall(task)).catch(() => false))
       .then((narration) => {
         if (task.attempt !== attempt) return;
         const isCurrent = task.stoppedPart === stoppedPart;
         if (!narration) {
-          if (isActive(task)) acceptReply(task, text, true, isCurrent);
-        } else if (isCurrent) (task.narration ??= []).push(text);
+          if (isActive(task)) acceptReply(task, reply, true, isCurrent);
+          return;
+        }
+        if (isCurrent) (task.narration ??= []).push(text);
+        // Its note still goes to the voice, with whatever it is told next.
+        if (forVoice) (task.replies ??= []).push({ text: "", forVoice });
       })
       .finally(() => {
         task.pendingReplyChecks! -= 1;
@@ -8918,14 +8998,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // Only the Brain knows what its replies draw on.
         if (ledger.operatorGeneration(task.sessionId)?.driver === "brain")
           recordSources(ledger.database, task.sessionId, task.taskId, event.sources ?? "unknown");
-        takeReply(task, event.text);
+        const reply = forOwner(task, event.text);
+        takeReply(task, reply);
         append(task, {
           ...base,
           type: "AssistantTurnFinal",
           taskId: undefined,
           payload: {
             turnId: event.messageID,
-            ...forOwner(task, event.text),
+            ...reply,
             ...(event.displayed ? { displayed: true } : {}),
           },
         });
@@ -9054,8 +9135,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // An earlier task of the conversation may have had the same ID.
     const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
     for (const event of events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1)) {
-      if (event.type === "AssistantTurnFinal")
-        takeReply(task, withVoiceNote(event.payload.text, event.payload.forVoice));
+      if (event.type === "AssistantTurnFinal") takeReply(task, event.payload);
       else if (event.type === "TaskDisplay") {
         (task.publishedDisplayEvents ??= new Set()).add(event.eventId);
         for (const asset of event.payload.assets)
@@ -9070,6 +9150,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           attempt: (task.attempt ?? 0) + 1,
           replyText: undefined,
           replies: undefined,
+          voiceNotes: undefined,
           narration: undefined,
         });
       else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.rest.progress)

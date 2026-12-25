@@ -199,6 +199,7 @@ import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { createSourceLabels, eventSources } from "./source-labels.ts";
+import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
 
@@ -6186,7 +6187,7 @@ export class Ledger {
         event.commandId !== delegation.command_id
       )
         throw new Error("Late outcome source is not the normalized parent terminal event");
-      const information =
+      const outcome =
         event.type === "TaskCompleted"
           ? event.payload.summary?.trim()
           : event.type === "TaskFailed"
@@ -6194,6 +6195,10 @@ export class Ledger {
             : event.type === "TaskCancelled"
               ? "The requested work was cancelled."
               : undefined;
+      const information = wholeReply(
+        outcome,
+        "forVoice" in event.payload ? event.payload.forVoice : undefined,
+      );
       if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
       const informationUtf8Bytes = utf8Bytes(information);
       if (informationUtf8Bytes > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)
