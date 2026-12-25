@@ -391,6 +391,7 @@ import {
   wholeReply,
   withoutVoiceTags,
   type Reply,
+  noteTurnId,
 } from "./voice-note.ts";
 
 const isEnding = (
@@ -3508,7 +3509,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    */
   const showVoiceNote = (sessionId: string, of: string, words: string | undefined) => {
     const current = ledger.currentSessionConnection(sessionId);
-    const turnId = `voice-note:${of}`;
+    const turnId = noteTurnId(of);
     if (!words || !current || ledger.hasEvent(turnId)) return;
     try {
       ledger.appendEvent(

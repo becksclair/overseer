@@ -234,6 +234,14 @@ test("a report leaves out what was cleared, and does not show what is kept out o
     reply("second", "The shop opens at nine.", []);
     recordSources(ledger.database, "session", "look", "kept-out");
     task("look", "Note what is on the desk", "A walrus jar.");
+    // What was left for the voice of it, shown to the owner after the call. It belongs to no task.
+    append(ledger, "session", {
+      eventId: "voice-note:look-done",
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: { turnId: "voice-note:look-done", text: "Say that the walrus jar is half full." },
+    });
 
     let message = "";
     const late = `voice:second:assistant:late`;
