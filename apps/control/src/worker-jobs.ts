@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { inOneTransaction } from "./leg-reads.ts";
+import { settleDelivery, tableExists } from "./main-conversation.ts";
 
 /**
  * A job stays with the session generation and the T3 worker binding that started it. `launching`
@@ -48,12 +50,23 @@ export function migrateStockCodingJobs(database: Database): void {
 
 /** Leave started threads with their owner, without keeping any instructions to replay. */
 export function handOffCodingJobs(database: Database): void {
-  database.run(`
-    UPDATE coding_worker_jobs
-    SET state = CASE WHEN thread_id IS NULL THEN 'stopped' ELSE 'manual' END,
-      delivery_unknown = CASE WHEN send_id IS NULL THEN delivery_unknown ELSE 1 END,
-      send_id = NULL,
-      send_text = NULL
-    WHERE state IN ('launching', 'open', 'cancelling')
-  `);
+  inOneTransaction(database, () => {
+    database.run(`
+      UPDATE coding_worker_jobs
+      SET state = CASE WHEN thread_id IS NULL THEN 'stopped' ELSE 'manual' END,
+        delivery_unknown = CASE WHEN send_id IS NULL THEN delivery_unknown ELSE 1 END,
+        send_id = NULL,
+        send_text = NULL
+      WHERE state IN ('launching', 'open', 'cancelling')
+    `);
+    // Nothing will ever tell whether these instructions arrived.
+    if (!tableExists(database, "work_sources")) return;
+    for (const work of database
+      .query<{ sessionId: string; refId: string }, []>(`
+        SELECT DISTINCT session_id AS sessionId, ref_id AS refId FROM work_sources
+        WHERE uncertain = 1
+      `)
+      .all())
+      settleDelivery(database, { ...work, kind: "t3_thread" }, true);
+  });
 }

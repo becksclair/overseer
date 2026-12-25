@@ -1,9 +1,11 @@
 import { readFile } from "node:fs/promises";
+import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceLocale } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import {
   callEpisodeSummarySchema,
+  describeEpisodeCall,
   formatEpisodesForBriefing,
   formatRelativeAge,
   type CallEpisodeSummary,
@@ -416,7 +418,10 @@ export type OwnerBriefingSources = {
   listRecentEpisodes?: (options?: {
     nowMs?: number;
     limit?: number;
+    sessionId?: string;
   }) => readonly CallEpisodeSummary[];
+  /** Whether a call may still be told in this session. A Reset elsewhere can end that at any time. */
+  isEpisodeShown?: (sessionId: string, episode: CallEpisodeSummary) => boolean;
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
   recallHindsight?: (
     query: string,
@@ -1025,8 +1030,6 @@ type Read = Required<Pick<BriefingCall, "sessionId" | "locale">> & {
   fresh: boolean;
 };
 
-export const isPrivatePersona = (personaId?: string) =>
-  personaId === "sky" || personaId === "marta";
 const disabled: Loaded = { outcome: "disabled", items: [] };
 /** Without a lifetime, a copy is only as good as its moment and is read again before it is reused. */
 const found = (items: readonly AmbientItem[], freshUntilMs = 0): Loaded => ({
@@ -1242,6 +1245,11 @@ export class LiveContextBriefingBuilder {
           ]
         : []),
     ]);
+    // A recap can be hidden while a slower source is read. The others still belong in the briefing.
+    if (slots.outdated("episodes"))
+      await Promise.all(
+        this.read({ ...input, sources: ["episodes"] }, (state) => slots.update(state)).values(),
+      );
     return this.compose(input, slots.states());
   }
 
@@ -1372,7 +1380,7 @@ export class LiveContextBriefingBuilder {
     const { locale = "en" } = call;
     const isEs = locale === "es-ES";
     const clock = this.#clock(call);
-    const latestEpisode = this.#recentEpisodes()[0];
+    const latestEpisode = this.#recentEpisodes(call.sessionId)[0];
     if (!latestEpisode) {
       if (!hasContext) return;
       return isEs
@@ -1401,9 +1409,9 @@ export class LiveContextBriefingBuilder {
     return `It is ${clock.formatted}. Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
   }
 
-  #recentEpisodes(): readonly CallEpisodeSummary[] {
+  #recentEpisodes(sessionId: string): readonly CallEpisodeSummary[] {
     const { fixture, listRecentEpisodes } = this.sources;
-    const stored = listRecentEpisodes?.({ nowMs: this.#now(), limit: 5 }) ?? [];
+    const stored = listRecentEpisodes?.({ nowMs: this.#now(), limit: 5, sessionId }) ?? [];
     if (!fixture) return stored;
     const byId = new Map(
       [...fixture.seededEpisodes, ...stored].map((episode) => [episode.episodeId, episode]),
@@ -1413,18 +1421,28 @@ export class LiveContextBriefingBuilder {
       .slice(0, 5);
   }
 
-  #episodes({ nowMs, locale }: Read): Loaded {
+  #episodes({ sessionId, nowMs, locale }: Read): Loaded {
     if (!this.sources.listRecentEpisodes && !this.sources.fixture) return disabled;
-    return found(
-      this.#recentEpisodes().flatMap((episode) =>
-        formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
-          key: episode.episodeId,
-          text: line.replace(/^- /u, ""),
-          // Its age is part of the line and changes by itself.
-          version: "episode:" + episode.episodeId,
-        })),
+    const episodes = this.#recentEpisodes(sessionId);
+    const isShown = this.sources.fixture ? undefined : this.sources.isEpisodeShown;
+    return {
+      ...found(
+        episodes.flatMap((episode) =>
+          formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
+            key: episode.episodeId,
+            text: line.replace(/^- /u, ""),
+            label:
+              (locale === "es-ES" ? "la llamada de " : "the call from ") +
+              describeEpisodeCall(episode, nowMs, locale),
+            // Its age is part of the line and changes by itself.
+            version: "episode:" + episode.episodeId,
+          })),
+        ),
       ),
-    );
+      ...(isShown && {
+        isCurrent: () => episodes.every((episode) => isShown(sessionId, episode)),
+      }),
+    };
   }
 
   #rules({ locale }: Read): Loaded {

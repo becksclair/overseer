@@ -5,6 +5,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  isPrivatePersona,
   loadBundledPersonas,
   resolvePersonaVoice,
   type PersonaRegistry,
@@ -112,6 +113,22 @@ import {
   pendingTaskRequest as projectPendingTaskRequest,
   projectSessionChatMessages,
 } from "./ledger-projections.ts";
+import {
+  CONVERSATION_HISTORY_DEFAULT_LIMIT,
+  readConversationHistory,
+  type ConversationHistoryPage,
+  type HistoryReader,
+} from "./conversation-history.ts";
+import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
+import { inOneTransaction } from "./leg-reads.ts";
+import { moveToMainConversation } from "./conversation-move.ts";
+import {
+  hasMainConversation,
+  MainConversation,
+  purgeArchivedTranscripts,
+  tableExists,
+} from "./main-conversation.ts";
+import { backupLedger } from "./ledger-backup.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
 import { ledgerDatabase } from "./ledger-database.ts";
 import { ReminderStore } from "./reminders.ts";
@@ -909,6 +926,9 @@ export class Ledger {
   readonly contextPointers: ContextPointerStore;
   readonly phoneErrands: PhoneErrandStore;
   readonly standingInstructions: StandingInstructionStore;
+  readonly conversation: MainConversation;
+  /** How the move to the main conversation went, when this start tried it and all is not well. */
+  conversationMove: { error?: unknown; unreadableSessions?: string[] } = {};
   /** The driver new generations are created on (always "brain" in production). */
   operatorDriver: OperatorDriverName = "brain";
 
@@ -939,7 +959,8 @@ export class Ledger {
     this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
     this.phoneErrands = new PhoneErrandStore(this.database);
     this.configure();
-    this.migrate();
+    this.migrate(path);
+    this.conversation = new MainConversation(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }
@@ -956,7 +977,7 @@ export class Ledger {
     this.database.exec("PRAGMA busy_timeout = 5000");
   }
 
-  private migrate(): void {
+  private migrate(path: string): void {
     const version =
       this.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version ?? 0;
@@ -964,14 +985,21 @@ export class Ledger {
       throw new Error(
         `Database schema ${version} is newer than supported schema ${SCHEMA_VERSION}`,
       );
-    const hasContextPointersFts = Boolean(
-      this.database
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
-        )
-        .get(),
-    );
-    if (version === SCHEMA_VERSION && hasContextPointersFts) return;
+    const hasContextPointersFts = tableExists(this.database, "context_pointers_fts");
+    if (version === SCHEMA_VERSION) {
+      const isArchiveLost = !tableExists(this.database, "archived_transcripts");
+      if (isArchiveLost) this.transaction(() => restoreArchiveSearch(this.database));
+      if (hasContextPointersFts) return;
+    }
+
+    // The first change waits for a copy of the database as it was. Without one there is no move:
+    // the sessions stay on their own, as before, and the next start tries again.
+    if (version > 0 && path !== ":memory:" && !hasMainConversation(this.database))
+      try {
+        backupLedger(this.database, `${path}.v${version}-before-main-conversation`);
+      } catch (error) {
+        this.conversationMove = { error };
+      }
 
     if (version === 0)
       this.transaction(() => {
@@ -1286,7 +1314,8 @@ export class Ledger {
     if (version < 67 || !hasContextPointersFts)
       this.transaction(() => {
         migrateContextPointers(this.database);
-        this.database.exec("PRAGMA user_version = 67");
+        // A later ledger that only lost the search table keeps its version.
+        if (version < 67) this.database.exec("PRAGMA user_version = 67");
       });
     if (version < 68)
       this.transaction(() => {
@@ -1440,6 +1469,25 @@ export class Ledger {
           PRAGMA user_version = 80;
         `);
       });
+    if (version < 81 && !this.moveToMainConversation(version)) return;
+    // Add later versions below. They never run on a ledger whose move failed.
+  }
+
+  /** Returns false if the move failed. The ledger then keeps the version it had before. */
+  private moveToMainConversation(version: number): boolean {
+    if (this.conversationMove.error) return false;
+    try {
+      this.transaction(() => {
+        const unreadable = moveToMainConversation(this.database, new Date().toISOString());
+        if (unreadable.length > 0) this.conversationMove = { unreadableSessions: unreadable };
+        this.database.exec("PRAGMA user_version = 81");
+      });
+      return true;
+    } catch (error) {
+      if (version === 0) throw error;
+      this.conversationMove = { error };
+      return false;
+    }
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */
@@ -2712,11 +2760,17 @@ export class Ledger {
 
   /** Update a recorded event's ingestion policy once async routing settles visual vs non-visual. */
   setEventIngestionPolicy(eventId: string, policy: "eligible" | "exclude"): void {
-    this.database
-      .query(
-        "UPDATE session_events SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?",
-      )
-      .run(policy, eventId);
+    this.transaction(() => {
+      const changed = this.database
+        .query<{ session_id: string; task_id: string | null }, [string, string]>(`
+          UPDATE session_events
+          SET envelope_json = json_set(envelope_json, '$.ingestionPolicy', ?) WHERE event_id = ?
+          RETURNING session_id, json_extract(envelope_json, '$.taskId') AS task_id
+        `)
+        .get(policy, eventId);
+      if (changed && this.conversation.id)
+        settleIngestion(this.database, changed.session_id, { eventId, taskId: changed.task_id });
+    });
   }
 
   /** Retroactively mark a persisted voice turn as excluded once async routing classifies it visual. */
@@ -2725,15 +2779,7 @@ export class Ledger {
   }
 
   private transaction<T>(operation: () => T): T {
-    this.database.exec("BEGIN IMMEDIATE");
-    try {
-      const result = operation();
-      this.database.exec("COMMIT");
-      return result;
-    } catch (error) {
-      this.database.exec("ROLLBACK");
-      throw error;
-    }
+    return inOneTransaction(this.database, operation);
   }
 
   defaultSettings(): DefaultSettingsRecord {
@@ -3714,6 +3760,8 @@ export class Ledger {
           deletion_operation_id, session_id, history_generation, deleted_through_sequence
         ) VALUES (?, ?, ?, ?)
       `);
+      // The deletion may wait for a backend. The other legs forget these sessions now.
+      this.conversation.withholdForDeletion(snapshot.sessions.map((s) => s.session_id));
       for (const session of snapshot.sessions)
         insertSession.run(
           deletionOperationId,
@@ -4036,6 +4084,11 @@ export class Ledger {
         this.session(command.sessionId).last_event_sequence,
         now,
       );
+      this.conversation.clear(
+        command.sessionId,
+        this.session(command.sessionId).last_event_sequence,
+        now,
+      );
       const outcome: CommandOutcome = {
         status: "succeeded",
         eventRefs: [],
@@ -4105,6 +4158,7 @@ export class Ledger {
     owner: SessionOwner,
     settings: VoiceSettings = this.defaultSettings().settings,
     androidDeviceId?: string,
+    { phoneCall = false }: { phoneCall?: boolean } = {},
   ): number {
     return this.transaction(() => {
       const tombstone = this.database
@@ -4168,6 +4222,8 @@ export class Ledger {
           now,
           now,
         );
+      if (isPrivatePersona(persona.id) && !phoneCall)
+        this.conversation.join(sessionId, "session", now);
       return this.advanceConnectionInside(sessionId, owner, now);
     });
   }
@@ -4232,7 +4288,12 @@ export class Ledger {
     return row.connection_epoch;
   }
 
-  beginConnection(sessionId: string, provider: VoiceProvider, owner: SessionOwner): number {
+  beginConnection(
+    sessionId: string,
+    provider: VoiceProvider,
+    owner: SessionOwner,
+    { phoneCall = false }: { phoneCall?: boolean } = {},
+  ): number {
     return this.transaction(() => {
       const now = new Date().toISOString();
       const tombstone = this.database
@@ -4270,6 +4331,8 @@ export class Ledger {
             JSON.stringify({ ...persona, createdAt: now }),
             now,
           );
+        if (isPrivatePersona(persona.id) && !phoneCall)
+          this.conversation.join(sessionId, "session", now);
       }
 
       const session = this.session(sessionId);
@@ -7421,6 +7484,28 @@ export class Ledger {
     });
   }
 
+  /**
+   * One page of everything said across the main conversation, in time order. A phone must be
+   * enrolled at the moment it asks. Reading grants nothing else in the sessions it shows.
+   */
+  conversationHistory(
+    reader: HistoryReader,
+    options: { limit?: number; before?: string | null } = {},
+  ): ConversationHistoryPage {
+    if (
+      reader.kind === "device" &&
+      this.database
+        .query("SELECT 1 FROM android_devices WHERE device_id = ? AND status = 'active'")
+        .get(reader.deviceId) === null
+    )
+      throw new SessionAuthorizationError("This Android device may not read the conversation");
+    if (!this.conversation.id) throw new Error("The main conversation is not available");
+    return readConversationHistory(this.database, this.conversation.id, {
+      limit: options.limit ?? CONVERSATION_HISTORY_DEFAULT_LIMIT,
+      before: options.before,
+    });
+  }
+
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
@@ -8371,6 +8456,8 @@ export class Ledger {
         JSON.stringify(event),
         event.createdAt,
       );
+    if (event.ingestionPolicy === "exclude" && this.conversation.id)
+      settleIngestion(this.database, sessionId, event);
     return event;
   }
 
@@ -8435,6 +8522,10 @@ export class Ledger {
         .run(JSON.stringify(["all", row.command_id]), generation - 1, row.command_id, now);
     }
 
+    purgeArchivedTranscripts(
+      this.database,
+      frozen.map((session) => session.session_id),
+    );
     const events: EventEnvelope[] = [];
     for (const expected of frozen) {
       const current = this.session(expected.session_id);

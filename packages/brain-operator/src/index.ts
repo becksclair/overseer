@@ -366,6 +366,11 @@ export interface BrainTranscripts {
   load(threadId: string): BrainTranscriptRecord[];
   /** Commits one record after the previous ones; throws if it could not be made durable. */
   commit(threadId: string, record: BrainTranscriptRecord): void;
+  /**
+   * Announces that `cutRecords` was applied to a thread, after that was committed, so that its open
+   * operator goes on from there. Returns a function that ends the announcements.
+   */
+  onCut?(listener: (threadId: string) => void): () => void;
 }
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
@@ -443,6 +448,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly #claude = new Map<string, ReturnType<typeof claudeBrainRoute>>();
   readonly #operators = new Map<string, BrainOperator>();
   readonly #created = new WeakSet<BrainOperator>();
+  readonly #unsubscribe: (() => void) | undefined;
   #availability: OperatorAvailability = { status: "connecting" };
   #closed = false;
 
@@ -464,6 +470,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         : {},
     );
     this.#models.setProvider(openaiCodexProvider());
+    this.#unsubscribe = options.transcripts?.onCut?.((threadId) =>
+      this.#operators.get(threadId)?.cut(),
+    );
   }
 
   async create(
@@ -782,6 +791,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   async close(): Promise<void> {
     this.#closed = true;
     await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
+    this.#unsubscribe?.();
   }
 
   #assertOpen() {
@@ -1219,6 +1229,15 @@ function syntheticCompactionMessage(
   };
 }
 
+/** A summary can leave out what was done, so the traces in what it covers go on beside it. */
+function coveredTrace(covered: readonly AgentMessage[], timestamp: number): AgentMessage[] {
+  const removed = covered.flatMap((message) => traces.get(message) ?? []);
+  if (!removed.length) return [];
+  const calls = removed.flatMap((trace) => trace.calls);
+  const isStopped = removed.some((trace) => trace.isStopped);
+  return [traceMessage({ calls, isStopped }, "summary", timestamp)];
+}
+
 const EMPTY_USAGE: Usage = {
   input: 0,
   output: 0,
@@ -1336,6 +1355,10 @@ class BrainOperator implements OperatorContract {
    * next run.
    */
   #storageLost = false;
+  /** Set while the records were cut and the context still has to follow. Until then nothing is kept. */
+  #isCut = false;
+  /** Each prompt as it was before it was told of helpers that had finished. */
+  readonly #withoutResults = new WeakMap<AgentMessage, AgentMessage>();
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
@@ -1566,7 +1589,7 @@ class BrainOperator implements OperatorContract {
       },
       // SSE until the live WebSocket gate passes.
       streamFn: (m, ctx, options) => {
-        if (deps.budget) options?.signal?.throwIfAborted();
+        if (deps.budget || this.#isCut) options?.signal?.throwIfAborted();
         // Read once, so a speed saved while this request streams changes neither it nor its price.
         const serviceTier = deps.serviceTier?.();
         this.#requestTier = serviceTier;
@@ -1624,7 +1647,7 @@ class BrainOperator implements OperatorContract {
           }
           if (this.#attachments) {
             const { blocks, tokens, images } = this.#attachments;
-            const context = this.#withDialogue(ctx);
+            const context = this.#withDialogue(m, ctx);
             // A call to a tool this turn does not have leaves its refusal after the owner's message.
             const at = context.messages.findLastIndex((message) => message.role === "user");
             const asked = context.messages[at];
@@ -1674,7 +1697,7 @@ class BrainOperator implements OperatorContract {
             );
           }
           if (deps.budget || !this.#compactionEnabled()) {
-            return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
+            return deps.models.streamSimple(m, this.#withDialogue(m, ctx), streamOptions);
           }
           return this.#streamWithOverflowRetry(m, ctx, streamOptions);
         });
@@ -1703,7 +1726,10 @@ class BrainOperator implements OperatorContract {
         }
       }
     }
-    if (restored) this.#recover(restored);
+    if (restored) {
+      this.#rememberSources(restored);
+      this.#recover(restored);
+    }
     acquireSessionRef(this.#sessionId);
   }
 
@@ -2092,18 +2118,31 @@ class BrainOperator implements OperatorContract {
             ? `${UPLOADS_NOTE}\n${fence(this.#nonce, "attachment", uploads.files)}`
             : undefined;
         const hostBackground =
-          late || listed
-            ? [action.background, late, listed].filter(Boolean).join("\n\n")
-            : action.background;
-        const message = userMessage(
-          promptText,
+          late || listed ? joined(action.background, late, listed) : action.background;
+        const deviceContext =
           effectiveTrustTier === "external_phone"
             ? undefined
-            : (action.deviceContext ?? this.#deps.localClock?.()),
+            : (action.deviceContext ?? this.#deps.localClock?.());
+        const cancelled =
+          effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined;
+        const message = userMessage(
+          promptText,
+          deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
           pointerCue,
-          effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined,
+          cancelled,
         );
+        if (late)
+          this.#withoutResults.set(
+            message,
+            userMessage(
+              promptText,
+              deviceContext,
+              joined(action.background, listed),
+              undefined,
+              cancelled,
+            ),
+          );
         const tail =
           effectiveTrustTier === "owner" &&
           !tools?.desktop &&
@@ -2407,6 +2446,8 @@ class BrainOperator implements OperatorContract {
   /** Pi is idle: report the run, then start whatever arrived too late for it. */
   async #finish() {
     this.#piRun = false;
+    if (this.#isCut && this.#terminal?.kind !== "completed")
+      this.#terminal = { kind: "cancelled", ...this.#ids(), reason: "source-withdrawn" };
     this.#deps.tap?.note("brain.run_end", {
       outcome: this.#terminal?.kind,
       ...(this.#terminal?.kind === "failed" && { message: this.#terminal.message }),
@@ -2435,7 +2476,7 @@ class BrainOperator implements OperatorContract {
     this.#standingInstructions = undefined;
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
-      const transcript = new Set(this.#agent.state.messages);
+      const transcript = new Set(this.#isCut ? [] : this.#agent.state.messages);
       const missed = [...this.#steered.keys()].filter((message) => !transcript.has(message));
       this.#agent.clearAllQueues();
       // Steers that missed the last turn go first, at their run's effort; queued prompts follow
@@ -2453,11 +2494,16 @@ class BrainOperator implements OperatorContract {
           this.#terminal.kind === "cancelled"
             ? this.#terminal
             : { ...this.#terminal, lastPromptId: this.#lastPromptId },
+          { isTerminal: true },
         );
+      // The records say how the run ended, so the context follows them only now.
+      this.#settleCut();
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
     while (this.#queued.length && !this.#closed && !this.#storageLost) {
       const unavailable = await this.#deps.checkAuth();
+      this.#settleCut();
+      if (this.#storageLost) break;
       // Taken only now: an abort or close during the check has already emptied the queue.
       const next = this.#queued.shift();
       if (!next || this.#closed) break;
@@ -2566,6 +2612,21 @@ class BrainOperator implements OperatorContract {
               this.#requestTier,
             );
         }
+        if (this.#isCut) {
+          // What a cut run still says never reaches the thread, and it starts no more tools. How the
+          // ones under way ended does, and so does the prompt that began it. A steer that it did not
+          // record becomes a run of its own.
+          if (message.role === "toolResult") {
+            try {
+              this.#record("message", { removed: { result: resultOf(message) } satisfies Removed });
+            } catch (error) {
+              this.#lose();
+              throw error;
+            }
+          }
+          if (message.role !== "user" || this.#steered.has(message)) return;
+          Object.assign(message, this.#withoutResults.get(message));
+        }
         // Every message is kept, aborted ones included; only finalized text is offered for capture.
         // Pi awaits this before it sends a user turn, and a throw fails the run before anything is
         // sent, so a turn reaches the provider only once it is durable.
@@ -2647,6 +2708,7 @@ class BrainOperator implements OperatorContract {
         return;
       }
       case "agent_end": {
+        if (this.#isCut) return;
         // Emitted once Pi is idle, in #finish.
         const last = event.messages.findLast((m) => m.role === "assistant");
         const messageID = last?.role === "assistant" ? last.responseId : undefined;
@@ -2906,6 +2968,7 @@ class BrainOperator implements OperatorContract {
       model?: Model<any>;
     },
   ): Promise<AgentMessage[] | undefined> {
+    if (this.#isCut) return undefined;
     const thresholds = this.#compactionThresholds(options.model);
     const tokensBefore = estimateMessagesTokens(messages);
 
@@ -2958,6 +3021,7 @@ class BrainOperator implements OperatorContract {
         previousSummary,
         options.signal,
       );
+      if (this.#isCut) return undefined;
     }
 
     const prefixSystem = getCurrentSystemMessage(messages.slice(0, cutIndex));
@@ -2967,6 +3031,7 @@ class BrainOperator implements OperatorContract {
     const compacted: AgentMessage[] = [
       ...(prefixSystem ? [prefixSystem] : []),
       summaryMessage,
+      ...coveredTrace(messages.slice(0, cutIndex), compactedMs),
       ...toKeep,
     ];
     const tokensAfter = estimateMessagesTokens(compacted);
@@ -3033,7 +3098,18 @@ class BrainOperator implements OperatorContract {
 
   // Decorate a copy at the provider boundary. Pi history, compaction and the durable
   // transcript keep the original message, including during an overflow retry.
-  #withDialogue(context: Parameters<MutableModels["streamSimple"]>[1]) {
+  #withDialogue(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
+    // GPT doubts a trace in the owner's role. Other models get it there, where its text says whose
+    // it is: Claude's adapter would move a system message behind the next request.
+    if (hasSystemMessagesInPlace(model) && context.messages.some(isTrace))
+      context = {
+        ...context,
+        messages: context.messages.map((message) =>
+          isTrace(message)
+            ? { role: "system", content: userText(message), timestamp: message.timestamp }
+            : message,
+        ),
+      };
     const rules = this.#standingInstructions?.();
     if (rules) {
       context = {
@@ -3081,7 +3157,7 @@ class BrainOperator implements OperatorContract {
         let emittedStart = false;
         const inner = this.#deps.models.streamSimple(
           model,
-          this.#withDialogue(activeContext),
+          this.#withDialogue(model, activeContext),
           streamOptions,
         );
         let overflowError: AssistantMessage | undefined;
@@ -3212,7 +3288,8 @@ class BrainOperator implements OperatorContract {
    * run is stopped and, once Pi is idle, the committed records decide its outcome as a restart
    * would, under the same stable ID.
    */
-  #emit(event: OperatorEvent, options: { commandIds?: string[] } = {}) {
+  #emit(event: OperatorEvent, options: { commandIds?: string[]; isTerminal?: boolean } = {}) {
+    if (this.#isCut && !options.isTerminal) return;
     try {
       this.#record("event", {
         event,
@@ -3242,13 +3319,38 @@ class BrainOperator implements OperatorContract {
     if (this.#piRun) this.#agent.abort();
   }
 
-  /** Resets this thread to its committed records, as a restart would; false if unreadable. */
-  #reload(): boolean {
+  /**
+   * The records were cut, because something that the thread had read was taken back. A run in
+   * progress may be using it, so it ends here and is not sent again.
+   */
+  cut() {
+    this.#isCut = true;
+    this.#backgroundCompactionAbort?.abort();
+    if (this.#piRun) this.#agent.abort();
+    if (!this.#running) {
+      this.#settleCut();
+      if (this.#storageLost) this.#retryRecovery();
+    }
+    // Last, because it belongs to the daemon and can fail.
+    this.#deps.pointerIndex?.reset();
+  }
+
+  /** Goes on from the cut records. A helper may have told a waiting prompt what was taken back. */
+  #settleCut() {
+    if (!this.#isCut) return;
+    for (const message of this.#queued.flatMap(({ messages }) => messages))
+      Object.assign(message, this.#withoutResults.get(message));
+    if (!this.#restoreContext()) this.#storageLost = true;
+  }
+
+  /** Takes over what the committed records say; undefined if they are unreadable. */
+  #restoreContext(): ReturnType<typeof restore> | undefined {
+    this.#isCut = false;
     let restored: ReturnType<typeof restore>;
     try {
       restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
     } catch {
-      return false;
+      return undefined;
     }
     this.#agent.state.messages = restored.messages;
     this.#runs = restored.runs;
@@ -3264,6 +3366,14 @@ class BrainOperator implements OperatorContract {
         this.#results.set(commandId, Promise.resolve({ kind: "accepted", commandId }));
       }
     }
+    this.#rememberSources(restored);
+    return restored;
+  }
+
+  /** Resets this thread to its committed records, as a restart would; false if unreadable. */
+  #reload(): boolean {
+    const restored = this.#restoreContext();
+    if (!restored) return false;
     this.#storageLost = false;
     this.#recover(restored);
     return !this.#storageLost;
@@ -3284,12 +3394,7 @@ class BrainOperator implements OperatorContract {
     (this.#recovery as { unref?: () => void }).unref?.();
   }
 
-  /**
-   * Closes work the records leave open: a run with no outcome, or prompts admitted that no run
-   * took up. It fails, durably and with a stable ID, and nothing is sent again. Prompts accepted
-   * but never in the context join it in the same record, so a later retry sees them.
-   */
-  #recover(restored: ReturnType<typeof restore>) {
+  #rememberSources(restored: ReturnType<typeof restore>) {
     for (const message of restored.abandonedDesktop) this.#abandonedDesktop.add(message);
     this.#sources.clear();
     if (this.#trustTier === "external_phone") {
@@ -3297,19 +3402,32 @@ class BrainOperator implements OperatorContract {
       this.#excluded = true;
     }
     if (restored.hasBackground) this.#sources.add("background");
+    for (const source of restored.removedSources) addSource(this.#sources, source);
     for (const message of restored.allMessages) rememberSource(this.#sources, message, this.#nonce);
+  }
+
+  /**
+   * Closes work the records leave open: a run with no outcome, or prompts admitted that no run
+   * took up. It fails, or was stopped by a cut, durably and with a stable ID, and nothing is sent
+   * again. Prompts accepted but never in the context join it in the same record, so a later retry
+   * sees them.
+   */
+  #recover(restored: ReturnType<typeof restore>) {
     if (!restored.open) return;
-    const failed: OperatorEvent = {
-      kind: "failed",
+    const ids = {
       eventId: `${this.target.threadId}:interrupted:${restored.open}`,
       threadId: this.target.threadId,
-      message: "The brain run was interrupted before it answered",
     };
+    // Other prompts that waited are closed by the same event, and those were not cut.
+    const isCut = restored.isRunCut && !restored.unstarted.length;
+    const ended: OperatorEvent = isCut
+      ? { kind: "cancelled", ...ids, reason: "source-withdrawn" }
+      : { kind: "failed", ...ids, message: "The brain run was interrupted before it answered" };
     try {
       this.#record("interrupted", {
         commandIds: restored.unstarted,
         runOpen: restored.runOpen,
-        event: failed,
+        event: ended,
         messages: restored.undelivered,
       });
       const added = restored.undelivered.map(({ message }) => message);
@@ -3323,6 +3441,13 @@ class BrainOperator implements OperatorContract {
         if (!restored.eligible.has(commandId) || background || personalRead(message))
           this.#excluded = true;
       }
+      if (isCut) {
+        const { messages, allMessages } = restore(
+          this.#deps.transcripts?.load(this.target.threadId) ?? [],
+        );
+        this.#agent.state.messages = messages;
+        this.#indexRestoredSequences(allMessages);
+      }
     } catch {
       // Not durable: reported anyway so nobody waits, and recorded under this ID once it can be.
       this.#storageLost = true;
@@ -3330,9 +3455,9 @@ class BrainOperator implements OperatorContract {
     }
     // Reported once: whoever waited for this work already has it, and a later recovery that
     // records it must not hand it to whatever work holds the thread by then.
-    const silent = this.#reported.has(failed.eventId);
-    this.#reported.add(failed.eventId);
-    this.#publish(failed, { boundary: !restored.runOpen, silent });
+    const silent = this.#reported.has(ended.eventId);
+    this.#reported.add(ended.eventId);
+    this.#publish(ended, { boundary: !restored.runOpen, silent });
   }
 }
 
@@ -3580,9 +3705,12 @@ function rememberSource(sources: Set<string>, message: AgentMessage, nonce?: str
       // An unreadable payload is not a trusted receipt.
     }
   }
-  // At most 32 labels, reserving room for unknown, background, transcript and batch.
-  sources.add(source.length <= 64 && sources.size < 28 ? source : "unknown");
+  addSource(sources, source);
 }
+
+/** At most 32 labels, reserving room for unknown, background, transcript and batch. */
+const addSource = (sources: Set<string>, source: string) =>
+  void sources.add(source.length <= 64 && sources.size < 28 ? source : "unknown");
 
 function personalRead(message: AgentMessage) {
   if (message.role === "user") {
@@ -3610,6 +3738,10 @@ export function firstPrivateRead(
     try {
       const parsed = JSON.parse(payload);
       if (kind === "compaction") continue;
+      if (parsed.removed) {
+        if (parsed.removed.personal) return sequence;
+        if (!parsed.message) continue;
+      }
       const messages: AgentMessage[] =
         kind === "interrupted"
           ? ((parsed.messages as Array<{ message: AgentMessage }> | undefined) ?? []).map(
@@ -3980,6 +4112,9 @@ function attachmentInput(nonce: string, files: OperatorAttachment[], limit: numb
 const CANCELLED_BY_OWNER =
   "[System update: the owner cancelled the request before this one while it was under way, so they already know that it was stopped. Its unfinished calls were cut off for that reason, not because they failed. That request is closed unless the owner asks for it again.]";
 
+const joined = (...parts: (string | undefined)[]) =>
+  parts.filter(Boolean).join("\n\n") || undefined;
+
 function userMessage(
   text: string,
   deviceContext?: string,
@@ -4021,6 +4156,8 @@ type RecordKind =
 const RECOVERY_RETRY_MS = 250;
 
 const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
+const isStoppedByCut = (event?: OperatorEvent) =>
+  event?.kind === "cancelled" && event.reason === "source-withdrawn";
 
 /** What a thread's committed records say about its latest run. */
 export type BrainRunReceipt = {
@@ -4051,8 +4188,184 @@ export function brainRunReceipt(records: BrainTranscriptRecord[]): BrainRunRecei
   };
 }
 
+type ToolOutcome = "finished" | "failed" | "unknown";
+
+/**
+ * Stands in a record for what a cut took out. It says what later answers must respect, and which
+ * tools were called, because an answer without them reads as if nothing had been done.
+ */
+type Removed = {
+  personal?: true;
+  sources?: string[];
+  calls?: { id: string; name: string }[];
+  result?: { id: string; outcome: ToolOutcome };
+};
+
+/** A refused call never ran. One that only broke off may have taken effect. */
+function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>) {
+  const [first] = message.content;
+  const hasBrokenOff = first?.type === "text" && first.text === TOOL_FAILED;
+  const outcome: ToolOutcome = !message.isError ? "finished" : hasBrokenOff ? "unknown" : "failed";
+  return { id: message.toolCallId, outcome };
+}
+
+/** What a turn did before it was cut, and whether the cut stopped it. */
+type Trace = { calls: { id: string; name: string; outcome: ToolOutcome }[]; isStopped: boolean };
+
+/** The messages in a context that carry a trace. */
+const traces = new WeakMap<AgentMessage, Trace>();
+const isTrace = (message: AgentMessage) => traces.has(message);
+const hasSystemMessagesInPlace = ({ api, compat }: Model<any>) =>
+  api !== "anthropic-messages" &&
+  !!compat &&
+  "supportsMidConvoSystemMessages" in compat &&
+  compat.supportsMidConvoSystemMessages === true;
+
+/** `again` is for a thread that already has a trace above, which said the rest. */
+function traceText({ calls, isStopped }: Trace, place: "turn" | "again" | "summary"): string {
+  const counts = new Map<string, number>();
+  for (const { name, outcome } of calls) {
+    const call = `${name} (${outcome})`;
+    counts.set(call, (counts.get(call) ?? 0) + 1);
+  }
+  const list = [...counts].map(([call, count]) => (count > 1 ? `${call} x${count}` : call));
+  const parts = ["This note is from the daemon, not from the owner."];
+  if (list.length) {
+    const where = place === "summary" ? "earlier in this conversation" : "for the request above";
+    parts.push(`Tools you called ${where}: ${list.join(", ")}.`);
+    if (place === "again") parts.push("As above, only their details were removed.");
+    else
+      parts.push(
+        "Their details were removed at the owner's request, but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.",
+      );
+    if (calls.some(({ outcome }) => outcome === "unknown"))
+      parts.push("Unknown means that it may or may not have taken effect.");
+  }
+  if (isStopped)
+    parts.push(
+      `${place === "summary" ? "A request there" : "That request"} was stopped, because something it was using was removed. The owner was told and may ask again. Do not resume it yourself.`,
+    );
+  return `[System update: ${parts.join(" ")}]`;
+}
+
+function traceMessage(
+  trace: Trace,
+  place: Parameters<typeof traceText>[1],
+  timestamp: number,
+): AgentMessage {
+  const content = [{ type: "text" as const, text: traceText(trace, place) }];
+  const message: AgentMessage = { role: "user", content, timestamp };
+  traces.set(message, trace);
+  return message;
+}
+
+/** The tools that an answer called. Those of a broken off answer were never started. */
+const startedCalls = (message: AgentMessage) =>
+  message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error"
+    ? message.content.flatMap((part) =>
+        part.type === "toolCall" ? [{ id: part.id, name: part.name }] : [],
+      )
+    : [];
+
+/** A message as it was said, without what was added to it or done for it; undefined if nothing was. */
+function spoken(message: AgentMessage): AgentMessage | undefined {
+  if (message.role === "system") return message;
+  const { timestamp } = message;
+  if (message.role === "user")
+    return { role: "user", content: [{ type: "text", text: userText(message) }], timestamp };
+  if (message.role !== "assistant") return undefined;
+  const { api, provider, model, stopReason } = message;
+  const text = textOf(message);
+  if (!text.trim() || stopReason === "aborted" || stopReason === "error") return undefined;
+  return {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api,
+    provider,
+    model,
+    usage: EMPTY_USAGE,
+    stopReason: "stop",
+    timestamp,
+  };
+}
+
+/**
+ * Cuts a thread where it first read something that was taken back. The records before stay as they
+ * are. After it only what was said stays: the owner's words and the finished answers. `count` is how
+ * many records there were at that read. Returns the index of the cut and the payloads to write.
+ */
+export function cutRecords(records: readonly BrainTranscriptRecord[], count: number) {
+  let from = count;
+  // The answer that asked for it is the last one before, with at most other results in between.
+  for (let index = count - 1; index >= 0; index--) {
+    if (records[index]!.kind !== "message") continue;
+    const message: AgentMessage | undefined = JSON.parse(records[index]!.payload).message;
+    if (message?.role === "toolResult") continue;
+    if (message?.role === "assistant" && message.content.some(({ type }) => type === "toolCall"))
+      from = index;
+    break;
+  }
+  const before = restore(records.slice(0, from));
+  const nonce = recordedNonce(before.allMessages[0]);
+  const { runOpen } = restore(records);
+
+  const cut = (kind: string, record: Record<string, unknown>): unknown => {
+    if (record.removed) return record;
+    switch (kind as RecordKind) {
+      case "message": {
+        const message = record.message as AgentMessage;
+        const said = spoken(message);
+        const calls = startedCalls(message);
+        if (said) return { ...record, message: said, ...(calls.length && { removed: { calls } }) };
+        const sources = new Set<string>();
+        rememberSource(sources, message, nonce);
+        const removed: Removed = {
+          ...(personalRead(message) && { personal: true }),
+          ...(sources.size && { sources: [...sources] }),
+          ...(calls.length && { calls }),
+          ...(message.role === "toolResult" && { result: resultOf(message) }),
+        };
+        return { removed };
+      }
+      case "admission":
+        return record.message
+          ? { ...record, message: spoken(record.message as AgentMessage) }
+          : record;
+      case "interrupted":
+        return {
+          ...record,
+          messages: ((record.messages ?? []) as { message?: AgentMessage }[]).map((item) =>
+            Object.assign(item, { message: item.message && spoken(item.message) }),
+          ),
+        };
+      case "event": {
+        const { kind: event } = record.event as OperatorEvent;
+        return event === "assistant-text" || TERMINAL_KINDS.has(event) ? record : { removed: {} };
+      }
+      case "compaction":
+        // One that covers only what came before the cut still holds.
+        return (record.firstKeptSequence as number) <= before.settled + 1
+          ? record
+          : { removed: {} };
+      default:
+        return record;
+    }
+  };
+
+  const changed = new Map<number, string>();
+  for (let index = from; index < records.length; index++) {
+    const { kind, payload } = records[index]!;
+    const record = cut(kind, JSON.parse(payload)) as Record<string, unknown>;
+    // The run may never get to say that it was stopped, if the daemon ends first.
+    if (runOpen && index === records.length - 1) record.isRunCut = true;
+    const written = JSON.stringify(record);
+    if (written !== payload) changed.set(index, written);
+  }
+  return { from, changed };
+}
+
 /** Rebuilds a thread's state from its records. */
-function restore(records: BrainTranscriptRecord[]) {
+function restore(records: readonly BrainTranscriptRecord[]) {
   const allMessages: AgentMessage[] = [];
   /** Admitted prompts by command, with their record number. */
   const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
@@ -4070,6 +4383,7 @@ function restore(records: BrainTranscriptRecord[]) {
   let providerSessionId: string | undefined;
   let latestCompaction: CompactionRecordPayload | undefined;
   let excluded = false;
+  const removedSources: string[] = [];
   let cancelledByOwner = false;
   let runs = 0;
   let run: OperatorEvent[] = [];
@@ -4077,6 +4391,17 @@ function restore(records: BrainTranscriptRecord[]) {
   let openRun = 0;
   let openRunTook: string[] = [];
   let runStart = 0;
+  let cutAt = 0;
+  /** What was removed since the last answer or request, until it is clear how that turn ended. */
+  let trace: Trace = { calls: [], isStopped: false };
+  let hasTrace = false;
+  const settleTrace = () => {
+    if (!trace.calls.length && !trace.isStopped) return;
+    const timestamp = allMessages.at(-1)?.timestamp ?? 0;
+    allMessages.push(traceMessage(trace, hasTrace ? "again" : "turn", timestamp));
+    trace = { calls: [], isStopped: false };
+    hasTrace = true;
+  };
   // Recovery reconstructs new objects. Apply the same exclusion as a live
   // cancellation, including prompts never sent before the process stopped.
   const abandonDesktop = () => {
@@ -4109,6 +4434,17 @@ function restore(records: BrainTranscriptRecord[]) {
   };
   records.forEach((record, index) => {
     const payload = JSON.parse(record.payload) as Record<string, unknown>;
+    if (payload.isRunCut) cutAt = index + 1;
+    const removed = payload.removed as Removed | undefined;
+    if (removed) {
+      if (removed.personal) excluded = true;
+      removedSources.push(...(removed.sources ?? []));
+      for (const call of removed.calls ?? []) trace.calls.push({ ...call, outcome: "unknown" });
+      const { result } = removed;
+      const call = result && trace.calls.findLast(({ id }) => id === result.id);
+      if (call) call.outcome = result.outcome;
+      if (!payload.message) return;
+    }
     switch (record.kind as RecordKind) {
       case "message":
         if (
@@ -4118,6 +4454,8 @@ function restore(records: BrainTranscriptRecord[]) {
         ) {
           providerSessionId = payload.providerSessionId;
         }
+        // A turn that went on to other tools has one trace for all of them.
+        if (!removed && (payload.message as AgentMessage).role !== "system") settleTrace();
         deliver(payload.message as AgentMessage, payload.commandId);
         return;
       case "compaction":
@@ -4167,6 +4505,8 @@ function restore(records: BrainTranscriptRecord[]) {
         if (TERMINAL_KINDS.has(event.kind)) {
           if (event.kind !== "completed") abandonDesktop();
           openRun = 0;
+          if (isStoppedByCut(event)) trace.isStopped = true;
+          settleTrace();
         }
         return;
       }
@@ -4179,16 +4519,21 @@ function restore(records: BrainTranscriptRecord[]) {
           message: AgentMessage;
         }>) ?? []) {
           if (desktop.has(item.commandId)) abandonedDesktop.push(item.message);
+          settleTrace();
           deliver(item.message, item.commandId);
         }
         for (const id of (payload.commandIds as string[] | undefined) ?? []) consumed.add(id);
         if (!payload.runOpen) run = [];
         if (payload.event) run.push(payload.event as OperatorEvent);
+        if (isStoppedByCut(payload.event as OperatorEvent | undefined)) trace.isStopped = true;
+        settleTrace();
         openRun = 0;
         return;
     }
   });
   abandonDesktop();
+  const settled = allMessages.length;
+  settleTrace();
   // Reconstruct the effective Pi message list from the latest non-destructive compaction record
   // while keeping every security invariant derived from the full raw history above.
   let messages: AgentMessage[] = allMessages;
@@ -4206,6 +4551,7 @@ function restore(records: BrainTranscriptRecord[]) {
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
       syntheticCompactionMessage(latestCompaction.summary, restoreNonce, summaryTs),
+      ...coveredTrace(allMessages.slice(0, firstKeptIndex), summaryTs),
       ...allMessages.slice(firstKeptIndex),
     ];
   }
@@ -4216,6 +4562,8 @@ function restore(records: BrainTranscriptRecord[]) {
   return {
     messages,
     allMessages,
+    /** How many messages there are without the trace of a turn that has not ended yet. */
+    settled,
     lastCompactedMs,
     providerSessionId,
     admitted: [...admitted.keys(), ...aborts],
@@ -4224,12 +4572,15 @@ function restore(records: BrainTranscriptRecord[]) {
     eligible,
     background,
     hasBackground: [...background].some((id) => delivered.has(id)),
+    removedSources,
     excluded,
     cancelledByOwner,
     runs,
     run,
     open: closing ? open : 0,
     runOpen: openRun > 0,
+    /** That run was stopped by a cut, but the daemon ended before it could say so. */
+    isRunCut: openRun > 0 && cutAt >= openRun,
     unstarted: unstarted.map(([id]) => id),
     /**
      * Prompts accepted but never in the context: the open run's own, whose turn the daemon had

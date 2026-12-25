@@ -19,8 +19,10 @@ import type {
   BrainSubagentTranscriptTurn,
   BrainSubagentType,
 } from "./brain-subagent-store.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -382,6 +384,8 @@ type LiveSubagent = {
   awaitingApproval: number;
   activeRun?: Promise<void>;
   activeAbort?: AbortController;
+  /** Whether an instruction that has not reached it yet may still do so. */
+  isDeliverable?: boolean;
   /** Its results go through `report_result`. */
   files: boolean;
   turnLock: Promise<void>;
@@ -560,6 +564,8 @@ export class BrainSubagentCoordinator {
     };
   }
 
+  readonly #unsubscribe: () => void;
+
   constructor(options: BrainSubagentCoordinatorOptions) {
     this.#options = options;
     this.results = new WorkerResultStore(options.store.database);
@@ -570,6 +576,25 @@ export class BrainSubagentCoordinator {
       options.brainChoices ?? (() => []),
       options.brainSpeed,
     );
+    this.#unsubscribe = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
+      this.#forgetWithdrawn(withdrawn),
+    );
+  }
+
+  /** Stops a worker that was removed, because the session that it was told about took that back. */
+  #forgetWithdrawn({ sessionId, threadId, helper }: WithdrawnRead) {
+    if (this.#closed) return;
+    if (helper === undefined) {
+      // An instruction from this thread that is still on its way may repeat it.
+      for (const live of this.#live.values())
+        if (brainThreadId(live.voiceSessionId, live.threadGeneration) === threadId)
+          live.isDeliverable = false;
+      this.forgetTold(threadId);
+      return;
+    }
+    const live = this.#live.get(helper);
+    if (live) void this.#closeLive(live).catch(() => undefined);
+    this.#notifyChanged(sessionId);
   }
 
   /** Asked before a worker starts, so Kate hears it at once and not from a worker that failed. */
@@ -1065,6 +1090,7 @@ export class BrainSubagentCoordinator {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#unsubscribe();
     this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
@@ -1502,6 +1528,8 @@ export class BrainSubagentCoordinator {
         if ("refused" in result) return { kind: "denied" as const, reason: result.refused };
       }
 
+      if (isSpawnInvalidated())
+        return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
       this.#options.store.create({
         agentId,
@@ -1511,6 +1539,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         plugins: requestedPlugins,
         model,
+        taskId,
       });
       this.#notifyChanged(sessionId);
 
@@ -1759,19 +1788,22 @@ export class BrainSubagentCoordinator {
       }
 
       live.currentAuthorize = authorizePluginCall;
-      this.#options.store.appendEvent(live.agentId, sessionId, "input", {
-        interrupt: input.interrupt === true,
-        messagePreview: sanitizeText(input.message.slice(0, 240)),
-      });
-
       const project = this.results.project(live.agentId);
-      runPromise = this.#startTurn(live, input.message, {
-        ...(project &&
-          input.source_revision && { source: { project, revision: input.source_revision } }),
-        profile: last?.profile ?? undefined,
-        requestedTier: last?.requestedTier ?? undefined,
-        taskId,
-      });
+      runPromise = this.#startTurn(
+        live,
+        input.message,
+        {
+          ...(project &&
+            input.source_revision && { source: { project, revision: input.source_revision } }),
+          profile: last?.profile ?? undefined,
+          requestedTier: last?.requestedTier ?? undefined,
+          taskId,
+        },
+        {
+          interrupt: input.interrupt === true,
+          messagePreview: sanitizeText(input.message.slice(0, 240)),
+        },
+      );
     } finally {
       release.resolve();
     }
@@ -2096,10 +2128,12 @@ export class BrainSubagentCoordinator {
     live: LiveSubagent,
     request: string,
     details: Parameters<WorkerResultStore["begin"]>[1] = {},
+    input?: { interrupt: boolean; messagePreview: string },
   ): Promise<void> {
     const { source } = details;
     const abort = new AbortController();
     live.activeAbort = abort;
+    live.isDeliverable = true;
     const message =
       live.files && source
         ? `Project: ${source.project}\nRevision: ${source.revision ?? "not stated"}\n\n${request}`
@@ -2125,19 +2159,30 @@ export class BrainSubagentCoordinator {
         const events = await live.operator.events(abort.signal);
         iterator = events[Symbol.asyncIterator]();
         const initialSkillOverride = live.pluginRuntime?.consumeInitSkillOverride();
-        const dispatch = await live.operator.dispatch(
-          {
-            kind: "prompt",
-            text: message,
-            commandId,
-            ingestionPolicy: "exclude",
+        const dispatch = await this.#options.store.admitting(
+          live.agentId,
+          () => {
+            if (!live.isDeliverable) throw new Error("The instruction was withdrawn");
+            this.#options.store.contribute(live, details.taskId);
+            if (runId !== undefined && source?.revision) this.results.ask(runId, source.revision);
+            if (input)
+              this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "input", input);
           },
-          tools
-            ? {
-                tools,
-                ...(initialSkillOverride && { skillOverride: initialSkillOverride }),
-              }
-            : undefined,
+          () =>
+            live.operator.dispatch(
+              {
+                kind: "prompt",
+                text: message,
+                commandId,
+                ingestionPolicy: "exclude",
+              },
+              tools
+                ? {
+                    tools,
+                    ...(initialSkillOverride && { skillOverride: initialSkillOverride }),
+                  }
+                : undefined,
+            ),
         );
         if (dispatch.kind !== "accepted") {
           settled = true;

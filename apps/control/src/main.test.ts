@@ -90,6 +90,25 @@ async function serveDaemon(environment: Record<string, string>) {
   }
 }
 
+test("a ledger that cannot be copied keeps the daemon running, and says what did not happen", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "overseerd-conversation-"));
+  try {
+    const database = join(directory, "ledger.sqlite");
+    writeFileSync(
+      database,
+      Bun.gunzipSync(readFileSync(join(import.meta.dir, "ledger-v15.25.1.sqlite.gz"))),
+    );
+    mkdirSync(`${database}.v80-before-main-conversation/occupied`, { recursive: true });
+    const { body, exitCode, stderr } = await serveDaemon({ OVERSEER_DATABASE: database });
+    expect(body).toMatchObject({ ok: true });
+    expect(exitCode).toBe(0);
+    expect(stderr).toContain("Sessions were not joined into the main conversation");
+    expect(stderr).toContain("before-main-conversation");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
 function credentialFile(contents: string) {
   const directory = mkdtempSync(join(tmpdir(), "overseerd-credential-"));
   const path = join(directory, "t3.json");

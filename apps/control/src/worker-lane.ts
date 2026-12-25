@@ -10,10 +10,14 @@ import {
   type CodingWorkerTarget,
 } from "@overseer/t3-operator";
 import { z } from "zod";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import type { CodingConsent } from "./coding-approvals.ts";
+import { refreshOpenPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
+import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
+import { linkWork, settleDelivery } from "./main-conversation.ts";
 import { handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
@@ -87,6 +91,8 @@ const jobTarget = (current: CodingWorkerBinding) => ({
 });
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 && sameTarget(job, current);
+const threadOf = (job: JobRow) =>
+  ({ sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! }) as const;
 function sameTarget(expected: ReturnType<typeof jobTarget>, current: CodingWorkerBinding) {
   return (
     expected.namespace === jobNamespace(current) &&
@@ -142,8 +148,27 @@ export function createCodingWorkerLane(options: {
     call.finally(() => {
       if (disposed) throw new LaneClosed();
     });
-  /** Host calls run one at a time, so a sweep never races a tool call on the same job. */
-  const serial = serialQueue();
+  const queue = serialQueue();
+  let hasChanged = false;
+  /**
+   * Host calls run one at a time, so a sweep never races a tool call on the same job. A sweep also
+   * settles jobs of sessions that nobody uses, so the pointers follow here.
+   */
+  const serial = <T>(work: () => Promise<T>) =>
+    queue(async () => {
+      try {
+        return await work();
+      } finally {
+        if (hasChanged && !disposed) {
+          hasChanged = false;
+          try {
+            refreshOpenPointers(ledger);
+          } catch (error) {
+            onError?.(error);
+          }
+        }
+      }
+    });
 
   const row = (jobId: string) =>
     database
@@ -151,6 +176,7 @@ export function createCodingWorkerLane(options: {
       .get(jobId) ?? undefined;
   const update = (jobId: string, fields: Partial<JobRow>) => {
     const keys = Object.keys(fields) as (keyof JobRow)[];
+    hasChanged ||= fields.state !== undefined || fields.thread_id !== undefined;
     database
       .query(
         `UPDATE coding_worker_jobs SET ${keys.map((key) => `${key} = ?`).join(", ")} WHERE job_id = ?`,
@@ -191,12 +217,15 @@ export function createCodingWorkerLane(options: {
     return undefined;
   }
   /** Dropping a pending send prevents replay but cannot establish whether T3 received it. */
-  function discardPending(job: JobRow, state: "manual" | "cancelling") {
-    update(job.job_id, {
-      state,
-      send_id: null,
-      send_text: null,
-      ...(job.send_id !== null ? { delivery_unknown: 1 } : {}),
+  function discardPending(job: JobRow, state: "open" | "manual" | "cancelling") {
+    inOneTransaction(database, () => {
+      update(job.job_id, {
+        state,
+        send_id: null,
+        send_text: null,
+        ...(job.send_id !== null ? { delivery_unknown: 1 } : {}),
+      });
+      if (job.send_id !== null) settleDelivery(database, threadOf(job), true);
     });
   }
   /** The job can no longer be sent to or stopped from here; the owner resolves it in T3. */
@@ -214,9 +243,14 @@ export function createCodingWorkerLane(options: {
    */
   async function deliver(
     job: JobRow,
-    fresh?: { id: string; text: string; authorized: () => boolean },
+    fresh?: { id: string; text: string; taskId: string; authorized: () => boolean },
   ): Promise<Delivery> {
     if (!fresh && !job.send_id) return "sent";
+    // Its text was taken back, so nothing will ever tell whether it arrived.
+    if (!fresh && !job.send_text) {
+      discardPending(job, "open");
+      return "unknown";
+    }
     const current = await binding();
     if (!current) return fresh ? "stale" : "unconfirmed";
     if (current === "rejected" || !boundTo(job, current)) {
@@ -225,21 +259,33 @@ export function createCodingWorkerLane(options: {
       return fresh ? "stale" : "unknown";
     }
     if (!current.canSend) return fresh ? "stale" : "unconfirmed";
-    const authorized = () => !disposed && isCurrent(job) && (!fresh || fresh.authorized());
+    const authorized = () =>
+      !disposed &&
+      isCurrent(job) &&
+      (fresh ? fresh.authorized() : row(job.job_id)?.send_text === job.send_text);
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
+    const thread = threadOf(job);
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
           if (!authorized()) throw new StaleInstruction();
+          // From here on the thread may know what the task asked, and show it in all it says later.
           if (fresh)
-            update(job.job_id, { state: "open", send_id: fresh.id, send_text: fresh.text });
+            inOneTransaction(database, () => {
+              const { session_id: sessionId, thread_generation: generation } = job;
+              const threadId = brainThreadId(sessionId, generation);
+              linkWork(database, thread, [fresh.taskId], true);
+              lendLegReads(database, { sessionId, threadId }, thread, true);
+              update(job.job_id, { state: "open", send_id: fresh.id, send_text: fresh.text });
+            });
         }),
       );
     } catch (error) {
       if (error instanceof LaneClosed) throw error;
       if (error instanceof StaleInstruction) return "stale";
       if (error instanceof CodingThreadChanged) {
+        if (fresh) settleDelivery(database, thread, false);
         if (job.state !== "launching") unreachable(job);
         return fresh ? "stale" : "unknown";
       }
@@ -252,7 +298,10 @@ export function createCodingWorkerLane(options: {
         outcome = "stale";
       } else outcome = "refused";
     }
-    update(job.job_id, { send_id: null, send_text: null });
+    inOneTransaction(database, () => {
+      settleDelivery(database, thread, outcome === "sent");
+      update(job.job_id, { send_id: null, send_text: null });
+    });
     return outcome;
   }
 
@@ -310,7 +359,10 @@ export function createCodingWorkerLane(options: {
     try {
       const rejected = resetSession === undefined && (await binding()) === "rejected";
       if (!hasWork()) return;
-      if (rejected) return handOffCodingJobs(database);
+      if (rejected) {
+        hasChanged = true;
+        return handOffCodingJobs(database);
+      }
       const open = database.query<JobRow, []>(`SELECT * ${outstanding}`).all();
       for (const job of open) {
         if (resetSession !== undefined && (job.session_id !== resetSession || isCurrent(job)))
@@ -492,11 +544,20 @@ export function createCodingWorkerLane(options: {
               onError?.(error);
               return denied("The coding worker could not be started");
             }
-            // Still launching: the thread has no task until deliver records one.
-            update(jobId, { thread_id: threadId });
+            // Still launching: the thread has no instructions until deliver records them. It is
+            // there because of this task, so it is as private from the start.
+            inOneTransaction(database, () => {
+              linkWork(
+                database,
+                { sessionId: expected.sessionId, kind: "t3_thread", refId: threadId },
+                [expected.taskId],
+              );
+              update(jobId, { thread_id: threadId });
+            });
             const delivered = await deliver(row(jobId)!, {
               id: `${launchId}:task`,
               text: input.data.task,
+              taskId: expected.taskId,
               authorized: active,
             });
             if (delivered === "stale") {
@@ -570,6 +631,7 @@ export function createCodingWorkerLane(options: {
             const delivered = await deliver(row(job.job_id)!, {
               id: `overseer-worker:${job.job_id}:${toolCallId}`,
               text: input.data.message,
+              taskId: expected.taskId,
               authorized: active,
             });
             if (delivered === "refused" || delivered === "stale" || delivered === "unknown")

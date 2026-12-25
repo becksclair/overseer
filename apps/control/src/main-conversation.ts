@@ -1,0 +1,397 @@
+import type { Database } from "bun:sqlite";
+import {
+  createLegReads,
+  inOneTransaction,
+  settleLentReads,
+  withdrawDeletedLegs,
+  withdrawLeg,
+  withdrawPointer,
+} from "./leg-reads.ts";
+
+/**
+ * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
+ * and history, and nothing else: approvals, dispatch and device ownership stay with each session.
+ */
+export type LegKind = "session" | "archived_session";
+
+/** Which events can become a message of the shared history. Must match the index below. */
+export const HISTORY_EVENT_TYPES =
+  "'UserTurnFinal', 'AssistantTurnFinal', 'TaskAccepted', 'TaskDisplay', 'TaskQuestion', 'TaskApprovalRequired', 'TaskCompleted'";
+
+export const EVENT_TASK = (event: string) => `json_extract(${event}.envelope_json, '$.taskId')`;
+export const EXCLUDED = (event: string) =>
+  `json_extract(${event}.envelope_json, '$.ingestionPolicy') = 'exclude'`;
+
+/**
+ * Whether an event may be read outside its own session. One event kept out of memory keeps out its
+ * whole task. Expects the event and its leg under these names. The index is named because SQLite
+ * would otherwise read the whole session again for every event.
+ */
+export const isSharedEvent = (event: string, leg: string) => `
+  ${leg}.withheld = 0 AND ${event}.sequence > ${leg}.cleared_through_sequence
+  AND json_extract(${event}.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
+  AND NOT EXISTS (SELECT 1
+    FROM session_events private_event INDEXED BY session_events_kept_out
+    WHERE private_event.session_id = ${event}.session_id AND ${EXCLUDED("private_event")}
+      AND ${EVENT_TASK("private_event")} = ${EVENT_TASK(event)})`;
+
+/**
+ * What a piece of work drew on, by the names its pointer has: a helper, a coding thread, a routine
+ * run or the recap of a call. A recap is an `episode`, also when its pointer can be forked.
+ */
+export type WorkKind = "subagent" | "t3_thread" | "routine_run" | "episode";
+
+const WORK_KIND = (kind: string) => `CASE ${kind} WHEN 'live_fork' THEN 'episode' ELSE ${kind} END`;
+
+/**
+ * Whether a task or turn that is kept out of memory contributed to a piece of work, or something
+ * that another leg has taken back, which an empty source stands for.
+ */
+export const isPrivateWork = (
+  sessionId: string,
+  kind: string,
+  refId: string,
+  among = "1",
+) => `EXISTS (
+  SELECT 1 FROM work_sources w
+  WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND ${among} AND (
+    w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
+    OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+      WHERE hidden.session_id = w.session_id AND ${EXCLUDED("hidden")}
+        AND ${EVENT_TASK("hidden")} = w.source)))`;
+
+/** The same for a pointer, given its own columns. */
+export const isPrivatePointer = (sessionId: string, kind: string, refId: string) =>
+  isPrivateWork(sessionId, WORK_KIND(kind), refId);
+
+/** Whether another leg may see a pointer. Expects the pointer and its own leg under these names. */
+export const isSharedPointer = (pointer: string, leg: string) =>
+  `${leg}.withheld = 0 AND ${pointer}.kept_out = 0 AND ${pointer}.created_at > ${leg}.cleared_at`;
+
+export function tableExists(database: Database, name: string): boolean {
+  return (
+    database
+      .query("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?")
+      .get(name) !== null
+  );
+}
+
+/** The tables, without the conversation itself: its row says that the move is complete. */
+export function createConversationTables(database: Database): void {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS conversations (
+      conversation_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS conversations_one_main
+      ON conversations (kind) WHERE kind = 'main';
+    CREATE TRIGGER IF NOT EXISTS conversations_main_stays BEFORE DELETE ON conversations
+      WHEN OLD.kind = 'main'
+      BEGIN SELECT RAISE(ABORT, 'The main conversation cannot be deleted'); END;
+    CREATE TRIGGER IF NOT EXISTS conversations_main_keeps_identity
+      BEFORE UPDATE OF conversation_id, kind ON conversations
+      WHEN OLD.kind = 'main'
+        AND (NEW.kind <> OLD.kind OR NEW.conversation_id <> OLD.conversation_id)
+      BEGIN SELECT RAISE(ABORT, 'The main conversation cannot be replaced'); END;
+
+    -- What was cleared or withheld stays readable in its own session, never from another leg.
+    CREATE TABLE IF NOT EXISTS conversation_legs (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+      kind TEXT NOT NULL,
+      joined_at TEXT NOT NULL,
+      cleared_at TEXT NOT NULL DEFAULT '',
+      cleared_through_sequence INTEGER NOT NULL DEFAULT 0 CHECK (cleared_through_sequence >= 0),
+      withheld INTEGER NOT NULL DEFAULT 0 CHECK (withheld IN (0, 1)),
+      -- The last event that the pointer of an archived session was written from.
+      archived_through_sequence INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS conversation_legs_conversation
+      ON conversation_legs (conversation_id, session_id);
+
+    -- The tasks and voice turns that contributed to a piece of work, each by its ID.
+    CREATE TABLE IF NOT EXISTS work_sources (
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      ref_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      -- 1 while it is not known whether the work received the instruction of that task.
+      uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0, 1)),
+      PRIMARY KEY (session_id, kind, ref_id, source)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS work_sources_source ON work_sources (session_id, source);
+
+    CREATE INDEX IF NOT EXISTS session_events_history
+      ON session_events (created_at, session_id, sequence)
+      WHERE event_type IN (${HISTORY_EVENT_TYPES});
+    CREATE INDEX IF NOT EXISTS session_events_kept_out
+      ON session_events (session_id, json_extract(envelope_json, '$.taskId'))
+      WHERE json_extract(envelope_json, '$.ingestionPolicy') = 'exclude';
+
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_touched
+      ON context_pointers (last_touched_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_open
+      ON context_pointers (last_touched_at DESC) WHERE state IN ('active', 'waiting');
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_folded_id
+      ON context_pointers (LOWER(pointer_id));
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_folded_ref
+      ON context_pointers (LOWER(ref_id));
+    CREATE INDEX IF NOT EXISTS idx_context_pointers_child
+      ON context_pointers (parent_pointer_id) WHERE parent_pointer_id IS NOT NULL;
+  `);
+  createLegReads(database);
+  if (tableExists(database, "archived_transcripts")) return;
+  // Only a deliberate search reads this. The automatic peek of a call never does.
+  database.exec(`
+    CREATE VIRTUAL TABLE archived_transcripts USING fts5(
+      session_id UNINDEXED, text, tokenize = 'unicode61 remove_diacritics 2'
+    );
+    INSERT INTO archived_transcripts (archived_transcripts, rank) VALUES ('secure-delete', 1);
+  `);
+}
+
+export function createMainConversation(database: Database, now: string): string {
+  const id = crypto.randomUUID();
+  database
+    .query("INSERT INTO conversations (conversation_id, kind, created_at) VALUES (?, 'main', ?)")
+    .run(id, now);
+  return id;
+}
+
+/** Whether the move is complete. */
+export const hasMainConversation = (database: Database): boolean =>
+  tableExists(database, "conversations") &&
+  database.query("SELECT 1 FROM conversations WHERE kind = 'main'").get() !== null;
+
+/** Databases known to have the tables, which are never removed. A call asks many times. */
+const withLegs = new WeakSet<Database>();
+
+/**
+ * The conversation whose other legs this session may read, if any. A phone revoked a moment ago
+ * loses them at once, so the answer is never kept.
+ */
+export function readableConversation(database: Database, sessionId: string): string | undefined {
+  if (!withLegs.has(database)) {
+    if (!tableExists(database, "conversation_legs")) return undefined;
+    withLegs.add(database);
+  }
+  return database
+    .query<{ conversation_id: string }, [string]>(`
+      SELECT leg.conversation_id FROM conversation_legs leg
+      JOIN sessions s ON s.session_id = leg.session_id
+      LEFT JOIN android_devices d ON d.device_id = s.android_device_id
+      WHERE leg.session_id = ? AND (s.android_device_id IS NULL OR d.status = 'active')
+    `)
+    .get(sessionId)?.conversation_id;
+}
+
+/** Removes what the archive kept for search in one pass. Safe before the table exists. */
+export function purgeArchivedTranscripts(database: Database, sessionIds: readonly string[]): void {
+  if (tableExists(database, "archived_transcripts"))
+    database
+      .query(
+        "DELETE FROM archived_transcripts WHERE session_id IN (SELECT value FROM json_each(?))",
+      )
+      .run(JSON.stringify(sessionIds));
+}
+
+type Work = { sessionId: string; kind: WorkKind; refId: string };
+
+/**
+ * Hides the pointer of a piece of work from the other legs while one of its sources is kept out of
+ * memory. The answer is stored with the pointer, because a call reads many of them. What the others
+ * have read of it goes as well, unless it is uncertain whether the source reached the work.
+ */
+export function settleWork(database: Database, { sessionId, kind, refId }: Work): void {
+  if (!tableExists(database, "work_sources")) return;
+  inOneTransaction(database, () => {
+    const pointers = database
+      .query<{ pointer_id: string; reached: number }, [string, string, string]>(`
+        UPDATE context_pointers AS p SET kept_out = ${isPrivateWork("?1", "?2", "?3")}
+        WHERE p.parent_session_id = ?1 AND ${WORK_KIND("p.kind")} = ?2 AND p.ref_id = ?3
+        RETURNING pointer_id, ${isPrivateWork("?1", "?2", "?3", "w.uncertain = 0 AND w.source <> ''")} AS reached
+      `)
+      .all(sessionId, kind, refId);
+    for (const { pointer_id, reached } of pointers)
+      if (reached) withdrawPointer(database, pointer_id);
+  });
+}
+
+/**
+ * Records that tasks or voice turns contribute to a piece of work. Belongs before the work can use
+ * them. When it is uncertain whether they reach it, `settleDelivery` has to follow. Does nothing
+ * until the main conversation exists: the move then infers what came before.
+ */
+export function linkWork(
+  database: Database,
+  work: Work,
+  sources: Iterable<string>,
+  uncertain = false,
+): void {
+  if (!tableExists(database, "work_sources")) return;
+  const link = database.query(`
+    INSERT INTO work_sources (session_id, kind, ref_id, source, uncertain) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
+  `);
+  inOneTransaction(database, () => {
+    for (const source of sources)
+      link.run(work.sessionId, work.kind, work.refId, source, Number(uncertain));
+    settleWork(database, work);
+  });
+}
+
+/** Forgets what a recap was written from. Belongs in the transaction that writes it again. */
+export function unlinkWork(database: Database, { sessionId, kind, refId }: Work): void {
+  if (tableExists(database, "work_sources"))
+    database
+      .query("DELETE FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ?")
+      .run(sessionId, kind, refId);
+}
+
+/**
+ * Settles what a coding job was linked to while it was uncertain whether it received an instruction.
+ * One that certainly never arrived leaves nothing behind. One that may have arrived counts.
+ */
+export function settleDelivery(
+  database: Database,
+  work: Work & { kind: "t3_thread" },
+  arrived: boolean,
+): void {
+  if (!tableExists(database, "work_sources")) return;
+  inOneTransaction(database, () => {
+    database
+      .query(
+        arrived
+          ? "UPDATE work_sources SET uncertain = 0 WHERE session_id = ? AND kind = ? AND ref_id = ? AND uncertain = 1"
+          : "DELETE FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ? AND uncertain = 1",
+      )
+      .run(work.sessionId, work.kind, work.refId);
+    settleLentReads(database, work, arrived);
+    settleWork(database, work);
+  });
+}
+
+/** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
+export function settleSource(database: Database, sessionId: string, source: string): void {
+  for (const work of database
+    .query<{ kind: WorkKind; refId: string }, [string, string]>(
+      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source = ?",
+    )
+    .all(sessionId, source))
+    settleWork(database, { sessionId, ...work });
+}
+
+/** The phone line names its own sessions: the bridge `phone-line-<uuid>`, a phone `phone-line-native-<uuid>`. */
+export const isPhoneLineSessionId = (sessionId: string) => sessionId.startsWith("phone-line-");
+
+/** Membership and what each leg withholds. Before the move is complete, every method does nothing. */
+export class MainConversation {
+  readonly #database: Database;
+  #id: string | undefined;
+
+  constructor(database: Database) {
+    this.#database = database;
+  }
+
+  /** Undefined while the move could not be made. Every session then works alone, as before it. */
+  get id(): string | undefined {
+    if (this.#id === undefined && hasMainConversation(this.#database))
+      this.#id = this.#database
+        .query<{ conversation_id: string }, []>(
+          "SELECT conversation_id FROM conversations WHERE kind = 'main'",
+        )
+        .get()?.conversation_id;
+    return this.#id;
+  }
+
+  /** Belongs in the transaction that creates the session. The phone line never joins. */
+  join(sessionId: string, kind: LegKind, now: string, archivedThrough = 0): void {
+    if (this.id && !isPhoneLineSessionId(sessionId))
+      this.#database
+        .query(`
+          INSERT INTO conversation_legs (
+            session_id, conversation_id, kind, joined_at, archived_through_sequence
+          ) VALUES (?, ?, ?, ?, ?)
+        `)
+        .run(sessionId, this.id, kind, now, archivedThrough);
+  }
+
+  /** For a session that turns out to be the phone line. It does not come back. */
+  leave(sessionId: string): void {
+    if (!this.id || !this.has(sessionId)) return;
+    inOneTransaction(this.#database, () => {
+      this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
+      purgeArchivedTranscripts(this.#database, [sessionId]);
+      withdrawLeg(this.#database, sessionId);
+    });
+  }
+
+  has(sessionId: string): boolean {
+    return (
+      this.id !== undefined &&
+      this.#database
+        .query("SELECT 1 FROM conversation_legs WHERE session_id = ?")
+        .get(sessionId) !== null
+    );
+  }
+
+  /**
+   * Whether a session may hear the recap of a call. Before the move every call is told, as it always
+   * was. After it, only a leg hears of the others, and only what they share.
+   */
+  showsRecap(
+    viewerSessionId: string | undefined,
+    recap: { episodeId: string; voiceSessionId: string; startedAt: string },
+  ): boolean {
+    if (!this.id) return true;
+    const isOwn = recap.voiceSessionId === viewerSessionId;
+    if (!isOwn && !(viewerSessionId && readableConversation(this.#database, viewerSessionId)))
+      return false;
+    return (
+      this.#database
+        .query(`
+          SELECT 1 WHERE NOT ${isPrivateWork("?1", "'episode'", "?2")} AND (?3 OR EXISTS (
+            SELECT 1 FROM conversation_legs
+            WHERE session_id = ?1 AND withheld = 0 AND cleared_at < ?4
+          ))
+        `)
+        .get(recap.voiceSessionId, recap.episodeId, isOwn ? 1 : 0, recap.startedAt) !== null
+    );
+  }
+
+  /** Belongs in the transaction that commits Reset. */
+  clear(sessionId: string, throughSequence: number, now: string): void {
+    if (!this.has(sessionId)) return;
+    this.#database
+      .query(`
+        UPDATE conversation_legs
+        SET cleared_at = ?, cleared_through_sequence = ?, withheld = 0 WHERE session_id = ?
+      `)
+      .run(now, throughSequence, sessionId);
+    purgeArchivedTranscripts(this.#database, [sessionId]);
+    withdrawLeg(this.#database, sessionId);
+  }
+
+  /** The session left memory. Only Reset ends that. */
+  withhold(sessionId: string): void {
+    if (!this.id) return;
+    inOneTransaction(this.#database, () => {
+      this.#withhold(sessionId);
+      withdrawLeg(this.#database, sessionId);
+    });
+  }
+
+  /** Deletion of these sessions begins. Nothing ends that. */
+  withholdForDeletion(sessionIds: readonly string[]): void {
+    if (!this.id) return;
+    for (const sessionId of sessionIds) this.#withhold(sessionId);
+    withdrawDeletedLegs(this.#database, sessionIds);
+  }
+
+  #withhold(sessionId: string): void {
+    this.#database
+      .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
+      .run(sessionId);
+  }
+}

@@ -129,7 +129,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
-import { brainPointerIndex } from "./context-pointer-sources.ts";
+import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
@@ -460,6 +460,16 @@ async function startDaemon(
   });
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  if (ledger.conversationMove.error)
+    console.error(
+      "Sessions were not joined into the main conversation. Overseer works as before, each session on its own, and tries again at the next start:",
+      errorMessage(ledger.conversationMove.error),
+    );
+  if (ledger.conversationMove.unreadableSessions)
+    console.error(
+      "These sessions joined the main conversation, but their events cannot be read there:",
+      ledger.conversationMove.unreadableSessions,
+    );
   for (const { sessionId, reason } of ledger.retireLegacyOperators())
     console.warn(
       "Legacy T3 session quarantined. Start a new session. Migration is blocked",
@@ -803,6 +813,7 @@ async function startDaemon(
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
   ledger.subagents.abandonUnsettled();
+  refreshOpenPointers(ledger);
   const hindsightExcludedScopes = new Set<string>();
   const onePassword = new OnePasswordSecretPlane({
     configPath: join(dirname(ledgerPath), "onepassword.json"),

@@ -576,6 +576,11 @@ export class AmbientSlots implements AmbientContext {
     });
   }
 
+  /** Whether the source no longer stands behind what is held of it. */
+  outdated(source: AmbientSource) {
+    return this.#slots.get(source)?.state?.isCurrent?.() === false;
+  }
+
   /** Whether the source was taken away during the call, as when its owner stops sharing it. */
   withdrawn(source: AmbientSource) {
     const outcome = this.#slots.get(source)?.state?.outcome;

@@ -6,7 +6,12 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { claudeBrainRoute } from "./anthropic-foreground.ts";
-import { BrainOperatorManager, type BrainOperatorOptions } from "./index.ts";
+import {
+  BrainOperatorManager,
+  type BrainOperatorOptions,
+  type BrainTranscriptRecord,
+  cutRecords,
+} from "./index.ts";
 import { requestedModel } from "./requested-model.ts";
 import {
   FIXTURE_ANTHROPIC_KEY,
@@ -125,6 +130,36 @@ test("a Claude Brain runs its tools and sends only the pinned request", async ()
     ]);
   }
   expect(diagnostics.filter((e) => e.type === "model.first_token")).toHaveLength(2);
+});
+
+test("a Claude Brain is told what it did before a cut, ahead of what it said about it", async () => {
+  const history: BrainTranscriptRecord[] = [];
+  const transcripts = {
+    load: () => history,
+    commit: (_id: string, record: BrainTranscriptRecord) => void history.push(record),
+  };
+  const { fixture, manager } = await setup({ transcripts });
+  fixture.answer(() => "Done.");
+  const first = await manager.create("voice", 1, selection());
+  fixture.callToolOnce();
+  const events = (await first.events())[Symbol.asyncIterator]();
+  const prompt = { kind: "prompt", text: "Look it up", commandId: "c1" } as const;
+  await first.dispatch(prompt, { tools: lookupTool([]) });
+  await untilTerminal(events);
+  const read = history.findIndex(({ payload }) => payload.includes('"toolResult"'));
+  for (const [index, payload] of cutRecords(history, read).changed)
+    history[index] = { kind: history[index]!.kind, payload };
+  await manager.close();
+
+  const reopened = await setup({ transcripts });
+  await run(await reopened.manager.create("voice", 1, selection()), "Did you?");
+  const { dialogue } = reopened.fixture.requests.at(-1)!;
+  expect(dialogue).toEqual([
+    "user: Look it up",
+    expect.stringMatching(/^user: \[System update: .* lookup \(finished\)\. /),
+    "assistant: Done.",
+    "user: Did you?",
+  ]);
 });
 
 test("a Claude Brain can pass an upload on, and is told that it cannot open one", async () => {

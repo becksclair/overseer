@@ -106,6 +106,11 @@ export function isPublicPersona(persona?: Pick<PersonaSnapshot, "audience">): bo
   return persona?.audience === "public";
 }
 
+/** The owner's own Kate and Marta. They share one memory. */
+export function isPrivatePersona(personaId?: string): boolean {
+  return personaId === "sky" || personaId === "marta";
+}
+
 /**
  * Replaces the default surname for a public phone persona (`Marta Serrano` / `Kate Vance`) with a
  * runtime-configured surname from Phone Line Settings. Leaves prompts untouched when no override

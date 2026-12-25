@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+import { onLegReadsWithdrawn } from "./leg-reads.ts";
 
 type Transaction = <T>(operation: () => T) => T;
 
@@ -97,6 +98,7 @@ export class BrainTranscriptStore {
   readonly transcripts: BrainTranscripts = {
     load: (threadId) => this.#load(threadId),
     commit: (threadId, record) => this.#commit(threadId, record),
+    onCut: (listener) => onLegReadsWithdrawn(this.#database, ({ threadId }) => listener(threadId)),
   };
 
   /**

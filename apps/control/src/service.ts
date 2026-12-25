@@ -322,7 +322,7 @@ import {
   recallVoiceTurns,
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
-import { refreshScopedPointers } from "./context-pointer-sources.ts";
+import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
@@ -1706,7 +1706,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
   });
   const reminders = new ReminderClock(ledger.reminders, {
     routineTandems: options.routineTandems,
-    onFired: () => inboxDelivery.wake(),
+    onFired: () => {
+      inboxDelivery.wake();
+      try {
+        refreshOpenPointers(ledger);
+      } catch (error) {
+        options.onError?.(error);
+      }
+    },
     onSettled: () => routines.drain(),
     onError: options.onError,
   });
@@ -5254,6 +5261,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("session-prepare-done");
             if (data.principal.kind === "device" && !prepared)
               throw new Error("Android session preparation is unavailable");
+            const phoneCall =
+              init.sessionChannel === "phone_call" ||
+              options.isPhoneCallSession?.(init.sessionId) === true;
             let epoch: number;
             try {
               // Reject a future cursor before the new epoch can supersede an active call.
@@ -5272,6 +5282,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                         init.owner,
                         undefined,
                         data.principal.kind === "device" ? data.principal.deviceId : undefined,
+                        { phoneCall },
                       )
                     : ledger.resumeSessionConnection(
                         init.sessionId,
@@ -5282,7 +5293,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 await prepared.commit();
                 mark("session-commit-done");
               } else {
-                epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
+                epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner, {
+                  phoneCall,
+                });
                 mark("session-commit-done");
               }
             } catch (error) {

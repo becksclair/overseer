@@ -65,6 +65,8 @@ export interface ControlPrompts {
   readonly analysisBrainSystemPrompt: string;
   readonly failureWithoutAnswer: string;
   readonly failureWithoutReason: string;
+  /** A request stopped by itself, because it had read something that its session then took back. */
+  readonly sourceWithdrawn: string;
   readonly visualUnavailable: string;
   readonly visualNoScreenText: string;
   readonly visualDesktopRequired: string;
@@ -237,6 +239,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "For replays: Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
   ].join("\n"),
   failureWithoutAnswer: "It finished without an answer",
+  sourceWithdrawn:
+    "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
   failureWithoutReason: "It stopped without saying why",
   visualUnavailable: "Visual inspection is unavailable right now.",
   visualNoScreenText: "I couldn't read any text from that screen.",

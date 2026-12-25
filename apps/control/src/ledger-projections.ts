@@ -109,15 +109,21 @@ const CHAT_MESSAGE_EVENT_TYPES = [
 
 const CHAT_MESSAGE_EVENT_SQL = CHAT_MESSAGE_EVENT_TYPES.map((type) => `'${type}'`).join(", ");
 
-/** Projects persisted session events into user and assistant chat messages, matching chat-events.ts. */
+/**
+ * Projects persisted session events into user and assistant chat messages, matching chat-events.ts.
+ * Starting later is safe from the acceptance of every task that ends in the range.
+ */
 export function projectSessionChatMessages(
   database: Database,
   sessionId: string,
   beforeSequence: number | null = null,
+  fromSequence = 1,
 ): SessionChatMessage[] {
-  const sequenceClause = beforeSequence === null ? "" : "AND sequence < ?";
-  const params: Array<string | number> =
-    beforeSequence === null ? [sessionId] : [sessionId, beforeSequence];
+  const params: Array<string | number> = [
+    sessionId,
+    fromSequence,
+    beforeSequence ?? Number.MAX_SAFE_INTEGER,
+  ];
   const rows = database
     .query<{ envelope_json: string }, Array<string | number>>(`
       SELECT envelope_json
@@ -125,7 +131,7 @@ export function projectSessionChatMessages(
       WHERE session_id = ?
         AND event_type IN (${CHAT_MESSAGE_EVENT_SQL})
         AND (event_type != 'TaskProgress' OR json_extract(envelope_json, '$.payload.started') = 1)
-        ${sequenceClause}
+        AND sequence >= ? AND sequence < ?
       ORDER BY sequence
     `)
     .all(...params);

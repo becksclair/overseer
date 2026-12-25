@@ -38,6 +38,10 @@ export type FixtureRequest = {
   serviceTier: string | undefined;
   /** Signed reasoning items replayed in the input, by their encrypted content, oldest first. */
   signedReasoning: string[];
+  /** Each message in the input after the system prompt, as `role: text`. */
+  dialogue: string[];
+  /** Everything the request sent, apart from what the assistant said before. */
+  unspoken: string;
 };
 
 export function startCodexSseFixture() {
@@ -53,6 +57,7 @@ export function startCodexSseFixture() {
   let signed = false;
   let reported: Item | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
+  let toolAnswer: string | undefined;
   const toolCalls = new Map<string, { name: string; args: string }[]>();
   const started: Array<() => void> = [];
   const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
@@ -130,6 +135,11 @@ export function startCodexSseFixture() {
         signedReasoning: input
           .filter((i) => i.type === "reasoning" && typeof i.encrypted_content === "string")
           .map((i) => i.encrypted_content as string),
+        dialogue: input.slice(1).flatMap((item) => {
+          const text = item.role && lastUser([{ ...item, role: "user" }]);
+          return text ? [`${item.role}: ${text}`] : [];
+        }),
+        unspoken: JSON.stringify(input.filter((i) => i.role !== "assistant")),
       });
       // Recorded first, so a request the provider refuses still shows what it asked for.
       if (failure) return new Response(failure.body, { status: failure.status });
@@ -143,7 +153,7 @@ export function startCodexSseFixture() {
       // "(no reply)" ends the response without any output text.
       const events =
         last?.type === "function_call_output"
-          ? script(id, `Echo: ${outputText(last)}`)
+          ? script(id, toolAnswer ?? `Echo: ${outputText(last)}`)
           : calls.length && last?.role === "user"
             ? callScript(id, calls)
             : script(
@@ -216,6 +226,10 @@ export function startCodexSseFixture() {
     /** Answers a user turn with the text `answer` returns for it; undefined keeps the echo. */
     answer(answer: (lastUserText: string) => string | undefined) {
       answerWith = answer;
+    },
+    /** Answers a request that carries a tool's output with this text instead of the output. */
+    answerTools(text: string) {
+      toolAnswer = text;
     },
     /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
     callToolFor(prompt: string, name: string, args: Record<string, unknown> = {}) {

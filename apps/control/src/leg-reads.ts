@@ -1,0 +1,255 @@
+import type { Database } from "bun:sqlite";
+import { cutRecords } from "@overseer/brain-operator";
+
+/**
+ * What the threads of one leg opened of the others. Once a source takes something back, each thread
+ * that opened it keeps its records from before that, and afterwards only what was said.
+ */
+const TABLE = `
+  CREATE TABLE IF NOT EXISTS leg_reads (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    -- A Brain thread, or 'subagent:<id>' or 't3_thread:<id>' for what it gave to such work.
+    thread_id TEXT NOT NULL,
+    -- The last record of the thread before it first opened this. Work counts from its beginning.
+    after_sequence INTEGER NOT NULL,
+    source_session_id TEXT NOT NULL,
+    pointer_id TEXT NOT NULL,
+    -- 1 while it is not known whether the work received the instruction.
+    uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0, 1)),
+    PRIMARY KEY (thread_id, source_session_id, pointer_id)
+  ) STRICT, WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS leg_reads_source ON leg_reads (source_session_id);
+  CREATE INDEX IF NOT EXISTS leg_reads_pointer ON leg_reads (pointer_id);
+  CREATE INDEX IF NOT EXISTS leg_reads_session ON leg_reads (session_id);
+`;
+
+/** Databases known to have the table, which is never removed. */
+const ready = new WeakSet<Database>();
+
+export const createLegReads = (database: Database) => void database.exec(TABLE);
+
+/** Without the main conversation there is no table, and nothing of another leg to be read. */
+function hasLegReads(database: Database): boolean {
+  if (ready.has(database)) return true;
+  const isThere =
+    database.query("SELECT 1 FROM sqlite_master WHERE name = 'leg_reads'").get() !== null;
+  if (isThere) ready.add(database);
+  return isThere;
+}
+
+type Thread = { sessionId: string; threadId: string };
+type Opened = { pointerId: string; parentSessionId: string; kind: string; refId: string };
+/** Work that a thread instructs, by the names that its pointer has. */
+export type InstructedWork = { kind: "subagent" | "t3_thread"; refId: string };
+export type WithdrawnRead = Thread & { helper?: string };
+
+const workThread = ({ kind, refId }: { kind: string; refId: string }) => `${kind}:${refId}`;
+const isWorkThread = /^(subagent|t3_thread):(.+)$/s;
+
+const listeners = new WeakMap<Database, Set<(withdrawn: WithdrawnRead) => void>>();
+/** What the open transaction withdrew, by thread. */
+const untold = new WeakMap<Database, Map<string, WithdrawnRead>>();
+
+/** Called for each thread that lost something, once that is committed. */
+export function onLegReadsWithdrawn(
+  database: Database,
+  listener: (withdrawn: WithdrawnRead) => void,
+): () => void {
+  const all = listeners.get(database) ?? new Set();
+  listeners.set(database, all.add(listener));
+  return () => void all.delete(listener);
+}
+
+/** One commit for everything a withdrawal changes. Running threads hear of it only afterwards. */
+export function inOneTransaction<T>(database: Database, work: () => T): T {
+  if (database.inTransaction) return database.transaction(work)();
+  let result: T;
+  try {
+    result = database.transaction(work).immediate();
+  } catch (error) {
+    untold.delete(database);
+    throw error;
+  }
+  const withdrawn = untold.get(database);
+  untold.delete(database);
+  const errors: unknown[] = [];
+  for (const read of withdrawn?.values() ?? [])
+    for (const listener of listeners.get(database) ?? [])
+      try {
+        listener(read);
+      } catch (error) {
+        // The others still use what was taken back, so they have to hear of it first.
+        errors.push(error);
+      }
+  if (errors.length > 0) throw new AggregateError(errors, "A running thread could not be told");
+  return result;
+}
+
+/**
+ * Records what a thread is about to open, together with what that work was given by others. What is
+ * the session's own is not recorded.
+ */
+export function recordLegReads(
+  database: Database,
+  { sessionId, threadId }: Thread,
+  opened: readonly Opened[],
+): void {
+  const slash = threadId.lastIndexOf("/");
+  const { after } = database
+    .query<{ after: number }, [string, number]>(`
+      SELECT coalesce(max(sequence), 0) AS after FROM brain_transcript_entries
+      WHERE voice_session_id = ? AND thread_generation = ?
+    `)
+    .get(threadId.slice(0, slash), Number(threadId.slice(slash + 1)))!;
+  // The first read counts, so a later one changes nothing.
+  const record = database.query(`
+    INSERT OR IGNORE INTO leg_reads
+    SELECT ?1, ?2, ?3, ?4, ?5, 0 WHERE ?4 <> ?1
+    UNION SELECT ?1, ?2, ?3, source_session_id, pointer_id, 0 FROM leg_reads
+      WHERE thread_id = ?6 AND source_session_id <> ?1
+  `);
+  database.transaction(() => {
+    for (const { pointerId, parentSessionId, ...work } of opened)
+      record.run(sessionId, threadId, after, parentSessionId, pointerId, workThread(work));
+  })();
+}
+
+/** Records that work is given instructions, which may repeat whatever the thread has opened. */
+export function lendLegReads(
+  database: Database,
+  { sessionId, threadId }: Thread,
+  work: InstructedWork,
+  uncertain = false,
+): void {
+  if (!hasLegReads(database)) return;
+  database
+    .query(`
+      INSERT INTO leg_reads
+      SELECT ?1, ?2, 0, source_session_id, pointer_id, ?3 FROM leg_reads WHERE thread_id = ?4
+      ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
+    `)
+    .run(sessionId, workThread(work), Number(uncertain), threadId);
+}
+
+/** Settles what `lendLegReads` recorded as uncertain. */
+export function settleLentReads(database: Database, work: InstructedWork, arrived: boolean): void {
+  database
+    .query(
+      arrived
+        ? "UPDATE leg_reads SET uncertain = 0 WHERE thread_id = ? AND uncertain = 1"
+        : "DELETE FROM leg_reads WHERE thread_id = ? AND uncertain = 1",
+    )
+    .run(workThread(work));
+}
+
+/** What a thread opened or was given names every source, so nothing has to be followed further. */
+function withdraw(database: Database, where: string, param: string): void {
+  if (!hasLegReads(database)) return;
+  inOneTransaction(database, () => {
+    const threads = database
+      .query<
+        { session_id: string; thread_id: string; after_sequence: number; uncertain: number },
+        [string]
+      >(`
+        SELECT session_id, thread_id, min(after_sequence) AS after_sequence,
+          min(uncertain) AS uncertain
+        FROM leg_reads WHERE ${where} GROUP BY thread_id
+      `)
+      .all(param);
+    const told = untold.get(database) ?? new Map<string, WithdrawnRead>();
+    untold.set(database, told);
+
+    for (const {
+      session_id: sessionId,
+      thread_id: threadId,
+      after_sequence,
+      uncertain,
+    } of threads) {
+      const [, kind, refId = ""] = isWorkThread.exec(threadId) ?? [];
+      if (kind === "subagent") removeHelper(database, sessionId, refId);
+      else if (kind === "t3_thread") {
+        hideJob(database, sessionId, refId, uncertain);
+        // An instruction that may have arrived can repeat it, so it is not kept to be sent again.
+        database
+          .query(
+            "UPDATE coding_worker_jobs SET send_text = '' WHERE thread_id = ? AND send_text IS NOT NULL",
+          )
+          .run(refId);
+        database
+          .query(`DELETE FROM leg_reads WHERE ${where} AND thread_id = ?`)
+          .run(param, threadId);
+      } else cutThread(database, threadId, after_sequence);
+      told.set(threadId, { sessionId, threadId, ...(kind === "subagent" && { helper: refId }) });
+    }
+  });
+}
+
+/** A helper worked with nothing but what it was given, so all of it goes. */
+function removeHelper(database: Database, sessionId: string, agentId: string): void {
+  database
+    .query("DELETE FROM leg_reads WHERE thread_id = ?")
+    .run(workThread({ kind: "subagent", refId: agentId }));
+  database
+    .query(
+      "DELETE FROM context_pointers WHERE parent_session_id = ? AND kind = 'subagent' AND ref_id = ?",
+    )
+    .run(sessionId, agentId);
+  database.query("DELETE FROM brain_subagents WHERE agent_id = ?").run(agentId);
+}
+
+/** The thread of a coding job belongs to T3 Code. From here on only its own session reads it. */
+function hideJob(database: Database, sessionId: string, refId: string, uncertain: number): void {
+  database
+    .query(`
+      INSERT INTO work_sources VALUES (?, 't3_thread', ?, '', ?)
+      ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
+    `)
+    .run(sessionId, refId, uncertain);
+  database
+    .query(`
+      UPDATE context_pointers SET kept_out = 1
+      WHERE parent_session_id = ? AND kind = 't3_thread' AND ref_id = ?
+    `)
+    .run(sessionId, refId);
+}
+
+function cutThread(database: Database, threadId: string, after: number): void {
+  const slash = threadId.lastIndexOf("/");
+  const scope = [threadId.slice(0, slash), Number(threadId.slice(slash + 1))] as const;
+  const records = database
+    .query<{ sequence: number; kind: string; payload: string }, [string, number]>(`
+      SELECT sequence, kind, payload FROM brain_transcript_entries
+      WHERE voice_session_id = ? AND thread_generation = ? ORDER BY sequence
+    `)
+    .all(...scope);
+  const count = records.filter(({ sequence }) => sequence <= after).length;
+  const { from, changed } = cutRecords(records, count);
+
+  const write = database.query(`
+    UPDATE brain_transcript_entries SET payload = ?
+    WHERE voice_session_id = ? AND thread_generation = ? AND sequence = ?
+  `);
+  for (const [index, payload] of changed) write.run(payload, ...scope, records[index]!.sequence);
+  // Whatever else the thread opened from there on went with it.
+  database
+    .query("DELETE FROM leg_reads WHERE thread_id = ? AND after_sequence >= ?")
+    .run(threadId, from < count ? records[from]!.sequence : after);
+}
+
+/** A leg was cleared, withheld or removed, so nothing that was read of it before may stay. */
+export const withdrawLeg = (database: Database, sessionId: string): void =>
+  withdraw(database, "source_session_id = ?", sessionId);
+
+/** Deletion begins. These sessions go together, so what they read of each other is not looked at. */
+export function withdrawDeletedLegs(database: Database, sessionIds: readonly string[]): void {
+  if (!hasLegReads(database)) return;
+  const deleted = JSON.stringify(sessionIds);
+  database
+    .query("DELETE FROM leg_reads WHERE session_id IN (SELECT value FROM json_each(?))")
+    .run(deleted);
+  withdraw(database, "source_session_id IN (SELECT value FROM json_each(?))", deleted);
+}
+
+/** What a pointer opens to is kept out now, or was written again without a part of it. */
+export const withdrawPointer = (database: Database, pointerId: string): void =>
+  withdraw(database, "pointer_id = ?", pointerId);

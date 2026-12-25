@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Ledger } from "../apps/control/src/ledger.ts";
 import { ledgerDatabase, openLedgerDatabase } from "../apps/control/src/ledger-database.ts";
 
-/** Everything a new ledger holds, with the time it was created left out. */
+/** Everything a new ledger holds, except its creation time and the random ID of its conversation. */
 function contents(ledger: Ledger) {
   const { database } = ledger;
   const schema = database
@@ -23,7 +23,9 @@ function contents(ledger: Ledger) {
     schema,
     rows,
     pragmas: pragmas.map((name) => database.query(`PRAGMA ${name}`).get()),
-  }).replaceAll(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu, "<time>");
+  })
+    .replaceAll(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/gu, "<time>")
+    .replaceAll(ledger.conversation.id!, "<conversation>");
 }
 
 function realStart(path: string) {

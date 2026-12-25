@@ -479,6 +479,10 @@ describe("GPT-Live owner context integration", () => {
 
   test("preserves clean capture, Analysis exit briefing/taint, episode exclusions, multi-segment episodes, and fixture/lateBriefs isolation", async () => {
     const ledger = new Ledger(":memory:");
+    const ownPointers = (sessionId: string) =>
+      ledger.contextPointers
+        .listPointers(sessionId)
+        .filter((pointer) => pointer.parentSessionId === sessionId);
     const createdCalls: Array<{
       voiceSessionId: string;
       instructions: string;
@@ -827,7 +831,7 @@ describe("GPT-Live owner context integration", () => {
         .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
         .all("sess-secret");
       expect(secretRows).toEqual([]);
-      expect(ledger.contextPointers.listPointers("sess-secret")).toEqual([]);
+      expect(ownPointers("sess-secret")).toEqual([]);
 
       // 3. Unrecovered media-recovery disconnect followed by permanent hangup MUST still persist episode.
       const sDrop = await openSocket(runtime.port!, {
@@ -870,7 +874,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       // Still recovering -> no episode saved yet.
-      expect(ledger.contextPointers.listPointers("sess-drop")).toEqual([]);
+      expect(ownPointers("sess-drop")).toEqual([]);
       expect(
         ledger.database
           .query("SELECT * FROM call_episode_summaries WHERE voice_session_id = ?")
@@ -890,7 +894,7 @@ describe("GPT-Live owner context integration", () => {
         .all("sess-drop");
       expect(dropRows).toHaveLength(1);
       expect(dropRows[0]!.summary).toContain("tunnel disconnect logs");
-      expect(ledger.contextPointers.listPointers("sess-drop")).toHaveLength(1);
+      expect(ownPointers("sess-drop")).toHaveLength(1);
     } finally {
       await runtime.close();
       ledger.close();

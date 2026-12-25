@@ -41,6 +41,25 @@ export function purgeCallRecords(database: Database, sessionId: string): void {
   if (exists) database.query("DELETE FROM call_records WHERE voice_session_id = ?").run(sessionId);
 }
 
+/** A call that recovered has a leg for each connection. One from before logical calls has only itself. */
+const CALL_ID = (leg: string) => `COALESCE(${leg}.logical_call_id, ${leg}.provider_session_id)`;
+
+/** Every leg of the call that one of them belongs to. Each kept its own turns and tasks. */
+export const callLegs = (database: Database, sessionId: string, leg: string): string[] => [
+  ...new Set([
+    leg,
+    ...database
+      .query<{ leg: string }, [string, string]>(`
+        SELECT other.provider_session_id AS leg FROM voice_call_usage this
+        JOIN voice_call_usage other ON other.voice_session_id = this.voice_session_id
+          AND ${CALL_ID("other")} = ${CALL_ID("this")}
+        WHERE this.voice_session_id = ? AND this.provider_session_id = ?
+      `)
+      .all(sessionId, leg)
+      .map((row) => row.leg),
+  ]),
+];
+
 /**
  * What the chat shows about each voice call. It lives beside the session events, not among them, so
  * nothing here can reach a prompt, a transcript tail, a context snapshot or memory.
@@ -147,7 +166,7 @@ export class CallRecords {
     const legs = this.#database
       .query<LegRow, [string]>(`
         SELECT provider_session_id AS leg, first_seen_at, seconds,
-               COALESCE(logical_call_id, provider_session_id) AS call_id
+               ${CALL_ID("voice_call_usage")} AS call_id
         FROM voice_call_usage WHERE voice_session_id = ? ORDER BY first_seen_at
       `)
       .all(sessionId);

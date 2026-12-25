@@ -3,6 +3,9 @@ import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-op
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
+import { linkWork } from "./main-conversation.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -303,7 +306,8 @@ export class BrainSubagentStore {
     commit: (threadId, record) => {
       const agentId = parseSubagentThreadId(threadId);
       const committedAt = new Date().toISOString();
-      this.#ready().transaction(() => {
+      inOneTransaction(this.#ready(), () => {
+        if (record.kind === "admission") this.#onAdmission.get(agentId)?.();
         const next =
           (this.database
             .query<{ last: number | null }, [string]>(
@@ -324,9 +328,35 @@ export class BrainSubagentStore {
             committedAt,
           ],
         );
-      })();
+      });
     },
   };
+
+  readonly #onAdmission = new Map<string, () => void>();
+
+  /**
+   * Dispatches a prompt to a subagent and does `work` in the commit that admits it. A prompt that
+   * was refused leaves nothing behind.
+   */
+  async admitting<T extends { kind: string }>(
+    agentId: string,
+    work: () => void,
+    dispatch: () => Promise<T>,
+  ): Promise<T> {
+    let isDone = false;
+    this.#onAdmission.set(agentId, () => {
+      work();
+      isDone = true;
+    });
+    try {
+      const outcome = await dispatch();
+      // An operator without a transcript says only now that it took the prompt.
+      if (outcome.kind === "accepted" && !isDone) inOneTransaction(this.#ready(), work);
+      return outcome;
+    } finally {
+      this.#onAdmission.delete(agentId);
+    }
+  }
 
   create(input: {
     agentId: string;
@@ -337,9 +367,12 @@ export class BrainSubagentStore {
     plugins: readonly string[];
     model: OperatorModelSelection;
     loadedSkills?: readonly string[];
+    /** The task that asked for it. */
+    taskId?: string;
     now?: string;
   }): BrainSubagentRecord {
     const now = input.now ?? new Date().toISOString();
+    this.contribute(input, input.taskId);
     this.#ready().run(
       `INSERT INTO brain_subagents
        (agent_id, voice_session_id, thread_generation, agent_type, task_name, plugins_json,
@@ -359,6 +392,25 @@ export class BrainSubagentStore {
       ],
     );
     return this.get(input.agentId)!;
+  }
+
+  /**
+   * Records what a subagent is instructed with: the task, so that it is as private as each of them,
+   * and what other sessions told the thread that instructs it. Once one of those takes that back,
+   * the subagent is removed.
+   */
+  contribute(
+    {
+      agentId: refId,
+      voiceSessionId: sessionId,
+      threadGeneration,
+    }: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">,
+    taskId?: string,
+  ): void {
+    const work = { sessionId, kind: "subagent", refId } as const;
+    if (taskId) linkWork(this.#ready(), work, [taskId]);
+    const threadId = brainThreadId(sessionId, threadGeneration);
+    lendLegReads(this.#ready(), { sessionId, threadId }, work);
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {
@@ -541,23 +593,20 @@ export class BrainSubagentStore {
       }));
   }
 
+  /** The newest turns, oldest first. Tool calls and results lie between them and do not count. */
   readTranscriptTurns(agentId: string, limit = 20): BrainSubagentTranscriptTurn[] {
-    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
     const rows = this.#ready()
-      .query<EntryRow, [string, number]>(
+      .query<EntryRow, [string]>(
         `SELECT sequence, kind, payload, capture_role, capture_text, committed_at
-         FROM (
-           SELECT sequence, kind, payload, capture_role, capture_text, committed_at
-           FROM brain_subagent_entries
-           WHERE agent_id = ? AND kind = 'message'
-           ORDER BY sequence DESC
-           LIMIT ?
-         ) ORDER BY sequence ASC`,
+         FROM brain_subagent_entries
+         WHERE agent_id = ? AND kind = 'message'
+         ORDER BY sequence DESC`,
       )
-      .all(agentId, bounded * 3);
+      .iterate(agentId);
 
     const turns: BrainSubagentTranscriptTurn[] = [];
     for (const row of rows) {
+      if (turns.length >= limit) break;
       if (row.capture_role && row.capture_text) {
         turns.push({
           sequence: row.sequence,
@@ -578,7 +627,7 @@ export class BrainSubagentStore {
         });
       }
     }
-    return turns.slice(-bounded);
+    return turns.toReversed();
   }
 }
 

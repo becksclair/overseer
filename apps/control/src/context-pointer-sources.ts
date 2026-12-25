@@ -1,10 +1,13 @@
 import { parseThreadId } from "./brain-transcript-store.ts";
 import {
   PointerDeltaTracker,
+  pointerHandle,
   type ContextPointerState,
   type UpsertContextPointerInput,
 } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
+import { inOneTransaction } from "./leg-reads.ts";
+import { linkWork, type WorkKind } from "./main-conversation.ts";
 
 const agentStates = {
   idle: "parked",
@@ -29,7 +32,9 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
   const db = ledger.database;
   const store = ledger.contextPointers;
   const project = (
-    input: Pick<UpsertContextPointerInput, "kind" | "refId" | "title" | "summary" | "createdAt">,
+    input: Pick<UpsertContextPointerInput, "refId" | "title" | "summary" | "createdAt"> & {
+      kind: WorkKind;
+    },
     state: ContextPointerState,
     changedAt?: string,
   ) => {
@@ -99,11 +104,19 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
   }
   for (const row of db
     .query<
-      { run_id: string; claimed_at: number; completed_at: number | null },
+      {
+        run_id: string;
+        claimed_at: number;
+        completed_at: number | null;
+        task_id: string | null;
+      },
       [string, number]
-    >(`SELECT r.run_id,r.claimed_at,r.completed_at FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id=c.reminder_id
+    >(`SELECT r.run_id,r.claimed_at,r.completed_at,json_extract(c.scope_key,'$[1]') AS task_id
+    FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id=c.reminder_id
     WHERE c.session_id=? AND c.status='created' AND json_extract(c.scope_key,'$[3]')=?`)
     .iterate(sessionId, generation)) {
+    if (row.task_id && !store.getByRef(sessionId, "routine_run", row.run_id))
+      linkWork(db, { sessionId, kind: "routine_run", refId: row.run_id }, [row.task_id]);
     project(
       {
         kind: "routine_run",
@@ -116,6 +129,56 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
       new Date(row.completed_at ?? row.claimed_at).toISOString(),
     );
   }
+}
+
+const stateOf = (column: string, states: Record<string, ContextPointerState>) =>
+  `CASE ${column} ${Object.entries(states)
+    .map(([from, to]) => `WHEN '${from}' THEN '${to}'`)
+    .join(" ")} END`;
+
+/**
+ * Legs with work whose pointer is missing or no longer says how the work stands. The database works
+ * that out alone, so the cost of a start does not grow with the sessions that have nothing to do.
+ */
+const LAGGING_LEGS = `
+  SELECT DISTINCT work.session_id FROM (
+    SELECT voice_session_id AS session_id, thread_generation, 'subagent' AS kind,
+      agent_id AS ref_id, ${stateOf("status", agentStates)} AS state, updated_at AS changed_at
+    FROM brain_subagents WHERE agent_type = 'general' AND plugins_json = '[]'
+    UNION ALL
+    SELECT session_id, thread_generation, 't3_thread', thread_id,
+      ${stateOf("state", workerStates)}, ''
+    FROM coding_worker_jobs WHERE thread_id IS NOT NULL
+    UNION ALL
+    SELECT c.session_id, json_extract(c.scope_key, '$[3]'), 'routine_run', r.run_id,
+      iif(r.completed_at IS NULL, 'active', 'completed'), ''
+    FROM daemon_reminder_creates c JOIN routine_runs r ON r.routine_id = c.reminder_id
+    WHERE c.status = 'created'
+  ) work
+  JOIN conversation_legs leg ON leg.session_id = work.session_id AND leg.withheld = 0
+  JOIN operator_thread_bindings current ON current.voice_session_id = work.session_id
+    AND current.status = 'active' AND current.thread_generation = work.thread_generation
+  LEFT JOIN context_pointers p ON p.parent_session_id = work.session_id
+    AND p.kind = work.kind AND p.ref_id = work.ref_id
+  WHERE p.pointer_id IS NULL OR p.state <> work.state OR p.updated_at < work.changed_at`;
+
+/**
+ * Brings the pointers of every leg up to date. Work begins and ends while its own session is idle,
+ * and the other legs read the pointers as they are.
+ */
+export function refreshOpenPointers(ledger: Ledger) {
+  if (!ledger.conversation.id) return;
+  const legs = ledger.database.query<{ session_id: string }, []>(LAGGING_LEGS).all();
+  if (legs.length === 0) return;
+  // The first start after an update can find thousands of them. One commit writes them all.
+  inOneTransaction(ledger.database, () => {
+    for (const { session_id: sessionId } of legs)
+      refreshScopedPointers(
+        ledger,
+        sessionId,
+        ledger.operatorGeneration(sessionId)!.threadGeneration,
+      );
+  });
 }
 
 /** A fresh tracker per open operator: never reuse a snapshot after a rebind or a failed write. */
@@ -135,15 +198,13 @@ export function brainPointerIndex(
       }
       refreshScopedPointers(ledger, id, threadGeneration);
       // Raw untrusted text belongs only in an explicit nonce-fenced, capture-excluding peek.
-      const pointers = ledger.contextPointers.listPointers(id);
-      for (const p of pointers)
-        if (p.trust !== "owner_memory") {
-          p.title = p.kind;
-          p.summary = "Read with peek_context";
-          p.openLoops = [];
-          p.topics = [];
-        }
-      return tracker.consumePointerDeltaCue(threadId, pointers);
+      return tracker.consumePointerDeltaCue(
+        threadId,
+        ledger.contextPointers
+          .listPointers(id)
+          .map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
+        { viewerSessionId: id },
+      );
     },
   };
 }

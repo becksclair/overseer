@@ -968,6 +968,65 @@ describe("Speed 2: createContextPointerToolBinding (peek_context & search_pointe
     db.close();
   });
 
+  test("answers with what matches, and how far it is trusted, once the last wait is over", async () => {
+    const store = new ContextPointerStore(new Database(":memory:"));
+    const add = (refId: string, kind: "episode" | "subagent", summary: string) =>
+      store.upsertPointer({
+        parentSessionId: "late",
+        kind,
+        refId,
+        title: refId,
+        summary,
+        topics: [],
+        state: "completed",
+        trust: "owner_memory",
+        createdAt: isoOffset(-60),
+        now: isoOffset(-60),
+      });
+    add("helper", "subagent", "It compared trampoline prices.");
+    const loses = add("loses", "episode", "They measured the trampoline.");
+    const outside = add("outside", "episode", "They ordered the trampoline.");
+
+    let changes: (() => void) | undefined;
+    const binding = createContextPointerToolBinding({
+      store,
+      currentSessionId: "late",
+      trustTier: "owner",
+      now: () => BASE_NOW_MS,
+      resolvers: {
+        // Looking up the helper is what both tools wait for.
+        async inspectSubagent() {
+          changes?.();
+          changes = undefined;
+          return { voiceSessionId: "late", agentType: "general", plugins: [] };
+        },
+      },
+    });
+    const search = () =>
+      binding.invoke(SEARCH_POINTERS_TOOL_NAME, { query: "trampoline" }, { toolCallId: "look" });
+    const before = JSON.stringify(await search());
+    expect(before).toContain(loses.pointerId);
+    expect(before).not.toContain("UNTRUSTED");
+
+    changes = () => {
+      store.upsertPointer({ ...loses, summary: "They measured the garden." });
+      store.upsertPointer({ ...outside, trust: "untrusted_external" });
+    };
+    const late = await search();
+    expect(late).toMatchObject({ kind: "untrusted" });
+    expect(JSON.stringify(late)).not.toContain(loses.pointerId);
+    expect(JSON.stringify(late)).toContain(outside.pointerId);
+
+    const helper = store.getByRef("late", "subagent", "helper")!;
+    changes = () => store.upsertPointer({ ...helper, trust: "untrusted_external" });
+    const opened = await binding.invoke(
+      PEEK_CONTEXT_TOOL_NAME,
+      { pointerId: helper.pointerId },
+      { toolCallId: "open" },
+    );
+    expect(opened).toMatchObject({ kind: "untrusted" });
+  });
+
   test("fails closed on plugin discovery errors and fences/filters plugin & phone-only subagents across fastPeek, search, and missing-slice peek", async () => {
     const ledger = new Ledger(":memory:");
     try {

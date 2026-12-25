@@ -154,6 +154,14 @@ This is a separate decision with its own tests, because it changes the rule that
 
 Reset disappears from the ordinary interface. The owner can delete a message, a call or a period. Deletion also removes the matching transcript, brief and pointers, and rebuilds every summary that included them. If a saved Hindsight memory cannot be matched or removed, she says so.
 
+**What another session read of it goes too.** The list of another session's pointers names only their kind, date, state and ID. What is opened or found is recorded with its source, together with the sources that this work itself had been given. When a source is cleared, deleted or kept out of memory, each Brain thread that read it is cut at the first such read. Everything before stays as it was. Everything after it, compaction summaries included, becomes what was said: the owner's words and the finished answers.
+
+An answer without its tool calls would look as if nothing had been done, and she would do it again. So each turn that was cut keeps a note from the daemon. It names the tools that were called and whether each finished, failed or is unknown, and nothing of what they were given or returned. The note says that those calls did happen, and it stays beside every later summary.
+
+A request that is using the source at that moment stops and is not sent again. The owner hears that something it was using was removed, and can ask again. The daemon's note tells her the same, so she does not resume it by herself. A subagent that was started or instructed after such a read is removed with its findings. The thread of a coding job belongs to T3 Code, so it stays there, and the other sessions no longer see it. While it is uncertain whether such a job received an instruction, its thread is only hidden, and an uncertain instruction that can repeat the source is not sent again. All of this is one transaction, and running requests hear of it once it is saved.
+
+**What she told the owner stays where she said it.** It belongs to that session and goes when that session does.
+
 ## What does not change
 
 - Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome.

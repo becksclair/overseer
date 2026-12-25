@@ -406,6 +406,8 @@ export class CallEpisodeStore {
       maxAgeMs?: number;
       limit?: number;
       excludeProviderSessionId?: string;
+      /** Leaves out a call without using up the limit. */
+      isShown?: (episode: CallEpisodeSummary) => boolean;
     } = {},
   ): CallEpisodeSummary[] {
     const nowMs = options.nowMs ?? Date.now();
@@ -414,32 +416,31 @@ export class CallEpisodeStore {
     const cutoffIso = new Date(Math.max(0, nowMs - maxAgeMs)).toISOString();
     const rows = options.excludeProviderSessionId
       ? this.#database
-          .query<CallEpisodeRow, [string, string, number]>(`
+          .query<CallEpisodeRow, [string, string]>(`
             SELECT episode_id, voice_session_id, provider_session_id, started_at, ended_at,
                    device_kind, register_arc, summary, open_loops_json, topics_json,
                    turn_count, source
             FROM call_episode_summaries
             WHERE ended_at >= ? AND provider_session_id != ?
             ORDER BY ended_at DESC
-            LIMIT ?
           `)
-          .all(cutoffIso, options.excludeProviderSessionId, limit)
+          .iterate(cutoffIso, options.excludeProviderSessionId)
       : this.#database
-          .query<CallEpisodeRow, [string, number]>(`
+          .query<CallEpisodeRow, [string]>(`
             SELECT episode_id, voice_session_id, provider_session_id, started_at, ended_at,
                    device_kind, register_arc, summary, open_loops_json, topics_json,
                    turn_count, source
             FROM call_episode_summaries
             WHERE ended_at >= ?
             ORDER BY ended_at DESC
-            LIMIT ?
           `)
-          .all(cutoffIso, limit);
+          .iterate(cutoffIso);
 
     const episodes: CallEpisodeSummary[] = [];
     for (const row of rows) {
       const parsed = rowToEpisode(row);
-      if (parsed) episodes.push(parsed);
+      if (!parsed || options.isShown?.(parsed) === false) continue;
+      if (episodes.push(parsed) >= limit) break;
     }
     return episodes;
   }
@@ -491,6 +492,18 @@ function formatEpisodeTone(arc: CallEpisodeRegister, locale: VoiceLocale): strin
   }
 }
 
+/** Which call a recap is of, without a word of what was said in it. */
+export const describeEpisodeCall = (
+  episode: CallEpisodeSummary,
+  nowMs: number,
+  locale: VoiceLocale,
+): string =>
+  [
+    formatRelativeAge(episode.endedAt, nowMs, locale),
+    ...(episode.deviceKind ? [formatEpisodeDeviceKind(episode.deviceKind, locale)] : []),
+    ...(episode.registerArc !== "friendly" ? [formatEpisodeTone(episode.registerArc, locale)] : []),
+  ].join(", ");
+
 export function formatEpisodesForBriefing(
   episodes: readonly CallEpisodeSummary[],
   nowMs = Date.now(),
@@ -498,18 +511,11 @@ export function formatEpisodesForBriefing(
 ): string[] {
   const lines: string[] = [];
   for (const episode of episodes) {
-    const age = formatRelativeAge(episode.endedAt, nowMs, locale);
-    const meta = [
-      age,
-      ...(episode.deviceKind ? [formatEpisodeDeviceKind(episode.deviceKind, locale)] : []),
-      ...(episode.registerArc !== "friendly"
-        ? [formatEpisodeTone(episode.registerArc, locale)]
-        : []),
-    ].join(", ");
+    const call = describeEpisodeCall(episode, nowMs, locale);
     const loopLabel = locale === "es-ES" ? "Hilos abiertos" : "Open loops";
     const loopText =
       episode.openLoops.length > 0 ? ` ${loopLabel}: ${episode.openLoops.join("; ")}.` : "";
-    lines.push(`- ${meta}: ${episode.summary}${loopText}`);
+    lines.push(`- ${call}: ${episode.summary}${loopText}`);
   }
   return lines;
 }
