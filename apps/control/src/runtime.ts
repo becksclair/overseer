@@ -1,4 +1,4 @@
-import { cameToNothing } from "./plugin-approvals.ts";
+import { cameToNothing, ownerCardsBrief } from "./plugin-approvals.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -5223,6 +5223,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return result.kind;
   };
 
+  /**
+   * What an operator at work would otherwise go on without: what its workers have finished, and how
+   * it stands with the cards they put up for this task.
+   */
+  const newsForRunningTask = (task: ActiveTask) => {
+    const { sessionId } = task;
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!generation) return;
+    const results = options.brainSubagents?.nextResults(sessionId, generation);
+    const cards = service
+      .ownerCards(sessionId, generation)
+      .filter((card) => card.taskId === task.taskId);
+    if (!results && !cards.length) return;
+    return {
+      text: [ownerCardsBrief(cards), results?.text].filter(Boolean).join("\n"),
+      sources: joinSources([
+        ...(cards.length ? [recordedSources(ledger.database, sessionId, task.taskId)] : []),
+        ...(results ? [results.sources] : []),
+      ]),
+      accepted: () => results?.accepted(),
+    };
+  };
+
   /** Save a follow-up's own request ID before it can reach the thread, including across restart. */
   const dispatchFollowup = async (
     operator: OperatorContract,
@@ -5232,6 +5255,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
     const voiceSteerTools = action.delivery === "steer" ? task.voiceTools : undefined;
+    let news: ReturnType<typeof newsForRunningTask>;
     if (!voiceSteerTools) task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
@@ -5250,6 +5274,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : action;
           result = await operator.dispatch(safeAction, {
             ...taskContext(task, operator, followupTrustTier),
+            ...(followupTrustTier === "owner" &&
+              driverOf(operator.target) === "brain" && {
+                background: () => (news = newsForRunningTask(task)),
+              }),
             ...(voiceSteerTools && { voiceSteerTools }),
             ...(voiceSteerTools &&
               followupTrustTier === "owner" && {
@@ -5284,6 +5312,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
+          news?.accepted();
           (task.acceptedFollowups ??= []).push(action.commandId);
           if (voiceSteerTools) task.foregroundToolsClosed = false;
         }
@@ -12842,6 +12871,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
     analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
+    ownerCards: service.ownerCards,
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,

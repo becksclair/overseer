@@ -23,6 +23,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
+import { ownerCardsBrief, type OwnerCard } from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -253,6 +254,8 @@ export type BrainSubagentCoordinatorOptions = {
    * anyone but the owner may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /** The cards the owner approved in this session and the one that is up now, oldest first. */
+  ownerCards?: (voiceSessionId: string, threadGeneration: number) => readonly OwnerCard[];
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
   /** The models this daemon has credentials for. Without it no profile can run. */
@@ -708,12 +711,13 @@ export class BrainSubagentCoordinator {
     }
     const result = this.results.get(record);
     if (result && !unheard) this.#feed.told(result);
+    const cards = this.#options.ownerCards?.(record.voiceSessionId, record.threadGeneration) ?? [];
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval
-          ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app."
+          ? `This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app.${cards.length > 1 ? `\n${ownerCardsBrief(cards.slice(-2))}` : ""}`
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
     };

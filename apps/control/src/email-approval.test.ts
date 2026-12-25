@@ -302,6 +302,7 @@ async function mailbox(
         stateDirectory,
         pluginsRoots: [pluginsRoot],
         resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+        ownerCards: (session, generation) => approvals.cards(session, generation),
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
@@ -801,9 +802,19 @@ test("a second card says what became of the one the owner had approved", async (
     expect(mail.changes[0]).toMatchObject({ to: "Mara" });
     expect(outcomes()).toEqual(["waiting", "approved", "not_run"]);
 
-    void spawn(false);
+    const { agentId } = await spawn(false);
     const second = await mail.card();
     expect(mail.changes.at(-1)).toMatchObject({ state: "waiting", earlier: "not_run" });
+    const { agents } = (
+      (await binding.invoke("list_agents", {}, { toolCallId: "list" })) as {
+        data: { agents: { agentId: string; approvalCard: string }[] };
+      }
+    ).data;
+    // The operator would otherwise take "I tapped Send" for an answer to this one.
+    expect(agents.find((agent) => agent.agentId === agentId)!.approvalCard).toMatch(
+      /approved the message to "Mara".*came to nothing.*\nSince .*not answered it.*earlier card/u,
+    );
+
     mail.answer(second.approvalId, "approve");
     await until(() => outcomes().at(-1) === "done" || mail.changes.at(-1)?.state === "done", "it");
     // One that went out is nothing to warn about, and a Reset leaves nothing of either.

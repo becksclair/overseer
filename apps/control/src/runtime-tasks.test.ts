@@ -596,6 +596,18 @@ describe("sending work back to the operator", () => {
           expect(brief).toStartWith("Not sent, although the owner approved it");
           expect(brief).toContain('"mara@example.com"');
           expect(toSay).toStartWith(brief);
+
+          // The operator wrote to its worker before the tap, so it hears of it with what comes next.
+          await runtime.handleOpenAiFunctionCall({
+            ...voiceCall,
+            providerCallId: "steer-after",
+            name: "steer_operator",
+            instruction: "I tapped Send",
+          });
+          expect(operator.actions.at(-1)).toMatchObject({
+            text: "I tapped Send",
+            background: expect.stringMatching(/approved the message to "mara.*came to nothing/u),
+          });
           return;
         }
 

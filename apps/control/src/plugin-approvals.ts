@@ -13,6 +13,7 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import type { ActionDetails } from "./action-review.ts";
 import type { Ledger } from "./ledger.ts";
+import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
 import type { AllowedCallOutcome, PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
@@ -87,6 +88,28 @@ export const cameToNothing = (
   state: PluginApprovalChange["state"],
 ): state is Exclude<AllowedCallOutcome, "done"> =>
   state === "not_run" || state === "refused" || state === "unknown";
+
+/** For the operator, which cannot see the cards and hears of a tap only from the owner. */
+export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
+  return cards
+    .map(({ at, plugin, tool, sendsMessage, to, state }, index) => {
+      const what = sendsMessage
+        ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+      const time = new Date(at).toISOString();
+      if (state === "waiting")
+        return `Since ${time} a card with ${what} has been on the owner's screen. They have not answered it: Overseer knows at once when they do.${index ? " A tap they have spoken of was on an earlier card." : ""}`;
+      const became = {
+        approved: "The call is under way.",
+        done: "The plugin answered it, and the worker reports with what.",
+        not_run: "It came to nothing before it reached the plugin, and that approval is used up.",
+        refused: "The plugin answered it with an error.",
+        unknown: "No answer came back, so nobody knows whether it went through.",
+      }[state];
+      return `At ${time} the owner approved ${what}. ${became}`;
+    })
+    .join("\n");
+}
 
 function recipients(message: OutgoingMessage): string | undefined {
   const names =
