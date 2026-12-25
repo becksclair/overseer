@@ -231,6 +231,13 @@ const IS_OWN_RECAP = `EXISTS (
     AND COALESCE(u.logical_call_id, e.provider_session_id) = ?5)`;
 
 /**
+ * Calls of which something that they are about to be told could not be recorded, nor the limit
+ * instead. They are told nothing more that needs a record until that limit is written.
+ */
+const owedLimits = new WeakMap<Database, Set<string>>();
+const nameOf = ({ sessionId, callId }: Call) => JSON.stringify([sessionId, callId]);
+
+/**
  * Records what the words rest on that a call is about to be told. All that was read behind them
  * counts, since the call can say it from them, although a finished answer itself stays. Of its own
  * session, everything counts that can be kept out later, but not what the call said itself. `as` is
@@ -242,6 +249,8 @@ export function recordCallTold(
   { pieces = [], tasks = [] }: Basis,
 ): void {
   if (!hasCallTold(database)) return;
+  if (owedLimits.get(database)?.has(nameOf({ sessionId, callId })))
+    limitCall(database, sessionId, as, "context");
   const work = [
     ...tasks.map((taskId) => ({ sessionId, taskId })),
     ...pieces.flatMap((piece) => (isSaidPointer(piece.pointerId) ? workOf(database, piece) : [])),
@@ -345,12 +354,13 @@ const typedBefore = (database: Database, work: readonly Work[]): Told[] =>
     });
 
 /**
- * Records what a call is told by work that it asked for. Belongs in the transaction that completes
- * the work, since the thread behind it can lose what it read before the call is told. A call that
- * hung up gets nothing of it.
+ * Records what a call is told by work that it asked for. Belongs in the transaction that saves a
+ * reply of the work or completes it, since the thread behind it can lose what it read before the
+ * call is told. A call that hung up gets nothing of it. If this fails, the work goes on all the same
+ * and the call is limited, because nothing says any more what it is told.
  */
 export function recordWorkTold(database: Database, sessionId: string, taskId: string): void {
-  if (!hasCallTold(database) || !tableExists(database, "call_records")) return;
+  if (!tableExists(database, "call_records")) return;
   const call = database
     .query<{ callId: string }, [string, string]>(`
       SELECT r.call_id AS callId
@@ -361,7 +371,21 @@ export function recordWorkTold(database: Database, sessionId: string, taskId: st
       WHERE d.session_id = ? AND d.task_id = ?
     `)
     .get(sessionId, taskId);
-  if (call) recordCallTold(database, { sessionId, ...call }, { tasks: [taskId] });
+  if (!call) return;
+  const { callId } = call;
+  try {
+    database.transaction(() =>
+      recordCallTold(database, { sessionId, callId }, { tasks: [taskId] }),
+    )();
+  } catch (error) {
+    console.error("What work tells a call could not be recorded", error);
+    try {
+      limitCall(database, sessionId, callId, "context");
+    } catch {
+      const calls = owedLimits.get(database) ?? new Set();
+      owedLimits.set(database, calls.add(nameOf({ sessionId, callId })));
+    }
+  }
 }
 
 /**
