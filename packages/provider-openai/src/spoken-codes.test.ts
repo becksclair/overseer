@@ -97,9 +97,14 @@ test("spells a marked code however it is written", () => {
   );
   expect(spelt("Iberia/HBK", ["HBK"])).toBe("Iberia/HBK (say it as: H, B for Bravo, K)");
   expect(spelt("ES0021000000000001AA0F")).toContain("(say it as: E for Echo, S for Sierra,");
-  for (const code of ["PEÑA", "(+*", "https://example.com/HBK"])
+  expect(spelt("RES-408")).toBe(withSpokenCodes("RES-408"));
+  expect(spelt("+44 20 7946 0001")).toContain("(say it as: plus four four,");
+  for (const code of ["123456 HBN", "0075 1234", "AB1234 567890"])
+    expect(withSpokenCodes(spelt(code))).toBe(spelt(code));
+  for (const code of ["PEÑA", "(+*", "AB_12", "AB.123", "A+", "https://example.com/HBK"])
     expect(spelt(code, [code, "HBK"])).toBe(code);
-  expect(spelt("HBKS", ["HBK"])).toBe("HBKS");
+  for (const other of ["HBKS", "HBK@example.com", "HBK-123456", "€4567.50"])
+    expect(spelt(other, ["HBK", "4567"])).toBe(other);
 });
 
 test("puts the words beside a code once", () => {

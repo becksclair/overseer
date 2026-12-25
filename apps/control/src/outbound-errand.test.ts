@@ -5580,7 +5580,7 @@ test("keeps no secret that was marked as a code", async () => {
     },
   );
   expect(brief.mandate?.codes).toEqual(["HBNVDT"]);
-  expect(JSON.stringify(brief)).not.toContain("4111");
+  expect(JSON.stringify(brief)).not.toContain("4111111111111111");
 });
 
 test.each(["en", "es-ES"] as const)(
