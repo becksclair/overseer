@@ -3032,6 +3032,7 @@ describe("Android assist screen offer", () => {
           analysisSwap,
           swapGeneration: index + 1,
         });
+        await Bun.sleep(20);
       }
       say(sockets.at(-1)!, "input", "Busy morning here.", 100);
       await until(() => offered.length === 1);
@@ -3039,6 +3040,44 @@ describe("Android assist screen offer", () => {
       say(sockets.at(-1)!, "input", "What does that mean?", 2000);
       await until(() => offered.length === 2);
       expect(offered).toEqual([true, undefined]);
+      // Neither session heard of it from the one before. The last one is told that it ended, once.
+      const [, inAnalysis, after] = sockets.map(silentNotes);
+      const offerNote = expect.stringContaining("offered her phone screen. It stays on offer");
+      const ended = expect.stringContaining("no longer active");
+      expect(inAnalysis).toContainEqual(offerNote);
+      expect(inAnalysis).not.toContainEqual(ended);
+      expect(after!.filter((note) => note.includes("stays on offer"))).toHaveLength(1);
+      expect(after!.filter((note) => note.includes("no longer active"))).toHaveLength(1);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("a new session is not told of a screen that was used or cleared before it", async () => {
+    const [used, cleared] = [androidScreenOffer(), androidScreenOffer()];
+    const { gateway, socket, sockets, visualQuestions } = await setupCall({
+      canInspectScreen: () => false,
+      classify: async () => "visual",
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", cleared);
+      cleared.finish();
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", used);
+      say(socket, "input", "Read this", 100);
+      await until(() => visualQuestions.length === 1);
+      gateway.setAnalysisMode("sess-vis", true);
+      await gateway.createCall({
+        voiceSessionId: "sess-vis",
+        sdp: "v=0\r\n",
+        persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 1,
+      });
+      await Bun.sleep(20);
+      const notes = silentNotes(sockets.at(-1)!).join("\n");
+      expect(notes).not.toContain("offered her phone screen");
+      expect(notes).not.toContain("no longer active");
     } finally {
       gateway.closeAll();
     }

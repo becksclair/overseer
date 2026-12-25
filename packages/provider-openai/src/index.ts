@@ -2436,7 +2436,17 @@ export class OpenAiLiveGateway {
         call.idleNudges = [...swapFrom.idleNudges];
         call.recentDesktopAction = swapFrom.recentDesktopAction;
         call.visualArm = swapFrom.visualArm;
-        call.androidScreenOffer = swapFrom.androidScreenOffer;
+        const offer = swapFrom.androidScreenOffer;
+        if (offer) {
+          // The new session has not heard of it, and has to know what a later Clear is about.
+          call.androidScreenOffer = offer;
+          call.androidScreenNotice = { signal: offer.signal };
+          this.sendAndroidScreenNotice(
+            call,
+            offer.signal,
+            openAiPrompts(call.locale).androidScreenOfferNote,
+          );
+        }
         call.lastTranscriptAt = Date.now();
         const nextCall = call;
         if (nextCall.muteController.desiredMuted !== swapFrom.muteController.desiredMuted) {

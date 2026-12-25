@@ -2,6 +2,8 @@
 
 An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the current OpenAI call. The first screen-dependent question uses the text. A greeting or unrelated request before it follows the ordinary voice or operator route, leaves the text unread and keeps the offer in place. The offer ends when it is used, cleared or replaced, when the phone withdraws it, and with the call.
 
+A session that takes over the call for Analysis Mode, or after it, is told of an offer that is still open.
+
 ## Capture and lifetime
 
 The system-bound voice interaction session opens MainActivity in the app’s normal task. This delivers the invocation to the existing WebView and voice call when the app is already running. Its assist callback may arrive before or after the activity resumes. A process-local invocation identity ties the original focused activity to the accepted launch. The activity-only assistant entry remains available on earlier releases. Intent extras supplied to the exported activity cannot register a capture. On Android 17 an upgrade from the activity-only assistant can retain the selected role with no active voice service. When this happens, the app opens assistant settings and directs the user to choose None and then Overseer again.
