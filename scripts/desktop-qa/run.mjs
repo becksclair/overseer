@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { proveCamera } from "./camera.mjs";
+import { proveCarryOn } from "./carry-on.mjs";
 import { proveAnalysisMode } from "./analysis.mjs";
 import { openConversation, otherComputer, proveConversation } from "./conversation.mjs";
 import { proveWaylandBubble } from "./wayland-bubble.mjs";
@@ -30,6 +31,7 @@ const simulate = process.argv.includes("--camera-sim");
 const analysis = process.argv.includes("--analysis");
 const workers = process.argv.includes("--workers");
 const waylandBubble = process.argv.includes("--wayland-bubble");
+const carryOn = process.argv.includes("--carry-on");
 const conversation = ![
   shell,
   workers,
@@ -44,6 +46,7 @@ const conversation = ![
   simulate,
   analysis,
   waylandBubble,
+  carryOn,
 ].some(Boolean);
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
@@ -63,7 +66,7 @@ async function startDaemon() {
     [
       join(home, "sessions.sqlite"),
       marker,
-      ...(conversation ? ["--conversation"] : []),
+      ...(conversation || carryOn ? ["--conversation"] : []),
       ...(apparition ? ["--apparition"] : []),
       ...(permissions ? ["--permissions"] : []),
       ...(phoneInbox ? ["--phone-inbox"] : []),
@@ -118,6 +121,17 @@ const readConversation = async () => {
   assert.equal(response.status, 200);
   return response.json();
 };
+/** What another device of the owner does in its settings. */
+async function changeVoice() {
+  const settingsUrl = `http://127.0.0.1:${port}/v1/settings/defaults`;
+  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+  const { settings, revision } = await (await fetch(settingsUrl, { headers })).json();
+  const { realtime } = settings;
+  realtime.voice = realtime.voice === "coral" ? "sage" : "coral";
+  const body = JSON.stringify({ expectedRevision: revision, settings });
+  const response = await fetch(settingsUrl, { method: "PATCH", headers, body });
+  assert.equal(response.status, 200, await response.text());
+}
 const cursor = async () => (await readConversation()).leg.afterSequence;
 let app;
 async function closeApp() {
@@ -152,6 +166,84 @@ async function closeApp() {
     }
     app = undefined;
   }
+}
+/** Opens the app with the same profile each time. */
+async function openApp() {
+  const isMac = process.platform === "darwin";
+  const linuxSessionEnv = isMac
+    ? {}
+    : Object.fromEntries(
+        [
+          "WAYLAND_DISPLAY",
+          "XDG_RUNTIME_DIR",
+          "XDG_SESSION_TYPE",
+          "DISPLAY",
+          "DBUS_SESSION_BUS_ADDRESS",
+          "LIBVA_DRIVER_NAME",
+          "EGL_PLATFORM",
+          "WLR_RENDERER",
+          "SKY_BOX",
+          "SKY_BOX_RUN_ID",
+        ]
+          .filter((key) => process.env[key])
+          .map((key) => [key, process.env[key]]),
+      );
+  app = await _electron.launch({
+    ...(interactive ||
+    phoneInbox ||
+    whatsapp ||
+    camera ||
+    (simulate && !process.argv.includes("--sim-video"))
+      ? {}
+      : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
+    executablePath: isMac
+      ? join(build, "Electron.app/Contents/MacOS/Electron")
+      : join(build, "electron/electron"),
+    args: [
+      resolve("apps/desktop"),
+      ...(isMac
+        ? ["-AppleShowScrollBars", "Always"]
+        : [
+            "--no-sandbox",
+            ...(process.env.WAYLAND_DISPLAY
+              ? ["--ozone-platform=wayland", "--enable-features=UseOzonePlatform"]
+              : []),
+          ]),
+      `--user-data-dir=${join(home, "profile")}`,
+      // The scripted-run switch: camera, analysis, and wayland-bubble checks supply synthetic stand-ins.
+      ...(simulate
+        ? ["--use-fake-device-for-media-stream", "--mute-audio"]
+        : camera || analysis || waylandBubble || carryOn
+          ? ["--synthetic-mic"]
+          : []),
+    ],
+    env: {
+      ...linuxSessionEnv,
+      HOME: home,
+      ...(simulate || process.argv.includes("--admin")
+        ? {
+            OVERSEER_IDENTITY_FACE_LANDMARKER_PATH: join(build, "face_landmarker.task"),
+            OVERSEER_IDENTITY_FACE_EMBEDDER_PATH: join(
+              build,
+              "face_recognition_sface_2021dec.onnx",
+            ),
+          }
+        : {}),
+      PATH: "/usr/bin:/bin",
+      OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
+      OVERSEER_CONTROL_TOKEN: token,
+    },
+  });
+  // Electron can create the floating voice bubble before the main window.
+  await app.firstWindow();
+  const deadline = Date.now() + 20000;
+  let page;
+  while (!page && Date.now() < deadline) {
+    page = app.windows().find((window) => window.url().endsWith("/renderer.html"));
+    if (!page) await delay(100);
+  }
+  assert(page, "Main renderer did not open");
+  return page;
 }
 const press = (region, name) => region.getByRole("button", { name, exact: true }).click();
 
@@ -703,80 +795,7 @@ try {
   // The app reads the scene as soon as it opens.
   const reads = [];
   if (apparition) lines.on("line", (entry) => reads.push(JSON.parse(entry).read));
-  const isMac = process.platform === "darwin";
-  const linuxSessionEnv = isMac
-    ? {}
-    : Object.fromEntries(
-        [
-          "WAYLAND_DISPLAY",
-          "XDG_RUNTIME_DIR",
-          "XDG_SESSION_TYPE",
-          "DISPLAY",
-          "DBUS_SESSION_BUS_ADDRESS",
-          "LIBVA_DRIVER_NAME",
-          "EGL_PLATFORM",
-          "WLR_RENDERER",
-          "SKY_BOX",
-          "SKY_BOX_RUN_ID",
-        ]
-          .filter((key) => process.env[key])
-          .map((key) => [key, process.env[key]]),
-      );
-  app = await _electron.launch({
-    ...(interactive ||
-    phoneInbox ||
-    whatsapp ||
-    camera ||
-    (simulate && !process.argv.includes("--sim-video"))
-      ? {}
-      : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
-    executablePath: isMac
-      ? join(build, "Electron.app/Contents/MacOS/Electron")
-      : join(build, "electron/electron"),
-    args: [
-      resolve("apps/desktop"),
-      ...(isMac
-        ? ["-AppleShowScrollBars", "Always"]
-        : [
-            "--no-sandbox",
-            ...(process.env.WAYLAND_DISPLAY
-              ? ["--ozone-platform=wayland", "--enable-features=UseOzonePlatform"]
-              : []),
-          ]),
-      `--user-data-dir=${join(home, "profile")}`,
-      // The scripted-run switch: camera, analysis, and wayland-bubble checks supply synthetic stand-ins.
-      ...(simulate
-        ? ["--use-fake-device-for-media-stream", "--mute-audio"]
-        : camera || analysis || waylandBubble
-          ? ["--synthetic-mic"]
-          : []),
-    ],
-    env: {
-      ...linuxSessionEnv,
-      HOME: home,
-      ...(simulate || process.argv.includes("--admin")
-        ? {
-            OVERSEER_IDENTITY_FACE_LANDMARKER_PATH: join(build, "face_landmarker.task"),
-            OVERSEER_IDENTITY_FACE_EMBEDDER_PATH: join(
-              build,
-              "face_recognition_sface_2021dec.onnx",
-            ),
-          }
-        : {}),
-      PATH: "/usr/bin:/bin",
-      OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,
-      OVERSEER_CONTROL_TOKEN: token,
-    },
-  });
-  // Electron can create the floating voice bubble before the main window.
-  await app.firstWindow();
-  const deadline = Date.now() + 20000;
-  let page;
-  while (!page && Date.now() < deadline) {
-    page = app.windows().find((window) => window.url().endsWith("/renderer.html"));
-    if (!page) await delay(100);
-  }
-  assert(page, "Main renderer did not open");
+  const page = await openApp();
   await openConversation(page);
   if (shell) {
     await page.getByText("Nothing has been said yet.").waitFor();
@@ -1393,6 +1412,17 @@ try {
     await closeApp();
   } else if (waylandBubble) {
     await proveWaylandBubble({ app, page });
+    await closeApp();
+  } else if (carryOn) {
+    await mkdir("test-results", { recursive: true });
+    await proveCarryOn({
+      open: async () => ({ page: await openApp(), app }),
+      close: closeApp,
+      home,
+      daemon: { page: readConversation, start: startDaemon, stop: stopDaemon, changeVoice },
+      useTheme,
+      pick,
+    });
     await closeApp();
   } else if (look) {
     await mkdir("test-results", { recursive: true });

@@ -658,10 +658,15 @@ const tell = (target: EventTarget, what: string) =>
   setTimeout(() => target.dispatchEvent(new Event(what)), 1);
 /** A database of which only the parts that `deviceUnsentStore` uses exist. */
 function fakeDatabase() {
-  const kept = new Map<string, unknown>();
+  /** By owner and position. */
+  const kept = new Map<string, UnsentMessage>();
   const database = {
     /** Storing fails, and the transaction never ends, as in WebKit. */
     refusesWrites: false,
+    /** Storing fails at once, before there is a request, after so many records. */
+    throwsAfter: Infinity,
+    /** A transaction ends, and nobody is told. */
+    isMute: false,
     isSilent: false,
     /** Connections that nobody closed. One with a transaction that did not end blocks the others. */
     open: 0,
@@ -669,22 +674,50 @@ function fakeDatabase() {
   };
   const connect = () => ({
     transaction() {
-      const transaction = new EventTarget();
+      /** What will be kept once the transaction is complete, also after the connection is closed. */
+      const next = new Map(kept);
+      let isOver = false;
       const end = (answer: ReturnType<typeof request>) => {
         tell(answer, answer.error ? "error" : "success");
-        if (!answer.error) tell(transaction, "complete");
+        if (answer.error) {
+          isOver = true;
+          tell(transaction, "error");
+        }
         return answer;
       };
       const store = {
-        get: (key: string) => end(request(kept.get(key))),
-        clear: () => end(request(kept.clear())),
-        put(messages: UnsentMessage[], key: string) {
+        getAll: (owner: string) =>
+          end(
+            request(
+              Array.from(next)
+                .filter(([key]) => key.startsWith(`${owner}/`))
+                .map(([, message]) => message),
+            ),
+          ),
+        clear: () => end(request(next.clear())),
+        put(message: UnsentMessage, [owner, position]: [string, number]) {
+          if (next.size >= database.throwsAfter)
+            throw new DOMException("No copy", "DataCloneError");
           if (database.refusesWrites) return end(request(undefined, new Error("Cannot store it")));
-          kept.set(key, messages);
-          return end(request(key));
+          next.set(`${owner}/${position}`, message);
+          return end(request(position));
         },
       };
-      return Object.assign(transaction, { objectStore: () => store });
+      const transaction = Object.assign(new EventTarget(), {
+        error: null,
+        objectStore: () => store,
+        abort() {
+          isOver = true;
+          tell(transaction, "abort");
+        },
+      });
+      setTimeout(() => {
+        if (isOver) return;
+        kept.clear();
+        for (const [key, value] of next) kept.set(key, value);
+        if (!database.isMute) transaction.dispatchEvent(new Event("complete"));
+      }, 2);
+      return transaction;
     },
     close: () => void database.open--,
   });
@@ -698,11 +731,12 @@ function fakeDatabase() {
       return opening;
     },
   };
-  const before = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
-  Object.defineProperty(globalThis, "indexedDB", { value: indexedDB, configurable: true });
+  const IDBKeyRange = { bound: ([owner]: [string, number]) => owner };
+  const parts = Object.entries({ indexedDB, IDBKeyRange });
+  for (const [name, value] of parts)
+    Object.defineProperty(globalThis, name, { value, configurable: true });
   const restore = () => {
-    if (before) Object.defineProperty(globalThis, "indexedDB", before);
-    else Reflect.deleteProperty(globalThis, "indexedDB");
+    for (const [name] of parts) Reflect.deleteProperty(globalThis, name);
   };
   return Object.assign(database, { [Symbol.dispose]: restore });
 }
@@ -724,9 +758,89 @@ test("a message that cannot be stored stays with its file, and stops nobody else
   database.refusesWrites = false;
   outbox.add("And after it", []);
   await Bun.sleep(100);
-  expect(database.kept.get(OWNER)).toMatchObject([{ text: "And after it" }]);
+  expect(Array.from(database.kept.values())).toMatchObject([{ text: "And after it" }]);
   outbox.clear();
   await Bun.sleep(100);
+  expect(database.kept.size).toBe(0);
+});
+
+test("a write that fails half way leaves what was stored before", async () => {
+  using database = fakeDatabase();
+  const store = deviceUnsentStore();
+  const [one, two, three] = ["One", "Two", "Three"].map((text) => ({
+    taskId: text,
+    commandId: text,
+    text,
+    files: [],
+  }));
+  await store.save(OWNER, [one!, two!]);
+  database.throwsAfter = 2;
+  await expect(store.save(OWNER, [three!, two!, one!])).rejects.toThrow("No copy");
+  await Bun.sleep(100);
+  expect((await store.load(OWNER)).map(({ text }) => text)).toEqual(["One", "Two"]);
+
+  database.throwsAfter = Infinity;
+  await store.save(OWNER, [three!, two!, one!]);
+  expect((await store.load(OWNER)).map(({ text }) => text)).toEqual(["Three", "Two", "One"]);
+  expect(await store.load("enrolment-2")).toEqual([]);
+  expect(database.open).toBe(0);
+});
+
+test("a waiting message says that its files are not stored, until they are", async () => {
+  using database = fakeDatabase();
+  database.throwsAfter = 0;
+  const { phone, outbox } = await started(deviceUnsentStore());
+  phone.isConnected = false;
+  outbox.add("Is this the pier?", [new File(["x"], "map.txt")]);
+  outbox.add("And after it", []);
+  await Bun.sleep(100);
+  const losing = () => outbox.waiting().map(({ isLosingFiles }) => isLosingFiles);
+  expect(losing()).toEqual([true, false]);
+  database.throwsAfter = Infinity;
+  await Bun.sleep(5_000);
+  expect(losing()).toEqual([false, false]);
+  // It is still being stored.
+  outbox.add("Or this one?", [new File(["x"], "map.txt")]);
+  expect(losing()).toEqual([false, false, false]);
+});
+
+test("what waits to be stored at sign-out is not stored any more, and nothing waits for it", async () => {
+  using database = fakeDatabase();
+  const store = deviceUnsentStore();
+  const message = { taskId: "task", commandId: "command", text: "Private", files: [] as File[] };
+  await store.save(OWNER, [message]);
+  const file = new File(["x"], "map.txt");
+  const reading = Promise.withResolvers<ArrayBuffer>();
+  spyOn(file, "arrayBuffer").mockReturnValue(reading.promise);
+  const saves = [1, 2, 3].map(() => store.save(OWNER, [{ ...message, files: [file] }]));
+  const ends = Promise.allSettled(saves);
+  await Bun.sleep(100);
+
+  void store.clear();
+  await Bun.sleep(100);
+  expect(database.kept.size).toBe(0);
+  await store.save("enrolment-2", [{ ...message, text: "Of the new one" }]);
+  reading.resolve(new ArrayBuffer(1));
+  expect((await ends).map(({ status }) => status)).toEqual(["rejected", "rejected", "rejected"]);
+  expect(Array.from(database.kept.values(), ({ text }) => text)).toEqual(["Of the new one"]);
+});
+
+test("a message can be stored although nobody said so, and is not gone before that is settled", async () => {
+  using database = fakeDatabase();
+  const texts = new Texts();
+  const { phone, outbox, waiting } = await started(deviceUnsentStore(), texts);
+  await Bun.sleep(100);
+  phone.isConnected = false;
+  texts.isFull = true;
+  database.isMute = true;
+  const { taskId } = outbox.add("Book the ferry", []);
+  await Bun.sleep(100);
+  expect(database.kept.size).toBe(1);
+  const cancelled = outbox.cancel(taskId);
+  await Bun.sleep(10_000);
+  expect(waiting()).toEqual(["Book the ferry: cancelling"]);
+  database.isMute = false;
+  expect(await cancelled).toBe(true);
   expect(database.kept.size).toBe(0);
 });
 
@@ -753,8 +867,9 @@ test("files are stored as bytes, read once, and named as lost if that fails", as
   await store.save(OWNER, [message]);
   await store.save(OWNER, [message]);
   expect(readMap).toHaveBeenCalledTimes(1);
-  const [kept] = database.kept.get(OWNER) as { files: unknown[] }[];
-  expect(kept!.files.some((file) => file instanceof File)).toBe(false);
+  const files: unknown[] = database.kept.get(`${OWNER}/0`)!.files;
+  expect(files).toHaveLength(1);
+  expect(files.some((file) => file instanceof File)).toBe(false);
 
   const [found] = await store.load(OWNER);
   expect(found).toMatchObject({ text: "Look", lostFiles: ["gone.txt"] });

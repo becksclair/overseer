@@ -324,6 +324,8 @@ process.on("SIGUSR2", () => {
 });
 const service = createControlService({
   hasLiveCall,
+  // As the runtime does, so that a part which begins gets all that belongs to one.
+  prepareSession: async () => ({ commit() {}, rollback() {} }),
   onSeen: (sessionId) => {
     if (conversation) console.log(JSON.stringify({ seen: sessionId }));
   },

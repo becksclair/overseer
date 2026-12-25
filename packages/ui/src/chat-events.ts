@@ -24,6 +24,8 @@ export type HeldTask = {
   title: string;
   /** It is being cancelled. */
   isEnding?: boolean;
+  /** This device could not store its files, so they do not survive closing the app. */
+  isLosingFiles?: boolean;
 };
 
 /**

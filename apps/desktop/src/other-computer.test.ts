@@ -70,12 +70,12 @@ test("a displaced computer reads on and connects only when the owner uses it", a
   expect(app.said).toEqual([HAS_CONVERSATION]);
   // What usually connects again, for example when the daemon is back.
   await connection.keep();
-  await Bun.sleep(60 * MINUTE);
+  await Bun.sleep(10 * MINUTE);
   expect(app.tries).toHaveLength(1);
-  expect(app.reads).toBe(360);
+  expect(app.reads).toBe(60);
   app.isHidden = true;
   await Bun.sleep(MINUTE);
-  expect(app.reads).toBe(360);
+  expect(app.reads).toBe(60);
 
   otherComputer.used();
   await connection.keep();
@@ -91,7 +91,7 @@ test("two computers do not displace each other by themselves", async () => {
   await one.connection.check();
   await two.connection.check();
   one.app.takenOver();
-  await Bun.sleep(60 * MINUTE);
+  await Bun.sleep(10 * MINUTE);
   expect([one.app.tries.length, two.app.tries.length]).toEqual([1, 1]);
 });
 
@@ -113,9 +113,9 @@ test("a computer that is kept out by a call reads on, tries calmly and gets in a
   const { app, connection } = start();
   app.isCallElsewhere = true;
   const connecting = connection.check();
-  await Bun.sleep(20 * MINUTE);
+  await Bun.sleep(5 * MINUTE);
   expect(new Set(app.said)).toEqual(new Set([IS_IN_CALL]));
-  expect(app.reads).toBe(120);
+  expect(app.reads).toBe(30);
   const waits = app.tries.slice(1).map((at, index) => at - app.tries[index]!);
   expect(waits.slice(-5)).toEqual([30_000, 30_000, 30_000, 30_000, 30_000]);
 

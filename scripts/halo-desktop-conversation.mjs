@@ -61,6 +61,8 @@ export function installDesktop(data) {
       listeners["attachments.onUpdate"]({ ...upload(filename), uploadId }),
     /** Files that are no longer on the computer. */
     gone: [],
+    /** Files that were asked for again, for another connection. */
+    uploads: [],
     hangUps: [],
     /** What the history section lists. */
     parts: data.getSessionCatalogPage.sessions,
@@ -98,7 +100,11 @@ export function installDesktop(data) {
     "service.health": () => ({ online: !qa.offline }),
     "service.address": () => localStorage.getItem("qa-overseer") ?? "home",
     "attachments.remove": () => ({ available: true }),
-    "attachments.upload": upload,
+    async "attachments.upload"(filename) {
+      qa.uploads.push(filename);
+      await qa.slowUpload;
+      return upload(filename);
+    },
     "voice.microphoneAccess": () => ({ granted: true, synthetic: true }),
     async createCall(sdp) {
       const provider = (qa.provider = new RTCPeerConnection());
@@ -491,28 +497,97 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   await event("TaskCompleted", {}, later.taskId);
 
   // What does not go through the outbox asks as well, and the lookup does so before its dialog.
+  const aside = page.getByRole("dialog", { name: "Side question" });
+  /** Answers the side question, which was asked in this leg. */
+  const answer = async (text, leg, reply) => {
+    const asked = await page.waitForFunction(
+      (wanted) => window.qaCall.sent.find((message) => message.question === wanted),
+      text,
+    );
+    const { requestId, sessionId: askedIn } = await asked.jsonValue();
+    assert.equal(askedIn, leg);
+    await page.evaluate((result) => window.qaCall.receive(result), {
+      type: "btw.result",
+      sessionId: leg,
+      requestId,
+      question: text,
+      answer: reply,
+      durationMs: 900,
+    });
+    await aside.getByText(reply).waitFor();
+  };
+  const followUp = async (text) => {
+    await aside.getByLabel("Ask another side question").fill(text);
+    await aside.getByRole("button", { name: "Ask", exact: true }).click();
+  };
   name(OWN);
   await write("/btw Is it cold there?");
-  const asked = await page.waitForFunction(() =>
-    window.qaCall.sent.find(({ type }) => type === "btw.ask"),
-  );
-  const { sessionId: askedIn, requestId, question: aside } = await asked.jsonValue();
-  assert.equal(askedIn, OWN);
-  await page.evaluate((result) => window.qaCall.receive(result), {
-    type: "btw.result",
-    sessionId: OWN,
-    requestId,
-    question: aside,
-    answer: "A little.",
-    durationMs: 900,
-  });
-  await page.getByText("A little.").waitFor();
-  await page.getByRole("button", { name: "Dismiss side question" }).click();
+  await answer("Is it cold there?", OWN, "A little.");
+  assert.equal(await input.inputValue(), "");
   name(NEW);
-  await write("/contact");
-  const contact = page.locator("#contact-dialog");
-  await contact.waitFor();
-  assert.equal(await last(), NEW);
+  await followUp("And at night?");
+  await answer("And at night?", NEW, "Yes, very.");
+
+  // One that waits for its connection stays over a break.
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  await followUp("And in autumn?");
+  await aside.getByText("Thinking…").waitFor();
+  await page.evaluate(() => {
+    window.qaCall.drop();
+    window.qaCall.restore();
+    window.qaCall.refusesReads = undefined;
+  });
+  await answer("And in autumn?", NEW, "Windy.");
+
+  // One that was cancelled before it went out does not go out later.
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  await followUp("And in summer?");
+  await aside.getByRole("button", { name: "Cancel" }).click();
+  await aside.getByText("Side question cancelled.").waitFor();
+  await page.evaluate(() => (window.qaCall.refusesReads = undefined));
+  await followUp("And in spring?");
+  await answer("And in spring?", NEW, "Less so.");
+  const questions = await page.evaluate(() =>
+    window.qaCall.sent.filter(({ type }) => type === "btw.ask").map((message) => message.question),
+  );
+  assert.deepEqual(questions, [
+    "Is it cold there?",
+    "And at night?",
+    "And in autumn?",
+    "And in spring?",
+  ]);
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
+
+  // A side question does not wait for a message whose file takes long.
+  await attach("timetable.pdf");
+  await page.evaluate(() => {
+    window.qaCall.slowUpload = new Promise((resolve) => (window.qaCall.endUpload = resolve));
+  });
+  name(OWN);
+  await write("Here is the timetable");
+  await page.waitForFunction(() => window.qaCall.uploads.includes("timetable.pdf"));
+  await write("/btw Is there a bus?");
+  await answer("Is there a bus?", OWN, "Every hour.");
+  assert.equal(await isSent("Here is the timetable"), false);
+  await page.evaluate(() => window.qaCall.endUpload());
+  const timetable = await sent("Here is the timetable");
+  assert.equal(timetable.sessionId, OWN);
+  await event("TaskCompleted", {}, timetable.taskId);
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
+
+  for (const [command, leg] of [
+    ["drive", NEW],
+    ["look", OWN],
+    ["contact", NEW],
+  ]) {
+    name(leg);
+    await write(`/${command}`);
+    await page.locator(`#${command}-dialog`).waitFor();
+    assert.equal(await last(), leg);
+    if (command === "contact") break;
+    await page.keyboard.press("Escape");
+    await page.locator(`#${command}-dialog`).waitFor({ state: "hidden" });
+  }
   await page.locator("#contact-prefix").fill("Al");
   await page.locator("#contact-find").click();
   const found = await page.waitForFunction(() =>
@@ -628,8 +703,9 @@ export async function proveUnsent(page, { served }) {
   await page.evaluate(() => {
     localStorage.setItem("qa-offline", "1");
     IDBObjectStore.prototype.put = function () {
+      const request = this.count();
       this.transaction.abort();
-      return this.count();
+      return request;
     };
     window.qaCall.drop();
   });
@@ -746,4 +822,13 @@ export async function provePatience(page) {
   for (let second = 0; second < 11; second++) await page.clock.runFor(1_000);
   await unreachable.nth(said).waitFor();
   assert.equal(await page.locator("#contact-dialog").isVisible(), false);
+
+  // A side question says so where it was asked, and stays written.
+  await page.locator("#task-form textarea").fill("/btw Is it far?");
+  await page.keyboard.press("Enter");
+  const aside = page.getByRole("dialog", { name: "Side question" });
+  await aside.getByText("Thinking…").waitFor();
+  for (let second = 0; second < 11; second++) await page.clock.runFor(1_000);
+  await aside.getByText("Overseer is out of reach right now.").waitFor();
+  assert.equal(await page.locator("#task-form textarea").inputValue(), "/btw Is it far?");
 }

@@ -78,20 +78,45 @@ test("a file stays when the connection ends while it is uploaded, or before", as
   expect(app.uploads).toHaveLength(1);
 });
 
-test.each([undefined, 403, 503])(
-  "a file waits if the daemon did not judge it: %p",
+test("a file waits for as long as nobody answers", async () => {
+  const { app, files } = start();
+  const { uploadId } = files.add(WINDOW, path);
+  app.refusal = { reason: "Nobody is there" };
+  const kept = { uploadId, filename: "chart.pdf", sizeBytes: 10, state: "ready" as const };
+  for (let tries = 0; tries < 10; tries++)
+    expect(await files.upload(WINDOW, uploadId)).toEqual(kept);
+});
+
+test.each([403, 503])(
+  "a file waits after %p, but not for ever on one connection",
   async (status) => {
     const { app, files } = start();
     const { uploadId } = files.add(WINDOW, path);
-    app.refusal = { reason: "Nobody is there", status };
-    const kept = { uploadId, filename: "chart.pdf", sizeBytes: 10, state: "ready" as const };
-    expect(await files.upload(WINDOW, uploadId)).toEqual(kept);
+    const states = async (tries: number) => {
+      const found: string[] = [];
+      while (found.length < tries) found.push((await files.upload(WINDOW, uploadId)).state);
+      return found;
+    };
+    app.refusal = { reason: "Not now", status };
+    expect(await states(2)).toEqual(["ready", "ready"]);
+    app.connection = { sessionId: "monday", connectionEpoch: 2 };
+    expect(await states(3)).toEqual(["ready", "ready", "failed"]);
+    expect(await files.upload(WINDOW, uploadId)).toMatchObject({ error: "Not now" });
+
+    app.refusal = undefined;
+    expect((await files.upload(WINDOW, uploadId)).attachment).toBeDefined();
   },
 );
 
+test("a stored file still has the ID that it was picked with", () => {
+  // A File turns its type into lower case, and the message keeps the ID there.
+  const { uploadId } = start().files.add(WINDOW, path);
+  expect(new File([], "chart.pdf", { type: uploadId }).type).toBe(uploadId);
+});
+
 test("a file that the daemon refuses or that cannot be read says so", async () => {
   const { app, files } = start();
-  app.refusal = { reason: "Files of this kind do not work", status: 415 };
+  app.refusal = { reason: "Files of this kind do not work", status: 413 };
   const { uploadId } = files.add(WINDOW, path);
   expect(await files.upload(WINDOW, uploadId)).toMatchObject({
     state: "failed",
