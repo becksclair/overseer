@@ -431,15 +431,16 @@ build gave 1 to 12. Compare rates over at least four calls per side of the same 
 the same time.
 
 `--speech-eagerness low|medium|high` sets her reply pacing for the run. Without it she has the
-default of the app. The one paired test of low against medium (#550, two calls per persona and
-side) is undecided: contested turns did not fall and replies came about 0.3 s later, yet a blind
-listener passed both of Kate's low calls and failed both medium ones. Marta's verdicts were split
-on each side.
+default of the app. Low against medium was tested twice (#550) and stays undecided. Blind listeners
+passed four of Kate's six low calls and two of six medium ones, and one of two for Marta on each
+side. One of the three who heard Kate preferred the medium day. Days differ more than settings do,
+so do not repeat this test. What did stand out: she starts over the caller about twice as often in
+the ten seconds after a calendar change reaches her.
 
 Two limits of `contestedTurns` matter when you compare pacing. Her voice reaches the caller about a
 second after it begins in the recording, so in about half of the contested turns the two
-had crossed before either could hear the other. And a reply later than 1.5 s never counts as contested, which flatters slow
-pacing. Read the reply times and send both sides to listeners.
+had crossed before either could hear the other. And a reply later than 1.5 s never counts as
+contested, which flatters slow pacing. Read the reply times and send both sides to listeners.
 
 The owner's profile card needs the production scope of the installed Mac app, so it is absent.
 
