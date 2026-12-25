@@ -493,6 +493,17 @@ const forSpeaking = (replies: readonly Reply[]) =>
 
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
+/**
+ * The notes that nobody has been given: no reply already told to the call carried them, and the
+ * result that the owner reads does not hold them. Whatever ends the task asks here.
+ */
+const notesOwed = (task: ActiveTask) => {
+  const told = task.replies?.slice(0, task.spokenReplies ?? 0).map(({ forVoice }) => forVoice);
+  return [...(task.voiceNotes ?? [])]
+    .filter((owed) => !told?.includes(owed) && !task.replyText?.includes(owed))
+    .join("\n\n");
+};
+
 /** Only narration came back: that is all there is to say. */
 function narrationAsResult(task: ActiveTask) {
   if (!task.narration?.length) return;
@@ -1339,10 +1350,11 @@ function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): Termina
         retryable: event.payload.retryable,
       };
     case "TaskCancelled": {
+      // Only work that stopped by itself gives a reason, and only it carries a note.
       const { reason, forVoice } = event.payload;
       return {
         status: "cancelled",
-        ...(reason ? { reason: wholeReply(reason, forVoice) } : forVoice ? { forVoice } : {}),
+        ...(reason ? { reason: wholeReply(reason, forVoice) } : {}),
       };
     }
     default:
@@ -3279,23 +3291,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
-  /** No call can be told now, so what was left for the voice is the owner's to read. */
-  const showVoiceNote = (event: EventEnvelope) => {
-    const forVoice = "forVoice" in event.payload ? event.payload.forVoice : undefined;
-    const current = ledger.currentSessionConnection(event.sessionId);
-    const turnId = `voice-note:${event.eventId}`;
-    if (!forVoice || !current || ledger.hasEvent(turnId)) return;
+  /**
+   * No call can be told now, so what was left for the voice is the owner's to read. The row belongs
+   * to no task: it is kept out of memory, and must not take the task and the call's recap with it.
+   */
+  const showVoiceNote = (sessionId: string, of: string, words: string | undefined) => {
+    const current = ledger.currentSessionConnection(sessionId);
+    const turnId = `voice-note:${of}`;
+    if (!words || !current || ledger.hasEvent(turnId)) return;
     try {
       ledger.appendEvent(
-        event.sessionId,
+        sessionId,
         current.connectionEpoch,
         {
           eventId: turnId,
-          source: "operator",
+          source: "system",
           ingestionPolicy: "exclude",
           type: "AssistantTurnFinal",
-          taskId: event.taskId,
-          payload: { turnId, text: forVoice },
+          payload: { turnId, text: words },
         },
         service.publish,
       );
@@ -3304,9 +3317,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
   };
 
+  const showResultNote = (event: EventEnvelope) =>
+    showVoiceNote(
+      event.sessionId,
+      event.eventId,
+      "forVoice" in event.payload ? event.payload.forVoice : undefined,
+    );
+
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
-    showVoiceNote(event);
+    showResultNote(event);
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
     if (!delegation?.terminalEventSequence || !binding) return;
@@ -3454,6 +3474,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed.providerCallId,
       );
       options.onError?.(error);
+      // It may not have been heard.
+      showResultNote(event);
+    }
+  };
+
+  /** Hands a call every result that still waits for it, oldest first. */
+  const releaseResults = async (
+    sessionId: string,
+    providerSessionId: string,
+    superseded = () => false,
+  ) => {
+    for (const delegation of ledger.recoverEligibleDelegations({ sessionId, providerSessionId })) {
+      if (closing || superseded()) return;
+      if (!delegation.terminalEventSequence) continue;
+      // One that cannot be handed over does not hold back the rest.
+      try {
+        const terminal = ledger
+          .replay(sessionId, delegation.terminalEventSequence - 1)
+          .events.find((event) => event.sequence === delegation.terminalEventSequence);
+        if (terminal) await deliverTerminalCallback(terminal);
+      } catch (error) {
+        options.onError?.(error);
+      }
     }
   };
 
@@ -3466,18 +3509,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }): Promise<void> => {
     const connection = openAiConnections.get(voiceSessionId);
     if (closing || connection?.providerSessionId !== providerSessionId) return;
-    const pending = ledger.recoverEligibleDelegations({
-      sessionId: voiceSessionId,
+    await releaseResults(
+      voiceSessionId,
       providerSessionId,
-    });
-    for (const delegation of pending) {
-      if (closing || openAiConnections.get(voiceSessionId) !== connection) return;
-      if (!delegation.terminalEventSequence) continue;
-      const terminal = ledger
-        .replay(voiceSessionId, delegation.terminalEventSequence - 1)
-        .events.find((event) => event.sequence === delegation.terminalEventSequence);
-      if (terminal) await deliverTerminalCallback(terminal);
-    }
+      () => openAiConnections.get(voiceSessionId) !== connection,
+    );
   };
 
   const append = (
@@ -3494,16 +3530,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...event,
         payload: { code: "desktop_incomplete", message: desktopFailure, retryable: false },
       };
-    // What was left for the voice is part of how the work ended, however it ended.
-    const forVoice = voiceNotesOf(task);
-    if (
-      forVoice &&
-      (event.type === "TaskCompleted" ||
-        event.type === "TaskFailed" ||
-        event.type === "TaskCancelled")
-    ) {
-      event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
-    }
+    // What was left for the voice is part of how the work ended, unless the owner called it off.
+    // Their cancel gives no reason, and they want to hear no more of it.
+    const forVoice =
+      event.type === "TaskCompleted" ||
+      event.type === "TaskFailed" ||
+      (event.type === "TaskCancelled" && event.payload.reason)
+        ? notesOwed(task)
+        : "";
+    if (forVoice) event = { ...event, payload: { ...event.payload, forVoice } } as EventDraft;
     const committed = ledger.appendTaskEvent(
       task.commandId,
       isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
@@ -4290,14 +4325,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       snapshots.clear(sessionId);
       settleOnHangup(sessionId);
     }
-    const eligible = ledger.eligibleDelegation(sessionId, connection.providerSessionId);
-    if (eligible?.terminalEventSequence) {
-      const terminal = ledger
-        .replay(sessionId, eligible.terminalEventSequence - 1)
-        .events.find((event) => event.sequence === eligible.terminalEventSequence);
-      if (terminal)
-        deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
-    }
+    void releaseResults(sessionId, connection.providerSessionId);
     return true;
   };
 
@@ -7453,16 +7481,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   }
                   // Materialize any terminal delegation on the retired call that completed during
                   // standby or the pre-Enter-swap window so Exit swap drains it cleanly.
-                  const eligible = ledger.eligibleDelegation(
-                    sessionId,
-                    call.replacedProviderSessionId,
-                  );
-                  if (eligible?.terminalEventSequence) {
-                    const terminal = ledger
-                      .replay(sessionId, eligible.terminalEventSequence - 1)
-                      .events.find((event) => event.sequence === eligible.terminalEventSequence);
-                    if (terminal) void deliverTerminalCallback(terminal);
-                  }
+                  void releaseResults(sessionId, call.replacedProviderSessionId);
                 }
                 if (creation.abort.signal.aborted)
                   throw new Error("Voice call ended during signaling");
@@ -8511,8 +8530,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Later replies add to these rather than replacing them.
       task.accumulate = true;
       void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((told) => {
+        if (told || task.spokenReplies !== spoken) return;
         // Not spoken after all, so the end result still has to carry them.
-        if (!told && task.spokenReplies === spoken) task.spokenReplies = before;
+        task.spokenReplies = before;
+        // It ended while this was being sent, as if they had been spoken.
+        if (!isActive(task) && !task.cancelledBy)
+          showVoiceNote(
+            task.sessionId,
+            `${task.commandId}:${spoken}`,
+            fresh
+              .flatMap(({ forVoice }) =>
+                forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
+              )
+              .join("\n\n"),
+          );
       });
     }, options.partialReplyDelayMs ?? 2_500);
     task.partialTimer.unref?.();
@@ -11842,16 +11873,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         clearAnalysis(change.voiceSessionId);
         if (!change.swap) {
           drainHiddenLateOutcomesForActiveCall(change.voiceSessionId, connection.connectionEpoch);
-          const eligible = ledger.eligibleDelegation(
-            change.voiceSessionId,
-            connection.providerSessionId,
-          );
-          if (eligible?.terminalEventSequence) {
-            const terminal = ledger
-              .replay(change.voiceSessionId, eligible.terminalEventSequence - 1)
-              .events.find((event) => event.sequence === eligible.terminalEventSequence);
-            if (terminal) void deliverTerminalCallback(terminal);
-          }
+          void releaseResults(change.voiceSessionId, connection.providerSessionId);
         }
       }
       ledger.appendEvent(
