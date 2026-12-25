@@ -24,7 +24,7 @@ import {
   reset,
   startSession,
 } from "./main-conversation-fixture.ts";
-import type { ObjectiveAuthor } from "./objective-changes.ts";
+import { stamper, type ObjectiveAuthor } from "./objective-changes.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { recordSources } from "./source-labels.ts";
 
@@ -89,7 +89,7 @@ function open() {
   };
 }
 
-const kate: ObjectiveAuthor = { by: "kate" };
+const kate: ObjectiveAuthor = { by: "kate", sources: [] };
 const owner: ObjectiveAuthor = { by: "user" };
 
 function done<T>(result: ObjectiveResult<T>) {
@@ -158,7 +158,7 @@ describe("changes", () => {
       payload: { turnId: "item-2", text: "I will." },
     } as Parameters<typeof append>[2]);
     const spoken = world.create({
-      by: "kate",
+      ...kate,
       turn: { sessionId: "today", id: "voice:call-1:item-1" },
     });
     expect(store.origin(spoken)?.text).toBe("Keep an eye on the parcel.");
@@ -353,6 +353,23 @@ describe("changes", () => {
     expect(next.limits.map(({ from }) => from)).toEqual([[start.turn], [more.turn]]);
   });
 
+  test("many turns are compared once each, and each one is kept once", () => {
+    let reads = 0;
+    const counted = (sessionId: string, id: number) => ({
+      get sessionId() {
+        reads++;
+        return sessionId;
+      },
+      id: `turn-${id}`,
+    });
+    const read = ["today", "tomorrow", "today"].flatMap((sessionId) =>
+      Array.from({ length: 500 }, (_, id) => counted(sessionId, id)),
+    );
+    const { from } = stamper({ ...kate, read }, NOW)();
+    expect(from).toHaveLength(1000);
+    expect(reads).toBeLessThan(10 * read.length);
+  });
+
   test("steps cannot depend on each other in a circle, or cite evidence that is not there", () => {
     const world = open();
     const first = world.create(world.asked("Plan the trip"), {
@@ -432,7 +449,7 @@ describe("what keeps it going", () => {
     expect(paused).toMatchObject({
       state: "waiting",
       isPaused: true,
-      waitingFor: { kind: "owner" },
+      waitingFor: { kind: "owner", text: "It was active when it was paused" },
     });
     expect(paused.nextWakeAt).toBeUndefined();
 
@@ -603,7 +620,10 @@ describe("what keeps it going", () => {
     };
     expect(refused(world.store.merge(both, kate))).toBe("needs_owner");
     const merged = done(world.store.merge(both, owner));
-    expect(merged).toMatchObject({ isPaused: true, waitingFor: { text: "Paused" } });
+    expect(merged).toMatchObject({
+      isPaused: true,
+      waitingFor: { text: "It was active when it was paused" },
+    });
     expect(merged.nextWakeAt).toBeUndefined();
   });
 });
@@ -676,6 +696,7 @@ test("a correction returns every step and output that rests on the wrong fact", 
       },
     ],
     latest: true,
+    lastCheck: false,
     waitingFor: false,
     result: false,
   });
