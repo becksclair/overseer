@@ -551,9 +551,21 @@ const btwClient = createBtwControlClient({
   send: (message) => window.overseer.control.send(message),
   sessionId: () => identity?.sessionId,
 });
+/** The side question that waits for its connection. */
+let waitingBtw: { question: string; cancel(): void } | undefined;
 const btwDrawer = mountBtwDrawer(btwDrawerRoot, {
   ask: async (question) => {
+    const { promise: cancelled, resolve } = Promise.withResolvers<true>();
+    const waiting = (waitingBtw = { question, cancel: () => resolve(true) });
+    try {
+      if (await Promise.race([askForControl().then(() => false), cancelled]))
+        return { ok: false, cancelled: true, reason: "Side question cancelled." };
+    } finally {
+      if (waitingBtw === waiting) waitingBtw = undefined;
+    }
+
     const pending = btwClient.ask(question);
+    if (parseBtwCommand(taskInput.value) === question) setDraft("");
     reportDesktopIdleState();
     try {
       return await pending;
@@ -562,6 +574,7 @@ const btwDrawer = mountBtwDrawer(btwDrawerRoot, {
     }
   },
   cancel: async () => {
+    if (waitingBtw) return waitingBtw.cancel();
     try {
       await btwClient.cancel();
     } finally {
@@ -3263,7 +3276,8 @@ window.overseer.control.onStatus((raw) => {
     new Error("Control disconnected before result recovery completed"),
   );
   btwClient.rejectPending("Control disconnected before side question answered");
-  btwDrawer.dismiss();
+  // One that waits goes out over the next connection.
+  if (!waitingBtw) btwDrawer.dismiss();
   analysisCompanion.clear({ resetConnection: true });
   void refreshServiceStatus();
   identity = undefined;
@@ -3427,15 +3441,17 @@ async function ensureControl(): Promise<OwningClientSession> {
 }
 /**
  * The connection for something new that does not go through the outbox. Like a message, that belongs
- * to the part that the daemon names now.
+ * to the part that the daemon names now, but it does not wait for the messages before it.
  */
 async function askForControl(): Promise<OwningClientSession> {
   await lifecycleTask;
-  const session = await inReach(() =>
-    legConnection.send(async () => identity).catch(() => undefined),
-  );
-  if (!session) throw outOfReach();
-  return session;
+  const isReached = await inReach(async () => {
+    await legConnection.check();
+    return true;
+  });
+  const named = callLeg?.sessionId ?? conversation.named();
+  if (!isReached || !identity || identity.sessionId !== named) throw outOfReach();
+  return identity;
 }
 
 const isOver = (call: number) => !running || call !== callGeneration;
@@ -4771,29 +4787,14 @@ async function submitLookup(
   );
 }
 
-/** The side question that waits for its connection, so that pressing Enter twice asks it once. */
-let askingBtw: string | undefined;
-async function submitBtwQuestion(rawInstruction: string, question: string) {
-  if (askingBtw === rawInstruction) return;
-  askingBtw = rawInstruction;
-  setChatDrawer(true);
-  try {
-    await askForControl();
-    btwDrawer.ask(question);
-    if (taskInput.value.trim() === rawInstruction) setDraft("");
-  } finally {
-    askingBtw = undefined;
-    updateComposerAvailability();
-  }
-}
-
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
   const btwQuestion = parseBtwCommand(instruction);
   if (btwQuestion !== null) {
-    void submitBtwQuestion(instruction, btwQuestion).catch(showError);
+    // Pressing Enter twice asks it once.
+    if (waitingBtw?.question !== btwQuestion) btwDrawer.ask(btwQuestion);
     return;
   }
   if (!instruction || composerSendBlock(composerAttachments.values())) return;
