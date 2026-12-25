@@ -271,6 +271,7 @@ import {
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
+  alertedCard,
   phoneInboxWsRequestSchema,
   type PhoneInboxItem,
   type PhoneInboxSnapshot,
@@ -1775,15 +1776,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const receivesErrands = (deviceId: string) =>
     phoneLineControl.deviceRole(deviceId) === "outbound_companion" && handoffs.active(deviceId);
+  /**
+   * The phones that alert the owner. One that is not the companion gets only the cards that wait,
+   * which it can also answer. The phone with the assistant's line gets nothing.
+   */
+  const alertedPhones = () =>
+    ledger.androidDevices().flatMap(({ deviceId }) => {
+      const token = handoffs.tokenForDevice(deviceId);
+      if (receivesErrands(deviceId)) return { deviceId, token };
+      const isLine = phoneLineControl.deviceRole(deviceId) === "full_line";
+      return token && !isLine ? { deviceId, token, onlyCards: true } : [];
+    });
   const inboxDelivery = new PhoneInboxDelivery({
     database: ledger.database,
     store: ledger.phoneErrands,
     dueReminders: () => ledger.reminders.unacknowledged(),
-    recipients: () =>
-      ledger
-        .androidDevices()
-        .filter(({ deviceId }) => receivesErrands(deviceId))
-        .map(({ deviceId }) => ({ deviceId, token: handoffs.tokenForDevice(deviceId) })),
+    recipients: alertedPhones,
     push: options.phoneInboxPush,
     isFor: (item, deviceId) => cardAlerts.isFor(item, deviceId),
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
@@ -2210,10 +2218,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     phones: () =>
       options.phoneInboxPush
-        ? ledger
-            .androidDevices()
-            .map(({ deviceId }) => deviceId)
-            .filter((deviceId) => receivesErrands(deviceId) && handoffs.tokenForDevice(deviceId))
+        ? alertedPhones().flatMap(({ deviceId, token }) => (token ? deviceId : []))
         : [],
     callsUp: () => options.callsUp?.() ?? [],
     onChange: () => inboxDelivery.wake(),
@@ -4198,7 +4203,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const inboxNotifications = "/v1/android/devices/self/inbox-notifications";
       // Only the iPad and the desktop app ask at this path. The Android app asks at the one above,
-      // which is for the companion phone alone.
+      // which is for the phones that a push can wake.
       const alerts = "/v1/alerts";
       const alertPath = [inboxNotifications, alerts].find(
         (path) => url.pathname === path || url.pathname === `${path}/ack`,
@@ -4211,7 +4216,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             alertPath === alerts
               ? handoffs.active(recipientId) &&
                 phoneLineControl.deviceRole(recipientId) !== "full_line"
-              : receivesErrands(recipientId);
+              : alertedPhones().some(({ deviceId }) => deviceId === recipientId);
           if (!receives)
             return errorResponse("forbidden", "This device does not receive phone errands", 403);
         } else {
@@ -6494,17 +6499,29 @@ export function createControlService(options: ControlServiceOptions = {}) {
               const store = ledger.phoneErrands;
               const command = request.data;
               const { action } = command;
+              const { deviceId } = data.principal;
               if (access === "whatsapp") {
+                /** The cards that alert this phone. */
+                const cards = store
+                  .getInboxSnapshot()
+                  .items.filter(
+                    (item) => alertedCard(item) !== undefined && cardAlerts.isFor(item, deviceId),
+                  );
                 if (action === "get") {
-                  for (const part of splitInboxSnapshot(
-                    store.getInboxSnapshot(undefined, "whatsapp"),
-                  ))
+                  const snapshot = store.getInboxSnapshot(undefined, "whatsapp");
+                  const items = [...cards, ...snapshot.items];
+                  const unreadCount = items.filter(({ state }) => state === "unread").length;
+                  for (const part of splitInboxSnapshot({ ...snapshot, items, unreadCount }))
                     send({ ...envelope, ok: true, action, ...part });
                   return;
                 }
                 if (action !== "review" && action !== "remove" && action !== "audio") return deny();
                 // Missing audio gets a reason below. Denying it would end the phone's inbox access.
-                if (action !== "audio" && !store.hasCurrentWhatsAppItem(command.itemId))
+                if (
+                  action !== "audio" &&
+                  !store.hasCurrentWhatsAppItem(command.itemId) &&
+                  !cards.some(({ itemId }) => itemId === command.itemId)
+                )
                   return deny();
               }
               if (action === "get") {
@@ -6521,7 +6538,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                const { deviceId } = data.principal;
                 const isAlertElsewhere = (item: PhoneInboxItem) =>
                   item.state === "unread" && !cardAlerts.isFor(item, deviceId);
                 for (const part of splitInboxSnapshot(

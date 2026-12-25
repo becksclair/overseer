@@ -3,7 +3,7 @@
  * real daemon, with scripted models and a made-up plugin that counts what reached it.
  */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
-import type { ConversationCard, DraftMessage } from "@overseer/protocol";
+import type { ConversationCard, DraftMessage, PhoneInboxItem } from "@overseer/protocol";
 import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
@@ -12,6 +12,7 @@ import { command, task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import type { Ledger } from "./ledger.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { type Call, type Card, send, startTypedWork } from "./typed-work-fixture.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
@@ -73,7 +74,7 @@ function codingLane(ledger: Ledger, jobs: string[]) {
   return lane;
 }
 
-async function devices() {
+async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
   const sentDrafts: DraftMessage[] = [];
   /** The coding jobs that were started. */
   const jobs: string[] = [];
@@ -90,6 +91,7 @@ async function devices() {
         return { status: "sent", messageRef: `post-${sentDrafts.length}` };
       },
     },
+    ...options,
   }));
   enrollPhone(work.ledger, "phone");
   enrollPhone(work.ledger, "tablet", "b".repeat(43));
@@ -725,6 +727,131 @@ describe("a card alerts the owner", () => {
     await until(async () => (await onMac(work, 1)).length === 0);
     expect(work.state("send")).toBe("active");
     expect(work.received).toEqual([]);
+  });
+});
+
+/** Phones that a push can wake, once they have a token. */
+async function phones() {
+  const pushes: string[] = [];
+  const all = await devices({ phoneInboxPush: async (token) => void pushes.push(token) });
+  const call = (deviceId: string | undefined, path: string, method = "GET", body?: object) =>
+    fetch(`http://127.0.0.1:${all.work.runtime.port}${path}`, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        ...(deviceId && { "x-client-id": `android:${deviceId}` }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const own = "/v1/android/devices/self";
+  return {
+    ...all,
+    pushes,
+    /** What the phone's app gets when a push wakes it. */
+    async alerts(deviceId: string) {
+      const response = await call(deviceId, `${own}/inbox-notifications?cards=1`);
+      return response.ok
+        ? ((await response.json()) as {
+            current: string[];
+            items: { itemId: string }[];
+            reminders: unknown[];
+          })
+        : response.status;
+    },
+    async canBeWoken(deviceId: string) {
+      const token = { token: `${deviceId}-token` };
+      expect((await call(deviceId, `${own}/handoff-token`, "PUT", token)).status).toBe(204);
+    },
+    async setRoles(roles: object) {
+      const path = "/v1/settings/phone-line";
+      const {
+        revision,
+        hasOwnerPassphrase: _,
+        updatedAt: __,
+        ...rest
+      } = await (await call(undefined, path)).json();
+      const saved = await call(undefined, path, "PUT", {
+        ...rest,
+        ...roles,
+        expectedRevision: revision,
+      });
+      expect(saved.status).toBe(200);
+    },
+    /** The inbox as the app reads it to find what a notification is about. */
+    async inbox({ socket, received }: Device) {
+      const requestId = crypto.randomUUID();
+      socket.send({ type: "phone_inbox.request", requestId, action: "get" });
+      type Response = { type: string; requestId: string; items?: PhoneInboxItem[] };
+      const found = () =>
+        received<Response>("phone_inbox.response").find((one) => one.requestId === requestId);
+      await until(() => found() !== undefined, "the inbox");
+      return JSON.stringify(found());
+    },
+  };
+}
+
+describe("the owner's phones", () => {
+  test("each alert them to a card, and one without the errands gets nothing else", async () => {
+    const { work, mac, tablet, pushes, alerts, canBeWoken, setRoles, inbox } = await phones();
+    await setRoles({ outboundCompanionDeviceId: "phone" });
+    await canBeWoken("phone");
+    await canBeWoken("tablet");
+    const at = new Date().toISOString();
+    work.ledger.phoneErrands.upsertInboxItem({
+      itemId: "ferns",
+      dedupeKey: "job:ferns",
+      kind: "job_result",
+      job: { status: "finished" },
+      priority: "high",
+      state: "unread",
+      title: "The ferns are watered",
+      summary: "The ferns are watered",
+      lockScreenSummary: "A result is ready",
+      agreements: [],
+      openItems: [],
+      actions: [],
+      deepLink: "overseer://phone-inbox/ferns",
+      createdAt: at,
+      updatedAt: at,
+      expiresAt: new Date(Date.now() + HOUR).toISOString(),
+    });
+
+    const { approvalId } = await ask(work, await mac());
+    await until(() => pushes.includes("tablet-token"), "a push to the other phone");
+    const other = await alerts("tablet");
+    expect(other).toMatchObject({ items: [expect.anything()], reminders: [] });
+    expect(JSON.stringify(await alerts("phone"))).toContain("ferns");
+    expect(JSON.stringify(other)).not.toContain("ferns");
+
+    // The app finds the card by the item that its notification names, and it can be answered there.
+    const second = await tablet();
+    const { itemId } = (other as { items: { itemId: string }[] }).items[0]!;
+    const read = await inbox(second);
+    expect(read).toContain(itemId);
+    expect(read).toContain(approvalId);
+    expect(read).not.toContain("ferns");
+    second.elsewhere(second.approval(await second.sees(approvalId)));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+    expect(await alerts("tablet")).toMatchObject({ current: [], items: [] });
+    expect(await alerts("phone")).toMatchObject({ current: ["item:ferns"] });
+  });
+
+  test("do not alert them if one carries the assistant's line, cannot be woken or was removed", async () => {
+    const { work, mac, phone, pushes, alerts, canBeWoken, setRoles } = await phones();
+    expect(await alerts("tablet")).toBe(403);
+    await canBeWoken("phone");
+    await canBeWoken("tablet");
+    await setRoles({ fullLineDeviceId: "tablet" });
+    const { approvalId } = await ask(work, await mac());
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(new Set(pushes)).toEqual(new Set(["phone-token"]));
+    expect(await alerts("tablet")).toBe(403);
+    expect(await alerts("phone")).toMatchObject({ items: [expect.anything()] });
+
+    await (await phone()).sees(approvalId);
+    work.ledger.revokeAndroidDevice("phone");
+    expect(await alerts("phone")).toBe(403);
   });
 });
 
