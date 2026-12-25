@@ -9,6 +9,7 @@ import {
   getPortableMcpOAuthStatus,
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
+  PortableMcpSignInChangedError,
   renewExpiredSignIn,
   requestedScopesForAuth,
   shareTokenRefreshes,
@@ -505,7 +506,6 @@ function rotatingSignIn(signIn: string) {
   };
   const provider: StoredSignInProvider = {
     signIn,
-    renewing: () => provider,
     redirectUrl: "http://127.0.0.1/callback",
     clientMetadata: { redirect_uris: ["http://127.0.0.1/callback"] },
     clientInformation: () => ({ client_id: "client" }),
@@ -692,7 +692,8 @@ async function heldRenewal(refused: boolean) {
     connect,
     disconnect: () => disconnectPortableMcpOAuth(stateDirectory, id, server.mcpUrl),
     stored: () => readdirSync(folder).map((file) => readFileSync(join(folder, file), "utf8")),
-    tokens: () => provider.tokens(),
+    tokens: () =>
+      createRuntimeOAuthProvider({ stateDirectory, id, serverUrl: server.mcpUrl }).tokens(),
     refreshed,
     /** What became of the request that needed the renewal. */
     answer: () => {
@@ -714,8 +715,8 @@ describe.each([
     using late = await heldRenewal(refused);
     await approve(await late.connect());
     const stored = late.stored();
-    // The request goes on with the new sign-in, whose refresh token stays unspent.
-    expect(await late.answer()).toBe(200);
+    // The request belonged to the old sign-in, and the new one's refresh token stays unspent.
+    expect(await late.answer()).toBeInstanceOf(PortableMcpSignInChangedError);
     expect(late.stored()).toEqual(stored);
     expect(await late.tokens()).toMatchObject({ access_token: "access-2" });
     expect(late.refreshed).toEqual(["refresh-1"]);
@@ -725,7 +726,7 @@ describe.each([
     using late = await heldRenewal(refused);
     const session = await late.connect();
     const stored = late.stored();
-    await late.answer();
+    expect(await late.answer()).toBeInstanceOf(PortableMcpAuthRequiredError);
     expect(late.stored()).toEqual(stored);
     await approve(session);
     expect(await late.tokens()).toMatchObject({ access_token: "access-2" });
@@ -734,7 +735,7 @@ describe.each([
   test("does not bring back a sign-in that the owner ended", async () => {
     using late = await heldRenewal(refused);
     await late.disconnect();
-    await late.answer();
+    expect(await late.answer()).toBeInstanceOf(PortableMcpAuthRequiredError);
     expect(late.stored()).toEqual([]);
   });
 });

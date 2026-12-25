@@ -1,6 +1,7 @@
 import {
   auth,
   extractWWWAuthenticateParams,
+  UnauthorizedError,
   type OAuthClientProvider,
   type OAuthDiscoveryState,
 } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -29,6 +30,20 @@ export class PortableMcpAuthRequiredError extends PortableMcpError {
   }
 }
 
+/** A connection keeps to the sign-in it was opened with, so this call was not made. */
+export class PortableMcpSignInChangedError extends PortableMcpError {
+  constructor(id: PortableMcpServerId) {
+    super(`The sign-in to plugin MCP server "${id.plugin}/${id.server}" changed meanwhile.`);
+  }
+}
+
+/** The server refused one request that needs more than the owner allowed when they signed in. */
+export class PortableMcpScopeError extends UnauthorizedError {
+  constructor() {
+    super("This needs a wider permission than the sign-in gives. The owner has to sign in again.");
+  }
+}
+
 export type PortableMcpOAuthStatus = "none" | "connected" | "expired" | "disconnected";
 
 const storedStateSchema = z.object({
@@ -50,9 +65,16 @@ const storedStateSchema = z.object({
     .passthrough()
     .optional(),
   savedAtMs: z.number().optional(),
+  /** New each time the owner signs in, and kept when the tokens are renewed. */
+  signInId: z.string().optional(),
   discoveryState: z.record(z.string(), z.unknown()).optional(),
 });
 type StoredOAuthState = z.infer<typeof storedStateSchema>;
+
+/** Null without a sign-in, and empty for one from before sign-ins had an ID. */
+function signInOf(stored: StoredOAuthState | undefined): string | null {
+  return stored?.tokens ? (stored.signInId ?? "") : null;
+}
 
 function storageFile(stateDirectory: string, id: PortableMcpServerId, serverUrl: string): string {
   const key = fingerprint([id.plugin, id.server, serverUrl]);
@@ -167,8 +189,6 @@ type ProviderOptions = {
   onRedirect?: (authorizationUrl: URL) => void | Promise<void>;
   interactive: boolean;
   isCancelled?: () => boolean;
-  /** The tokens being renewed. Once they are no longer the stored ones, nothing is changed. */
-  renews?: OAuthTokens;
 };
 
 /**
@@ -180,6 +200,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   readonly #options: ProviderOptions;
   #verifier: string | undefined;
   #state: string | undefined;
+  #usedSignIn: string | null | undefined;
 
   constructor(options: ProviderOptions) {
     this.#options = options;
@@ -248,18 +269,30 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     return this.#path;
   }
 
-  async tokens(): Promise<OAuthTokens | undefined> {
-    const stored = await readStoredState(this.#path);
-    return this.#overtaken(stored) ? undefined : (stored?.tokens as OAuthTokens | undefined);
+  /** The sign-in this provider keeps to, which is the first one it read. Null when it had none. */
+  get usedSignIn(): string | null | undefined {
+    return this.#usedSignIn;
   }
 
-  /** The same sign-in, for as long as it still has these tokens. */
-  renewing(tokens: OAuthTokens): OverseerMcpOAuthProvider {
-    return new OverseerMcpOAuthProvider({ ...this.#options, renews: tokens });
+  /** Throws rather than return another sign-in's tokens, or none, once it has used one. */
+  async tokens(): Promise<OAuthTokens | undefined> {
+    const stored = await readStoredState(this.#path);
+    if (!this.#options.interactive) {
+      if (this.#usedSignIn === undefined) this.#usedSignIn = signInOf(stored);
+      if (this.#overtaken(stored))
+        throw stored?.tokens
+          ? new PortableMcpSignInChangedError(this.#options.id)
+          : new PortableMcpAuthRequiredError(this.#options.id);
+    }
+    return stored?.tokens as OAuthTokens | undefined;
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
-    await this.#save({ tokens: tokens as StoredOAuthState["tokens"], savedAtMs: Date.now() });
+    await this.#save({
+      tokens: tokens as StoredOAuthState["tokens"],
+      savedAtMs: Date.now(),
+      ...(this.#options.interactive && { signInId: randomBytes(8).toString("hex") }),
+    });
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
@@ -340,14 +373,9 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     });
   }
 
-  /** The owner signed in again, or out, while these tokens were being renewed. */
+  /** The owner signed in again, or out, since this provider read its sign-in. */
   #overtaken(stored: StoredOAuthState | undefined): boolean {
-    const { renews } = this.#options;
-    return (
-      renews !== undefined &&
-      (stored?.tokens?.access_token !== renews.access_token ||
-        stored.tokens.refresh_token !== renews.refresh_token)
-    );
+    return this.#usedSignIn !== undefined && signInOf(stored) !== this.#usedSignIn;
   }
 }
 
@@ -414,11 +442,7 @@ function replacesRefreshToken(body: string, token: string): boolean {
 }
 
 /** A provider that names the stored sign-in it reads, which several connections can share. */
-export type StoredSignInProvider = OAuthClientProvider & {
-  readonly signIn: string;
-  /** The provider for renewing these tokens, which leaves a later sign-in alone. */
-  renewing(tokens: OAuthTokens): OAuthClientProvider;
-};
+export type StoredSignInProvider = OAuthClientProvider & { readonly signIn: string };
 
 const renewals = new Map<string, { rejected: string; result: Promise<string | undefined> }>();
 
@@ -447,13 +471,7 @@ async function replaceAccessToken(
     const stored = await provider.tokens();
     if (stored?.access_token !== rejected) return stored?.access_token;
     if (!stored.refresh_token) return;
-    try {
-      await auth(provider.renewing(stored), options);
-    } catch (error) {
-      // The renewal does not matter any more if the owner has signed in again meanwhile.
-      const now = await provider.tokens();
-      if (!now || now.access_token === rejected) throw error;
-    }
+    await auth(provider, options);
     return (await provider.tokens())?.access_token;
   };
   const result = replace().finally(() => renewals.delete(provider.signIn));
@@ -478,6 +496,14 @@ export function renewExpiredSignIn(
     const headers = new Headers(init?.headers);
     for (let repeated = false; ; repeated = true) {
       const response = await baseFetch(resource, { ...init, headers });
+      if (
+        response.status === 403 &&
+        extractWWWAuthenticateParams(response).error === "insufficient_scope"
+      ) {
+        // The MCP client would renew the sign-in, which cannot widen it.
+        await response.body?.cancel();
+        throw new PortableMcpScopeError();
+      }
       const rejected = /^Bearer (.+)$/.exec(headers.get("authorization") ?? "")?.[1];
       if (response.status !== 401 || !rejected) return response;
 

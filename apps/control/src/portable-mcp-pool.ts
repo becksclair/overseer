@@ -64,6 +64,8 @@ import {
 import {
   createRuntimeOAuthProvider,
   PortableMcpAuthRequiredError,
+  PortableMcpScopeError,
+  PortableMcpSignInChangedError,
   renewExpiredSignIn,
   shareTokenRefreshes,
 } from "./portable-mcp-oauth.ts";
@@ -282,10 +284,26 @@ function ranOutOfTime(error: unknown): boolean {
     : error instanceof Error && error.name === "TimeoutError";
 }
 
-/** The server answered that it cannot do this, or Overseer could not use the answer. */
+/** The server refused this one call, or Overseer could not use the answer. */
 function leavesConnection(error: unknown): boolean {
   if (error instanceof PortableMcpAuthRequiredError) return false;
-  return error instanceof McpError || error instanceof PortableMcpError;
+  if (error instanceof PortableMcpSignInChangedError) return false;
+  return (
+    error instanceof McpError ||
+    error instanceof PortableMcpError ||
+    error instanceof PortableMcpScopeError
+  );
+}
+
+/** What to report when only the owner can help, by signing in again. */
+function signInNeeded(
+  id: PortableMcpServerId,
+  error: unknown,
+): PortableMcpAuthRequiredError | undefined {
+  if (error instanceof PortableMcpAuthRequiredError) return error;
+  if (error instanceof PortableMcpScopeError)
+    return new PortableMcpAuthRequiredError(id, error.message);
+  if (error instanceof UnauthorizedError) return new PortableMcpAuthRequiredError(id);
 }
 
 /**
@@ -1067,8 +1085,8 @@ export class PortableMcpPool {
         signal,
       );
     } catch (error) {
-      if (error instanceof PortableMcpAuthRequiredError) throw error;
-      if (error instanceof UnauthorizedError) throw new PortableMcpAuthRequiredError(id);
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       throw new MessageReviewError(
         `It could not be read to show the owner: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1311,8 +1329,9 @@ export class PortableMcpPool {
         durationMs,
       };
     } catch (error) {
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       if (error instanceof PortableMcpError) throw error;
-      if (error instanceof UnauthorizedError) throw new PortableMcpAuthRequiredError(id);
       const reason = withoutHandedBytes(
         error instanceof Error ? error.message : String(error),
         files,
@@ -1557,7 +1576,8 @@ export class PortableMcpPool {
               oauth: target.oauth,
             })
           : undefined;
-        if (target.oauth && authProvider && !(await authProvider.tokens())) {
+        // From here on the connection keeps to this sign-in.
+        if (authProvider && !(await authProvider.tokens()) && target.oauth) {
           throw new PortableMcpAuthRequiredError(id);
         }
         const eventsFetch = createMcpEventsFetch({
@@ -1669,9 +1689,8 @@ export class PortableMcpPool {
       }
       await client.close().catch(() => undefined);
       await staged?.cleanup().catch(() => undefined);
-      if (error instanceof UnauthorizedError) {
-        throw new PortableMcpAuthRequiredError(id);
-      }
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       if (error instanceof PortableMcpError) throw error;
       if (error instanceof OnePasswordError) {
         throw new PortableMcpError(error.message);
@@ -1737,8 +1756,9 @@ export class PortableMcpPool {
       if (options.signal?.aborted) {
         throw new PortableMcpError(`MCP ${label} was aborted.`);
       }
+      const unauthorized = signInNeeded(id, error);
+      if (unauthorized) throw unauthorized;
       if (error instanceof PortableMcpError) throw error;
-      if (error instanceof UnauthorizedError) throw new PortableMcpAuthRequiredError(id);
       if (error instanceof McpError) {
         throw new PortableMcpEventError(
           scrubEventErrorText(`Plugin MCP ${label} failed: ${error.message}`, options.secret),
