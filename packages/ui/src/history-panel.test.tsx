@@ -133,14 +133,14 @@ test("deleting a part asks first, starts on Cancel and sends the confirmation on
 
 test("everything can be deleted only when nothing goes on, and the owner reads why", async () => {
   const busy = await mount([part("boats"), part("trains", { hasOutstandingWork: true })]);
-  expect(busy.buttons("Delete everything")[0]!.props.disabled).toBe(true);
+  expect(busy.buttons("Delete everything from this device")[0]!.props.disabled).toBe(true);
   expect(busy.panel.markup()).toContain("Some work still goes on");
   expect(busy.buttons("Delete").map(({ props }) => props.disabled)).toEqual([false, true]);
   expect(busy.buttons("Reset").map(({ props }) => props.disabled)).toEqual([false, true]);
 
   const free = await mount([part("boats"), part("trains")]);
-  await free.press("Delete everything");
-  expect(free.panel.markup()).toContain("your whole conversation, 2 parts");
+  await free.press("Delete everything from this device");
+  expect(free.panel.markup()).toContain("everything from this device, 2 parts");
   await free.press("Cancel");
   expect(free.changes).toEqual([]);
 });
