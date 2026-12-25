@@ -91,7 +91,8 @@ test("/v1/work-graph, /v1/sessions/:id/work-graph, device auth boundary, and ses
             ]
           : [],
     },
-    { coalesceMs: 10 },
+    // Connecting schedules an update as well. Only the flush below may send one.
+    { coalesceMs: 60_000 },
   );
 
   const service = createControlService({
