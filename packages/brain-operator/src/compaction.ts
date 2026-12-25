@@ -18,6 +18,8 @@ export type CompactionConfig = Partial<CompactionThresholds> & {
   enabled?: boolean;
   modelOverrides?: Record<string, Partial<CompactionThresholds>>;
   summarize?: (input: CompactionSummarizeInput) => Promise<string>;
+  /** For all the requests of one summary together, because a turn may be waiting for it. */
+  limitMs?: number;
 };
 
 export type CompactionCut<T = unknown> = {
@@ -47,8 +49,11 @@ export const COMPACTION_SUMMARY_PREFIX = "[Compacted conversation summary]\n";
 
 const CHARS_PER_TOKEN = 4;
 const IMAGE_TOKENS = 1_200;
-const MAX_FORMAT_CHARS = 120_000;
-const MAX_EXTRACTIVE_CHARS = 4_000;
+/** For the size of a request, high enough for code and for scripts with one token per character. */
+const BYTES_PER_TOKEN = 3;
+/** What is given of one tool result, and of the arguments of one call. */
+const MAX_TOOL_CHARS = 2_000;
+const MIN_EXTRACT_CHARS = 4_000;
 
 const OVERFLOW_PATTERNS: readonly RegExp[] = [
   /context_length_exceeded/i,
@@ -424,97 +429,170 @@ export function isContextOverflowError(errorOrMessage: unknown): boolean {
   return OVERFLOW_PATTERNS.some((pattern) => pattern.test(text));
 }
 
-function snippetOf(message: unknown, maxPerMessage: number, includeToolResults = true): string {
-  const msg = asMessage(message);
-  if (!msg) return "";
-  const role = typeof msg.role === "string" ? msg.role : "unknown";
-  if (role === "system") return "";
-  if (role === "toolResult" && !includeToolResults) {
-    const toolName = typeof msg.toolName === "string" ? msg.toolName : "unknown";
-    return `tool:${toolName}: [result omitted]`;
-  }
+/** An estimate for the size of a request that is rather too high than too low. */
+export const requestTokens = (text: string) => Math.ceil(Buffer.byteLength(text) / BYTES_PER_TOKEN);
 
-  const parts: string[] = [];
-  if (typeof msg.content === "string") {
-    if (msg.content.trim()) parts.push(msg.content.trim());
-  } else if (Array.isArray(msg.content)) {
-    for (const raw of msg.content) {
-      if (!raw || typeof raw !== "object") continue;
-      const block = raw as Record<string, unknown>;
-      if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-        parts.push(block.text.trim());
-      } else if (block.type === "toolCall" && typeof block.name === "string") {
-        const args = safeJsonStringify(block.arguments).slice(0, 200);
-        parts.push(`[tool_call ${block.name}(${args})]`);
-      } else if (block.type === "image" || block.type === "image_url") {
-        parts.push("[image]");
-      }
-    }
-  }
-  if (!parts.length) return "";
-  const label =
-    role === "toolResult" && typeof msg.toolName === "string" ? `tool:${msg.toolName}` : role;
-  const joined = parts.join(" ").replace(/\s+/g, " ").trim();
-  const clipped = joined.length > maxPerMessage ? `${joined.slice(0, maxPerMessage - 1)}…` : joined;
-  return `${label}: ${clipped}`;
+/** The pointer that opens the full text of a tool result again. */
+type ResultHandle = (result: unknown) => string;
+
+/** Keeps the beginning and the end of `text`, and says how much is missing between them. */
+function shortened(text: string, maxChars: number, handle?: string): string {
+  if (text.length <= maxChars) return text;
+  const half = Math.floor(maxChars / 2);
+  const missing = `${text.length - 2 * half} characters left out here`;
+  const note = handle ? `${missing}, full text: ${handle}` : missing;
+  return `${text.slice(0, half)} [${note}] ${text.slice(-half)}`;
 }
 
-/** Renders a bounded plain-text transcript segment for compaction summarization. */
-export function formatMessagesForCompaction(
-  messages: readonly unknown[],
-  maxChars = MAX_FORMAT_CHARS,
+/** A message as `role: text`. What was said is whole, and only what tools were given is shortened. */
+function messageLine(
+  message: unknown,
+  resultText: (result: unknown) => string,
+  argumentChars = MAX_TOOL_CHARS,
 ): string {
-  const lines: string[] = [];
-  let used = 0;
-  for (const message of messages) {
-    if (isCompactionSummaryMessage(message)) continue;
-    const line = snippetOf(message, 2_000);
-    if (!line) continue;
-    if (used + line.length + 1 > maxChars) {
-      const remaining = maxChars - used - 16;
-      if (remaining > 40) lines.push(`${line.slice(0, remaining)}…`);
-      lines.push("[earlier details truncated]");
-      break;
-    }
-    lines.push(line);
-    used += line.length + 1;
+  const msg = asMessage(message);
+  if (!msg || msg.role === "system" || isCompactionSummaryMessage(message)) return "";
+  const role = typeof msg.role === "string" ? msg.role : "unknown";
+  if (role === "toolResult") {
+    const text = resultText(message);
+    if (!text) return "";
+    return `tool:${typeof msg.toolName === "string" ? msg.toolName : "unknown"}: ${text}`;
   }
-  return lines.join("\n");
+
+  const text = contentText(msg.content, argumentChars);
+  return text && `${role}: ${text}`;
 }
+
+function contentText(content: unknown, argumentChars: number): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== "object") continue;
+    const block = raw as Record<string, unknown>;
+    if (block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text.trim());
+    } else if (block.type === "toolCall" && typeof block.name === "string") {
+      parts.push(
+        `[tool_call ${block.name}(${shortened(safeJsonStringify(block.arguments), argumentChars)})]`,
+      );
+    } else if (block.type === "image" || block.type === "image_url") {
+      parts.push("[image]");
+    }
+  }
+  return parts.filter(Boolean).join("\n");
+}
+
+/** How far a transcript has been read: up to `offset` in the line of the message at `index`. */
+export type TranscriptPlace = { index: number; offset: number };
+
+/** One line for each message, empty where there is nothing to read. */
+export const transcriptLines = (messages: readonly unknown[], handleOf?: ResultHandle): string[] =>
+  messages.map((message) =>
+    messageLine(message, (result) =>
+      shortened(
+        contentText(asMessage(result)?.content, MAX_TOOL_CHARS),
+        MAX_TOOL_CHARS,
+        handleOf?.(result),
+      ),
+    ),
+  );
+
+/** Room for the words that say that a message goes on. */
+const CONTINUATION_BYTES = 32;
 
 /**
- * Bounded deterministic fallback summary used when the compaction LLM call fails or is unavailable,
- * ensuring compaction never bricks a thread.
+ * The next part of a transcript that fits into `tokens`, and where the one after it begins. A
+ * message that fills more than a part by itself goes on in the next.
+ */
+export function nextPart(
+  lines: readonly string[],
+  from: TranscriptPlace,
+  tokens: number,
+): { text: string; next: TranscriptPlace } {
+  const part: string[] = [];
+  let { index, offset } = from;
+  let room = Math.max(1, Math.floor(tokens * BYTES_PER_TOKEN));
+  for (; index < lines.length; index++, offset = 0) {
+    const line = lines[index]!;
+    if (!line) continue;
+    const rest = offset ? `[continued] ${line.slice(offset)}` : line;
+    const size = Buffer.byteLength(rest) + 1;
+    if (size > room) {
+      if (part.length) break;
+      const end = breakIn(line, offset, Math.max(1, room - CONTINUATION_BYTES));
+      const text = `${offset ? "[continued] " : ""}${line.slice(offset, end)} [continues]`;
+      return { text, next: { index, offset: end } };
+    }
+    part.push(rest);
+    room -= size;
+  }
+  return { text: part.join("\n"), next: { index, offset } };
+}
+
+/** Where to break `text` after at most `bytes`, at the end of a line, a sentence or a word if it can. */
+function breakIn(text: string, start: number, bytes: number): number {
+  let end = Math.min(text.length, start + bytes);
+  for (;;) {
+    const size = Buffer.byteLength(text.slice(start, end));
+    if (size <= bytes) break;
+    end = start + Math.floor(((end - start) * bytes) / size);
+  }
+  const earliest = start + Math.floor((end - start) * 0.75);
+  for (const marks of [["\n"], [". ", "! ", "? "], [" "]]) {
+    const at = Math.max(...marks.map((mark) => text.slice(earliest, end).lastIndexOf(mark)));
+    if (at >= 0) return earliest + at + marks[0]!.length;
+  }
+  // Not between the two halves of one character, and never without going on.
+  if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end--;
+  return Math.max(end, start + 2);
+}
+
+const EARLIER = "Earlier summary: ";
+
+/**
+ * The summary for when no model could write one: the previous summary, then the newest messages
+ * that fit. It names what is missing. Results of tools are never quoted in it.
  */
 export function extractiveCompactionSummary(
   messages: readonly unknown[],
   previousSummary?: string,
+  tokens = 0,
+  handleOf?: ResultHandle,
 ): string {
+  const maxChars = Math.max(MIN_EXTRACT_CHARS, tokens * CHARS_PER_TOKEN);
   const sections: string[] = [];
-  if (previousSummary?.trim()) {
-    const trimmed = previousSummary.trim();
-    const priorCap = Math.floor(MAX_EXTRACTIVE_CHARS * 0.4);
-    sections.push(
-      `Earlier summary: ${trimmed.length > priorCap ? `${trimmed.slice(0, priorCap - 1)}…` : trimmed}`,
-    );
+  const previous = previousSummary?.trim();
+  if (previous) {
+    const text = previous.startsWith(EARLIER) ? previous : EARLIER + previous;
+    sections.push(shortened(text, Math.floor(maxChars / 2)));
   }
-  const budget = MAX_EXTRACTIVE_CHARS - sections.join("\n").length - 64;
-  const lines: string[] = [];
-  let used = 0;
-  const maxPerLine = 240;
-  for (const message of messages) {
-    if (isCompactionSummaryMessage(message)) continue;
-    const line = snippetOf(message, maxPerLine, false);
+
+  const omitted = (result: unknown) =>
+    handleOf ? `[result omitted, full text: ${handleOf(result)}]` : "[result omitted]";
+  let room = maxChars - (sections[0]?.length ?? 0);
+  const lineChars = Math.floor(maxChars / 8);
+  const newest: string[] = [];
+  let index = messages.length;
+  for (; index > 0; index--) {
+    const line = messageLine(messages[index - 1], omitted, 200);
     if (!line) continue;
-    if (used + line.length + 1 > budget) {
-      lines.push("…(earlier turns condensed)");
-      break;
-    }
-    lines.push(line);
-    used += line.length + 1;
+    const kept = shortened(line, lineChars);
+    if (kept.length + 1 > room) break;
+    newest.push(kept);
+    room -= kept.length + 1;
   }
-  if (lines.length) {
-    sections.push(`Condensed turns:\n${lines.join("\n")}`);
-  }
-  return sections.join("\n\n").trim() || "Earlier conversation turns were compacted.";
+  const missing = messages.slice(0, index).filter((message) => messageLine(message, omitted));
+  if (missing.length) sections.push(missingNote(missing));
+  if (newest.length) sections.push(`Condensed turns:\n${newest.toReversed().join("\n")}`);
+  return sections.join("\n\n") || "Earlier conversation turns were compacted.";
+}
+
+function missingNote(missing: readonly unknown[]): string {
+  const [from, to] = [missing[0], missing.at(-1)].map((message) => {
+    const at = asMessage(message)?.timestamp;
+    return typeof at === "number" ? new Date(at).toISOString() : undefined;
+  });
+  const when = from && to ? `, from ${from} to ${to}` : "";
+  return `[Missing here: ${missing.length} older messages${when}. They could not be summarized.]`;
 }
