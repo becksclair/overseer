@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import {
   conversationPageSchema,
@@ -9,6 +10,12 @@ import {
 import { growth, temporaryDirectories } from "@overseer/test-support";
 import { CallRecords } from "./call-records.ts";
 import {
+  decodeBefore,
+  decodeSnapshot,
+  encodeBefore,
+  encodeSnapshot,
+} from "./conversation-snapshot.ts";
+import {
   connectCall,
   conversationReader,
   converse,
@@ -16,7 +23,12 @@ import {
   PHONE,
   startLegs,
 } from "./conversation-fixture.ts";
-import { PositionError, type ConversationReader, type Reader } from "./conversation-reader.ts";
+import {
+  PositionError,
+  StalePositionError,
+  type ConversationReader,
+  type Reader,
+} from "./conversation-reader.ts";
 import { Ledger } from "./ledger.ts";
 import {
   append,
@@ -27,6 +39,8 @@ import {
   reset,
   startSession,
 } from "./main-conversation-fixture.ts";
+import { limitCall } from "./call-limits.ts";
+import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { recordSources } from "./source-labels.ts";
 
 const directories = temporaryDirectories("overseer-conversation-");
@@ -243,8 +257,58 @@ describe("pages", () => {
     converse(ledger, 60);
     const conversation = conversationReader(ledger);
     const { before, through } = conversation.page(DESKTOP, { limit: 1 });
-    for (const position of ["", "nonsense", through, `${before}~`, `2${before!.slice(1)}`])
+    for (const position of ["", "nonsense", through, `${before}~`, `1${before!.slice(1)}`])
       expect(() => conversation.page(DESKTOP, { before: position })).toThrow(PositionError);
+  });
+
+  test("refuse a position in which anything was changed", () => {
+    startLegs(ledger);
+    converse(ledger, 60);
+    const live = [["phone-one", "call-1-41"]] as const;
+    const conversation = conversationReader(ledger, { live });
+    const { before, through } = conversation.page(DESKTOP, { limit: 1 });
+    const { snapshot, check, position } = decodeBefore(before!)!;
+    const [row, sequence] = [...snapshot.last][1]!;
+    const altered = [
+      { ...snapshot, at: snapshot.at + 1 },
+      { ...snapshot, calls: snapshot.calls - 1 },
+      { ...snapshot, open: [] },
+      { ...snapshot, last: new Map(snapshot.last).set(row, sequence - 1) },
+    ];
+    for (const other of altered) {
+      expect(() =>
+        conversation.page(DESKTOP, { before: encodeBefore(other, position, check) }),
+      ).toThrow(StalePositionError);
+      const own = decodeSnapshot(through)!.check;
+      expect(conversation.updates(DESKTOP, encodeSnapshot(other, own))).toEqual({
+        state: "reload",
+      });
+    }
+    const moved = { ...position, at: position.at - 60_000 };
+    expect(() =>
+      conversation.page(DESKTOP, { before: encodeBefore(snapshot, moved, check) }),
+    ).toThrow(StalePositionError);
+    expect(conversation.page(DESKTOP, { before: before! }).events).not.toEqual([]);
+  });
+
+  test("refuse a position from before a leg was deleted, also if a new one has its row", () => {
+    startLegs(ledger);
+    exchange(ledger, "desk-one", "First", "Yes", { at: at(1) });
+    startSession(ledger, "last-leg");
+    exchange(ledger, "last-leg", "Second", "Yes", { at: at(2) });
+    exchange(ledger, "desk-one", "Third", "Yes", { at: at(3) });
+    const conversation = conversationReader(ledger);
+    const { before } = conversation.page(DESKTOP, { limit: 1 });
+    const rowOf = (sessionId: string) =>
+      ledger.database
+        .query("SELECT rowid FROM conversation_legs WHERE session_id = ?")
+        .values(sessionId);
+    const row = rowOf("last-leg");
+    beginDeletion(ledger, "desk-one", "last-leg")();
+    startSession(ledger, "another-leg");
+    expect(rowOf("another-leg")).toEqual(row);
+    exchange(ledger, "another-leg", "Unrelated", "Yes", { at: at(1) });
+    expect(() => conversation.page(DESKTOP, { before: before! })).toThrow(StalePositionError);
   });
 
   test("name the last event that they hold of the device's own leg", () => {
@@ -391,6 +455,40 @@ describe("calls", () => {
     expect(conversation.updates(DESKTOP, now)).toEqual({ state: "reload" });
   });
 
+  test("that nothing was said on stay in their place when the clock changes", () => {
+    startLegs(ledger);
+    setSystemTime(new Date(at(60)));
+    connectCall(ledger, "phone-one", "early", at(59));
+    exchange(ledger, "desk-one", "Question", "Answer", { at: at(60) });
+    // The clock was ahead by an hour.
+    setSystemTime(new Date(at(1)));
+    const conversation = conversationReader(ledger);
+    const pages = allPages(conversation, DESKTOP, 1);
+    expect(pages.flatMap(({ calls }) => calls.map(({ call }) => call.callId))).toEqual(["early"]);
+
+    const [{ through }] = pages as [ConversationPage];
+    connectCall(ledger, "phone-one", "late", at(-30));
+    const updates = conversation.updates(DESKTOP, through);
+    expect(updates).toMatchObject({ calls: [{ call: { callId: "late" } }] });
+    if (updates.state !== "current") throw new Error("Nothing was taken out");
+    expect(conversation.updates(DESKTOP, updates.through)).toMatchObject({ calls: [] });
+    // One that came after the newest page is on no older one.
+    const left = allPages(conversation, DESKTOP, 1, pages[0]!.before);
+    expect(left.flatMap(({ calls }) => calls.map(({ call }) => call.callId))).toEqual(["early"]);
+  });
+
+  test("come with a leg that was not part of the conversation before", () => {
+    startLegs(ledger);
+    connectCall(ledger, "phone-one", "early", at(1));
+    ledger.database.run("UPDATE conversation_legs SET kind = 'objective' WHERE rowid = 2");
+    const conversation = conversationReader(ledger);
+    const { through } = conversation.page(DESKTOP);
+    ledger.database.run("UPDATE conversation_legs SET kind = 'session' WHERE rowid = 2");
+    expect(conversation.updates(DESKTOP, through)).toMatchObject({
+      calls: [{ sessionId: "phone-one", call: { callId: "early" } }],
+    });
+  });
+
   test("say what kind of device held them, and never guess it", () => {
     startLegs(ledger);
     const record = (sessionId: string, leg: string, kind: string) =>
@@ -465,11 +563,89 @@ describe("a device that was away", () => {
     expect(new Set(left())).toEqual(new Set(["desk-one"]));
   });
 
+  test.each([
+    ["any other leg", false],
+    ["a leg with a secret", true],
+  ])("reads what is new in %s, and not all of it again with each part", (_, hasSecret) => {
+    startSession(ledger, "one");
+    if (hasSecret) ledger.conversation.withhold("one");
+    const reader = hasSecret ? PHONE_READER : DESKTOP;
+    const first = exchange(ledger, "one", "First", "Yes", { at: at(0) });
+    recordSources(ledger.database, "one", first, []);
+    const conversation = conversationReader(ledger);
+    let { through } = conversation.page(reader);
+    const accepted = append(ledger, "one", {
+      type: "TaskAccepted",
+      taskId: "long",
+      payload: { title: "A long one" },
+      createdAt: at(1),
+    });
+    recordSources(ledger.database, "one", "long", []);
+    for (let minute = 2; minute < 3_000; minute++) {
+      const eventId = `reply-${minute}`;
+      recordSources(ledger.database, "one", eventId, []);
+      append(ledger, "one", {
+        eventId,
+        type: "AssistantTurnFinal",
+        payload: { turnId: `turn-${minute}`, text: "Still at it." },
+        createdAt: at(minute),
+      });
+    }
+    const { count, restore } = countRows(ledger.database);
+    const missed: string[] = [];
+    for (let hasMore = true; hasMore;) {
+      const updates = conversation.updates(reader, through);
+      if (updates.state !== "current") throw new Error("Nothing was taken out");
+      missed.push(...ids(updates.events));
+      ({ hasMore, through } = updates);
+    }
+    restore();
+    expect(missed).toHaveLength(2_999);
+    expect(missed[0]).toBe(accepted.eventId);
+    // Each event is found once and its envelope is read once.
+    expect(count()).toBeLessThan(2.5 * missed.length);
+  });
+
   test.each(["", "nonsense", "1.a.b.c", "9.lmao.x.AA."])("reads again from %p", (through) => {
     startLegs(ledger);
     expect(conversationReader(ledger).updates(DESKTOP, through)).toEqual({ state: "reload" });
   });
 });
+
+/** Counts the rows that are read from a database until it is restored. */
+function countRows(database: Database) {
+  let rows = 0;
+  const query = database.query.bind(database);
+  const spy = spyOn(database, "query").mockImplementation(((sql: string) => {
+    const statement = query(sql);
+    return new Proxy(statement, {
+      get(target, name) {
+        const member = Reflect.get(target, name, target);
+        if (typeof member !== "function") return member;
+        return (...params: unknown[]) => {
+          const result = member.apply(target, params);
+          if (Array.isArray(result)) rows += result.length;
+          return result;
+        };
+      },
+    });
+  }) as typeof database.query);
+  return { count: () => rows, restore: () => spy.mockRestore() };
+}
+
+/** Records that the Brain asked for a secret in the thread of now. */
+function askForSecret(sessionId: string, isCut = false) {
+  const call = { type: "toolCall", id: "one", name: OP_RESOLVE_SECRET_TOOL_NAME, arguments: {} };
+  const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
+  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${threadGeneration}`, {
+    kind: "message",
+    payload: JSON.stringify(
+      isCut
+        ? { removed: { calls: [{ id: call.id, name: call.name }] } }
+        : { message: { role: "assistant", content: [call], timestamp: 1 } },
+    ),
+  });
+}
 
 /** Two requests, of which one opened the secret, a turn nobody labelled, and a call. */
 function openSecret() {
@@ -539,6 +715,116 @@ describe("after a secret was opened in a leg", () => {
     expect(conversation.updates(PHONE_READER, through)).toEqual({ state: "reload" });
     expect(shownTo(conversation, PHONE_READER).tasks).toEqual(new Set());
     expect(shownTo(conversation, DESKTOP).tasks).toEqual(new Set([free, secret]));
+  });
+
+  test.each([false, true])(
+    "a Reset shows nothing of it to the others (request cut from the thread: %p)",
+    (isCut) => {
+      startLegs(ledger);
+      const harmless = exchange(ledger, "desk-one", "The weather?", "Sunny.");
+      reset(ledger, "desk-one");
+      const secret = exchange(ledger, "desk-one", "The door code?", "It is 1234.");
+      askForSecret("desk-one", isCut);
+      ledger.conversation.withhold("desk-one");
+      const conversation = conversationReader(ledger);
+      const { through } = conversation.page(PHONE_READER);
+      const tasks = (reader: Reader) => [
+        ...new Set(conversation.page(reader).events.flatMap(({ taskId }) => taskId ?? [])),
+      ];
+      expect(tasks(PHONE_READER)).toEqual([harmless]);
+
+      reset(ledger, "desk-one");
+      expect(tasks(PHONE_READER)).toEqual([harmless]);
+      expect(conversation.updates(PHONE_READER, through)).toMatchObject({ events: [] });
+      // What comes after it is whole, also what was seen on a camera.
+      const camera = exchange(ledger, "desk-one", "What is this?", "A lamp.");
+      recordSources(ledger.database, "desk-one", camera, "kept-out");
+      expect(tasks(PHONE_READER)).toEqual([harmless, camera]);
+      expect(tasks(PHONE_READER)).toEqual([harmless, camera]);
+      expect(tasks(DESKTOP)).toEqual([harmless, secret, camera]);
+    },
+  );
+
+  test("a call that goes on after a Reset still knows it, and a later one does not", () => {
+    startLegs(ledger);
+    const say = (call: string, role: "user" | "assistant", minute: number) => {
+      const eventId = `voice:${call}:${role}:${minute}`;
+      append(ledger, "desk-one", {
+        eventId,
+        source: "openai",
+        type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+        payload: { turnId: eventId, text: "Something" },
+        createdAt: at(minute),
+      } as Parameters<typeof append>[2]);
+      recordSources(ledger.database, "desk-one", eventId, []);
+      return eventId;
+    };
+    connectCall(ledger, "desk-one", "call", at(1));
+    askForSecret("desk-one");
+    limitCall(ledger.database, "desk-one", "call", "context");
+    ledger.conversation.withhold("desk-one");
+    reset(ledger, "desk-one");
+    say("call", "assistant", 2);
+    const question = say("call", "user", 3);
+    connectCall(ledger, "desk-one", "next", at(4));
+    const answer = say("next", "assistant", 5);
+    expect(ids(conversationReader(ledger).page(PHONE_READER).events)).toEqual([question, answer]);
+    expect(ids(conversationReader(ledger).page(DESKTOP).events)).toHaveLength(3);
+  });
+
+  test("a loaded call does not come again once what was said on it is kept back", () => {
+    startLegs(ledger);
+    connectCall(ledger, "desk-one", "call", at(1));
+    const words = "voice:call:assistant:9";
+    append(ledger, "desk-one", {
+      eventId: words,
+      type: "AssistantTurnFinal",
+      payload: { turnId: words, text: "It is 1234" },
+      createdAt: at(9),
+    });
+    exchange(ledger, "phone-one", "Meanwhile", "Yes", { at: at(5) });
+    const conversation = conversationReader(ledger);
+    const { calls, before } = conversation.page(PHONE_READER, { limit: 1 });
+    expect(calls).toHaveLength(1);
+    ledger.conversation.withhold("desk-one");
+    expect(() => conversation.page(PHONE_READER, { before: before! })).toThrow(StalePositionError);
+    // The device that holds the leg reads on.
+    const own = conversation.page(DESKTOP, { limit: 1 });
+    recordSources(ledger.database, "desk-one", words, []);
+    expect(conversation.page(DESKTOP, { before: own.before! }).events).toHaveLength(3);
+  });
+
+  test("a call keeps its brief until something of that call is kept back", () => {
+    startLegs(ledger);
+    const records = new CallRecords(ledger.database);
+    connectCall(ledger, "desk-one", "call", at(1));
+    const words = "voice:call:assistant:1";
+    append(ledger, "desk-one", {
+      eventId: words,
+      type: "AssistantTurnFinal",
+      payload: { turnId: words, text: "Hello" },
+      createdAt: at(1),
+    });
+    recordSources(ledger.database, "desk-one", words, []);
+    records.end("desk-one", "call", at(2), false);
+    records.saveBrief("desk-one", "call", "You said hello.");
+    exchange(ledger, "desk-one", "The door code?", "It is 1234.", { at: at(3) });
+    ledger.conversation.withhold("desk-one");
+    const conversation = conversationReader(ledger);
+    const { calls, through } = conversation.page(PHONE_READER);
+    expect(calls).toMatchObject([{ call: { brief: { state: "ready" } } }]);
+
+    delegate(ledger, "desk-one", "call", "asked");
+    append(ledger, "desk-one", {
+      type: "TaskAccepted",
+      taskId: "asked",
+      payload: { title: "The code again" },
+      createdAt: at(4),
+    });
+    expect(conversation.updates(PHONE_READER, through)).toMatchObject({
+      events: [],
+      calls: [{ call: { callId: "call", brief: { state: "none" } } }],
+    });
   });
 
   test("nothing counts as read that another device was not shown", () => {
@@ -621,6 +907,32 @@ test("a file opens where the shared history shows it", () => {
   expect(opens("desk-one", "private")).toBe(false);
   beginDeletion(ledger, "desk-two", "desk-one");
   expect(opens("desk-one", "chart")).toBe(false);
+});
+
+test("nothing is kept of a leg that was deleted", () => {
+  startLegs(ledger);
+  exchange(ledger, "desk-two", "The door code?", "It is 1234.");
+  ledger.conversation.withhold("desk-two");
+  const conversation = conversationReader(ledger);
+  conversation.prepare();
+  beginDeletion(ledger, "desk-one", "desk-two")();
+  let dropped = 0;
+  const remove = Map.prototype.delete;
+  const spy = spyOn(Map.prototype, "delete").mockImplementation(function (
+    this: Map<any, any>,
+    key,
+  ) {
+    const isThere = remove.call(this, key);
+    if (key === "desk-two" && isThere) dropped++;
+    return isThere;
+  });
+  try {
+    conversation.page(DESKTOP);
+  } finally {
+    spy.mockRestore();
+  }
+  // Its times, what was kept back in it, and how far its threads were read.
+  expect(dropped).toBe(3);
 });
 
 test("reading changes nothing in the ledger", () => {

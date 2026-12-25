@@ -12,23 +12,27 @@ export type Snapshot = {
   at: number;
   /** The last event of each leg, by the row of the leg. */
   last: ReadonlyMap<number, number>;
-  /**
-   * A digest of what the reader was not shown, and of the calls that were over. While it stays the
-   * same, nothing that was shown is gone and nothing older has come up.
-   */
-  settled: string;
+  /** The row of the last connection of a call. Rows grow, whatever the clock does. */
+  calls: number;
   open: readonly UnsettledCall[];
 };
+
+/**
+ * A snapshot on its way through a client. The check is a digest of all the position says and of the
+ * history that it stands for, so it fails once either is another one.
+ */
+export type Checked = { snapshot: Snapshot; check: string };
 
 export const callKey = (sessionId: string, callId: string) => JSON.stringify([sessionId, callId]);
 
 /** The place of a request, message or call among all: when it last moved. The rest breaks ties. */
 export type Position = { at: number; sessionId: string; sequence: number; key: string };
 
+const VERSION = "2";
 const openSchema = z.array(z.tuple([z.string().min(1), z.string().min(1)]));
 
 /** Hundreds of legs have to fit in a query, so each takes a byte or two. */
-export function encodeSnapshot({ at, last, settled, open }: Snapshot): string {
+export function encodeSnapshot({ at, last, calls, open }: Snapshot, check: string): string {
   const bytes: number[] = [];
   const write = (value: number) => {
     for (; value > 127; value = Math.floor(value / 128)) bytes.push((value % 128) | 128);
@@ -43,19 +47,28 @@ export function encodeSnapshot({ at, last, settled, open }: Snapshot): string {
     previous = row;
   }
   return [
-    "1",
+    VERSION,
     at.toString(36),
-    settled,
+    calls.toString(36),
+    check,
     Buffer.from(bytes).toString("base64url"),
     open.length ? Buffer.from(JSON.stringify(open)).toString("base64url") : "",
   ].join(".");
 }
 
 /** Undefined for anything that this version did not write. */
-export function decodeSnapshot(value: string): Snapshot | undefined {
-  const [version, at, settled, legs, open, ...rest] = value.split(".");
-  if (version !== "1" || !at || !settled || legs === undefined || open === undefined || rest.length)
+export function decodeSnapshot(value: string): Checked | undefined {
+  const [version, at, connection, check, legs, open, ...rest] = value.split(".");
+  if (
+    version !== VERSION ||
+    !at ||
+    !connection ||
+    !check ||
+    legs === undefined ||
+    open === undefined
+  )
     return;
+  if (rest.length) return;
   const bytes = Buffer.from(legs, "base64url");
   let offset = 0;
   const read = () => {
@@ -77,11 +90,12 @@ export function decodeSnapshot(value: string): Snapshot | undefined {
 
   try {
     const time = Number.parseInt(at, 36);
-    const calls = openSchema.parse(
+    const calls = Number.parseInt(connection, 36);
+    const unsettled = openSchema.parse(
       open ? JSON.parse(Buffer.from(open, "base64url").toString()) : [],
     );
-    if ([...last].flat().every(Number.isSafeInteger) && new Date(time).toISOString())
-      return { at: time, last, settled, open: calls };
+    if ([calls, ...[...last].flat()].every(Number.isSafeInteger) && new Date(time).toISOString())
+      return { snapshot: { at: time, last, calls, open: unsettled }, check };
   } catch {
     // Not one of ours.
   }
@@ -91,22 +105,24 @@ const positionSchema = z.tuple([z.int(), z.string(), z.int().nonnegative(), z.st
 const BEFORE = "~";
 
 /** Where a page ended, in the conversation as the newest page left it. */
-export const encodeBefore = (snapshot: Snapshot, { at, sessionId, sequence, key }: Position) =>
-  encodeSnapshot(snapshot) +
+export const encodeBefore = (
+  snapshot: Snapshot,
+  { at, sessionId, sequence, key }: Position,
+  check: string,
+) =>
+  encodeSnapshot(snapshot, check) +
   BEFORE +
   Buffer.from(JSON.stringify([at, sessionId, sequence, key])).toString("base64url");
 
-export function decodeBefore(
-  value: string,
-): { snapshot: Snapshot; position: Position } | undefined {
+export function decodeBefore(value: string): (Checked & { position: Position }) | undefined {
   const [first = "", last = "", ...rest] = value.split(BEFORE);
-  const snapshot = decodeSnapshot(first);
-  if (!snapshot || rest.length) return;
+  const checked = decodeSnapshot(first);
+  if (!checked || rest.length) return;
   try {
     const [at, sessionId, sequence, key] = positionSchema.parse(
       JSON.parse(Buffer.from(last, "base64url").toString()),
     );
-    return { snapshot, position: { at, sessionId, sequence, key } };
+    return { ...checked, position: { at, sessionId, sequence, key } };
   } catch {
     // Not one of ours.
   }

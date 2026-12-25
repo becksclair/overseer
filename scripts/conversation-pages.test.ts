@@ -103,9 +103,14 @@ test.each([
       expect(fromPages).toEqual(fromReplay);
 
       const calls = pages.flatMap((page) => page.calls);
-      const allCalls = sessions.flatMap((sessionId) =>
-        conversation.calls({}, sessionId).map((call) => ({ sessionId, call })),
-      );
+      const allCalls = (
+        ledger.database
+          .query("SELECT DISTINCT voice_session_id, logical_call_id FROM voice_call_usage")
+          .values() as [string, string][]
+      ).map(([sessionId, callId]) => ({
+        sessionId,
+        call: conversation.call({}, sessionId, callId)!,
+      }));
       expect(allCalls.length).toBeGreaterThan(3);
       expect(chat(fromPages, calls)).toEqual(chat(fromReplay, allCalls));
     } finally {

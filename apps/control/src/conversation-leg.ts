@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { resolvePersonaVoice, type PersonaSnapshot } from "@overseer/personas";
@@ -10,17 +11,18 @@ type Candidate = {
   withheld: number;
   personaId: string;
   personaHash: string;
-  hasOpenWork: number;
+  /** 2 while something runs in the leg, 1 while something only waits its turn there. */
+  work: 0 | 1 | 2;
 };
 
 /**
- * What runs or waits in a leg and would be left behind. Two things do not count, since nothing ever
+ * What runs in a leg and would be left behind. Two things do not count, since nothing ever
  * ends them: a callback whose delivery stays uncertain, and a coding thread that has its
  * instructions, because the ledger does not say whether it still works on them.
  */
-const HAS_OPEN_WORK = (leg: string) => `(
+const HAS_ACTIVE_WORK = (leg: string) => `(
   EXISTS (SELECT 1 FROM task_dispatches WHERE session_id = ${leg}.session_id
-    AND state IN ('queued', 'pending', 'dispatching', 'active', 'indeterminate'))
+    AND state IN ('pending', 'dispatching', 'active', 'indeterminate'))
   OR EXISTS (SELECT 1 FROM operator_actions WHERE session_id = ${leg}.session_id
     AND state IN ('pending', 'dispatching', 'indeterminate'))
   OR EXISTS (SELECT 1 FROM delegation_steers WHERE session_id = ${leg}.session_id
@@ -33,6 +35,31 @@ const HAS_OPEN_WORK = (leg: string) => `(
     AND (state IN ('launching', 'cancelling') OR (send_id IS NOT NULL AND delivery_unknown = 0)))
   OR EXISTS (SELECT 1 FROM brain_subagents WHERE voice_session_id = ${leg}.session_id
     AND status = 'running'))`;
+const HAS_QUEUED_WORK = (leg: string) => `EXISTS (
+  SELECT 1 FROM task_dispatches WHERE session_id = ${leg}.session_id AND state = 'queued')`;
+
+/** When a leg last connected, by a clock that `connectionTime` never lets go back. */
+const CONNECTED_AT = (session: string) => `COALESCE((
+  SELECT created_at FROM session_events ready
+  WHERE ready.session_id = ${session}.session_id AND ready.event_type = 'SessionReady'
+  ORDER BY ready.sequence DESC LIMIT 1
+), ${session}.created_at)`;
+
+/**
+ * The time to record for a connection. It is later than that of each other leg of the device, also
+ * once the clock was set back, so that these times tell which leg connected last.
+ */
+export function connectionTime(database: Database, sessionId: string, now = Date.now()): string {
+  const { last } = database
+    .query<{ last: string | null }, [string]>(`
+      SELECT max(${CONNECTED_AT("s")}) AS last FROM sessions own
+      JOIN sessions s ON s.android_device_id IS own.android_device_id
+      JOIN conversation_legs leg ON leg.session_id = s.session_id
+      WHERE own.session_id = ?
+    `)
+    .get(sessionId)!;
+  return new Date(Math.max(now, last ? Date.parse(last) + 1 : 0)).toISOString();
+}
 
 export type BrainSelection = (settings: VoiceSettings) => OperatorModelSelection;
 
@@ -67,7 +94,14 @@ const frozen = (
 export function chooseLeg(
   ledger: Ledger,
   deviceId: string | undefined,
-  brainSelection: BrainSelection,
+  {
+    brainSelection,
+    hasLiveCall,
+  }: {
+    brainSelection: BrainSelection;
+    /** Also while the call is still being connected, or its media may recover. */
+    hasLiveCall: (sessionId: string) => boolean;
+  },
 ): Omit<ConversationLeg, "afterSequence"> {
   const { database } = ledger;
   const { settings } = ledger.defaultSettings();
@@ -75,7 +109,9 @@ export function chooseLeg(
   const legs = database
     .query<Candidate, [string, string | null, string]>(`
       SELECT leg.session_id AS sessionId, leg.withheld, p.persona_id AS personaId,
-        p.package_hash AS personaHash, ${HAS_OPEN_WORK("leg")} AS hasOpenWork
+        p.package_hash AS personaHash,
+        CASE WHEN ${HAS_ACTIVE_WORK("leg")} THEN 2 WHEN ${HAS_QUEUED_WORK("leg")} THEN 1 ELSE 0 END
+          AS work
       FROM conversation_legs leg
       JOIN sessions s ON s.session_id = leg.session_id
       JOIN session_persona_snapshots p ON p.session_id = leg.session_id
@@ -83,17 +119,16 @@ export function chooseLeg(
       WHERE leg.conversation_id = ? AND s.android_device_id IS ? AND s.provider = ?
         AND ${isShownLeg("leg")}
         AND leg.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-      ORDER BY COALESCE((
-        SELECT created_at FROM session_events ready
-        WHERE ready.session_id = leg.session_id AND ready.event_type = 'SessionReady'
-        ORDER BY ready.sequence DESC LIMIT 1
-      ), s.created_at) DESC, leg.rowid DESC
+      ORDER BY ${CONNECTED_AT("s")} DESC, leg.rowid DESC
     `)
     .all(ledger.conversation.id ?? "", deviceId ?? null, provider);
   const resume = ({ sessionId }: Candidate) => ({ sessionId, provider, mode: "resume" as const });
 
   // Another leg must not take the owner away from a call or a request that still runs.
-  const busy = legs.find((leg) => leg.hasOpenWork || ledger.liveCallId(leg.sessionId));
+  const busy =
+    legs.find(({ sessionId }) => hasLiveCall(sessionId)) ??
+    legs.find(({ work }) => work === 2) ??
+    legs.find(({ work }) => work === 1);
   if (busy) return resume(busy);
 
   const persona = ledger.personaPackage(settings.persona_id);

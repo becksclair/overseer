@@ -51,11 +51,17 @@ type Call = {
   turns: number;
   answers: Answer[];
 };
+/**
+ * The answer of each delegated task that was handed over, or null if the chat keeps it, by session.
+ * The calls are listed often, and once a result was handed over nothing about it changes.
+ */
+const handedOver = new WeakMap<Database, Map<string, Map<string, Answer | null>>>();
 /** What the ledger does not hold about the calls of a session. */
 type Now = { liveCallId?: string; writing: (callId: string) => boolean; canWrite: boolean };
 
 /** Forgets the calls of a deleted session. Safe before the table exists. */
 export function purgeCallRecords(database: Database, sessionId: string): void {
+  handedOver.get(database)?.delete(sessionId);
   const exists = database
     .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'call_records'")
     .get();
@@ -142,11 +148,6 @@ function partsOf(messages: readonly AnswerRow[], result: string): AnswerRow[] {
  */
 export class CallRecords {
   readonly #database: Database;
-  /**
-   * The answer of each delegated task that was handed over, or null if the chat keeps it. The calls
-   * are listed often, and once a result was handed over nothing about it changes.
-   */
-  readonly #handedOver = new Map<string, Answer | null>();
 
   constructor(database: Database) {
     this.#database = database;
@@ -232,7 +233,10 @@ export class CallRecords {
    * whose delivery is uncertain has another state.
    */
   #answers(sessionId: string, legs?: string): (Answer & { leg: string })[] {
-    return this.#database
+    const sessions = handedOver.get(this.#database) ?? new Map<string, never>();
+    handedOver.set(this.#database, sessions);
+    const known: Map<string, Answer | null> = sessions.get(sessionId) ?? new Map();
+    const rows = this.#database
       .query<HandoverRow, string[]>(`
         SELECT d.delegation_id AS id, d.provider_session_id AS leg, d.task_id AS task,
                d.terminal_event_sequence AS end, dispatch.instruction
@@ -240,15 +244,16 @@ export class CallRecords {
         WHERE d.session_id = ? AND d.callback_state = 'sent' ${among("d.provider_session_id", legs)}
         ORDER BY d.terminal_event_sequence
       `)
-      .all(sessionId, ...(legs ? [legs] : []))
-      .flatMap((row) => {
-        let answer = this.#handedOver.get(row.id);
-        if (answer === undefined) {
-          answer = this.#answer(sessionId, row);
-          this.#handedOver.set(row.id, answer);
-        }
-        return answer ? [{ ...answer, leg: row.leg }] : [];
-      });
+      .all(sessionId, ...(legs ? [legs] : []));
+    if (rows.length) sessions.set(sessionId, known);
+    return rows.flatMap((row) => {
+      let answer = known.get(row.id);
+      if (answer === undefined) {
+        answer = this.#answer(sessionId, row);
+        known.set(row.id, answer);
+      }
+      return answer ? [{ ...answer, leg: row.leg }] : [];
+    });
   }
 
   /** An answer with anything to see in it is none of the card, whichever of its messages has it. */

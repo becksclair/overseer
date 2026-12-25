@@ -2561,13 +2561,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
         try {
           const sessionId = decodeURIComponent(assetMatch[1]!);
           const assetId = assetMatch[2]!;
-          // What the shared history shows, each of the owner's devices can open.
-          if (
-            authenticated.kind === "device" &&
-            !options.conversation?.showsAsset(readerOf(authenticated), sessionId, assetId)
-          )
-            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
-          return await attachments.assetResponse(sessionId, assetId, request.headers.get("range"));
+          const reader = readerOf(authenticated);
+          // A device opens the files of its own sessions, and what the shared history shows it.
+          const assertMayOpen = () => {
+            if (options.conversation?.isOwnersDevice(reader) === false)
+              throw new Error("This device is not enrolled any more");
+            if (!options.conversation?.showsAsset(reader, sessionId, assetId))
+              ledger.assertSessionAuthorized(sessionId, reader.deviceId);
+          };
+          assertMayOpen();
+          const response = await attachments.assetResponse(
+            sessionId,
+            assetId,
+            request.headers.get("range"),
+          );
+          // That can change while the file is looked for.
+          assertMayOpen();
+          return response;
         } catch (error) {
           if (busy(error)) return ledgerBusy();
           return errorResponse("not_found", "Asset not found", 404);
@@ -5461,6 +5471,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.sessionId = init.sessionId;
             data.epoch = epoch;
             if (data.principal.kind === "admin") {
+              // The sessions that were deleted since.
+              for (const held of holders.keys())
+                if (!ledger.currentSessionConnection(held)) holders.delete(held);
               // An app that did not name itself could not be told from another one later.
               if (data.isNamed) holders.set(init.sessionId, data.clientId);
               else holders.delete(init.sessionId);
@@ -6314,12 +6327,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reader = conversationReader(data);
             if (
               sessionId !== data.sessionId &&
-              !(
-                reader &&
-                options.conversation
-                  ?.calls(reader, sessionId)
-                  .some((call) => call.callId === callId)
-              )
+              !(reader && options.conversation?.call(reader, sessionId, callId))
             )
               throw new Error("The call belongs to another session");
             if (!data.sessionId || !data.epoch) throw new Error("Control session is incomplete");
@@ -6330,12 +6338,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "conversation.seen") {
             const { sessionId, throughSequence } = conversationSeenSchema.parse(value);
             const reader = conversationReader(data);
-            const through =
-              sessionId === data.sessionId || !reader
-                ? undefined
-                : options.conversation?.readThrough(reader, sessionId, throughSequence);
-            if (through === undefined) throw new Error("This leg is not part of the conversation");
-            options.onSeen?.(sessionId, through);
+            if (sessionId === data.sessionId || !reader)
+              throw new Error("Only what another leg shows is marked as seen like this");
+            // The leg can have been deleted while the owner read it. Then nothing is left to mark.
+            const through = options.conversation?.readThrough(reader, sessionId, throughSequence);
+            if (through !== undefined) options.onSeen?.(sessionId, through);
             return;
           }
           if (isBtwWsMessage(value)) {
@@ -8164,7 +8171,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }
       }
-      conversationFeed?.call(sessionId, call);
+      conversationFeed?.call(sessionId, call.callId);
     },
     broadcastCallCostUpdated(voiceSessionId: string, logicalCallId?: string): void {
       const rollup = callUsage(voiceSessionId, logicalCallId);
@@ -8197,6 +8204,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!card || card.state !== "pending") return;
       return { ...card, away: ownerAway(sessionId, dispatchId) };
     },
+    ownerCardNews: (sessionId: string, threadGeneration: number) =>
+      pluginApprovals.news(sessionId, threadGeneration),
+    ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
+      pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
+    cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);

@@ -16,17 +16,15 @@ export function conversationReader(
   }: { live?: readonly UnsettledCall[]; onError?: (error: unknown) => void } = {},
 ) {
   const records = new CallRecords(ledger.database);
+  const stateOf = (sessionId: string) => {
+    const liveCallId = live.find(([session]) => session === sessionId)?.[1];
+    return { ...(liveCallId && { liveCallId }), writing: () => false, canWrite: true };
+  };
   return new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
-    calls: (sessionId) => {
-      const liveCallId = live.find(([session]) => session === sessionId)?.[1];
-      return records.list(sessionId, {
-        ...(liveCallId && { liveCallId }),
-        writing: () => false,
-        canWrite: true,
-      });
-    },
+    calls: (sessionId) => records.list(sessionId, stateOf(sessionId)),
+    call: (sessionId, callId) => records.get(sessionId, callId, stateOf(sessionId)),
     unsettledCalls: () => live,
     chooseLeg: () => ({ sessionId: "next", provider: "openai", mode: "start" }),
     onError,

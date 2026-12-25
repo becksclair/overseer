@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { voiceTurnLeg } from "@overseer/protocol";
+import { sourcesChanged } from "./source-changes.ts";
 
 const LIMITS = "hindsight_call_limits";
 
@@ -61,6 +62,7 @@ export function limitCall(
       SELECT session_id, ?, ?, last_event_sequence FROM sessions WHERE session_id = ?
     `)
     .run(providerSessionId, cause === "context" ? cause : cause.turnId, sessionId);
+  sourcesChanged(database, sessionId);
 }
 
 /** A Reset: a call that goes on still knows what was cleared, so memory keeps nothing more of it. */
@@ -74,6 +76,7 @@ export function limitCallsAtReset(database: Database, sessionId: string): void {
       WHERE s.session_id = ?
     `)
     .run(sessionId);
+  sourcesChanged(database, sessionId);
 }
 
 /** The same for one connection, whose call was told what another session has now cleared. */
@@ -89,6 +92,7 @@ export function limitCallAtReset(
       SELECT session_id, ?, 'reset', last_event_sequence FROM sessions WHERE session_id = ?
     `)
     .run(providerSessionId, sessionId);
+  sourcesChanged(database, sessionId);
 }
 
 /** The turn was not about the screen. Returns the event after which it had limited the call. */
@@ -99,13 +103,29 @@ export function liftLimit(
   turnId: string,
 ): number | undefined {
   if (!hasLimits(database)) return;
-  return database
+  const lifted = database
     .query<{ after: number }, [string, string, string]>(`
       DELETE FROM ${LIMITS} WHERE session_id = ? AND provider_session_id = ? AND cause = ?
       RETURNING after_sequence AS after
     `)
-    .get(sessionId, providerSessionId, turnId)?.after;
+    .get(sessionId, providerSessionId, turnId);
+  if (lifted) sourcesChanged(database, sessionId);
+  return lifted?.after;
 }
+
+/** The connections of the calls that had a Reset, each with the last event before its first one. */
+export const resetConnections = (
+  database: Database,
+  sessionId: string,
+): { connection: string; after: number }[] =>
+  hasLimits(database)
+    ? database
+        .query<{ connection: string; after: number }, [string]>(`
+          SELECT provider_session_id AS connection, after_sequence AS after
+          FROM ${LIMITS} WHERE session_id = ? AND cause = 'reset'
+        `)
+        .all(sessionId)
+    : [];
 
 /** The last events of a call up to which memory may keep what each speaker said. */
 export type CallLimit = { user: number; assistant: number };
