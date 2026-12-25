@@ -317,9 +317,9 @@ async function startGate(extra: (ledger: Ledger) => ControlServiceOptions = () =
   const gated: Record<string, Record<string, unknown>> = {
     remove_watch_rule: { ruleId: rule.id },
     draft_message: draft,
-    pause_reminder: { reminderId: reminder.id },
+    change_reminder: { reminderId: reminder.id, revision: reminder.revision, paused: true },
+    delete_reminder: { reminderId: reminder.id, revision: reminder.revision },
     create_reminder: { title: "Added", dueAt: "2099-01-01T09:00:00Z", timezone: "UTC" },
-    move_reminder: { reminderId: reminder.id, dueAt: "2099-01-01T09:00:00Z" },
     delegate_coding: { task: "Fixture job" },
   };
   return { ledger, service, rule, reminder, sent, hostCalls, connect, tools, effects, gated };
@@ -449,13 +449,7 @@ test("P03 a read-only wake is offered no effect, and calling one directly change
 
 test("P04 phone, T3 and cardless owners get only what their client can authorize", async () => {
   const gate = await startGate();
-  const desktopOnly = [
-    "pause_reminder",
-    "create_reminder",
-    "move_reminder",
-    "delegate_coding",
-    "list_routines",
-  ];
+  const desktopOnly = ["create_reminder", "delegate_coding", "list_routines"];
   async function refused(scope: DaemonToolScope, names: string[]) {
     const tools = gate.tools(scope);
     const before = gate.effects();
@@ -474,9 +468,7 @@ test("P04 phone, T3 and cardless owners get only what their client can authorize
   await refused(await cardless.begin("cardless"), [
     "remove_watch_rule",
     "draft_message",
-    "pause_reminder",
     "create_reminder",
-    "move_reminder",
   ]);
 
   gate.ledger.operatorDriver = "t3";
@@ -849,8 +841,8 @@ test("P17 no tool can create, edit or resume a routine, even by passing its ID a
 
   const state = gate.effects();
   for (const [name, args] of [
-    ["pause_reminder", { reminderId: routineId }],
-    ["move_reminder", { reminderId: routineId, dueAt: "2099-01-01T09:00:00Z" }],
+    ["change_reminder", { reminderId: routineId, revision: 1, cron: "* * * * *" }],
+    ["delete_reminder", { reminderId: routineId, revision: 1 }],
     ["create_routine", { title: "Added" }],
     ["create_reminder", { ...gate.gated.create_reminder, cron: "* * * * *" }],
     ["create_reminder", { ...gate.gated.create_reminder, action: { executor: "fixture" } }],

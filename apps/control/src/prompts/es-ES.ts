@@ -1,4 +1,4 @@
-import { quotedNames, withQuotedTitle, type ControlPrompts } from "./en.ts";
+import { quotedNames, type ControlPrompts } from "./en.ts";
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -116,28 +116,6 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
     }
   },
-  reminderCardBrief: ({ action, title, timezone, toDueAt, state }) =>
-    withQuotedTitle(title, (quoted) => {
-      const change =
-        action === "move"
-          ? `mover el recordatorio titulado ${quoted} al ${new Intl.DateTimeFormat("es-ES", { timeZone: timezone, dateStyle: "full", timeStyle: "short" }).format(toDueAt)} (${timezone})`
-          : `pausar el recordatorio titulado ${quoted}`;
-      // What came of it goes first, so that a shortened restatement still says it.
-      switch (state) {
-        case "waiting":
-          return `A la espera de su respuesta, todavía no ha cambiado nada: una tarjeta en la app de Overseer pide ${change}. Está en la conversación, y mientras esa está cerrada la app muestra "Your answer is needed". Solo se aprueba con sus botones, no diciendo que sí de viva voz.`;
-        case "done":
-          return `Ha aprobado y ya está hecho: la tarjeta para ${change}.`;
-        case "declined":
-          return `Ha rechazado, así que no ha cambiado nada: la tarjeta para ${change}.`;
-        case "unanswered":
-          return `Cerrada sin respuesta, así que no ha cambiado nada: la tarjeta para ${change}.`;
-        case "failed":
-          return `Respondida, y el cambio no se ha hecho: la tarjeta para ${change}.`;
-        case "unknown":
-          return `Respondida, pero no se sabe si el cambio se ha hecho: la tarjeta para ${change}.`;
-      }
-    }),
   blockedSendNote: (senders, screen) => {
     const fact = {
       no_screen:

@@ -6413,19 +6413,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           sources: [],
         });
       },
-      onReminderCard: ({ sessionId, taskId: askedIn, approvalId, ...card }) => {
-        const connection = openAiConnections.get(sessionId);
-        if (connection?.state !== "ready" || sessionTrustTier(sessionId) !== "owner") return;
-        options.openAiRealtime?.noteWatch?.({
-          voiceSessionId: sessionId,
-          providerSessionId: connection.providerSessionId,
-          // A card each: one replaced by another still says what became of it.
-          key: `reminder-card:${approvalId}`,
-          brief: controlPrompts(sessionLocale(sessionId)).reminderCardBrief(card),
-          sources: recordedSources(ledger.database, sessionId, askedIn),
-          bare: true,
-        });
-      },
       onApprovalScreen: (sessionId) => {
         jobAlerts.changed(sessionId);
         const connection = openAiConnections.get(sessionId);
