@@ -153,6 +153,13 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
       return result;
     },
     /** Moves the clock to so many minutes after the start. */
+    /** From now on every write to this table fails, until the returned function is called. */
+    refuseWrites(table: "routines" | "objectives") {
+      daemon.ledger.database.run(`
+        CREATE TRIGGER refuse BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT, 'Disk full'); END
+      `);
+      return () => daemon.ledger.database.run("DROP TRIGGER refuse");
+    },
     async at(minutes: number) {
       time.now = START + minutes * MINUTE;
       daemon.clock.changed();
@@ -234,6 +241,16 @@ describe("one run for each cause", () => {
     expect(runs).toHaveLength(2);
   });
 
+  test("a new end date during a run does not ask for another one", async () => {
+    const { create, runs, update, at } = world();
+    const id = await create({});
+    await update(id, { until: iso(600) });
+    await at(5);
+    await runs[0]!.finish(saw("Nothing yet"));
+    await at(10);
+    expect(runs).toHaveLength(1);
+  });
+
   test("several objectives do not wait for each other", async () => {
     const { create, runs } = world();
     await create({});
@@ -254,6 +271,70 @@ describe("one run for each cause", () => {
     await settle();
     expect(runs).toHaveLength(0);
     expect(store.read(id)!.nextWakeAt).toBe(iso(90));
+  });
+
+  test.each([
+    ["again now", undefined],
+    ["the time it runs for", iso(30)],
+    ["another time", iso(25)],
+  ])("a run that chooses %s wakes again, also if the clock was set back", async (_, chosen) => {
+    const { create, runs, read, at } = world();
+    const id = await create({ next: { kind: "wake", at: iso(30) } });
+    await at(30);
+    await at(20);
+    const next = { kind: "wake" as const, at: chosen };
+    const result = runs[0]!.update({ expectedRevision: 1, next }, { sources: [] });
+    expect(result).toMatchObject({ ok: true });
+    await runs[0]!.finish(saw("Nothing yet"));
+    expect(read(id)).toMatchObject({ state: "active", lastCheck: { outcome: "completed" } });
+    await at(31);
+    expect(runs).toHaveLength(2);
+    await runs[1]!.finish(saw("Nothing yet"));
+    await at(60);
+    expect(runs).toHaveLength(2);
+  });
+
+  test("the last look stays the last one if the clock was set back during it", async () => {
+    const { create, runs, read, at } = world();
+    const id = await create({ until: iso(30), next: { kind: "wake", at: iso(30) } });
+    await at(30);
+    await at(20);
+    await runs[0]!.finish(saw("Members only"));
+    expect(read(id)).toMatchObject({ state: "waiting", waitingFor: { kind: "owner" } });
+    await at(60);
+    expect(runs).toHaveLength(1);
+  });
+
+  test("a wake that comes from another objective counts, also at a time that was used", async () => {
+    const { create, runs, read, at, store } = world();
+    const next = { kind: "wake" as const, at: iso(30) };
+    const into = await create({ next });
+    const from = await create({ next });
+    await at(30);
+    const run = (id: string) => runs.find(({ objective }) => objective.id === id)!;
+    await run(into).finish(saw("Nothing yet"));
+    const both = {
+      from: { id: from, expectedRevision: read(from).revision },
+      into: { id: into, expectedRevision: read(into).revision },
+    };
+    expect(store.merge(both, kate)).toMatchObject({ ok: true });
+    await settle();
+    await at(31);
+    expect(runs).toHaveLength(3);
+    expect(read(into)).toMatchObject({ lastCheck: { outcome: "completed" } });
+  });
+
+  test("a wake is written together with its objective, or neither is", async () => {
+    const { create, runs, read, at, update, refuseWrites } = world();
+    const id = await create({ next: { kind: "wake", at: iso(30) } });
+    const writeAgain = refuseWrites("routines");
+    const next = { kind: "wake" as const, at: iso(10) };
+    await expect(update(id, { next })).rejects.toThrow("Disk full");
+    expect(read(id)).toMatchObject({ revision: 1, nextWakeAt: iso(30) });
+    writeAgain();
+    await update(id, { next });
+    await at(10);
+    expect(runs).toHaveLength(1);
   });
 
   test("a wake whose run never took place is recorded and made up for", async () => {

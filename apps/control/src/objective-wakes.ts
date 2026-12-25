@@ -12,7 +12,12 @@ import {
   type ObjectiveToolOffer,
   type ObjectiveTools,
 } from "./objective-authority.ts";
-import { isDue, onObjectiveChanged, type ObjectiveStore } from "./objective-store.ts";
+import {
+  isDue,
+  setObjectiveAlarm,
+  type CheckRecord,
+  type ObjectiveStore,
+} from "./objective-store.ts";
 import {
   OBJECTIVE_EXECUTOR,
   type RoutineClaim,
@@ -66,6 +71,7 @@ type OpenRun = {
   hasEndedIt?: true;
   isInterrupted?: true;
 };
+type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
 /** The objective says why. This record outlives what it was about, so it has no words of it. */
 const FAILED: RoutineOutcome = { status: "failed", error: "The check failed or was cut off" };
@@ -84,7 +90,7 @@ export function purgeObjectiveWake(database: Database, objectiveId: string): voi
 /**
  * Wakes objectives through the durable runs of ADR 0004: one run for each cause, also across
  * restarts, and one at a time for an objective. Each has a one-time routine that follows its next
- * wake. That routine is only a copy, so a start writes it again.
+ * wake in the same transaction. A start writes it again, since nothing did so without a runner.
  */
 export class ObjectiveWakes {
   readonly executor: RoutineExecutor = {
@@ -126,21 +132,31 @@ export class ObjectiveWakes {
   /** Call before the clock starts. */
   start(): void {
     if (!this.#store.isAvailable) return;
-    this.#unsubscribe = onObjectiveChanged(this.#database, (id, isForgotten) => {
-      try {
-        this.#changed(id, isForgotten);
-      } catch (error) {
-        this.#onError?.(error);
-      }
+    this.#unsubscribe = setObjectiveAlarm(this.#database, {
+      isSpent: (id, at) => this.#runFor(id, at) !== null,
+      follow: (objective) => this.#follow(objective),
+      changed: (id, isForgotten) => this.#attempt(() => this.#changed(id, isForgotten)),
     });
-    for (const { id } of this.#store.list({ isOpen: true })) this.#arm(id);
+    for (const { id } of this.#store.list({ isOpen: true })) {
+      const objective = this.#store.readable(id);
+      if (objective && !this.#makeUpFor(objective)) this.#follow(objective);
+    }
   }
 
   /** Call while the ledger is still open. What is cut off here is made up for by the next start. */
   stop(): void {
     this.#isStopped = true;
+    for (const id of this.#open.keys())
+      this.#attempt(() => this.#interrupt(id, "Overseer stopped during this check"));
     this.#unsubscribe?.();
-    for (const id of this.#open.keys()) this.#interrupt(id, "Overseer stopped during this check");
+  }
+
+  #attempt(work: () => void): void {
+    try {
+      work();
+    } catch (error) {
+      this.#onError?.(error);
+    }
   }
 
   #changed(id: string, isForgotten: boolean): void {
@@ -151,7 +167,6 @@ export class ObjectiveWakes {
       else if (!run.hasEndedIt && (objective.isPaused || !isObjectiveOpen(objective)))
         run.abort.abort();
     }
-    this.#arm(id);
     this.#onArmed();
   }
 
@@ -159,31 +174,25 @@ export class ObjectiveWakes {
   #interrupt(id: string, text: string): void {
     const run = this.#open.get(id)!;
     run.isInterrupted = true;
-    this.#recordInterruption(id, run.claim, text);
     run.abort.abort();
+    this.#recordInterruption(id, run.claim, text);
   }
 
-  #recordInterruption(
-    id: string,
-    { runId, claimedAt }: Pick<RoutineClaim, "runId" | "claimedAt">,
-    text: string,
-  ) {
+  #recordInterruption(id: string, { runId, dueAt, claimedAt }: RunTimes, text: string): void {
     this.#store.recordCheck(id, {
       runId,
+      dueAt,
       claimedAt,
       outcome: "failed",
       text,
-      author: { by: "kate", sources: [] },
+      author: { by: "overseer" },
       isInterrupted: true,
     });
   }
 
   /** Lets the one-time routine of an objective follow its next wake. */
-  #arm(id: string): void {
-    const objective = this.#store.readable(id);
-    const wake = objective?.nextWakeAt ? Date.parse(objective.nextWakeAt) : null;
-    if (wake !== null && this.#makeUpFor(id, wake)) return;
-    if (wake === null) {
+  #follow({ id, nextWakeAt, createdAt }: Objective): void {
+    if (!nextWakeAt) {
       this.#database
         .query("UPDATE routines SET next_due_at = NULL WHERE routine_id = ?")
         .run(wakeId(id));
@@ -199,27 +208,32 @@ export class ObjectiveWakes {
       `)
       .run(
         wakeId(id),
-        wake,
-        Date.parse(objective!.createdAt),
+        Date.parse(nextWakeAt),
+        Date.parse(createdAt),
         JSON.stringify({ executor: OBJECTIVE_EXECUTOR, input: { objectiveId: id } }),
       );
   }
 
+  #runFor(id: string, at: string) {
+    return this.#database
+      .query<{ runId: string; claimedAt: number; state: string }, [string, string]>(`
+        SELECT run_id AS runId, claimed_at AS claimedAt, state FROM routine_runs
+        WHERE routine_id = ? AND occurrence_key = ?
+      `)
+      .get(wakeId(id), `once:${Date.parse(at)}`);
+  }
+
   /**
-   * A run for this very wake was settled, and nobody recorded what it did, as when this version of
+   * A run for this very wake was settled, and nobody recorded what it did, as when another version of
    * the daemon could not start it. The wake would never fire again. Returns whether that was so.
    */
-  #makeUpFor(id: string, wake: number): boolean {
-    const spent = this.#database
-      .query<{ runId: string; claimedAt: number }, [string, string]>(`
-        SELECT r.run_id AS runId, r.claimed_at AS claimedAt FROM routine_runs r
-        WHERE r.routine_id = ? AND r.occurrence_key = ? AND r.state = 'completed'
-      `)
-      .get(wakeId(id), `once:${wake}`);
-    if (!spent) return false;
+  #makeUpFor({ id, nextWakeAt: dueAt }: Objective): boolean {
+    const spent = dueAt && this.#runFor(id, dueAt);
+    if (!spent || spent.state !== "completed") return false;
     const claimedAt = new Date(spent.claimedAt).toISOString();
-    this.#recordInterruption(id, { ...spent, claimedAt }, "This check did not take place");
-    // The record announced the change, which arms the new time.
+    const { runId } = spent;
+    // The record decides on a new time, which is followed.
+    this.#recordInterruption(id, { runId, dueAt, claimedAt }, "This check did not take place");
     return true;
   }
 
@@ -229,7 +243,7 @@ export class ObjectiveWakes {
     const id = objectiveIdOf(claim);
     const objective = this.#store.readable(id);
     // The owner paused, moved or ended it after this was claimed. Then nothing is left to do.
-    if (!objective || !isDue(objective, claimedAt)) return { status: "completed" };
+    if (!objective || !isDue(objective, dueAt)) return { status: "completed" };
 
     const run: OpenRun = { claim, abort: new AbortController() };
     this.#open.set(id, run);
@@ -250,6 +264,7 @@ export class ObjectiveWakes {
     const { outcome, sources, read } = result;
     this.#store.recordCheck(id, {
       runId,
+      dueAt,
       claimedAt,
       author: { by: "kate", sources, read },
       ...(outcome === "completed"

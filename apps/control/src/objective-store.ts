@@ -306,7 +306,10 @@ export class ObjectiveStore {
           "The owner asked for both to be checked, each at its own interval",
         );
       const by = { updatedAt: now, updatedBy: author.by };
-      const objective = this.#save({ ...absorb(target, source), ...by });
+      const merged = { ...absorb(target, source), ...by };
+      const objective = this.#save(
+        merged.nextWakeAt === target.nextWakeAt ? merged : this.#wakes(merged, now),
+      );
       this.#save({ ...ended(source, "stopped", author, now), mergedInto: target.id });
       return { objective };
     });
@@ -376,7 +379,10 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
-      this.#save(isDue(checked, check.claimedAt) ? afterCheck(checked, check, now) : checked);
+      if (!isDue(checked, check.dueAt)) return this.#save(checked);
+      // The clock can have been set back since the claim. That does not bring back what was due.
+      const from = now > check.claimedAt ? now : check.claimedAt;
+      return this.#save(this.#wakes(afterCheck(checked, check, from), from));
     });
   }
 
@@ -471,10 +477,22 @@ export class ObjectiveStore {
       updatedAt: now,
       updatedBy: author.by,
     };
-    if (next) return this.#goOn(changed, next, author, now);
-    if (isHeld(changed)) return changed;
+    if (next) return this.#wakes(this.#goOn(changed, next, author, now), now);
+    if (isHeld(changed) || (!every && until === undefined)) return changed;
     if (every) changed.nextWakeAt = nextCheck(interval!, now);
-    return until === undefined ? changed : dueBy(changed, now);
+    const due = dueBy(changed, now);
+    // The wake that it had may be the one that it runs for now, and then it still counts.
+    return due.nextWakeAt === current.nextWakeAt ? due : this.#wakes(due, now);
+  }
+
+  /** For a wake that was just decided on. A time that a run was started for never starts another. */
+  #wakes(objective: Objective, now: string): Objective {
+    const due = dueBy(objective, now);
+    let { nextWakeAt } = due;
+    const alarm = alarms.get(this.#database);
+    while (nextWakeAt && alarm?.isSpent(due.id, nextWakeAt))
+      nextWakeAt = new Date(Date.parse(nextWakeAt) + 1).toISOString();
+    return nextWakeAt === due.nextWakeAt ? due : { ...due, nextWakeAt };
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
@@ -496,23 +514,20 @@ export class ObjectiveStore {
             reason: "needs_owner",
             message: "It waits for an answer, which belongs in the chat",
           });
-        return dueBy({ ...rest, ...interval, state: "waiting", waitingFor }, now);
+        return { ...rest, ...interval, state: "waiting", waitingFor };
       }
-      return dueBy({ ...rest, state: "active", nextWakeAt: next.at ?? now }, now);
+      return { ...rest, state: "active", nextWakeAt: next.at ?? now };
     }
-    return dueBy(
-      {
-        ...rest,
-        state: "waiting",
-        waitingFor: {
-          ...addedTo(waitingFor, learned(next, stamper(author, now, current.evidence))),
-          kind: next.for,
-        },
-        ...interval,
-        ...(next.at && { nextWakeAt: next.at }),
+    return {
+      ...rest,
+      state: "waiting",
+      waitingFor: {
+        ...addedTo(waitingFor, learned(next, stamper(author, now, current.evidence))),
+        kind: next.for,
       },
-      now,
-    );
+      ...interval,
+      ...(next.at && { nextWakeAt: next.at }),
+    };
   }
 
   #createLeg(id: string, now: string): void {
@@ -541,6 +556,8 @@ const DAEMON: ObjectiveAuthor = { by: "overseer" };
 /** What a run hands back, in the words of whoever made it. */
 export type CheckRecord = {
   runId: string;
+  /** The wake that it was for. */
+  dueAt: string;
   claimedAt: string;
   outcome: ObjectiveCheck["outcome"];
   /** What it saw, or why it failed. */
@@ -551,12 +568,9 @@ export type CheckRecord = {
   isInterrupted?: boolean;
 };
 
-/** Whether the wake that a run was claimed for still stands. Any later decision is after the claim. */
-export const isDue = (objective: Objective, claimedAt: string): boolean =>
-  isObjectiveOpen(objective) &&
-  !isHeld(objective) &&
-  objective.nextWakeAt !== undefined &&
-  objective.nextWakeAt <= claimedAt;
+/** Whether the wake that a run was claimed for still stands. Any later decision has another time. */
+export const isDue = (objective: Objective, dueAt: string): boolean =>
+  isObjectiveOpen(objective) && !isHeld(objective) && objective.nextWakeAt === dueAt;
 
 const FIRST_RETRY_MS = 15 * 60_000;
 const LAST_RETRY_MS = 24 * 60 * 60_000;
@@ -570,9 +584,7 @@ function afterCheck(
   const { every, until, failedChecks = 0 } = checked;
   /** The last look has taken place. After its date the work has no point, so no interval goes on. */
   const isOver = outcome === "completed" && !!until && until <= claimedAt;
-  /** One wake is one run, so a new one never has the time of the last. */
-  const inMs = (delay: number) =>
-    new Date(Math.max(Date.parse(now) + delay, Date.parse(claimedAt) + 1)).toISOString();
+  const inMs = (delay: number) => new Date(Date.parse(now) + delay).toISOString();
   const nextWakeAt =
     isInterrupted && failedChecks === 1
       ? inMs(0)
@@ -583,20 +595,17 @@ function afterCheck(
           ? inMs(Math.min(FIRST_RETRY_MS * 2 ** (failedChecks - 1), LAST_RETRY_MS))
           : undefined;
   if (nextWakeAt || (checked.state === "waiting" && !isOver))
-    return dueBy({ ...checked, ...(nextWakeAt && { nextWakeAt }) }, now);
-  return dueBy(
-    {
-      ...checked,
-      state: "waiting",
-      waitingFor: askToGoOn(
-        isOver
-          ? "Its date has passed, and the last check did not end it"
-          : "The last check ended without saying what happens next",
-        now,
-      ),
-    },
-    now,
-  );
+    return { ...checked, ...(nextWakeAt && { nextWakeAt }) };
+  return {
+    ...checked,
+    state: "waiting",
+    waitingFor: askToGoOn(
+      isOver
+        ? "Its date has passed, and the last check did not end it"
+        : "The last check ended without saying what happens next",
+      now,
+    ),
+  };
 }
 
 function intervalOf(every: ObjectiveEvery, firstCheck: string, now: string): ObjectiveInterval {
@@ -624,24 +633,29 @@ function nextCheck(every: ObjectiveInterval, after: string): string | undefined 
   return new Date(from + Math.max(Math.floor((at - from) / step) + 1, 0) * step).toISOString();
 }
 
-const listeners = new WeakMap<Database, Set<ObjectiveListener>>();
-export type ObjectiveListener = (id: string, isForgotten: boolean) => void;
+/** What wakes the objectives. Without one, nothing does. */
+export type ObjectiveAlarm = {
+  /** Whether a run was started for a wake at this time. */
+  isSpent(id: string, at: string): boolean;
+  /** Takes over the next wake. Belongs to the transaction that changes the objective. */
+  follow(objective: Objective): void;
+  /**
+   * Called after the transaction that changed an objective, or that took something out of it. The
+   * transaction can have failed, so this reads what is there now.
+   */
+  changed(id: string, isForgotten: boolean): void;
+};
+const alarms = new WeakMap<Database, ObjectiveAlarm>();
 
-/**
- * Called after the transaction that changed an objective, or that took something out of it. The
- * transaction can have failed, so the listener reads what is there now.
- */
-export function onObjectiveChanged(database: Database, listener: ObjectiveListener): () => void {
-  const all = listeners.get(database) ?? new Set();
-  listeners.set(database, all.add(listener));
-  return () => void all.delete(listener);
+export function setObjectiveAlarm(database: Database, alarm: ObjectiveAlarm): () => void {
+  alarms.set(database, alarm);
+  return () => void alarms.delete(database);
 }
 
 /** A transaction never spans a turn of the event loop, so it is over by then. */
 const announce = (database: Database, id: string, isForgotten = false): void =>
-  queueMicrotask(() => {
-    for (const listener of listeners.get(database) ?? []) listener(id, isForgotten);
-  });
+  queueMicrotask(() => alarms.get(database)?.changed(id, isForgotten));
+
 function ended(
   current: Objective,
   state: "done" | "stopped",
@@ -678,6 +692,7 @@ function saveObjective(database: Database, changed: Objective): Objective {
   for (const { sessionId } of objectiveTurns(objective)) link.run(sessionId, id);
 
   writePointer(database, objective);
+  alarms.get(database)?.follow(objective);
   announce(database, id);
   return objective;
 }
