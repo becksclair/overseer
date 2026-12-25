@@ -1254,6 +1254,10 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
   };
 }
 
+/** Work that ended as cancelled although its owner did not cancel it. */
+const STOPPED_BY_ITSELF =
+  "This stopped before it was finished, for example because Overseer restarted. Nothing is waiting for you. Ask again if you still want it.";
+
 /** What was asked for did not happen, or may not have. */
 const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
   "steer_refused",
@@ -8493,7 +8497,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       case "cancelled":
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
-        append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
+        append(
+          task,
+          {
+            ...base,
+            type: "TaskCancelled",
+            payload: ledger.taskCancelRequested(task.sessionId, task.taskId)
+              ? {}
+              : { reason: STOPPED_BY_ITSELF },
+          },
+          "cancelled",
+        );
         slot.endTask(task);
         deferredCoordinatorCompletion = undefined;
         slot.settled();

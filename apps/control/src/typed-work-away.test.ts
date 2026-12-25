@@ -250,6 +250,23 @@ async function leftWithCard() {
   return { ...away, card };
 }
 
+test("a card that a restart of the daemon ends sends nothing, and they are told why", async () => {
+  const away = await leftWithCard();
+  const asked = away.requests.length;
+  await away.restart();
+  const failed = () => away.alerts().filter(({ job }) => job?.status === "failed");
+  await until(() => failed().length === 1);
+  expect(failed()).toMatchObject([
+    { title: "Send this to Ana", summary: expect.stringContaining("Overseer restarted") },
+  ]);
+  const back = await away.open();
+  await Bun.sleep(200);
+  expect(back.socket.errors).toEqual([]);
+  expect(away.waiting()).toBeUndefined();
+  expect(away.requests).toHaveLength(asked);
+  expect(away.received).toEqual([]);
+}, 20_000);
+
 describe("what still ends typed work or its card while the owner is away", () => {
   test("Cancel, after they return", async () => {
     const away = await leftWithCard();
@@ -257,6 +274,10 @@ describe("what still ends typed work or its card while the owner is away", () =>
     back.cancel("send");
     await until(() => away.state("send") === "cancelled");
     await until(() => away.waiting() === undefined);
+    expect(
+      away.ledger.replay(away.sessionId, 0).events.find(({ type }) => type === "TaskCancelled")
+        ?.payload,
+    ).toEqual({});
     back.approve(away.card);
     await until(() => back.socket.errors.length > 0);
     expect(away.received).toEqual([]);

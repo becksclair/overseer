@@ -234,7 +234,9 @@ export class JobAlerts {
         this.#database.run("DELETE FROM job_alerts WHERE task_id = ?", [taskId]);
         item?.();
       })();
-    if (terminal?.type !== "TaskCompleted" && terminal?.type !== "TaskFailed") return settle();
+    // What the owner cancelled is no news to them. Work that stopped by itself says why.
+    const stopped = terminal?.type === "TaskCancelled" && terminal.payload.reason;
+    if (!terminal || (terminal.type === "TaskCancelled" && !stopped)) return settle();
 
     const workers = this.options.workers(sessionId, taskId);
     // The answer is not complete while they work, and their end brings this back here.
@@ -242,7 +244,9 @@ export class JobAlerts {
     // The answer can only cover what the job had received by then.
     const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
     const answer =
-      terminal.type === "TaskFailed" ? terminal.payload.message : terminal.payload.summary;
+      stopped ||
+      (terminal.type === "TaskFailed" && terminal.payload.message) ||
+      (terminal.type === "TaskCompleted" && terminal.payload.summary);
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
@@ -267,7 +271,7 @@ export class JobAlerts {
     const status =
       verdict?.stands === "needs_decision"
         ? "needs_decision"
-        : terminal.type === "TaskFailed"
+        : stopped || terminal.type === "TaskFailed"
           ? "failed"
           : "finished";
     settle(() =>

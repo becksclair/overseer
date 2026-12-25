@@ -4817,6 +4817,17 @@ export class Ledger {
       .get(sessionId, taskId);
   }
 
+  /** Whether the owner asked to cancel this task. */
+  taskCancelRequested(sessionId: string, taskId: string): boolean {
+    return (
+      this.database
+        .query(
+          "SELECT 1 FROM operator_actions WHERE session_id = ? AND task_id = ? AND kind = 'abort' LIMIT 1",
+        )
+        .get(sessionId, taskId) !== null
+    );
+  }
+
   /** A pending task, or a queued one while no other task holds the slot, becomes dispatching. */
   claimTaskDispatch(commandId: string): TaskDispatch | null {
     const now = new Date().toISOString();
