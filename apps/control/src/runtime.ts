@@ -7086,6 +7086,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               cancel: (request: { sessionId: string; requestId?: string }) => ({
                 cancelled: btwCoordinator.cancel(request.sessionId, request.requestId),
               }),
+              isActive: () => btwCoordinator.isActive(),
             },
           }
         : {}),

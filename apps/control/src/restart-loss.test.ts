@@ -1,0 +1,202 @@
+/**
+ * What the update of the app that hosts the daemon has to wait for. That app rests while the owner
+ * works on another computer, so only the daemon knows. Real sockets against the real daemon.
+ */
+import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { connect, onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { command, task } from "./brain-driver-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { send, startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const HOUR = 60 * 60_000;
+
+async function onTheMac(options: Partial<OperatorRuntimeOptions> = {}) {
+  const work = await startTypedWork(options);
+  const mac = await work.owner("mac");
+  return {
+    work,
+    mac,
+    ask: (id: string) => mac.socket.send(task("mac", mac.socket.epoch, id, "Look at the menu.")),
+    /** Another computer takes the conversation over, and the app on the Mac rests. */
+    async takeOver() {
+      const cards = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+      const init = { type: "resume", owner: "desktop", ...cards };
+      const other = await connect(work.runtime.port!, "mac", init, "other-computer");
+      onCleanup(() => other.close());
+      return other;
+    },
+    async losesWork() {
+      const url = `http://127.0.0.1:${work.runtime.port}/v1/android/devices/activity`;
+      return ((await (await fetch(url)).json()) as { losesWork: boolean }).losesWork;
+    },
+    /** Moves signs of life of the work two hours back. */
+    silence(what: "all" | "start" = "all") {
+      const before = new Date(Date.now() - 2 * HOUR).toISOString();
+      const { database } = work.ledger;
+      database.run("UPDATE task_dispatches SET updated_at = ?", [before]);
+      database.run("UPDATE brain_subagents SET updated_at = ?", [before]);
+      if (what === "start") return;
+      database.run("UPDATE session_events SET created_at = ?", [before]);
+      database.run("UPDATE brain_subagent_entries SET committed_at = ?", [before]);
+    },
+  };
+}
+
+test("a restart would end a request that runs, until it is silent for an hour", async () => {
+  const { work, ask, takeOver, losesWork } = await onTheMac();
+  expect(await losesWork()).toBe(false);
+  const release = work.keepBusy();
+  ask("first");
+  await until(() => work.requests.length > 0);
+  await takeOver();
+  expect(await losesWork()).toBe(true);
+
+  const start = Date.now();
+  setSystemTime(new Date(start + 0.9 * HOUR));
+  expect(await losesWork()).toBe(true);
+  setSystemTime(new Date(start + 1.1 * HOUR));
+  expect(await losesWork()).toBe(false);
+
+  setSystemTime();
+  release();
+  await until(() => work.state("first") === "completed");
+  expect(await losesWork()).toBe(false);
+});
+
+test.each([
+  ["a request", true],
+  ["a helper that outlives its request", false],
+])("a restart would end %s that waits for a card, however long it is silent", async (_, wait) => {
+  const { work, mac, takeOver, losesWork, silence } = await onTheMac();
+  const id = await mac.upload("menu.txt", "Menu");
+  const [name, args] = send("Ana", `overseer-file:${id}`);
+  work.follow([[name, { ...args, wait }]]);
+  const input = task("mac", mac.socket.epoch, "send", "Send the menu to Ana");
+  input.payload.attachmentIds.push(id);
+  mac.socket.send({ ...input, source: "desktop" });
+  const card = (await mac.card())!;
+  if (!wait) await until(() => work.state("send") === "completed");
+  const other = await takeOver();
+  expect(await losesWork()).toBe(true);
+  silence();
+  expect(await losesWork()).toBe(true);
+
+  other.send({
+    ...command("mac", other.epoch, "answer"),
+    type: "ApprovalRespond",
+    taskId: card.taskId,
+    payload: { approvalId: card.approvalId, decision: "deny" },
+  });
+  const helpers = work.ledger.database.query<{ status: string }, []>(
+    "SELECT status FROM brain_subagents",
+  );
+  await until(() => helpers.all().every(({ status }) => status !== "running"));
+  await until(() => work.state("send") === "completed");
+  expect(await losesWork()).toBe(false);
+});
+
+test("a request holds the update by its progress, and not by a question that nobody answers", async () => {
+  const { work, ask, losesWork, silence } = await onTheMac();
+  const release = work.keepBusy();
+  ask("first");
+  await until(() => work.requests.length > 0);
+  work.ledger.appendTaskEvent("first", {
+    type: "TaskQuestion",
+    eventId: "question",
+    source: "operator",
+    ingestionPolicy: "eligible",
+    payload: {
+      questionId: "when",
+      prompt: "Which time?",
+      questions: [{ header: "Time", question: "Which time?", options: [] }],
+    },
+  });
+  silence("start");
+  expect(await losesWork()).toBe(true);
+  silence();
+  expect(await losesWork()).toBe(false);
+  release();
+});
+
+test("a helper holds the update by its progress", async () => {
+  const { work, losesWork, silence } = await onTheMac();
+  const { subagents } = work.ledger;
+  subagents.create({
+    agentId: "helper",
+    voiceSessionId: "mac",
+    threadGeneration: work.ledger.operatorGeneration("mac")!.threadGeneration,
+    agentType: "general",
+    taskName: "Look",
+    plugins: [],
+    model: { instanceId: "fixture", model: "fixture", options: [] },
+  });
+  subagents.updateStatus("helper", "running");
+  silence("start");
+  expect(await losesWork()).toBe(false);
+  subagents.transcripts.commit("subagent:helper", { kind: "admission", payload: "{}" });
+  expect(await losesWork()).toBe(true);
+});
+
+test("a request in the queue goes on after a restart", async () => {
+  const { work, ask, losesWork, silence } = await onTheMac();
+  const release = work.keepBusy();
+  ask("first");
+  await until(() => work.requests.length > 0);
+  ask("second");
+  await until(() => work.state("second") === "queued");
+  silence();
+  const fresh = new Date().toISOString();
+  work.ledger.database.run("UPDATE task_dispatches SET updated_at = ? WHERE state = 'queued'", [
+    fresh,
+  ]);
+  expect(await losesWork()).toBe(false);
+  release();
+});
+
+test("a restart would end a call on another computer, however long it lasts", async () => {
+  const { work, takeOver, losesWork } = await onTheMac({ openAiRealtime: new FakePhoneRealtime() });
+  const other = await takeOver();
+  await openCall(work.runtime, "mac", other.epoch);
+  expect(await losesWork()).toBe(true);
+  setSystemTime(new Date(Date.now() + 2 * HOUR));
+  expect(await losesWork()).toBe(true);
+});
+
+test("a restart would end the answer to a side question", async () => {
+  const answer = Promise.withResolvers<never>();
+  const { takeOver, losesWork } = await onTheMac({
+    btwMode: {
+      model: { instanceId: "fixture", model: "fixture", options: [] },
+      brain: { createEphemeral: () => answer.promise, discard: async () => {} },
+    },
+  });
+  const other = await takeOver();
+  other.send({ type: "btw.ask", sessionId: "mac", requestId: "aside", question: "Is it open?" });
+  await until(losesWork);
+  answer.reject(new Error("The model is away"));
+  await until(async () => !(await losesWork()));
+});
+
+test("a restart would end a routine that runs, until an hour after it began", async () => {
+  const { work, losesWork } = await onTheMac();
+  const { reminders, database } = work.ledger;
+  const now = Date.now();
+  const action = { executor: "learning", input: null };
+  reminders.createRoutine(
+    { title: "Review", cron: "0 8 * * *", timezone: "UTC", action },
+    now - 48 * HOUR,
+  );
+  reminders.fireDue(now, now - 48 * HOUR);
+  expect(await losesWork()).toBe(false);
+  const start = (at: number) =>
+    database.run("UPDATE routine_executions SET state = 'running', started_at = ?", [at]);
+  start(now);
+  expect(await losesWork()).toBe(true);
+  start(now - 1.1 * HOUR);
+  expect(await losesWork()).toBe(false);
+});

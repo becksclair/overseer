@@ -34,8 +34,8 @@ export function formatAppVersionLabel(raw: string | null | undefined): string | 
 /**
  * Validates responses from bundled `overseerd` (`/v1/phone-line/active-call` and
  * `/v1/android/devices/activity`) before restarting the desktop app that owns the daemon.
- * Fails closed on missing/malformed responses so an active phone call or mobile session is
- * never interrupted.
+ * Fails closed on missing/malformed responses so that an active phone call, a mobile session, or
+ * work and cards of any other device are never interrupted.
  */
 export function isDaemonActivityIdle(
   activeCallBody: unknown,
@@ -46,7 +46,12 @@ export function isDaemonActivityIdle(
   if ((activeCallBody as { active?: unknown }).active !== false) return false;
 
   if (!deviceActivityBody || typeof deviceActivityBody !== "object") return false;
-  const activity = deviceActivityBody as { nowMs?: unknown; devices?: unknown };
+  const activity = deviceActivityBody as {
+    nowMs?: unknown;
+    devices?: unknown;
+    losesWork?: unknown;
+  };
+  if (activity.losesWork !== false) return false;
   if (typeof activity.nowMs !== "number" || !Number.isFinite(activity.nowMs)) return false;
   if (!Array.isArray(activity.devices)) return false;
 
@@ -192,7 +197,9 @@ export function createAutoUpdateCoordinator(options: AutoUpdateCoordinatorOption
       }
       if (!isEligibleForAutoInstall()) return;
       if (!daemonIdle) {
-        log("Overseer auto-update deferred: bundled daemon has an active call or device session");
+        log(
+          "Overseer auto-update deferred: bundled daemon has an active call, device session or work",
+        );
         daemonRetryNotBeforeMs = now() + daemonBusyRetryMs;
         reconcile(false);
         return;

@@ -115,6 +115,8 @@ On Xiaomi phones, Overseer downloads and verifies the signed APK, then offers **
 
 Mobile reminder, usage and post-call usage refreshes do not delay automatic updates. These reads are passive even when triggered manually. Control connections, calls, other device requests and their disconnect or activity grace periods still protect active work.
 
+A Mac or Linux app that hosts the daemon also waits while a restart would end work, whichever device that belongs to: a live call, a request, helper or routine that is running, a card that waits for approval, or a side question. Work that has shown no sign of life for an hour no longer delays the update. A call does so for as long as it is up. Queued requests and T3 coding jobs do not, because they go on after the restart.
+
 The stable feeds are `stable/mac-arm64.json` on Apple silicon, `stable/linux-x64.json` on Linux x64, and `stable/android.json` on Android. Each download URL contains its immutable version under `releases/vX.Y.Z/`. Vesper remains a read-only HTTPS origin for clients.
 
 ## iPad Wi-Fi auto-updater (Svartal)

@@ -72,6 +72,7 @@ describe("isDaemonActivityIdle", () => {
         { active: false },
         {
           nowMs,
+          losesWork: false,
           devices: [
             { deviceId: "d1", connected: false, lastHttpAtMs: nowMs - 120_000 },
             { deviceId: "d2", connected: false, lastHttpAtMs: null },
@@ -83,22 +84,39 @@ describe("isDaemonActivityIdle", () => {
 
   test("returns false during active phone calls, connected devices, recent HTTP activity, or malformed responses", () => {
     const nowMs = 1_700_000_000_000;
-    expect(isDaemonActivityIdle({ active: true }, { nowMs, devices: [] })).toBe(false);
+    expect(isDaemonActivityIdle({ active: true }, { nowMs, losesWork: false, devices: [] })).toBe(
+      false,
+    );
     expect(
       isDaemonActivityIdle(
         { active: false },
-        { nowMs, devices: [{ deviceId: "d1", connected: true, lastHttpAtMs: null }] },
+        {
+          nowMs,
+          losesWork: false,
+          devices: [{ deviceId: "d1", connected: true, lastHttpAtMs: null }],
+        },
       ),
     ).toBe(false);
     expect(
       isDaemonActivityIdle(
         { active: false },
-        { nowMs, devices: [{ deviceId: "d1", connected: false, lastHttpAtMs: nowMs - 15_000 }] },
+        {
+          nowMs,
+          losesWork: false,
+          devices: [{ deviceId: "d1", connected: false, lastHttpAtMs: nowMs - 15_000 }],
+        },
       ),
     ).toBe(false);
-    expect(isDaemonActivityIdle(null, { nowMs, devices: [] })).toBe(false);
+    expect(isDaemonActivityIdle(null, { nowMs, losesWork: false, devices: [] })).toBe(false);
     expect(isDaemonActivityIdle({ active: false }, null)).toBe(false);
-    expect(isDaemonActivityIdle({}, { nowMs, devices: [] })).toBe(false);
+    expect(isDaemonActivityIdle({}, { nowMs, losesWork: false, devices: [] })).toBe(false);
+  });
+
+  test("returns false while the daemon would lose work of any device, or does not say", () => {
+    const body = { nowMs: 1_700_000_000_000, devices: [] };
+    expect(isDaemonActivityIdle({ active: false }, { ...body, losesWork: false })).toBe(true);
+    expect(isDaemonActivityIdle({ active: false }, { ...body, losesWork: true })).toBe(false);
+    expect(isDaemonActivityIdle({ active: false }, body)).toBe(false);
   });
 });
 

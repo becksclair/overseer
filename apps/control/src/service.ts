@@ -353,6 +353,7 @@ import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
+import { restartEndsWork } from "./restart-loss.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -4169,7 +4170,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
           }
         }
-        return json({ nowMs, devices: [...byId.values()] });
+        const losesWork =
+          !!options.callsUp?.().length ||
+          !!options.btw?.isActive?.() ||
+          restartEndsWork(ledger.database, nowMs, (sessionId) =>
+            // A question does not expire, so it holds nothing up by itself.
+            openCards(sessionId).some(({ card }) => "expiresAt" in card),
+          );
+        return json({ nowMs, devices: [...byId.values()], losesWork });
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
