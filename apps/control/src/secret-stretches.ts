@@ -44,14 +44,25 @@ export type SecretStretch = { after: number; through: number };
 
 export type StretchedLeg = {
   sessionId: string;
-  /** Its last event. */
-  last: number;
   withheld: number;
   /** The last event before the last Reset. */
   cleared: number;
+  /** The last record of the Brain's threads, by the generation of its thread and its number there. */
+  heard: number | null;
+  heardSequence: number | null;
 };
 
-type Known = { last: number; generation: number; sequence: number; asked: ReadonlySet<number> };
+/** The columns that say how far the threads of a session go. */
+export const HEARD = (session: string) => {
+  const last = (column: string) => `(
+    SELECT ${column} FROM brain_transcript_entries heard WHERE heard.voice_session_id = ${session}
+    ORDER BY heard.thread_generation DESC, heard.sequence DESC LIMIT 1)`;
+  return `${last("heard.thread_generation")} AS heard, ${last("heard.sequence")} AS heardSequence`;
+};
+
+type Known = { generation: number; sequence: number; asked: ReadonlySet<number> };
+
+const NOTHING_HEARD: Known = { generation: 0, sequence: 0, asked: new Set() };
 
 /**
  * Where in each leg a secret was opened. A Reset ends that for what comes after it, but what the
@@ -81,37 +92,31 @@ export class SecretStretches {
       if (!sessionIds.has(sessionId)) this.#known.delete(sessionId);
   }
 
-  /** A request is on record before any event could repeat its answer. */
-  #asked({ sessionId, last }: StretchedLeg): ReadonlySet<number> {
-    const known = this.#known.get(sessionId);
-    if (known?.last === last) return known.asked;
-    const { generation = 0, sequence = 0, asked = new Set<number>() } = known ?? {};
-    const end = this.#database
-      .query<{ generation: number; sequence: number }, [string]>(`
-        SELECT thread_generation AS generation, sequence FROM brain_transcript_entries
-        WHERE voice_session_id = ? ORDER BY thread_generation DESC, sequence DESC LIMIT 1
+  /**
+   * No event has to follow a request, so this goes by the records alone. They are only ever added
+   * to, and what is cut from one keeps the names of its tools.
+   */
+  #asked({ sessionId, heard, heardSequence }: StretchedLeg): ReadonlySet<number> {
+    const known = this.#known.get(sessionId) ?? NOTHING_HEARD;
+    if (heard === null || heardSequence === null) return NOTHING_HEARD.asked;
+    if (known.generation === heard && known.sequence === heardSequence) return known.asked;
+    const added = this.#database
+      .query<{ generation: number }, [string, number, number, string, string, string]>(`
+        SELECT DISTINCT e.thread_generation AS generation FROM brain_transcript_entries e
+        WHERE e.voice_session_id = ? AND (e.thread_generation, e.sequence) > (?, ?)
+          AND ${ASKS_FOR_SECRET("e", "?")}
       `)
-      .get(sessionId) ?? { generation, sequence };
-    const added =
-      end.generation === generation && end.sequence === sequence
-        ? []
-        : this.#database
-            .query<{ generation: number }, [string, number, number, string, string, string]>(`
-              SELECT DISTINCT e.thread_generation AS generation FROM brain_transcript_entries e
-              WHERE e.voice_session_id = ? AND (e.thread_generation, e.sequence) > (?, ?)
-                AND ${ASKS_FOR_SECRET("e", "?")}
-            `)
-            .all(
-              sessionId,
-              generation,
-              sequence,
-              OP_RESOLVE_SECRET_TOOL_NAME,
-              OP_RESOLVE_SECRET_TOOL_NAME,
-              OP_RESOLVE_SECRET_TOOL_NAME,
-            );
-    const all = new Set([...asked, ...added.map((row) => row.generation)]);
-    this.#known.set(sessionId, { last, ...end, asked: all });
-    return all;
+      .all(
+        sessionId,
+        known.generation,
+        known.sequence,
+        OP_RESOLVE_SECRET_TOOL_NAME,
+        OP_RESOLVE_SECRET_TOOL_NAME,
+        OP_RESOLVE_SECRET_TOOL_NAME,
+      );
+    const asked = new Set([...known.asked, ...added.map((row) => row.generation)]);
+    this.#known.set(sessionId, { generation: heard, sequence: heardSequence, asked });
+    return asked;
   }
 
   /** The events of each generation of a leg. One from before their start was kept has its time. */

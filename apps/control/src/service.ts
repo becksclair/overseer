@@ -441,6 +441,8 @@ export type SessionBootstrap = {
   provider: VoiceProvider;
   owner: SessionOwner;
   afterSequence: number;
+  /** The device resumes this session without going on with it. */
+  visit?: true;
   nativeCall?: { deviceId: string; callId: string };
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
@@ -1375,6 +1377,8 @@ function bootstrap(input: unknown): SessionBootstrap {
   const afterSequence: unknown = value.afterSequence ?? payload?.afterSequence ?? 0;
   if (typeof afterSequence !== "number" || !Number.isInteger(afterSequence) || afterSequence < 0)
     throw new Error("Invalid replay cursor");
+  const visit: unknown = mode === "resume" ? (value.visit ?? payload?.visit) : undefined;
+  if (visit !== undefined && visit !== true) throw new Error("Invalid visit");
   const sessionChannel = parseSessionChannel(value.sessionChannel ?? payload?.sessionChannel);
   const callerNumber = parseOptionalCallerNumber(value.callerNumber ?? payload?.callerNumber);
   const callDirection = parsePhoneCallDirection(value.callDirection ?? payload?.callDirection);
@@ -1385,6 +1389,7 @@ function bootstrap(input: unknown): SessionBootstrap {
     provider: value.provider,
     owner,
     afterSequence: afterSequence as number,
+    ...(visit && { visit }),
     ...(sessionChannel && { sessionChannel }),
     ...(callerNumber !== undefined && { callerNumber }),
     ...(callDirection && { callDirection }),
@@ -5680,6 +5685,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 owner: init.owner,
                 resumed: init.mode === "resume",
                 ...(init.mode === "resume" ? { replayFrom: init.afterSequence } : {}),
+                ...(init.visit && { visit: init.visit }),
               },
             });
             if (replay)

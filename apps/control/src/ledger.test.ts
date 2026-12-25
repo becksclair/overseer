@@ -5221,14 +5221,14 @@ describe("SQLite ledger", () => {
         language: "en",
         audience: "public",
       }),
-      expect.objectContaining({ id: "marta", revision: 9, language: "es-ES" }),
+      expect.objectContaining({ id: "marta", revision: 10, language: "es-ES" }),
       expect.objectContaining({
         id: "marta-public",
         revision: 14,
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 20 }),
+      expect.objectContaining({ id: "sky", revision: 21 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(

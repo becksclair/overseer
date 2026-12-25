@@ -1,4 +1,3 @@
-import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import {
@@ -16,9 +15,11 @@ import {
   encodeSnapshot,
 } from "./conversation-snapshot.ts";
 import {
+  askForSecret,
   connectCall,
   conversationReader,
   converse,
+  countReads,
   delegate,
   PHONE,
   startLegs,
@@ -40,7 +41,6 @@ import {
   startSession,
 } from "./main-conversation-fixture.ts";
 import { limitCall } from "./call-limits.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { recordSources } from "./source-labels.ts";
 
 const directories = temporaryDirectories("overseer-conversation-");
@@ -76,6 +76,16 @@ function allPages(
   } while (before);
   return pages;
 }
+
+/** A position with characters that it cannot have: at its end, and in each part. */
+const spoil = (position: string) => [
+  `${position}!`,
+  `${position}=`,
+  `${position} `,
+  ...[...position.matchAll(/[.~]/gu)].map(
+    ({ index }) => `${position.slice(0, index + 1)}!${position.slice(index + 1)}`,
+  ),
+];
 
 /** Everything of the shared history that a chat shows, as the ledger has it. */
 const history = () =>
@@ -259,6 +269,17 @@ describe("pages", () => {
     const { before, through } = conversation.page(DESKTOP, { limit: 1 });
     for (const position of ["", "nonsense", through, `${before}~`, `1${before!.slice(1)}`])
       expect(() => conversation.page(DESKTOP, { before: position })).toThrow(PositionError);
+  });
+
+  test("refuse a position with characters that decoding would forgive", () => {
+    startLegs(ledger);
+    converse(ledger, 60);
+    const conversation = conversationReader(ledger);
+    const { before, through } = conversation.page(DESKTOP, { limit: 1 });
+    for (const position of spoil(before!))
+      expect(() => conversation.page(DESKTOP, { before: position })).toThrow(PositionError);
+    for (const position of spoil(through))
+      expect(conversation.updates(DESKTOP, position)).toEqual({ state: "reload" });
   });
 
   test("refuse a position in which anything was changed", () => {
@@ -591,7 +612,7 @@ describe("a device that was away", () => {
         createdAt: at(minute),
       });
     }
-    const { count, restore } = countRows(ledger.database);
+    const { rows, restore } = countReads(ledger.database);
     const missed: string[] = [];
     for (let hasMore = true; hasMore;) {
       const updates = conversation.updates(reader, through);
@@ -603,7 +624,42 @@ describe("a device that was away", () => {
     expect(missed).toHaveLength(2_999);
     expect(missed[0]).toBe(accepted.eventId);
     // Each event is found once and its envelope is read once.
-    expect(count()).toBeLessThan(2.5 * missed.length);
+    expect(rows()).toBeLessThan(2.5 * missed.length);
+  });
+
+  test.each([
+    ["one after the other", 1, 40],
+    ["at the same time", 40, 1],
+  ])("reads each event of many legs once if they went on %s", (_, step, legStep) => {
+    const legs = 24;
+    for (let leg = 0; leg < legs; leg++) startSession(ledger, `leg-${leg}`);
+    const conversation = conversationReader(ledger);
+    let { through } = conversation.page(DESKTOP);
+    for (let leg = 0; leg < legs; leg++)
+      for (let turn = 0; turn < 50; turn++)
+        exchange(ledger, `leg-${leg}`, "Question", "Answer", {
+          at: at((leg * legStep * 50 + turn * step) * 2),
+        });
+    const { rows, restore } = countReads(ledger.database);
+    const missed: string[] = [];
+    let parts = 0;
+    for (let hasMore = true; hasMore; parts++) {
+      const updates = conversation.updates(DESKTOP, through);
+      if (updates.state !== "current") throw new Error("Nothing was taken out");
+      missed.push(...ids(updates.events));
+      ({ hasMore, through } = updates);
+      // Whatever is said meanwhile does not make it start over.
+      append(ledger, "leg-0", {
+        type: "SessionReady",
+        source: "system",
+        payload: { owner: "desktop", resumed: true },
+      });
+    }
+    restore();
+    expect(missed).toHaveLength(24 * 150);
+    expect(new Set(missed).size).toBe(missed.length);
+    // Its envelope is read as well. Each part may read a few events ahead in each leg.
+    expect(rows()).toBeLessThan(2.5 * missed.length + parts * legs * 32);
   });
 
   test.each(["", "nonsense", "1.a.b.c", "9.lmao.x.AA."])("reads again from %p", (through) => {
@@ -611,41 +667,6 @@ describe("a device that was away", () => {
     expect(conversationReader(ledger).updates(DESKTOP, through)).toEqual({ state: "reload" });
   });
 });
-
-/** Counts the rows that are read from a database until it is restored. */
-function countRows(database: Database) {
-  let rows = 0;
-  const query = database.query.bind(database);
-  const spy = spyOn(database, "query").mockImplementation(((sql: string) => {
-    const statement = query(sql);
-    return new Proxy(statement, {
-      get(target, name) {
-        const member = Reflect.get(target, name, target);
-        if (typeof member !== "function") return member;
-        return (...params: unknown[]) => {
-          const result = member.apply(target, params);
-          if (Array.isArray(result)) rows += result.length;
-          return result;
-        };
-      },
-    });
-  }) as typeof database.query);
-  return { count: () => rows, restore: () => spy.mockRestore() };
-}
-
-/** Records that the Brain asked for a secret in the thread of now. */
-function askForSecret(sessionId: string, isCut = false) {
-  const call = { type: "toolCall", id: "one", name: OP_RESOLVE_SECRET_TOOL_NAME, arguments: {} };
-  const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
-  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${threadGeneration}`, {
-    kind: "message",
-    payload: JSON.stringify(
-      isCut
-        ? { removed: { calls: [{ id: call.id, name: call.name }] } }
-        : { message: { role: "assistant", content: [call], timestamp: 1 } },
-    ),
-  });
-}
 
 /** Two requests, of which one opened the secret, a turn nobody labelled, and a call. */
 function openSecret() {
@@ -724,7 +745,7 @@ describe("after a secret was opened in a leg", () => {
       const harmless = exchange(ledger, "desk-one", "The weather?", "Sunny.");
       reset(ledger, "desk-one");
       const secret = exchange(ledger, "desk-one", "The door code?", "It is 1234.");
-      askForSecret("desk-one", isCut);
+      askForSecret(ledger, "desk-one", isCut);
       ledger.conversation.withhold("desk-one");
       const conversation = conversationReader(ledger);
       const { through } = conversation.page(PHONE_READER);
@@ -760,7 +781,7 @@ describe("after a secret was opened in a leg", () => {
       return eventId;
     };
     connectCall(ledger, "desk-one", "call", at(1));
-    askForSecret("desk-one");
+    askForSecret(ledger, "desk-one");
     limitCall(ledger.database, "desk-one", "call", "context");
     ledger.conversation.withhold("desk-one");
     reset(ledger, "desk-one");
@@ -931,8 +952,8 @@ test("nothing is kept of a leg that was deleted", () => {
   } finally {
     spy.mockRestore();
   }
-  // Its times, what was kept back in it, and how far its threads were read.
-  expect(dropped).toBe(3);
+  // Its times, its view, up to where that was served, and what may have been shown before.
+  expect(dropped).toBe(4);
 });
 
 test("reading changes nothing in the ledger", () => {

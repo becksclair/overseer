@@ -116,7 +116,7 @@ export interface TimeDivider {
   at: number;
   newDay: boolean;
 }
-/** A written answer that a call was given to tell. */
+/** A written answer that she told on a call. */
 export interface CallAnswer {
   id: string;
   request?: string;
@@ -238,7 +238,8 @@ function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall
 
 /**
  * Puts one card where each call began, in place of what was spoken on it and of the written answers
- * it was given to tell. Everything else that happened during the call keeps its own place. Without
+ * she told there. The daemon names those once the brief is written, and an answer it does not name
+ * is a message. Everything else that happened during the call keeps its own place. Without
  * the call, all of it stays as it was. A call with someone else gets a card and replaces nothing. If
  * nothing was said on it, it only has the time of its report, so it goes right before that message.
  */

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { areNamed, type EventEnvelope } from "@overseer/protocol";
+import { legChanged } from "./leg-changes.ts";
 import {
   createLegReads,
   inOneTransaction,
@@ -405,12 +406,6 @@ export const isPhoneLineSessionId = (sessionId: string) => sessionId.startsWith(
 export class MainConversation {
   readonly #database: Database;
   #id: string | undefined;
-  /**
-   * Told inside the transaction that takes something out of what the owner's devices show: a whole
-   * leg, or what other devices show of one in which a secret was opened.
-   */
-  onTakenOut?: (sessionIds: readonly string[], from: "all" | "other devices") => void;
-
   constructor(database: Database) {
     this.#database = database;
   }
@@ -445,7 +440,7 @@ export class MainConversation {
       this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
       purgeArchivedTranscripts(this.#database, [sessionId]);
       withdrawLeg(this.#database, sessionId);
-      this.onTakenOut?.([sessionId], "all");
+      legChanged(this.#database, sessionId, "removed");
     });
   }
 
@@ -506,6 +501,7 @@ export class MainConversation {
       .run(now, throughSequence, sessionId);
     purgeArchivedTranscripts(this.#database, [sessionId]);
     withdrawLeg(this.#database, sessionId);
+    legChanged(this.#database, sessionId, "rules");
   }
 
   /** The session left memory. Only Reset ends that. */
@@ -514,7 +510,7 @@ export class MainConversation {
     inOneTransaction(this.#database, () => {
       const isNew = this.#withhold(sessionId);
       withdrawLeg(this.#database, sessionId);
-      if (isNew) this.onTakenOut?.([sessionId], "other devices");
+      if (isNew) legChanged(this.#database, sessionId, "withheld");
     });
   }
 
@@ -523,7 +519,7 @@ export class MainConversation {
     if (!this.id) return;
     for (const sessionId of sessionIds) this.#withhold(sessionId);
     withdrawDeletedLegs(this.#database, sessionIds);
-    this.onTakenOut?.(sessionIds, "all");
+    for (const sessionId of sessionIds) legChanged(this.#database, sessionId, "removed");
   }
 
   #withhold(sessionId: string): boolean {

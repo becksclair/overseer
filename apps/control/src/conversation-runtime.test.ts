@@ -80,7 +80,12 @@ async function connect(
     device,
     mode = "start",
     ...init
-  }: { device?: string; mode?: "start" | "resume"; sessionChannel?: string } = {},
+  }: {
+    device?: string;
+    mode?: "start" | "resume";
+    sessionChannel?: string;
+    visit?: true;
+  } = {},
 ) {
   const Socket = WebSocket as unknown as new (
     url: string,
@@ -180,6 +185,34 @@ describe("GET /v1/conversation", () => {
     ["?limit=100", 200],
   ])("answers %s with %i", async (query, status) => {
     expect((await get(`/v1/conversation${query}`)).status).toBe(status);
+  });
+
+  test("names the same leg after a Reset of an older one on a visit", async () => {
+    await connect("older");
+    await connect("current");
+    const visit = await connect("older", { mode: "resume", visit: true });
+    const connection = ledger.currentSessionConnection("older")!;
+    expect(connection).toMatchObject({ connectionEpoch: 2, owner: "desktop" });
+    const { threadGeneration, contextEpoch } = ledger.operatorGeneration("older")!;
+    visit.send({
+      protocolVersion: 1,
+      type: "SessionReset",
+      eventId: "reset-event",
+      commandId: "reset",
+      sessionId: "older",
+      provider: "openai",
+      connectionEpoch: connection.connectionEpoch,
+      createdAt: new Date().toISOString(),
+      source: "desktop",
+      ingestionPolicy: "eligible",
+      payload: { expectedThreadGeneration: threadGeneration, expectedContextEpoch: contextEpoch },
+    });
+    expect(await visit.errors()).toEqual([]);
+    expect(ledger.operatorGeneration("older")!.threadGeneration).toBe(threadGeneration + 1);
+    expect((await page()).leg).toMatchObject({ sessionId: "current", mode: "resume" });
+
+    await connect("older", { mode: "resume" });
+    expect((await page()).leg).toMatchObject({ sessionId: "older" });
   });
 
   test("is only read, and only by the owner's devices", async () => {
