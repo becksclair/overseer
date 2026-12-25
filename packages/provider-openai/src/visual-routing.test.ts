@@ -29,6 +29,8 @@ async function setupCall(
     ) => Promise<boolean>;
     classify?: LiveGatewayOptions["classify"];
     judgeScreen?: LiveGatewayOptions["judgeScreen"];
+    judgeLastWords?: LiveGatewayOptions["judgeLastWords"];
+    onRequestDropped?: LiveGatewayOptions["onRequestDropped"];
     judgeRegister?: LiveGatewayOptions["judgeRegister"];
     onTurn?: LiveGatewayOptions["onTurn"];
     onDiagnostic?: LiveGatewayOptions["onDiagnostic"];
@@ -52,6 +54,8 @@ async function setupCall(
     snapshotConnectionEpoch: options.snapshotConnectionEpoch,
     classify: options.classify ?? (async () => "delegate"),
     judgeScreen: options.judgeScreen ?? (async () => "unsure"),
+    judgeLastWords: options.judgeLastWords,
+    onRequestDropped: options.onRequestDropped,
     judgeRegister: options.judgeRegister,
     judgeBackground: options.judgeBackground ?? (async () => true),
     onFunctionCall: (call) => {
@@ -2342,6 +2346,65 @@ describe("ordinary speech on a call that can see the screen", () => {
       expect(functionCalls.map(({ name }) => name)).toEqual(
         verdict === "delegate" ? ["delegate_to_operator"] : [],
       );
+    },
+  );
+
+  test.each([
+    { intent: "none", screen: "screen" },
+    { intent: "none", screen: "unsure" },
+    { intent: "none", screen: "ordinary" },
+    { intent: "unsure", screen: "screen" },
+    { intent: "unsure", screen: "ordinary" },
+  ] as const)(
+    "last words that sound like a request are work only if they are not about what is in sight ($intent, $screen)",
+    async ({ intent, screen }) => {
+      let screened = 0;
+      const dropped: string[] = [];
+      const { gateway, socket, turns, functionCalls } = await setupCall({
+        cameraOn: () => true,
+        classify: async () => intent,
+        judgeScreen: async () => {
+          screened++;
+          return screen;
+        },
+        judgeLastWords: async () => true,
+        onRequestDropped: ({ text }) => dropped.push(text),
+      });
+      say(socket, "input", "What does COBALT mean there?", 100);
+      say(socket, "output", "COBALT is the blue one.", 200);
+      await gateway.closeCall("sess-vis", { hungUp: true });
+      const ordinary = screen === "ordinary";
+      expect(keptOut(turns)).toEqual({ 100: !ordinary, 200: !ordinary });
+      expect(functionCalls.map(({ name }) => name)).toEqual(
+        ordinary ? ["delegate_to_operator"] : [],
+      );
+      expect(dropped).toEqual(ordinary ? [] : ["What does COBALT mean there?"]);
+      expect(screened).toBe(1);
+    },
+  );
+
+  test.each([
+    { seen: "camera", verdict: "screen" },
+    { seen: "camera", verdict: "ordinary" },
+    { seen: "screen", verdict: "screen" },
+    { seen: "screen", verdict: "ordinary" },
+  ] as const)(
+    "words spoken with the $seen open stay judged when it closes before they are finished ($verdict)",
+    async ({ seen, verdict }) => {
+      let open = true;
+      const { gateway, socket, turns } = await setupCall({
+        cameraOn: () => open && seen === "camera",
+        canInspectScreen: () => open && seen === "screen",
+        classify: async () => "unsure",
+        judgeScreen: async () => verdict,
+      });
+      say(socket, "input", "What does COBALT mean there?", 100);
+      say(socket, "output", "COBALT is the blue one.", 200);
+      open = false;
+      await until(() => turns.length > 0);
+      await gateway.closeCall("sess-vis", { hungUp: true });
+      const out = verdict === "screen";
+      expect(keptOut(turns)).toEqual({ 100: out, 200: out });
     },
   );
 

@@ -776,6 +776,8 @@ type DialogueTurn = {
   unsettled?: "unsure" | "failed" | "aside" | "hang_up" | "screen" | "desktop";
   /** How often this turn was routed. A verdict about an earlier attempt cannot settle a later one. */
   attempt?: number;
+  /** The attempt that the screen judge has answered. */
+  screened?: number;
   /** Whether `onTurn` has been given this turn. */
   recorded?: boolean;
   /** She said this in answer to a turn that is kept out. Alone it would lack its question. */
@@ -884,7 +886,7 @@ type OpenTurn = {
   reply?: CausalReply;
   /** The exchange these words belong to. Hers can run on into the next one without a pause. */
   exchanges?: Exchange[];
-  /** What she could see while these words were spoken. It is gone by the time a call has ended. */
+  /** What she could see while these words were spoken. It can be gone before they are finished. */
   inSight?: { camera: boolean };
   /** Where her words ran on into another exchange. */
   ranOn?: { length: number; startMs: number; endMs: number };
@@ -3757,13 +3759,11 @@ export class OpenAiLiveGateway {
             : undefined))
         : undefined;
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
-    // The camera and the screen can be closed before the last words of a call come through here.
-    const wasInSight = route ? undefined : turn.inSight;
     const camera =
       role === "user" &&
       !armedCapture &&
       !turn.androidScreen &&
-      (this.cameraOn(call) || !!wasInSight?.camera);
+      (this.cameraOn(call) || !!turn.inSight?.camera);
     if (camera) {
       // The microphone can open just before the camera comes on, and the words come after.
       if (!call.desktopWork && !call.desktopSpeech?.finished)
@@ -3800,7 +3800,7 @@ export class OpenAiLiveGateway {
     const canInspect =
       !phoneLocked &&
       Boolean(this.opts.onVisualQuestion) &&
-      (camera || !!wasInSight || (this.opts.canInspectScreen?.(call.voiceSessionId) ?? true));
+      (camera || !!turn.inSight || (this.opts.canInspectScreen?.(call.voiceSessionId) ?? true));
     const provisionalVisual =
       !phoneLocked &&
       role === "user" &&
@@ -4839,6 +4839,7 @@ export class OpenAiLiveGateway {
         this.opts.onError?.(error);
       }
       await earlier;
+      if (verdict !== "failed") turn.screened = attempt;
       if (!this.needsScreenJudge(turn)) return;
       // A late handoff or a hang-up has the words judged again, and settles them itself.
       const stale = turn.attempt !== attempt;
@@ -4875,7 +4876,12 @@ export class OpenAiLiveGateway {
       unrouted.map(async (request) => {
         // A verdict on its way when the call ended may be that these words are about the screen.
         await Promise.all(this.judging(request.turn));
-        if (!isReplaced() && this.needsScreenJudge(request.turn))
+        const { turn } = request;
+        if (
+          !isReplaced() &&
+          this.needsScreenJudge(turn) &&
+          (turn.attempt === undefined || turn.screened !== turn.attempt)
+        )
           await this.settleScreen(call, request);
       }),
     );
@@ -9174,17 +9180,20 @@ export class OpenAiLiveGateway {
         const held = offered
           ? { offerId: waitingTask.offerId }
           : waitingTask && { taskId: waitingTask.taskId };
+        // Sight and control of the screen end with the call.
+        const drop = () => {
+          this.recordRoute(turn, intent, "dropped");
+          const providerCallId = newProviderCallId();
+          this.opts.onRequestDropped?.({ voiceSessionId, providerSessionId, providerCallId, text });
+        };
         if (
           isDesktopAction(intent) ||
           intent === "visual" ||
           intent === "desktop_incomplete" ||
           (intent === "unsure" && isPlaced(turn))
-        ) {
-          // Sight and control of the screen end with the call.
-          this.recordRoute(turn, intent, "dropped");
-          const providerCallId = newProviderCallId();
-          this.opts.onRequestDropped?.({ voiceSessionId, providerSessionId, providerCallId, text });
-        } else if (intent === "cancel") {
+        )
+          drop();
+        else if (intent === "cancel") {
           this.promoteNonVisualTurn(call, turn);
           this.recordRoute(turn, "cancel_operator_task", "after_hang_up");
           const retracted = wanted !== undefined;
@@ -9205,6 +9214,15 @@ export class OpenAiLiveGateway {
             ((intent === "unsure" && handedOff) ||
               (await this.opts.judgeLastWords?.(dialogue, { voiceSessionId, providerSessionId }))))
         ) {
+          // The classifier called this no work, which can also mean a question about what is in
+          // sight. Such words are work only once they are known not to be about that.
+          if (intent === "none" || (intent === "unsure" && !handedOff)) {
+            if (this.needsScreenJudge(turn)) await this.settleScreen(call, { turn, context });
+            if (turn.provisionalVisual) {
+              drop();
+              continue;
+            }
+          }
           this.recordRoute(turn, "delegate_to_operator", "after_hang_up");
           this.promoteNonVisualTurn(call, turn);
           wanted = wanted === undefined ? text : `${wanted}\n${text}`;
