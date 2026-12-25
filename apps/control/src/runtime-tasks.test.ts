@@ -2556,6 +2556,39 @@ describe("sending work back to the operator", () => {
     },
   );
 
+  test.each([
+    ["accepted", "cancellation_settled"],
+    ["rejected", "cancellation_refused"],
+    ["indeterminate", "cancellation_requested"],
+  ] as const)("a cancel the operator %s is told once as %s", async (kind, status) => {
+    const operator = new DeferredAbortOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+    try {
+      const cancelling = runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "cancel-call",
+        name: "cancel_operator_task",
+      });
+      await until(() => operator.actions.some((action) => action.kind === "abort"));
+      const commandId = operator.actions.at(-1)!.commandId;
+      operator.resolveAbort(
+        kind === "accepted" ? { kind, commandId } : { kind, commandId, reason: "no answer" },
+      );
+      await cancelling;
+      await until(() => openAiRealtime.outputs.length >= (kind === "accepted" ? 2 : 1));
+      const told = openAiRealtime.outputs.map(({ providerCallId, output }) => [
+        providerCallId,
+        (output as { status: string }).status,
+      ]);
+      expect(told).toContainEqual(["cancel-call", status]);
+      expect(told.filter(([id]) => id === "delegate-call")).toEqual(
+        kind === "accepted" ? [["delegate-call", "cancelled"]] : [],
+      );
+    } finally {
+      await close();
+    }
+  });
+
   test("replies spoken together as one part all stay in the result", async () => {
     const operator = new FakeOperator();
     const { runtime, openAiRealtime, close } = await voiceTask(operator, {
@@ -5940,7 +5973,7 @@ describe("queueing work while T3 is down", () => {
       await voice.askWhileDown("ask", "Fix the failing build");
       await voice.answer("yes", "queue_operator_task");
       await voice.call("stop", "cancel_operator_task");
-      expect(voice.output("stop")).toEqual({ status: "cancellation_requested" });
+      expect(voice.output("stop")).toEqual({ status: "cancellation_settled" });
       await until(() => (voice.output("yes") as { status?: string })?.status === "cancelled");
       expect(voice.output("yes")).toEqual({ status: "cancelled" });
 

@@ -52,6 +52,8 @@ export type AcknowledgedStatus =
   | "queued"
   | "not_queued"
   | "cancellation_requested"
+  /** The work ended before the receipt for the cancel was written. */
+  | "cancellation_settled"
   | "cancellation_refused";
 
 export type WaitingStatus = "offered" | "queued";
@@ -490,6 +492,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     not_queued: "Nothing was set aside to do later. Do not say it was.",
     cancellation_requested:
       "Cancellation was requested. Do not say it has stopped until confirmed.",
+    cancellation_settled:
+      "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
   },
   notWork:
