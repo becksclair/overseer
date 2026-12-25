@@ -1,5 +1,10 @@
 import { CONVERSATION_PAGE_DEFAULT_LIMIT, CONVERSATION_PAGE_MAX_LIMIT } from "@overseer/protocol";
-import { PositionError, type ConversationReader, type Reader } from "./conversation-reader.ts";
+import {
+  PositionError,
+  StalePositionError,
+  type ConversationReader,
+  type Reader,
+} from "./conversation-reader.ts";
 import { busy } from "./session-plan-routes.ts";
 
 const respond = (value: object, status = 200) =>
@@ -67,6 +72,8 @@ export function handleConversationRoute({
     return respond(conversation.page(reader, { before, limit: readLimit(limit) }));
   } catch (error) {
     if (busy(error)) return refuse("unavailable", "The ledger is busy; retry the request", 503);
+    // The device reads the newest page again, as it does on a `conversation.reload`.
+    if (error instanceof StalePositionError) return refuse("reload", error.message, 409);
     if (error instanceof RequestError || error instanceof PositionError)
       return refuse("invalid_request", error.message, 400);
     throw error;
