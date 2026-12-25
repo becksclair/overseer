@@ -1871,6 +1871,33 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary").at(-1)?.content).toBe(summary);
   });
 
+  test.each([
+    ["standard", { status: "completed", summary: "It is on your phone." }, true],
+    [
+      "standard",
+      { status: "completed", summary: "It is on your phone.", earlierPartsTold: true },
+      true,
+    ],
+    ["phone_call", { status: "completed", summary: "The table is booked." }, false],
+  ] as const)(
+    "on a %s call, %o says whether the result is in a chat",
+    async (channel, output, keeps) => {
+      const live = harness({ sessionChannel: channel });
+      await live.start();
+      await live.gateway.sendFunctionOutput({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        providerCallId: "local",
+        output,
+      });
+      const told = live
+        .appends("thinking")
+        .filter(({ content }) => String(content).includes("The whole result is also in her chat"));
+      expect(told).toHaveLength(keeps ? 1 : 0);
+      expect(live.appends("commentary").at(-1)?.content).toContain(output.summary);
+    },
+  );
+
   test("a result the socket fails to send is reported as not delivered", async () => {
     const live = harness();
     await live.start();

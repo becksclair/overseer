@@ -310,6 +310,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
       "Ese trabajo ya ha terminado. Ya ha oído la respuesta completa. No la repitas.",
     completedWrapUpThinking:
       "Si el resultado termina con una pregunta de cierre para quien llama, da el resultado, incluido cuándo surte efecto, y haz esa única pregunta. Termina tu turno en la pregunta y espera en silencio. Si rechaza, di solo una despedida breve. Si pide otra cosa, ayúdala con eso.",
+    completedKeeps:
+      "El resultado completo también está en su chat, y tú lo conservas durante toda la llamada. Si pasa a otra cosa antes de que lo hayas dicho todo, lo que falta no se pierde. Puede salir más tarde si le importa. Todavía no puede saber si algo ha salido mal o si le queda algo por hacer.",
     completedDefault: "Ya está.",
     failedWithReason: (reason) =>
       `Ha fallado y no se volverá a intentar. Motivo indicado: ${reason}`,
