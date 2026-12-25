@@ -5638,10 +5638,10 @@ describe("operator thread created on first use", () => {
       await runtime.close();
 
       operator.firstSubscription.resolve();
-      await until(() => ledger.taskDispatchForCommand("c1")?.state !== "dispatching");
       await Bun.sleep(20);
       expect(operator.actions).toEqual([]);
-      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("failed");
+      // The next start settles it.
+      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("dispatching");
     } finally {
       ledger.close();
     }
