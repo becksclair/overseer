@@ -863,7 +863,8 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     /**
      * The latest silent update about one watched thing; a newer one replaces it. `standing` marks a
-     * rule Overseer enforces, not outside data. `toSay` is given to her at the next pause.
+     * rule Overseer enforces, not outside data. `toSay` is asked for at the next
+     * pause, for her to say.
      */
     noteWatch?(input: {
       voiceSessionId: string;
@@ -873,7 +874,7 @@ export type OperatorRuntimeOptions = Omit<
       sources?: Sources;
       standing?: { whenSending?: string };
       bare?: boolean;
-      toSay?: string;
+      toSay?: () => string | undefined;
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -6445,7 +6446,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           sources: recordedSources(ledger.database, change.sessionId, change.taskId),
           bare: true,
           // The owner tapped Send and takes it for done.
-          ...(cameToNothing(change.state) && { toSay: approvalCardBrief(change, true) }),
+          ...(cameToNothing(change.state) && {
+            toSay: () => {
+              const since = service.cardSince(change);
+              if (!since) return approvalCardBrief(change, "no card");
+              // What becomes of a newer one is told with that one.
+              if (since.state === "waiting") return approvalCardBrief(change, "new card");
+            },
+          }),
         });
       },
       onReminderCard: ({ sessionId, taskId: askedIn, approvalId, ...card }) => {

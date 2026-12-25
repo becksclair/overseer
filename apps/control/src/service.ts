@@ -8069,6 +8069,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     ownerCards: (sessionId: string, threadGeneration: number) =>
       pluginApprovals.cards(sessionId, threadGeneration),
+    cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);

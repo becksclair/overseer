@@ -111,6 +111,10 @@ export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
     .join("\n");
 }
 
+/** Whether two cards ask for the same thing, as far as the owner can tell them apart by name. */
+const isSame = (one: OwnerCard, other: Pick<OwnerCard, "plugin" | "tool" | "to">) =>
+  one.plugin === other.plugin && one.tool === other.tool && one.to === other.to;
+
 function recipients(message: OutgoingMessage): string | undefined {
   const names =
     "kind" in message
@@ -213,6 +217,14 @@ export class PluginApprovals {
   cards(sessionId: string, threadGeneration: number): readonly OwnerCard[] {
     const cards = this.#cards.get(sessionId) ?? [];
     return cards.filter((card) => card.threadGeneration === threadGeneration);
+  }
+
+  /** The latest card for the same thing after this one, unless the owner did not approve it. */
+  cardSince({ sessionId, approvalId }: Pick<OwnerCard, "sessionId" | "approvalId">) {
+    const cards = this.#cards.get(sessionId) ?? [];
+    const first = cards.find((card) => card.approvalId === approvalId);
+    const last = first && cards.findLast((card) => isSame(card, first));
+    return last === first ? undefined : last;
   }
 
   /** An attached file of the card this owner has on screen now. */
@@ -360,9 +372,7 @@ export class PluginApprovals {
       };
       const { threadGeneration } = scope;
       const others = this.cards(session, threadGeneration);
-      const before = others.findLast(
-        (other) => other.plugin === safePlugin && other.tool === safeTool && other.to === to,
-      )?.state;
+      const before = others.findLast((other) => isSame(other, about))?.state;
       const shown: OwnerCard = { ...about, threadGeneration, at: Date.now(), state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;

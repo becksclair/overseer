@@ -104,9 +104,9 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
       const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
-      const unseen = "La tarjeta se cerró en cuanto la tocó y no le mostró nada de esto.";
+      const unseen = "La tarjeta se cerró al tocarla y no le mostró nada de esto.";
       const say = toSay
-        ? " Si ya se lo has dicho, no hay nada que añadir. Si no, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras."
+        ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder: si dice que ya le dio, fue a la primera." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
@@ -125,11 +125,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         case "done":
           return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.`;
         case "not_run":
-          return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. Se quedó en nada antes de llegar al plugin. ${unseen} Esa aprobación ya está gastada: ahora nada espera su respuesta, y otro intento necesita una tarjeta nueva.${say}`;
+          return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. Se quedó en nada antes de llegar al plugin. ${unseen} Esa aprobación ya está gastada, y otro intento necesita una tarjeta nueva.${say}`;
         case "refused":
           return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}. ${unseen} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
         case "unknown":
-          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. Se le pidió al plugin y no hubo respuesta. ${unseen} No se vuelve a intentar solo, porque entonces podría hacerse dos veces.${say}`;
+          return `No se sabe si ${sendsMessage ? "se ha enviado" : "se ha hecho"}, aunque lo había aprobado: ${subject}. Se le pidió al plugin y no respondió. ${unseen} No se vuelve a intentar solo: podría hacerse dos veces.${say}`;
         case "declined":
           return `Ha rechazado la tarjeta con ${subject}. ${undone}`;
         case "unanswered":

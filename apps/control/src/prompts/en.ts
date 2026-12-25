@@ -54,9 +54,13 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /**
    * State of the approval card on the owner's screen, for a voice model that cannot see it. `toSay`:
-   * worded for her to say at the next pause, when what the owner approved did not come about.
+   * worded for her to say at the next pause, when what the owner approved did not come about. With
+   * "new card", another one for the same is up by then.
    */
-  readonly approvalCardBrief: (change: PluginApprovalChange, toSay?: boolean) => string;
+  readonly approvalCardBrief: (
+    change: PluginApprovalChange,
+    toSay?: "no card" | "new card",
+  ) => string;
   /** A card to move or pause a reminder, as told to the voice, which cannot see it. */
   readonly reminderCardBrief: (card: ReminderCardReport) => string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -217,9 +221,9 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const undone = sendsMessage ? "It has not been sent." : "It has not run.";
-      const unseen = "The card closed when they tapped it, and it showed them nothing of this.";
+      const unseen = "The card closed at the tap and showed them nothing of this.";
       const say = toSay
-        ? " If they have heard that from you, there is nothing to add. If not, it is of use to them now, with what could be done about it, in your own words."
+        ? `${toSay === "new card" ? " A new card for it came up since, not answered yet: a tap they speak of was on the first." : " No card waits for them now."} Unless they have heard this from you, it is of use to them now, with what could be done about it, in your own words.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
@@ -239,11 +243,11 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         case "done":
           return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.`;
         case "not_run":
-          return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It came to nothing before it reached the plugin. ${unseen} That approval is used up: nothing waits for them now, and another try needs a new card.${say}`;
+          return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It came to nothing before it reached the plugin. ${unseen} That approval is used up, and another try needs a new card.${say}`;
         case "refused":
           return `The owner approved it and the plugin answered with an error: ${subject}. ${unseen} What the plugin said is in the task's result.${say}`;
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. The plugin was asked, and no answer came back. ${unseen} It is not tried again by itself, because it could then happen twice.${say}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. The plugin was asked and never answered. ${unseen} It is not tried again by itself: it could happen twice.${say}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${undone}`;
         case "unanswered":

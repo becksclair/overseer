@@ -416,7 +416,7 @@ export class FakeOpenAiRealtime {
     key: string;
     brief: string;
     standing?: { whenSending?: string };
-    toSay?: string;
+    toSay?: () => string | undefined;
   }[] = [];
   noteWatch({ key, brief, standing, toSay }: (typeof this.watched)[number]) {
     this.watched.push({ key, brief, ...(standing && { standing }), ...(toSay && { toSay }) });

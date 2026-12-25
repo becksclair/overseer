@@ -579,14 +579,16 @@ describe("sending work back to the operator", () => {
         expect(openAiRealtime.watched).toHaveLength(1);
 
         if (ending === "approved in vain") {
-          inbox.socket.send(
-            JSON.stringify({
-              ...ownerCommand("voice-1", session.connectionEpoch, "approve-email"),
-              taskId: shown.taskId,
-              type: "ApprovalRespond",
-              payload: { approvalId: shown.approvalId, decision: "approve" },
-            }),
-          );
+          const approve = ({ approvalId, taskId }: typeof shown) =>
+            inbox.socket.send(
+              JSON.stringify({
+                ...ownerCommand("voice-1", session.connectionEpoch, `approve-${approvalId}`),
+                taskId,
+                type: "ApprovalRespond",
+                payload: { approvalId, decision: "approve" },
+              }),
+            );
+          approve(shown);
           expect(await asking).toBeTrue();
           expect(openAiRealtime.watched.at(-1)).not.toHaveProperty("toSay");
           cameTo.resolve("not_run");
@@ -595,7 +597,7 @@ describe("sending work back to the operator", () => {
           expect(key).toBe(`approval-card:${shown.approvalId}`);
           expect(brief).toStartWith("Not sent, although the owner approved it");
           expect(brief).toContain('"mara@example.com"');
-          expect(toSay).toStartWith(brief);
+          expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
 
           // The operator wrote to its worker before the tap, so it hears of it with what comes next.
           await runtime.handleOpenAiFunctionCall({
@@ -608,6 +610,16 @@ describe("sending work back to the operator", () => {
             text: "I tapped Send",
             background: expect.stringMatching(/approved the message to "mara.*came to nothing/u),
           });
+
+          // A second card before she could say it: the owner's tap was not on that one.
+          const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
+          await until(() => openAiRealtime.watched.length === 4);
+          expect(toSay!()).toMatch(/^Not sent.*new card.*not answered yet.*tap.*on the first/u);
+          let again = await card();
+          while (again.approvalId === shown.approvalId) again = await card();
+          approve(again);
+          expect(await askingAgain).toBeTrue();
+          expect(toSay!()).toBeUndefined();
           return;
         }
 

@@ -1527,8 +1527,10 @@ describe("OpenAiLiveGateway", () => {
         key,
         brief,
         bare: true,
-        toSay: `${brief} Tell them.`,
+        toSay: () => (outdated ? undefined : `${brief} ${since}`),
       });
+    let since = "No card waits.";
+    let outdated = false;
     const said = () => live.appends("commentary").map(({ content }) => content);
     live.say("I tapped Send.");
     note("card:1", "Not sent.");
@@ -1541,9 +1543,16 @@ describe("OpenAiLiveGateway", () => {
     ]);
     expect(said()).toEqual([]);
 
+    // It is worded when she can say it, not when it happened.
+    since = "A new card is up.";
     await until(() => said().length === 2);
     await pastTurnGap();
-    expect(said()).toEqual(["Not sent. Tell them.", "Not known. Tell them."]);
+    expect(said()).toEqual(["Not sent. A new card is up.", "Not known. A new card is up."]);
+
+    outdated = true;
+    note("card:3", "Nor this.");
+    await pastTurnGap();
+    expect(said()).toHaveLength(2);
   });
 
   test("a card's state survives a compaction, and the cut is marked", async () => {

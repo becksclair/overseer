@@ -849,8 +849,8 @@ type WatchFact = {
   standing?: StandingRule;
   toldWhenSending?: true;
   bare?: boolean;
-  /** Still to be said at the next pause. */
-  toSay?: string;
+  /** Still to be said at the next pause, as it holds by then. */
+  toSay?: () => string | undefined;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -7163,13 +7163,12 @@ export class OpenAiLiveGateway {
   private sayFact(call: ActiveCall, key: string, fact: WatchFact): void {
     if (call.closed || call.analysis || call.privateExit || !fact.toSay) return;
     if (call.watchFacts.get(key) !== fact) return;
-    if (
-      !call.standby &&
-      !this.isSomeoneSpeaking(call) &&
-      this.append(call, "commentary", undefined, fact.toSay, fact.sources)
-    ) {
-      delete fact.toSay;
-      return;
+    if (!call.standby && !this.isSomeoneSpeaking(call)) {
+      const content = fact.toSay();
+      if (!content || this.append(call, "commentary", undefined, content, fact.sources)) {
+        delete fact.toSay;
+        return;
+      }
     }
     setTimeout(() => this.sayFact(call, key, fact), 100).unref?.();
   }
@@ -7191,7 +7190,7 @@ export class OpenAiLiveGateway {
     sources?: Sources;
     standing?: StandingRule;
     bare?: boolean;
-    toSay?: string;
+    toSay?: () => string | undefined;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;

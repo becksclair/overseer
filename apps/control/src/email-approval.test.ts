@@ -306,6 +306,7 @@ async function mailbox(
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
+    cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
     async run(code: string, signal?: AbortSignal) {
       const reply = (await runtime.binding.invoke(
@@ -801,10 +802,15 @@ test("a second card says what became of the one the owner had approved", async (
     await sending;
     expect(mail.changes[0]).toMatchObject({ to: "Mara" });
     expect(outcomes()).toEqual(["waiting", "approved", "not_run"]);
+    expect(mail.cardSince(first.approvalId)).toBeUndefined();
 
     const { agentId } = await spawn(false);
     const second = await mail.card();
     expect(mail.changes.at(-1)).toMatchObject({ state: "waiting", earlier: "not_run" });
+    expect(mail.cardSince(first.approvalId)).toMatchObject({
+      approvalId: second.approvalId,
+      state: "waiting",
+    });
     const { agents } = (
       (await binding.invoke("list_agents", {}, { toolCallId: "list" })) as {
         data: { agents: { agentId: string; approvalCard: string }[] };
@@ -1005,7 +1011,7 @@ for (const locale of ["en", "es-ES"] as const) {
       ["refused", undefined],
       ["unknown", undefined],
     ] as const) {
-      for (const toSay of [false, true]) {
+      for (const toSay of [undefined, "no card", "new card"] as const) {
         const about = { ...card, state, ...(earlier && { earlier }) };
         // The name stays a label inside its quotes, and a long one is what gets cut.
         const quoted = /"(?:\\.|[^"\\])*"/u.exec(told({ ...about, to: "Nora Lind" }, toSay))![0];
