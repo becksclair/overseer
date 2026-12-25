@@ -1268,6 +1268,14 @@ try {
         return Array.from(drawer.querySelectorAll(under)).filter(isCovered).length;
       });
       assert.equal(covered, 0, `The preview covers the head of the chat at ${width}`);
+      if (width < 880)
+        await page.waitForFunction(
+          () =>
+            document.querySelector("#start-session").getBoundingClientRect().bottom <=
+            document.querySelector("#chat-drawer").getBoundingClientRect().top,
+          null,
+          { timeout: 5_000 },
+        );
       await page.screenshot({ path: `test-results/whatsapp-preview-${width}.png` });
     }
     await page.locator("#chat-drawer-toggle").click();

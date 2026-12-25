@@ -480,6 +480,9 @@ export async function proveAnalysisMode({ app, page, useTheme }) {
   });
   assert.equal(await app.evaluate(() => globalThis.swapAttempts), 2);
 
+  // The window goes on after the captions, which the daemon never had. A new one forgets them.
+  await page.reload();
+  await openConversation(page);
   await proveAnalysisStart({ app, page, useTheme });
   await writeFile(
     "test-results/analysis-mode.json",
