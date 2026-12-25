@@ -1140,10 +1140,13 @@ type ActiveCall = {
   workEndedAt?: number;
   appends: number;
   /**
-   * Results sent to be said, by append id. Kept until the next user turn shows whether one arrived
-   * over their words. `atMs` is where Live put it on the session clock.
+   * Results sent to be said, by append id. Kept until a user turn shows whether one arrived over
+   * their words, or Live refuses it. `atMs` is where Live put it on the session clock.
    */
   sentResults: Map<string, { about: string; sources: Sources; atMs?: number }>;
+  /** What each side was heard to say while a result waited for that, as Live timed it. */
+  heardMeanwhile: Utterance[];
+  lastUserTurn?: { startMs: number; endMs: number };
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
   register: {
     current: Register;
@@ -1346,6 +1349,24 @@ function endProviderSession(socket: Socket) {
 
 const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
+
+type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
+
+/** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
+function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
+  const hers = heard.filter(
+    ({ role, startMs }) => role === "assistant" && startMs >= fromMs && startMs < toMs,
+  );
+  return (
+    hers.length > 0 &&
+    !hers.some((said) =>
+      heard.some(
+        ({ role, startMs, endMs }) =>
+          role === "user" && startMs < said.endMs && said.startMs < endMs,
+      ),
+    )
+  );
+}
 
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
@@ -2223,6 +2244,7 @@ export class OpenAiLiveGateway {
         visualTurnsById: new Map(),
         appends: 0,
         sentResults: new Map(),
+        heardMeanwhile: [],
         register: { current: restoredRegister, userTurns: 0, applied: 0 },
         background: [],
         meter: new LiveContextMeter(),
@@ -2882,7 +2904,11 @@ export class OpenAiLiveGateway {
       }
     } else if (event.type === "session.commentary.appended") {
       const sent = call.sentResults.get(event.client_event_id);
-      if (sent && Number.isFinite(event.start_ms)) sent.atMs = event.start_ms;
+      if (sent && Number.isFinite(event.start_ms)) {
+        sent.atMs = event.start_ms;
+        // The turn it arrived in can have closed before Live answered.
+        if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn);
+      }
     } else if (event.type === "session.started") {
       if (typeof event.session?.speech_eagerness === "string")
         this.diagnose(call, "session.started", {
@@ -2902,6 +2928,8 @@ export class OpenAiLiveGateway {
           });
         }
       }
+      // A result Live refused never reached her.
+      call.sentResults.delete(event.error?.client_event_id);
       const message = String(event.error?.message ?? event.error?.code ?? "unknown");
       if (this.isPendingSwapActive(call) && /session closed/iu.test(message)) return;
       this.opts.onError?.(
@@ -3368,6 +3396,12 @@ export class OpenAiLiveGateway {
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
     if (role === "user" && this.awaitingDesktopOnset(call)) return;
+    if (call.sentResults.size)
+      call.heardMeanwhile.push({
+        role,
+        startMs: Number(event.start_ms),
+        endMs: Number(event.end_ms),
+      });
     const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
     const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
@@ -3743,17 +3777,19 @@ export class OpenAiLiveGateway {
 
   /**
    * A result that arrives while they are still talking is easy to lose, so say that it did. Only
-   * an arrival strictly between their first and last word counts.
+   * an arrival strictly between their first and last word counts, and not one she then said in a
+   * gap of theirs: two phrases with a short pause between them are one turn.
    */
-  private noteResultsOverSpeech(call: ActiveCall, turn: OpenTurn): void {
+  private noteResultsOverSpeech(call: ActiveCall, turn: { startMs: number; endMs: number }): void {
     const prompts = openAiPrompts(call.locale);
     for (const [id, { about, sources, atMs }] of call.sentResults) {
       if (atMs === undefined || atMs >= turn.endMs) continue;
       call.sentResults.delete(id);
-      if (atMs <= turn.startMs) continue;
-      const note = prompts.functionOutput.cameWhileTalking(clip(about, 100, prompts.cutShort));
+      if (atMs <= turn.startMs || saidInAGap(call.heardMeanwhile, atMs, turn.endMs)) continue;
+      const note = prompts.functionOutput.cameWhileTalking(about);
       this.append(call, "thinking", undefined, note, sources);
     }
+    if (!call.sentResults.size) call.heardMeanwhile = [];
   }
 
   private discardOverlap(call: ActiveCall, turn: OpenTurn) {
@@ -3826,8 +3862,10 @@ export class OpenAiLiveGateway {
       this.requestRecallSwap(call);
       return;
     }
-    if (role === "user" && route && !turn.analysis && !call.privateExit)
-      this.noteResultsOverSpeech(call, turn);
+    if (role === "user" && route && !turn.analysis && !call.privateExit) {
+      call.lastUserTurn = { startMs: turn.startMs, endMs: turn.endMs };
+      this.noteResultsOverSpeech(call, call.lastUserTurn);
+    }
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
     if (role === "assistant" && !turn.analysis && !turn.analysisForgotten)
@@ -8533,7 +8571,7 @@ export class OpenAiLiveGateway {
       );
       const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
       call.sentResults.set(appendId("commentary", call.appends), {
-        about: about || summary,
+        about: clip(about || summary, 100, prompts.cutShort),
         sources,
       });
     };

@@ -1760,20 +1760,26 @@ describe("OpenAiLiveGateway", () => {
     async function conversation() {
       const live = dialogueHarness();
       await live.start();
-      /** Send an outcome, and have Live say where on the session clock it arrived. */
-      async function outcome(startMs: number, output: object = { status: "completed", summary }) {
+      async function send(output: object = { status: "completed", summary }) {
         await live.gateway.sendFunctionOutput({
           voiceSessionId: "voice-1",
           providerSessionId: "live_1",
           providerCallId: "item_1",
           output,
         });
+      }
+      const sentId = () => live.appends("commentary").at(-1)!.event_id;
+      /** Live says where on the session clock what was sent arrived. */
+      const acknowledge = (startMs: number) =>
         live.push({
           type: "session.commentary.appended",
-          client_event_id: live.appends("commentary").at(-1)!.event_id,
+          client_event_id: sentId(),
           start_ms: startMs,
           end_ms: startMs + 200,
         });
+      async function outcome(startMs: number, output?: object) {
+        await send(output);
+        acknowledge(startMs);
       }
       /** What she was told about the result, besides the result itself. */
       const notes = () =>
@@ -1781,7 +1787,7 @@ describe("OpenAiLiveGateway", () => {
           .appends("thinking")
           .map((frame) => String(frame.content))
           .filter((content) => content.includes(summary));
-      return { ...live, outcome, notes };
+      return { ...live, send, sentId, acknowledge, outcome, notes };
     }
 
     test("is noted once when it arrives while the owner is talking", async () => {
@@ -1816,6 +1822,55 @@ describe("OpenAiLiveGateway", () => {
       live.speak("user", 1_000, 1_500, "Sorry, one moment.");
       await pastTurnGap();
       live.speak("assistant", 1_700, 2_400, "is cancelled.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is not noted when she told it in a gap between their phrases", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And one more thing.");
+      await live.outcome(1_600);
+      live.speak("assistant", 1_900, 2_500, "The basil order is cancelled.");
+      live.speak("user", 2_700, 2_900, "Great.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is noted when she told it over their words", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while you are there, ");
+      await live.outcome(1_600);
+      live.speak("assistant", 1_900, 2_500, "The basil order is cancelled.");
+      live.speak("user", 2_200, 3_000, "look at the thyme too.");
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+    });
+
+    test("is noted once when Live places it after the turn has closed", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while ");
+      await live.send();
+      live.speak("user", 1_600, 3_000, "you are there, look at the thyme.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+      live.acknowledge(1_500);
+      expect(live.notes()).toHaveLength(1);
+      live.speak("user", 5_000, 6_000, "So?");
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+    });
+
+    test("is let go when Live refuses it", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while ");
+      await live.send();
+      live.push({
+        type: "error",
+        error: { code: "invalid", message: "too long", client_event_id: live.sentId() },
+      });
+      // Nothing would place a refused result. If something did, it is no longer waiting.
+      live.acknowledge(1_500);
+      live.speak("user", 1_600, 3_000, "you are there, look at the thyme.");
       await pastTurnGap();
       expect(live.notes()).toEqual([]);
     });
