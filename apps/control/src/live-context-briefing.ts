@@ -20,6 +20,7 @@ import {
 } from "./hindsight-collective.ts";
 import {
   AmbientSlots,
+  calendarOutdatesCalls,
   type AmbientItem,
   type AmbientOutcome,
   type AmbientSource,
@@ -1274,8 +1275,8 @@ export class LiveContextBriefingBuilder {
       ),
       section(
         isEs
-          ? "Llamadas recientes e hilos abiertos (entre sesiones):"
-          : "Recent calls & open loops (across sessions):",
+          ? `Llamadas recientes e hilos abiertos (entre sesiones). ${calendarOutdatesCalls["es-ES"]}:`
+          : `Recent calls & open loops (across sessions). ${calendarOutdatesCalls.en}:`,
         lines("episodes"),
         2_600,
       ),
