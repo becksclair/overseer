@@ -1383,7 +1383,10 @@ phoneLineForm.addEventListener("submit", (event) => {
 });
 function setServiceStatus(online: boolean) {
   // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
-  if (online && statusLabel.dataset.online !== "true") reminderStrip.refresh();
+  if (online && statusLabel.dataset.online !== "true") {
+    reminderStrip.refresh();
+    if (leftWaiting) void refreshSessionCatalog().catch(() => {});
+  }
   statusLabel.textContent = online ? "Online" : "Offline";
   statusLabel.dataset.online = String(online);
   statusLabel.dataset.healthy = String(online);
@@ -2539,7 +2542,8 @@ function updateComposerAvailability() {
   const waiting = heldTasks.list();
   renderWaitingMessages(waiting);
   if (identity && waiting.length) localStorage.setItem(WAITING_SESSION_KEY, identity.sessionId);
-  else if (identity) localStorage.removeItem(WAITING_SESSION_KEY);
+  else if (identity?.sessionId === localStorage.getItem(WAITING_SESSION_KEY))
+    localStorage.removeItem(WAITING_SESSION_KEY);
   const thinking =
     !!activeTaskId && !!identity && !pendingApproval && !pendingQuestion
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
@@ -3046,7 +3050,10 @@ async function refreshSessionCatalog() {
 function reopenWaitingConversation() {
   const item = catalogState().sessions.find(({ sessionId }) => sessionId === leftWaiting);
   leftWaiting = null;
-  if (item?.hasOutstandingWork && !identity && !running && !openingComposer) openCatalogItem(item);
+  const idle = !identity && !running && !openingComposer && !taskInput.value.trim();
+  if (!item?.hasOutstandingWork || !idle) return;
+  openCatalogItem(item);
+  taskInput.focus();
 }
 
 async function loadMoreSessionCatalog() {

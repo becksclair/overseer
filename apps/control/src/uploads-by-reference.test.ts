@@ -25,6 +25,7 @@ import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 
 useBrainDaemon();
@@ -65,8 +66,8 @@ async function startUploads() {
     workers.push({ prompt, task: "" });
     return createSubagent(agentId, selection, prompt, options);
   };
-  /** Conversations whose provider is out of reach, and those that are a phone call. */
-  const [outages, phoneCalls] = [new Set<string>(), new Set<string>()];
+  /** Conversations whose provider is out of reach. */
+  const outages = new Set<string>();
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
   async function startDaemon() {
     const coordinator = new BrainSubagentCoordinator({
@@ -101,7 +102,7 @@ async function startUploads() {
     ({ runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
       operators,
       brainSubagents: coordinator,
-      isPhoneCallSession: (id) => phoneCalls.has(id),
+      openAiRealtime: new FakePhoneRealtime(),
       recoveryRetryMs: 50,
     }));
   }
@@ -212,7 +213,16 @@ async function startUploads() {
     owner,
     ledger,
     outages,
-    phoneCalls,
+    /** Turns a conversation into a phone call until the returned function hangs up. */
+    async phoneCall(sessionId: string, connectionEpoch: number) {
+      await openCall(runtime!, sessionId, connectionEpoch, { sessionChannel: "phone_call" });
+      return () =>
+        fetch(`http://127.0.0.1:${runtime!.port}/v1/openai/calls`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch }),
+        });
+    },
     received: messenger.received,
     workers,
     stored,
@@ -490,15 +500,14 @@ test("a waiting message never runs in a phone call, and holds up no other", asyn
   await owner.leave("send", "Plan tomorrow", []);
   const other = await uploads.owner("other");
   await other.leave("other", "What day is it?", []);
-  uploads.phoneCalls.add("busy");
+  const hangUp = await uploads.phoneCall("busy", owner.socket.epoch);
 
   finish();
   await until(() => uploads.state("other") === "completed");
   expect(uploads.state("send")).toBe("queued");
   expect(JSON.stringify(uploads.requests)).not.toContain("Plan tomorrow");
 
-  uploads.phoneCalls.clear();
-  await uploads.owner("busy");
+  expect((await hangUp()).ok).toBe(true);
   await until(() => uploads.state("send") === "completed");
 }, 20_000);
 

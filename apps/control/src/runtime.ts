@@ -3785,6 +3785,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneCallSessions.delete(sessionId);
       (options.phoneLineControl ?? service?.phoneLineControl)?.unbindSessionDevice(sessionId);
       clearAutoPhoneTrustGate(sessionId);
+      // What its owner typed could not run during the call.
+      drainSoon();
     }
     if (endedPhoneErrandSession) {
       outboundErrands?.markCallEnding(endedPhoneErrandSession);
