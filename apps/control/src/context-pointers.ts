@@ -30,6 +30,8 @@ export const CONTEXT_POINTER_KINDS = [
   "routine_run",
   /** A session from before the main conversation. Only the other legs of it see this one. */
   "archived_session",
+  /** Lasting work with a goal. Its leg is a session of its own. */
+  "objective",
 ] as const;
 
 export const contextPointerKindSchema = z.enum(CONTEXT_POINTER_KINDS);
@@ -825,7 +827,7 @@ export function sliceUtf16Safe(value: string, maxUnits: number): string {
   return value.slice(0, end);
 }
 
-function clipAtWordBoundary(value: string, maxChars: number): string {
+export function clipAtWordBoundary(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const slice = sliceUtf16Safe(value, Math.max(1, maxChars - 1)).trimEnd();
   const wordEnd = slice.lastIndexOf(" ");
@@ -1453,14 +1455,21 @@ const lentPointer = (pointer: ContextPointer): ContextPointer => ({
   forkable: false,
 });
 
+/** Written by Kate, with everything that they draw on. */
+const TITLED_KINDS: ReadonlySet<ContextPointerKind> = new Set([
+  "episode",
+  "live_fork",
+  "objective",
+]);
+
 /**
- * Whether a call may be told what a pointer of another leg is about. That takes a call whose sources
- * are known, or the owner's own memory, and never what memory must not keep.
+ * Whether a call may be told what a pointer of another leg is about. That takes a call or objective
+ * whose sources are known, or the owner's own memory, and never what memory must not keep.
  */
 const isTitled = ({ kind, trust, sources }: ContextPointer) =>
   sources !== "kept-out" &&
   trust !== "fenced_phone_caller" &&
-  (trust === "owner_memory" || (areNamed(sources) && (kind === "episode" || kind === "live_fork")));
+  (trust === "owner_memory" || (areNamed(sources) && TITLED_KINDS.has(kind)));
 
 /** What a pointer draws on. One from before labels keeps the rule of its trust. */
 export const pointerSources = ({

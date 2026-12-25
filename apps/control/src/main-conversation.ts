@@ -14,7 +14,7 @@ import { hasSourceLabels, labelPointer, recordedSources } from "./source-labels.
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
  * and history, and nothing else: approvals, dispatch and device ownership stay with each session.
  */
-export type LegKind = "session" | "archived_session";
+export type LegKind = "session" | "archived_session" | "objective";
 
 /** Which events can become a message of the shared history. Must match the index below. */
 export const HISTORY_EVENT_TYPES =

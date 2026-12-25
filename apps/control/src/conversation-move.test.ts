@@ -359,7 +359,7 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         taskId: "task-kayak",
         ingestionPolicy: "exclude",
       });
-      ledger.database.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+      ledger.database.exec("PRAGMA user_version = 84");
     });
 
     using(path, (ledger) => {

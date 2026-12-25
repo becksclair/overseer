@@ -4,6 +4,8 @@ import {
   closeInterruptedRun,
   hasOpenExecution,
   executionStatus,
+  OBJECTIVE_EXECUTOR,
+  OPEN_STATES,
   RoutineRunner,
   validAction,
   type RoutineAction,
@@ -182,6 +184,14 @@ type RoutineRow = {
   /** The run whose unknown outcome paused this routine, until it is enabled again. */
   paused_by_run: string | null;
 };
+
+/** A one-time run has no later slot to make up for it, so it waits while the last one is open. */
+const IS_FREE = `NOT (kind = 'once' AND action IS NOT NULL AND EXISTS (
+  SELECT 1 FROM routine_executions e
+  WHERE e.routine_id = routines.routine_id AND e.state IN ${OPEN_STATES}))`;
+
+/** Objectives show their own checks. */
+const IS_ROUTINE = `json_extract(action, '$.executor') <> '${OBJECTIVE_EXECUTOR}'`;
 
 const ROUTINE_COLUMNS = `routine_id, kind, title, run_at, next_due_at, cron, missed_run_policy,
   timezone, created_at, revision, run_count, last_fired_at, client_request_id, paused_at, action, paused_by_run`;
@@ -652,6 +662,7 @@ export class ReminderStore {
       .query<RoutineRow, []>(
         `SELECT ${ROUTINE_COLUMNS} FROM routines
           WHERE paused_at IS NOT NULL AND action IS NOT NULL AND paused_by_run IS NOT NULL
+            AND ${IS_ROUTINE}
           ORDER BY paused_at DESC, routine_id ASC`,
       )
       .all()
@@ -1222,6 +1233,7 @@ export class ReminderStore {
       .query<Pick<RoutineRow, "paused_at" | "next_due_at">, [number]>(
         `SELECT paused_at, next_due_at FROM routines
           WHERE action IS NOT NULL AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
+            AND ${IS_ROUTINE}
           ORDER BY created_at DESC, routine_id ASC LIMIT ?`,
       )
       .all(FOREGROUND_LIST_LIMIT + 1);
@@ -1273,7 +1285,9 @@ export class ReminderStore {
   nextDueAt(): number | undefined {
     return (
       this.#database
-        .query<{ due: number | null }, []>("SELECT min(next_due_at) AS due FROM routines")
+        .query<{ due: number | null }, []>(
+          `SELECT min(next_due_at) AS due FROM routines WHERE ${IS_FREE}`,
+        )
         .get()?.due ?? undefined
     );
   }
@@ -1293,7 +1307,7 @@ export class ReminderStore {
       const due = this.#database
         .query<RoutineRow, [number]>(
           `SELECT ${ROUTINE_COLUMNS} FROM routines
-            WHERE next_due_at IS NOT NULL AND next_due_at <= ?
+            WHERE next_due_at IS NOT NULL AND next_due_at <= ? AND ${IS_FREE}
             ORDER BY next_due_at ASC, routine_id ASC`,
         )
         .all(now);

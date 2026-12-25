@@ -122,6 +122,8 @@ export {
   type PlanChecklistPanelApi,
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
+export type { ObjectivesPanelApi } from "./objectives-api.ts";
+export { ObjectivesPanel } from "./objectives-panel.tsx";
 export { callCostReceipt, dismissCallReceipt } from "./call-cost.ts";
 export {
   UsagePanel,

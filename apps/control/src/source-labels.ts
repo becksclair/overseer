@@ -272,8 +272,8 @@ export function labelPointer(
   kind: string,
   refId: string,
 ): void {
-  // A routine reads for itself, which nothing recorded.
-  if (kind === "routine_run" || !hasSourceLabels(database)) return;
+  // A routine reads for itself, which nothing recorded. An objective writes its own labels.
+  if (kind === "routine_run" || kind === "objective" || !hasSourceLabels(database)) return;
   const known =
     kind === "subagent"
       ? [helperWorkSources(database, sessionId, refId)]
