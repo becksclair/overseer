@@ -5557,7 +5557,7 @@ test("spells out the codes the owner's side marked", async () => {
   });
   if (dialed.status !== "dialing") throw Error(dialed.status);
   const { renderedPrompt, goal, mandate } = dialed.brief;
-  expect(renderedPrompt).toContain("HBNVDT (say it as: H, B for Bravo, N for November,");
+  expect(renderedPrompt).toContain("HBNVDT (say it as: H for Hotel, B for Bravo, N for November,");
   expect(renderedPrompt).toContain("CEMENT (say it as: C for Charlie,");
   expect(renderedPrompt).toContain("ACME paid for both.");
   expect(goal).toEndWith("booking HBNVDT is on time");
