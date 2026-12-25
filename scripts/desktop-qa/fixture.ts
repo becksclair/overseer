@@ -295,6 +295,9 @@ process.on("SIGUSR2", () => {
 });
 const service = createControlService({
   hasLiveCall: () => isOnCall,
+  onSeen: (sessionId) => {
+    if (conversation) console.log(JSON.stringify({ seen: sessionId }));
+  },
   conversation: new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,

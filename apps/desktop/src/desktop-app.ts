@@ -1481,7 +1481,9 @@ const presentCaption = createCaptionPresenter((label) => {
 const assetUrl = (id: string, sessionId?: string) =>
   `overseer-asset://session/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
 const seenReporter = createSeenReporter({
+  // Without a connection nobody hears it, so it waits for the next one.
   showing: () =>
+    identity !== undefined &&
     desktopWindowFocused &&
     !document.hidden &&
     chatDrawer.dataset.open === "true" &&
@@ -3372,6 +3374,7 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
     connecting = undefined;
   }
   updateComposerAvailability();
+  seenReporter.check();
 }
 
 let stopWaitingForControl: (() => void) | undefined;

@@ -54,6 +54,8 @@ function setup() {
   return { daemon, delivery, command };
 }
 
+const unclear = () => new Error("Ask again");
+
 test("a command whose answer was lost runs once and is settled where it was sent", async () => {
   const { daemon, delivery, command } = setup();
   daemon.losing = ["answer"];
@@ -96,7 +98,6 @@ test("a command is not sent to another leg than the one it was for", async () =>
 });
 
 test("an answer to an approval is only looked up after a lost receipt", async () => {
-  const unclear = () => new Error("Ask again");
   const arrived = setup();
   arrived.daemon.losing = ["answer"];
   expect((await arrived.delivery.deliverOnce(arrived.command, unclear)).sent).toBe(true);

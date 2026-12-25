@@ -82,6 +82,10 @@ export async function proveConversation({ page, daemon, marker, useTheme, resize
 
   await send("Is there a dog fee?");
   await says("Noted: Is there a dog fee?");
+  // What was read here is no longer new on the phone.
+  for (const leg of [marker, "qa-phone-leg"])
+    for (const since = Date.now(); !daemon.seenLegs.has(leg); await page.waitForTimeout(100))
+      assert(Date.now() - since < 10_000, `The daemon was not told that ${leg} was read`);
 
   // Older messages of both devices come as the reader gets there.
   await page.waitForFunction(() => {

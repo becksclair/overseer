@@ -92,7 +92,13 @@ async function startDaemon() {
   ]);
   ({ port } = JSON.parse(line));
   assert(Number.isInteger(port) && port > 0);
+  lines.on("line", (entry) => {
+    const { seen } = JSON.parse(entry);
+    if (seen) seenLegs.add(seen);
+  });
 }
+/** The legs that the daemon knows the owner has read in the app. */
+const seenLegs = new Set();
 async function stopDaemon() {
   if (!fixture) return;
   if (fixture.exitCode === null && fixture.signalCode === null) fixture.kill("SIGTERM");
@@ -1421,6 +1427,7 @@ try {
         start: startDaemon,
         stop: stopDaemon,
         toggleCall: () => fixture.kill("SIGUSR2"),
+        seenLegs,
       },
     });
     const video = page.video();
