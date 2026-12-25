@@ -3427,12 +3427,13 @@ let visiting: string | undefined;
 /** Sends Reset or a deletion. The chat goes on by itself afterwards, in whatever leg is next. */
 function changeHistory(change: HistoryChange): Promise<unknown> {
   const work = lifecycleTask.then(async () => {
-    if (!identity) throw new Error("Not connected right now. Try again in a moment.");
+    // The last change ended the connection a moment ago.
+    const connected = await ensureControl();
     isConnectionBusy = true;
     startButton.disabled = true;
     updateComposerAvailability();
     try {
-      if (change.action === "reset" && change.item.sessionId !== identity.sessionId)
+      if (change.action === "reset" && change.item.sessionId !== connected.sessionId)
         await visit(change.item);
       return await sendHistoryChange(change);
     } finally {
@@ -3493,10 +3494,8 @@ mountHistoryPanel(
     retry: (deletionOperationId) =>
       readHistory(window.overseer.history.retry(desktopClientId, deletionOperationId)),
     change: changeHistory,
-    blocked() {
-      if (running) return "End the call first.";
-      if (!identity) return "Not connected right now. Try again in a moment.";
-    },
+    deletesAllDevices: true,
+    blocked: () => (running ? "End the call first." : undefined),
   },
   "devices-panel",
 );
