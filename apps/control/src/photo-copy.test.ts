@@ -54,14 +54,21 @@ describe.skipIf(!sharp)("a copy to send as a photo", () => {
     await expect(photoCopy(photo, { maxBytes: 100 })).rejects.toThrow("too large");
   });
 
-  test("leaves out what a JPEG carries beside its picture", async () => {
+  test("leaves out what a file carries beside its picture", async () => {
     const plain = await solid(300, 400).jpeg().toBuffer();
     const comment = Buffer.from("\xff\xfe\0\x06home", "latin1");
     const noted = Buffer.concat([plain.subarray(0, 2), comment, plain.subarray(2)]);
     // Like a motion photo, which has its video after the picture.
     const motion = Buffer.concat([plain, Buffer.from("video of the same moment")]);
-    for (const jpeg of [noted, motion]) {
-      const copy = (await photoCopy(jpeg))!;
+    // A marker may have padding before it.
+    const padded = Buffer.concat([noted.subarray(0, 2), Buffer.from([0xff]), noted.subarray(2)]);
+    const photo = await phonePhoto(300, 400);
+    const located = Buffer.concat([photo.subarray(0, 2), Buffer.from([0xff]), photo.subarray(2)]);
+    expect(await lookOf((await photoCopy(located))!.bytes)).toMatchObject({ redOnTop: true });
+    // Like a cropped screenshot that still holds the rest.
+    const cropped = Buffer.concat([await solid(300, 400).png().toBuffer(), Buffer.from("home")]);
+    for (const picture of [noted, motion, padded, cropped]) {
+      const copy = (await photoCopy(picture))!;
       expect(Buffer.from(copy.bytes).toString("latin1")).not.toMatch(/home|video/);
     }
   });

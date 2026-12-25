@@ -571,6 +571,35 @@ describe("daemon attachment spool", () => {
     },
   );
 
+  test.skipIf(!sharp || !decodesHeic)(
+    "a conversation deleted while a HEIC photo is recorded leaves nothing behind",
+    async () => {
+      const { ledger, epoch, store } = setup();
+      const register = ledger.registerAttachment.bind(ledger);
+      let swept: Promise<void> | undefined;
+      ledger.registerAttachment = (record) => {
+        register(record);
+        queueMicrotask(() => {
+          ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("session-1");
+          swept = store.sweep();
+        });
+      };
+      await store
+        .upload({
+          sessionId: "session-1",
+          ownerId: "desktop-client",
+          epoch,
+          filename: "IMG_1.heic",
+          body: body(new Uint8Array(HEIC_PHOTO)),
+        })
+        .catch(() => undefined);
+      await swept;
+      expect(readdirSync(store.root)).toEqual([]);
+      await store.close();
+      ledger.close();
+    },
+  );
+
   test("streams, sniffs, atomically binds in order, and resolves verified bytes", async () => {
     const { ledger, epoch, store } = setup();
     const first = await store.upload({

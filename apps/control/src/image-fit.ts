@@ -406,6 +406,11 @@ function jpegHidesData(jpeg: Buffer): boolean {
   let at = 2;
   while (jpeg[at] === 0xff && jpeg[at + 1] !== 0xda) {
     const marker = jpeg[at + 1]!;
+    // Any number of these may stand before a marker.
+    if (marker === 0xff) {
+      at++;
+      continue;
+    }
     const segment = jpeg.subarray(at + 4, at + 16).toString("latin1");
     const drawing = marker === 0xe0 || marker === 0xee || segment.startsWith("ICC_PROFILE\0");
     if (marker === 0xfe || (marker >= 0xe0 && marker <= 0xef && !drawing)) return true;
@@ -413,6 +418,14 @@ function jpegHidesData(jpeg: Buffer): boolean {
   }
   // Within the picture's own data this mark cannot occur, so the first one is its end.
   return jpeg.indexOf("ffd9", at, "hex") + 2 < jpeg.length;
+}
+
+/** Whether a PNG goes on after its end, as cropped screenshots of some phones do. */
+function pngGoesOn(png: Buffer): boolean {
+  let at = 8;
+  while (at + 12 < png.length && png.toString("latin1", at + 4, at + 8) !== "IEND")
+    at += 12 + png.readUInt32BE(at);
+  return at + 12 < png.length;
 }
 
 /**
@@ -443,11 +456,11 @@ export async function photoCopy(
     PHOTO_MAX_SIDE / Math.max(across, down),
     Math.sqrt(PHOTO_MAX_PIXELS / (across * down)),
   );
-  const plain =
-    format === "jpeg"
-      ? !heic && !jpegHidesData(source)
-      : format === "png" && !(about.exif ?? about.xmp ?? about.iptc ?? about.comments);
-  if (plain && fit === 1 && source.byteLength <= maxBytes) return undefined;
+  const details = about.exif ?? about.xmp ?? about.iptc ?? about.comments;
+  const ready =
+    (format === "jpeg" && !heic && !jpegHidesData(source)) ||
+    (format === "png" && !pngGoesOn(source));
+  if (ready && !details && fit === 1 && source.byteLength <= maxBytes) return undefined;
 
   const transparent = hasAlpha === true && !(await sharp(source).stats()).isOpaque;
   for (const [quality, step] of PHOTO_STEPS) {

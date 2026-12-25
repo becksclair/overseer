@@ -96,6 +96,7 @@ export class AttachmentStore {
     if (!input.body) throw new Error("Attachment body is required");
     const id = randomUUID();
     const temporaryPath = join(this.root, `${TEMPORARY_PREFIX}${id}`);
+    const temporaryHeic = join(this.root, `${TEMPORARY_PREFIX}${randomUUID()}`);
     const handle = await open(temporaryPath, "wx", 0o600);
     const hash = createHash("sha256");
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -141,6 +142,7 @@ export class AttachmentStore {
         await handle.truncate(0);
         await handle.write(jpeg, 0, jpeg.byteLength, 0);
         sizeBytes = jpeg.byteLength;
+        await writeFile(temporaryHeic, heic, { mode: 0o600, flush: true });
       }
       const mime = jpeg
         ? "image/jpeg"
@@ -162,10 +164,11 @@ export class AttachmentStore {
         connectionEpoch: input.epoch,
         createdAt: Date.now(),
       };
-      // The row comes first: a crash between the two leaves a row and a temporary file, which expire.
+      // The row comes first: a crash after it leaves a row and temporary files, which expire. Nothing
+      // may wait between these steps, or a session deleted meanwhile leaves its files behind.
       this.ledger.registerAttachment(metadata);
       registered = true;
-      if (jpeg) await writeFile(join(this.root, keptName(id, heic)), heic, { mode: 0o600 });
+      if (jpeg) renameSync(temporaryHeic, join(this.root, keptName(id, heic)));
       renameSync(temporaryPath, join(this.root, id));
       return {
         id: metadata.id,
@@ -181,6 +184,7 @@ export class AttachmentStore {
         // Already closed after a successful stream.
       }
       await rm(temporaryPath, { force: true });
+      await rm(temporaryHeic, { force: true });
       if (registered)
         await this.cleanUp(async () => {
           await this.removeKept(id);
