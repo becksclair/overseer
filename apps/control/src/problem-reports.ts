@@ -121,16 +121,15 @@ export class ProblemReports {
           .replay(report.sessionId, boundary.context_start)
           .events.filter((event) => event.sequence <= boundary.through_sequence)
       : [];
-    const events = recorded
-      .filter((event) => !cleared?.hides(event))
-      .map(({ sequence, createdAt, type, source, taskId, payload }) => ({
-        sequence,
-        createdAt,
-        type,
-        source,
-        taskId,
-        payload,
-      }));
+    const kept = recorded.filter((event) => !cleared?.hides(event));
+    const events = kept.map(({ sequence, createdAt, type, source, taskId, payload }) => ({
+      sequence,
+      createdAt,
+      type,
+      source,
+      taskId,
+      payload,
+    }));
     const leftOutAfterReset = recorded.length - events.length;
     const evidence = {
       platform: report.platform,
@@ -155,6 +154,14 @@ export class ProblemReports {
       ].join("\n\n"),
       images: report.images,
       choice: report.choice,
+      // It can take a while until T3 Code is ready for it.
+      assertCurrent: () => {
+        if (report.sessionId && kept.some(readCleared(db, report.sessionId).hides))
+          throw new ReportRequestError(
+            "The conversation was reset while the report was being sent. Send it again to report without what was cleared.",
+            409,
+          );
+      },
     })
       .then((value) => {
         const result = problemReportResultSchema.parse(value);

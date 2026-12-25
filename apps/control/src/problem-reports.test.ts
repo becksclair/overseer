@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "bun:test";
 import type { ProblemReportLaunch } from "@overseer/operator-contract";
-import { append, reset, startSession } from "./main-conversation-fixture.ts";
+import { append, exchange, reset, startSession } from "./main-conversation-fixture.ts";
 import { PROBLEM_REPORT_SKILL_PATH, ProblemReports } from "./problem-reports.ts";
 import { createControlService, Ledger } from "./service.ts";
 import { startBoundSession } from "./test-support.ts";
@@ -83,7 +83,7 @@ test("report retries send the original conversation once and return its receipt 
     expect(await first.json()).toEqual(receipt);
     expect(await second.json()).toEqual(receipt);
     expect(calls).toHaveLength(2);
-    expect(calls[1]).toEqual(calls[0]);
+    expect(calls[1]).toEqual({ ...calls[0]!, assertCurrent: expect.any(Function) });
     expect(calls[0]!.message).toStartWith("Full send this Overseer problem report");
     expect(calls[0]!.message).toContain("The user authorizes the GitHub issue");
     expect(calls[0]!.message).toContain(PROBLEM_REPORT_SKILL_PATH);
@@ -158,6 +158,43 @@ test("a report leaves out what a Reset cleared, and says how much", async () => 
     expect(messages[1]).toMatch(/"leftOutAfterReset":[1-9]/u);
     expect(messages[2]).toContain("What is the weather?");
     expect(messages[2]).toContain('"leftOutAfterReset":1}');
+  } finally {
+    ledger.close();
+  }
+});
+
+test("a report that a Reset overtakes is not sent, and can be sent again without the words", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    startSession(ledger, "session");
+    exchange(ledger, "session", "What is the surprise?", "A kayak.");
+    const messages: string[] = [];
+    let isOvertaken = true;
+    const reports = new ProblemReports(ledger, async ({ message, assertCurrent }) => {
+      assertCurrent!();
+      if (isOvertaken) reset(ledger, "session");
+      isOvertaken = false;
+      assertCurrent!();
+      messages.push(message);
+      return { threadId: "repair", link: "https://t3.example/threads/env/repair" };
+    });
+    const report = {
+      requestId: crypto.randomUUID(),
+      sessionId: "session",
+      description: "Correct the reply",
+      platform: "desktop" as const,
+      appVersion: "1.2.3",
+      images: [],
+    };
+    await expect(reports.submit(report)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("Send it again"),
+    });
+    expect(messages).toEqual([]);
+
+    await reports.submit(report);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).not.toContain("kayak");
   } finally {
     ledger.close();
   }
