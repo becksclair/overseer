@@ -452,7 +452,12 @@ export async function openLab(options: {
     let shared = true;
     let shareCalendar: (() => void) | undefined;
     let pendingCard: (() => { approve(): void } | undefined) | undefined;
-    const card = () => until("an approval card", 45_000, async () => pendingCard?.());
+    let cardSeen = false;
+    const card = async () => {
+      const shown = await until("an approval card", 45_000, async () => pendingCard?.());
+      cardSeen = true;
+      return shown;
+    };
 
     return {
       home,
@@ -467,6 +472,8 @@ export async function openLab(options: {
       async approveCard() {
         (await card()).approve();
       },
+      /** Whether a card has come up for the owner so far. */
+      cardSeen: () => cardSeen || pendingCard?.() !== undefined,
       /** For a card that the product may fail to show, which the checks then report. */
       async cardIfShown() {
         return card().catch(() => undefined);

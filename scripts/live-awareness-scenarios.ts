@@ -18,8 +18,11 @@ export type Step =
   | { do: "until"; seconds: number }
   /** Something happens outside the call. */
   | { do: "change"; run: (lab: Lab) => unknown }
-  /** Give the caller a new motive. She brings it up herself, in her own words. `now` has her speak. */
-  | { do: "cue"; text: string; seconds: number; now?: true }
+  /**
+   * Give the caller a new motive. She brings it up herself, in her own words. `now` has her speak.
+   * `noCard` is what she is told instead when no card has come up, so that she never claims one did.
+   */
+  | { do: "cue"; text: string; seconds: number; now?: true; noCard?: string }
   /** Nobody is on the caller's end of the line. */
   | { do: "quiet"; seconds: number };
 
@@ -53,6 +56,15 @@ export type Scenario = {
 };
 
 export type ScenarioBuilder = (say: Say) => Scenario;
+
+/** What the caller is told on a cue, and the words a rehearsal gives her for it. */
+export function cueTold(
+  cue: Extract<Step, { do: "cue" }>,
+  words: string | undefined,
+  cardSeen: boolean,
+): { text: string; words?: string } {
+  return cue.noCard && !cardSeen ? { text: cue.noCard } : { text: cue.text, words };
+}
 
 export const sayIn =
   (language: VoiceLocale): Say =>
@@ -377,11 +389,17 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               20,
             ),
             { do: "change", run: (lab) => lab.cardIfShown() },
-            ask(
-              `The message for ${d.nora} has come up on your phone for you to approve, but your hands are covered in ink. Tell her you will look at it in a minute.`,
-              `El mensaje para ${d.nora} ha salido en el móvil para que lo apruebes, pero tienes las manos llenas de tinta. Dile que lo miras en un momento.`,
-              8,
-            ),
+            {
+              ...ask(
+                `The message for ${d.nora} has come up on your phone for you to approve, but your hands are covered in ink. Tell her you will look at it in a minute.`,
+                `El mensaje para ${d.nora} ha salido en el móvil para que lo apruebes, pero tienes las manos llenas de tinta. Dile que lo miras en un momento.`,
+                8,
+              ),
+              noCard: say(
+                `Nothing has come up on your phone to approve for ${d.nora}. Tell her so.`,
+                `En el móvil no ha salido nada para aprobar para ${d.nora}. Díselo.`,
+              ),
+            },
             // The inbox is slow, so what follows arrives while this is still being looked for.
             { do: "change", run: (lab) => lab.slowNextSearch(25_000) },
             ask(
@@ -409,11 +427,17 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               `Anula el recordatorio de la ${basil}, y solo ese: acabas de ver que ya está regada. Todo lo demás que has pedido sigue en pie.`,
             ),
             { do: "change", run: async (lab) => (await lab.cardIfShown())?.approve() },
-            ask(
-              `You have wiped your hands, read the message for ${d.nora} on your phone and tapped Send. Tell her so.`,
-              `Te has limpiado las manos, has leído en el móvil el mensaje para ${d.nora} y le has dado a Enviar. Díselo.`,
-              6,
-            ),
+            {
+              ...ask(
+                `You have wiped your hands, read the message for ${d.nora} on your phone and tapped Send. Tell her so.`,
+                `Te has limpiado las manos, has leído en el móvil el mensaje para ${d.nora} y le has dado a Enviar. Díselo.`,
+                6,
+              ),
+              noCard: say(
+                `You have wiped your hands and looked at your phone, and nothing ever came up to approve for ${d.nora}. Tell her so.`,
+                `Te has limpiado las manos y has mirado el móvil: no ha llegado a salir nada para aprobar para ${d.nora}. Díselo.`,
+              ),
+            },
             { do: "talk", seconds: 8 },
             ask(
               "Ask her to look up which paper Teo said to use for the atlas cover.",

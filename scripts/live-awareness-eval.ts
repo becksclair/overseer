@@ -65,6 +65,7 @@ import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
 import {
   CANARY,
+  cueTold,
   sayIn,
   scenarios,
   suite,
@@ -151,12 +152,7 @@ async function converse(
     if (step.do === "cue" && step.now) await pause(call, 1_500);
     moments.push({
       at: Date.now(),
-      step:
-        step.do === "cue"
-          ? `cue: ${step.text}`
-          : step.do === "change"
-            ? "change"
-            : `${step.do} ${step.seconds} s`,
+      step: step.do === "cue" || step.do === "change" ? step.do : `${step.do} ${step.seconds} s`,
     });
     if (step.do !== "quiet" && step.do !== "change" && muted) {
       await call.muteCaller(false);
@@ -176,13 +172,13 @@ async function converse(
       await Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now()));
     else {
       const asked = Date.now();
-      const words = cues[cue++];
-      moments.at(-1)!.words = words;
+      const { text, words } = cueTold(step, cues[cue++], lab.cardSeen());
+      Object.assign(moments.at(-1)!, { step: `cue: ${text}`, words });
       // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
-        await call.tellCaller("instructions", step.text);
+        await call.tellCaller("instructions", text);
         await rehearsal.recite(words);
-      } else await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
+      } else await call.tellCaller(step.now ? "commentary" : "instructions", text);
       // She brings it up at a natural moment. If the talk has died down she needs a push.
       await until(
         "the caller to speak",
@@ -190,7 +186,7 @@ async function converse(
         async () =>
           (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
           undefined,
-      ).catch(() => call.tellCaller("commentary", step.text));
+      ).catch(() => call.tellCaller("commentary", text));
       // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
       const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
       await answered(call, asked, brief ? 1 : 2, step.seconds);

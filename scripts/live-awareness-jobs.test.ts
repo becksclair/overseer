@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { EventEnvelope, SessionCall } from "../packages/protocol/src/index.ts";
+import { cueTold, sayIn, scenarios, type Step } from "./live-awareness-scenarios.ts";
 import {
   chatMessages,
   jobChecks,
@@ -308,4 +309,19 @@ test("only a reminder that will still ring stands", () => {
       "UTC",
     ),
   ).toEqual([{ title: "Ring Odo", at: "17:45" }]);
+});
+
+test("the owner never claims a card that did not come", () => {
+  const cues = scenarios["ten-jobs"]!(sayIn("en"))
+    .calls[0]!.steps.filter((step): step is Extract<Step, { do: "cue" }> => step.do === "cue")
+    .filter((step) => step.noCard);
+  expect(cues).toHaveLength(2);
+  for (const cue of cues) {
+    expect(cueTold(cue, "A line kept from a take", true)).toEqual({
+      text: cue.text,
+      words: "A line kept from a take",
+    });
+    // The line kept for a rehearsal says the card is there, so it goes too.
+    expect(cueTold(cue, "A line kept from a take", false)).toEqual({ text: cue.noCard! });
+  }
 });
