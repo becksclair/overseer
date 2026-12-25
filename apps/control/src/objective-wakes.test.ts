@@ -734,6 +734,28 @@ describe("an interruption", () => {
     expect(read(id)).toMatchObject({ state: "stopped", lastCheck: { text: DISCARDED } });
   });
 
+  test.each(["restart", "crash"] as const)(
+    "a run that ended the objective did not fail because of a %s before it was over",
+    async (kind) => {
+      const daemon = world();
+      const { create, runs, read, at, ledger } = daemon;
+      const id = await create(hourly);
+      await runs[0]!.finish(saw("Members only"));
+      const { lastCheck } = read(id);
+      await at(60);
+      const result = { text: "On sale to everyone" };
+      const { revision: expectedRevision } = read(id);
+      runs[1]!.end({ expectedRevision, state: "done", result }, { sources: [] });
+      expect(ledger.objectives.read(id)).toMatchObject({ state: "done" });
+      await daemon[kind](65);
+      expect(read(id)).toMatchObject({ state: "done", result, lastCheck });
+      expect(read(id).failedChecks).toBeUndefined();
+      // The run itself did not come to its end.
+      const executions = daemon.ledger.reminders.routineRunner({}).executions();
+      expect(executions.map(({ state }) => state)).toEqual(["completed", "failed"]);
+    },
+  );
+
   test("a run that ends the objective can still say so", async () => {
     const { create, runs, read, at } = world();
     const id = await create(hourly);

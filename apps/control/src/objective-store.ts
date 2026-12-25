@@ -354,12 +354,14 @@ export class ObjectiveStore {
   /**
    * Records what became of a look, once for each run, and when the next one is. Whatever was decided
    * meanwhile about how it goes on stands, and one that ended keeps what it ended with. A failed look
-   * is tried again, and says nothing about what it looked for.
+   * is tried again, and says nothing about what it looked for. One that was cut off after the end has
+   * nothing to say.
    */
   recordCheck(id: string, check: CheckRecord): void {
     inOneTransaction(this.#database, () => {
       const current = this.read(id);
       if (!current || current.lastCheck?.runId === check.runId) return;
+      if (check.isInterrupted && !isObjectiveOpen(current)) return;
       const now = this.#now().toISOString();
       const { runId, outcome } = check;
       const isRemoved =

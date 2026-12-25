@@ -413,7 +413,8 @@ export class ObjectiveWakes {
     if (this.#unsaved.has(claim.runId)) this.#saveAgain(claim.runId);
     // It can only read and write to the owner, so it can go again.
     else this.#recordInterruption(id, claim, "It was cut off before its result was saved");
-    return this.#store.read(id)?.lastCheck?.outcome === "completed"
+    const last = this.#store.read(id)?.lastCheck;
+    return last?.runId === claim.runId && last.outcome === "completed"
       ? { status: "completed" }
       : FAILED;
   }
