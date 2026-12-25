@@ -68,6 +68,29 @@ type ChangeDecision =
 export type ReminderPauseDecision = ChangeDecision;
 export type ReminderMoveDecision = ChangeDecision;
 
+/** What a settled or closed card came to, in the words of someone who cannot see it. */
+const CARD_STATE = {
+  superseded: "unanswered",
+  claimed: "unknown",
+  indeterminate: "unknown",
+  paused: "done",
+  moved: "done",
+  denied: "declined",
+  elapsed: "failed",
+  stale: "failed",
+  absent: "failed",
+  failed: "failed",
+} as const satisfies Record<Exclude<ChangeStatus, "pending">, string>;
+
+export type ReminderCardReport = {
+  action: ChangeAction;
+  title: string;
+  timezone: string;
+  /** The new time a move asks for. */
+  toDueAt?: number;
+  state: "waiting" | (typeof CARD_STATE)[keyof typeof CARD_STATE];
+};
+
 type ChangeRow = {
   approval_id: string;
   session_id: string;
@@ -230,11 +253,13 @@ class DaemonReminderChanges {
         }
         if (!reminder) return "unavailable";
         const approvalId = `${PREFIX[proposal.action]}${randomUUID()}`;
-        // A move's card closes before either slot arrives: after that it can only be stale.
-        const expiresAt =
-          target === null
-            ? now + CHANGE_LIFETIME_MS
-            : Math.min(now + CHANGE_LIFETIME_MS, reminder.nextDueAt, target);
+        // A card closes before the slot it would change, or move to, arrives: after that it can
+        // only be stale.
+        const expiresAt = Math.min(
+          now + CHANGE_LIFETIME_MS,
+          reminder.nextDueAt,
+          target ?? Infinity,
+        );
         this.database
           .query(
             `INSERT INTO daemon_reminder_pauses
@@ -405,6 +430,20 @@ class DaemonReminderChanges {
     } catch {
       return this.reconcile(command, action, revisionBefore);
     }
+  }
+
+  /** The card behind `approvalId` as it stands now. */
+  report(approvalId: string, action: ChangeAction): ReminderCardReport | undefined {
+    const row = this.change(approvalId, action);
+    if (!row) return;
+    const open = row.expires_at > this.now() ? "waiting" : "unanswered";
+    return {
+      action,
+      title: row.title,
+      timezone: row.timezone,
+      ...(row.target_due_at !== null && { toDueAt: row.target_due_at }),
+      state: row.status === "pending" ? open : CARD_STATE[row.status],
+    };
   }
 
   /** Waits for the owner's durable answer; a run that ends or loses its owner withdraws the card. */
@@ -620,6 +659,10 @@ export class DaemonReminderPauses {
     return this.changes.respond(command, currentScope, "pause");
   }
 
+  report(approvalId: string) {
+    return this.changes.report(approvalId, "pause");
+  }
+
   awaitDecision(
     approvalId: string,
     options: { signal?: AbortSignal; isCurrent: () => boolean },
@@ -674,6 +717,10 @@ export class DaemonReminderMoves {
 
   respond(command: DaemonApprovalCommand, currentScope: () => DaemonToolScope | undefined) {
     return this.changes.respond(command, currentScope, "move");
+  }
+
+  report(approvalId: string) {
+    return this.changes.report(approvalId, "move");
   }
 
   awaitDecision(

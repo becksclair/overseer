@@ -178,8 +178,8 @@ export { OPENAI_LIVE_MODEL } from "./live-http.ts";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 /** Commentary and context appends take up to 500 tokens; stay well inside that. */
 const MAX_APPEND_CHARS = 1_600;
-/** What one full append can cost. */
-const APPEND_TOKENS = 500;
+/** What one full append can cost. A byte is a conservative token bound, so also a note's most bytes. */
+export const APPEND_TOKENS = 500;
 const CONTEXT_TOKENS = 128_000;
 /** Live replaces its history with a short one past this share of the context. */
 const COMPACTION_RATIO = 0.9;
@@ -848,6 +848,7 @@ type WatchFact = {
   sources: Sources;
   standing?: StandingRule;
   toldWhenSending?: true;
+  bare?: boolean;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -1140,6 +1141,14 @@ type ActiveCall = {
   work?: { callId: string; folded: string[]; nudges: number; startedAt: number; timer?: Timer };
   workEndedAt?: number;
   appends: number;
+  /**
+   * Results sent to be said, by append id. Kept until a user turn shows whether one arrived over
+   * their words, or Live refuses it. `atMs` is where Live put it on the session clock.
+   */
+  sentResults: Map<string, { about: string; sources: Sources; atMs?: number }>;
+  /** What each side was heard to say while a result waited for that, as Live timed it. */
+  heardMeanwhile: Utterance[];
+  lastUserTurn?: { startMs: number; endMs: number };
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
   register: {
     current: Register;
@@ -1341,6 +1350,26 @@ function endProviderSession(socket: Socket) {
 }
 
 const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
+
+type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
+
+/** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
+function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
+  const hers = heard.filter(
+    ({ role, startMs }) => role === "assistant" && startMs >= fromMs && startMs < toMs,
+  );
+  return (
+    hers.length > 0 &&
+    !hers.some((said) =>
+      heard.some(
+        ({ role, startMs, endMs }) =>
+          role === "user" && startMs < said.endMs && said.startMs < endMs,
+      ),
+    )
+  );
+}
+
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
 
@@ -2250,6 +2279,8 @@ export class OpenAiLiveGateway {
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
+        sentResults: new Map(),
+        heardMeanwhile: [],
         register: { current: restoredRegister, userTurns: 0, applied: 0 },
         background: [],
         meter: new LiveContextMeter(),
@@ -2912,6 +2943,13 @@ export class OpenAiLiveGateway {
           );
         }
       }
+    } else if (event.type === "session.commentary.appended") {
+      const sent = call.sentResults.get(event.client_event_id);
+      if (sent && Number.isFinite(event.start_ms)) {
+        sent.atMs = event.start_ms;
+        // The turn it arrived in can have closed before Live answered.
+        if (call.lastUserTurn) this.noteResultsOverSpeech(call, call.lastUserTurn);
+      }
     } else if (event.type === "session.started") {
       if (typeof event.session?.speech_eagerness === "string")
         this.diagnose(call, "session.started", {
@@ -2931,6 +2969,8 @@ export class OpenAiLiveGateway {
           });
         }
       }
+      // A result Live refused never reached her.
+      call.sentResults.delete(event.error?.client_event_id);
       const message = String(event.error?.message ?? event.error?.code ?? "unknown");
       if (this.isPendingSwapActive(call) && /session closed/iu.test(message)) return;
       this.opts.onError?.(
@@ -2998,7 +3038,7 @@ export class OpenAiLiveGateway {
           ...[...call.watchFacts.values()]
             .filter(({ standing }) => !standing)
             .slice(-2)
-            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, ""))),
+            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, prompts.cutShort))),
         ]);
       const spoken = state(call.results.map((result) => withSpokenCodes(result, call.locale)));
       return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state(call.results);
@@ -3397,6 +3437,12 @@ export class OpenAiLiveGateway {
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
     if (role === "user" && this.awaitingDesktopOnset(call)) return;
+    if (call.sentResults.size)
+      call.heardMeanwhile.push({
+        role,
+        startMs: Number(event.start_ms),
+        endMs: Number(event.end_ms),
+      });
     const startsTurn = role === "user" && event.delta.trim() && !call.open.user?.text.trim();
     // Take the hold before waking Live can flush a pending desktop result.
     const speech = startsTurn ? this.beginDesktopSpeech(call) : undefined;
@@ -3770,6 +3816,23 @@ export class OpenAiLiveGateway {
     return Math.min(userTurnGapMs, Math.max(handoffSettleMs, quietAt - Date.now()));
   }
 
+  /**
+   * A result that arrives while they are still talking is easy to lose, so say that it did. Only
+   * an arrival strictly between their first and last word counts, and not one she then said in a
+   * gap of theirs: two phrases with a short pause between them are one turn.
+   */
+  private noteResultsOverSpeech(call: ActiveCall, turn: { startMs: number; endMs: number }): void {
+    const prompts = openAiPrompts(call.locale);
+    for (const [id, { about, sources, atMs }] of call.sentResults) {
+      if (atMs === undefined || atMs >= turn.endMs) continue;
+      call.sentResults.delete(id);
+      if (atMs <= turn.startMs || saidInAGap(call.heardMeanwhile, atMs, turn.endMs)) continue;
+      const note = prompts.functionOutput.cameWhileTalking(about);
+      this.append(call, "thinking", undefined, note, sources);
+    }
+    if (!call.sentResults.size) call.heardMeanwhile = [];
+  }
+
   private discardOverlap(call: ActiveCall, turn: OpenTurn) {
     if (turn.recallEligible) this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
     if (!turn.pendingOutput) return;
@@ -3839,6 +3902,10 @@ export class OpenAiLiveGateway {
       call.recallRequested = true;
       this.requestRecallSwap(call);
       return;
+    }
+    if (role === "user" && route && !turn.analysis && !call.privateExit) {
+      call.lastUserTurn = { startMs: turn.startMs, endMs: turn.endMs };
+      this.noteResultsOverSpeech(call, call.lastUserTurn);
     }
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
@@ -7040,7 +7107,8 @@ export class OpenAiLiveGateway {
    * Give the voice model the latest silent update about something she watches. `key` names the
    * watched thing: a newer update replaces the older one, and says so, instead of piling up.
    * `standing` is for a rule Overseer itself enforces: she can rely on it, so it is not wrapped as
-   * outside data, and it stays through a compaction.
+   * outside data, and it stays through a compaction. `bare` is for a fact Overseer itself states
+   * about what is happening: it goes as it is, with no word on what to do with it.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -7050,18 +7118,23 @@ export class OpenAiLiveGateway {
     /** Where it comes from. Not needed for a rule. */
     sources?: Sources;
     standing?: StandingRule;
+    bare?: boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
-    const brief = trimmed(input.brief).slice(0, 600);
+    // A bare fact is Overseer's own and goes whole. The append says so if it has to cut one.
+    const brief = input.bare ? trimmed(input.brief) : trimmed(input.brief).slice(0, 600);
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS);
     if (!brief || !key) return false;
+    // The same fact again, as when two tool calls wait on one card, is not said twice.
+    if (input.bare && call.watchFacts.get(key)?.brief === brief) return true;
     this.supersedeWatch(call, key);
     call.watchFacts.delete(key);
     call.watchFacts.set(key, {
       brief,
       sources: input.standing ? [] : (input.sources ?? "unknown"),
       ...(input.standing && { standing: input.standing }),
+      ...(input.bare && { bare: true }),
     });
     while (call.watchFacts.size > MAX_WATCH_FACTS) {
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
@@ -8283,7 +8356,9 @@ export class OpenAiLiveGateway {
                 call,
                 "thinking",
                 undefined,
-                `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
+                fact.bare
+                  ? fact.brief
+                  : `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
                 fact.sources,
               ))
         )
@@ -8464,7 +8539,7 @@ export class OpenAiLiveGateway {
       nativeId && (call.work?.callId === nativeId || call.work?.folded.includes(nativeId));
     if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
     try {
-      const id = `overseer_${kind}_${++call.appends}`;
+      const id = appendId(kind, ++call.appends);
       const text = clip(content, MAX_APPEND_CHARS, openAiPrompts(call.locale).clipMore);
       call.socket.send(
         JSON.stringify({
@@ -8536,6 +8611,7 @@ export class OpenAiLiveGateway {
       send(kind, id, content, []);
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
+    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
@@ -8554,8 +8630,12 @@ export class OpenAiLiveGateway {
         parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
         sources,
       );
+      const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
+      call.sentResults.set(appendId("commentary", call.appends), {
+        about: clip(about || summary, 100, prompts.cutShort),
+        sources,
+      });
     };
-    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const told = (result: string) => {
       call.results.push(clip(result, 300, prompts.cutShort));
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();

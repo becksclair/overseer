@@ -377,7 +377,6 @@ import {
   voiceNoteTag,
   wholeReply,
   withoutVoiceTags,
-  withVoiceNote,
   type Reply,
 } from "./voice-note.ts";
 
@@ -495,14 +494,18 @@ const forSpeaking = (replies: readonly Reply[]) =>
 
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
+/** The notes that replies already told to the call carried. */
+const notesTold = (task: ActiveTask) =>
+  task.replies?.slice(0, task.spokenReplies ?? 0).flatMap(({ forVoice }) => forVoice ?? []) ?? [];
+
 /**
  * The notes that nobody has been given: no reply already told to the call carried them, and the
  * result that the owner reads does not hold them. Whatever ends the task asks here.
  */
 const notesOwed = (task: ActiveTask) => {
-  const told = task.replies?.slice(0, task.spokenReplies ?? 0).map(({ forVoice }) => forVoice);
+  const told = notesTold(task);
   return [...(task.voiceNotes ?? [])]
-    .filter((owed) => !told?.includes(owed) && !task.replyText?.includes(owed))
+    .filter((owed) => !told.includes(owed) && !task.replyText?.includes(owed))
     .join("\n\n");
 };
 
@@ -868,6 +871,7 @@ export type OperatorRuntimeOptions = Omit<
       brief: string;
       sources?: Sources;
       standing?: { whenSending?: string };
+      bare?: boolean;
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -6383,6 +6387,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           sources: [],
         });
       },
+      onReminderCard: ({ sessionId, taskId: askedIn, approvalId, ...card }) => {
+        const connection = openAiConnections.get(sessionId);
+        if (connection?.state !== "ready" || sessionTrustTier(sessionId) !== "owner") return;
+        options.openAiRealtime?.noteWatch?.({
+          voiceSessionId: sessionId,
+          providerSessionId: connection.providerSessionId,
+          // A card each: one replaced by another still says what became of it.
+          key: `reminder-card:${approvalId}`,
+          brief: controlPrompts(sessionLocale(sessionId)).reminderCardBrief(card),
+          sources: recordedSources(ledger.database, sessionId, askedIn),
+          bare: true,
+        });
+      },
       onApprovalScreen: (sessionId) => {
         jobAlerts.changed(sessionId);
         const connection = openAiConnections.get(sessionId);
@@ -8825,13 +8842,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let verdict: Awaited<ReturnType<ReplyJudge>> = "complete";
     if (options.judgeReply && !task.askedForRest && canPromptAgain(task))
       try {
+        // A note is the voice's while a call can still be given it, or once it was. With neither,
+        // it is part of what the owner reads, and nobody answers what it asks for.
+        const listening = listeningCall(task);
+        const left = listening ? voiceNotesOf(task) : notesTold(task).join("\n\n");
         verdict = await options.judgeReply(
           {
             asked: [task.instruction, ...(task.additions ?? [])],
-            reply: withVoiceNote(
-              { text: task.replyText!, forVoice: voiceNotesOf(task) },
-              task.sessionId,
-            ),
+            reply: listening ? task.replyText! : wholeReply(task.replyText, notesOwed(task)),
+            // Said apart, or the judge asks the operator for what the voice is about to answer.
+            leftToVoice: left || undefined,
           },
           taskUsageCall(task),
         );

@@ -32,7 +32,10 @@ const reply = (note: string, words: string) =>
 
 type Run = Awaited<ReturnType<typeof callWithTask>>;
 
-async function callWithTask({ partial = false } = {}) {
+async function callWithTask({
+  partial = false,
+  judged,
+}: { partial?: boolean; judged?: { reply: string; leftToVoice?: string }[] } = {}) {
   const operator = new FakeOperator();
   const ledger = t3Ledger(":memory:");
   const errors: unknown[] = [];
@@ -41,6 +44,12 @@ async function callWithTask({ partial = false } = {}) {
     onError: (error) => void errors.push(error),
     partialReplyDelayMs: partial ? 0 : 1_000_000,
     authenticate: () => ({ kind: "admin", ownedDesktop: true }),
+    ...(judged && {
+      judgeReply: async (input: (typeof judged)[number]) => {
+        judged.push(input);
+        return "complete" as const;
+      },
+    }),
   });
   // A conversation that has a recap, to see whether the task takes it away.
   startSession(ledger, "friday");
@@ -489,6 +498,42 @@ test("a part that fails to send after the task has ended leaves its note to the 
     reject(new Error("The sideband send failed"));
     await until(() => reached(run, first).chat === 1);
     expect(reached(run, first)).toEqual({ voice: 0, chat: 1, later: 0 });
+  } finally {
+    await run.close();
+  }
+});
+
+const words = "Two hundred files";
+for (const [when, hungUp, shown] of [
+  ["a call can still be given it", false, { reply: words, leftToVoice: first }],
+  ["the call has hung up", true, { reply: `${words}\n\n${first}`, leftToVoice: undefined }],
+] as const)
+  test(`the judge is shown a note ${hungUp ? "in the reply" : "as left to the voice"} when ${when}`, async () => {
+    const judged: { reply: string; leftToVoice?: string }[] = [];
+    const run = await callWithTask({ judged });
+    try {
+      await run.say(reply(first, words));
+      if (hungUp) await run.hangUp();
+      await run.finish();
+      await until(() => judged.length === 1);
+      expect(judged[0]).toMatchObject(shown);
+      expect(judged[0]!.leftToVoice).toBe(shown.leftToVoice);
+    } finally {
+      await run.close();
+    }
+  });
+
+test("a note the call was told stays the voice's for the judge after a hang-up", async () => {
+  const judged: { reply: string; leftToVoice?: string }[] = [];
+  const run = await callWithTask({ partial: true, judged });
+  try {
+    await run.say(reply(first, words));
+    await run.told();
+    await run.hangUp();
+    await run.finish();
+    await until(() => judged.length === 1);
+    expect(judged[0]!.leftToVoice).toBe(first);
+    expect(judged[0]!.reply).not.toContain(first);
   } finally {
     await run.close();
   }

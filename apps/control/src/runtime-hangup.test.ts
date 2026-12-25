@@ -19,7 +19,14 @@ import {
 } from "./runtime-fixture.ts";
 
 /** A job the owner delegated by voice, with the tools it was given and the call still up. */
-async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?: number } = {}) {
+async function delegatedJob(
+  options: {
+    opened?: Promise<void>;
+    lastWordsWaitMs?: number;
+    /** What the app that starts the call says about itself. */
+    start?: Record<string, unknown>;
+  } = {},
+) {
   let tools: OperatorToolBinding | undefined;
   const operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -62,7 +69,7 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
     const session = await inbox.type("session");
     return { inbox, connectionEpoch: session.connectionEpoch as number };
   };
-  const { inbox, connectionEpoch } = await connect();
+  const { inbox, connectionEpoch } = await connect(options.start);
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBeTrue();
   const delegation = runtime.handleOpenAiFunctionCall({
     voiceSessionId: "voice-1",
@@ -78,8 +85,8 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
   if (options.opened)
     await until(() => ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskAccepted"));
   else await given();
-  const invoke = (name: string, args: unknown) =>
-    tools!.invoke(name, args, { toolCallId: crypto.randomUUID() });
+  const invoke = (name: string, args: unknown, signal?: AbortSignal) =>
+    tools!.invoke(name, args, { toolCallId: crypto.randomUUID(), ...(signal && { signal }) });
   return {
     ledger,
     runtime,
@@ -114,6 +121,25 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
         settledBy: "tomorrow at six in the evening",
       }),
     invoke,
+    /** The owner presses a button on a reminder's card. */
+    press(card: { approvalId: string; taskId: string }, decision: "approve" | "deny") {
+      inbox.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "voice-1",
+          provider: "openai",
+          connectionEpoch,
+          eventId: "press",
+          commandId: "press",
+          taskId: card.taskId,
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "ApprovalRespond",
+          payload: { approvalId: card.approvalId, decision },
+        }),
+      );
+    },
     offered: () => tools!.tools.map(({ name }) => name),
     /** One request is worked on at a time. */
     async finish() {
@@ -153,6 +179,14 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
   };
 }
 
+/** The next card of that kind that the app is asked to show. */
+async function pendingCard(inbox: Inbox, action: "pause" | "move") {
+  for (;;) {
+    const card = (await inbox.type(`reminder.${action}`))[action];
+    if (card?.state === "pending") return card as { approvalId: string; taskId: string };
+  }
+}
+
 test("a delegated job keeps the tools it needs after the owner hangs up and leaves", async () => {
   await using job = await delegatedJob();
   expect(await job.recall()).not.toMatchObject({ kind: "denied" });
@@ -176,10 +210,139 @@ test("what needs a card, a screen or the call itself ends with the call", async 
     const result = await job.invoke(name, {}).catch(() => "reached");
     if (!JSON.stringify(result).includes("no longer active")) usable.push(name);
   }
-  expect(usable.toSorted()).toEqual(["peek_context", "save_reminder", "search_pointers"]);
+  expect(usable.toSorted()).toEqual([
+    "list_reminders",
+    "peek_context",
+    "save_reminder",
+    "search_pointers",
+  ]);
   expect(job.offered()).toContain("end_voice_call");
   expect(job.offered()).toContain("add_standing_instruction");
 });
+
+test("a reminder is paused from a call only once its card is pressed", async () => {
+  await using job = await delegatedJob({
+    start: { reminderPauseCards: 1, reminderCreateCards: 1, reminderMoveCards: 1 },
+  });
+  const weekly = (title: string) =>
+    job.ledger.reminders.create(
+      { title, cron: "0 20 * * 1", timezone: "Europe/Madrid" },
+      Date.now(),
+    ).reminder.id;
+  const scheduled = () => job.reminders().toSorted();
+  const bins = weekly("Put the bins out");
+  const plants = weekly("Water the plants");
+  /** The card that `asked` waits on. A tool that answers without one fails here. */
+  const card = async (asked: Promise<unknown>) => {
+    const first = await Promise.race([pendingCard(job.inbox, "pause"), asked]);
+    expect(first).toMatchObject({ state: "pending" });
+    return first as { approvalId: string; taskId: string };
+  };
+
+  const paused = job.invoke("pause_reminder", { reminderId: bins });
+  const shown = await card(paused);
+  expect(scheduled()).toEqual(["Put the bins out", "Water the plants"]);
+  job.press(shown, "approve");
+  expect(await paused).toMatchObject({ kind: "approval", outcome: "paused" });
+  expect(scheduled()).toEqual(["Water the plants"]);
+
+  // Nobody can press a card for a call that has ended.
+  const unpressed = job.invoke("pause_reminder", { reminderId: plants });
+  await card(unpressed);
+  const told = job.realtime.watched.length;
+  await job.hangUp();
+  expect(await unpressed).not.toMatchObject({ outcome: "paused" });
+  expect(scheduled()).toEqual(["Water the plants"]);
+  // There is no call left to tell.
+  expect(job.realtime.watched).toHaveLength(told);
+});
+
+const changes = {
+  pause: { tool: "pause_reminder", asked: 'pause the reminder titled "Call Ilse"', done: "paused" },
+  move: {
+    tool: "move_reminder",
+    asked:
+      'move the reminder titled "Call Ilse" to Saturday, 3 January 2099 at 19:00 (Europe/Madrid)',
+    done: "moved",
+  },
+} as const;
+const endings = {
+  approved: { heard: "The owner approved and it is done" },
+  declined: { heard: "The owner declined, so nothing changed" },
+  "approved too late": { heard: "Answered, and the change was not made" },
+  // The database refuses to record the decline, so the card is settled as failed.
+  "declined but not recorded": { heard: "Answered, and the change was not made" },
+  // Nothing can be settled, so the card stays claimed by an answer nobody can name.
+  "answered but never settled": { heard: "Answered, but it is not known whether" },
+  "left unanswered": { heard: "Closed without an answer" },
+} as const;
+
+/** Makes the database refuse a card's step, as a full disk would. */
+const refuseStatus = (ledger: Ledger, when: string) =>
+  ledger.database.run(`CREATE TRIGGER refused BEFORE UPDATE OF status ON daemon_reminder_pauses
+    WHEN ${when} BEGIN SELECT RAISE(ABORT, 'full'); END`);
+
+for (const [action, { tool, asked, done }] of Object.entries(changes))
+  for (const [ending, { heard }] of Object.entries(endings))
+    test(`the call hears that a card to ${action} a reminder is waiting, then once that it was ${ending}`, async () => {
+      await using job = await delegatedJob({
+        start: { reminderPauseCards: 1, reminderCreateCards: 1, reminderMoveCards: 1 },
+      });
+      await job.remind("Call Ilse");
+      const [reminder] = job.ledger.reminders.scheduled();
+      const notes = () =>
+        job.realtime.watched.filter(({ key }) => key.startsWith("reminder-card:"));
+
+      const run = new AbortController();
+      const args = {
+        reminderId: reminder!.id,
+        ...(action === "move" && { dueAt: "2099-01-03T19:00:00+01:00" }),
+      };
+      const answer = job.invoke(tool, args, run.signal);
+      const card = await pendingCard(job.inbox, action as keyof typeof changes);
+      // While the card is open she is told that it waits, and not that anything happened.
+      expect(notes().map(({ brief }) => brief)).toEqual([
+        `Waiting for an answer, nothing has changed yet: a card in the Overseer app asks to ${asked}. It is in the conversation there, and while that is closed the app shows "Your answer is needed" instead. Only the card's buttons can approve it, a spoken yes cannot.`,
+      ]);
+
+      if (ending === "approved too late")
+        job.ledger.reminders.update(
+          reminder!.id,
+          { revision: reminder!.revision, title: "Call Ilse back" },
+          Date.now(),
+        );
+      if (ending === "declined but not recorded") refuseStatus(job.ledger, "NEW.status = 'denied'");
+      if (ending === "answered but never settled")
+        refuseStatus(job.ledger, "OLD.status = 'claimed'");
+
+      if (ending !== "left unanswered")
+        job.press(card, ending.startsWith("declined") ? "deny" : "approve");
+      if (ending === "answered but never settled")
+        await until(
+          () =>
+            job.ledger.database
+              .query<{ status: string }, []>("SELECT status FROM daemon_reminder_pauses")
+              .get()?.status === "claimed",
+        );
+      // The job is stopped while the card is still open, or before it could be settled.
+      if (ending === "left unanswered" || ending === "answered but never settled") run.abort();
+
+      expect(await answer).toMatchObject(
+        {
+          approved: { outcome: done },
+          declined: { outcome: "denied" },
+          "approved too late": { outcome: "stale" },
+          "declined but not recorded": { outcome: "failed" },
+          "answered but never settled": { kind: "denied" },
+          "left unanswered": { kind: "denied" },
+        }[ending as keyof typeof endings],
+      );
+      expect(notes()).toHaveLength(2);
+      expect(notes()[1]!.brief).toContain(heard);
+      expect(notes()[1]!.brief).toContain(asked);
+      // One card, so what came of it replaces that it was waiting.
+      expect(notes()[1]!.key).toBe(notes()[0]!.key);
+    });
 
 test("hanging up before the job has started leaves it the same tools", async () => {
   const { promise: opened, resolve: open } = Promise.withResolvers<void>();

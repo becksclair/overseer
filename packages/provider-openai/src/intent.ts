@@ -1095,6 +1095,8 @@ export type ReplyJudge = (
     /** The request, then anything added to it while it ran. */
     asked: readonly string[];
     reply: string;
+    /** What the reply left for the voice assistant on the same call to answer, apart from `reply`. */
+    leftToVoice?: string;
   },
   owner?: UsageOwner,
 ) => Promise<"complete" | "partial">;
@@ -1117,7 +1119,7 @@ const REPLY_CHOICES = [
  * a failed request, resolves to "complete", so a reply is never held back by the judge itself.
  */
 export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
-  return async ({ asked, reply }, owner) => {
+  return async ({ asked, reply, leftToVoice }, owner) => {
     try {
       const [verdict] = await decide(
         { ...options, owner },
@@ -1127,7 +1129,17 @@ export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
             text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (asking her first, waiting, an order of steps) is not a result, and neither is small talk. A count can be just a number, including 0. Check each requested result separately.",
           },
           ...asked.map((text) => ({ role: "user" as const, text })),
-          { role: "assistant", text: reply },
+          // A reply that was all for the voice has nothing of its own.
+          ...(reply ? [{ role: "assistant" as const, text: reply }] : []),
+          ...(leftToVoice
+            ? [
+                {
+                  role: "developer" as const,
+                  text: "The assistant works beside a voice assistant on the same call, which holds things the assistant cannot read, such as her calendar. A note to it follows. A result that the note leaves to the voice assistant to answer is taken care of: it counts as given. A result that neither the reply nor the note covers is still missing.",
+                },
+                { role: "assistant" as const, text: leftToVoice },
+              ]
+            : []),
         ],
         [
           {

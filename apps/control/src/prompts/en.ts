@@ -1,3 +1,5 @@
+import { APPEND_TOKENS } from "@overseer/provider-openai";
+import type { ReminderCardReport } from "../daemon-reminder-pauses.ts";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
@@ -52,6 +54,8 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
   readonly approvalCardBrief: (change: PluginApprovalChange) => string;
+  /** A card to move or pause a reminder, as told to the voice, which cannot see it. */
+  readonly reminderCardBrief: (card: ReminderCardReport) => string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
   readonly blockedSendNote: (
     senders: readonly ApprovedSender[],
@@ -86,6 +90,27 @@ export const quotedNames = (locale: string, senders: readonly ApprovedSender[]) 
   new Intl.ListFormat(locale, { type: "disjunction" }).format(
     senders.map(({ name }) => JSON.stringify(name)),
   );
+
+const quotedLabel = (text: string) =>
+  JSON.stringify(text).replace(
+    /[«»“”„‟″＂]/gu,
+    (mark) => `\\u${mark.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+
+/**
+ * A note around a reminder's title, quoted so that the title stays a label in what she is told: a
+ * JSON string, with the marks that look like its quotes escaped as well. A title that would not let
+ * the note fit one append is cut and marked, so that nothing else in the note is what gets lost.
+ */
+export function withQuotedTitle(title: string, write: (quoted: string) => string) {
+  const kept = Array.from(title);
+  let note = write(quotedLabel(title));
+  while (kept.length && Buffer.byteLength(note) > APPEND_TOKENS) {
+    kept.pop();
+    note = write(quotedLabel(`${kept.join("")}…`));
+  }
+  return note;
+}
 
 export const EN_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer has no current conversation device.",
@@ -201,6 +226,28 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
     }
   },
+  reminderCardBrief: ({ action, title, timezone, toDueAt, state }) =>
+    withQuotedTitle(title, (quoted) => {
+      const change =
+        action === "move"
+          ? `move the reminder titled ${quoted} to ${new Intl.DateTimeFormat("en-GB", { timeZone: timezone, dateStyle: "full", timeStyle: "short" }).format(toDueAt)} (${timezone})`
+          : `pause the reminder titled ${quoted}`;
+      // What came of it goes first, so that a shortened restatement still says it.
+      switch (state) {
+        case "waiting":
+          return `Waiting for an answer, nothing has changed yet: a card in the Overseer app asks to ${change}. It is in the conversation there, and while that is closed the app shows "Your answer is needed" instead. Only the card's buttons can approve it, a spoken yes cannot.`;
+        case "done":
+          return `The owner approved and it is done: the card to ${change}.`;
+        case "declined":
+          return `The owner declined, so nothing changed: the card to ${change}.`;
+        case "unanswered":
+          return `Closed without an answer, so nothing changed: the card to ${change}.`;
+        case "failed":
+          return `Answered, and the change was not made: the card to ${change}.`;
+        case "unknown":
+          return `Answered, but it is not known whether the change was made: the card to ${change}.`;
+      }
+    }),
   blockedSendNote: (senders, screen) => {
     const fact = {
       no_screen:
