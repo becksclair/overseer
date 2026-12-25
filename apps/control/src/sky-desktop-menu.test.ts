@@ -249,10 +249,31 @@ test("only a Mac offers the menu tools", () => {
   elsewhere.dispose();
 });
 
-test("a TextEdit window says that its formats are in the menu bar", async () => {
+const look = async () => {
+  const result = await invoke("desktop_observe", { pid: 42, window_id: 7 });
+  if (result.kind !== "observation") throw new Error(result.kind);
+  return result;
+};
+
+test("a TextEdit window comes with the command that shows its kind of text", async () => {
   expect((await observe()).note ?? "").not.toContain("Make Plain Text");
   service.windows[0]!.app_id = "com.apple.TextEdit";
-  expect((await observe({ pid: 42, window_id: 7 })).note).toContain(
-    "Format menu has Make Plain Text",
-  );
+  const rich = { id: 2, command: "Format > Make Rich Text", shortcut: "Shift+Cmd+T" };
+  service.menus.commands[2] = command("Format/Make Rich Text", { shortcut: "Shift+Cmd+T" });
+  const plain = await look();
+  expect(plain.observation.note).toContain("Make Rich Text means that it is plain text now");
+  expect(plain.menuCommands).toEqual([rich]);
+  expect(plain).not.toHaveProperty("menuNote");
+
+  // It comes along with what was listed, once, and can be pressed like it.
+  await invoke(LIST, { observation: plain.observation.id, find: "Save" });
+  const again = await look();
+  expect(again.menuCommands?.map(({ id }) => id)).toEqual([0, 2]);
+  expect(again).not.toHaveProperty("menuNote");
+  expect(await invoke(PRESS, { observation: again.observation.id, command: 2 })).toMatchObject({
+    completed: true,
+  });
+
+  service.menu = () => refusal("InvalidRequest", "no menu");
+  expect(await look()).not.toHaveProperty("menuNote");
 });

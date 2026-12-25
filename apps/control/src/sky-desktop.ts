@@ -157,7 +157,10 @@ export type SkyDesktopResult =
       /** Shown windows that overlap the observed one, nearest first. */
       inFront?: SkyDesktopWindow[];
       behind?: SkyDesktopWindow[];
-      /** Commands listed for the previous look at this window that its app still has. */
+      /**
+       * Commands listed for the previous look at this window that its app still has, and the one
+       * that shows a state of the window.
+       */
       menuCommands?: SkyDesktopMenuCommand[];
       menuNote?: string;
     }
@@ -537,7 +540,7 @@ export function skyDesktop(
     if ("code" in found) return refused(found.code, attached(found.windows));
     const earlier = latest;
     const { observed, png } = await see(found.window, live);
-    const menu = await listAgain(observed, earlier, live);
+    const menu = await listWith(observed, earlier, live);
     if (!isLive(live)) {
       png.fill(0);
       return cancelled(false);
@@ -550,24 +553,34 @@ export function skyDesktop(
     };
   }
 
-  /** Reads the commands she already chose from again, so another look does not take them away. */
-  async function listAgain(observed: Observed, earlier: Observed | undefined, live: Live) {
+  /**
+   * Reads the commands she already chose from again, so another look does not take them away.
+   * Adds the command that shows a state of this window, if its app has one.
+   */
+  async function listWith(observed: Observed, earlier: Observed | undefined, live: Live) {
     const { window, shot } = observed;
-    if (!earlier?.menu?.shown.size || windowKey(earlier.window) !== windowKey(window)) return;
     if (!shot.capabilities.has("mac.menu.v1")) return;
-    const { commands, shown } = earlier.menu;
+    const state = menuState(window)?.shortcut;
+    const same = earlier && windowKey(earlier.window) === windowKey(window);
+    const { commands, shown } = (same && earlier.menu) || { commands: [], shown: [] };
     const listed = new Set([...shown].map((id) => commands[id]!.path.join(" > ")));
+    if (!listed.size && !state) return;
     // The look itself succeeded, so a slow or refused menu must not hold it up.
     const signal = AbortSignal.any([live.signal, AbortSignal.timeout(MENU_AGAIN_MS)]);
     const menu = await native.menu(window, shot, { ...live, signal }).catch(() => undefined);
     if (!menu)
-      return {
-        menuNote: "The menu commands listed before could not be read again. List them again.",
-      };
-    const rows = menuRows(menu).filter(({ command }) => listed.has(command));
+      return (
+        listed.size > 0 && {
+          menuNote: "The menu commands listed before could not be read again. List them again.",
+        }
+      );
+    const rows = menuRows(menu).filter(
+      ({ command, shortcut }) => listed.has(command) || (state && shortcut === state),
+    );
     const page = pageRows(rows, menu);
     observed.menu = { ...menu, shown: new Set(page.commands.map(({ id }) => id)) };
-    const gone = listed.size - new Set(rows.map(({ command }) => command)).size;
+    const found = new Set(rows.map(({ command }) => command));
+    const gone = [...listed].filter((command) => !found.has(command)).length;
     const menuNote = [
       gone > 0 &&
         (menu.complete
@@ -575,7 +588,7 @@ export function skyDesktop(
           : `Menu commands listed before that this read did not find: ${gone}. They may still exist.`),
       page.remaining > 0 &&
         `Commands listed before that are not repeated here: ${page.remaining}. List them again to use one.`,
-      (page.commands.length > 0 || !menu.complete) && page.note,
+      (page.commands.length > 0 || gone > 0) && page.note,
     ]
       .filter(Boolean)
       .join(" ");
@@ -2668,13 +2681,17 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
   ].map(Math.round) as [number, number, number, number];
 }
 
-/** What an app does that its window does not show, by bundle ID. */
-const appNotes = new Map([
+/** A state that an app shows only in its menu bar, by bundle ID, and the command that has it. */
+const menuStates = new Map([
   [
     "com.apple.textedit",
-    "TextEdit saves a document only in formats of its current kind. Its Format menu has Make Plain Text while the document is rich text, and Make Rich Text while it is plain.",
+    {
+      shortcut: "Shift+Cmd+T",
+      note: "TextEdit saves a document only in formats of its current kind. The Format menu shows the kind: Make Rich Text means that it is plain text now, and Make Plain Text that it is rich text now.",
+    },
   ],
 ]);
+const menuState = ({ appId }: SkyWindow) => menuStates.get(appId.toLowerCase());
 
 function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
@@ -2720,7 +2737,7 @@ function view(observed: Observed, png: Uint8Array, find?: string) {
   const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find, window);
-  const notes = [appNotes.get(window.appId.toLowerCase()), listed.note].filter(Boolean).join(" ");
+  const notes = [menuState(window)?.note, listed.note].filter(Boolean).join(" ");
   return {
     id,
     window: describe({ ...window, title: shot.title }),
@@ -2811,7 +2828,7 @@ function pageRows(rows: SkyDesktopMenuCommand[], menu: SkyMenu) {
   const remaining = rows.length - commands.length;
   const notes = [
     !menu.focused &&
-      "This window does not have the keyboard, so disabled and mark can describe another window of the app. They are checked again before a press.",
+      "This window does not have the keyboard, so titles, disabled and mark can describe another window of the app. They are checked again before a press.",
     !menu.complete && "The app did not show all of its menus, so a command can be missing here.",
   ].filter((text) => typeof text === "string");
   return {
