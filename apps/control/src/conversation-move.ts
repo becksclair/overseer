@@ -17,7 +17,7 @@ import {
   tableExists,
   type WorkKind,
 } from "./main-conversation.ts";
-import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
+import { hasSecretRequest } from "./secret-stretches.ts";
 
 /** A pointer table from before the conversation refuses the archive's kind, so it is replaced. */
 function widenContextPointers(database: Database): void {
@@ -97,27 +97,6 @@ function lastCleared(database: Database, sessionId: string): Boundary {
       }
     : { clearedAt: "", throughSequence: 0, generation: 1 };
 }
-
-/** Whether a secret was asked for in these generations. The request is stored before it runs. */
-export const hasSecretRequest = (
-  database: Database,
-  sessionId: string,
-  from: number,
-  through = Number.MAX_SAFE_INTEGER,
-): boolean =>
-  database
-    .query(`
-      SELECT 1 FROM brain_transcript_entries e, json_each(
-        CASE WHEN instr(e.payload, ?3) = 0 OR NOT json_valid(e.payload) THEN '{}'
-          ELSE e.payload END, '$.message.content') block
-      WHERE e.voice_session_id = ?1 AND e.thread_generation BETWEEN ?2 AND ?4
-        AND e.kind = 'message'
-        AND CASE block.type WHEN 'object' THEN
-          json_extract(block.value, '$.type') = 'toolCall'
-          AND json_extract(block.value, '$.name') = ?3 END
-      LIMIT 1
-    `)
-    .get(sessionId, from, OP_RESOLVE_SECRET_TOOL_NAME, through) !== null;
 
 /** Whether the session left memory since, or is being deleted. The daemon kept no list of these. */
 function isWithheld(database: Database, sessionId: string, since: Boundary): boolean {

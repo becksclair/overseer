@@ -28,6 +28,7 @@ afterEach(() => {
   ledger.close();
   directories.clean();
   setSystemTime();
+  inCall = undefined;
 });
 
 const brain: BrainSelection = ({ operator }) => ({
@@ -35,7 +36,12 @@ const brain: BrainSelection = ({ operator }) => ({
   model: operator.model,
   options: [],
 });
-const choose = (deviceId?: string) => chooseLeg(ledger, deviceId, brain);
+let inCall: string | undefined;
+const choose = (deviceId?: string) =>
+  chooseLeg(ledger, deviceId, {
+    brainSelection: brain,
+    hasLiveCall: (sessionId) => sessionId === inCall,
+  });
 
 /** A leg that begins with the settings of now, on the desktop unless a device is named. */
 function begin(sessionId: string, device?: string) {
@@ -118,6 +124,19 @@ describe("a device goes on with", () => {
   });
 });
 
+test("the leg that connected last is known also after the clock was set back", () => {
+  setSystemTime(new Date("2026-03-10T09:00:00.000Z"));
+  begin("older");
+  begin("newer");
+  setSystemTime(new Date("2026-03-09T09:00:00.000Z"));
+  connected("older");
+  expect(choose().sessionId).toBe("older");
+  begin("latest");
+  expect(choose().sessionId).toBe("latest");
+  connected("newer");
+  expect(choose().sessionId).toBe("newer");
+});
+
 describe("a new leg begins", () => {
   test.each([
     [
@@ -174,13 +193,38 @@ const outdate = () => {
   change((now) => ({ ...now, realtime: { ...now.realtime, speech_eagerness: "low" } }));
 };
 
+const dispatch = (sessionId: string, state: string) => {
+  const taskId = exchange(ledger, sessionId, "Question", "Answer");
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
+       instruction, state, queued_at, created_at, updated_at)
+     VALUES (?1, ?2, ?1, 1, '', ?3, '', '', '')`,
+    [taskId, sessionId, state],
+  );
+};
+
+test("a call comes before what runs, and that before what waits its turn", () => {
+  begin("calling");
+  begin("running");
+  begin("waiting");
+  dispatch("waiting", "queued");
+  dispatch("running", "active");
+  expect(choose().sessionId).toBe("running");
+  inCall = "calling";
+  expect(choose().sessionId).toBe("calling");
+  inCall = undefined;
+  ledger.database.run("UPDATE task_dispatches SET state = 'completed' WHERE state = 'active'");
+  expect(choose().sessionId).toBe("waiting");
+});
+
 describe("whatever changed, a device stays with", () => {
   test("a call", () => {
     begin("before");
     outdate();
-    ledger.liveCallId = (sessionId) => (sessionId === "before" ? "call" : undefined);
+    inCall = "before";
     expect(choose()).toMatchObject({ sessionId: "before", mode: "resume" });
-    ledger.liveCallId = () => undefined;
+    inCall = undefined;
     expect(choose().mode).toBe("start");
   });
 
@@ -188,14 +232,7 @@ describe("whatever changed, a device stays with", () => {
     begin("before");
     begin("after");
     outdate();
-    const taskId = exchange(ledger, "before", "Question", "Answer");
-    ledger.database.exec("PRAGMA foreign_keys = OFF");
-    ledger.database.run(
-      `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch,
-         instruction, state, queued_at, created_at, updated_at)
-       VALUES ('command', 'before', ?, 1, '', ?, '', '', '')`,
-      [taskId, state],
-    );
+    dispatch("before", state);
     expect(choose()).toMatchObject({ sessionId: "before", mode: "resume" });
     ledger.database.run("UPDATE task_dispatches SET state = 'completed'");
     expect(choose().mode).toBe("start");

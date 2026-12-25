@@ -2215,6 +2215,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
     calls: listCalls,
+    call: sessionCall,
     unsettledCalls: () => [
       ...[...openAiConnections.keys()].flatMap((sessionId): UnsettledCall[] => {
         const callId = liveCallId(sessionId);
@@ -2227,9 +2228,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ]),
     ],
     chooseLeg: ({ deviceId }) =>
-      chooseLeg(ledger, deviceId, (settings) => {
-        const model = operatorModel(settings);
-        return options.operators.brainSelection?.(model) ?? model;
+      chooseLeg(ledger, deviceId, {
+        brainSelection(settings) {
+          const model = operatorModel(settings);
+          return options.operators.brainSelection?.(model) ?? model;
+        },
+        hasLiveCall,
       }),
     onError: options.onError,
   });
@@ -11835,20 +11839,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
-    ledger.appendEvent(
-      turn.voiceSessionId,
-      connection.connectionEpoch,
-      {
+    // Without its label the turn is taken for one that may hold a secret, so nobody hears of it
+    // before both are saved.
+    const event = inOneTransaction(ledger.database, () => {
+      const added = ledger.appendEvent(turn.voiceSessionId, connection.connectionEpoch, {
         eventId: turnId,
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
         payload: { turnId, text },
-      },
-      service.publish,
-    );
-    // An excluded turn is never read again, unless it turns out not to be about the screen.
-    if (!mustExclude) label();
+      });
+      // An excluded turn is never read again, unless it turns out not to be about the screen.
+      if (!mustExclude) label();
+      return added;
+    });
+    service.publish(event);
     options.hindsight?.spoke(turn.voiceSessionId);
     // Only the judge can decide that an intervening turn moved past an offer.
     // passOffer carries the offer id so an older turn cannot retire a new one.

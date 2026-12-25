@@ -87,10 +87,10 @@ export class OwnerCards {
     for (const sessionId of this.#open.keys()) this.changed(sessionId);
   }
 
-  /** The history of these legs was cleared, or is not to be shown any more. */
-  forget(sessionIds: readonly string[]): void {
-    for (const sessionId of sessionIds) this.#last.delete(sessionId);
-    for (const sessionId of sessionIds) this.changed(sessionId);
+  /** What is shown of a leg changed, or it is gone. */
+  forget(sessionId: string): void {
+    this.#last.delete(sessionId);
+    this.changed(sessionId);
   }
 
   /** Brings a device up to date, unless it is. */
