@@ -127,6 +127,16 @@ const typedTask = (ledger: Ledger, epoch: number, title: string) =>
     payload: { title },
   });
 
+const failTask = (ledger: Ledger, epoch: number, title: string) =>
+  ledger.appendEvent(SESSION, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "TaskFailed",
+    taskId: `task-${title}`,
+    payload: { code: "failed", message: "It did not work.", retryable: false },
+  });
+
 const talk = (host: Daemon) => {
   host.say("user", "Which ferry should I take to Port Ellen?");
   host.say("assistant", "The nine o'clock one leaves you the afternoon.");
@@ -237,6 +247,62 @@ describe("call cards", () => {
       retry("sess-other");
       await until(() => owner.messages.some((message) => message.type === "error"));
       expect(host.requests).toHaveLength(asked);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("every job of a long call reaches its brief with how it ended", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      typedTask(host.ledger, owner.epoch, "Asked before the call");
+      await Bun.sleep(5);
+      await owner.call("POST");
+      talk(host);
+      const jobs = Array.from({ length: 12 }, (_, index) => `Job number ${index + 1}.`);
+      for (const job of jobs) typedTask(host.ledger, owner.epoch, job);
+      failTask(host.ledger, owner.epoch, jobs[1]!);
+      failTask(host.ledger, owner.epoch, "Asked before the call");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      const [request] = host.requests;
+      for (const job of jobs)
+        expect(request).toContain(`- [${job === jobs[1] ? "failed" : "accepted"}] ${job}`);
+      expect(request).toContain("- [failed] Asked before the call");
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a recap without words still leaves the owner a brief, at once and on a retry", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      host.replyWith(async () => ({ summary: null, ownerBrief: BRIEF }));
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+      const [baseline] = host.runtime.callEpisodes.listRecent();
+      expect(baseline!.source).toBe("deterministic");
+
+      host.replyWith(async () => ({ summary: RECAP }));
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(
+        () =>
+          owner.card()?.legs[0] === "live_2" &&
+          owner.card()!.endedAt &&
+          owner.card()!.brief.state === "missing",
+      );
+      host.replyWith(async () => ({ summary: "word ".repeat(200), ownerBrief: BRIEF }));
+      owner.send({ type: "session.call.brief", sessionId: SESSION, callId: owner.card()!.callId });
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
     } finally {
       await stop(host);
     }

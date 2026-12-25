@@ -311,15 +311,18 @@ export function purgeCallEpisodes(database: Database, sessionId: string): void {
   database.query("DELETE FROM call_episode_summaries WHERE voice_session_id = ?").run(sessionId);
 }
 
+function cleanLines(items: readonly unknown[], maxItems = Infinity, maxChars = Infinity): string[] {
+  return items
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => cleanLine(item, maxChars))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
 function parseJsonStringArray(raw: string, maxItems: number, maxChars: number): string[] {
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((entry): entry is string => typeof entry === "string")
-      .map((entry) => cleanLine(entry, maxChars))
-      .filter((entry) => entry.length > 0)
-      .slice(0, maxItems);
+    return Array.isArray(parsed) ? cleanLines(parsed, maxItems, maxChars) : [];
   } catch {
     return [];
   }
@@ -540,28 +543,23 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
   ].join("\n");
 }
 
+/** Each field stands alone: one she gets wrong never costs the others. */
 const synthesizedPayloadSchema = z.object({
-  summary: z.string().trim().min(1).max(MAX_RECAP_CHARS),
-  advice: z.array(z.string()).catch([]),
-  openLoops: z
-    .array(z.string().trim().min(1).max(CALL_EPISODE_MAX_OPEN_LOOP_CHARS))
-    .max(CALL_EPISODE_MAX_OPEN_LOOPS)
-    .default([]),
-  topics: z
-    .array(z.string().trim().min(1).max(CALL_EPISODE_MAX_TOPIC_CHARS))
-    .max(CALL_EPISODE_MAX_TOPICS)
-    .default([]),
-  registerArc: callEpisodeRegisterSchema.optional(),
-  // A brief that is missing or malformed never costs her the recap.
+  summary: z.string().catch(""),
+  advice: z.array(z.unknown()).catch([]),
+  openLoops: z.array(z.unknown()).catch([]),
+  topics: z.array(z.unknown()).catch([]),
+  registerArc: callEpisodeRegisterSchema.optional().catch(undefined),
   ownerBrief: z.string().trim().min(1).optional().catch(undefined),
 });
 
 /** The recap for the next call, and the brief the owner reads. The two are never mixed. */
-export type RefinedCallEpisode = { episode: CallEpisodeSummary; ownerBrief?: string };
+export type RefinedCallEpisode = { episode?: CallEpisodeSummary; ownerBrief?: string };
 
 /**
  * Optionally refines a deterministic baseline episode using an ephemeral toolless Brain thread.
  * Always fails soft and returns `undefined` on timeout, abort, or invalid JSON so the baseline stands.
+ * Without a usable recap it returns the brief alone, and the baseline stands too.
  */
 export async function refineCallEpisodeWithBrain(input: {
   usageCall?: OperatorDispatchContext["usageCall"];
@@ -584,9 +582,11 @@ export async function refineCallEpisodeWithBrain(input: {
 
   const nonce = randomUUID().replaceAll("-", "");
   const tag = `call_transcript_${nonce}`;
-  const taskLines = sanitizeEpisodeTasks(input.tasks)
-    .slice(-6)
-    .map((task) => `- [${task.status}] ${cleanLine(task.title || task.summary || "task", 120)}`);
+  // Every job counts here, even one whose words must stay out: the brief goes by these statuses.
+  const taskLines = (input.tasks ?? []).map((task) => {
+    const label = [task.title, task.summary].find((text) => text && isEligibleEpisodeText(text));
+    return `- [${task.status}] ${cleanLine(label ?? "") || "task"}`;
+  });
   const prompt = [
     `<${tag}>`,
     cleanTurns.join("\n").replaceAll(tag, ""),
@@ -609,9 +609,11 @@ export async function refineCallEpisodeWithBrain(input: {
     if (!reply) return undefined;
     const parsed = synthesizedPayloadSchema.safeParse(replyJson(reply));
     if (!parsed.success) return undefined;
+    const { ownerBrief } = parsed.data;
     const recap = cleanLine(parsed.data.summary, MAX_RECAP_CHARS);
-    const advice = parsed.data.advice
-      .map((item) => item.trim().replace(/[.\s]+$/u, ""))
+    if (!recap) return ownerBrief ? { ownerBrief } : undefined;
+    const advice = cleanLines(parsed.data.advice)
+      .map((item) => item.replace(/[.\s]+$/u, ""))
       .filter(Boolean)
       .join("; ");
     // Code puts her name on it, so the next call can always tell whose advice it was.
@@ -619,14 +621,16 @@ export async function refineCallEpisodeWithBrain(input: {
     const episode = callEpisodeSummarySchema.parse({
       ...input.baseline,
       summary: advice ? `${recap} ${cleanLine(advised, MAX_ADVICE_CHARS)}` : recap,
-      openLoops: parsed.data.openLoops.map((loop) =>
-        cleanLine(loop, CALL_EPISODE_MAX_OPEN_LOOP_CHARS),
+      openLoops: cleanLines(
+        parsed.data.openLoops,
+        CALL_EPISODE_MAX_OPEN_LOOPS,
+        CALL_EPISODE_MAX_OPEN_LOOP_CHARS,
       ),
-      topics: parsed.data.topics.map((topic) => cleanLine(topic, CALL_EPISODE_MAX_TOPIC_CHARS)),
+      topics: cleanLines(parsed.data.topics, CALL_EPISODE_MAX_TOPICS, CALL_EPISODE_MAX_TOPIC_CHARS),
       registerArc: parsed.data.registerArc ?? input.baseline.registerArc,
       source: "synthesized",
     });
-    return { episode, ownerBrief: parsed.data.ownerBrief };
+    return { episode, ownerBrief };
   } catch {
     return undefined;
   }
