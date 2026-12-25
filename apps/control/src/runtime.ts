@@ -246,6 +246,7 @@ import {
 import { SnapshotStore } from "./snapshot-store.ts";
 import {
   ambientSources,
+  lentSources,
   recordedSources,
   recordSources,
   snapshotSources,
@@ -1778,6 +1779,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     pointerBinding?: Pick<ContextSnapshot, "threadGeneration" | "contextEpoch">;
     episodeSaved?: boolean;
     privateStartup?: boolean;
+    /** It was told what is in another session, which that session can take back. */
+    heardOthers?: boolean;
     /** What her turns until now drew on. */
     spoken: ContextSources;
     lastKnownRegister?: "friendly" | "flirting" | "task" | "upset";
@@ -2980,6 +2983,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.state !== "closed" ||
       !connection.closedAtMs ||
       connection.privateStartup ||
+      connection.heardOthers ||
       connection.providerSessionId !== id ||
       !canPeekContext(sessionId)
     )
@@ -9783,6 +9787,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const brief = delta && !delta.truncated ? delta.text : index.text;
       if (brief) {
         if (index.hasUntrusted) connection.privateStartup = true;
+        if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         options.openAiRealtime.addBackground({
           isCurrent() {
@@ -9802,12 +9807,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           volatile: true,
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
           sources: joinSources(
-            named
-              .filter(({ parentSessionId }) => parentSessionId === call.voiceSessionId)
-              .map(
-                ({ sources, trust }) =>
-                  sources ?? (isUntrustedPointerTrust(trust) ? undefined : []),
-              ),
+            named.map(({ pointerId, parentSessionId, sources, trust }) => {
+              if (parentSessionId === call.voiceSessionId)
+                return sources ?? (isUntrustedPointerTrust(trust) ? undefined : []);
+              // Nobody asked for these now. A session without outside sources adds none.
+              if (!index.titled.has(pointerId) || !sources) return [];
+              return lentSources(sources.map((label) => ({ ...label, isCarried: true })));
+            }),
           ),
         });
       }
@@ -10205,6 +10211,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (connection.deliveredPeeks?.has(key)) return;
     const isPrivate = hits.some((hit) => hit.privateContext);
     if (isPrivate) connection.privateStartup = true;
+    if (hits.some(({ pointer }) => pointer.parentSessionId !== call.voiceSessionId))
+      connection.heardOthers = true;
     const found = hits.map(({ pointer }) => pointer);
     options.openAiRealtime?.addBackground?.({
       isCurrent() {

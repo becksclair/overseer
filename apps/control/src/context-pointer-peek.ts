@@ -30,7 +30,7 @@ import {
 import { readArchivedText } from "./conversation-archive.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { resultLabel } from "./source-labels.ts";
+import { lentSources, resultLabel } from "./source-labels.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -1558,8 +1558,7 @@ export function sourcesOfPointer(
   if (sources === null || trust === "fenced_phone_caller") return undefined;
   if (!sources && isUntrustedPointerTrust(trust)) return undefined;
   if (!isLent) return sources ?? [];
-  // A label outlives what it stands for, and the other session can take back whose chat it was.
-  return joinSources([(sources ?? []).map(({ kind }) => ({ kind })), [{ kind: "session" }]]);
+  return joinSources([lentSources(sources ?? []), [{ kind: "session" }]]);
 }
 
 /**

@@ -8,7 +8,11 @@ import {
   refreshScopedPointers,
 } from "./context-pointer-sources.ts";
 import { createContextPointerToolBinding, fastPeekPointers } from "./context-pointer-peek.ts";
-import { renderLivePointerIndex } from "./context-pointers.ts";
+import {
+  LIVE_POINTER_TITLE_BYTES,
+  renderBrainPointerTable,
+  renderLivePointerIndex,
+} from "./context-pointers.ts";
 import { Ledger, SessionAuthorizationError } from "./ledger.ts";
 import {
   append,
@@ -600,6 +604,10 @@ describe("pointers across legs", () => {
   });
 });
 
+/** What an index says of a pointer. */
+const line = (rendered: { text: string }, { pointerId }: { pointerId: string }) =>
+  rendered.text.split("\n").find((text) => text.includes(pointerId));
+
 describe("the prompt index", () => {
   test("fenced calls of another leg are bare handles, and do not make this call private", () => {
     startSession(ledger, "monday");
@@ -614,6 +622,81 @@ describe("the prompt index", () => {
     const brain = brainPointerIndex(ledger, "friday/1", () => true).consume();
     expect(brain).toContain(fenced.pointerId);
     expect(brain).not.toContain("beekeeping");
+  });
+
+  test("a call is told what the owner's other calls were about, if their sources are known", () => {
+    for (const id of ["monday", "friday"]) startSession(ledger, id);
+    const at = "2026-11-02T09:00:00.000Z";
+    const nowMs = Date.parse(at) + 60_000;
+    const club = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" } as const;
+    const calls = {
+      drawn: saveCall(ledger, "monday", "climbing", { at, trusted: false, sources: [club] }),
+      own: saveCall(ledger, "monday", "kayaking", { at }),
+      unknown: saveCall(ledger, "monday", "beekeeping", { at, trusted: false }),
+      keptOut: saveCall(ledger, "monday", "marquetry", { at, sources: null }),
+      stranger: ledger.contextPointers.upsertPointer({
+        parentSessionId: "monday",
+        kind: "phone_call",
+        refId: "errand",
+        title: "origami shop",
+        summary: "They sell origami lanterns.",
+        state: "completed",
+        now: at,
+      }),
+    };
+    const shown = index("friday", nowMs);
+    expect(line(shown, calls.drawn)).toEndWith(
+      "] [UNTRUSTED external] climbing — They talked about the climbing. (2026-11-02; from whatsapp)",
+    );
+    expect(line(shown, calls.own)).toEndWith(
+      "] kayaking — They talked about the kayaking. (2026-11-02)",
+    );
+    expect([...shown.titled].toSorted()).toEqual(
+      [calls.drawn.pointerId, calls.own.pointerId].toSorted(),
+    );
+    expect(shown.hasUntrusted).toBe(true);
+    for (const call of [calls.unknown, calls.keptOut, calls.stranger])
+      expect(line(shown, call)).toContain(`${call.kind} of 2026-11-02 — Read with peek_context`);
+    expect(shown.text).not.toMatch(/Climbing club|beekeeping|marquetry|origami/u);
+
+    // The Brain gets them in stage 3. Until then its handles stay as they were.
+    const brain = renderBrainPointerTable(ledger.contextPointers.listPointers("friday"), {
+      viewerSessionId: "friday",
+      nowMs,
+    });
+    expect(brain.titled.size).toBe(0);
+    for (const call of Object.values(calls))
+      expect(line(brain, call)).toContain(`${call.kind} of 2026-11-02 — Read with peek_context`);
+  });
+
+  test("titles never take the place of a handle, and the newest calls get theirs first", () => {
+    startSession(ledger, "friday");
+    const summary = "They compared many shelves. ".repeat(20);
+    ledger.database.exec("BEGIN");
+    for (let count = 0; count < 60; count += 1) {
+      startSessionInside(`old-${count}`);
+      saveCall(ledger, `old-${count}`, `shelf ${count} ${"of oak ".repeat(12)}`, {
+        summary,
+        at: minute(count),
+      });
+    }
+    ledger.database.exec("COMMIT");
+    const nowMs = Date.parse(minute(59)) + 60_000;
+    const live = index("friday", nowMs);
+    ledger.database.run("UPDATE context_pointers SET sources = 'null'");
+    const handles = index("friday", nowMs);
+    expect(handles.titled.size).toBe(0);
+    expect([...live.snapshot.entries.keys()]).toEqual([...handles.snapshot.entries.keys()]);
+    const order = [...live.snapshot.entries.values()].map((entry) =>
+      /they compared/iu.test(entry.line)
+        ? "summary"
+        : entry.line.includes("shelf")
+          ? "title"
+          : "handle",
+    );
+    expect(new Set(order)).toEqual(new Set(["summary", "title", "handle"]));
+    expect(order.lastIndexOf("summary")).toBeLessThan(order.indexOf("handle"));
+    expect(live.byteLength).toBeLessThanOrEqual(handles.byteLength + LIVE_POINTER_TITLE_BYTES);
   });
 
   test("old open work of another leg fades, and the session's own stays pinned", () => {

@@ -54,7 +54,7 @@ const sockets: Inbox[] = [];
 beforeEach(async () => {
   ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
-  realtime = new FakeOpenAiRealtime();
+  realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
   captured = [];
   memories = [];
@@ -70,6 +70,7 @@ beforeEach(async () => {
     ledger,
     operators: managerFor(operator),
     openAiRealtime: realtime,
+    liveForksEnabled: true,
     authenticate: () => ({ kind: "admin" }),
     onePassword: secrets,
     hindsight: {
@@ -306,6 +307,57 @@ test("what was found for a call goes on without the part that is hidden while it
   expect(rest.brief).toContain(own.pointerId);
   expect(rest.brief).not.toContain(old.pointerId);
   expect(rest.isCurrent!()).toBe(true);
+});
+
+test("the title of another call is never told again once that session takes it back", async () => {
+  startSession(ledger, "monday");
+  const club = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" } as const;
+  const old = saveCall(ledger, "monday", "beekeeping", { trusted: false, sources: [club] });
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const { backgrounds } = realtime;
+  const told = backgrounds.findLast(({ brief }) => brief.includes(old.pointerId))!;
+  expect(told).toMatchObject({
+    brief: expect.stringContaining("They talked about the beekeeping."),
+    trust: "untrusted",
+    // Of what kind it was, but not whose chat. Nobody read it in this call.
+    sources: [{ kind: "whatsapp", isCarried: true }],
+  });
+  expect(told.isCurrent!()).toBe(true);
+
+  const before = backgrounds.length;
+  const created = realtime.created.length;
+  await Bun.sleep(2);
+  reset(ledger, "monday");
+  // It waited on the open call, whose index then starts anew, also after a compaction.
+  expect(told.isCurrent!()).toBe(false);
+  runtime.handleOpenAiContextCompacted(call);
+  hear("What did we say about beekeeping?");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created.length).toBe(created + 1);
+  const later = [backgrounds.slice(before), realtime.created.slice(created)];
+  expect(JSON.stringify(later)).not.toMatch(/beekeeping|Climbing/u);
+  expect(JSON.stringify(later)).not.toContain(old.pointerId);
+});
+
+test("a call that heard of another session is no start for a later one", async () => {
+  const checkpoints = async (type: "start" | "resume") => {
+    const connectionEpoch = await connect("voice-1", { type });
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    const { onStored } = realtime.created.at(-1) as { onStored?: (id: string) => void };
+    onStored!(call.providerSessionId);
+    const stored = ledger.database.query("SELECT provider_id FROM live_fork_checkpoints").all();
+    ledger.database.run("DELETE FROM live_fork_checkpoints");
+    return stored.length;
+  };
+  expect(await checkpoints("start")).toBe(1);
+  startSession(ledger, "monday");
+  saveCall(ledger, "monday", "beekeeping");
+  expect(await checkpoints("resume")).toBe(0);
 });
 
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {

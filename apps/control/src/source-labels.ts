@@ -49,6 +49,13 @@ const AMBIENT_KINDS: Readonly<Record<AmbientSource, readonly SourceKind[]>> = {
   whatsapp: ["whatsapp"],
 };
 
+/**
+ * The labels of what another session drew on. A label outlives what it stands for, and that session
+ * can take back whose chat it was.
+ */
+export const lentSources = (sources: readonly SourceLabel[]): Sources =>
+  joinSources([sources.map(({ kind, isCarried }) => ({ kind, ...(isCarried && { isCarried }) }))]);
+
 /** What a briefing about these items draws on. Memories, recaps and results bring what they were made from. */
 export function ambientSources(
   database: Database,
@@ -61,11 +68,18 @@ export function ambientSources(
       items.map(({ key }) => recordedSources(database, sessionId, helperSource(key))?.sources),
     );
   if (source === "episodes" && hasSourceLabels(database)) {
-    const recap = database.query<{ sources: string | null }, [string]>(
-      "SELECT sources FROM context_pointers WHERE kind IN ('episode', 'live_fork') AND ref_id = ?",
+    const recap = database.query<{ sources: string | null; isOwn: number }, [string, string]>(`
+      SELECT sources, parent_session_id = ? AS isOwn FROM context_pointers
+      WHERE kind IN ('episode', 'live_fork') AND ref_id = ?
+    `);
+    return joinSources(
+      items.map(({ key }) => {
+        const found = recap.get(sessionId, key);
+        // The owner's own recaps never ended the capture of replies, so one without labels does not.
+        const sources = parseSources(found?.sources ?? null) ?? [];
+        return found?.isOwn ? sources : lentSources(sources);
+      }),
     );
-    // The owner's own recaps never ended the capture of replies, so one without labels does not.
-    return joinSources(items.map(({ key }) => parseSources(recap.get(key)?.sources ?? null) ?? []));
   }
   return joinSources([
     AMBIENT_KINDS[source].map((kind) => ({ kind })),
