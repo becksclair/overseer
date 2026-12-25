@@ -10,11 +10,13 @@ import {
   refreshScopedPointers,
 } from "./context-pointer-sources.ts";
 import { createContextPointerToolBinding, fastPeekPointers } from "./context-pointer-peek.ts";
+import { recordTaskSources, writeArchive } from "./conversation-archive.ts";
 import {
   LIVE_POINTER_TITLE_BYTES,
   renderBrainPointerTable,
   renderLivePointerIndex,
 } from "./context-pointers.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger, SessionAuthorizationError } from "./ledger.ts";
 import {
   append,
@@ -28,7 +30,7 @@ import {
   saveCall,
   startSession,
 } from "./main-conversation-fixture.ts";
-import { linkWork, recordTaskSources } from "./main-conversation.ts";
+import { linkWork } from "./main-conversation.ts";
 import { recordSources } from "./source-labels.ts";
 import { createControlService } from "./service.ts";
 
@@ -1037,8 +1039,8 @@ describe("showing something", () => {
           isLinked: !isUpgrade,
         });
         if (isUpgrade) {
-          // As schema 83 left it: the recap was written without the task, and nothing links them.
-          ledger.database.exec("PRAGMA user_version = 83");
+          // As the schema before this step left it: the recap was written without the task, and nothing links them.
+          ledger.database.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
           ledger.close();
           ledger = new Ledger(path);
         }
@@ -1059,6 +1061,28 @@ describe("showing something", () => {
       }
     },
   );
+
+  test("a task found to be kept out leaves the archive that had its request", () => {
+    showManual(shown["a file she picked"]);
+    ledger.database.run(`
+      UPDATE conversation_legs SET archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
+      WHERE session_id = 'monday'
+    `);
+    writeArchive(ledger.database, "monday");
+    const archived = () =>
+      JSON.stringify([
+        ledger.database
+          .query("SELECT title, summary FROM context_pointers WHERE kind = 'archived_session'")
+          .all(),
+        ledger.database.query("SELECT text FROM archived_transcripts").all(),
+      ]);
+    expect(archived()).toContain("Find the beekeeping manual");
+
+    recordTaskSources(ledger.database, "monday", "manual", "kept-out");
+
+    expect(archived()).not.toContain("manual");
+  });
 
   test("a task that is kept out stays out, whatever it showed", async () => {
     const { epoch, call } = showManual(shown["a file she picked"]);

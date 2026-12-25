@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { areNamed, type EventEnvelope, type Sources } from "@overseer/protocol";
+import { areNamed, type EventEnvelope } from "@overseer/protocol";
 import {
   createLegReads,
   inOneTransaction,
@@ -8,7 +8,7 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
-import { hasSourceLabels, labelPointer, recordedSources, recordSources } from "./source-labels.ts";
+import { hasSourceLabels, labelPointer, recordedSources } from "./source-labels.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -315,21 +315,6 @@ export function settleDelivery(
     settleLentReads(database, work, arrived);
     settleWork(database, work);
   });
-}
-
-/**
- * Records what a task drew on. One that turns out to be kept out takes back what a display had left
- * of it to be read.
- */
-export function recordTaskSources(
-  database: Database,
-  sessionId: string,
-  taskId: string,
-  added: Sources,
-): void {
-  recordSources(database, sessionId, taskId, added);
-  if (recordedSources(database, sessionId, taskId) === "kept-out")
-    settleSource(database, sessionId, taskId);
 }
 
 /** Settles all work that a task or turn contributed to, after its ingestion policy changed. */

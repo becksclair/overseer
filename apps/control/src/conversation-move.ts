@@ -270,7 +270,7 @@ function linkEarlierWork(database: Database, sessionId: string): void {
 }
 
 /**
- * Until schema 84, showing something hid the whole task. Shared history works that out as it reads.
+ * Until this update, showing something hid the whole task. Shared history works that out as it reads.
  * Pointers are stored, so they are settled again. A recap was written without such a task, but
  * opening it reads the task now, so it is linked: the task's labels reach the pointer, and keeping
  * the task out later withdraws what was read. Belongs in a transaction.
