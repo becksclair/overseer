@@ -239,7 +239,7 @@ const calendar = (events: LabEvent[], what: string, reaches: string[][]): Step =
   run: (lab) => lab.setCalendar(events, what, reaches),
 });
 
-const goodbye = (say: Say): Step => ({
+export const goodbye = (say: Say): Step => ({
   do: "cue",
   now: true,
   seconds: 18,

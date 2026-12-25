@@ -32,7 +32,7 @@ export const workerReportSchema = z
     outcome: z
       .enum(["answered", "empty", "unknown"])
       .describe(
-        "answered: the evidence supports a decision. empty: you looked in the right place and nothing is there. unknown: the evidence exists but does not settle it, or you could not reach part of it.",
+        "answered: the evidence supports a decision, also the decision that something was not done or failed. empty: you looked in the right place and nothing is there. unknown: the evidence exists but does not settle it, or you could not reach part of it.",
       ),
     decision: z
       .string()
