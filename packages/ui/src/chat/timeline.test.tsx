@@ -17,7 +17,7 @@ import {
   type FeedEntry,
   type IdentifiedRow,
 } from "./model.ts";
-import { formatDividerLabel } from "./parts.tsx";
+import { formatDividerLabel, OpenElsewhere } from "./parts.tsx";
 import { ChatSample } from "./preferences.tsx";
 
 const renderedElements: unknown[] = [];
@@ -33,6 +33,41 @@ mock.module("react-dom/client", () => ({
 }));
 const { CompactionDivider, Message, mountChatTimeline, splitCompactionText } =
   await import("./timeline.tsx");
+
+const workAt = (place: string) => (state: "queued" | "approval", text: string) => ({
+  taskId: text,
+  state,
+  place,
+  text,
+});
+
+test("work elsewhere names its place, and all that waits its turn there shares one card", () => {
+  const mac = workAt("on Studio Mac");
+  const html = renderToStaticMarkup(
+    <OpenElsewhere
+      work={[
+        mac("queued", "One"),
+        mac("approval", "Pay?"),
+        mac("queued", "Two"),
+        workAt("on your iPad")("queued", "Alone"),
+        mac("queued", "Three"),
+        mac("approval", "Send?"),
+      ]}
+    />,
+  );
+  const cards = html
+    .split("<li")
+    .slice(1)
+    .map((card) => card.replace(/^[^>]*>/, "").split(/<[^>]+>/))
+    .map((parts) => parts.filter(Boolean).join("|"));
+  expect(cards).toEqual([
+    "Waiting their turn on Studio Mac|One|Two|and 1 more",
+    "Waiting for your approval on Studio Mac|Pay?",
+    "Waiting its turn on your iPad|Alone",
+    "Waiting for your approval on Studio Mac|Send?",
+  ]);
+  expect(html).not.toContain("<button");
+});
 
 test("a compaction row stands alone and renders as a labelled divider with split detail", () => {
   const row = { id: "c1", role: "compaction" as const, text: "Context compacted 91% → 34%" };

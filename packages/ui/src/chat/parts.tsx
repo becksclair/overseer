@@ -70,18 +70,41 @@ const ELSEWHERE: Record<WorkElsewhere["state"], string> = {
   approval: "Waiting for your approval",
 };
 
+/** The chat shows each request where it was asked, so more of them are only counted here. */
+const QUEUED_SHOWN = 2;
+
 /** What runs or waits on another device. It is only told here, and answered there. */
 export function OpenElsewhere({ work }: { work: readonly WorkElsewhere[] }) {
+  /** One card for each request, but one for all that wait their turn in the same place. */
+  const cards = new Map<string, WorkElsewhere[]>();
+  for (const task of work) {
+    const key = task.state === "queued" ? `queued ${task.place}` : task.taskId;
+    const card = cards.get(key);
+    if (card) card.push(task);
+    else cards.set(key, [task]);
+  }
   return (
     <ul className="chat-elsewhere" aria-label="On your other devices">
-      {work.map(({ taskId, state, place, text }) => (
-        <li key={taskId} data-state={state}>
-          <strong>
-            {ELSEWHERE[state]} {place}
-          </strong>
-          {text && <span dir="auto">{text}</span>}
-        </li>
-      ))}
+      {Array.from(cards, ([key, tasks]) => {
+        const { state, place } = tasks[0]!;
+        const more = tasks.length - QUEUED_SHOWN;
+        return (
+          <li key={key} data-state={state}>
+            <strong>
+              {tasks.length > 1 ? "Waiting their turn" : ELSEWHERE[state]} {place}
+            </strong>
+            {tasks.slice(0, QUEUED_SHOWN).map(
+              ({ taskId, text }) =>
+                text && (
+                  <span key={taskId} dir="auto">
+                    {text}
+                  </span>
+                ),
+            )}
+            {more > 0 && <span>and {more} more</span>}
+          </li>
+        );
+      })}
     </ul>
   );
 }
