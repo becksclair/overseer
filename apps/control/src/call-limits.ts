@@ -52,6 +52,7 @@ function hasLimits(database: Database): boolean {
 /**
  * What is said on a call is limited from here on, or after an earlier event: for what its context
  * got, for one turn, or since it knows what was cleared. It is named by a connection or its own ID.
+ * Returns whether that limits it more than before.
  */
 export function limitCall(
   database: Database,
@@ -59,15 +60,17 @@ export function limitCall(
   callOrLeg: string,
   cause: "context" | "unrecorded" | "reset" | { turnId: string },
   after?: number,
-): void {
-  if (!hasLimits(database)) return;
-  database
+): boolean {
+  if (!hasLimits(database)) return false;
+  const { changes } = database
     .query(`
       INSERT INTO ${LIMITS}
       SELECT session_id, ?, ?, coalesce(?, last_event_sequence) FROM sessions WHERE session_id = ?
-      ON CONFLICT DO UPDATE SET after_sequence = min(after_sequence, excluded.after_sequence)
+      ON CONFLICT DO UPDATE SET after_sequence = excluded.after_sequence
+        WHERE excluded.after_sequence < after_sequence
     `)
     .run(callOrLeg, typeof cause === "string" ? cause : cause.turnId, after ?? null, sessionId);
+  return changes > 0;
 }
 
 /** What limited a call before it had its ID limits it under that. Without an ID it came to nothing. */

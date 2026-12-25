@@ -287,7 +287,8 @@ export function withdrawFromCalls(
     `)
     .all(param);
   if (calls.length === 0) return;
-  database.query(`DELETE FROM call_told WHERE ${where}`).run(param);
+  // What is only kept out can still be cleared, and then the owner's words go too.
+  if (why === "cleared") database.query(`DELETE FROM call_told WHERE ${where}`).run(param);
   for (const call of calls) limitCallThatKnows(database, call, why);
 }
 
@@ -302,7 +303,8 @@ function limitCallThatKnows(
   why: Withdrawal,
 ): void {
   if (why === "cleared") limitCall(database, sessionId, callId, "reset");
-  else limitCall(database, sessionId, callId, "context", after);
+  // Two calls can know of each other. Each is only limited once for the same.
+  else if (!limitCall(database, sessionId, callId, "context", after)) return;
   const legs = database
     .query<{ leg: string }, [string, string]>(`
       SELECT provider_session_id AS leg FROM voice_call_usage

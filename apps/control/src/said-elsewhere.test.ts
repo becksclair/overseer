@@ -21,6 +21,7 @@ import {
 } from "./main-conversation-fixture.ts";
 import {
   describeSaid,
+  joinLate,
   MESSAGE_BYTES,
   readSaidElsewhere,
   readTypedElsewhere,
@@ -327,6 +328,51 @@ test("a reply that waits for a verdict is told once it is known not to be about 
   expect(mac.ask()).toBeUndefined();
 });
 
+test("a reply that became clear is told once, also if the prompt before was never sent", () => {
+  connect(PHONE, "first");
+  const mac = threadOf(MAC);
+  limitCall(ledger.database, PHONE, "first", { turnId: "look" });
+  say(PHONE, "first", "assistant", "The bicycle is red.");
+  mac.ask();
+  clearTurn(ledger.database, PHONE, "first", "look");
+  expect(mac.lines().slice(1)).toEqual(["15:00 You: The bicycle is red."]);
+  // The prompt that had only its stand-in is lost, and with it what else was in there.
+  exchange(PHONE, "Buy candles", "Added.");
+  mac.marks.shift();
+  expect(mac.ask()!.text).not.toContain("bicycle");
+});
+
+test("what nobody can be told any more is not waited for", () => {
+  connect(PHONE, "first");
+  const mac = threadOf(MAC);
+  const openIn = (mark: unknown) =>
+    Object.values((mark as { said: Record<string, { open?: number[] }> }).said).flatMap(
+      ({ open = [] }) => open,
+    );
+  // One that is judged, one that never is, and the replies of a call that has a camera.
+  askUnsettled("How far is the lighthouse?", "Two miles.");
+  append(ledger, PHONE, {
+    eventId: "voice:first:user:secret",
+    source: "openai",
+    type: "UserTurnFinal",
+    payload: { turnId: "voice:first:user:secret", text: "What does this say?" },
+    ingestionPolicy: "exclude",
+  });
+  limitCall(ledger.database, PHONE, "first", "context");
+  for (let index = 0; index < 20; index += 1) say(PHONE, "first", "assistant", `Label ${index}`);
+  mac.ask();
+  expect(openIn(mac.marks[0])).toHaveLength(2);
+
+  // A Reset closes these too. That is noted once, and then nothing is left to look for.
+  tick();
+  reset(ledger, PHONE);
+  exchange(PHONE, "Buy candles", "Added.");
+  mac.ask();
+  const settled = (mac.marks[1] as { said: Record<string, { settled?: number[] }> }).said[PHONE]!;
+  expect(settled.settled).toHaveLength(2);
+  expect(mac.ask()).toBeUndefined();
+});
+
 /** As a call records it first, with the answer to it. */
 const askUnsettled = (question: string, answer: string) => {
   const turnId = `voice:first:user:${++spoken}`;
@@ -581,6 +627,16 @@ describe("size", () => {
     expect(new Set(found).size).toBe(shown);
   });
 
+  test("a handle that goes on in a session with a long ID opens too", async () => {
+    const attic = "attic".padEnd(118, "-");
+    startSession(ledger, attic);
+    // All at the same time, so that only the event says where the next page begins.
+    for (let index = 0; index < 260; index += 1) exchange(attic, `Box ${index}.`, "Noted.");
+    const opened = await openAll(span(Date.now()));
+    for (let index = 0; index < 260; index += 1) expect(opened).toContain(`Owner: Box ${index}.`);
+    expect(opened.split("Owner: Box")).toHaveLength(261);
+  });
+
   test("a clock that went back hides nothing of what is left out", async () => {
     exchange(PHONE, "The kayak is blue", "Noted.");
     minutes(2);
@@ -727,6 +783,15 @@ describe("a call that starts", () => {
   });
 });
 
+test("news for the same prompt stays beside what was said elsewhere, in one that waits as well", () => {
+  exchange(PHONE, "The picnic is on Saturday", "Noted.");
+  const card = { text: "The letter was not sent.", kept: "The letter was not sent.", sources: [] };
+  const both = joinLate(threadOf(MAC).read(), card)!;
+  expect(both.text).toContain("picnic");
+  expect(both.text).toContain(card.text);
+  expect(both.kept).toBe(card.text);
+});
+
 describe("a call that repeats what it was given", () => {
   const FACT = "The key is under the blue pot";
   let task: string;
@@ -770,6 +835,33 @@ describe("a call that repeats what it was given", () => {
     expect(threadOf("garden").ask()!.text).toContain(`You wrote: ${FACT}.`);
     excludeTask(ledger, MAC, other);
     expect(threadOf("garden").ask()?.text ?? "").not.toContain("You wrote");
+  });
+
+  test("counts as told only of the words that it got, not of a reply that has a stand-in", () => {
+    recordTaskSources(ledger.database, MAC, task, "kept-out");
+    exchange("garden", "Good night", "Sleep well.");
+    const { text, given: pieces } = readTyped()!;
+    expect(text).toContain("(This reply is not shown here.)");
+    expect(pieces.map(({ refId }) => refId).toSorted()).toEqual(["said:garden:1-2", "said:mac:1"]);
+  });
+
+  test("keeps the owner's words after a late verdict, and only her replies from then on go", () => {
+    say(PHONE, "first", "assistant", "Good morning.");
+    given();
+    say(PHONE, "first", "user", "Then I take the blue pot.");
+    repeat();
+    const early = threadOf("garden");
+    early.ask();
+    recordTaskSources(ledger.database, MAC, task, "kept-out");
+    repeat();
+    const { text } = threadOf("garden").ask()!;
+    expect(text).toContain("Owner: Then I take the blue pot.");
+    expect(text).toContain("You: Good morning.");
+    expect(text).not.toContain("You wrote");
+    // The owner can still clear it, and then nothing of that call is told.
+    tick();
+    reset(ledger, MAC);
+    expect(threadOf("garden").ask()?.text ?? "").not.toContain("blue pot");
   });
 
   test("is no longer looked at once it has hung up", () => {

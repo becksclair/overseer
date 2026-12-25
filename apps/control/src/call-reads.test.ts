@@ -213,12 +213,14 @@ describe("what a call is offered", () => {
     connect("first", "call");
     first.accept("call");
     expect(heldBackAfter("first")).toBeDefined();
+    // Of what is kept out, the owner's words stay until it is cleared too.
+    expect(limited()).toEqual([]);
 
     const second = offer(cleared);
     reset(ledger, SOURCE);
     connect("second", "later-call");
     second.accept("later-call");
-    expect(limited()).toEqual(["second"]);
+    expect(limited()).toEqual(["first", "second"]);
   });
 
   test("does not count if another offer takes its place, or none is accepted", () => {

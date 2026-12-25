@@ -1,10 +1,18 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { CallEpisodeStore } from "./call-episodes.ts";
+import { legLimit } from "./call-limits.ts";
 import { Ledger } from "./ledger.ts";
+import { withdrawPointer } from "./leg-reads.ts";
 import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
 import { liveCalls } from "./live-context-test-support.ts";
-import { exchange, saveCall, startSession } from "./main-conversation-fixture.ts";
+import {
+  beginDeletion,
+  exchange,
+  reset,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { resetCommand } from "./runtime-fixture.ts";
 
 const HOME = "home";
@@ -84,14 +92,15 @@ test.each(["its briefing is prepared", "its audio is negotiated"])(
   },
 );
 
-test("a call goes no further if what it was told at its start cannot be recorded", async () => {
-  const { refId, createdAt } = saveCall(ledger, SOURCE, "kayak");
+/** A call that ended in the other session, with a recap that later calls are told. */
+const saveRecap = () => {
+  const recap = saveCall(ledger, SOURCE, "kayak");
   new CallEpisodeStore(ledger.database).save({
-    episodeId: refId,
+    episodeId: recap.refId,
     voiceSessionId: SOURCE,
     providerSessionId: "workshop-leg",
-    startedAt: createdAt,
-    endedAt: createdAt,
+    startedAt: recap.createdAt,
+    endedAt: recap.createdAt,
     registerArc: "friendly",
     summary: "They hid the kayak.",
     openLoops: [],
@@ -99,6 +108,82 @@ test("a call goes no further if what it was told at its start cannot be recorded
     turnCount: 2,
     source: "deterministic",
   });
+  return recap;
+};
+/** Up to where a call is told on: the owner's words, and her replies. */
+const limitOf = (leg: string) => {
+  const { user, keptOut } = legLimit(ledger.database, HOME, leg);
+  return { owner: user < Infinity, replies: keptOut < Infinity };
+};
+
+test.each<[string, (pointerId: string) => void, { owner: boolean; replies: boolean }]>([
+  ["is Reset", () => reset(ledger, SOURCE), { owner: true, replies: true }],
+  ["is deleted", () => beginDeletion(ledger, HOME, SOURCE)(), { owner: true, replies: true }],
+  ["leaves memory", () => ledger.conversation.withhold(SOURCE), { owner: true, replies: true }],
+  [
+    "turns out to be about a camera",
+    (pointerId) => withdrawPointer(ledger.database, pointerId),
+    { owner: false, replies: true },
+  ],
+])(
+  "a call that was offered the recap of a session is limited if that %s before it is accepted",
+  async (_what, takeBack, limit) => {
+    const { pointerId } = saveRecap();
+    let told = "";
+    const daemon = await liveCalls(ledger, HOME, {
+      async createCall({ current }) {
+        told = JSON.stringify(current!());
+        takeBack(pointerId);
+        return { answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" };
+      },
+    });
+    try {
+      expect((await daemon.start()).status).toBe(200);
+      expect(told).toContain("They hid the kayak.");
+      expect(limitOf("live-leg")).toEqual(limit);
+    } finally {
+      await daemon.close();
+    }
+  },
+);
+
+test("a call that is offered nothing of a session any more is not limited by its Reset", async () => {
+  saveRecap();
+  let told = "";
+  const daemon = await liveCalls(ledger, HOME, {
+    async createCall({ persona, current }) {
+      expect(persona.effectiveLiveInstructions).toContain("They hid the kayak.");
+      reset(ledger, SOURCE);
+      told = JSON.stringify(current!());
+      reset(ledger, SOURCE);
+      return { answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" };
+    },
+  });
+  try {
+    expect((await daemon.start()).status).toBe(200);
+    expect(told).not.toContain("kayak");
+    expect(limitOf("live-leg")).toEqual({ owner: false, replies: false });
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("a Reset reaches a call that was up when the daemon began again", async () => {
+  saveRecap();
+  const first = await liveCalls(ledger, HOME);
+  expect((await first.start()).status).toBe(200);
+  await first.close();
+  const second = await liveCalls(ledger, HOME);
+  try {
+    reset(ledger, SOURCE);
+    expect(limitOf("live-leg")).toEqual({ owner: true, replies: true });
+  } finally {
+    await second.close();
+  }
+});
+
+test("a call goes no further if what it was told at its start cannot be recorded", async () => {
+  saveRecap();
   ledger.database.exec(`
     CREATE TRIGGER full BEFORE INSERT ON call_told BEGIN SELECT RAISE(ABORT, 'full'); END
   `);

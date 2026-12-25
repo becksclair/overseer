@@ -44,9 +44,9 @@ const sequenceSchema = z.number().int().positive();
 const heardSchema = z.object({
   /** The parts of the leg that it covers: from after the first number up to the second. */
   spans: z.array(z.tuple([z.number().int().nonnegative(), sequenceSchema])),
-  /** Events in them that were not settled: see `unsettledIn`. */
+  /** Events in them that may have to be told again: see `sortWatched`. */
   open: z.array(sequenceSchema).optional(),
-  /** Those of earlier prompts that this one settled. */
+  /** Those of earlier prompts that this one told, or that nobody can be told any more. */
   settled: z.array(sequenceSchema).optional(),
 });
 type Heard = z.infer<typeof heardSchema>;
@@ -124,14 +124,18 @@ const byTime = (a: Entry, b: Entry) =>
 const bytes = (text: string) => Buffer.byteLength(text);
 export const drawsOnOutside = (sources: Sources) => !areNamed(sources) || sources.length > 0;
 
+/** Stands for the ID of a session, which can be of any length, where a handle has to stay short. */
+const keyOf = (sessionId: string) =>
+  new Bun.CryptoHasher("sha256").update(sessionId).digest("base64url").slice(0, 16);
+
 /**
  * A handle names a stretch of time and nothing else, so it stays good after a restart. One that goes
  * on from a page also names the first event of that page, because many can have the same time.
  */
 const handleOf = (from: string, to: string, before?: { sessionId: string; sequence: number }) =>
   `said_${Date.parse(from).toString(36)}_${Date.parse(to).toString(36)}` +
-  (before ? `_${before.sequence.toString(36)}_${before.sessionId}` : "");
-const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_(.+))?$/s;
+  (before ? `_${before.sequence.toString(36)}_${keyOf(before.sessionId)}` : "");
+const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w-]{16}))?$/;
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
@@ -224,74 +228,60 @@ const STATE_NOTES = {
   cancelled: " (This request was cancelled.)",
 };
 
-/** The events of a leg after one and up to another, of a call or not of one if that is asked. */
-const inSpan = (spoken?: boolean) =>
-  `e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
-    ${spoken === undefined ? "" : `AND e.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`}`;
 const isShared = (database: Database) =>
   isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
 
+type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "taskId"> & {
+  isShared: number;
+  isPending: number;
+};
 /**
- * What a thread has to hear of again, however old it is by then. A request without an end may still
- * fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may only be
- * waiting for the verdict that it was not about a screen.
+ * What a thread may have to hear of again, however old it is by then. A request without an end may
+ * still fail or be cancelled. A turn of a call that is kept out, or a reply that is not shown, may
+ * only be waiting for the verdict that it was not about a screen. Those are `open`. The ones in
+ * `told` can be told now, and all others never will be.
  */
-function unsettledIn(database: Database, sessionId: string, span: Span, isOwn: boolean): number[] {
-  const requests = isOwn
-    ? []
-    : database
-        .query<{ sequence: number }, [string, number, number]>(`
-          SELECT e.sequence FROM session_events e
-          WHERE ${inSpan()} AND e.event_type = 'TaskAccepted' AND NOT EXISTS (
-              SELECT 1 FROM session_events ended INDEXED BY session_events_task_projection
-              WHERE ended.session_id = e.session_id
-                AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
-                AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")})
-        `)
-        .all(sessionId, ...span);
-  const turns = database
-    .query<TurnEvent & { isKeptOut: number }, [string, number, number]>(`
-      SELECT e.sequence, e.event_id AS eventId, e.event_type AS type, NULL AS taskId,
-        json_extract(e.envelope_json, '$.ingestionPolicy') IS 'exclude' AS isKeptOut
-      FROM session_events e
-      WHERE ${inSpan(true)} AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
-    `)
-    .all(sessionId, ...span);
-  const cleared = readCleared(database, sessionId);
-  const isHidden = turns.length > 0 && hiddenReplies(database, sessionId);
-  return [
-    ...requests,
-    ...turns.filter(
-      (turn) => !cleared.hides(turn) && (turn.isKeptOut || (isHidden && isHidden(turn))),
-    ),
-  ].map(({ sequence }) => sequence);
-}
-type TurnEvent = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "taskId">;
-
-/** Which of those may be told now. */
-function settledAmong(database: Database, sessionId: string, open: ReadonlySet<number>): number[] {
-  if (open.size === 0) return [];
+function sortWatched(
+  database: Database,
+  sessionId: string,
+  among: string,
+  params: Span | [string],
+) {
   const events = database
-    .query<TurnEvent, [string, string]>(`
-      SELECT e.sequence, e.event_id AS eventId, e.event_type AS type,
-        ${EVENT_TASK("e")} AS taskId
+    .query<Watched, (string | number)[]>(`
+      SELECT e.sequence, e.event_id AS eventId, e.event_type AS type, ${EVENT_TASK("e")} AS taskId,
+        ${isShared(database)} AS isShared, EXISTS (
+          SELECT 1 FROM hindsight_call_limits l
+          WHERE l.session_id = e.session_id AND l.cause = e.event_id) AS isPending
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
-      WHERE e.session_id = ? AND e.sequence IN (SELECT value FROM json_each(?))
-        AND ${isShared(database)}
-      ORDER BY e.sequence
+      WHERE e.session_id = ? AND ${among} ORDER BY e.sequence
     `)
-    .all(sessionId, JSON.stringify([...open]));
-  if (events.length === 0) return [];
+    .all(sessionId, ...params);
+  const sorted = { open: [] as number[], told: [] as number[] };
+  if (events.length === 0) return sorted;
   const cleared = readCleared(database, sessionId);
   const isHidden = hiddenReplies(database, sessionId);
-  return events
-    .filter((event) =>
-      event.type === "TaskAccepted" && event.taskId
-        ? requestState(database, sessionId, event.taskId) !== "open"
-        : !cleared.hides(event) && !isHidden(event),
-    )
-    .map(({ sequence }) => sequence);
+  const isHiddenForGood = hiddenReplies(database, sessionId, true);
+  for (const event of events) {
+    if (cleared.hides(event) || isHiddenForGood(event)) continue;
+    const isRequest = event.type === "TaskAccepted" && event.taskId;
+    if (!event.isShared && (isRequest || !event.isPending)) continue;
+    const isOpen = isRequest
+      ? requestState(database, sessionId, event.taskId!) === "open"
+      : !event.isShared || isHidden(event);
+    sorted[isOpen ? "open" : "told"].push(event.sequence);
+  }
+  return sorted;
 }
+const WATCHED_TURNS = `e.sequence > ? AND e.sequence <= ?
+  AND (e.event_id GLOB 'voice:*' AND e.event_type IN ('UserTurnFinal', 'AssistantTurnFinal')`;
+/** Its own thread knows of the requests of a session. */
+const WATCHED_IN_OWN = `${WATCHED_TURNS})`;
+const WATCHED = `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND NOT EXISTS (
+  SELECT 1 FROM session_events ended INDEXED BY session_events_task_projection
+  WHERE ended.session_id = e.session_id
+    AND ended.event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+    AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")}))`;
 
 /**
  * The words of these messages as a reader may have them now. Nothing here waits. `unrecorded` is what
@@ -406,7 +396,9 @@ function timesIn(
   const events = database
     .query<{ sequence: number; eventId: string; at: string }, [string, number, number]>(`
       SELECT e.sequence, e.event_id AS eventId, e.created_at AS at FROM session_events e
-      WHERE ${inSpan(spoken)} AND e.event_type IN (${HISTORY_EVENT_TYPES})
+      WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
+        AND e.event_type IN (${HISTORY_EVENT_TYPES})
+        ${spoken === undefined ? "" : `AND e.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`}
     `)
     .all(sessionId, ...span)
     .filter((event) => !cleared.hides(event))
@@ -568,13 +560,23 @@ export function readSaidElsewhere(
     const { sessionId } = leg;
     const isOwn = sessionId === readerId;
     if (withoutOwnCalls && isOwn) continue;
-    const { spans = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
-    const gaps = gapsBetween(spans, leg);
-    const settled = settledAmong(database, sessionId, open);
+    const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
+    const gaps = gapsBetween(known, leg);
+    const watched = sortWatched(
+      database,
+      sessionId,
+      "e.sequence IN (SELECT value FROM json_each(?))",
+      [JSON.stringify([...open])],
+    );
+    for (const sequence of watched.open) open.delete(sequence);
+    const settled = [...open];
     if (gaps.length === 0 && settled.length === 0) continue;
-    const unsettled = gaps.flatMap((gap) => unsettledIn(database, sessionId, gap, isOwn));
+    const unsettled = gaps.flatMap(
+      (gap) => sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED, gap).open,
+    );
+    const spans = [...gaps];
     said[sessionId] = {
-      spans: gaps,
+      spans,
       ...(unsettled.length > 0 && { open: unsettled }),
       ...(settled.length > 0 && { settled }),
     };
@@ -588,11 +590,14 @@ export function readSaidElsewhere(
         ),
       );
     // They can lie far apart, and reading several takes everything between them.
-    for (const sequence of settled)
+    for (const sequence of watched.told)
       for (const turn of readSharedTurns(database, sessionId, { sequences: [sequence] }).turns) {
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
-        if (entry && (entry.note || turn.event.type !== "TaskAccepted")) late.push(entry);
+        if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
+        late.push(entry);
+        // The prompt that covered it before may never have arrived, and then it is not told twice.
+        spans.push([sequence - 1, sequence]);
       }
   }
 
@@ -809,7 +814,7 @@ export function openSaid(
   handle: string,
   cut: (text: string) => Cut,
 ): (Cut & { sources: Sources }) | undefined {
-  const [, first, last, sequence, before = ""] = HANDLE.exec(handle) ?? [];
+  const [, first, last, sequence, key] = HANDLE.exec(handle) ?? [];
   const conversationId = conversationOf(database, readerId);
   if (!first || !last || conversationId === undefined) return;
   const [from, to] = [first, last].map((time) => {
@@ -833,8 +838,17 @@ export function openSaid(
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
   `);
-  let position: [string, string, number] = sequence
-    ? [to, before, Number.parseInt(sequence, 36)]
+  const goesOnFrom =
+    key &&
+    database
+      .query<{ id: string }, [string]>(
+        "SELECT session_id AS id FROM conversation_legs WHERE conversation_id = ?",
+      )
+      .all(conversationId)
+      .find(({ id }) => keyOf(id) === key)?.id;
+  // Once that session is deleted, what was said at the same time in another is given again.
+  let position: [string, string, number] = goesOnFrom
+    ? [to, goesOnFrom, Number.parseInt(sequence!, 36)]
     : [to, LAST_ID, 0];
   let entries: Entry[] = [];
   let isMore = true;
