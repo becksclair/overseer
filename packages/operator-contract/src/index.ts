@@ -160,6 +160,11 @@ export type OperatorEvent =
       message: string;
       verbatim?: unknown;
       lastPromptId?: string;
+      /**
+       * Set when a restart ended this work and the run before it was stopped by itself, with
+       * `source-withdrawn`: the last prompt that run took up.
+       */
+      withdrawnPromptId?: string;
     }
   | {
       kind: "cancelled";

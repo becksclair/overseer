@@ -377,6 +377,10 @@ type ActiveTask = TaskDispatch & {
   narration?: string[];
   /** What the owner is told of a part that stopped, while an addition to it went on. */
   stoppedPart?: string;
+  /** The operator has replied since then, which is an answer to the addition. */
+  hasAnswered?: boolean;
+  /** Counts the attempts, so a reply judged late can be told apart from the next attempt's. */
+  attempt?: number;
   /** Nothing was handed to the operator before the restart. */
   isUnsent?: boolean;
   /** A restart left it open whether the operator took up the latest addition. */
@@ -424,6 +428,7 @@ export function isQuietNothingRelevant(line: string): boolean {
 function keepAddition(task: ActiveTask, notice: string) {
   task.replyText = task.replyText ? `${task.replyText}\n\n${notice}` : notice;
   task.stoppedPart = notice;
+  task.hasAnswered = false;
   task.narration = undefined;
   Object.assign(task, { retried: true, askedForRest: true, accumulate: true });
 }
@@ -432,8 +437,8 @@ function keepAddition(task: ActiveTask, notice: string) {
 function narrationAsResult(task: ActiveTask) {
   if (!task.narration?.length) return;
   const { replyText, stoppedPart } = task;
-  // That a part stopped is not an answer to what was added to it.
-  if (replyText !== undefined && !(stoppedPart && replyText.endsWith(stoppedPart))) return;
+  // Neither what a stopped part had said nor that it stopped answers what was added to it.
+  if (stoppedPart ? task.hasAnswered : replyText !== undefined) return;
   const text = task.narration.join("\n\n");
   task.replyText = replyText === undefined ? text : `${replyText}\n\n${text}`;
   task.replies?.push(text);
@@ -1384,6 +1389,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   for (const event of recoveredActive ? ledger.replay(recoveredActive.sessionId, 0).events : []) {
     if (!recoveredActive || event.taskId !== recoveredActive.taskId) continue;
     if (event.type === "AssistantTurnFinal") {
+      recoveredActive.hasAnswered = true;
       recoveredActive.replyText =
         recoveredActive.accumulate &&
         recoveredActive.replyText !== undefined &&
@@ -8232,7 +8238,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   /** A result that carries no replies, with what else the owner has to hear. */
   function withNotices(task: ActiveTask, reason: string): string {
     const { additionUnconfirmed } = controlPrompts(sessionLocale(task.sessionId));
-    return [reason, task.isAdditionUnconfirmed && additionUnconfirmed].filter(Boolean).join("\n\n");
+    return [task.stoppedPart, reason, task.isAdditionUnconfirmed && additionUnconfirmed]
+      .filter(Boolean)
+      .join("\n\n");
   }
 
   function completeTask(task: ActiveTask, base: OperatorEventBase) {
@@ -8275,7 +8283,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * A reply that is part of the result. With `keepAll` every one is kept; otherwise a later one
    * replaces an earlier one unless more was sent to the operator.
    */
-  function acceptReply(task: ActiveTask, text: string, keepAll: boolean) {
+  function acceptReply(task: ActiveTask, text: string, keepAll: boolean, isCurrent = true) {
+    if (isCurrent) task.hasAnswered = true;
     task.replyText =
       (keepAll || task.accumulate) && task.replyText !== undefined && task.replyText !== text
         ? `${task.replyText}\n\n${text}`
@@ -8610,6 +8619,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const id of assets.keys()) (task.displayedAssetIds ??= new Set()).add(id);
   }
 
+  /** Whether a prompt from before the restart is this task's. The thread also had earlier ones. */
+  const isPromptOf = (task: ActiveTask, id: string) =>
+    (derivedBase(id) ?? id) === task.commandId ||
+    additionsBeforeRestart(task).some(({ steerId }) => steerId === id);
+
   function handleOperatorEvent(event: OperatorEvent, operatorSessionId: string) {
     const task = slot.task;
     const aborted = event.kind === "cancelled" ? idleAborts.get(event.eventId) : undefined;
@@ -8633,17 +8647,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (terminal && !alreadyRecorded && !task.voiceTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
-    if (slot.state === "sending" && terminal) {
-      void slot
-        .afterSends()
-        .then(() => {
-          if (isActive(task)) handleOperatorEvent(event, operatorSessionId);
-        })
-        .catch((error: unknown) => options.onError?.(error));
-      return;
-    }
-    if (task.state === "indeterminate") return;
-    // Pi may finish while checking a steer's credentials, or before consuming it.
+    // Pi may finish while checking a steer's credentials, or before consuming it. This cannot wait
+    // for a send: the daemon may end first, and only what is recorded by then is known afterwards.
     if (
       task.voiceTools &&
       terminal &&
@@ -8655,6 +8660,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (event.kind === "cancelled" && !alreadyRecorded) stopFirstPart(task, eventId);
       return;
     }
+    if (slot.state === "sending" && terminal) {
+      void slot
+        .afterSends()
+        .then(() => {
+          if (isActive(task)) handleOperatorEvent(event, operatorSessionId);
+        })
+        .catch((error: unknown) => options.onError?.(error));
+      return;
+    }
+    if (task.state === "indeterminate") return;
     if (terminal && !alreadyRecorded && task.voiceTools) task.foregroundToolsClosed = true;
     if (event.kind === "display") {
       for (const source of event.assets)
@@ -8730,15 +8745,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (!isVisualTask(task) && options.judgeNarration) {
           // Judged one at a time, so the replies keep their order.
           const judge = options.judgeNarration;
-          // A reply from an attempt that failed meanwhile is not part of the retry's result.
-          const retried = task.retried;
+          // A reply from an attempt that failed meanwhile is not part of the retry's result. One
+          // from a part that stopped still is, but it does not answer the addition.
+          const { attempt, stoppedPart } = task;
           task.pendingReplyChecks = (task.pendingReplyChecks ?? 0) + 1;
           task.replyChecks = (task.replyChecks ?? Promise.resolve())
             .then(() => judge(event.text, taskUsageCall(task)).catch(() => false))
             .then((narration) => {
-              if (task.retried !== retried) return;
-              if (narration) (task.narration ??= []).push(event.text);
-              else if (isActive(task)) acceptReply(task, event.text, true);
+              if (task.attempt !== attempt) return;
+              const isCurrent = task.stoppedPart === stoppedPart;
+              if (!narration) {
+                if (isActive(task)) acceptReply(task, event.text, true, isCurrent);
+              } else if (isCurrent) (task.narration ??= []).push(event.text);
             })
             .finally(() => {
               task.pendingReplyChecks! -= 1;
@@ -8808,11 +8826,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           failuresDuringAbort.set(task.taskId, { event, operatorSessionId });
           return;
         }
+        // The daemon ended before it could record that the part before this one had stopped.
+        const { withdrawnPromptId } = event;
+        if (withdrawnPromptId && !task.stoppedPart && isPromptOf(task, withdrawnPromptId))
+          stopFirstPart(task, `t3:${event.eventId}:cancelled`);
         const reason = spokenFailureReason(event.message, sessionLocale(task.sessionId));
         // One quiet second attempt; a second failure is final.
         if (task.retried || !canPromptAgain(task)) failTask(task, base, reason);
         else {
           task.retried = true;
+          task.attempt = (task.attempt ?? 0) + 1;
           sendBack(task, "retry", base)
             .then((sent) => {
               if (!sent) failTask(task, base, reason);

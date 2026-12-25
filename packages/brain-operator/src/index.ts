@@ -3431,10 +3431,15 @@ class BrainOperator implements OperatorContract {
       eventId: `${this.target.threadId}:interrupted:${restored.open}`,
       threadId: this.target.threadId,
     };
-    const { isRunCut } = restored;
+    const { isRunCut, withdrawnPromptId } = restored;
     const ended: OperatorEvent = isRunCut
       ? { kind: "cancelled", ...ids, reason: "source-withdrawn" }
-      : { kind: "failed", ...ids, message: "The brain run was interrupted before it answered" };
+      : {
+          kind: "failed",
+          ...ids,
+          message: "The brain run was interrupted before it answered",
+          ...(withdrawnPromptId && { withdrawnPromptId }),
+        };
     try {
       this.#record("interrupted", {
         commandIds: restored.unstarted,
@@ -4418,6 +4423,8 @@ function restore(records: readonly BrainTranscriptRecord[]) {
   let openRunTook: string[] = [];
   let runStart = 0;
   let cutAt = 0;
+  /** The last prompt of the latest ended run, if a cut stopped that run. */
+  let withdrawnPromptId: string | undefined;
   /** What was removed since the last answer or request, until it is clear how that turn ended. */
   let trace: Trace = { calls: [], isStopped: false };
   let hasTrace = false;
@@ -4531,6 +4538,8 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         if (TERMINAL_KINDS.has(event.kind)) {
           if (event.kind !== "completed") abandonDesktop();
           openRun = 0;
+          withdrawnPromptId =
+            event.kind === "cancelled" && event.reason ? event.lastPromptId : undefined;
           if (isStoppedByCut(event)) trace.isStopped = true;
           settleTrace();
         }
@@ -4560,6 +4569,7 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         if (isStopped) trace.isStopped = true;
         settleTrace();
         openRun = 0;
+        withdrawnPromptId = undefined;
         return;
     }
   });
@@ -4613,6 +4623,7 @@ function restore(records: readonly BrainTranscriptRecord[]) {
     runOpen: openRun > 0,
     /** That run was stopped by a cut, but the daemon ended before it could say so. */
     isRunCut: openRun > 0 && cutAt >= openRun,
+    withdrawnPromptId,
     unstarted: unstarted.map(([id]) => id),
     /**
      * Prompts accepted but never in the context: the open run's own, whose turn the daemon had

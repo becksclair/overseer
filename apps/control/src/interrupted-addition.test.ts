@@ -9,7 +9,7 @@ import { reset as resetSource, saveCall, startSession } from "./main-conversatio
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 
-const { additionUnconfirmed, sourceWithdrawn } = controlPrompts("en");
+const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
 const FIRST = "Look at the surprise";
 const ADDITION = "Also water the ferns";
 const SESSION = "voice-1";
@@ -198,6 +198,46 @@ describe("a daemon that ends before the Brain has taken up an addition", () => {
       ledger.close();
     }
   });
+});
+
+test("a part that was withdrawn is not started again when the daemon ends as its addition is taken up", async () => {
+  const sending = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const running = await runningTask(() => {
+    sending.resolve();
+    return held.promise;
+  });
+  const { ledger: first, fixture, openLedger, start } = running;
+  let path: string | undefined;
+  const store = first.brainTranscripts.transcripts;
+  const commit = store.commit.bind(store);
+  store.commit = (thread, record) => {
+    const saved = commit(thread, record);
+    if (record.kind === "admission" && record.payload.includes(ADDITION)) path ??= running.crash();
+    return saved;
+  };
+  const adding = running.add();
+  await sending.promise;
+  resetSource(first, "source");
+  await until(() => isWithdrawn(running));
+  held.resolve();
+  await adding;
+  await running.close();
+  const sent = fixture.requests.length;
+
+  const ledger = openLedger("brain", path!);
+  const { runtime } = await start(ledger);
+  try {
+    await until(() => endings(ledger).length === 1);
+    expect(endings(ledger)[0]).toMatchObject({
+      type: "TaskFailed",
+      payload: { message: expect.stringContaining(firstPartWithdrawn) },
+    });
+    expect(fixture.requests).toHaveLength(sent);
+  } finally {
+    await runtime.close();
+    ledger.close();
+  }
 });
 
 test.each(["Cancel", "Reset"] as const)(

@@ -114,7 +114,7 @@ class UnknownSteerOperator extends HeldSendOperator {
 /** A run that lost what it was using stops before it has taken up what the owner added. */
 const stopBeforeAddition = async (
   options: Parameters<typeof voiceTask>[1] = {},
-  act?: (voice: Awaited<ReturnType<typeof voiceTask>>) => Promise<unknown>,
+  act?: (voice: Awaited<ReturnType<typeof voiceTask>>, operator: FakeOperator) => Promise<unknown>,
 ) => {
   const operator = new FakeOperator();
   operator.target.projectId = BRAIN_PROJECT_ID;
@@ -129,7 +129,7 @@ const stopBeforeAddition = async (
     instruction: "Also count tests",
   });
   const [first, addition] = operator.actions.map(({ commandId }) => commandId);
-  await act?.(voice);
+  await act?.(voice, operator);
   operator.emit({
     kind: "cancelled",
     eventId: "run-1:cancelled",
@@ -1695,12 +1695,54 @@ describe("sending work back to the operator", () => {
           }
           ends("failed");
           await until(() => tasks().includes("TaskFailed"));
-          expect(last()).toMatchObject({ type: "TaskFailed" });
+          // The owner hears of both.
+          const message = `${firstPartWithdrawn}\n\nThe line went dead`;
+          expect(last()).toMatchObject({ type: "TaskFailed", payload: { message } });
           expect(operator.actions).toHaveLength(2);
         } finally {
           await runtime?.close();
           if (runtime) ledger.close();
           else await close();
+        }
+      },
+    );
+
+    test.each([
+      ["before the stop", false],
+      ["after the stop", false],
+      ["after the stop", true],
+    ] as const)(
+      "keeps what the first part had replied once, judged %s (the answer reads as narration: %p)",
+      async (when, isNarration) => {
+        const verdict = Promise.withResolvers<boolean>();
+        const { operator, ends, tasks, last, types, close } = await stopBeforeAddition(
+          {
+            judgeNarration: (text) =>
+              text === "Two hundred files" ? verdict.promise : Promise.resolve(isNarration),
+            partialReplyDelayMs: 600_000,
+          },
+          async (voice, replying) => {
+            operatorReply(replying, "files", "Two hundred files");
+            await until(() => voice.types().includes("AssistantTurnFinal"));
+            if (when === "before the stop") verdict.resolve(false);
+            // The verdict has been acted on by the next turn of the event loop.
+            await Bun.sleep(0);
+          },
+        );
+        try {
+          await until(() => tasks().includes("TaskProgress"));
+          verdict.resolve(false);
+          operatorReply(operator, "answer", "Forty tests");
+          ends("completed");
+          await until(() => tasks().includes("TaskCompleted"));
+          const parts =
+            when === "before the stop"
+              ? ["Two hundred files", firstPartWithdrawn, "Forty tests"]
+              : [firstPartWithdrawn, "Two hundred files", "Forty tests"];
+          expect(last()).toMatchObject({ payload: { summary: parts.join("\n\n") } });
+          expect(types().filter((type) => type === "AssistantTurnFinal")).toHaveLength(2);
+        } finally {
+          await close();
         }
       },
     );
