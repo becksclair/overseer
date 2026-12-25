@@ -17,6 +17,7 @@ Architectural decisions governing Overseer's evolution from a T3-coupled voice w
 | [0003](0003-tool-plane-mcp-and-portable-plugins.md)  | Unified Tool Plane, Approvals, Fencing, Hooks, and Portable Plugins   | Accepted | 2026-12-01    |
 | [0004](0004-durable-routines-and-daemon-topology.md) | Durable Bot Clock, Routines, Watch Rules, and Desktop/Remote Topology | Accepted | 2026-12-01    |
 | [0005](0005-one-continuous-conversation.md)          | One Continuous Conversation, Call Cards, and Unprompted Help          | Accepted | 2026-12-25    |
+| [0006](0006-persistent-objectives.md)                | Persistent Objectives                                                 | Accepted | 2026-12-25    |
 
 ## Related documents
 
