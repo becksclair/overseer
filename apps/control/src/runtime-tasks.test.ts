@@ -614,7 +614,9 @@ describe("sending work back to the operator", () => {
           // A second card before she could say it: the owner's tap was not on that one.
           const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
           await until(() => openAiRealtime.watched.length === 4);
-          expect(toSay!()).toMatch(/^Not sent.*new card.*not answered yet.*tap.*on the first/u);
+          expect(toSay!()).toMatch(
+            /^Not sent.*tap they speak of is that one.*new card.*not answered yet/u,
+          );
           let again = await card();
           while (again.approvalId === shown.approvalId) again = await card();
           approve(again);
@@ -679,6 +681,20 @@ describe("sending work back to the operator", () => {
             return;
           }
           expect(openAiRealtime.watched.at(-1)?.brief).toContain("The owner approved the card");
+
+          // The task that asked is over, so the next one carries what came of it.
+          cameTo.resolve("unknown");
+          await until(() => openAiRealtime.watched.at(-1)?.toSay !== undefined);
+          inbox.socket.send(
+            JSON.stringify(ownerTask("voice-1", session.connectionEpoch, "newer", "I sent it")),
+          );
+          await until(() => {
+            const action = operator.actions.at(-1);
+            return action?.kind === "prompt" && action.text === "I sent it";
+          });
+          expect(operator.actions.at(-1)).toMatchObject({
+            background: expect.stringMatching(/approved the message to "mara.*nobody knows/u),
+          });
           return;
         }
 

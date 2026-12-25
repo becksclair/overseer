@@ -1,4 +1,4 @@
-import { cameToNothing, ownerCardsBrief } from "./plugin-approvals.ts";
+import { cameToNothing } from "./plugin-approvals.ts";
 import {
   deviceCalendarItems,
   eventVersion,
@@ -4528,6 +4528,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return delivery;
   };
 
+  /**
+   * What the operator has not heard yet: what its workers have finished and, for the owner, how it
+   * stands with the cards on their screen, which it cannot see.
+   */
+  const newsForOperator = (sessionId: string, forOwner: boolean) => {
+    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!generation) return;
+    const results = options.brainSubagents?.nextResults(sessionId, generation);
+    const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
+    if (!results && !cards) return;
+    return {
+      text: [cards?.text, results?.text].filter(Boolean).join("\n"),
+      sources: joinSources([
+        ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
+        ...(results ? [results.sources] : []),
+      ]),
+      accepted() {
+        cards?.accepted();
+        results?.accepted();
+      },
+    };
+  };
+
   /** `background` reaches only the operator, never the task. */
   const dispatchPending = async (
     pending: TaskDispatch,
@@ -4747,17 +4770,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ? { ...baseAction, hostNote: pluginDeltaCue }
               : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
-          const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
-          let workerResults: ReturnType<NonNullable<typeof options.brainSubagents>["nextResults"]>;
-          const readResults =
-            driverOf(operator.target) === "brain" && foregroundTools && !lookup && generation
-              ? () => {
-                  workerResults = options.brainSubagents?.nextResults(
-                    claimed.sessionId,
-                    generation,
-                  );
-                  return workerResults;
-                }
+          let news: ReturnType<typeof newsForOperator>;
+          const readNews =
+            driverOf(operator.target) === "brain" && foregroundTools && !lookup
+              ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
               : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
@@ -4851,7 +4867,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 claimed.voiceTools = binding;
               result = await operator.dispatch(cued, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...(readResults && { background: readResults }),
+                ...(readNews && { background: readNews }),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
                   !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
@@ -4863,7 +4879,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
                 }),
               });
-              if (result.kind === "accepted") workerResults?.accepted();
+              if (result.kind === "accepted") news?.accepted();
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
@@ -5224,29 +5240,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return result.kind;
   };
 
-  /**
-   * What an operator at work would otherwise go on without: what its workers have finished, and how
-   * it stands with the cards they put up for this task.
-   */
-  const newsForRunningTask = (task: ActiveTask) => {
-    const { sessionId } = task;
-    const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    if (!generation) return;
-    const results = options.brainSubagents?.nextResults(sessionId, generation);
-    const cards = service
-      .ownerCards(sessionId, generation)
-      .filter((card) => card.taskId === task.taskId);
-    if (!results && !cards.length) return;
-    return {
-      text: [ownerCardsBrief(cards), results?.text].filter(Boolean).join("\n"),
-      sources: joinSources([
-        ...(cards.length ? [recordedSources(ledger.database, sessionId, task.taskId)] : []),
-        ...(results ? [results.sources] : []),
-      ]),
-      accepted: () => results?.accepted(),
-    };
-  };
-
   /** Save a follow-up's own request ID before it can reach the thread, including across restart. */
   const dispatchFollowup = async (
     operator: OperatorContract,
@@ -5256,7 +5249,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
     const voiceSteerTools = action.delivery === "steer" ? task.voiceTools : undefined;
-    let news: ReturnType<typeof newsForRunningTask>;
+    let news: ReturnType<typeof newsForOperator>;
     if (!voiceSteerTools) task.foregroundToolsClosed = true;
     try {
       let result: OperatorResult;
@@ -5277,7 +5270,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ...taskContext(task, operator, followupTrustTier),
             ...(followupTrustTier === "owner" &&
               driverOf(operator.target) === "brain" && {
-                background: () => (news = newsForRunningTask(task)),
+                background: () => (news = newsForOperator(task.sessionId, true)),
               }),
             ...(voiceSteerTools && { voiceSteerTools }),
             ...(voiceSteerTools &&

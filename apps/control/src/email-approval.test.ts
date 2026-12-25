@@ -306,6 +306,7 @@ async function mailbox(
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
+    news: () => approvals.news(sessionId, 1),
     cardSince: (approvalId: string) => approvals.cardSince({ sessionId, approvalId }),
     binding: { sessionId, threadGeneration: 1, isCurrent: () => true, authorizePluginCall },
     async run(code: string, signal?: AbortSignal) {
@@ -803,6 +804,10 @@ test("a second card says what became of the one the owner had approved", async (
     expect(mail.changes[0]).toMatchObject({ to: "Mara" });
     expect(outcomes()).toEqual(["waiting", "approved", "not_run"]);
     expect(mail.cardSince(first.approvalId)).toBeUndefined();
+    const news = mail.news()!;
+    expect(news.text).toMatch(/approved the message to "Mara".*came to nothing/u);
+    news.accepted();
+    expect(mail.news()).toBeUndefined();
 
     const { agentId } = await spawn(false);
     const second = await mail.card();
@@ -811,6 +816,8 @@ test("a second card says what became of the one the owner had approved", async (
       approvalId: second.approvalId,
       state: "waiting",
     });
+    // Each state is told once.
+    expect(mail.news()!.text).toMatch(/^Since .*not answered it[^\n]*$/u);
     const { agents } = (
       (await binding.invoke("list_agents", {}, { toolCallId: "list" })) as {
         data: { agents: { agentId: string; approvalCard: string }[] };
@@ -818,7 +825,7 @@ test("a second card says what became of the one the owner had approved", async (
     ).data;
     // The operator would otherwise take "I tapped Send" for an answer to this one.
     expect(agents.find((agent) => agent.agentId === agentId)!.approvalCard).toMatch(
-      /approved the message to "Mara".*came to nothing.*\nSince .*not answered it.*earlier card/u,
+      /approved the message to "Mara".*came to nothing.*\nSince .*not answered it.*tap.*another card/u,
     );
 
     mail.answer(second.approvalId, "approve");

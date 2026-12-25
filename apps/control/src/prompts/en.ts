@@ -221,9 +221,10 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const undone = sendsMessage ? "It has not been sent." : "It has not run.";
-      const unseen = "The card closed at the tap and showed them nothing of this.";
+      const unseen =
+        "A tap they speak of is that one: the card closed and showed them nothing of this.";
       const say = toSay
-        ? `${toSay === "new card" ? " A new card for it came up since, not answered yet: a tap they speak of was on the first." : " No card waits for them now."} Unless they have heard this from you, it is of use to them now, with what could be done about it, in your own words.`
+        ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard this from you, it is of use to them now, with what could be done about it, in your own words.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {

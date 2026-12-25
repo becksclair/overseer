@@ -81,6 +81,8 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   /** When it went up or, once approved, when the owner tapped it. */
   at: number;
   state: "waiting" | "approved" | AllowedCallOutcome;
+  /** The state in which the operator last heard of it. */
+  told?: OwnerCard["state"];
 };
 
 /** Whether the owner approved something that did not come about, or may not have. */
@@ -92,13 +94,13 @@ export const cameToNothing = (
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
   return cards
-    .map(({ at, plugin, tool, sendsMessage, to, state }, index) => {
+    .map(({ at, plugin, tool, sendsMessage, to, state }) => {
       const what = sendsMessage
         ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const time = new Date(at).toISOString();
       if (state === "waiting")
-        return `Since ${time} a card with ${what} has been on the owner's screen. They have not answered it: Overseer knows at once when they do.${index ? " A tap they have spoken of was on an earlier card." : ""}`;
+        return `Since ${time} a card with ${what} has been on the owner's screen. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
       const became = {
         approved: "The call is under way.",
         done: "The plugin answered it, and the worker reports with what.",
@@ -106,7 +108,8 @@ export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
         refused: "The plugin answered it with an error.",
         unknown: "No answer came back, so nobody knows whether it went through.",
       }[state];
-      return `At ${time} the owner approved ${what}. ${became}`;
+      const unseen = cameToNothing(state) ? " The card closed and did not show them that." : "";
+      return `At ${time} the owner approved ${what}. ${became}${unseen}`;
     })
     .join("\n");
 }
@@ -217,6 +220,23 @@ export class PluginApprovals {
   cards(sessionId: string, threadGeneration: number): readonly OwnerCard[] {
     const cards = this.#cards.get(sessionId) ?? [];
     return cards.filter((card) => card.threadGeneration === threadGeneration);
+  }
+
+  /**
+   * What the operator has not heard about these cards. One that was done is left to the worker's
+   * result, which says with what.
+   */
+  news(sessionId: string, threadGeneration: number) {
+    const cards = this.cards(sessionId, threadGeneration).filter(
+      ({ state, told }) => state !== "done" && state !== told,
+    );
+    if (!cards.length) return;
+    const states = cards.map(({ state }) => state);
+    return {
+      text: ownerCardsBrief(cards),
+      taskIds: cards.map(({ taskId }) => taskId),
+      accepted: () => cards.forEach((card, index) => (card.told = states[index])),
+    };
   }
 
   /** The latest card for the same thing after this one, unless the owner did not approve it. */

@@ -104,9 +104,10 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
         : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
       const undone = sendsMessage ? "No se ha enviado." : "No se ha ejecutado.";
-      const unseen = "La tarjeta se cerró al tocarla y no le mostró nada de esto.";
+      const unseen =
+        "Si dice que ya le dio, fue a esa: la tarjeta se cerró y no le mostró nada de esto.";
       const say = toSay
-        ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder: si dice que ya le dio, fue a la primera." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
+        ? `${toSay === "new card" ? " Después ha salido otra tarjeta, aún sin responder." : " Ahora no le espera ninguna tarjeta."} Si aún no se lo has dicho, ahora le sirve saberlo, con lo que se podría hacer, en tus propias palabras.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
