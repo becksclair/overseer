@@ -217,6 +217,23 @@ export function isHiddenTask(
   return !asked || callOf(database, sessionId, asked.leg) !== currentCallId;
 }
 
+/** Whether a call asked for any of the work of a helper, and so keeps what that says. */
+export function isHelperOfCall(
+  database: Database,
+  sessionId: string,
+  agentId: string,
+  callId: string,
+): boolean {
+  return database
+    .query<{ leg: string }, [string, string]>(`
+      SELECT d.provider_session_id AS leg FROM work_sources w
+      JOIN delegations d ON d.session_id = w.session_id AND d.task_id = w.source
+      WHERE w.session_id = ? AND w.kind = 'subagent' AND w.ref_id = ?
+    `)
+    .all(sessionId, agentId)
+    .some(({ leg }) => callOf(database, sessionId, leg) === callId);
+}
+
 /**
  * What a worker is told when a call asks it for something. It sees no camera or screen itself, so
  * it can only repeat this: `kept-out` if the call is limited by then, `unknown` if it was given

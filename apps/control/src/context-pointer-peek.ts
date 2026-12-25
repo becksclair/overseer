@@ -160,6 +160,8 @@ export type PeekSubagentSlice = {
   scratchpad?: Record<string, unknown>;
   /** What it has read until now. Its pointer has only what it had read when it last stopped. */
   sources?: Sources;
+  /** Its words are kept from this reader, so the slice has none. */
+  isHidden?: boolean;
 };
 
 export type PeekPhoneCallSlice = {
@@ -850,6 +852,7 @@ const composeSubagent = (
           ([k, v]) => `- ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`,
         ),
       },
+      slice?.isHidden && REPLY_NOT_SHOWN,
       { title: "Subagent transcript:", lines: turnLines(slice?.turns) },
     ],
     focus,
@@ -1534,9 +1537,13 @@ export function createSqliteContextPointerResolvers(options: {
       if (!record) return undefined;
       const newest = peekOptions?.whole ? Infinity : 20;
       const turns = options.subagents.readTranscriptTurns(record.agentId, newest + 1);
+      const sources = options.subagents.sourcesOf(record.agentId);
+      // What it said of its work is not for a model that was not there. What was asked stays.
+      const isHidden = joinSources([pointer.sources, sources]) === "kept-out";
       // Explicitly allow reading across threadGeneration boundaries, while still pinning voiceSessionId.
       return {
-        sources: options.subagents.sourcesOf(record.agentId),
+        sources: isHidden ? [] : sources,
+        ...(isHidden && { isHidden }),
         agentId: record.agentId,
         voiceSessionId: record.voiceSessionId,
         threadGeneration: record.threadGeneration,
@@ -1544,11 +1551,13 @@ export function createSqliteContextPointerResolvers(options: {
         status: record.status,
         agentType: record.agentType,
         plugins: record.plugins,
-        summary: record.summary,
-        lastError: record.lastError,
-        turns: turns.slice(-newest),
-        omitted: turns.length > newest,
-        scratchpad: options.subagents.getScratchpad(record.agentId),
+        ...(!isHidden && {
+          summary: record.summary,
+          lastError: record.lastError,
+          turns: turns.slice(-newest),
+          omitted: turns.length > newest,
+          scratchpad: options.subagents.getScratchpad(record.agentId),
+        }),
       };
     },
     ...(options.t3Inspector ? { t3Inspector: options.t3Inspector } : {}),
@@ -1774,7 +1783,9 @@ export function createContextPointerToolBinding(
           case "subagent": {
             const slice = resolvers?.readSubagent?.(pointer, read);
             opened = composeSubagent(pointer, slice, focus);
-            if (slice) sources = joinSources([sources, slice.sources ?? "unknown"]);
+            // Without the words, the call draws nothing from it.
+            if (slice?.isHidden) sources = read.shared ? lentSources([]) : [];
+            else if (slice) sources = joinSources([sources, slice.sources ?? "unknown"]);
             break;
           }
           case "t3_thread": {

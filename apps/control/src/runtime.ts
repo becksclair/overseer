@@ -10442,7 +10442,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const workers = options.brainSubagents;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!workers || !generation) return;
-    const results = workers.workerResults(sessionId, generation);
+    // A call that is still being set up has asked for nothing.
+    const connection = openAiConnections.get(sessionId);
+    const results = workers.workerResults(sessionId, generation, {
+      callId: connection?.ambient?.slots === slots ? callIdForUsage(connection) : undefined,
+    });
     slots.update(
       workerResultState(results, {
         locale,
