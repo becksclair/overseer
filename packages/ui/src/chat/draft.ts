@@ -44,6 +44,12 @@ export function createDraft(options: {
       return undefined;
     }
   }
+  /** A text that is not the one from before any more is another message. */
+  function compare(text: string) {
+    if (restored === undefined || text.trim() === restored.trim()) return;
+    restored = undefined;
+    ids = newMessageIds();
+  }
   return {
     /** Returns what this enrolment left. What another one left never shows. */
     open(enrolment: string): Unstored & { text: string } {
@@ -63,6 +69,7 @@ export function createDraft(options: {
     save({ messages, dropped }: Unstored): boolean {
       if (owner === undefined) return false;
       const text = options.text();
+      compare(text);
       try {
         if (!text && !messages.length && !dropped.length) options.storage.removeItem(options.key);
         else {
@@ -94,9 +101,10 @@ export function createDraft(options: {
       ids = newMessageIds();
       return isTyped;
     },
-    /** The IDs for the message that is sent now. An edited text is another message. */
+    /** The IDs for the message that is sent now. */
     take(sent: string): MessageIds {
-      const taken = restored === undefined || restored.trim() === sent ? ids : newMessageIds();
+      compare(sent);
+      const taken = ids;
       ids = newMessageIds();
       restored = undefined;
       return taken;

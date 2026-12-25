@@ -11,6 +11,8 @@ import com.getcapacitor.PluginCall;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +56,20 @@ public class SecureCredentialPluginTest {
                 client, config, "/v1/conversation?limit=40&before=gone", "GET", null, null));
             assertEquals("HTTP_" + status, SecureCredentialPlugin.safeCode(refusal));
         }
+    }
+
+    @Test
+    public void anEnrollmentIsForgottenToTheEndAlsoIfAStepFails() {
+        var done = new ArrayList<String>();
+        var failure = assertThrows(IllegalStateException.class, () -> SecureCredentialPlugin.runAll(
+            () -> { throw new IllegalStateException("Notifications"); },
+            () -> done.add("credential"),
+            () -> { throw new IOException("Watch"); },
+            () -> done.add("key")
+        ));
+        assertEquals(List.of("credential", "key"), done);
+        assertEquals("Notifications", failure.getMessage());
+        assertEquals(1, failure.getSuppressed().length);
     }
 
     @Test

@@ -1,0 +1,295 @@
+// Opens the built phone and iPad client while its storage fails, its enrolment ends or its part of the
+// conversation is deleted. What the owner wrote is never lost, sent twice or given to anybody else.
+import assert from "node:assert/strict";
+import { OWN } from "./halo-one-conversation.mjs";
+
+const TABLE = ["```editable-table", "| Day | Plan |", "|---|---|", "| Mon | Ferry |", "```"].join(
+  "\n",
+);
+
+export async function proveNothingIsLost(page, { served, name, picture, theme }) {
+  const { daemon } = served;
+  const chat = page.locator(".chat-timeline").first();
+  const input = page.locator("#task-form textarea");
+  const waiting = page.locator("#waiting-messages");
+  const set = (values) => page.evaluate((next) => Object.assign(window.qaCall, next), values);
+  const call = (method) => page.evaluate((what) => window.qaCall[what](), method);
+  const legs = () => page.evaluate(() => window.qaCall.connects.map(({ sessionId }) => sessionId));
+  const typed = (text) =>
+    page.waitForFunction(
+      (want) => document.querySelector("#task-form textarea").value === want,
+      text,
+    );
+  const send = async (text) => {
+    await input.fill(text);
+    await input.press("Control+Enter");
+  };
+  /** How often the daemon began to work on it. */
+  const worked = (text) =>
+    Array.from(served.commands.values(), (command) => JSON.parse(command)).filter(
+      ({ payload }) => payload.instruction === text,
+    );
+  const until = async (isDone, what) => {
+    for (let tries = 0; !(await isDone()); tries++) {
+      assert(tries < 100, what);
+      await page.waitForTimeout(50);
+    }
+  };
+  /** Writing fails until the page is loaded again. Reading and deleting single texts goes on. */
+  const breakStorage = (...parts) =>
+    page.evaluate((broken) => {
+      if (broken.includes("database"))
+        IDBObjectStore.prototype.put = function () {
+          this.transaction.abort();
+          throw new DOMException("Aborted", "AbortError");
+        };
+      if (broken.includes("texts"))
+        Storage.prototype.setItem = () => {
+          throw new DOMException("Full", "QuotaExceededError");
+        };
+    }, parts);
+  const stored = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          const open = indexedDB.open("overseer-unsent", 1);
+          open.addEventListener("success", () => {
+            const all = open.result.transaction("unsent").objectStore("unsent").getAll();
+            all.addEventListener("success", () => {
+              open.result.close();
+              resolve(all.result.flat().map(({ text }) => text));
+            });
+          });
+        }),
+    );
+  const isStored = (text) =>
+    until(async () => (await stored()).includes(text), `${text} is stored`);
+  await page.addInitScript(() => {
+    if (localStorage.getItem("qa-offline")) window.qaCall.offline = true;
+  });
+  /** The app is closed and opened again. */
+  const restart = async ({ offline = false } = {}) => {
+    await page.evaluate((isOffline) => {
+      // The storage works again.
+      const frame = document.body.appendChild(document.createElement("iframe"));
+      const { setItem } = frame.contentWindow.Storage.prototype;
+      if (isOffline) setItem.call(localStorage, "qa-offline", "1");
+      else localStorage.removeItem("qa-offline");
+    }, offline);
+    await page.reload();
+    await page.waitForFunction(() => window.qaCall);
+  };
+  const online = async () => {
+    await page.evaluate(() => localStorage.removeItem("qa-offline"));
+    await set({ offline: false });
+    await page.waitForFunction(() => window.qaCall.connects.length > 0);
+  };
+  const connected = () => page.waitForFunction(() => window.qaCall.connects.length > 0);
+
+  await chat.getByText("Nine o'clock from Kennacraig").last().waitFor();
+  await connected();
+
+  // A full storage stops nothing.
+  await breakStorage("texts");
+  await send("Is the bar open?");
+  await send("And the shop?");
+  await until(() => worked("And the shop?").length === 1, "Both messages go");
+  assert.equal(worked("Is the bar open?").length, 1);
+
+  // The database takes nothing, the answer is lost, and the app is closed.
+  await restart();
+  await connected();
+  await breakStorage("database");
+  await set({ losesAnswers: true });
+  await send("Reserve a table at eight");
+  await input.fill("Something else");
+  await until(() => worked("Reserve a table at eight").length === 1, "It arrived");
+  await restart();
+  await typed("Something else");
+  await chat.getByText("Reserve a table at eight").waitFor();
+  await waiting.getByText("Reserve a table at eight").waitFor({ state: "detached" });
+  assert.equal(worked("Reserve a table at eight").length, 1);
+
+  // No storage takes anything. The text is there again, and sending it again is the same message.
+  await input.fill("Order the taxi");
+  await breakStorage("database", "texts");
+  await set({ losesAnswers: true });
+  await input.press("Control+Enter");
+  await until(() => worked("Order the taxi").length === 1, "It goes without storage");
+  await restart();
+  await typed("Order the taxi");
+  await connected();
+  await page.locator('#task-form button[type="submit"]').click();
+  await typed("");
+  await waiting.getByText("Order the taxi").waitFor({ state: "detached" });
+  await page.waitForTimeout(500);
+  assert.equal(worked("Order the taxi").length, 1);
+
+  // The app is closed after the message was stored and before the draft was.
+  await call("drop");
+  await input.fill("Only once");
+  await breakStorage("texts");
+  await input.press("Control+Enter");
+  await isStored("Only once");
+  await page.evaluate(() => {
+    // Nor can the draft be deleted.
+    Storage.prototype.removeItem = () => {};
+  });
+  const left = await page.evaluate(() => ({ ...localStorage }));
+  await page.addInitScript((texts) => {
+    if (sessionStorage.getItem("qa-left")) return;
+    sessionStorage.setItem("qa-left", "1");
+    for (const [key, value] of Object.entries(texts)) localStorage.setItem(key, value);
+  }, left);
+  await restart({ offline: true });
+  await waiting.getByText("Only once").waitFor();
+  await typed("");
+
+  // It is cancelled while the database fails, and stays cancelled.
+  await breakStorage("database");
+  await waiting.getByRole("button", { name: "Cancel" }).click();
+  await waiting.getByText("Only once").waitFor({ state: "detached" });
+  await restart({ offline: true });
+  await online();
+  await page.waitForTimeout(700);
+  assert.equal(worked("Only once").length, 0);
+  assert.equal(await waiting.getByText("Only once").count(), 0);
+
+  // A table is edited while the conversation is read again.
+  // Nothing else is going on.
+  for (const command of served.commands.values())
+    await page.evaluate(
+      (taskId) => window.qaCall.event("TaskCompleted", {}, { taskId }),
+      JSON.parse(command).taskId,
+    );
+  daemon.device({ sessionId: OWN, kind: "phone", name: "Pixel" });
+  await page.evaluate(
+    (text) => window.qaCall.event("AssistantTurnFinal", { turnId: "plan", text }, { taskId: "p" }),
+    TABLE,
+  );
+  const cell = chat.getByLabel("Row 1, Column 2");
+  await cell.fill("Bus");
+  const pages = () => daemon.requests.filter((request) => request.startsWith("page")).length;
+  const before = pages();
+  daemon.delete("nobody");
+  await until(() => pages() > before, "It is read again");
+  await page.waitForTimeout(400);
+  assert.equal(await cell.inputValue(), "Bus");
+  assert(await cell.evaluate((element) => element === document.activeElement));
+
+  // It is sent, nobody hears that it arrived, and its part of the conversation is deleted.
+  await set({ losesAnswers: true });
+  await chat.getByRole("button", { name: "Submit to Kate" }).click();
+  await until(
+    () => Array.from(served.commands.values()).some((command) => command.includes("Bus")),
+    "The table arrived",
+  );
+  await call("drop");
+  await set({ goneLeg: OWN, losesAnswers: false, offline: false });
+  daemon.leg = { sessionId: "after" };
+  daemon.delete(OWN);
+  await call("refuseConnection");
+  await page.waitForFunction(() =>
+    document.querySelector("#task-form textarea").value.includes("| Mon | Bus |"),
+  );
+  await page.getByText("Your version of the table is in the message box.").waitFor();
+  for (const mode of ["light", "dark"]) {
+    await theme(mode);
+    await page.waitForTimeout(500);
+    await picture(`${name}-lost-table-${mode}`);
+  }
+  await page.locator("#dismiss-result").click();
+  await input.fill("");
+  // Asking about it did not move the conversation.
+  await until(async () => (await legs()).at(-1) === "after", "The next leg goes on");
+  await send("Which leg is this?");
+  await until(() => worked("Which leg is this?").length === 1, "It goes");
+  assert.equal(worked("Which leg is this?")[0].sessionId, "after");
+
+  // Another device chose another persona, so the next message goes to another leg, with its file.
+  daemon.leg = { sessionId: "other-persona" };
+  const picking = page.waitForEvent("filechooser");
+  await page.locator("#open-files").evaluate((button) => button.click());
+  await (
+    await picking
+  ).setFiles({ name: "map.txt", mimeType: "text/plain", buffer: Buffer.from("Pier 2") });
+  await page.getByText("map.txt").first().waitFor();
+  await send("Who are you now?");
+  await until(() => worked("Who are you now?").length === 1, "It goes");
+  const [asked] = worked("Who are you now?");
+  assert.equal(asked.sessionId, "other-persona");
+  assert.deepEqual(asked.payload.attachmentIds, ["upload-map.txt"]);
+
+  // The connection breaks for a moment during a call. The chat is back while the call goes on.
+  const toggle = page.locator("#voice-toggle");
+  await toggle.evaluate((button) => button.click());
+  await toggle.filter({ hasText: "End voice" }).waitFor({ state: "attached" });
+  await call("drop");
+  await page.waitForTimeout(300);
+  daemon.ask("mac", "Said during the break", "And answered during the break.");
+  await call("restore");
+  await until(
+    async () => (await chat.getByText("And answered during the break.").count()) > 0,
+    "The break is caught up",
+  );
+  daemon.ask("mac", "Said after the break", "And answered after the break.");
+  await until(
+    async () => (await chat.getByText("And answered after the break.").count()) > 0,
+    "New messages arrive during the call",
+  );
+  assert.equal(await page.locator("#connection").textContent(), "Connected");
+  assert.match(await toggle.textContent(), /End voice/u);
+  await toggle.evaluate((button) => button.click());
+  await toggle.filter({ hasText: "Start voice" }).waitFor({ state: "attached" });
+
+  // The daemon refuses every position. The chat stays, and is not read over and over.
+  await set({ refusesUpdates: true });
+  const reads = pages();
+  await call("background");
+  await call("foreground");
+  await page.waitForTimeout(2_500);
+  assert(pages() - reads < 8, `It is read less and less: ${pages() - reads}`);
+  assert((await chat.getByText("And answered after the break.").count()) > 0);
+  await set({ refusesUpdates: false });
+
+  if (!(await input.isVisible())) await page.locator("#chat-drawer-toggle").click();
+
+  // The enrolment ends while no storage takes anything. Nothing of it goes to the next one.
+  const scan = page.locator("#scan");
+  await call("drop");
+  await send("Private and waiting");
+  await isStored("Private and waiting");
+  await input.fill("Private and typed");
+  await breakStorage("database", "texts");
+  await call("revoke");
+  await scan.waitFor();
+  await page.getByText("was removed from Overseer").waitFor();
+  assert(await page.evaluate(() => localStorage.getItem("qa-unenrolled") === "1"), "Unenrolled");
+  await set({ offline: false });
+  await scan.click();
+  await chat.getByText("And answered after the break.").last().waitFor();
+  assert.equal(await input.inputValue(), "");
+  await restart();
+  await connected();
+  await page.waitForTimeout(700);
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await waiting.getByText("Private").count(), 0);
+  assert.equal(worked("Private and waiting").length, 0);
+
+  // A request of the last enrolment is refused after the next one began, which stays.
+  await page.evaluate(() => {
+    window.qaCall.holdRead = new Promise((resolve) => (window.qaCall.refuseRead = resolve));
+    window.qaCall.background();
+    window.qaCall.foreground();
+  });
+  await page.waitForFunction(() => window.qaCall.holdRead === undefined);
+  await call("revoke");
+  await scan.waitFor();
+  await scan.click();
+  await chat.getByText("And answered after the break.").last().waitFor();
+  await input.fill("Of the new one");
+  await call("refuseRead");
+  await page.waitForTimeout(500);
+  assert.equal(await input.inputValue(), "Of the new one");
+  assert(!(await scan.isVisible()), "The device stays enrolled");
+}

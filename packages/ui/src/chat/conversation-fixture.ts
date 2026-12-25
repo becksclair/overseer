@@ -137,6 +137,13 @@ export function createFakeConversation({
       if (sessionId !== daemon.leg.sessionId)
         tell({ type: "conversation.call", sessionId, call, device: devices.get(sessionId) });
     },
+    /** Hides a request again that was already told of, after which every device reads anew. */
+    takeBack(taskId: string) {
+      items.delete(taskId);
+      log = log.filter((entry) => !("eventId" in entry && entry.taskId === taskId));
+      generation++;
+      tell({ type: "conversation.reload" });
+    },
     /** Deletes a leg, after which every device reads the conversation anew. */
     delete(sessionId: string) {
       for (const [key, { events, call }] of items)

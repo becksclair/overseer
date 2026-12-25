@@ -11,6 +11,7 @@ import {
 } from "../packages/protocol/src/index.ts";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
+import { proveNothingIsLost } from "./halo-nothing-is-lost.mjs";
 import {
   proveCallCards,
   proveCallsStayInTheirConversation,
@@ -263,20 +264,25 @@ try {
     await mobile.addInitScript(installCalls, responses.getSessionCatalogPage.sessions[0]);
     return mobile;
   };
-  const provePlace = async (name, viewport, install) => {
+  const provePlace = async (prove, name, viewport, install) => {
     const place = await openMobile(viewport);
     if (install) await place.addInitScript(install);
     const served = await serveConversation(place, sampleConversation());
     await place.goto("https://mobile.invalid/index.html");
     const picture = (what) =>
       place.screenshot({ path: join(output, `${engine.name()}-one-${what}.png`) });
-    await proveOneConversation(place, { served, theme: theme(place), picture, name });
+    await prove(place, { served, theme: theme(place), picture, name }).catch(async (error) => {
+      await picture(`${name}-failed`);
+      throw error;
+    });
     await place.close();
   };
-  await Promise.all([
-    provePlace("phone", { width: 393, height: 852 }, installAndroid),
-    provePlace("ipad", { width: 1194, height: 834 }),
-  ]);
+  await Promise.all(
+    [proveOneConversation, proveNothingIsLost].flatMap((prove) => [
+      provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
+      provePlace(prove, "ipad", { width: 1194, height: 834 }),
+    ]),
+  );
 
   const page = await openMobile({ width: 1194, height: 834 });
   const served = await serveConversation(page, sampleConversation());

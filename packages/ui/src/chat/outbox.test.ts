@@ -293,6 +293,8 @@ test("a message that is not stored yet is known as such, and storing it is tried
 test("a message goes also if no storage takes it, and sent again after that it is the same", async () => {
   const store = memory();
   const texts = new Texts();
+  // Something was typed before the app was closed for the first time, too.
+  (await started(store, texts)).type("Book the");
   const before = await started(store, texts);
   before.type("Book the table");
   store.failingSaves = Infinity;

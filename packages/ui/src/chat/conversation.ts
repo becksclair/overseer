@@ -123,6 +123,14 @@ const isFurther = (call: SessionCall, than: SessionCall) =>
   (call.answers?.length ?? 0) > (than.answers?.length ?? 0) ||
   (call.brief.state === "ready" && than.brief.state !== "ready");
 
+/** Rejects what waits for something that will not come any more. */
+function createEnd() {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<never>((_, fail) => (reject = fail));
+  promise.catch(() => {});
+  return { promise, reject };
+}
+
 const bySequence = (events: readonly EventEnvelope[]) =>
   Array.from(new Map(events.map((event) => [event.eventId, event])).values()).toSorted(
     (a, b) => a.sequence - b.sequence,
@@ -176,6 +184,7 @@ export function createConversation(options: ConversationOptions) {
   let reading = 0;
   /** Changes when this device is signed out. */
   let lives = 0;
+  let signedOut = createEnd();
   let loading: Promise<void> | undefined;
   let catchingUp: Promise<void> | undefined;
   let readingOlder: Promise<boolean> | undefined;
@@ -432,8 +441,8 @@ export function createConversation(options: ConversationOptions) {
   }
 
   /**
-   * Everything else that arrived so far is on the page that is read next, or it was deleted. The
-   * connection sends each event of its own leg only once.
+   * Everything else comes with the updates that are asked for next. The connection sends each event
+   * of its own leg only once.
    */
   function keepOwnWaiting() {
     waiting = waiting.filter(
@@ -467,7 +476,8 @@ export function createConversation(options: ConversationOptions) {
     readingOlder = undefined;
     isStale = false;
     named = undefined;
-    keepOwnWaiting();
+    // All of it is older than what is read now, so it is on that page or was taken back.
+    waiting = [];
     loading = (async () => {
       if (through === undefined) say(LOADING);
       if (failed) await pause(failed);
@@ -603,6 +613,43 @@ export function createConversation(options: ConversationOptions) {
     return current;
   }
 
+  async function nextLeg(): Promise<ConversationLeg> {
+    const life = lives;
+    if (!leg || loading) {
+      // Going on does not wait for the whole page.
+      if (!loading) void load();
+      const found = await askPage({ limit: 1 }).then(
+        (page) => page.leg,
+        () => undefined,
+      );
+      if (life === lives && found && loading) {
+        leg = named = found;
+        if (!connected) setOwn(found.sessionId);
+      }
+    } else {
+      const [newest] = await Promise.all([askPage({ limit: 1 }), catchUp()]);
+      if (life === lives && !loading) {
+        leg = newest.leg;
+        // Events of a leg that is new here can be later than the updates that were just read.
+        if (!known.has(leg.sessionId)) await catchUp();
+        if (!connected) {
+          setOwn(leg.sessionId);
+          if (isNewToApp(leg.sessionId)) await load();
+        }
+      }
+    }
+    for (;;) {
+      if (life !== lives) throw new Error("This device was signed out");
+      if (leg && (!loading || leg === named)) break;
+      await (loading ?? load());
+    }
+    const applied = known.get(leg.sessionId);
+    // The page that is read now has all up to where the named leg was. Otherwise the leg can have
+    // moved on after the chat was brought up to date, and that has to come over the connection.
+    if (applied === undefined || (loading && applied < leg.afterSequence)) return leg;
+    return { ...leg, afterSequence: applied };
+  }
+
   return {
     /** Shows the conversation, once it can be read. Call it when the app opens. */
     open: () => load(),
@@ -614,42 +661,9 @@ export function createConversation(options: ConversationOptions) {
      * The leg to go on with, and where to connect to it. Ask when the app comes back or something
      * changed that the daemon chooses the leg by.
      */
-    async next(): Promise<ConversationLeg> {
-      const life = lives;
-      if (!leg || loading) {
-        // Going on does not wait for the whole page.
-        if (!loading) void load();
-        const found = await askPage({ limit: 1 }).then(
-          (page) => page.leg,
-          () => undefined,
-        );
-        if (life === lives && found && loading) {
-          leg = named = found;
-          if (!connected) setOwn(found.sessionId);
-        }
-      } else {
-        const [newest] = await Promise.all([askPage({ limit: 1 }), catchUp()]);
-        if (life === lives && !loading) {
-          leg = newest.leg;
-          // Events of a leg that is new here can be later than the updates that were just read.
-          if (!known.has(leg.sessionId)) await catchUp();
-          if (!connected) {
-            setOwn(leg.sessionId);
-            if (isNewToApp(leg.sessionId)) await load();
-          }
-        }
-      }
-      for (;;) {
-        if (life !== lives) throw new Error("This device was signed out");
-        if (leg && (!loading || leg === named)) break;
-        await (loading ?? load());
-      }
-      const applied = known.get(leg.sessionId);
-      // The page that is read now has all up to where the named leg was. Otherwise the leg can have
-      // moved on after the chat was brought up to date, and that has to come over the connection.
-      if (applied === undefined || (loading && applied < leg.afterSequence)) return leg;
-      return { ...leg, afterSequence: applied };
-    },
+    next: (): Promise<ConversationLeg> =>
+      // The answer to a question from before can take long, and nobody waits for it any more.
+      Promise.race([nextLeg(), signedOut.promise]),
     /** The connection to this leg is ready. */
     connected(sessionId: string) {
       connected = true;
@@ -750,6 +764,8 @@ export function createConversation(options: ConversationOptions) {
     clear(message?: string) {
       reading++;
       lives++;
+      signedOut.reject(new Error("This device was signed out"));
+      signedOut = createEnd();
       loading = catchingUp = readingOlder = undefined;
       again?.();
       say(undefined);
