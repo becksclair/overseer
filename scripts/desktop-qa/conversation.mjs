@@ -152,6 +152,22 @@ export async function proveConversation({ page, daemon, marker, useTheme, resize
   await history.getByRole("button", { name: "Delete everything from all your devices" }).waitFor();
   await shot("history");
 
+  // An earlier part is reset. That is no reason to go on in it.
+  await history.locator('[data-opens="reset-qa-earlier-leg"]').click();
+  await history
+    .getByRole("group", { name: "Reset" })
+    .getByRole("button", { name: "Reset" })
+    .click();
+  await history.getByText("Your assistant starts fresh.").waitFor({ timeout: 20_000 });
+  await page
+    .getByRole("button", { name: /^(?:Call|Close settings)$/ })
+    .filter({ visible: true })
+    .first()
+    .click();
+  await openConversation(page);
+  await send("And after the reset");
+  await says("Noted: And after the reset");
+
   const { leg } = await daemon.page();
   assert.equal(leg.sessionId, marker, "Everything went to the one leg of this computer");
   await writeFile("test-results/conversation.json", JSON.stringify({ marker, leg }));

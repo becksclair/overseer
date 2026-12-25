@@ -131,7 +131,7 @@ const inBothModes = (page, { theme, picture, name }) =>
   };
 
 /** Shows the history section, which has no way back into an old conversation. */
-async function openHistory(page) {
+export async function openHistory(page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const history = page.locator("[data-open-history]");
   if (await history.isVisible()) await history.click();
@@ -294,7 +294,7 @@ export async function proveOneConversation(
   });
   await page.evaluate(() => localStorage.setItem("qa-outdated", "1"));
   await page.reload();
-  await says("needs an update before your conversation");
+  await says("before your conversation can appear here");
   await headerSays("Needs update");
   await input.fill("Written before the update");
   await input.press("Control+Enter");
@@ -367,11 +367,15 @@ export async function proveOneConversation(
   await input.press("Control+Enter");
   await page.locator("#waiting-messages").getByText("Kept by the draft").waitFor();
   await page.reload();
-  await draft("Kept by the draft");
-  await input.fill("");
+  await page.locator("#waiting-messages").getByText("Kept by the draft").waitFor();
+  assert.equal(await input.inputValue(), "");
   await page.evaluate(() => localStorage.removeItem("qa-offline"));
   await set({ offline: false });
-  await page.waitForFunction(() => window.qaCall.connects.length > 0);
+  await page
+    .locator("#waiting-messages")
+    .getByText("Kept by the draft")
+    .waitFor({ state: "detached" });
+  await says("Kept by the draft");
 
   // The answer to a message is lost, the app is closed, and the conversation goes on elsewhere and
   // then in another leg. The message is not worked on twice.

@@ -4,6 +4,7 @@ import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { sessionModelSchema } from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
+import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
@@ -11,6 +12,7 @@ import {
   Interrupted,
   type MessageCommand,
   type UnsentMessage,
+  type Unstored,
 } from "@overseer/ui/outbox";
 import { createOwnWork } from "@overseer/ui/own-work";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
@@ -156,7 +158,7 @@ import {
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
 import { readAnswer } from "./conversation-answer.ts";
-import { openPrompt, type OpenPrompt } from "./open-prompt.ts";
+import { createLastAnswer, openPrompt, type OpenPrompt } from "./open-prompt.ts";
 import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
 import { createAnalysisModeController, requireAnalysisState } from "./analysis-mode-ui.ts";
@@ -521,6 +523,7 @@ const phoneLineDiscard = element<HTMLButtonElement>("#discard-phone-line-setting
 const learningStatus = element<HTMLUListElement>("#learning-status");
 enhanceNativeSelects(document);
 
+/** The connection of now. A call goes on without one, and gets the next one to its leg. */
 let identity: OwningClientSession | undefined;
 /** Who this computer talks to, also while it is not connected. */
 let lastIdentity: OwningClientSession | undefined;
@@ -543,8 +546,9 @@ type ComposerAttachment = ComposerFenceFile & {
   attachment?: AttachmentMetadata;
 };
 const composerAttachments = new Map<string, ComposerAttachment>();
-/** Set when the control socket drops, even while a call keeps the old identity for recovery. */
-let controlLost = false;
+/** Messages on their way with files, which go only over the connection that they were added on. */
+const sendingFiles = new Set<string>();
+const hasFiles = () => composerAttachments.size > 0 || sendingFiles.size > 0;
 /** Stopping a call, or a change of the history, has the connection now. */
 let isConnectionBusy = false;
 const btwDrawerRoot = element<HTMLElement>("#btw-drawer-root");
@@ -681,9 +685,10 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     busyReason = "operator-task";
   } else if (btwClient.pendingCount() > 0 || !btwDrawerRoot.hidden) {
     busyReason = "side-question";
-  } else if (composerAttachments.size > 0) {
+  } else if (hasFiles()) {
     busyReason = "composer-attachments";
-  } else if (taskInput.value.trim().length > 0) {
+  } else if (!isDraftKept && (taskInput.value.trim() || outbox.unstored().messages.length)) {
+    // What is written comes back after a restart, unless this computer could not store it.
     busyReason = "composer-draft";
   } else if (document.querySelector("dialog[open]")) {
     busyReason = "modal-dialog";
@@ -1186,8 +1191,7 @@ const voiceDefaults = createVoiceDefaults({
   capabilities: () => settingsCapabilities!,
   onSaved() {
     if (!lastIdentity) showDefaultPersona();
-    areSettingsNew = true;
-    followSettings();
+    void followLeg();
   },
 });
 const voiceDefaultsForm = bindVoiceDefaults({
@@ -1370,7 +1374,6 @@ async function refreshServiceStatus() {
   try {
     const { online } = await window.overseer.service.health();
     setServiceStatus(online);
-    if (online && !identity) legConnection.wake();
   } catch {
     setServiceStatus(false);
   } finally {
@@ -1538,6 +1541,10 @@ const chatTimeline = mountChatTimeline(timeline, {
     }
   },
   onSubmitEditableTable: submitEditedTable,
+  onLostTable(markdown, because) {
+    putBackIntoComposer({ text: markdown, files: [] });
+    showError(new Error(because));
+  },
   openLink: (url) => {
     void window.overseer.openLink(url);
   },
@@ -1560,28 +1567,36 @@ const conversation = createConversation({
     const sessionId = identity?.sessionId ?? leg.sessionId;
     workOf = sessionId;
     ownWork.restore(events);
-    showPrompt(openPrompt(events));
+    showPrompt(openPrompt(events, lastAnswer.get()));
     // Of a part that was deleted nothing more may be reported.
     seenReporter.clear();
     updateComposerAvailability();
   },
   onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
-  onMissed(event) {
-    applyToOwnWork(event);
-    // It went on, so somebody answered.
-    if (event.type === "TaskProgress") takeBackPrompt(event.taskId);
-  },
+  onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;
     renderStatus();
   },
 });
+const lastAnswer = createLastAnswer(localStorage);
 /** The leg that `ownWork` and the open question are about. */
 let workOf: string | undefined;
 /** The last event of each leg that came over a connection to it. */
 const received = new Map<string, number>();
+/**
+ * The call that is up, with the analysis swaps within it. Its hang-up has to name it like this,
+ * whatever becomes of the connection.
+ */
+let callTarget: (OwningClientSession & { desktopAttemptId: string }) | undefined;
+/** The start of a call that waits to hear which leg it belongs to. */
+let connectingCall: number | undefined;
 const legConnection = createLegConnection({
   async next() {
+    if (callTarget) {
+      const { sessionId, provider } = callTarget;
+      return { sessionId, provider, mode: "resume", afterSequence: received.get(sessionId) ?? 0 };
+    }
     // The daemon chooses the leg by these.
     await voiceDefaults.settled();
     const leg = await conversation.next();
@@ -1593,16 +1608,19 @@ const legConnection = createLegConnection({
     !otherComputer.isResting &&
     !isConnectionBusy &&
     // A call and files that were added belong to the connection they began on.
-    !(identity && (running || composerAttachments.size > 0)),
+    !(identity && ((running && connectingCall === undefined) || hasFiles())),
 });
 
-/** Settings were saved that the daemon may choose another leg for. */
-let areSettingsNew = false;
-/** Goes on with the new settings as soon as nothing is left behind. */
-function followSettings() {
-  if (!areSettingsNew || running || stopTarget() !== undefined) return;
-  areSettingsNew = false;
-  void legConnection.check();
+let followings = 0;
+/**
+ * Goes on in the leg that the daemon names now. Call it whenever that can be another one: with new
+ * settings, and once a request, a call or files no longer hold this one. Messages wait for it.
+ */
+async function followLeg() {
+  followings += 1;
+  await legConnection.check();
+  followings -= 1;
+  void outbox.flush();
 }
 
 const otherComputer = createOtherComputer({
@@ -2393,8 +2411,6 @@ type ActiveDesktopCallLatency = {
 
 let activeCallLatency: ActiveDesktopCallLatency | undefined;
 let callLifetime = new AbortController();
-// The call attempt we must hang up, including any analysis swaps within it.
-let openAiHangup: { desktopAttemptId: string } | undefined;
 
 function clearDesktopCallLatencyTimers(tracker: ActiveDesktopCallLatency | undefined) {
   if (!tracker) return;
@@ -2575,8 +2591,7 @@ function resizeTaskInput() {
 
 /** Fails files whose connection is gone, so they are never sent or deleted through another. */
 function syncComposerFence() {
-  if (!expireComposerFiles(composerAttachments.values(), controlLost ? undefined : identity))
-    return false;
+  if (!expireComposerFiles(composerAttachments.values(), identity)) return false;
   renderAttachments();
   return true;
 }
@@ -2683,6 +2698,7 @@ async function removeAttachment(item: ComposerAttachment) {
   }
   composerAttachments.delete(item.uploadId);
   renderAttachments();
+  if (!hasFiles()) void followLeg();
 }
 
 async function discardComposerAttachments() {
@@ -2804,6 +2820,7 @@ function updateOrbAudio() {
 
 /** Ends the connection on purpose. */
 async function dropConnection() {
+  connecting?.reject(new Error("The connection was ended."));
   await window.overseer.control.disconnect();
   identity = undefined;
   isCaughtUp = false;
@@ -2819,7 +2836,7 @@ const { deliver, deliverOnce, deliverMessage } = createCommandDelivery({
   send: (message) => window.overseer.control.send(message),
   unanswered(epoch) {
     // A later connection is not to blame, and a call keeps its own.
-    if (identity?.connectionEpoch !== epoch || controlLost || running) return;
+    if (identity?.connectionEpoch !== epoch || running) return;
     void dropConnection();
     void legConnection.check();
   },
@@ -2915,7 +2932,7 @@ function clearTaskState(taskId: string | undefined) {
   reminderMoveCard.clearPending(taskId);
   takeBackPrompt(taskId);
   updateComposerAvailability();
-  followSettings();
+  void followLeg();
 }
 /** The question or approval of this task needs no answer any more. */
 function takeBackPrompt(taskId: string | undefined) {
@@ -2928,6 +2945,8 @@ function applyToOwnWork(event: EventEnvelope) {
   switch (event.type) {
     case "TaskAccepted":
       if (event.taskId === pendingLookupTaskId) pendingLookupTaskId = undefined;
+      // Of a request that begins anew, nothing from before waits any more.
+      takeBackPrompt(event.taskId);
       break;
     case "TaskQuestion":
       showPrompt(event);
@@ -3066,13 +3085,12 @@ window.overseer.control.onMessage((raw) => {
       const connected = owningClientSessionSchema.parse(message);
       if (connecting?.sessionId !== connected.sessionId) return;
       identity = connected;
-      controlLost = false;
       if (visiting) return connecting.resolve(connected);
       lastIdentity = connected;
       void conversation
         .connected(connected.sessionId)
         .then(() => {
-          if (identity !== connected || controlLost) return;
+          if (identity !== connected) return;
           isCaughtUp = true;
           void outbox.flush();
         })
@@ -3108,6 +3126,8 @@ window.overseer.control.onMessage((raw) => {
       updateComposerAvailability();
       void readWorkStatus().catch(showError);
       connecting.resolve(connected);
+      // The label said that the call has no connection. Without its voice it says that instead.
+      if (callTarget && activity !== "idle") setActivity(activity);
     } else if (visiting && message.type !== "error" && message.type !== "command") {
       // Only Reset is done there. Nothing of it belongs on the screen.
       return;
@@ -3154,8 +3174,8 @@ window.overseer.control.onMessage((raw) => {
       document.dispatchEvent(new CustomEvent("overseer-usage-updated", { detail: parsed }));
       if (
         parsed.voiceSessionId === identity?.sessionId &&
-        openAiHangup &&
-        parsed.rollup.logicalCallId === openAiHangup.desktopAttemptId
+        callTarget &&
+        parsed.rollup.logicalCallId === callTarget.desktopAttemptId
       )
         callMeter.setCost(parsed.rollup);
     } else if (message.type === "phone_auth_unlocked" || message.type === "phone_auth_locked_out") {
@@ -3255,30 +3275,26 @@ window.overseer.control.onStatus((raw) => {
   btwDrawer.dismiss();
   analysisCompanion.clear({ resetConnection: true });
   void refreshServiceStatus();
-  controlLost = true;
+  identity = undefined;
   isCaughtUp = false;
   if (!visiting) conversation.lost();
   if (code === CONTROL_TAKEN_OVER.code) {
     otherComputer.tookOver();
     if (running) {
       // The daemon takes no hang-up from here any more, and nobody may stay on an open microphone.
-      openAiHangup = undefined;
+      callTarget = undefined;
       void queueSessionStop();
     }
   }
   if (!running) {
-    identity = undefined;
     pendingLookupTaskId = undefined;
     analysisMode.setCallRunning(false);
     syncDesktopOrb(false);
     void bubbleClient.setAnalysisMode(false).catch(() => {});
     chatTimeline.stopAwaitingBriefs();
-    updateComposerAvailability();
-    void legConnection.check();
-    return;
-  }
-  syncComposerFence();
-  setVoiceStatus("Control disconnected");
+  } else if (activity !== "idle") setVoiceStatus("Reconnecting…");
+  updateComposerAvailability();
+  void legConnection.check();
 });
 
 const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
@@ -3337,6 +3353,7 @@ function refuseForCall() {
 }
 const CONNECT_MS = 8_000;
 const REACH_MS = 10_000;
+const CALL_LEG_MS = 5_000;
 /** The connection that is being made, until the daemon says that it is ready. */
 let connecting:
   | {
@@ -3363,6 +3380,7 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
       provider,
       clientId: desktopClientId,
       afterSequence,
+      ...(visiting ? { visit: true } : {}),
     });
     await Promise.all([
       ready,
@@ -3404,6 +3422,20 @@ async function ensureControl(): Promise<OwningClientSession> {
   throw connectProblem instanceof Refused
     ? connectProblem
     : new Error("Overseer is out of reach right now. Try again in a moment.");
+}
+
+/**
+ * The connection for a call, in the leg that the daemon names now. A call does not wait for long to
+ * hear that, since the leg from before still works.
+ */
+async function connectForCall(call: number) {
+  connectingCall = call;
+  await Promise.race([
+    legConnection.check(),
+    new Promise((resolve) => setTimeout(resolve, CALL_LEG_MS)),
+  ]);
+  if (connectingCall === call) connectingCall = undefined;
+  return ensureControl();
 }
 
 /** For what the owner does besides a call, which goes first when it begins or ends. */
@@ -3540,7 +3572,7 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
       : "./dist/desktop-speech-worklet.js";
   desktopSpeech = monitorDesktopSpeech(source, sink, workletUrl, {
     identity: () =>
-      running && call === callGeneration && !controlLost && identity?.sessionId === sessionId
+      running && call === callGeneration && identity?.sessionId === sessionId
         ? identity
         : undefined,
     async send(edge) {
@@ -3965,7 +3997,8 @@ async function startMedia(
   tapAtMs: number,
 ) {
   if (!identity) throw new Error("Not connected right now. Try again in a moment.");
-  const currentSessionId = identity.sessionId;
+  const current = identity;
+  const currentSessionId = current.sessionId;
   const desktopAttemptId = crypto.randomUUID();
   analysisSwapQueue.reset();
   activeSwapGeneration = 0;
@@ -4013,7 +4046,7 @@ async function startMedia(
   // attempt before starting the POST.
   // Even HTTP 400 can leave a retryable provider hangup in the daemon.
   // Attempt-scoped DELETE cannot close a conflicting call.
-  openAiHangup = { desktopAttemptId };
+  callTarget = { ...current, desktopAttemptId };
   const call = await window.overseer.createCall(currentPeer.localDescription?.sdp ?? "", dcid, {
     desktopAttemptId,
     supportsAnalysisSwap: true,
@@ -4035,8 +4068,7 @@ async function stopSession() {
     await endCall();
   } finally {
     isConnectionBusy = false;
-    areSettingsNew = false;
-    void legConnection.check();
+    void followLeg();
   }
 }
 
@@ -4097,9 +4129,9 @@ async function endCall() {
   finishCostReceipt = undefined;
   let response: unknown;
   let hungUp = false;
-  if (identity && openAiHangup) {
-    const target = { ...identity, ...openAiHangup };
-    openAiHangup = undefined;
+  if (callTarget) {
+    const target = callTarget;
+    callTarget = undefined;
     const result = await window.overseer.endCall(target);
     hungUp = result.available;
     response = result.available ? result.body : undefined;
@@ -4173,18 +4205,16 @@ async function startSession() {
     const capture = prepareOpenAiMicrophone(callLifetime.signal);
     void capture.capture.catch(() => {});
     syncCamera();
-    await voiceDefaults.settled();
-    if (areSettingsNew && stopTarget() === undefined) {
-      areSettingsNew = false;
-      await dropConnection();
-    }
-    const currentIdentity = await untilCallEnds(ensureControl(), callLifetime.signal);
+    const currentIdentity = await untilCallEnds(
+      connectForCall(callGeneration),
+      callLifetime.signal,
+    );
     callLifetime.signal.throwIfAborted();
     await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs);
     callLifetime.signal.throwIfAborted();
     allowAnalysisOnceConnected(callLifetime.signal);
     callMeter.start();
-    const attemptId = openAiHangup?.desktopAttemptId;
+    const attemptId = callTarget?.desktopAttemptId;
     if (attemptId)
       publishUsageCall({ voiceSessionId: currentIdentity.sessionId, logicalCallId: attemptId });
     finishCostReceipt = callCostReceipt(
@@ -4255,8 +4285,11 @@ setActiveAssistantName(launchPersona.name, launchPersona.id);
 interruptButton.addEventListener("click", interruptSpeech);
 async function cancelTask(taskId: string) {
   try {
-    if (outbox.cancel(taskId)) return;
-    if (outbox.has(taskId)) throw new Error("This message is on its way already.");
+    if (outbox.has(taskId)) {
+      if (!(await outbox.cancel(taskId))) throw new Error("This message is on its way already.");
+      if (sendingFiles.delete(taskId)) void followLeg();
+      return;
+    }
     await ensureComposerControl();
     if (activeTaskId() === taskId || ownWork.waiting().some((task) => task.taskId === taskId))
       await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
@@ -4294,7 +4327,6 @@ let renderedLookWindows: readonly MacEligibleWindow[] | undefined;
 function lookScope() {
   if (
     !lookOwner ||
-    controlLost ||
     identity !== lookOwner ||
     taskInput.value.trim() !== "/look" ||
     composerAttachments.size > 0 ||
@@ -4444,7 +4476,7 @@ let askElsewhereFrom = 0;
 const canAskElsewhere = () => !running && Date.now() >= askElsewhereFrom;
 const deliverHere = (command: MessageCommand) =>
   queueCommand(async () => {
-    if (controlLost || identity?.sessionId !== command.sessionId) throw lost();
+    if (identity?.sessionId !== command.sessionId) throw lost();
     await deliverMessage(command, identity.connectionEpoch);
   });
 /**
@@ -4476,45 +4508,60 @@ const outbox = createOutbox({
   // One that was on its way before can be in the chat already, once that has everything.
   canSend: ({ command }) =>
     !!identity &&
-    !controlLost &&
     !isConnectionBusy &&
+    !followings &&
     (!command || (isCaughtUp && (command.sessionId === identity.sessionId || canAskElsewhere()))),
   hasArrived: ({ taskId }) => conversation.hasRequest(taskId),
   prepare: prepareMessage,
   send: (command) =>
     command.sessionId === identity?.sessionId ? deliverHere(command) : askElsewhere(command),
-  onChange() {
-    saveDraft();
-    updateComposerAvailability();
-  },
+  keep: keepDraft,
+  warn: (text) => showError(new Error(text)),
+  onChange: updateComposerAvailability,
   onSettled(message, error) {
+    if (sendingFiles.delete(message.taskId)) void followLeg();
     if (settleTable(message.taskId, error) || error === undefined) return;
     putBackIntoComposer(message);
     showError(error);
   },
 });
 
-const DRAFT_KEY = "overseer.desktop.draft";
 /** What is typed but not sent stays, also when the app is closed. */
-function saveDraft() {
-  const draft = [...outbox.unstored().map(({ text }) => text), taskInput.value]
-    .filter(Boolean)
-    .join("\n\n");
-  try {
-    if (draft) localStorage.setItem(DRAFT_KEY, draft);
-    else localStorage.removeItem(DRAFT_KEY);
-  } catch (error) {
-    // The storage is full. What is typed can still be sent.
-    console.error("The draft could not be stored", error);
-  }
+const draft = createDraft({
+  storage: localStorage,
+  key: "overseer.desktop.unsent",
+  text: () => taskInput.value,
+});
+let isDraftKept = true;
+function keepDraft(unstored: Unstored) {
+  isDraftKept = draft.save(unstored);
+  return isDraftKept;
 }
-function setDraft(text: string) {
+const saveDraft = () => void keepDraft(outbox.unstored());
+/** Where an earlier version kept only the text, without the Overseer that it was for. */
+const EARLIER_DRAFT_KEY = "overseer.desktop.draft";
+/** Brings back what was typed or sent before the app was closed, and did not arrive. */
+async function restoreUnsent() {
+  const overseer = await window.overseer.service.overseerId();
+  // The address in the settings cannot be used. The app starts anew with another one.
+  if (!overseer) return;
+  const left = draft.open(overseer);
+  const earlier = localStorage.getItem(EARLIER_DRAFT_KEY);
+  setComposerText([earlier, left.text, taskInput.value].filter(Boolean).join("\n\n"));
+  const restored = outbox.restore(overseer, left);
+  if (isDraftKept) localStorage.removeItem(EARLIER_DRAFT_KEY);
+  if (draft.dropSent(await restored)) setDraft("");
+}
+function setComposerText(text: string) {
   taskInput.value = text;
-  saveDraft();
   resizeTaskInput();
 }
+function setDraft(text: string) {
+  setComposerText(text);
+  saveDraft();
+}
 /** The owner can have begun another message meanwhile. Both stay. */
-function putBackIntoComposer({ text, files }: UnsentMessage) {
+function putBackIntoComposer({ text, files }: Pick<UnsentMessage, "text" | "files">) {
   setDraft([text, taskInput.value.trim()].filter(Boolean).join("\n\n"));
   for (const file of files) {
     const upload = uploads.get(file);
@@ -4523,8 +4570,8 @@ function putBackIntoComposer({ text, files }: UnsentMessage) {
   renderAttachments();
 }
 
-async function prepareMessage({ taskId, text, files, sessionId }: UnsentMessage) {
-  if (!identity || controlLost) throw lost();
+async function prepareMessage({ taskId, commandId, text, files, sessionId }: UnsentMessage) {
+  if (!identity) throw lost();
   if (sessionId !== undefined && sessionId !== identity.sessionId) throw new Error(OTHER_LEG);
   const attached = files.map((file) => uploads.get(file));
   if (!attached.every((upload) => upload !== undefined)) throw new Error(FILES_GONE);
@@ -4532,7 +4579,7 @@ async function prepareMessage({ taskId, text, files, sessionId }: UnsentMessage)
   const attachmentIds = composerAttachmentIds(attached);
   if (!attachmentIds) throw new Error(CONNECTION_CHANGED);
   const payload = { instruction: text, attachmentIds };
-  return createDesktopCommand(identity, "TaskSteer", payload, taskId) as MessageCommand;
+  return createDesktopCommand(identity, "TaskSteer", payload, taskId, commandId) as MessageCommand;
 }
 
 function submitMessage(text: string) {
@@ -4541,10 +4588,11 @@ function submitMessage(text: string) {
     uploads.set(file, upload);
     return file;
   });
-  taskInput.value = "";
+  const ids = draft.take(text);
+  if (files.length) sendingFiles.add(ids.taskId);
+  setComposerText("");
   composerAttachments.clear();
-  outbox.add(text, files);
-  resizeTaskInput();
+  outbox.add(text, files, { ids });
   renderAttachments();
   chatTimeline.jumpToLatest();
   if (!identity) void ensureComposerControl().catch(() => {});
@@ -4553,7 +4601,7 @@ async function submitEditedTable(markdown: string, sessionId?: string) {
   setChatDrawer(true);
   const owner = await ensureComposerControl();
   if (sessionId !== owner.sessionId) throw new Error(OTHER_LEG);
-  const { taskId } = outbox.add(markdown, [], sessionId);
+  const { taskId } = outbox.add(markdown, [], { sessionId });
   const card = Promise.withResolvers<void>();
   sentTables.set(taskId, card);
   await card.promise;
@@ -4591,10 +4639,7 @@ async function submitLookup(
     return delegateLookup(lookup, (taskId) =>
       queueCommand(async () => {
         const current =
-          !controlLost &&
-          identity === owner &&
-          !composerAttachments.size &&
-          taskInput.value.trim() === "/look"
+          identity === owner && !composerAttachments.size && taskInput.value.trim() === "/look"
             ? identity
             : undefined;
         const command = select(target, current, taskId);
@@ -4625,9 +4670,7 @@ async function submitLookup(
   return delegateLookup(lookup, (taskId) =>
     queueCommand(async () => {
       const current =
-        !controlLost && !composerAttachments.size && taskInput.value.trim() === lookup
-          ? identity
-          : undefined;
+        !composerAttachments.size && taskInput.value.trim() === lookup ? identity : undefined;
       const command = select(prefix, current, taskId);
       // The confirmation belongs to this connection only. Never retry across a reconnect.
       const result = await window.overseer.control.send(command);
@@ -4724,7 +4767,6 @@ addAttachmentButton.addEventListener("click", async () => {
 
 window.overseer.attachments.onUpdate((update) => {
   if (
-    controlLost ||
     !identity ||
     update.sessionId !== identity.sessionId ||
     update.connectionEpoch !== identity.connectionEpoch
@@ -4745,13 +4787,10 @@ window.overseer.attachments.onUpdate((update) => {
 
 async function answerApproval(decision: "approve" | "deny") {
   if (!pendingApproval) return;
-  await sendCommand(
-    "ApprovalRespond",
-    { approvalId: pendingApproval.approvalId, decision },
-    pendingApproval.taskId,
-  );
-  pendingApproval = undefined;
-  approval.dataset.visible = "false";
+  const { approvalId, taskId } = pendingApproval;
+  await sendCommand("ApprovalRespond", { approvalId, decision }, taskId);
+  lastAnswer.set(approvalId);
+  if (pendingApproval?.approvalId === approvalId) showPrompt(undefined);
   reportDesktopIdleState();
 }
 
@@ -4779,6 +4818,7 @@ async function answerQuestion() {
       { questionId: pending.questionId, answers },
       pending.taskId,
     );
+    lastAnswer.set(pending.questionId);
     if (
       pendingQuestion?.questionId === pending.questionId &&
       pendingQuestion.taskId === pending.taskId
@@ -4887,7 +4927,6 @@ void refreshDefaultsSettings();
 
 setActivity("idle");
 attachmentList.hidden = true;
-setDraft(localStorage.getItem(DRAFT_KEY) ?? "");
 updateComposerAvailability();
 void refreshServiceStatus();
 reportDesktopIdleState(true);
@@ -4896,7 +4935,7 @@ window.setInterval(() => {
   reportDesktopIdleState();
 }, 2_000);
 
-void outbox.restore();
+void restoreUnsent().catch(showError);
 if (otherComputer.isResting) {
   void conversation.open();
   conversation.rest(HAS_CONVERSATION);

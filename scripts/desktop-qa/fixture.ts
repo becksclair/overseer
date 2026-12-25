@@ -84,6 +84,11 @@ if (codingWorkers) await codingWorkers.start();
 /** One conversation of a phone and this computer. The daemon can be stopped and started again. */
 const conversation = process.argv.includes("--conversation");
 const isRestart = ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(marker);
+/** A part of this computer from before the one that it goes on with. */
+const earlierEpoch =
+  conversation && !isRestart
+    ? ledger.startSessionConnection("qa-earlier-leg", "openai", "desktop")
+    : 0;
 const epoch = isRestart ? 0 : ledger.startSessionConnection(marker, "openai", "desktop");
 const answered = (taskId: string, text: string, answer: string) =>
   [
@@ -118,6 +123,8 @@ if (conversation && !isRestart) {
     for (const draft of answered(crypto.randomUUID(), text, answer))
       ledger.appendEvent(onPhone ? "qa-phone-leg" : marker, onPhone ? phoneEpoch : epoch, draft);
   };
+  for (const draft of answered(crypto.randomUUID(), "Where is the pier?", "Behind the church."))
+    ledger.appendEvent("qa-earlier-leg", earlierEpoch, draft);
   for (let day = 1; day <= 60; day++)
     ask(day % 2 === 0, `When does the ferry go on day ${day}?`, `On day ${day} it goes at nine.`);
   const taskId = crypto.randomUUID();

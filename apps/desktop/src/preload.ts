@@ -1,15 +1,9 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { OwningClientSession, ProblemReportRequest, VoiceProvider } from "@overseer/protocol";
+import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
+import type { ControlBootstrap } from "./control-bootstrap.ts";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
-type ControlBootstrap = {
-  mode: "start" | "resume";
-  sessionId: string;
-  provider: VoiceProvider;
-  clientId: string;
-  afterSequence: number;
-};
 
 async function problemReportReply(
   pending: Promise<{ available: boolean; reason?: string; body?: unknown }>,
@@ -179,6 +173,7 @@ if (regionOverlay) {
     },
     service: {
       health: () => ipcRenderer.invoke("service-health"),
+      overseerId: () => ipcRenderer.invoke("service-overseer-id"),
     },
     bubble: {
       enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),

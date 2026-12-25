@@ -29,7 +29,12 @@ function setup() {
       const receipt = receipts.get(command.commandId);
       const envelope = JSON.stringify(command);
       if (receipt === envelope) return { sent: true, duplicate: true };
-      if (receipt) return { sent: false, reason: `command_id_reuse: ${command.commandId}` };
+      if (receipt)
+        return {
+          sent: false,
+          code: "command_id_reuse",
+          reason: `command_id_reuse: ${command.commandId}`,
+        };
       if (command.connectionEpoch !== owner.connectionEpoch)
         return { sent: false, reason: `Stale connection epoch ${command.connectionEpoch}` };
       receipts.set(command.commandId, envelope);
@@ -132,24 +137,28 @@ async function startApp(
   const outbox = createOutbox({
     store: {
       load: async () => stored.messages,
-      save: async (messages) => void (stored.messages = messages.map((item) => ({ ...item }))),
+      save: async (_owner, messages) =>
+        void (stored.messages = messages.map((item) => ({ ...item }))),
     },
+    keep: () => false,
+    warn: (text) => settled.push(text),
     canSend: () => app.isConnected && app.isAlive,
     hasArrived: () => false,
-    async prepare({ taskId, text }) {
+    async prepare({ taskId, commandId, text }) {
       const payload = { instruction: text, attachmentIds: [] };
       return createDesktopCommand(
         { ...daemon.owner },
         "TaskSteer",
         payload,
         taskId,
+        commandId,
       ) as MessageCommand;
     },
     send: (command) => delivery.deliverMessage(command, daemon.owner.connectionEpoch),
     onSettled: ({ text }, error) => settled.push(error ? `${text}: ${error}` : text),
     onChange() {},
   });
-  await outbox.restore();
+  await outbox.restore("this-overseer");
   return { app, outbox, settled };
 }
 
@@ -191,11 +200,19 @@ test.each(["answer", "command"] as const)(
 );
 
 test("a message that the daemon refuses is not tried again", async () => {
-  const { delivery, command } = setup();
+  const { daemon, delivery, command } = setup();
+  daemon.commit = () => ({ sent: false, code: "invalid_message", reason: "Too long" });
+  const refusal = await delivery
+    .deliverMessage(command as MessageCommand, 1)
+    .catch((error: unknown) => error);
+  expect(refusal).toEqual(new Error("Too long"));
+  expect(refusal).not.toBeInstanceOf(Interrupted);
+});
+
+test("a message arrived if the daemon has had its command ID already", async () => {
+  const { daemon, delivery, command } = setup();
   const message = command as MessageCommand;
   await delivery.deliverMessage(message, 1);
-  const changed = { ...message, createdAt: "2026-12-01T10:00:00.000Z" };
-  const refusal = await delivery.deliverMessage(changed, 1).catch((error: unknown) => error);
-  expect(refusal).toEqual(new Error(`command_id_reuse: ${command.commandId}`));
-  expect(refusal).not.toBeInstanceOf(Interrupted);
+  await delivery.deliverMessage({ ...message, createdAt: "2026-12-01T10:00:00.000Z" }, 1);
+  expect(daemon.ran).toEqual([message]);
 });

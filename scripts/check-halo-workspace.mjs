@@ -13,7 +13,10 @@ import {
   installDesktop,
   proveCallElsewhere,
   proveJobOpensInChat,
+  proveLegs,
+  provePatience,
   proveTakeover,
+  proveUnsent,
 } from "./halo-desktop-conversation.mjs";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
@@ -200,8 +203,9 @@ try {
     await proveRemoval(place, check);
     await place.close();
   };
-  const openDesktop = async (viewport, daemon) => {
+  const openDesktop = async (viewport, daemon, options) => {
     const desktop = await browser.newPage({
+      ...options,
       viewport,
       colorScheme: "dark",
       reducedMotion: "reduce",
@@ -211,6 +215,10 @@ try {
     await desktop.route("**/*", serveBuilt);
     await desktop.addInitScript(installDesktop, responses);
     const its = await serveConversation(desktop, daemon);
+    // The daemon goes on in the leg that connected last, apart from a visit.
+    await desktop.exposeFunction("goOnIn", (sessionId, visit) => {
+      if (!visit) its.daemon.leg = { sessionId };
+    });
     await desktop.goto("https://desktop.invalid/renderer.html");
     return [desktop, its];
   };
@@ -236,7 +244,24 @@ try {
     await proveCallElsewhere(place, own);
     await place.close();
   };
+  const proveOnDesktop = async (prove, name, viewport) => {
+    // The stand-in hands the audio code over in another way than the app does.
+    const options = { bypassCSP: true };
+    const [place, served] = await openDesktop(viewport, sampleConversation(MAC, PHONE), options);
+    await prove(place, {
+      served,
+      theme: theme(place),
+      picture: (what) =>
+        place.screenshot({ path: join(output, `${engine.name()}-one-${name}-${what}.png`) }),
+      closeSettings: () => closeSettings(place),
+    });
+    await place.close();
+  };
   await Promise.all([
+    proveOnDesktop(proveLegs, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
+    proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(provePatience, "desktop", { width: 1194, height: 834 }),
     provePlace("phone", { width: 393, height: 852 }, installAndroid),
     provePlace("ipad", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop", { width: 1194, height: 834 }),

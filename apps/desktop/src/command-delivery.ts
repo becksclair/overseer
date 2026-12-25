@@ -73,7 +73,8 @@ export function createCommandDelivery(options: {
       // What the daemon can have from an earlier connection, it only looks up.
       const isEarlier = command.connectionEpoch < epoch;
       const result = await send(isEarlier ? { type: "client.command.lookup", command } : command);
-      if (result.sent) return;
+      // Each message has a command ID of its own, so a command that has it already is this message.
+      if (result.sent || result.code === "command_id_reuse") return;
       const reason = result.reason ?? "Your message could not be sent.";
       if (result.uncertain) options.unanswered(epoch);
       if (isUndecided(result)) throw new Interrupted(reason);

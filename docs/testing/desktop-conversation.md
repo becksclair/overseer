@@ -7,9 +7,12 @@ The desktop shows the owner's one conversation ([ADR 0005](../adr/0005-one-conti
 - The app opens at the newest message of any device. Typing and Start voice go on from there. Nobody chooses, resumes or starts anything.
 - What waits on another device shows its state and place, without buttons.
 - The chat says when it loads, is offline or cannot reach Overseer. It never looks empty because of that.
-- A message written meanwhile waits in sight, can be taken back and is sent once. A half-written one survives a reload and a restart.
+- A message written meanwhile waits in sight, can be taken back and is sent once. A half-written one survives a reload, a restart and an update, which therefore does not wait for it. Files do not survive, so an update waits until they were sent or removed. What was written for one Overseer never goes to another one that the app is pointed at later.
+- A new voice, persona or model holds from the next message or call on. Running work, files that were added and a call keep theirs until they are over.
+- After a break during a call the chat connects again by itself. The call goes on, and can be ended all the time.
+- A question of hers waits until it is answered or the request ends, whatever she does meanwhile.
 - When another computer goes on, this one keeps reading and takes the conversation back only when the owner uses it. During a call on another computer it waits for the end of the call.
-- Reset and deletion are under **History** in Settings. It never continues an old conversation. It lists the parts from the owner's computers. **Delete everything** covers all devices and says so.
+- Reset and deletion are under **History** in Settings. It never continues an old conversation, and the chat goes on where it was. It lists the parts from the owner's computers. **Delete everything** covers all devices and says so.
 - A part with outstanding work can be neither reset nor deleted. A deletion that failed or stays uncertain remains visible and can be tried again. Success is shown only after the backend and the ledger confirm it.
 
 ## Verification
@@ -34,6 +37,6 @@ node scripts/check-halo-workspace.mjs
 3. stops the daemon, writes, reloads the window and starts the daemon again: the message arrives once and the draft is still there;
 4. lets a second computer take over, reads what it says and takes the conversation back;
 5. is kept out by a call on that computer and sends the waiting message after it;
-6. opens History.
+6. opens History, resets an earlier part and goes on where it was.
 
 It saves the screenshots, a recording and the session that the daemon named. For a manual take, `sky-box up` leaves the same app open. Release the lease afterwards.

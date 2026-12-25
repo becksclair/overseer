@@ -87,6 +87,7 @@ import { requestCamera } from "./cam-kontrol.ts";
 import { createCameraFollow } from "./camera-follow.ts";
 import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
+import { bootstrapFrame, readBootstrap } from "./control-bootstrap.ts";
 import {
   attachmentSelectionError,
   attachmentUploadHeaders,
@@ -94,6 +95,7 @@ import {
 } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
+  overseerId,
   type DesktopControlRoute,
   BoundedResponseTooLargeError,
   readBoundedResponseText,
@@ -130,7 +132,6 @@ import {
   PhoneInboxSnapshotSchema,
   problemReportRequestSchema,
   problemReportResultSchema,
-  voiceProviderSchema,
   reminderAckPath,
   reminderResumeRequest,
   voicePreviewRequestSchema,
@@ -1707,26 +1708,15 @@ function createWindow() {
   else void window.loadFile(path.join(sourceRoot, "renderer.html"));
 }
 
-ipcMain.handle("control-connect", async (event, bootstrap) => {
+ipcMain.handle("control-connect", async (event, request) => {
   const token = controlToken();
   if (!token)
     return {
       available: false,
       reason: "No control token: start overseerd once, or set OVERSEER_CONTROL_TOKEN",
     };
-  if (
-    !bootstrap ||
-    typeof bootstrap !== "object" ||
-    (bootstrap.mode !== "start" && bootstrap.mode !== "resume") ||
-    typeof bootstrap.sessionId !== "string" ||
-    !bootstrap.sessionId ||
-    !voiceProviderSchema.safeParse(bootstrap.provider).success ||
-    typeof bootstrap.clientId !== "string" ||
-    !bootstrap.clientId ||
-    !Number.isInteger(bootstrap.afterSequence) ||
-    bootstrap.afterSequence < 0
-  )
-    return { available: false, reason: "invalid control bootstrap" };
+  const bootstrap = readBootstrap(request);
+  if (!bootstrap) return { available: false, reason: "invalid control bootstrap" };
 
   closeControl(event.sender.id);
   const ownedDesktop = Boolean(
@@ -2014,10 +2004,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       clearTimeout(timer);
       socket.send(
         JSON.stringify({
-          type: bootstrap.mode,
-          sessionId: bootstrap.sessionId,
-          provider: bootstrap.provider,
-          owner: "desktop",
+          ...bootstrapFrame(bootstrap),
           callDevice: device,
           ...selftestPhoneCallMetadata(),
           actionApprovalCards: 1,
@@ -2037,7 +2024,6 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
                 ...(process.platform === "darwin" ? { callLocality: 1 } : {}),
               }
             : {}),
-          afterSequence: bootstrap.afterSequence,
         }),
       );
       // This connection stays up while the computer sleeps, so it can outlast a trip.
@@ -2176,6 +2162,13 @@ ipcMain.handle("microphone-access", () =>
     : resolveMicrophoneAccess(process.platform, systemPreferences),
 );
 ipcMain.handle("service-health", () => controlHealth());
+ipcMain.handle("service-overseer-id", () => {
+  try {
+    return overseerId(controlRoute());
+  } catch {
+    return undefined;
+  }
+});
 
 ipcMain.handle("open-chat-link", (event, value) => {
   if (event.senderFrame !== event.sender.mainFrame || typeof value !== "string") return;

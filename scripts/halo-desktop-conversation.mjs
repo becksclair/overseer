@@ -1,7 +1,7 @@
 // The desktop app's side of the one conversation: a stand-in for its bridge, and what only a
 // computer does.
 import assert from "node:assert/strict";
-import { MAC, OWN, PHONE, sampleConversation } from "./halo-one-conversation.mjs";
+import { MAC, openHistory, OWN, PHONE, sampleConversation } from "./halo-one-conversation.mjs";
 
 /**
  * Runs in the page. The conversation comes from `serveConversation`. Everything the page asks for
@@ -12,7 +12,6 @@ export function installDesktop(data) {
     "settings.capabilities": data.getSettingsCapabilities,
     "settings.defaults": data.getDefaultSettings,
     "settings.phoneLine": data.getPhoneLineSettings,
-    "history.page": data.getSessionCatalogPage,
     "history.status": data.getSessionCatalogStatus,
   };
   const listeners = {};
@@ -21,6 +20,12 @@ export function installDesktop(data) {
   let connected;
   const [{ persona }] = data.getSessionCatalogPage.sessions;
   const away = { available: false, reason: "Overseer is unreachable." };
+  // The files of the app are served to the page, but not to an audio worklet.
+  const { addModule } = AudioWorklet.prototype;
+  AudioWorklet.prototype.addModule = async function (url) {
+    const code = await (await fetch(url)).text();
+    return addModule.call(this, `data:text/javascript,${encodeURIComponent(code)}`);
+  };
   const qa = (window.qaCall = {
     sent: [],
     connects: [],
@@ -45,6 +50,20 @@ export function installDesktop(data) {
     background: () => qa.drop(),
     foreground: () => qa.restore(),
     receive: (message) => listeners["control.onMessage"](JSON.stringify(message)),
+    /** A file of the owner that was added on the connection of now. */
+    attach: (filename) =>
+      listeners["attachments.onUpdate"]({
+        uploadId: filename,
+        sessionId: connected,
+        connectionEpoch: epoch,
+        filename,
+        sizeBytes: 9,
+        state: "ready",
+        attachment: { id: filename },
+      }),
+    hangUps: [],
+    /** What the history section lists. */
+    parts: data.getSessionCatalogPage.sessions,
     /** Something of this computer's own leg, which the daemon numbers and keeps. */
     async event(type, payload, extra) {
       const event = await window.addToConversation(connected, type, payload, extra);
@@ -63,14 +82,32 @@ export function installDesktop(data) {
   const answers = {
     "app.version": () => "1.2.3",
     "service.health": () => ({ online: !qa.offline }),
+    "service.overseerId": () => localStorage.getItem("qa-overseer") ?? "this-overseer",
+    "attachments.remove": () => ({ available: true }),
+    "voice.microphoneAccess": () => ({ granted: true, synthetic: true }),
+    async createCall(sdp) {
+      const provider = (qa.provider = new RTCPeerConnection());
+      await provider.setRemoteDescription({ type: "offer", sdp });
+      await provider.setLocalDescription(await provider.createAnswer());
+      return { available: true, answerSdp: provider.localDescription.sdp };
+    },
+    endCall: (target) => {
+      qa.hangUps.push(target);
+      return { available: true, body: { closed: true } };
+    },
     "updates.reportIdleState": (state) => void (qa.idle = state),
     "appearance.set": (value) => void (window.chosenAppearance = value),
+    "history.page": () => ({
+      available: true,
+      body: { ...data.getSessionCatalogPage, sessions: qa.parts },
+    }),
     "conversation.page": (request) => read("page", request),
     "conversation.updates": (after) => read("updates", after),
     "control.disconnect": () => void (isUp = false),
-    async "control.connect"({ sessionId, provider, mode, afterSequence }) {
+    async "control.connect"({ sessionId, provider, mode, afterSequence, visit }) {
       if (qa.offline) return away;
-      qa.connects.push({ sessionId, mode, afterSequence });
+      qa.connects.push({ sessionId, mode, afterSequence, ...(visit && { visit }) });
+      if (qa.refusesConnections) return away;
       if (qa.callElsewhere) {
         const message = "Another computer is in a call";
         qa.receive({ type: "error", error: { code: "call_elsewhere", message } });
@@ -78,6 +115,7 @@ export function installDesktop(data) {
       }
       isUp = true;
       connected = sessionId;
+      await window.goOnIn(sessionId, visit);
       qa.receive({
         type: "session",
         sessionId,
@@ -97,6 +135,7 @@ export function installDesktop(data) {
       if (!isUp) return { sent: false, code: "disconnected", reason: "The connection is gone." };
       qa.sent.push(message);
       const command = message.command ?? message;
+      if (message.type === "SessionReset") qa.resetIn = connected;
       if (command.type !== "TaskSteer") return { sent: true };
       const { taskId, payload } = command;
       const taken =
@@ -256,4 +295,173 @@ export async function proveCallElsewhere(page, { served, theme, picture }) {
   await page.waitForFunction(() =>
     window.qaCall.sent.some(({ payload }) => payload?.instruction === "Is the late ferry full?"),
   );
+}
+
+const connects = (page) => page.evaluate(() => window.qaCall.connects);
+const connectsIn = (page, count) =>
+  page.waitForFunction((wanted) => window.qaCall.connects.length >= wanted, count);
+
+/** The daemon names the leg for each call and message, and a break never ends a call. */
+export async function proveLegs(page, { served, theme, picture, closeSettings }) {
+  const NEW = "with-new-settings";
+  const daemon = sampleConversation(MAC, PHONE);
+  daemon.device({ sessionId: NEW, ...MAC });
+  served.serve(daemon);
+  await page.reload();
+  await connectsIn(page, 1);
+  const chat = page.locator(".chat-timeline").first();
+  const last = async () => (await connects(page)).at(-1).sessionId;
+  /** Lets the daemon name this leg from now on, as with a new voice. */
+  const name = (sessionId) => (daemon.leg = { sessionId });
+  const event = (type, payload, taskId = "tide") =>
+    page.evaluate((said) => window.qaCall.event(...said), [type, payload, { taskId }]);
+
+  // An earlier part is reset. The conversation goes on where it was.
+  const [item] = await page.evaluate(() => window.qaCall.parts);
+  await page.evaluate((part) => (window.qaCall.parts = [part]), { ...item, sessionId: "earlier" });
+  await openHistory(page);
+  await page.getByText("those from your computers").waitFor();
+  await page.locator('[data-opens="reset-earlier"]').click();
+  await page.getByRole("group", { name: "Reset" }).getByRole("button", { name: "Reset" }).click();
+  await page.getByText("Your assistant starts fresh.").waitFor();
+  await connectsIn(page, 3);
+  assert.equal(await page.evaluate(() => window.qaCall.resetIn), "earlier");
+  const [, visit, back] = await connects(page);
+  assert.deepEqual([visit.sessionId, visit.visit], ["earlier", true]);
+  assert.deepEqual([back.sessionId, back.visit], [OWN, undefined]);
+  await closeSettings();
+
+  // What she still works on holds the leg, and so do files. After that a message goes to the next.
+  await event("TaskAccepted", { title: "Look up the tide" });
+  name(NEW);
+  await event("TaskCompleted", {});
+  await page.locator("#task-form textarea").fill("Which pier is it?");
+  await page.keyboard.press("Enter");
+  const message = await page.waitForFunction(() =>
+    window.qaCall.sent.find(({ payload }) => payload?.instruction === "Which pier is it?"),
+  );
+  const { sessionId, taskId } = await message.jsonValue();
+  assert.equal(sessionId, NEW);
+  await chat.getByText("Which pier is it?").waitFor();
+  await event("TaskCompleted", {}, taskId);
+  assert.equal(await last(), NEW);
+  await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
+  await page.evaluate(() => window.qaCall.attach("map.pdf"));
+  await page.waitForFunction(() => window.qaCall.idle.busyReason === "composer-attachments");
+  name(OWN);
+  await page.getByRole("button", { name: "Remove map.pdf" }).click();
+  await connectsIn(page, 5);
+  assert.equal(await last(), OWN);
+  await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
+
+  // A call asks as well, and keeps its leg over a break.
+  name(NEW);
+  const press = () => page.locator("#start-session").evaluate((button) => button.click());
+  await press();
+  await page.waitForFunction(() => window.qaCall.provider);
+  assert.equal(await last(), NEW);
+  const calls = (await connects(page)).length;
+  name(OWN);
+  await page.evaluate(() => window.qaCall.drop());
+  await page.getByText("Reconnecting…").waitFor({ state: "attached" });
+  for (const mode of ["light", "dark"]) {
+    await theme(mode);
+    await page.waitForTimeout(500);
+    await picture(`call-break-${mode}`);
+  }
+  await page.evaluate(() => window.qaCall.restore());
+  await connectsIn(page, calls + 1);
+  assert.equal(await last(), NEW);
+  await page.getByText("Reconnecting…").waitFor({ state: "detached" });
+  assert.deepEqual(await page.evaluate(() => window.qaCall.hangUps), []);
+  await event("AssistantTurnFinal", { turnId: "after", text: "Said after the break" });
+  await chat.getByText("Said after the break").waitFor({ state: "attached" });
+  await press();
+  await page.waitForFunction(() => window.qaCall.hangUps.length === 1);
+  const [target] = await page.evaluate(() => window.qaCall.hangUps);
+  assert.deepEqual([target.sessionId, target.connectionEpoch], [NEW, calls]);
+  assert(target.desktopAttemptId);
+}
+
+/** What is written comes back after a restart, and goes to no other Overseer. */
+export async function proveUnsent(page) {
+  const input = page.locator("#task-form textarea");
+  const holds = (text) =>
+    page.waitForFunction(
+      (wanted) => document.querySelector("#task-form textarea").value === wanted,
+      text,
+    );
+  const isIdle = (reason) =>
+    page.waitForFunction(
+      (wanted) => window.qaCall.idle && window.qaCall.idle.busyReason === wanted,
+      reason,
+    );
+  await page.evaluate(() => {
+    localStorage.removeItem("overseer.desktop.unsent");
+    localStorage.setItem("overseer.desktop.draft", "Typed in the earlier version");
+  });
+  await page.reload();
+  await holds("Typed in the earlier version");
+  await input.fill("Typed in this one");
+  await page.reload();
+  await holds("Typed in this one");
+  // An update can restart the app, since nothing is lost by that.
+  await isIdle(undefined);
+  await page.evaluate(() => {
+    const { setItem } = Storage.prototype;
+    window.fillStorage = (isFull) => {
+      Storage.prototype.setItem = isFull
+        ? () => {
+            throw new DOMException("Full", "QuotaExceededError");
+          }
+        : setItem;
+    };
+    window.fillStorage(true);
+  });
+  await input.fill("Typed without room for it");
+  await isIdle("composer-draft");
+  await page.evaluate(() => window.fillStorage(false));
+  await input.fill("For this Overseer only");
+  await isIdle(undefined);
+
+  // A question still waits after a restart, whatever she did since.
+  const event = (type, payload) =>
+    page.evaluate((said) => window.qaCall.event(...said, { taskId: "seat" }), [type, payload]);
+  await connectsIn(page, 1);
+  await event("TaskAccepted", { title: "Book a seat" });
+  await event("TaskQuestion", {
+    questionId: "which",
+    prompt: "Window or aisle?",
+    questions: [{ header: "Seat", question: "Window or aisle?", options: [], custom: true }],
+  });
+  await event("TaskProgress", { message: "Looking at the seats" });
+  await page.reload();
+  await page.locator('#question[data-visible="true"]').getByText("Window or aisle?").waitFor();
+  await page.waitForFunction(() => window.qaCall.connects.length === 1);
+  await event("TaskCompleted", {});
+  await page.locator('#question[data-visible="false"]').waitFor({ state: "attached" });
+
+  await page.evaluate(() => localStorage.setItem("qa-overseer", "another"));
+  await page.reload();
+  await page.waitForFunction(() => window.qaCall.connects.length === 1);
+  await holds("");
+}
+
+/** The service is there but takes no connection. The app tries more and more rarely. */
+export async function provePatience(page) {
+  await page.clock.install();
+  await page.reload();
+  await page.waitForFunction(() => window.qaCall.connects.length === 1);
+  await page.evaluate(() => {
+    window.qaCall.refusesConnections = true;
+    window.qaCall.connects.length = 0;
+    window.qaCall.drop(1006);
+  });
+  for (let second = 0; second < 60; second++) {
+    await page.clock.runFor(1_000);
+    await page.evaluate(() => window.readConversation("page", { limit: 1 }));
+  }
+  const { length } = await connects(page);
+  // At once and after 1, 2, 4, 8, 16 and 30 seconds.
+  assert(length >= 3 && length <= 7, `It connects ${length} times in a minute`);
 }

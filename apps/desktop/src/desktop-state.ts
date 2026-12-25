@@ -14,6 +14,7 @@ export function createDesktopCommand(
   type: CommandEnvelope["type"],
   payload: CommandEnvelope["payload"],
   taskId?: string,
+  commandId: string = crypto.randomUUID(),
 ): CommandEnvelope {
   return {
     protocolVersion: PROTOCOL_VERSION,
@@ -21,7 +22,7 @@ export function createDesktopCommand(
     provider: identity.provider,
     connectionEpoch: identity.connectionEpoch,
     eventId: crypto.randomUUID(),
-    commandId: crypto.randomUUID(),
+    commandId,
     ...(taskId ? { taskId } : {}),
     source: "desktop",
     ingestionPolicy: "eligible",

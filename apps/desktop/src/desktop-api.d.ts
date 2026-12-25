@@ -1,11 +1,3 @@
-type ControlBootstrap = {
-  mode: "start" | "resume";
-  sessionId: string;
-  provider: import("@overseer/protocol").VoiceProvider;
-  clientId: string;
-  afterSequence: number;
-};
-
 type Availability = { available: true } | { available: false; reason: string };
 type SettingsResponse =
   | { available: true; body: unknown }
@@ -165,7 +157,11 @@ interface Window {
       ): () => void;
       onStopRequested(listener: (payload: { reason: string }) => void): () => void;
     };
-    service: { health(): Promise<{ online: boolean }> };
+    service: {
+      health(): Promise<{ online: boolean }>;
+      /** Changes when the app is pointed at another Overseer. Undefined if it can reach none. */
+      overseerId(): Promise<string | undefined>;
+    };
     bubble: {
       enter(epoch: number): Promise<Availability>;
       exit(): Promise<Availability>;
@@ -367,7 +363,7 @@ interface Window {
       clear(): Promise<SettingsResponse>;
     };
     control: {
-      connect(bootstrap: ControlBootstrap): Promise<Availability>;
+      connect(bootstrap: import("./control-bootstrap.ts").ControlBootstrap): Promise<Availability>;
       send(message: unknown): Promise<{
         sent: boolean;
         duplicate?: boolean;
