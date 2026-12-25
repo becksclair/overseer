@@ -250,4 +250,22 @@ describe("the lab's day", () => {
       chats: [],
     });
   });
+
+  test("the connector lists what she sent as the owner's, and never as unread", () => {
+    const chat = { id: "framer", kind: "direct", name: "Mr Penrose" };
+    const time = "2026-12-23T09:00:00Z";
+    const messages = [
+      { id: "1", chat: "framer", text: "Your frame is ready.", unread: true, time },
+      { id: "2", chat: "framer", text: "Monday.", unread: false, time, fromMe: true as const },
+    ];
+    expect(whatsappAnswer([chat], messages, "search_messages", {})).toMatchObject({
+      messages: [
+        { id: "2", from_me: true, origin: "connector", send_outcome: "accepted" },
+        { id: "1", from_me: false },
+      ],
+    });
+    expect(whatsappAnswer([chat], messages, "get_unread_messages", {})).toMatchObject({
+      chats: [{ messages: [{ id: "1" }] }],
+    });
+  });
 });
