@@ -297,6 +297,34 @@ test.each<[string, boolean, Sources]>([
   }
 });
 
+test("a recap that says it is unknown limits nothing if its session is Reset before it is sent", async () => {
+  const recap = saveCall(ledger, CALLER, "kayak");
+  ledger.database
+    .query(`UPDATE context_pointers SET sources = '"unknown"' WHERE pointer_id = ?`)
+    .run(recap.pointerId);
+  // What waits while she speaks is asked about only right before it is sent.
+  const queued: { brief: string; isCurrent?: () => boolean }[] = [];
+  const daemon = await withCall({ addBackground: (input) => queued.push(input) });
+  const call = { voiceSessionId: CALLER, providerSessionId: "live-leg" };
+  const waiting = () => queued.filter(({ brief }) => brief.includes("kayak"));
+  try {
+    daemon.runtime.handleOpenAiContextCompacted(call);
+    daemon.runtime.handleOpenAiMemoryRecall({ ...call, conversation: "What about the kayak?" });
+    await until(() => waiting().length > 1);
+    expect(ledger.database.query("SELECT cause FROM hindsight_call_limits").all()).toEqual([]);
+
+    tick();
+    reset(ledger, CALLER);
+    expect(waiting().map(({ isCurrent }) => isCurrent?.())).not.toContain(true);
+    expect(
+      ledger.database.query("SELECT 1 FROM hindsight_call_limits WHERE cause <> 'reset'").all(),
+    ).toEqual([]);
+  } finally {
+    setSystemTime();
+    await daemon.close();
+  }
+});
+
 test("a call is told nothing if that cannot be recorded", async () => {
   saveCall(ledger, SOURCE, "kayak");
   ledger.database.exec(`
