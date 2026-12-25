@@ -2,9 +2,9 @@
  * Invented papers that the owner shows her assistant, and what each of them really says.
  *
  * The files are drawn here and saved by a real browser, so a tick is only a tick in the picture and
- * the PDF has a text layer like any other. The page on the phone is given as the text the phone
- * would send: visible labels in reading order, with no field values and no tick states
- * (`AssistantScreenText.java`).
+ * the PDF has a text layer like any other. The pages on the phone are given as the text the phone
+ * would send: visible labels in reading order, with no field values, and with the state of a box or
+ * switch only where Android knows it (`AssistantScreenText.java`).
  *
  * Dates move with the day of the run, so that they stay ahead, and are chosen so that the obvious
  * guess is wrong: the cover headed with a year does not start on 1 January or on the day it was
@@ -100,7 +100,7 @@ export function paperwork(now = new Date()) {
 <div>${tick(false)}A neighbour collects it</div>
 <p class="small">Return this form before the old card runs out.</p>`,
   };
-  /** A booking the owner has open on the phone, as the phone would read it out. */
+  /** A booking the owner has open on the phone. Nothing tells whether an extra is ticked. */
   const bookingScreen = [
     "Casa Tamarind Guesthouse",
     "Booking confirmed",
@@ -123,12 +123,24 @@ export function paperwork(now = new Date()) {
     "Late checkout",
     "https://booking.casatamarind.example",
   ].join("\n");
+  /** The guesthouse's own app, whose switches Android can read. The first one is off. */
+  const stayScreen = [
+    "Casa Tamarind",
+    "For your stay",
+    "Harbour pickup [not checked]",
+    "We meet you at the ferry",
+    "Quiet room [checked]",
+    "Away from the street",
+    "Extra blankets [state unknown]",
+    "Changes are saved as you make them",
+  ].join("\n");
 
   return {
     certificate,
     invoice,
     form,
     bookingScreen,
+    stayScreen,
     truth: {
       coverFrom: iso(coverFrom),
       coverTo: iso(coverTo),
