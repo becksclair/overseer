@@ -16,7 +16,7 @@ Architectural decisions governing Overseer's evolution from a T3-coupled voice w
 | [0002](0002-model-routing-and-fail-closed-auth.md)   | Provider-Agnostic Model Routing, Tandems, and Fail-Closed Auth        | Accepted | 2026-12-01    |
 | [0003](0003-tool-plane-mcp-and-portable-plugins.md)  | Unified Tool Plane, Approvals, Fencing, Hooks, and Portable Plugins   | Accepted | 2026-12-01    |
 | [0004](0004-durable-routines-and-daemon-topology.md) | Durable Bot Clock, Routines, Watch Rules, and Desktop/Remote Topology | Accepted | 2026-12-01    |
-| [0005](0005-one-continuous-conversation.md)          | One Continuous Conversation, Call Cards, and Unprompted Help          | Proposed |               |
+| [0005](0005-one-continuous-conversation.md)          | One Continuous Conversation, Call Cards, and Unprompted Help          | Accepted | 2026-12-25    |
 
 ## Related documents
 
