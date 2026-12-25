@@ -63,6 +63,12 @@ import {
 
 useBrainDaemon();
 
+/** What a later request has instead of an outside result: the same fence, and a pointer to it. */
+const standsFor = (output: string) =>
+  expect.stringMatching(
+    new RegExp(`\\n${output.slice(0, output.indexOf("{"))}\\{"pointerId":"ptr_tool_`),
+  );
+
 describe("brain driver", () => {
   test("current model reports the typed task's wire effort through history and restart", async () => {
     const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
@@ -888,7 +894,7 @@ describe("brain driver", () => {
       ledger.close();
     }
 
-    // The selected read is gone on restart. Its result remains in this generation's chat,
+    // The selected read is gone on restart. This generation's chat still has a pointer to its result,
     // so even later answers that draw on it must stay out of automatic memory capture.
     if (scenario !== "admin") return;
     const prior = fixture.requests[1]!.toolOutputs[0]!;
@@ -907,7 +913,7 @@ describe("brain driver", () => {
         );
         const request = fixture.requests.at(-1)!;
         expect(request.tools).not.toContain(name);
-        expect(request.toolOutputs).toContain(prior);
+        expect(request.toolOutputs).toEqual([standsFor(prior)]);
         expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
           Array(turn + 1).fill("user"),
         );
@@ -1456,7 +1462,7 @@ describe("brain driver", () => {
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
-          expect(request.toolOutputs).toContain(prior);
+          expect(request.toolOutputs).toEqual([standsFor(prior)]);
           expect(captured(reopened, sessionId)).not.toContainEqual(
             expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
           );
@@ -1577,7 +1583,7 @@ describe("brain driver", () => {
         ledger.close();
       }
 
-      // The connector is gone on restart, but its result stays in this generation's chat, so
+      // The connector is gone on restart, but this generation's chat still points to its result, so
       // later answers that repeat it still have its label.
       if (scenario !== "admin") return;
       const prior = fixture.requests[1]!.toolOutputs[0]!;
@@ -1592,7 +1598,7 @@ describe("brain driver", () => {
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
-          expect(request.toolOutputs).toContain(prior);
+          expect(request.toolOutputs).toEqual([standsFor(prior)]);
           expect(captured(reopened, sessionId)).toHaveLength(2 * (turn + 1));
           expect(captured(reopened, sessionId).at(-1)).toEqual({
             role: "assistant",
@@ -2797,6 +2803,64 @@ describe("brain driver", () => {
       }
     },
   );
+
+  test("a request says during which call it was made", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    fixture.answer(() => "Done.");
+    const ledger = openLedger("brain");
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "synthetic",
+      fetch: async () =>
+        Response.json({ session: { id: "synthetic-provider" }, transport: { sdp: "v=0\r\n" } }),
+      socketFactory: async () => ({
+        on: (event, handler) => void (event === "open" && queueMicrotask(handler)),
+        send() {},
+        close() {},
+      }),
+      onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+    });
+    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+      openAiRealtime: gateway,
+    });
+    const sessionId = "call-and-chat";
+    const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+    const signal = async (method: "POST" | "DELETE") => {
+      const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch: owner.epoch, sdp: "v=0\r\n" }),
+      });
+      expect(status).toBe(200);
+    };
+    /** The call that the thread's record of this request names. */
+    const callOf = async (id: string) => {
+      owner.send(task(sessionId, owner.epoch, id, "Say done"));
+      await until(() =>
+        outcomes(ledger, sessionId).some(
+          ({ commandId, type }) => commandId === id && type === "TaskCompleted",
+        ),
+      );
+      const admitted = ledger.brainTranscripts.transcripts
+        .load(`${sessionId}/1`)
+        .map(({ payload }) => JSON.parse(payload))
+        .find(({ commandId, run }) => commandId === id && run);
+      expect(admitted.stubs).toBe(true);
+      return admitted.callId;
+    };
+    try {
+      expect(await callOf("before")).toBeUndefined();
+      await signal("POST");
+      const call = await callOf("during");
+      expect(call).toBeString();
+      expect(await callOf("later")).toBe(call);
+      await signal("DELETE");
+      expect(await callOf("after")).toBeUndefined();
+    } finally {
+      owner.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
 
   test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(
     "ordinary Live capture through a loopback call and durable receipts (%s)",

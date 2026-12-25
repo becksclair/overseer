@@ -4539,6 +4539,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             } else {
               const effort = taskEffort(claimed, operator);
               const usageCall = taskUsageCall(claimed);
+              const callId = liveCallId(claimed.sessionId);
               const binding = withToolDiagnostics(
                 tools && driverOf(operator.target) === "brain" ? labelling(claimed, tools) : tools,
                 claimed,
@@ -4561,6 +4562,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? await operator.dispatch(cued, {
                       ...(readResults && { background: readResults }),
                       ...(usageCall && { usageCall }),
+                      ...(callId && { callId }),
                       ...(currentTrustTier === "owner" &&
                         foregroundTools &&
                         !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
@@ -4963,6 +4965,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ? { ...action, deviceContext: undefined, background: undefined }
               : action;
           const usageCall = taskUsageCall(task);
+          const callId = liveCallId(task.sessionId);
           result =
             voiceSteerTools || usageCall || effort || followupTrustTier === "external_phone"
               ? await operator.dispatch(safeAction, {
@@ -4972,6 +4975,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       standingInstructions: () => ownerRules(task.sessionId),
                     }),
                   ...(usageCall && { usageCall }),
+                  ...(callId && { callId }),
                   ...(effort ? { effort } : {}),
                   ...(followupTrustTier === "external_phone"
                     ? { trustTier: "external_phone" as const }
