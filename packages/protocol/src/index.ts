@@ -18,8 +18,6 @@ import {
   draftRespondPayloadSchema,
 } from "./draft-card.ts";
 import { reminderCreateControlMessageSchema } from "./reminder-create.ts";
-import { reminderMoveControlMessageSchema } from "./reminder-move.ts";
-import { reminderPauseControlMessageSchema } from "./reminder-pause.ts";
 export {
   apparitionMarker,
   apparitionLayoutSchema,
@@ -3195,16 +3193,8 @@ const waitingCardSchema = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("draft"), card: draftCardControlMessageSchema.shape.draft.unwrap() }),
   z.object({
-    kind: z.literal("reminder.pause"),
-    card: reminderPauseControlMessageSchema.shape.pause.unwrap(),
-  }),
-  z.object({
     kind: z.literal("reminder.create"),
     card: reminderCreateControlMessageSchema.shape.create.unwrap(),
-  }),
-  z.object({
-    kind: z.literal("reminder.move"),
-    card: reminderMoveControlMessageSchema.shape.move.unwrap(),
   }),
   z.object({ kind: z.literal("approval"), card: eventPayloadSchemas.TaskApprovalRequired }),
   z.object({ kind: z.literal("question"), card: eventPayloadSchemas.TaskQuestion }),

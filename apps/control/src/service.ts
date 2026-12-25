@@ -2155,9 +2155,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       { kind: "action" as const, card: pluginApprovals.currentCard(owner) },
       { kind: "action" as const, card: daemonTools.currentCard(owner, scope) },
       { kind: "draft" as const, card: drafts.currentCard(owner, scope) },
-      { kind: "reminder.pause" as const, card: reminderPauses.currentCard(owner, scope) },
       { kind: "reminder.create" as const, card: reminderCreates.currentCard(owner, scope) },
-      { kind: "reminder.move" as const, card: reminderMoves.currentCard(owner, scope) },
     ].flatMap(({ kind, card }) => {
       if (card?.state !== "pending") return [];
       const cardId = "draftId" in card ? card.draftId : card.approvalId;
@@ -2210,12 +2208,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
     },
-    phone: () =>
-      options.phoneInboxPush &&
-      ledger
-        .androidDevices()
-        .find(({ deviceId }) => receivesErrands(deviceId) && handoffs.tokenForDevice(deviceId))
-        ?.deviceId,
+    phones: () =>
+      options.phoneInboxPush
+        ? ledger
+            .androidDevices()
+            .map(({ deviceId }) => deviceId)
+            .filter((deviceId) => receivesErrands(deviceId) && handoffs.tokenForDevice(deviceId))
+        : [],
     callsUp: () => options.callsUp?.() ?? [],
     onChange: () => inboxDelivery.wake(),
     onError: options.onError,
