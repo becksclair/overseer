@@ -2430,11 +2430,12 @@ function connectedVoiceLabel() {
 
 /** The connection is ready, whoever made it. */
 function onConnected(session: OwningClientSession) {
+  // An answer names its own part, so any connection will do.
+  ownerCards.connected(session.sessionId);
+  attention.connected();
   if (visiting) return;
   void outbox.flush();
   seenReporter.check();
-  ownerCards.connected(session.sessionId);
-  attention.connected();
   void chat.connected(session.sessionId).then(() => {
     if (!thread.ready || thread.identity !== session) return;
     isCaughtUp = true;

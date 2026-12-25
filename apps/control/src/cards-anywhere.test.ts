@@ -104,10 +104,14 @@ async function devices() {
   };
 }
 
-/** Asks for something that a plugin only does with approval, and waits for its card. */
-async function ask(work: Work, on: Device) {
+/**
+ * Asks for something that a plugin only does with approval, and waits for its card. A helper that
+ * is not waited for asks after the turn that started it.
+ */
+async function ask(work: Work, on: Device, isWaitedFor = true) {
   const id = await on.upload("menu.txt", "Menu");
-  work.follow([send("Ana", `overseer-file:${id}`)]);
+  const [name, args] = send("Ana", `overseer-file:${id}`);
+  work.follow([[name, { ...args, ...(!isWaitedFor && { wait: false }) }]]);
   const input = task(on.sessionId, on.socket.epoch, "send", "Order the menu for Ana");
   input.payload.attachmentIds.push(id);
   on.socket.send({ ...input, source: on.sessionId === "mac" ? "desktop" : "android" });
@@ -195,6 +199,33 @@ describe("a card is answered on whichever device the owner has", () => {
     await desk.left();
     finish();
     pocket.elsewhere(pocket.approval(await pocket.sees()));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+  });
+
+  test("a helper asks after its turn, the Mac goes, and the phone approves", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk, false);
+    await isDone(work);
+    await desk.left();
+    const answer = pocket.approval(await pocket.sees(approvalId));
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ outcome: { status: "succeeded" } });
+    await until(() => work.received.length > 0, "the approved action");
+    await pocket.noneOpen();
+    expect(work.received).toEqual([FILE]);
+  });
+
+  test("the phone answers while it is connected to an earlier part of its own", async () => {
+    const { work, mac } = await devices();
+    const desk = await mac();
+    const visiting = await device(work, "earlier", "phone", { ...ALL_CARDS, visit: true });
+    const { approvalId } = await ask(work, desk);
+    const answer = visiting.approval(await visiting.sees(approvalId));
+    visiting.elsewhere(answer);
+    expect(await visiting.reply(answer)).toMatchObject({ type: "command" });
     await isDone(work);
     expect(work.received).toEqual([FILE]);
   });
@@ -624,6 +655,28 @@ describe("who sees and answers nothing", () => {
     } as ConversationCard);
     pocket.elsewhere(answer);
     expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    expect(work.received).toEqual([]);
+  });
+
+  test("a persona that others talk to", async () => {
+    const { work, mac, tablet } = await devices();
+    const desk = await mac();
+    const settings = work.ledger.defaultSettings().settings;
+    const guest = { ...settings, persona_id: "kate-public" };
+    work.ledger.startSessionConnection("table", "openai", "android", guest, "tablet");
+    const table = await tablet();
+    const { approvalId } = await ask(work, desk);
+    await quiet();
+    expect(table.shown()).toEqual({ open: [], withheld: [], decided: [] });
+    const { connectionEpoch } = work.ledger.currentSessionConnection("mac")!;
+    const answer = table.approval({
+      sessionId: "mac",
+      cardId: approvalId,
+      taskId: "task-send",
+      connectionEpoch,
+    } as ConversationCard);
+    table.elsewhere(answer);
+    expect(await table.reply(answer)).toMatchObject({ type: "error" });
     expect(work.received).toEqual([]);
   });
 
