@@ -221,7 +221,7 @@ describe("GPT-Live owner context integration", () => {
       });
       expect(res2.status).toBe(200);
       expect(createdCalls[1]!.instructions).toContain(
-        "Recent calls & open loops (across sessions)",
+        "Recent calls & open loops (across sessions). The calendar is newer than these",
       );
       expect(createdCalls[1]!.instructions).toContain("delete the legacy retry shim");
       expect(createdCalls[1]!.instructions).toContain(rule);
