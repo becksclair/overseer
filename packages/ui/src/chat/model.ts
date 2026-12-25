@@ -30,7 +30,7 @@ export interface ChatTimelineRow {
   voiceLeg?: string;
   /** Can hold the words of someone else, so they are shown as they are and never as Markdown. */
   verbatim?: true;
-  /** Who said this on a call with someone else. */
+  /** Who said this if it was not the owner or the assistant, or what it is. */
   speaker?: string;
 }
 

@@ -14,6 +14,7 @@ import {
   DEFAULT_OWNER_PHONE_NUMBER,
   PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
   callOutcomeTurnId,
+  callQuestionTurnId,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   phoneErrandPolicySchema,
@@ -4692,7 +4693,7 @@ export class OutboundErrandOrchestrator {
         chatResult = await this.#options.deliverOwnerChat({
           ...(originatingSessionId ? { sessionId: originatingSessionId } : {}),
           text: chatMessage,
-          turnId: `escalation:${cleanEscalation.escalationId}`,
+          turnId: callQuestionTurnId(cleanEscalation.escalationId),
           urgency: cleanEscalation.urgency,
           ...(meta.origin === "mid_call_external" ? { offFullLine: true as const } : {}),
         });

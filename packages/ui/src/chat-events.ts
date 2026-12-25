@@ -1,4 +1,6 @@
 import {
+  callQuestionTurnId,
+  ownerMessageEventId,
   voiceTurnLeg,
   voiceWorkStatusLabel,
   type VoiceWorkStatus,
@@ -57,6 +59,22 @@ export function createHeldTasks() {
   };
 }
 
+const CALL_QUESTION_ID = ownerMessageEventId(callQuestionTurnId(""));
+
+/** What the daemon wrote about a call. The assistant did not say it. */
+function callReport(eventId: string, text: string) {
+  const end = text.indexOf("\n");
+  if (end < 0 || !eventId.startsWith(CALL_QUESTION_ID))
+    return { speaker: "Call report", text, verbatim: true as const };
+  // Of the heading for the models, only who the call is with is left: "… (Name):".
+  const name = text.indexOf(" (");
+  return {
+    speaker: `Question about a call${name >= 0 ? text.slice(name, end - 1) : ""}`,
+    text: text.slice(end + 1),
+    verbatim: true as const,
+  };
+}
+
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
   let activeTaskId: string | undefined;
@@ -110,7 +128,7 @@ export function createChatProjection() {
             taskId,
             role: "assistant",
             text,
-            ...(displayed && { verbatim: true }),
+            ...(displayed && callReport(event.eventId, text)),
           },
         ];
       }

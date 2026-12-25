@@ -1,12 +1,7 @@
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
-import {
-  DEFAULT_VOICE_PROVIDER,
-  sessionModelSchema,
-  withoutApparition,
-  apparitionFallback,
-} from "@overseer/protocol";
+import { DEFAULT_VOICE_PROVIDER, sessionModelSchema } from "@overseer/protocol";
 import {
   libraryRowText,
   readOnlyReason,
@@ -142,7 +137,7 @@ import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
 import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
-import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
+import { bubbleCaption, createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
   createOpenAiEventChannel,
   liveInterruptInstruction,
@@ -3375,12 +3370,8 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         event.taskId !== undefined &&
         event.taskId === pendingSubmissionTaskId,
     });
-    if (row.text && row.role !== "activity")
-      void bubbleClient
-        .setText(
-          row.role === "assistant" ? withoutApparition(row.text) || apparitionFallback : row.text,
-        )
-        .catch(reportBubblePresentationError);
+    const caption = bubbleCaption(row);
+    if (caption) void bubbleClient.setText(caption).catch(reportBubblePresentationError);
   }
   seenReporter.received(event.sessionId, event.sequence);
   const started = heldTasks.apply(event);

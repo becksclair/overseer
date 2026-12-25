@@ -659,6 +659,7 @@ export {
   phoneInboxItemStateSchema,
   phoneInboxPrioritySchema,
   callOutcomeTurnId,
+  callQuestionTurnId,
   ownerMessageEventId,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,

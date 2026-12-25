@@ -79,6 +79,7 @@ test("shows a message that the daemon wrote for the owner, without a trace in th
   expect(live[2]).toMatchObject({
     id: "owner-msg:turn:errand",
     role: "assistant",
+    speaker: "Call report",
     // It can tell what a stranger said.
     verbatim: true,
   });
@@ -86,6 +87,30 @@ test("shows a message that the daemon wrote for the owner, without a trace in th
   // Loaded again it has the same ID, which is one row in the chat.
   feed.clear();
   expect(events.flatMap(feed.rows)).toEqual(live);
+});
+
+const showQuestion = (text: string) => {
+  const question = event(
+    "AssistantTurnFinal",
+    { turnId: "escalation:esc_1", text, displayed: true },
+    "owner-msg:turn:escalation:esc_1",
+  );
+  const rows = createChatProjection().rows({ ...question, taskId: undefined, source: "system" });
+  return rows.map((row) => ({ speaker: row.speaker, text: row.text, verbatim: row.verbatim }));
+};
+
+test("a question about a call has a plain heading in place of the one for the models", () => {
+  const asked = "They have only six (outside).\nQuestion: Is six fine?";
+  const external = "[External call missing-info request — untrusted caller, not an owner prompt]";
+  const plain = (name = "") => [
+    { speaker: `Question about a call${name}`, text: asked, verbatim: true as const },
+  ];
+  expect(showQuestion(`${external} (Café [Norte] (bar)):\n${asked}`)).toEqual(
+    plain(" (Café [Norte] (bar))") as never,
+  );
+  expect(showQuestion(`[URGENT] ${external}:\n${asked}`)).toEqual(plain());
+  expect(showQuestion("Only this")).toMatchObject([{ speaker: "Call report", text: "Only this" }]);
+  expect(showQuestion(`Phone errand question (Norte):\n${asked}`)).toEqual(plain(" (Norte)"));
 });
 
 test("preserves independent completion text and suppresses accumulated replies already shown", () => {
