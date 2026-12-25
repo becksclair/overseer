@@ -245,7 +245,15 @@ describe("handing files to a plugin worker", () => {
     expect(() => withHandedFiles(" Overseer-file:2", files)).toThrow("is not a file you hold");
     // PHP writes a slash in JSON with a backslash.
     const echoed = String.raw`{"a":"////AQ==","b":"\/\/\/\/AQ=="}`;
-    expect(withoutHandedBytes(echoed, files)).toBe('{"a":"overseer-file:1","b":"overseer-file:1"}');
+    const mark = "overseer-file:1[all 4 bytes]";
+    expect(withoutHandedBytes(echoed, files)).toBe(`{"a":"${mark}","b":"${mark}"}`);
+    // A plugin that stored the text of a reference holds no file, and the worker can tell.
+    expect(withoutHandedBytes("overseer-file:1", files)).toBe("overseer-file:1");
+    expect(handedFilesRule(files)).toContain(mark);
+    // What a result showed works as an argument too.
+    expect(withHandedFiles(`data:image/png;base64,${mark}`, files).sent).toBe(
+      "data:image/png;base64,////AQ==",
+    );
   });
 
   test("holds no more for one worker than one file may be", async () => {
