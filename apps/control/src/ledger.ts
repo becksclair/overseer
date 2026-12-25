@@ -923,11 +923,7 @@ function lateOutcomeInformation(outcome: string | undefined, forVoice: string | 
   const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
   if (!forVoice || utf8Bytes(whole) <= max) return whole;
   const rest = "…\n\nThe rest is in the conversation.";
-  const kept = new TextEncoder()
-    .encode(wholeReply(forVoice, outcome))
-    .subarray(0, max - utf8Bytes(rest));
-  // Decoded as a stream, a character cut in half is left out.
-  return new TextDecoder().decode(kept, { stream: true }) + rest;
+  return truncateUtf8(wholeReply(forVoice, outcome), max - utf8Bytes(rest)) + rest;
 }
 
 function truncateUtf8(value: string, maximum: number): string {
