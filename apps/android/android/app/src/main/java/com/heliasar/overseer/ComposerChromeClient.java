@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVis
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebChromeClient;
+import java.util.Arrays;
 
 final class ComposerChromeClient extends BridgeWebChromeClient {
     private final ActivityResultLauncher<PickVisualMediaRequest> photos;
@@ -28,7 +29,7 @@ final class ComposerChromeClient extends BridgeWebChromeClient {
     public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
         String[] types = params.getAcceptTypes();
         if (params.isCaptureEnabled() || params.getMode() != FileChooserParams.MODE_OPEN_MULTIPLE ||
-                types.length != 1 || !"image/*".equals(types[0])) {
+                !Arrays.equals(types, new String[] {"image/*", "video/*"})) {
             return super.onShowFileChooser(view, callback, params);
         }
 
@@ -38,7 +39,7 @@ final class ComposerChromeClient extends BridgeWebChromeClient {
         }
         pendingPhotos = callback;
         try {
-            photos.launch(new PickVisualMediaRequest.Builder().setMediaType(PickVisualMedia.ImageOnly.INSTANCE).build());
+            photos.launch(new PickVisualMediaRequest.Builder().setMediaType(PickVisualMedia.ImageAndVideo.INSTANCE).build());
         } catch (ActivityNotFoundException e) {
             pendingPhotos = null;
             return super.onShowFileChooser(view, callback, params);

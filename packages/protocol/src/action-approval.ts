@@ -90,7 +90,7 @@ const messageAttachments = z.array(
     name: quotedText,
     size: z.number().nonnegative().optional(),
     /** The daemon holds this file for the card, which asks for it with `approval.file.request`. */
-    preview: z.enum(["image", "audio"]).optional(),
+    preview: z.enum(["image", "audio", "video"]).optional(),
   }),
 );
 
@@ -150,7 +150,8 @@ export const pluginMcpApprovalSchema = z.strictObject({
     destructive: z.boolean(),
     /**
      * Only sent to a client that says it can show it: an email needs `messageApprovalCards` and a
-     * chat message `chatApprovalCards`. Attachments name a `preview` only with `approvalFilePreviews`.
+     * chat message `chatApprovalCards`. Attachments name a `preview` only with `approvalFilePreviews`,
+     * and "video" only from its version 2.
      */
     message: outgoingMessageSchema.optional(),
   }),

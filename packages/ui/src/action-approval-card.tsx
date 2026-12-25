@@ -154,6 +154,70 @@ function VoicePreview({ name, load }: { name: string; load: () => ReturnType<Loa
   );
 }
 
+function VideoPreview({ name, load }: { name: string; load: () => ReturnType<LoadFile> }) {
+  const [state, setState] = useState<"idle" | "loading" | "unloaded" | "unplayable">("idle");
+  const [source, setSource] = useState<string>();
+  const gone = useRef(false);
+
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+    };
+  }, []);
+  useEffect(() => () => void (source && URL.revokeObjectURL(source)), [source]);
+
+  // A video is large, so it only travels to this device when it is asked for.
+  async function open() {
+    setState("loading");
+    try {
+      const bytes = await load();
+      if (gone.current) return;
+      // iPadOS plays a blob only when it has a type. Players read the real format from the file.
+      setSource(URL.createObjectURL(new Blob([bytes], { type: "video/mp4" })));
+    } catch {
+      if (!gone.current) setState("unloaded");
+    }
+  }
+
+  if (state === "unplayable")
+    return (
+      <span className="action-approval-card__preview-problem" role="alert">
+        This device can’t play the video.
+      </span>
+    );
+  if (source)
+    return (
+      <video
+        className="action-approval-card__video"
+        aria-label={`Preview of ${name}`}
+        src={source}
+        controls
+        autoPlay
+        playsInline
+        onError={() => setState("unplayable")}
+      />
+    );
+  return (
+    <span
+      className="action-approval-card__preview-problem"
+      role={state === "unloaded" ? "alert" : undefined}
+    >
+      {state === "unloaded" && "Couldn’t load the video. "}
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-label={`Play ${name}`}
+        disabled={state === "loading"}
+        onClick={() => void open()}
+      >
+        {state === "loading" ? "Loading…" : state === "unloaded" ? "Try again" : "Play video"}
+      </Button>
+    </span>
+  );
+}
+
 function Attachments({
   files,
   loadFile,
@@ -176,6 +240,9 @@ function Attachments({
           )}
           {loadFile && preview === "audio" && (
             <VoicePreview name={name} load={() => loadFile(index)} />
+          )}
+          {loadFile && preview === "video" && (
+            <VideoPreview name={name} load={() => loadFile(index)} />
           )}
         </dd>
       ))}

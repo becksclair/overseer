@@ -1,3 +1,10 @@
+/** Why a file was not attached. The native side passes on only the daemon's status. */
+export function uploadProblem(filename: string, error: unknown) {
+  return (error as { code?: unknown }).code === "HTTP_400"
+    ? `${filename} was not sent. Overseer does not support this type of file. Remove it to send the rest.`
+    : `${filename} was not sent. Check the connection and try again.`;
+}
+
 export function mountComposerAttachments(
   form: HTMLFormElement,
   app: HTMLElement,
@@ -13,12 +20,16 @@ export function mountComposerAttachments(
   let cameraGeneration = 0;
   let pendingPicker: HTMLInputElement | undefined;
 
-  // Share the measured draft height with the voice stage, collapsed drawer and popovers.
-  new ResizeObserver(([entry]) => {
-    const height = entry!.borderBoxSize[0]!.blockSize;
+  // Both popovers open above what is being written, not above a card that waits for an answer.
+  const cards = form.querySelectorAll(":scope > :is(#action-approval-root, #draft-card-root)");
+  new ResizeObserver(() => {
     // Resizing the drawer also resizes observed ancestors of the composer.
     // Apply after delivery, especially when leaving the tablet layout.
-    requestAnimationFrame(() => app.style.setProperty("--drawer-composer-height", height + "px"));
+    requestAnimationFrame(() => {
+      const { top, bottom } = form.getBoundingClientRect();
+      const start = Math.max(top, ...Array.from(cards, (c) => c.getBoundingClientRect().bottom));
+      app.style.setProperty("--drawer-composer-height", `${bottom - start}px`);
+    });
   }).observe(form, { box: "border-box" });
 
   function close() {

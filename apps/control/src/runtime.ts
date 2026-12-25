@@ -942,7 +942,7 @@ function taskId(command: CommandEnvelope): string {
   return command.taskId ?? command.commandId;
 }
 
-/** `queued` when she chose to hold it until T3 Code answers. */
+/** `queued` when it is held until T3 Code answers or its turn comes. */
 function taskAccepted(
   command: Extract<CommandEnvelope, { type: "TaskSteer" }>,
   queued = false,
@@ -3442,6 +3442,36 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return operator;
   };
 
+  /**
+   * A request the owner types to the Brain while the operator is busy waits its turn, behind what
+   * they already have waiting in the same conversation.
+   */
+  const holdTask = (command: CommandEnvelope): EventDraft[] | undefined => {
+    if (command.type !== "TaskSteer" || sessionTrustTier(command.sessionId) !== "owner") return;
+    if (ledger.operatorGeneration(command.sessionId)?.driver !== "brain") return;
+    if (slot.free && !queuedTask(command.sessionId)?.needsOwner) return;
+    return [
+      taskAccepted(command, true),
+      {
+        eventId: `queued:${command.commandId}`,
+        source: "operator",
+        ingestionPolicy: command.ingestionPolicy,
+        taskId: taskId(command),
+        type: "TaskProgress",
+        payload: { message: "Waiting for its turn" },
+      },
+    ];
+  };
+
+  /** What a held request's turn starts with, or undefined while its owner is not connected. */
+  const heldRequest = (task: TaskDispatch) => {
+    if (!task.needsOwner) return {};
+    const context = service.currentDaemonToolContext(task.sessionId);
+    if (!context) return;
+    const scope = { ...context, taskId: task.taskId, dispatchId: task.commandId };
+    return { foregroundTools: { scope, trigger: "user" as const } };
+  };
+
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
 
@@ -4015,8 +4045,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           commandId: claimed.commandId,
           reason: desktopLookups[lookup].error,
         };
-      // Only her own typed words choose: not a held, recovered, voice or read-only send, and not
-      // one carrying attachments, a transcript tail or text other than what she submitted.
+      // Only her own typed words choose: not a recovered, voice or read-only send, and not one
+      // carrying attachments, a transcript tail or text other than what she submitted.
       if (
         operator &&
         !result &&
@@ -4163,7 +4193,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               spokenDesktop.run.fileScope?.correcting
                 ? "desktop_list_folder"
                 : lookup && desktopLookups[lookup].name;
-            if (currentTrustTier === "external_phone" && driverOf(operator.target) !== "brain") {
+            if (claimed.needsOwner && driverOf(operator.target) === "brain" && !tools) {
+              // Its owner left as its turn came, so it goes back to waiting for them.
+              unavailable = true;
+              result = { ...NOT_SENT, commandId: claimed.commandId };
+            } else if (
+              currentTrustTier === "external_phone" &&
+              driverOf(operator.target) !== "brain"
+            ) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
@@ -7263,7 +7300,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       decide,
+      holdTask,
       onSession: (session) => {
+        // A request may be waiting for this owner.
+        drainSoon();
         if (session.sessionChannel === "phone_call") {
           phoneCallSessions.add(session.sessionId);
           const bridge = options.phoneLineControl ?? service?.phoneLineControl;
@@ -7378,6 +7418,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // TaskSteer contains private owner instructions, not a decision-card response.
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
+          if (pending.state === "queued") return drainSoon();
           await dispatchPending(pending, {
             foregroundTools: foregroundToolScope && {
               scope: foregroundToolScope,
@@ -8481,7 +8522,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
 
   function currentQueueHead(): QueueHead | undefined {
-    const task = ledger.queuedTaskDispatches()[0];
+    // One that waits for its owner to come back lets the others pass.
+    const task = ledger.queuedTaskDispatches().find(heldRequest);
     const generation = task && ledger.operatorGeneration(task.sessionId);
     if (
       queueHead &&
@@ -8527,7 +8569,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!operatorUnreachable(failure.error)) options.onError?.(failure.error);
       return retryQueue();
     }
-    if (slot.free) await dispatchPending(head.task);
+    const start = heldRequest(head.task);
+    if (slot.free && start) await dispatchPending(head.task, start);
   }
 
   /** Double the delay until this request leaves the queue, up to 30 seconds. */

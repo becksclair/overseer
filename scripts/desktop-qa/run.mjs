@@ -17,6 +17,7 @@ if (!marker) throw new Error("Run mise run desktop:qa from the worktree to use i
 const build = resolve("dist/desktop-qa");
 const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
+const media = process.argv.includes("--media");
 const whatsapp = process.argv.includes("--whatsapp");
 const phoneInbox = process.argv.includes("--phone-inbox");
 const look = process.argv.includes("--look");
@@ -45,6 +46,7 @@ const fixture = spawn(
     ...(attachments ? ["--attachments"] : []),
     ...(shell ? ["--shell"] : []),
     ...(phoneInbox ? ["--phone-inbox"] : []),
+    ...(media ? ["--media"] : []),
     ...(whatsapp ? ["--whatsapp"] : []),
     ...(workers ? ["--workers"] : []),
   ],
@@ -575,6 +577,63 @@ async function proveCompleteAttachmentSend(page) {
     "test-results/attachments.json",
     JSON.stringify({ marker, blocked: states, cursorWhileBlocked: before, sent }),
   );
+}
+
+// Audio and video on an approval card, then messages that wait while she works.
+async function proveMedia(page, lines) {
+  const shot = async (name) => {
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      await delay(400);
+      await page.screenshot({ path: `test-results/${name}-${theme}.png` });
+    }
+  };
+  const input = page.locator("#task-input");
+  const send = page.locator("#send-task");
+  const say = async (text) => {
+    await input.fill(text);
+    await input.press("Enter");
+    await page.waitForFunction(() => document.querySelector("#task-input").value === "");
+  };
+
+  const answered = once(lines, "line");
+  await say("Send these to Mara.");
+  const card = page.locator(".action-approval-card");
+  await card.waitFor();
+  await shot("media-card");
+  await card.getByRole("button", { name: "Play Audio file (MP3)" }).click();
+  await card.getByRole("button", { name: /^Stop/ }).waitFor();
+  await card.getByRole("button", { name: "Play Video (MP4)" }).click();
+  await page.waitForFunction(() => {
+    const video = document.querySelector(".action-approval-card video");
+    return video?.videoWidth === 320 && video.currentTime > 0.2;
+  });
+  assert(await card.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+  await shot("media-playing");
+  await press(card, "Send");
+  assert.equal(JSON.parse((await answered)[0]).allowed, true);
+  await card.waitFor({ state: "detached" });
+
+  assert(await send.isHidden(), "An empty message has nothing to send while she works");
+  await writeFile(join(home, "menu.txt"), "synthetic\n");
+  await pick([join(home, "menu.txt")]);
+  await page.locator("#add-attachment").click();
+  await page.waitForFunction(() => document.querySelector('.attachment-chip[data-state="ready"]'));
+  await input.fill("Send this to Ana");
+  assert(await send.isEnabled());
+  await say(
+    "Send this to Ana, with a note that is far too long to fit on a single line of the list",
+  );
+  await say("What day is it?");
+  const waiting = page.locator("#waiting-messages li");
+  await waiting.nth(1).waitFor();
+  assert.equal(await page.locator(".attachment-chip").count(), 0);
+  await input.fill("Another");
+  await shot("waiting");
+  await waiting.first().getByRole("button").click();
+  await page.waitForFunction(() => document.querySelectorAll("#waiting-messages li").length === 1);
+  assert.match(await waiting.innerText(), /What day is it\?/);
+  assert(await page.locator("#cancel-task").isEnabled(), "Stop still ends the running work");
 }
 
 async function proveBrainComposer(page) {
@@ -1156,6 +1215,11 @@ try {
     await mkdir("test-results", { recursive: true });
     await selectQaSession(page);
     await proveApprovals(page, lines);
+    await closeApp();
+  } else if (media) {
+    await mkdir("test-results", { recursive: true });
+    await selectQaSession(page);
+    await proveMedia(page, lines);
     await closeApp();
   } else if (whatsapp) {
     await mkdir("test-results", { recursive: true });

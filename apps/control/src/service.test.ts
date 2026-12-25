@@ -3940,6 +3940,7 @@ test("Apparition binds reads and approval-gated clicks to the connected desktop 
 test("an attached file reaches the app that shows its card, in parts, and no other", async () => {
   const picture = crypto.getRandomValues(new Uint8Array(200_000));
   const file = { name: "PNG image", size: picture.length };
+  const clip = { name: "Video (MP4)", size: 9 };
   const service = createControlService({
     prepareSession: async () => ({ commit() {}, rollback() {} }),
     authenticate: () => ({ kind: "admin" }),
@@ -3957,7 +3958,10 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
             service: "WhatsApp",
             recipient: { kind: "person", name: "Mara" },
             text: "",
-            attachments: [{ ...file, preview: "image" }],
+            attachments: [
+              { ...file, preview: "image" },
+              { ...clip, preview: "video" },
+            ],
             hiddenCharacters: false,
           },
           files: new Map([[0, picture]]),
@@ -4020,13 +4024,21 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
     };
     return { inbox, show, ask };
   };
-  const current = await open("current", "session-1", { approvalFilePreviews: 1 });
+  const current = await open("current", "session-1", { approvalFilePreviews: 2 });
   const older = await open("older", "session-2");
+  const noVideo = await open("no-video", "session-3", { approvalFilePreviews: 1 });
   try {
     const card = await current.show();
-    expect(card.args.message.attachments).toEqual([{ ...file, preview: "image" }]);
-    // An older app refuses a card with a field that it does not know.
-    expect((await older.show()).args.message.attachments).toEqual([file]);
+    expect(card.args.message.attachments).toEqual([
+      { ...file, preview: "image" },
+      { ...clip, preview: "video" },
+    ]);
+    // An older app refuses a card with a field or a value that it does not know.
+    expect((await older.show()).args.message.attachments).toEqual([file, clip]);
+    expect((await noVideo.show()).args.message.attachments).toEqual([
+      { ...file, preview: "image" },
+      clip,
+    ]);
 
     const received = await readParts((offset) => current.ask(card.approvalId, offset));
     expect(received.equals(picture)).toBeTrue();
@@ -4036,6 +4048,7 @@ test("an attached file reaches the app that shows its card, in parts, and no oth
   } finally {
     current.inbox.socket.close();
     older.inbox.socket.close();
+    noVideo.inbox.socket.close();
     await service.close();
   }
 });

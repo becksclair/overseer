@@ -389,7 +389,8 @@ type SocketData = {
   pluginApprovalCards?: boolean;
   messageApprovalCards?: boolean;
   chatApprovalCards?: boolean;
-  approvalFilePreviews?: boolean;
+  /** 1 shows pictures and plays audio, 2 also plays video. */
+  approvalFilePreviews?: number;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -702,6 +703,8 @@ export type ControlServiceOptions = {
   phoneInboxPush?: PhoneInboxPush;
   phoneInboxTakeDownDelayMs?: number;
   decide?: CommandHandler;
+  /** The events that hold a request the owner typed for its turn, or undefined to run it now. */
+  holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
   /** Shows the owner files in this conversation, on the device they use for it. */
@@ -1215,11 +1218,13 @@ function showsMessage(
   return ("kind" in message ? chatApprovalCards : messageApprovalCards) === true;
 }
 
-/** The card for an app that cannot show attached files, which would refuse one that offers them. */
-function withoutPreviews(card: PluginMcpApproval): PluginMcpApproval {
+/** Leaves out the previews an app does not know, because it would refuse the whole card. */
+function withKnownPreviews(card: PluginMcpApproval, version = 0): PluginMcpApproval {
   const { message } = card.args;
-  if (!message) return card;
-  const attachments = message.attachments.map(({ preview: _preview, ...file }) => file);
+  if (!message || version >= 2) return card;
+  const attachments = message.attachments.map(({ preview, ...file }) =>
+    preview && preview !== "video" && version === 1 ? { ...file, preview } : file,
+  );
   return { ...card, args: { ...card.args, message: { ...message, attachments } } };
 }
 
@@ -1929,7 +1934,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (actionApprovalCards) {
         const card =
           socket.data.pluginApprovalCards && owner ? pluginApprovals.currentCard(owner) : undefined;
-        const plugin = card && !socket.data.approvalFilePreviews ? withoutPreviews(card) : card;
+        const plugin = card && withKnownPreviews(card, socket.data.approvalFilePreviews);
         const message: ActionApprovalControlMessage = {
           type: "action.approval",
           sessionId,
@@ -5239,7 +5244,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             data.messageApprovalCards =
               data.pluginApprovalCards && value.messageApprovalCards === 1;
             data.chatApprovalCards = data.pluginApprovalCards && value.chatApprovalCards === 1;
-            data.approvalFilePreviews = value.approvalFilePreviews === 1;
+            data.approvalFilePreviews = [1, 2].find(
+              (version) => version === value.approvalFilePreviews,
+            );
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -6349,6 +6356,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           let foregroundToolScope: DaemonToolScope | undefined;
+          let held: readonly EventDraft[] | undefined;
           if (command.type === "TaskSteer") {
             if (data.epoch !== command.connectionEpoch) {
               // An exact replay can receive its durable receipt across reconnects.
@@ -6380,10 +6388,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   throw new Error(
                     "Window observation requires the local Mac app with sky-cua and Fireworks.",
                   );
-              }
+              } else if (foregroundToolScope) held = options.holdTask?.(command);
             }
           }
-          const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId);
+          const result = ledger.commitCommand(
+            command,
+            held ? () => held : decide,
+            publish,
+            undefined,
+            data.clientId,
+            held && { queued: true, needsOwner: true },
+          );
           socket.send(
             JSON.stringify({
               type: "command",

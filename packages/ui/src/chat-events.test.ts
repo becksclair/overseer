@@ -150,6 +150,10 @@ test("requests held until T3 Code answers stay out of the way of new work, and e
 
   // Stop takes the running work first, then the newest held request, then the older one.
   expect(held.stopTarget("running")).toBe("running");
+  expect(held.list()).toEqual([
+    { taskId: "first", title: "Fix the build" },
+    { taskId: "second", title: "Count the files" },
+  ]);
   on("TaskCompleted", {}, "running");
   expect(held.stopTarget(undefined)).toBe("second");
   on("TaskCancelled", {}, "second");
@@ -176,6 +180,21 @@ test("an operator reply belongs to the held request that started, not the newest
   expect(on("TaskCompleted", { summary: "The build passes" }, "first").at(-1)?.text).toBe(
     "Completed",
   );
+});
+
+test("a message that waits shows what was sent, and that it started only once it has", () => {
+  const feed = createChatProjection();
+  const submission = { text: "Send this to Ana", attachments: [] };
+  const rows = [
+    event("TaskAccepted", { title: "Send this to Ana", queued: true, submission }),
+    event("TaskProgress", { message: "Waiting for its turn" }),
+    event("TaskProgress", { message: "Sent to Brain", started: true }, "started"),
+  ].flatMap(feed.rows);
+  expect(rows.map(({ role, text }) => [role, text])).toEqual([
+    ["user", "Send this to Ana"],
+    ["activity", "Waiting for its turn"],
+    ["activity", "Sent to Brain"],
+  ]);
 });
 
 test("live captions follow the active task, parallel tool lifetimes and replay boundaries", () => {

@@ -24,6 +24,7 @@ import {
   createHeldTasks,
   mountWorkStatus,
 } from "@overseer/ui/chat-events";
+import { createWaitingMessages } from "@overseer/ui/waiting-messages";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
@@ -560,8 +561,9 @@ let stagedReminderPause: ReminderPauseControlMessage | undefined;
 let stagedReminderCreate: ReminderCreateControlMessage | undefined;
 let stagedReminderMove: ReminderMoveControlMessage | undefined;
 let activeTaskId: string | undefined;
-/** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
+/** Requests that wait: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
+const renderWaitingMessages = createWaitingMessages(element("#waiting-messages"), cancelTask);
 let pendingSubmissionTaskId: string | undefined;
 type ComposerAttachment = ComposerFenceFile & {
   uploadId: string;
@@ -2525,17 +2527,19 @@ function updateComposerAvailability() {
     (item) => item.state === "ready",
   ).length;
   const deleting = Boolean(selectedCatalogItem()?.deletion);
-  const canCompose = !activeTaskId && !deleting;
+  // A message sent while she works waits its turn. A lookup does not.
+  const canCompose = !submittingTask() && !deleting;
   const btwQuestion = parseBtwCommand(taskInput.value);
   const canBtw = btwQuestion !== null && !deleting;
+  const hasText = taskInput.value.trim().length > 0;
+  renderWaitingMessages(heldTasks.list());
   const thinking =
     !!activeTaskId && !!identity && !pendingApproval && !pendingQuestion
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
       : undefined;
   presentCaption(activeTaskId, thinking, running);
-  sendTaskButton.hidden = !!activeTaskId && !canBtw;
+  sendTaskButton.hidden = !!activeTaskId && !canBtw && !(canCompose && hasText);
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
-  const hasText = taskInput.value.trim().length > 0;
   // `/btw` side questions stay available while a foreground turn is running.
   taskInput.disabled = deleting;
   commandButton.disabled = !commandScope();
@@ -2595,7 +2599,10 @@ function renderAttachments() {
   if (sendBlock && [...composerAttachments.values()].some((item) => item.state === "failed")) {
     const hint = document.createElement("p");
     hint.className = "attachment-hint";
-    hint.textContent = sendBlock;
+    const reasons = [...composerAttachments.values()].flatMap(({ state, filename, error }) =>
+      state === "failed" && error && error !== CONNECTION_CHANGED ? [`${filename}: ${error}.`] : [],
+    );
+    hint.textContent = [...reasons, sendBlock].join(" ");
     attachmentList.append(hint);
   }
   renderedAttachmentIds = new Set(composerAttachments.keys());
@@ -3252,11 +3259,17 @@ function queueCommand<T>(send: () => Promise<T>) {
   return operation;
 }
 
-async function delegate(submit: (taskId: string) => Promise<unknown>) {
+/** Whether a message is on its way that the daemon has not accepted yet. */
+function submittingTask() {
+  return pendingSubmissionTaskId !== undefined && activeTaskId !== undefined;
+}
+
+async function delegate(submit: (taskId: string) => Promise<unknown>, canWait = false) {
   await ensureComposerControl();
-  if (activeTaskId) throw new Error("The operator is already handling a task");
+  if (submittingTask() || (activeTaskId && !canWait))
+    throw new Error("The operator is already handling a task");
   const taskId = crypto.randomUUID();
-  activeTaskId = taskId;
+  activeTaskId ??= taskId;
   pendingSubmissionTaskId = taskId;
   updateComposerAvailability();
   chatTimeline.jumpToLatest();
@@ -3352,6 +3365,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
     }
     case "TaskAccepted":
       if (!event.payload.queued) activeTaskId = event.taskId;
+      else if (activeTaskId === event.taskId) activeTaskId = undefined;
       if (event.taskId && event.taskId === pendingSubmissionTaskId) {
         pendingSubmissionTaskId = undefined;
         taskInput.value = "";
@@ -4709,15 +4723,19 @@ loadMoreSessionsButton.addEventListener("click", () => {
 });
 
 interruptButton.addEventListener("click", interruptSpeech);
+async function cancelTask(taskId: string) {
+  try {
+    await ensureComposerControl();
+    if (activeTaskId === taskId || heldTasks.list().some((task) => task.taskId === taskId))
+      await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
+  } catch (error) {
+    showError(error);
+    throw error;
+  }
+}
 cancelButton.addEventListener("click", () => {
   const taskId = heldTasks.stopTarget(activeTaskId);
-  if (!taskId) return;
-  void ensureComposerControl()
-    .then(async () => {
-      if (heldTasks.stopTarget(activeTaskId) === taskId)
-        await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
-    })
-    .catch(showError);
+  if (taskId) cancelTask(taskId).catch(() => {});
 });
 
 const contactDialog = element<HTMLDialogElement>("#contact-dialog");
@@ -4878,7 +4896,11 @@ lookConfirm.addEventListener("click", () => {
 async function submitComposer(instruction: string, attachmentIds: string[]) {
   const lookup = lookupCommand(instruction, window.overseer.localCommands, !!attachmentIds.length);
   if (!lookup)
-    return delegate((taskId) => sendCommand("TaskSteer", { instruction, attachmentIds }, taskId));
+    return delegate(
+      (taskId) => sendCommand("TaskSteer", { instruction, attachmentIds }, taskId),
+      true,
+    );
+  if (activeTaskId) throw new Error(`Send ${lookup} again once she is done. It cannot wait.`);
 
   const owner = await ensureComposerControl();
   if (

@@ -700,7 +700,7 @@ describe("attachments on a Brain generation", () => {
     ledger.close();
   });
 
-  test("unsupported media leaves the entire selection unbound and removable", async () => {
+  test("one file that cannot go leaves the entire selection unbound and removable", async () => {
     const { ledger, epoch, store } = brainSetup();
     const notes = await uploadNotes(store, epoch);
     const audio = await store.upload({
@@ -713,13 +713,13 @@ describe("attachments on a Brain generation", () => {
     const before = receipts(ledger);
     expect(() =>
       ledger.commitCommand(
-        task(epoch, [notes.id, audio.id]),
+        task(epoch, [notes.id, audio.id, crypto.randomUUID()]),
         () => [accepted("command-1")],
         undefined,
         undefined,
         "desktop-client",
       ),
-    ).toThrow(/audio or video/);
+    ).toThrow(/missing/);
     expect(receipts(ledger)).toEqual(before);
     for (const file of [notes, audio])
       await store.remove(file.id, "session-1", "desktop-client", epoch);

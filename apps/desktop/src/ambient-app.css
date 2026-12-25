@@ -377,6 +377,7 @@ select {
   --composer-action-size: var(--composer-row-height);
   display: grid;
   grid-template:
+    "waiting waiting waiting" auto
     "files files files" auto
     "add input actions" auto / auto minmax(0, 1fr) auto;
   align-items: end;
@@ -391,6 +392,9 @@ select {
 }
 .task-form:focus-within {
   border-color: var(--t3-focus);
+}
+.task-form .waiting-messages {
+  grid-area: waiting;
 }
 .task-form .attachment-list {
   grid-area: files;

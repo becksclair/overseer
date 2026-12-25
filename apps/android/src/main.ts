@@ -100,13 +100,14 @@ import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountCallShell } from "./call-shell.ts";
 import { mountChatDrawer } from "./chat-drawer.ts";
-import { mountComposerAttachments } from "./composer-attachments.ts";
+import { mountComposerAttachments, uploadProblem } from "./composer-attachments.ts";
 import {
   createCaptionPresenter,
   createChatProjection,
   createHeldTasks,
   mountWorkStatus,
 } from "@overseer/ui/chat-events";
+import { createWaitingMessages } from "@overseer/ui/waiting-messages";
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
@@ -672,8 +673,18 @@ const acceptanceOpenAiOracle = {
 let liveSpeaking: LiveSpeakingState | undefined;
 let activeTaskId: string | undefined;
 let acceptedTaskId: string | undefined;
-/** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
+/** Requests that wait: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
+const renderWaitingMessages = createWaitingMessages($("#waiting-messages"), async (taskId) => {
+  try {
+    await sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId);
+  } catch (error) {
+    showError(error);
+    throw error;
+  }
+});
+/** The message on its way, until the daemon has it. */
+let submittingTaskId: string | undefined;
 let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
@@ -1109,9 +1120,11 @@ function updateComposer() {
     (!!thread.target && !thread.ready);
   const running = !!acceptedTaskId && acceptedTaskId === activeTaskId;
   const stop = stopTarget();
-  sendTaskButton.hidden = running && btwQuestion === null;
+  // A message sent while she works waits its turn.
+  sendTaskButton.hidden = running && !instruction;
   sendTaskButton.disabled =
-    taskInput.disabled || !instruction || (!!activeTaskId && btwQuestion === null);
+    taskInput.disabled || !instruction || (!!submittingTaskId && btwQuestion === null);
+  renderWaitingMessages(heldTasks.list());
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   const thinking =
@@ -1124,7 +1137,7 @@ function updateComposer() {
     thread.identity?.threadGeneration,
   );
   pickAttachments.disabled = taskInput.disabled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
-  if (!enrolled || activeTaskId || lifecycleBusy) composerAttachments.close();
+  if (!enrolled || submittingTaskId || lifecycleBusy) composerAttachments.close();
 }
 /** The task Stop cancels: the running one, otherwise the newest held request. */
 function stopTarget() {
@@ -1860,6 +1873,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       return;
     case "TaskAccepted":
       if (!event.payload.queued) acceptedTaskId = activeTaskId = event.taskId;
+      else if (activeTaskId === event.taskId) activeTaskId = undefined;
       updateComposer();
       break;
     case "TaskDisplay":
@@ -3695,7 +3709,7 @@ function renderSelectedFiles() {
       selectedFiles.delete(file);
       renderSelectedFiles();
     });
-    remove.disabled = !!activeTaskId;
+    remove.disabled = !!submittingTaskId;
     pickedFiles.append(remove);
   }
   pickedFiles.hidden = !selectedFiles.size;
@@ -3723,13 +3737,17 @@ async function uploadFile(file: File, session: OwningClientSession) {
     reader.addEventListener("error", () => reject(new Error("Could not read " + file.name)));
     reader.readAsDataURL(file);
   });
-  const { attachment } = await Native.uploadChatAttachment({
-    sessionId: session.sessionId,
-    connectionEpoch: session.connectionEpoch,
-    filename: file.name,
-    base64,
-  });
-  return attachment.id;
+  try {
+    const { attachment } = await Native.uploadChatAttachment({
+      sessionId: session.sessionId,
+      connectionEpoch: session.connectionEpoch,
+      filename: file.name,
+      base64,
+    });
+    return attachment.id;
+  } catch (error) {
+    throw new Error(uploadProblem(file.name, error), { cause: error });
+  }
 }
 
 taskForm.addEventListener("submit", (event) => {
@@ -3739,12 +3757,13 @@ taskForm.addEventListener("submit", (event) => {
 });
 async function submitInstruction(instruction: string, files: File[], clearComposerFor?: string) {
   if (!thread.target) await openThread();
-  if (!thread.ready || activeTaskId) return;
+  if (!thread.ready || submittingTaskId) return;
   const taskId = crypto.randomUUID();
   const session = thread.identity;
   if (!session) return;
-  activeTaskId = taskId;
-  updateComposer();
+  submittingTaskId = taskId;
+  activeTaskId ??= taskId;
+  renderSelectedFiles();
   try {
     const attachmentIds = [];
     for (const file of files) attachmentIds.push(await uploadFile(file, session));
@@ -3758,12 +3777,13 @@ async function submitInstruction(instruction: string, files: File[], clearCompos
       if (clearComposerFor !== undefined && taskInput.value.trim() === clearComposerFor)
         taskInput.value = "";
       for (const file of files) selectedFiles.delete(file);
-      renderSelectedFiles();
     }
-    updateComposer();
   } catch (error) {
     clearTask(taskId);
     throw error;
+  } finally {
+    submittingTaskId = undefined;
+    renderSelectedFiles();
   }
 }
 async function submitTypedTask() {
