@@ -572,7 +572,8 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   ]);
   await page.getByRole("button", { name: "Dismiss side question" }).click();
 
-  // A side question does not wait for a message whose file takes long.
+  // A side question does not wait for a message whose file takes long. A lookup says at once that
+  // it cannot, and opens nothing.
   await attach("timetable.pdf");
   await page.evaluate(() => {
     window.qaCall.slowUpload = new Promise((resolve) => (window.qaCall.endUpload = resolve));
@@ -580,6 +581,10 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   name(OWN);
   await write("Here is the timetable");
   await page.waitForFunction(() => window.qaCall.uploads.includes("timetable.pdf"));
+  await write("/contact");
+  await chat.getByText("Send /contact again once she is done. It cannot wait.").waitFor();
+  assert.equal(await page.locator("#contact-dialog").isVisible(), false);
+  assert.equal(await input.inputValue(), "/contact");
   await write("/btw Is there a bus?");
   await answer("Is there a bus?", OWN, "Every hour.");
   assert.equal(await isSent("Here is the timetable"), false);
@@ -616,9 +621,21 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   await attach("chart.pdf");
   name(NEW);
   const press = () => page.locator("#start-session").evaluate((button) => button.click());
+
+  // A side question that waits while the call begins goes nowhere, and then to the part of the call.
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  await write("/btw Is there snow?");
+  await aside.getByText("Thinking…").waitFor();
   await press();
+  await aside.getByText("A call is starting. Try again in a moment.").waitFor();
+  await page.evaluate(() => (window.qaCall.refusesReads = undefined));
   await page.waitForFunction(() => window.qaCall.provider);
   assert.equal(await last(), NEW);
+  assert.equal(await input.inputValue(), "/btw Is there snow?");
+  await input.press("Enter");
+  await answer("Is there snow?", NEW, "Not yet.");
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
+
   await page.locator('.attachment-chip[data-state="ready"]').getByText("chart.pdf").waitFor();
   const calls = (await connects(page)).length;
   name(OWN);
