@@ -5527,8 +5527,13 @@ describe("operator thread created on first use", () => {
     async (reconciled, sent, state, withAttachment) => {
       const { operator, runtime, inbox, session, close } = await sendingTask({ withAttachment });
       try {
-        if (withAttachment)
+        if (withAttachment) {
           expect(operator.actions[0]).toMatchObject({ attachments: [{ filename: "notes.txt" }] });
+          const { taskId } = runtime.ledger.taskDispatchForCommand("c1")!;
+          expect(recordedSources(runtime.ledger.database, "voice-1", taskId)).toContainEqual({
+            kind: "files",
+          });
+        }
         if (reconciled)
           operator.reconciliations.set(
             "c1",
