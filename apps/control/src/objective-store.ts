@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import {
   areNamed,
   isObjectiveOpen,
-  joinSources,
   objectiveCorrectSchema,
   objectiveCreateSchema,
   objectiveEndSchema,
@@ -44,10 +43,10 @@ import {
 } from "./main-conversation.ts";
 import {
   absorb,
+  addedTo,
   affectedBy,
   applyLimitOps,
   applyStepOps,
-  authorSources,
   InvalidObjectiveChange,
   isHeld,
   learned,
@@ -55,8 +54,8 @@ import {
   objectiveSources,
   objectiveTurns,
   RESULT_CORRECTED,
+  stamper,
   summarize,
-  told,
   withoutTurns,
   type ObjectiveAuthor,
 } from "./objective-changes.ts";
@@ -196,7 +195,7 @@ export class ObjectiveStore {
 
   /** The words that started it, as the conversation still has them. */
   origin({ origin }: Objective): ObjectiveOrigin | null {
-    return typeof origin === "string" ? null : (ownerWords(this.#database, origin) ?? null);
+    return (origin && ownerWords(this.#database, origin)) ?? null;
   }
 
   /** The owner's turn that asks for it becomes its origin. */
@@ -221,8 +220,8 @@ export class ObjectiveStore {
         state: "active",
         title,
         goal,
+        plan: stamper(author, now)(),
         limits: [],
-        sources: [],
         origin: author.turn,
         steps: [],
         evidence: [],
@@ -230,9 +229,7 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: author.by,
       };
-      return {
-        objective: this.#save(this.#apply(blank, { title, until, ...changes }, author, now)),
-      };
+      return { objective: this.#save(this.#apply(blank, { until, ...changes }, author, now)) };
     });
   }
 
@@ -262,7 +259,7 @@ export class ObjectiveStore {
       if (wrong.correctedBy)
         throw new InvalidObjectiveChange(`It was corrected already, by ${wrong.correctedBy}`);
 
-      const right = newEvidence(evidence, author, now);
+      const right = newEvidence(evidence, stamper(author, now));
       const objective = this.#save({
         ...current,
         evidence: [...current.evidence.with(index, { ...wrong, correctedBy: right.id }), right],
@@ -281,6 +278,9 @@ export class ObjectiveStore {
         throw new InvalidObjectiveChange("An objective cannot be merged into itself");
       const source = this.#current(from.id, from.expectedRevision);
       const target = this.#current(into.id, into.expectedRevision);
+      // Nobody else may see what an unconfirmed one says, and it would come along.
+      if (source.isUnconfirmed || target.isUnconfirmed)
+        throw new InvalidObjectiveChange("The owner has to say first whether each one goes on");
       if (isHeld(source) || isHeld(target)) this.#needsOwner(author);
       const by = { updatedAt: now, updatedBy: author.by };
       const objective = this.#save({ ...absorb(target, source), ...by });
@@ -290,8 +290,8 @@ export class ObjectiveStore {
   }
 
   /**
-   * Nothing wakes it until the owner lets it go on, which is an update with a `next`. It still says
-   * what it waited for.
+   * Kate may do it too. Nothing wakes it until the owner lets it go on, which is an update with a
+   * `next`. It still says what it waited for.
    */
   pause(
     id: string,
@@ -304,7 +304,7 @@ export class ObjectiveStore {
         ...current,
         state: "waiting",
         waitingFor: current.waitingFor ?? {
-          ...learned({ text: "Paused" }, author, now),
+          ...learned({ text: "Paused" }, stamper(author, now)),
           kind: "owner",
         },
         isPaused: true,
@@ -322,7 +322,7 @@ export class ObjectiveStore {
       return {
         objective: this.#save({
           ...ended(current, state, author, now),
-          result: learned(result, author, now),
+          result: learned(result, stamper(author, now, current.evidence)),
         }),
       };
     });
@@ -378,28 +378,29 @@ export class ObjectiveStore {
   #apply(current: Objective, changes: Changes, author: ObjectiveAuthor, now: string): Objective {
     const { title, goal, until, next, limits, steps, evidence, latest } = changes;
     if (limits?.length) this.#needsOwner(author, "Only the owner sets or lifts a limit");
+    const isPlanned = title !== undefined || goal !== undefined || until !== undefined;
+    if (isPlanned)
+      this.#needsOwner(
+        author,
+        "Only the owner changes the title, the goal and the end date. Propose it as a question that waits for them",
+      );
 
-    // A new one is nothing but plan, also where nothing of it is a change.
-    const writesPlan =
-      current.revision === 0 || title !== undefined || goal !== undefined || !!limits?.length;
     const { until: oldUntil, ...rest } = current;
     const deadline = until === null ? undefined : (until ?? oldUntil);
     if (until && until <= now) throw new InvalidObjectiveChange("The date in until has passed");
+    const facts = (evidence ?? []).map((fact) => newEvidence(fact, stamper(author, now)));
+    const known = [...current.evidence, ...facts];
+    const stamp = stamper(author, now, known);
     const changed: Objective = {
       ...rest,
       ...(title !== undefined && { title }),
       ...(goal !== undefined && { goal }),
       ...(deadline && { until: deadline }),
-      limits: applyLimitOps(current.limits, limits ?? []),
-      ...(writesPlan && {
-        sources: told(joinSources([current.sources, authorSources(author)])),
-      }),
-      evidence: [
-        ...current.evidence,
-        ...(evidence ?? []).map((fact) => newEvidence(fact, author, now)),
-      ],
-      steps: applyStepOps(current.steps, steps ?? [], author, now),
-      ...(latest && { latest: learned(latest, author, now) }),
+      ...(isPlanned && { plan: addedTo(current.plan, stamp()) }),
+      limits: applyLimitOps(current.limits, limits ?? [], stamp),
+      evidence: known,
+      steps: applyStepOps(current.steps, steps ?? [], stamp),
+      ...(latest && { latest: learned(latest, stamp) }),
       updatedAt: now,
       updatedBy: author.by,
     };
@@ -408,20 +409,24 @@ export class ObjectiveStore {
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
-    const { waitingFor: _, isPaused: __, nextWakeAt: ___, ...rest } = current;
+    const { waitingFor: _, isPaused: __, isUnconfirmed: ___, nextWakeAt: ____, ...rest } = current;
     if (next.at && next.at <= now)
       throw new InvalidObjectiveChange("The next wake is in the past. Leave the time out for now");
     if (isHeld(current)) {
       this.#needsOwner(author);
-      if (rest.origin === "removed") rest.origin = author.turn ?? "confirmed";
+      rest.origin ??= author.turn ?? null;
     }
-    if (next.kind === "wake")
+    if (next.kind === "wake") {
       return dueBy({ ...rest, state: "active", nextWakeAt: next.at ?? now }, now);
+    }
     return dueBy(
       {
         ...rest,
         state: "waiting",
-        waitingFor: { ...learned(next, author, now), kind: next.for },
+        waitingFor: {
+          ...learned(next, stamper(author, now, current.evidence)),
+          kind: next.for,
+        },
         ...(next.at && { nextWakeAt: next.at }),
       },
       now,
@@ -483,43 +488,57 @@ function saveObjective(database: Database, changed: Objective): Objective {
   return objective;
 }
 
-/** The short form that the other legs see. Opening it shows the objective whole. */
-function writePointer(database: Database, objective: Objective): void {
-  const { id, state, updatedAt } = objective;
+/** What the other legs read of it without opening it. */
+function shortForm(objective: Objective) {
+  // Its texts may repeat what was taken back, so nobody else finds them until the owner confirmed it.
+  if (objective.isUnconfirmed)
+    return {
+      title: "Objective",
+      summary: "The owner has to say whether it goes on",
+      openLoops: [],
+    };
   const { latest, waitingFor, mergedInto, isResultCorrected } = summarize(objective);
-  const summary = [
-    mergedInto && "Another objective has its work now",
-    isResultCorrected && RESULT_CORRECTED,
-    latest ?? objective.goal,
-    waitingFor && `Waiting: ${waitingFor.text}`,
-  ];
-  const openSteps = objective.steps.filter(({ status }) => status !== "done");
+  return {
+    title: objective.title,
+    summary: [
+      mergedInto && "Another objective has its work now",
+      isResultCorrected && RESULT_CORRECTED,
+      latest ?? objective.goal,
+      waitingFor && `Waiting: ${waitingFor.text}`,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    openLoops: objective.steps
+      .filter(({ status }) => status !== "done")
+      .slice(0, CONTEXT_POINTER_MAX_OPEN_LOOPS)
+      .map(({ text }) => clipAtWordBoundary(text, CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS)),
+  };
+}
+
+/** Opening it shows the objective whole. */
+function writePointer(database: Database, objective: Objective): void {
+  const { id, state, updatedAt, isUnconfirmed } = objective;
+  const { title, summary, openLoops } = shortForm(objective);
   const sources = objectiveSources(objective);
   new ContextPointerStore(database, { ensureSchema: false }).upsertPointer({
     parentSessionId: id,
     kind: "objective",
     refId: id,
-    title: clipAtWordBoundary(objective.title, CONTEXT_POINTER_MAX_TITLE_CHARS),
-    summary: clipAtWordBoundary(
-      summary.filter(Boolean).join("\n"),
-      CONTEXT_POINTER_MAX_SUMMARY_CHARS,
-    ),
-    openLoops: openSteps
-      .slice(0, CONTEXT_POINTER_MAX_OPEN_LOOPS)
-      .map(({ text }) => clipAtWordBoundary(text, CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS)),
+    title: clipAtWordBoundary(title, CONTEXT_POINTER_MAX_TITLE_CHARS),
+    summary: clipAtWordBoundary(summary, CONTEXT_POINTER_MAX_SUMMARY_CHARS),
+    openLoops,
     state: POINTER_STATES[state],
     trust: areNamed(sources) && sources.length === 0 ? "owner_memory" : "untrusted_external",
     createdAt: objective.createdAt,
     now: updatedAt,
     completedAt: objective.endedAt ?? null,
   });
-  // Its title may repeat what started it, so nobody else reads that until the owner confirmed it.
   database
     .query(`
       UPDATE context_pointers SET sources = ?, kept_out = ?
       WHERE parent_session_id = ? AND kind = 'objective'
     `)
-    .run(JSON.stringify(sources), Number(objective.origin === "removed"), id);
+    .run(JSON.stringify(sources), Number(!!isUnconfirmed), id);
 }
 
 /**

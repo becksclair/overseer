@@ -129,7 +129,7 @@ describe("changes", () => {
       steps: [{ id: "send", evidence: ["label"] }, { dependsOn: ["send"] }],
       evidence: [{ id: "label", sources: [mail], at: NOW, from: [author.turn] }],
       origin: author.turn,
-      sources: [mail],
+      plan: { by: "kate", from: [author.turn], sources: [mail] },
     });
     expect(world.store.origin(objective)).toEqual({
       text: "Follow the return of my lamp until the money is back.",
@@ -235,6 +235,35 @@ describe("changes", () => {
     expect(next.limits.map(({ text }) => text)).toEqual(["Under €60", "Nothing with wool"]);
   });
 
+  const [soon, late] = [at("2026-04-01T00:00:00Z"), at("2026-05-01T00:00:00Z")];
+  test.each<[string, Omit<ObjectiveUpdate, "expectedRevision">, Partial<Objective>]>([
+    ["title", { title: "Return both lamps" }, { title: "Return both lamps", until: late }],
+    ["goal", { goal: "Both lamps are back" }, { goal: "Both lamps are back", until: late }],
+    ["end date", { until: soon }, { until: soon }],
+    ["end", { until: null }, { until: undefined }],
+  ])("only the owner sets another %s, and a run can ask them for it", (_, changes, expected) => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"), { until: late });
+    const { id, revision: expectedRevision } = first;
+    expect(refused(world.store.update(id, { expectedRevision, ...changes }, kate))).toBe(
+      "needs_owner",
+    );
+    expect(world.store.read(id)).toEqual(first);
+
+    const question = { kind: "waiting" as const, for: "owner" as const, text: "Is that right?" };
+    const asking = world.update(first, { next: question });
+    const yes = world.asked("Yes, do that");
+    const { title, goal, until } = first;
+    const changed = world.update(asking, changes, yes);
+    expect({ title: changed.title, goal: changed.goal, until: changed.until }).toEqual({
+      title,
+      goal,
+      until,
+      ...expected,
+    });
+    expect(changed.plan.from).toEqual([...first.plan.from, yes.turn]);
+  });
+
   test("a title that the voice model gave a task is not something the owner said", () => {
     const world = open();
     const task = "delegated-1";
@@ -258,6 +287,53 @@ describe("changes", () => {
     expect(refused(world.store.update(id, { expectedRevision, limits }, author))).toBe(
       "needs_owner",
     );
+  });
+
+  test("whatever the turn has read stands behind what it writes, also where it is not named", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return", [mail]), {
+      evidence: [{ id: "label", text: "A label came", sources: [] }],
+    });
+    expect(first.evidence).toMatchObject([{ sources: [mail] }]);
+
+    const evidence = [{ text: "The box is by the door", sources: [] }];
+    const seen = world.update(first, { evidence }, { ...kate, sources: "kept-out" });
+    expect(seen.evidence[1]).toMatchObject({ sources: "kept-out" });
+    expect(world.pointer(seen)).toMatchObject({
+      trust: "untrusted_external",
+      sources: "kept-out",
+    });
+  });
+
+  test("a text has the turns behind it of the evidence that it cites", () => {
+    const world = open();
+    const start = world.asked("Follow the return");
+    const later = world.asked("The shop wrote");
+    const first = world.create(start, {
+      evidence: [{ id: "label", text: "A label came", sources: [mail] }],
+    });
+    const next = world.update(
+      first,
+      {
+        steps: [{ op: "add", id: "send", text: "Send it", notes: "Soon", evidence: ["label"] }],
+        latest: { text: "It can go back", evidence: ["label"] },
+      },
+      later,
+    );
+    const behind = { by: "kate", from: [later.turn, start.turn], sources: [mail] };
+    expect(next).toMatchObject({ latest: behind, steps: [{ ...behind, notes: behind }] });
+    const latest = { text: "It can go back", evidence: ["nothing"] };
+    expect(refused(world.store.update(next.id, { expectedRevision: 2, latest }, kate))).toBe(
+      "invalid",
+    );
+
+    // Kate wrote on what was there. The owner's own words stand alone.
+    const text = "Send the lamp";
+    const again = world.update(next, { steps: [{ op: "update", id: "send", text }] });
+    expect(again.steps[0]).toMatchObject({ by: "kate", from: [later.turn, start.turn] });
+    const op = { op: "update" as const, id: "send", text, evidence: [] };
+    const own = world.update(again, { steps: [op] }, owner);
+    expect(own.steps[0]).toMatchObject({ by: "user", from: [], sources: [] });
   });
 
   test("steps cannot depend on each other in a circle, or cite evidence that is not there", () => {
@@ -357,6 +433,17 @@ describe("what keeps it going", () => {
     expect(done(again)).toMatchObject({ isPaused: true, waitingFor: { text: "The shop answers" } });
   });
 
+  test("Kate can pause one too, and only the owner lets it go on", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const paused = done(world.store.pause(first.id, { expectedRevision: 1 }, kate));
+    expect(paused).toMatchObject({ isPaused: true, updatedBy: "kate" });
+    const next = { kind: "wake" as const };
+    const changes = { expectedRevision: 2, next };
+    expect(refused(world.store.update(first.id, changes, kate))).toBe("needs_owner");
+    expect(world.update(paused, { next }, owner)).toMatchObject({ state: "active" });
+  });
+
   test("a paused one stays paused when its reason is forgotten", () => {
     const world = open();
     const first = world.create(world.asked("Follow the return"));
@@ -395,6 +482,7 @@ describe("what keeps it going", () => {
       steps: [{ op: "add", id: "s", text: "Check the parcel", evidence: ["f"] }],
     });
     const from = world.create(world.asked("Tell me once the €40 are back"), {
+      until: "2026-04-01T00:00:00Z",
       next: { kind: "wake", at: "2026-03-04T09:00:00Z" },
       limits: [{ op: "add", id: "only", text: "Only write, no calls" }],
       evidence: [{ id: "f", text: "Refunds take five days", sources: [] }],
@@ -416,6 +504,8 @@ describe("what keeps it going", () => {
       id: into.id,
       nextWakeAt: at("2026-03-04T09:00:00Z"),
       limits: [{ id: "only" }],
+      until: at("2026-04-01T00:00:00Z"),
+      plan: { from: [from.origin, into.origin] },
     });
     const [, account, tell] = merged.steps;
     const texts = new Map(merged.evidence.map(({ id, text }) => [id, text]));
@@ -554,13 +644,16 @@ test("a correction returns every step and output that rests on the wrong fact", 
   expect(world.pointer(first).summary).toContain("rests on a fact that was corrected later");
 });
 
-/** Asked for in one message. A later one brought evidence, a step and a note. */
+/** Asked for in one message. A later one brought evidence, a note and a result. */
 function withTwoTurns(world = open()) {
   const start = world.asked("Follow the return of my lamp");
   const later = world.asked("The shop wrote: we lost the parcel");
   const first = world.create(start, {
     evidence: [{ id: "sent", text: "The parcel left on Monday", sources: [] }],
-    steps: [{ op: "add", id: "send", text: "Send the parcel", evidence: ["sent"] }],
+    steps: [
+      { op: "add", id: "send", text: "Send the parcel", evidence: ["sent"] },
+      { op: "add", id: "claim", text: "Claim the parcel" },
+    ],
   });
   const second = world.update(
     first,
@@ -568,7 +661,7 @@ function withTwoTurns(world = open()) {
       evidence: [{ id: "lost", text: "The parcel is lost", sources: [mail] }],
       steps: [
         { op: "update", id: "send", status: "done", notes: "Lost on the way" },
-        { op: "add", id: "claim", text: "Claim the parcel", evidence: ["lost"] },
+        { op: "update", id: "claim", evidence: ["lost"] },
         { op: "output", id: "claim", kind: "message", text: "It is lost", evidence: ["lost"] },
       ],
       latest: { text: "The parcel is lost", evidence: ["lost"] },
@@ -630,7 +723,8 @@ describe("forgetting", () => {
     const asking = world.store.read(objective.id)!;
     expect(asking).toMatchObject({
       state: "waiting",
-      origin: "removed",
+      origin: null,
+      isUnconfirmed: true,
       waitingFor: { kind: "owner", text: "What started this was removed. Should it go on?" },
     });
     expect(asking.nextWakeAt).toBeUndefined();
@@ -640,11 +734,83 @@ describe("forgetting", () => {
     const next = { kind: "wake" as const };
     const { id, revision: expectedRevision } = asking;
     expect(refused(world.store.update(id, { expectedRevision, next }, kate))).toBe("needs_owner");
-    const dated = world.update(asking, { until: "2026-04-01T00:00:00Z" });
+    const dated = world.update(asking, { until: "2026-04-01T00:00:00Z" }, owner);
     expect(dated.nextWakeAt).toBeUndefined();
     const on = world.update(dated, { next }, owner);
-    expect(on).toMatchObject({ state: "active", origin: "confirmed" });
+    expect(on).toMatchObject({ state: "active", origin: null });
+    expect(on.isUnconfirmed).toBeUndefined();
     expect(await tools.peek(pointerId)).toMatchObject({ kind: "untrusted" });
+  });
+
+  test.each<[string, Omit<ObjectiveUpdate, "expectedRevision">]>([
+    ["title", { title: "The brass lamp" }],
+    ["goal", { goal: "The brass lamp is back" }],
+    ["end date", { until: "2026-04-01T00:00:00Z" }],
+    ["limit", { limits: [{ op: "add", text: "Not the brass lamp" }] }],
+    ["step", { steps: [{ op: "add", text: "Pack the brass lamp" }] }],
+    ["new text of a step", { steps: [{ op: "update", id: "send", text: "Pack the brass lamp" }] }],
+  ])(
+    "a later message behind the %s is taken back, so only the owner sees the plan",
+    async (_, changes) => {
+      const world = open();
+      startSession(world.ledger, "tomorrow");
+      const first = world.create(world.asked("Follow the return of my lamp"), {
+        steps: [{ op: "add", id: "send", text: "Send the parcel" }],
+      });
+      const later = world.asked("It is the brass one");
+      const changed = world.update(first, changes, later);
+      const { pointerId } = world.pointer(changed);
+      const elsewhere = async () => {
+        const seen = await pointerTools(world.ledger, "tomorrow").search("lamp");
+        const index = renderLivePointerIndex(
+          world.ledger.contextPointers.listPointers("tomorrow"),
+          {
+            nowMs: Date.parse(NOW),
+            viewerSessionId: "tomorrow",
+          },
+        );
+        return JSON.stringify([seen, index.text]);
+      };
+      expect(await elsewhere()).toContain("lamp");
+
+      excludeTask(world.ledger, "today", later.turn.id);
+      const asking = world.store.read(first.id)!;
+      expect(asking).toMatchObject({
+        isUnconfirmed: true,
+        origin: first.origin,
+        waitingFor: { kind: "owner" },
+      });
+      // The plan is still there for its owner.
+      expect(asking).toMatchObject({ title: changed.title, goal: changed.goal });
+      expect(asking.steps.map(({ text }) => text)).toEqual(changed.steps.map(({ text }) => text));
+      for (const text of ["brass", pointerId, "Return the lamp"])
+        expect(await elsewhere()).not.toContain(text);
+      expect(await pointerTools(world.ledger, "tomorrow").peek(pointerId)).toMatchObject({
+        kind: "denied",
+      });
+      expect(JSON.stringify(world.pointer(asking))).not.toContain("lamp");
+
+      const other = world.create(world.asked("Buy a new one"));
+      const both = {
+        from: { id: first.id, expectedRevision: asking.revision },
+        into: { id: other.id, expectedRevision: 1 },
+      };
+      expect(refused(world.store.merge(both, owner))).toBe("invalid");
+
+      world.update(asking, { next: { kind: "wake" } }, owner);
+      expect(await elsewhere()).toContain(pointerId);
+    },
+  );
+
+  test("a finished one is hidden too once a message behind its plan is taken back", () => {
+    const { world, start, objective } = withTwoTurns();
+    const input = { expectedRevision: 2, state: "done" as const, result: { text: "It is over" } };
+    done(world.store.end(objective.id, input, kate));
+    excludeTask(world.ledger, "today", start.turn.id);
+    const left = world.store.read(objective.id)!;
+    expect(left).toMatchObject({ state: "done", isUnconfirmed: true });
+    expect(left.waitingFor).toBeUndefined();
+    expect(JSON.stringify(world.pointer(objective))).not.toContain("lamp");
   });
 
   test.each([
@@ -657,7 +823,11 @@ describe("forgetting", () => {
   ])("%s removes what came from that session", (_, forget) => {
     const { world, objective } = withTwoTurns();
     forget(world.ledger);
-    expect(world.store.read(objective.id)).toMatchObject({ origin: "removed", evidence: [] });
+    expect(world.store.read(objective.id)).toMatchObject({
+      origin: null,
+      isUnconfirmed: true,
+      evidence: [],
+    });
   });
 
   test("a deleted session takes its evidence with it, before the deletion is complete", () => {

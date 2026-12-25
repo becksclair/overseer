@@ -109,7 +109,7 @@ test("paused work and work without its first message only offer to go on", async
   };
   for (const objective of [
     { ...lampReturn, isPaused: true as const },
-    { ...lampReturn, origin: "removed" as const },
+    { ...lampReturn, isUnconfirmed: true as const },
   ]) {
     const view = mount({ update }, { initialDetail: { objective, origin: null } });
     expect(view.markup()).not.toContain("> Pause");

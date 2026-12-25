@@ -121,8 +121,8 @@ function ObjectiveRows({
                     {waitingFor.text}
                   </span>
                 )}
-                {objective.mergedInto && <span>Another objective has its work now</span>}
                 {objective.isResultCorrected && <span>{RESULT_CORRECTED}</span>}
+                {objective.mergedInto && <span>Another objective has its work now</span>}
                 {latest && <span className="objectives__latest">{latest}</span>}
                 <span className="objectives__meta">
                   {progress.total > 0 && (
@@ -151,7 +151,7 @@ function StepDetails({ step, objective }: { step: ObjectiveStep; objective: Obje
   return (
     <>
       {needs.length > 0 && <p>After: {needs.join(", ")}</p>}
-      {step.notes && <p>{step.notes}</p>}
+      {step.notes && <p>{step.notes.text}</p>}
       {facts.map((fact) => (
         <p key={fact.id} data-wrong={!!fact.correctedBy || undefined}>
           Because: {fact.text}
@@ -247,7 +247,7 @@ function ObjectiveView({
   const [isEnding, setIsEnding] = useState(false);
   const { id, revision: expectedRevision, waitingFor, limits, steps, evidence } = objective;
   const isOpen = isObjectiveOpen(objective);
-  const isHeld = objective.isPaused || objective.origin === "removed";
+  const isHeld = objective.isPaused || objective.isUnconfirmed;
   const update = (changes: Omit<ObjectiveUpdate, "expectedRevision">) =>
     onChange(() => api.update(id, { expectedRevision, ...changes }));
 
@@ -417,7 +417,7 @@ export function ObjectivesPanel({
       if (objective)
         setDetail((before) => ({
           objective,
-          origin: typeof objective.origin === "string" ? null : (before?.origin ?? null),
+          origin: objective.origin && (before?.origin ?? null),
         }));
       if (result.ok) return;
       if (result.reason === "conflict")

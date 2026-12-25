@@ -3,9 +3,9 @@ import {
   objectiveEndSchema,
   objectivePauseSchema,
   objectiveUpdateSchema,
-  type Objective,
   type ObjectiveRefusal,
   type ObjectiveResult,
+  type ObjectiveStamp,
 } from "@overseer/protocol";
 import type { z } from "zod";
 import type { ObjectiveStore } from "./objective-store.ts";
@@ -28,9 +28,9 @@ const errorResponse = (code: string, message: string, status: number) =>
 /** The ID of a source, such as a chat, stays in the daemon. An output keeps its own `ref`. */
 const withoutSourceIds = (_: string, value: unknown) =>
   value && typeof value === "object" && "sources" in value
-    ? { ...value, sources: named(value.sources as Objective["sources"]) }
+    ? { ...value, sources: named(value.sources as ObjectiveStamp["sources"]) }
     : value;
-const named = (sources: Objective["sources"]) =>
+const named = (sources: ObjectiveStamp["sources"]) =>
   areNamed(sources)
     ? sources.map(({ kind, name, isCarried }) => ({ kind, name, isCarried }))
     : sources;

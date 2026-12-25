@@ -10,6 +10,7 @@ import {
   type ObjectiveLearned,
   type ObjectiveLimit,
   type ObjectiveLimitOp,
+  type ObjectiveStamp,
   type ObjectiveStep,
   type ObjectiveStepOp,
   type ObjectiveSummary,
@@ -18,10 +19,10 @@ import {
 } from "@overseer/protocol";
 import { lentSources } from "./source-labels.ts";
 
-/** Who writes, in which turn, and what they had read by then. */
+/** Who writes, in which turn, and what they had read by then. The host says so, never the model. */
 export type ObjectiveAuthor = {
   by: "user" | "kate";
-  /** The owner's turn that this answers. The host names it, never the model. */
+  /** The owner's turn that this answers. */
   turn?: TurnRef;
   sources?: Sources;
 };
@@ -30,47 +31,76 @@ export type ObjectiveAuthor = {
 export class InvalidObjectiveChange extends Error {}
 
 const newId = (kind: string) => `${kind}_${crypto.randomUUID().slice(0, 8)}`;
-const sameTurn = (a: TurnRef, b: TurnRef) => a.sessionId === b.sessionId && a.id === b.id;
 
-const addTurn = (turns: readonly TurnRef[], turn?: TurnRef): TurnRef[] =>
-  turn && !turns.some((known) => sameTurn(known, turn)) ? [...turns, turn] : [...turns];
+const unique = (turns: readonly TurnRef[]): TurnRef[] =>
+  turns.filter(
+    ({ sessionId, id }, index) =>
+      index === turns.findIndex((turn) => turn.sessionId === sessionId && turn.id === id),
+  );
 
 /** What nobody can tell now stays out of memory for good, as in `recordSources`. */
-export const told = (sources: Sources): Objective["sources"] => {
+const told = (sources: Sources): ObjectiveStamp["sources"] => {
   const known = joinSources([sources]);
   return known === "unknown" ? "kept-out" : typeof known === "string" ? known : [...known];
 };
-export const authorSources = (author: ObjectiveAuthor) => told(author.sources ?? []);
+
+type Behind = { from: readonly TurnRef[]; sources: Sources };
+const joined = (all: readonly Behind[]) => ({
+  from: unique(all.flatMap(({ from }) => from)),
+  sources: told(joinSources(all.map(({ sources }) => sources))),
+});
+
+/** Makes the stamp for what an author writes now, resting on this evidence. */
+export type Stamper = (cited?: readonly string[]) => ObjectiveStamp;
+export function stamper(
+  { by, turn, sources = [] }: ObjectiveAuthor,
+  now: string,
+  evidence: readonly ObjectiveEvidence[] = [],
+): Stamper {
+  const own = { from: turn ? [turn] : [], sources };
+  return (cited = []) => {
+    const facts = cited.map((id) => {
+      const fact = evidence.find((known) => known.id === id);
+      if (!fact) throw new InvalidObjectiveChange(`There is no evidence ${id}`);
+      return fact;
+    });
+    return { by, at: now, ...joined([own, ...facts]) };
+  };
+}
+
+/** For a change that keeps some of what was there. */
+export const addedTo = (before: ObjectiveStamp, now: ObjectiveStamp): ObjectiveStamp => ({
+  ...now,
+  ...joined([before, now]),
+});
+/** Kate has read what she writes again, so what was behind it stays. The owner's words replace it. */
+const rewritten = (before: ObjectiveStamp | undefined, now: ObjectiveStamp) =>
+  before && now.by !== "user" ? addedTo(before, now) : now;
 
 export const learned = (
   { text, evidence = [] }: { text: string; evidence?: string[] },
-  author: ObjectiveAuthor,
-  now: string,
-): ObjectiveLearned => ({
-  text,
-  evidence,
-  from: addTurn([], author.turn),
-  sources: authorSources(author),
-  at: now,
-});
+  stamp: Stamper,
+): ObjectiveLearned => ({ text, evidence, ...stamp(evidence) });
 
-export const newEvidence = (
+export function newEvidence(
   { id = newId("fact"), text, sources, at }: NewObjectiveEvidence,
-  author: ObjectiveAuthor,
-  now: string,
-): ObjectiveEvidence => ({
-  id,
-  text,
-  sources: told(sources),
-  from: addTurn([], author.turn),
-  at: at ?? now,
-});
+  stamp: Stamper,
+): ObjectiveEvidence {
+  const read = stamp();
+  return {
+    id,
+    text,
+    ...read,
+    // The name that goes with a source is the one given here.
+    ...joined([{ from: [], sources }, read]),
+    ...(at && { at }),
+  };
+}
 
 export function applyStepOps(
   steps: readonly ObjectiveStep[],
   ops: readonly ObjectiveStepOp[],
-  author: ObjectiveAuthor,
-  now: string,
+  stamp: Stamper,
 ): ObjectiveStep[] {
   const result = [...steps];
   const find = (id: string) => {
@@ -80,17 +110,19 @@ export function applyStepOps(
   };
   for (const op of ops) {
     if (op.op === "add") {
-      const { op: _, id = newId("step"), status = "pending", ...fields } = op;
+      const { id = newId("step"), text, status = "pending", notes, dependsOn = [] } = op;
+      const { evidence = [] } = op;
+      const written = stamp(evidence);
       result.push({
-        dependsOn: [],
-        evidence: [],
-        ...fields,
         id,
+        text,
+        ...written,
         status,
+        ...(notes && { notes: { text: notes, ...written } }),
+        dependsOn,
+        evidence,
         outputs: [],
-        from: addTurn([], author.turn),
-        sources: authorSources(author),
-        updatedAt: now,
+        updatedAt: written.at,
       });
       continue;
     }
@@ -106,24 +138,27 @@ export function applyStepOps(
       result.splice(index, 1);
       continue;
     }
-    const changed = {
-      ...step,
-      from: addTurn(step.from, author.turn),
-      sources: told(joinSources([step.sources, authorSources(author)])),
-      updatedAt: now,
-    };
     if (op.op === "output") {
-      const { kind, ref, ...text } = op;
-      const output = { ...learned(text, author, now), id: newId("output"), kind };
+      const { kind, ref } = op;
+      const output = { ...learned(op, stamp), id: newId("output"), kind };
       result[index] = {
-        ...changed,
+        ...step,
         outputs: [...step.outputs, { ...output, ...(ref !== undefined && { ref }) }],
+        updatedAt: output.at,
       };
       continue;
     }
-    const { op: _, id: __, notes = step.notes, ...fields } = op;
-    const { notes: ___, ...kept } = { ...changed, ...fields };
-    result[index] = { ...kept, ...(notes && { notes }) };
+    const { op: _, id: __, text, notes, ...fields } = op;
+    const { notes: noted, ...kept } = { ...step, ...fields };
+    const written = stamp(kept.evidence);
+    const note =
+      notes === undefined ? noted : notes && { text: notes, ...rewritten(noted, written) };
+    result[index] = {
+      ...kept,
+      ...(text !== undefined && { text, ...rewritten(step, written) }),
+      ...(note && { notes: note }),
+      updatedAt: written.at,
+    };
   }
   return result;
 }
@@ -131,12 +166,13 @@ export function applyStepOps(
 export function applyLimitOps(
   limits: readonly ObjectiveLimit[],
   ops: readonly ObjectiveLimitOp[],
+  stamp: Stamper,
 ): ObjectiveLimit[] {
   const result = new Map(limits.map((limit) => [limit.id, limit]));
   for (const { op, id = newId("limit"), ...limit } of ops) {
     if (result.has(id) === (op === "add"))
       throw new InvalidObjectiveChange(`There is ${op === "add" ? "already a" : "no"} limit ${id}`);
-    if ("text" in limit) result.set(id, { id, ...limit });
+    if ("text" in limit) result.set(id, { id, ...limit, ...stamp() });
     else result.delete(id);
   }
   return [...result.values()];
@@ -179,8 +215,8 @@ export function affectedBy(objective: Objective, evidenceId: string): ObjectiveA
   };
 }
 
-/** Only the owner lets it go on: they paused it, or took back what started it. */
-export const isHeld = ({ isPaused, origin }: Objective) => !!isPaused || origin === "removed";
+/** Only the owner lets it go on: it was paused, or they took back something behind its plan. */
+export const isHeld = ({ isPaused, isUnconfirmed }: Objective) => !!(isPaused || isUnconfirmed);
 
 const renamed = (
   kind: string,
@@ -202,7 +238,7 @@ export function absorb(into: Objective, from: Objective): Objective {
     evidence: text.evidence.map((id) => facts.get(id)!),
   });
 
-  // How a held one would have gone on no longer counts.
+  // How a paused one would have gone on no longer counts.
   const { waitingFor, nextWakeAt: otherWake } = isHeld(into) || isHeld(from) ? into : from;
   const waits = [
     into.waitingFor,
@@ -218,7 +254,7 @@ export function absorb(into: Objective, from: Objective): Objective {
       ...into.limits,
       ...from.limits.map((limit) => ({ ...limit, id: limits.get(limit.id)! })),
     ],
-    sources: told(joinSources([into.sources, from.sources])),
+    ...(until !== into.until && { plan: addedTo(from.plan, into.plan) }),
     evidence: [
       ...into.evidence,
       ...from.evidence.map(({ correctedBy, ...fact }) => ({
@@ -243,8 +279,7 @@ export function absorb(into: Objective, from: Objective): Objective {
         ...first,
         text: waits.map(({ text }) => text).join("; "),
         evidence: waits.flatMap(({ evidence }) => evidence),
-        from: waits.flatMap(({ from: turns }) => turns),
-        sources: told(joinSources(waits.map(({ sources }) => sources))),
+        ...joined(waits),
       },
     }),
   };
@@ -253,105 +288,111 @@ export function absorb(into: Objective, from: Objective): Objective {
 /** A label outlives what it stands for, and that source can take back whose chat it was. */
 const nameless = (sources: Sources) => told(lentSources(sources));
 
+const stampsOf = ({ plan, limits, evidence, steps, ...objective }: Objective): ObjectiveStamp[] =>
+  [
+    plan,
+    ...limits,
+    ...evidence,
+    ...steps.flatMap((step) => [step, step.notes, ...step.outputs]),
+    objective.latest,
+    objective.waitingFor,
+    objective.result,
+  ].filter((text) => !!text);
+
+/** All that it says draws on. */
+export const objectiveSources = (objective: Objective): Sources =>
+  joinSources(stampsOf(objective).map(({ sources }) => sources));
+
+/** The turns that anything in it came from. */
+export const objectiveTurns = (objective: Objective): TurnRef[] =>
+  unique([
+    ...(objective.origin ? [objective.origin] : []),
+    ...stampsOf(objective).flatMap(({ from }) => from),
+  ]);
+
 /**
- * Takes out what came from these turns: the evidence, and every text that rests on it or was written
- * in one of them. The plan stays: title, goal, limits, and the steps with what was done. Returns the
- * same objective if it has nothing from them.
+ * Takes out the evidence and every other text that has one of these turns behind it. The plan stays
+ * for its owner, who has to say whether it goes on: title, goal, limits, and the steps with what was
+ * done. Returns the same objective if it has nothing from them.
  */
 export function withoutTurns(
   objective: Objective,
   isGone: (turn: TurnRef) => boolean,
   now: string,
 ): Objective {
-  const gone = new Set(
-    objective.evidence.filter(({ from }) => from.some(isGone)).map(({ id }) => id),
-  );
-  const isStartGone = typeof objective.origin !== "string" && isGone(objective.origin);
-  const rests = ({ evidence, from }: { evidence: string[]; from: TurnRef[] }) =>
-    evidence.some((id) => gone.has(id)) || from.some(isGone);
-  let hasChanged = gone.size > 0 || isStartGone;
+  if (!objectiveTurns(objective).some(isGone)) return objective;
+  const isLost = ({ from }: Pick<ObjectiveStamp, "from">) => from.some(isGone);
+  const gone = new Set(objective.evidence.filter(isLost).map(({ id }) => id));
+  const kept = <T extends ObjectiveStamp>(text: T): T =>
+    isLost(text)
+      ? {
+          ...text,
+          from: text.from.filter((turn) => !isGone(turn)),
+          sources: nameless(text.sources),
+        }
+      : text;
+  const cleared = <T extends ObjectiveLearned>(text: T): T =>
+    isLost(text)
+      ? {
+          ...kept(text),
+          text: "",
+          evidence: text.evidence.filter((id) => !gone.has(id)),
+          isRemoved: true,
+        }
+      : text;
 
-  const kept = <T extends { evidence: string[]; from: TurnRef[]; sources: Sources }>(value: T) => {
-    hasChanged = true;
+  const withoutLost = (step: ObjectiveStep): ObjectiveStep => {
+    const { notes, ...rest } = kept(step);
+    const note = notes && !isLost(notes) ? notes : undefined;
+    const evidence = step.evidence.filter((id) => !gone.has(id));
+    const hasLost = notes !== note || evidence.length < step.evidence.length;
     return {
-      ...value,
-      evidence: value.evidence.filter((id) => !gone.has(id)),
-      from: value.from.filter((turn) => !isGone(turn)),
-      sources: nameless(value.sources),
-      isRemoved: true as const,
+      ...rest,
+      ...(note && { notes: note }),
+      evidence,
+      outputs: step.outputs.map(cleared),
+      ...(hasLost && { isRemoved: true }),
     };
   };
-  const cleared = <T extends ObjectiveLearned>(value: T): T =>
-    rests(value) ? { ...kept(value), text: "" } : value;
 
-  const { latest, waitingFor, result } = objective;
+  const { origin, plan, limits, steps, latest, waitingFor, result } = objective;
+  const isStartGone = !!origin && isGone(origin);
+  const isPlanLost = isStartGone || [plan, ...limits, ...steps].some(isLost);
   const cleaned: Objective = {
     ...objective,
+    plan: kept(plan),
+    limits: limits.map(kept),
+    ...(isStartGone && { origin: null }),
+    ...(isPlanLost && { isUnconfirmed: true }),
     evidence: objective.evidence.filter(({ id }) => !gone.has(id)),
-    steps: objective.steps.map((step) => {
-      const outputs = step.outputs.map(cleared);
-      if (!rests(step)) return { ...step, outputs };
-      const { notes, isRemoved, ...rest } = kept(step);
-      const hasLost = !!notes || rest.evidence.length < step.evidence.length || step.isRemoved;
-      return { ...rest, outputs, ...(hasLost && { isRemoved }) };
-    }),
+    steps: steps.map(withoutLost),
     ...(latest && { latest: cleared(latest) }),
-    ...(waitingFor && { waitingFor: cleared(waitingFor) }),
     ...(result && { result: cleared(result) }),
   };
-  if (!hasChanged) return objective;
-  if (isStartGone) {
-    cleaned.origin = "removed";
-    cleaned.sources = nameless(cleaned.sources);
-  }
 
-  const lostReason = cleaned.waitingFor?.isRemoved && !waitingFor?.isRemoved;
-  if (!isObjectiveOpen(cleaned) || !(isStartGone || lostReason)) return cleaned;
-  // What it was asked for or waited for is gone. Only the owner can say whether it still matters.
+  const isReasonLost = !!waitingFor && isLost(waitingFor);
+  if (!isObjectiveOpen(cleaned) || !(isPlanLost || isReasonLost)) return cleaned;
+  // Only the owner can say whether it still matters.
   const { nextWakeAt: _, ...asking } = cleaned;
+  const removed = isStartGone
+    ? "What started this"
+    : isPlanLost
+      ? "Something behind this plan"
+      : "What this was waiting for";
   return {
     ...asking,
     state: "waiting",
     waitingFor: {
       kind: "owner",
-      text: isStartGone
-        ? "What started this was removed. Should it go on?"
-        : "What this was waiting for was removed. Should it go on?",
+      text: `${removed} was removed. Should it go on?`,
       evidence: [],
+      by: "overseer",
       from: [],
       sources: [],
       at: now,
     },
   };
 }
-
-/** All that it says draws on. */
-export const objectiveSources = (objective: Objective): Sources =>
-  joinSources([
-    objective.sources,
-    ...objective.evidence.map(({ sources }) => sources),
-    ...objective.steps.flatMap((step) => [
-      step.sources,
-      ...step.outputs.map(({ sources }) => sources),
-    ]),
-    ...[objective.latest, objective.waitingFor, objective.result].flatMap((text) =>
-      text ? [text.sources] : [],
-    ),
-  ]);
-
-/** The turns that anything in it came from. */
-export const objectiveTurns = (objective: Objective): TurnRef[] =>
-  [
-    ...(typeof objective.origin === "string" ? [] : [objective.origin]),
-    ...objective.evidence.flatMap(({ from }) => from),
-    ...objective.steps.flatMap((step) => [
-      ...step.from,
-      ...step.outputs.flatMap(({ from }) => from),
-    ]),
-    ...[objective.latest, objective.waitingFor, objective.result].flatMap(
-      (text) => text?.from ?? [],
-    ),
-  ].reduce<TurnRef[]>(addTurn, []);
 
 const restsOn = ({ evidence }: { evidence: string[] }) =>
   evidence.length > 0 ? ` (rests on ${evidence.join(", ")})` : "";
@@ -366,13 +407,14 @@ export const RESULT_CORRECTED = "The result rests on a fact that was corrected l
 
 /** All of it in words. */
 export function objectiveText(objective: Objective): string {
-  const { goal, state, until, nextWakeAt, waitingFor, latest, result, limits } = objective;
+  const { goal, state, until, nextWakeAt, waitingFor, latest, result, limits, mergedInto } =
+    objective;
   return [
     `Goal: ${goal}`,
     `State: ${state}${waitingFor ? `, for ${waitingFor.kind}: ${said(waitingFor)}` : ""}`,
     ...(nextWakeAt ? [`Goes on: ${nextWakeAt}`] : []),
     ...(until ? [`Until: ${until}`] : []),
-    ...(objective.mergedInto ? [`Goes on in objective ${objective.mergedInto}`] : []),
+    ...(mergedInto ? [`Goes on in objective ${mergedInto}`] : []),
     ...(result ? [`Result: ${said(result)}`] : []),
     ...(isObjectiveResultCorrected(objective) ? [RESULT_CORRECTED] : []),
     ...(latest ? [`Latest, ${latest.at}: ${said(latest)}`] : []),
@@ -386,7 +428,7 @@ export function objectiveText(objective: Objective): string {
         [
           `${step.id} [${step.status}] ${step.text}${restsOn(step)}`,
           step.dependsOn.length > 0 && `needs ${step.dependsOn.join(", ")}`,
-          step.notes,
+          step.notes?.text,
         ]
           .filter(Boolean)
           .join("; "),

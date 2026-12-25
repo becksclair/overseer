@@ -3,18 +3,24 @@ import {
   type Objective,
   type ObjectiveDetail,
   type ObjectiveLearned,
+  type ObjectiveStamp,
   type ObjectiveSummary,
 } from "@overseer/protocol";
 import type { ObjectivesPanelApi } from "./objectives-panel.tsx";
 
 const turn = { sessionId: "today", id: "task-1" };
 const mail = [{ kind: "mail" as const, name: "Lamp shop" }];
-const learned = (text: string, evidence: string[] = [], sources = mail): ObjectiveLearned => ({
+const stamp: ObjectiveStamp = {
+  by: "kate",
+  from: [turn],
+  sources: [],
+  at: "2026-03-03T10:12:00.000Z",
+};
+const learned = (text: string, evidence: string[] = []): ObjectiveLearned => ({
+  ...stamp,
   text,
   evidence,
-  from: [turn],
-  sources,
-  at: "2026-03-03T10:12:00.000Z",
+  sources: mail,
 });
 
 /** Invented work in every state that the view can show. */
@@ -24,70 +30,67 @@ export const lampReturn: Objective = objectiveSchema.parse({
   state: "waiting",
   title: "Return the reading lamp",
   goal: "The refund of €48 for the lamp is on the account.",
+  plan: stamp,
   limits: [
-    { id: "postage", text: "Up to €10 for postage", spend: { max: 10, currency: "EUR" } },
-    { id: "calls", text: "Only write to the shop, no calls" },
+    { ...stamp, id: "postage", text: "Up to €10 for postage", spend: { max: 10, currency: "EUR" } },
+    { ...stamp, id: "calls", text: "Only write to the shop, no calls" },
   ],
-  sources: [],
   until: "2026-04-01T08:00:00.000Z",
   origin: turn,
   evidence: [
     {
+      ...stamp,
       id: "deadline",
       text: "The shop takes returns until 10 March",
       sources: mail,
-      from: [turn],
       at: "2026-03-01T09:30:00.000Z",
       correctedBy: "deadline-2",
     },
     {
+      ...stamp,
       id: "deadline-2",
       text: "The shop takes returns until 14 March",
       sources: [{ kind: "web", name: "lamps.example" }],
-      from: [turn],
       at: "2026-03-02T11:00:00.000Z",
     },
     {
+      ...stamp,
       id: "parcel",
       text: "The parcel was dropped off at the kiosk",
-      sources: [],
-      from: [turn],
       at: "2026-03-03T10:10:00.000Z",
     },
   ],
   steps: [
     {
+      ...stamp,
       id: "label",
       text: "Ask the shop for a return label",
       status: "done",
       dependsOn: [],
       evidence: ["deadline"],
       outputs: [{ ...learned("Asked for a label by mail"), id: "asked", kind: "message" }],
-      from: [turn],
       sources: mail,
       updatedAt: "2026-03-01T09:40:00.000Z",
     },
     {
+      ...stamp,
       id: "send",
       text: "Send the parcel",
       status: "done",
-      notes: "Receipt number is on the photo in the notes",
+      notes: { ...stamp, text: "Receipt number is on the photo in the notes" },
       dependsOn: ["label"],
       evidence: ["parcel"],
       outputs: [{ ...learned("", []), isRemoved: true, id: "note", kind: "note" }],
-      from: [turn],
-      sources: [],
       updatedAt: "2026-03-03T10:12:00.000Z",
     },
     {
+      ...stamp,
       id: "refund",
       text: "Check for the refund",
       status: "in_progress",
       dependsOn: ["send"],
       evidence: [],
       outputs: [],
-      from: [turn],
-      sources: [],
       updatedAt: "2026-03-03T10:12:00.000Z",
     },
   ],

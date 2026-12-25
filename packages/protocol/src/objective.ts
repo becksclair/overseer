@@ -18,28 +18,35 @@ export type TurnRef = z.infer<typeof turnRefSchema>;
 /** The evidence that a text rests on. A correction or a deletion follows these. */
 const evidenceIds = z.array(id);
 
-/** What Kate wrote from what she had learned by then. */
-const learnedSchema = z.strictObject({
+const writerSchema = z.enum(["user", "kate", "overseer"]);
+
+/**
+ * Who wrote a text and what is behind it. Every text of an objective has one. The host makes it, so
+ * that whoever writes can neither leave out a turn nor a source.
+ */
+export const objectiveStampSchema = z.strictObject({
+  by: writerSchema,
+  /** The turns it was written in, and those behind the evidence it rests on. */
+  from: z.array(turnRefSchema),
+  /** The outside sources behind those turns. */
+  sources: sourcesSchema,
+  /** When it was written. For evidence, when it was read or checked. */
+  at: z.string(),
+});
+export type ObjectiveStamp = z.infer<typeof objectiveStampSchema>;
+
+/** What was written from what had been learned by then. */
+const learnedSchema = objectiveStampSchema.extend({
   /** Empty once something it rested on was removed. */
   text: z.string(),
   evidence: evidenceIds,
-  /** The turns it was written in. */
-  from: z.array(turnRefSchema),
-  sources: sourcesSchema,
-  at: z.string(),
   isRemoved: z.literal(true).optional(),
 });
 export type ObjectiveLearned = z.infer<typeof learnedSchema>;
 
-export const objectiveEvidenceSchema = z.strictObject({
+export const objectiveEvidenceSchema = objectiveStampSchema.extend({
   id,
   text,
-  /** The outside sources that say so. */
-  sources: sourcesSchema,
-  /** Where it was read or said. */
-  from: z.array(turnRefSchema),
-  /** When it was read or checked. */
-  at: z.string(),
   /** The evidence that replaced it. It stays, to show what was believed. */
   correctedBy: id.optional(),
 });
@@ -57,26 +64,28 @@ export const objectiveOutputSchema = learnedSchema.extend({
 export type ObjectiveOutput = z.infer<typeof objectiveOutputSchema>;
 
 /** An item of a shared checklist that also says what it needs, what it rests on and what it led to. */
-export const objectiveStepSchema = sessionPlanItemSchema.extend({
+export const objectiveStepSchema = z.strictObject({
+  ...sessionPlanItemSchema.shape,
+  /** Of its text alone. What was done and noted since has its own. */
+  ...objectiveStampSchema.shape,
+  notes: objectiveStampSchema.extend({ text }).optional(),
   dependsOn: z.array(id),
   evidence: evidenceIds,
   outputs: z.array(objectiveOutputSchema),
-  from: z.array(turnRefSchema),
-  sources: sourcesSchema,
   updatedAt: z.string(),
   /** Its notes or some of its evidence were removed with their source. What was done stays done. */
   isRemoved: z.literal(true).optional(),
 });
 export type ObjectiveStep = z.infer<typeof objectiveStepSchema>;
 
-/** What the owner allows or asks for, in one sentence, with the amount if there is one. */
-export const objectiveLimitSchema = z.strictObject({
-  id,
+const limitFields = {
   text,
   spend: z
     .strictObject({ max: z.number().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/) })
     .optional(),
-});
+};
+/** What the owner allows or asks for, in one sentence, with the amount if there is one. */
+export const objectiveLimitSchema = objectiveStampSchema.extend({ id, ...limitFields });
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
@@ -124,16 +133,18 @@ export const objectiveSchema = z
     state: objectiveStateSchema,
     title: text.max(200),
     goal: text,
+    /** Behind the title, the goal and the end date. */
+    plan: objectiveStampSchema,
     limits: z.array(objectiveLimitSchema),
-    /** What the title, goal and limits drew on. */
-    sources: sourcesSchema,
     /** After this the work has no point. It is looked at once more then. */
     until: z.string().optional(),
+    /** The turn that started it. Null once that is gone. */
+    origin: turnRefSchema.nullable(),
     /**
-     * What started it. `removed` until the owner says whether it should go on without that, and
-     * `confirmed` afterwards.
+     * A turn behind its plan or its start is gone. Until the owner says that it goes on, nothing
+     * wakes it and only they see what it says.
      */
-    origin: z.union([turnRefSchema, z.enum(["removed", "confirmed"])]),
+    isUnconfirmed: z.literal(true).optional(),
     steps: z.array(objectiveStepSchema).max(SESSION_PLAN_MAX_ITEMS),
     evidence: z.array(objectiveEvidenceSchema),
     latest: learnedSchema.optional(),
@@ -145,7 +156,7 @@ export const objectiveSchema = z
     mergedInto: id.optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
-    updatedBy: z.enum(["user", "kate", "overseer"]),
+    updatedBy: writerSchema,
     endedAt: z.string().optional(),
   })
   .superRefine((objective, context) => {
@@ -198,6 +209,7 @@ const writtenSchema = z.strictObject({ text, evidence: evidenceIds.optional() })
 const newEvidenceSchema = z.strictObject({
   id: id.optional(),
   text,
+  /** The outside sources that say so. Whatever else the turn has read joins them. */
   sources: sourcesSchema,
   at: instant.optional(),
 });
@@ -245,7 +257,7 @@ const nextSchema = z.discriminatedUnion("kind", [
 ]);
 
 const limitOpSchema = z.discriminatedUnion("op", [
-  objectiveLimitSchema.extend({ op: z.literal("add"), id: id.optional() }),
+  z.strictObject({ op: z.literal("add"), id: id.optional(), ...limitFields }),
   z.strictObject({ op: z.literal("remove"), id }),
 ]);
 export type ObjectiveLimitOp = z.infer<typeof limitOpSchema>;

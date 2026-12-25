@@ -17,7 +17,7 @@ export function nextStatusForToggle(status: SessionPlanItemStatus): SessionPlanI
 export type PlanItemPatch = { text: string } | { status: SessionPlanItemStatus } | { delete: true };
 
 /** The rows of a checklist. What was typed is dropped once the items change. */
-export function PlanItems<T extends SessionPlanItem>({
+export function PlanItems<T extends Omit<SessionPlanItem, "notes">>({
   items,
   busy,
   onPatch,
