@@ -3,6 +3,7 @@
  * loopback SSE fixture, and a recording T3 double that is offline unless a test binds to it.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import type { FixtureRequest } from "@overseer/brain-operator/testing";
 import { kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -63,6 +64,14 @@ import {
 } from "./brain-driver-daemon.ts";
 
 useBrainDaemon();
+
+/** Whose prompt each request went out with, oldest first. */
+const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
+  requests.map(({ instructions }) => {
+    const prompt = instructions.join("\n");
+    if (prompt.startsWith(kateTextPrompt())) return "kate";
+    return prompt.startsWith("You are Overseer's operator brain.") ? "legwork" : prompt;
+  });
 
 describe("brain driver", () => {
   test("current model reports the typed task's wire effort through history and restart", async () => {
@@ -2866,6 +2875,85 @@ describe("brain driver", () => {
       }
     },
   );
+
+  describe("everything sent for a request is answered by whoever answered it first", () => {
+    const sessionId = "followup";
+
+    test.each([
+      ["typed", "rest"],
+      ["typed", "retry"],
+      ["typed", "restart"],
+      ["typed", "call"],
+      ["spoken", "rest"],
+      ["spoken", "retry"],
+      ["spoken", "restart"],
+      ["spoken", "addition"],
+    ] as const)("%s, then %s", async (origin, then) => {
+      const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+        kind: "admin",
+      }));
+      const ledger = openLedger("brain");
+      const isPartial = then === "rest" || then === "call";
+      const { runtime } = await start(
+        ledger,
+        undefined,
+        true,
+        async () => (isPartial ? "partial" : "complete"),
+        undefined,
+        { openAiRealtime: new FakePhoneRealtime() },
+      );
+      const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+      const say = (name: "delegate_to_operator" | "steer_operator", instruction: string) =>
+        runtime.handleOpenAiFunctionCall({
+          voiceSessionId: sessionId,
+          providerSessionId: `rtc_${sessionId}`,
+          providerCallId: name,
+          name,
+          instruction,
+        });
+      const startCall = () =>
+        openCall(runtime, sessionId, owner.epoch, { sessionChannel: "standard" });
+      const isHeld = then !== "rest" && then !== "retry";
+      const who = origin === "typed" ? "kate" : "legwork";
+      try {
+        if (isHeld) fixture.pause({ count: 1 });
+        // An empty answer fails the first attempt, which is then sent back.
+        const asked = then === "retry" ? "(no reply)" : "Water the ferns and feed the cat";
+        if (origin === "typed") owner.send(task(sessionId, owner.epoch, "c1", asked));
+        else {
+          await startCall();
+          await say("delegate_to_operator", asked);
+        }
+        if (isHeld) await fixture.paused();
+        if (then === "call") await startCall();
+        if (then === "addition") await say("steer_operator", "Also close the window");
+        if (then !== "restart") {
+          fixture.resume();
+          await until(() => outcomes(ledger, sessionId).length === 1);
+          expect(answeredBy(fixture)).toEqual([who, who]);
+          return;
+        }
+        const crashed = join(directory, "crashed.sqlite");
+        ledger.database.run("VACUUM INTO ?", [crashed]);
+        const recovered = openLedger("brain", crashed);
+        const before = fixture.requests.length;
+        const next = await start(recovered);
+        try {
+          fixture.resume();
+          await until(() => outcomes(recovered, sessionId).length === 1);
+          expect(answeredBy(fixture).slice(before)).toEqual([who]);
+        } finally {
+          await next.runtime.close();
+          recovered.close();
+        }
+      } finally {
+        fixture.resume();
+        owner.close();
+        await runtime.close();
+        ledger.close();
+      }
+    });
+  });
 
   test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(
     "ordinary Live capture through a loopback call and durable receipts (%s)",

@@ -189,6 +189,7 @@ import type {
   OperatorAttachment,
   OperatorAssetSource,
   OperatorContract,
+  OperatorDispatchContext,
   OperatorEvent,
   OperatorManagerContract,
   OperatorModelSelection,
@@ -347,6 +348,8 @@ const isEnding = (
   event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled";
 
 type ActiveTask = TaskDispatch & {
+  /** Whether Kate answers it herself. Settled by its first prompt, so a later call changes nothing. */
+  isChat?: boolean;
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
@@ -1801,8 +1804,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
-   * her voice: it has a delegation, or brings what was just said. So is anything typed during a
-   * call, when only the voice speaks. The ledger tells them apart, so it holds after a restart too.
+   * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
+   * holds after a restart too. So is anything typed during a call, when only the voice speaks. That
+   * call is known only while it is up: after a restart, she answers such a request herself.
    * A look at a window goes through the computer-use route, which keeps its own prompt either way.
    */
   const isOwnerChat = (task: TaskDispatch) =>
@@ -3841,6 +3845,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : undefined;
 
   /**
+   * What the operator is told about a task with each prompt of it, whether that is the request, an
+   * addition or a retry. Every prompt of a task goes out with this, so all are answered alike.
+   */
+  const taskContext = (
+    task: ActiveTask,
+    operator: OperatorContract,
+    trustTier: ReturnType<typeof sessionTrustTier>,
+  ): OperatorDispatchContext => {
+    const effort = taskEffort(task, operator);
+    const usageCall = taskUsageCall(task);
+    task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
+    return {
+      ...(task.isChat && { isChat: true }),
+      ...(usageCall && { usageCall }),
+      ...(effort && { effort }),
+      ...(trustTier === "external_phone" && { trustTier }),
+    };
+  };
+
+  /**
    * Picks the task's effort once, before its first send, when the option applies to the bound
    * brain model. The reservation comes before anything is asked, so a task is never asked about
    * twice, even across restart; a choice still being made when the owner, the task or the thread
@@ -4503,9 +4527,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 reason: desktopLookups[lookup].error,
               };
             } else {
-              const effort = taskEffort(claimed, operator);
-              const usageCall = taskUsageCall(claimed);
-              const isChat = driverOf(operator.target) === "brain" && isOwnerChat(claimed);
               const binding = withToolDiagnostics(tools, claimed);
               if (
                 driverOf(operator.target) === "brain" &&
@@ -4515,34 +4536,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 foregroundTools?.isCurrent
               )
                 claimed.voiceTools = binding;
-              result =
-                usageCall ||
-                tools ||
-                effort ||
-                readResults ||
-                byReference ||
-                isChat ||
-                currentTrustTier === "external_phone"
-                  ? await operator.dispatch(cued, {
-                      ...(readResults && { background: readResults }),
-                      ...(usageCall && { usageCall }),
-                      ...(currentTrustTier === "owner" &&
-                        foregroundTools &&
-                        !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
-                      ...(isChat && { isChat }),
-                      ...(binding && { tools: binding }),
-                      ...(byReference && {
-                        uploads: {
-                          files: uploads!,
-                          open: () => fitImageAttachments(attachments!, true),
-                        },
-                      }),
-                      ...(effort ? { effort } : {}),
-                      ...(currentTrustTier === "external_phone"
-                        ? { trustTier: "external_phone" as const }
-                        : {}),
-                    })
-                  : await operator.dispatch(cued);
+              result = await operator.dispatch(cued, {
+                ...taskContext(claimed, operator, currentTrustTier),
+                ...(readResults && { background: readResults }),
+                ...(currentTrustTier === "owner" &&
+                  foregroundTools &&
+                  !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
+                ...(binding && { tools: binding }),
+                ...(byReference && {
+                  uploads: {
+                    files: uploads!,
+                    open: () => fitImageAttachments(attachments!, true),
+                  },
+                }),
+              });
               if (result.kind === "accepted") workerResults?.accepted();
             }
           } catch (error) {
@@ -4901,7 +4908,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       let result: OperatorResult;
       try {
-        const effort = taskEffort(task, operator);
         const followupTrustTier = sessionTrustTier(task.sessionId);
         if (followupTrustTier === "external_phone" && driverOf(operator.target) !== "brain") {
           result = {
@@ -4914,22 +4920,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             followupTrustTier === "external_phone"
               ? { ...action, deviceContext: undefined, background: undefined }
               : action;
-          const usageCall = taskUsageCall(task);
-          result =
-            voiceSteerTools || usageCall || effort || followupTrustTier === "external_phone"
-              ? await operator.dispatch(safeAction, {
-                  ...(voiceSteerTools && { voiceSteerTools }),
-                  ...(voiceSteerTools &&
-                    followupTrustTier === "owner" && {
-                      standingInstructions: () => ownerRules(task.sessionId),
-                    }),
-                  ...(usageCall && { usageCall }),
-                  ...(effort ? { effort } : {}),
-                  ...(followupTrustTier === "external_phone"
-                    ? { trustTier: "external_phone" as const }
-                    : {}),
-                })
-              : await operator.dispatch(safeAction);
+          result = await operator.dispatch(safeAction, {
+            ...taskContext(task, operator, followupTrustTier),
+            ...(voiceSteerTools && { voiceSteerTools }),
+            ...(voiceSteerTools &&
+              followupTrustTier === "owner" && {
+                standingInstructions: () => ownerRules(task.sessionId),
+              }),
+          });
         }
       } catch {
         result = {
