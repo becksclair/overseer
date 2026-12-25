@@ -61,6 +61,8 @@ export interface ControlPrompts {
     change: PluginApprovalChange,
     toSay?: "no card" | "new card",
   ) => string;
+  /** Goes ahead of a result whose author did not know yet what came of a card. */
+  readonly olderThanCardBrief: string;
   /** A card to move or pause a reminder, as told to the voice, which cannot see it. */
   readonly reminderCardBrief: (card: ReminderCardReport) => string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
@@ -256,6 +258,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
           return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
       }
     }),
+  olderThanCardBrief:
+    "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   reminderCardBrief: ({ action, title, timezone, toDueAt, state }) =>
     withQuotedTitle(title, (quoted) => {
       const change =

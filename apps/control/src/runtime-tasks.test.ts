@@ -478,6 +478,7 @@ describe("sending work back to the operator", () => {
   test.each([
     "withdrawn",
     "approved in vain",
+    "approved in vain while the answer was written",
     "answered after its task",
     "lost to a phone call after its task",
     "asked again behind a newer card",
@@ -578,7 +579,7 @@ describe("sending work back to the operator", () => {
         });
         expect(openAiRealtime.watched).toHaveLength(1);
 
-        if (ending === "approved in vain") {
+        if (ending.startsWith("approved in vain")) {
           const approve = ({ approvalId, taskId }: typeof shown) =>
             inbox.socket.send(
               JSON.stringify({
@@ -598,6 +599,22 @@ describe("sending work back to the operator", () => {
           expect(brief).toStartWith("Not sent, although the owner approved it");
           expect(brief).toContain('"mara@example.com"');
           expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
+
+          if (ending !== "approved in vain") {
+            // Its answer says what was true before the tap, and she is to say that answer.
+            operatorReply(operator, "answer", "The email still waits for your approval");
+            operator.emit({
+              kind: "completed",
+              eventId: "done",
+              threadId: operator.target.threadId,
+              lastPromptId: operator.actions.at(-1)!.commandId,
+            });
+            await until(() => JSON.stringify(openAiRealtime.outputs).includes("still waits"));
+            expect(openAiRealtime.watched.at(-1)!.brief).toContain(
+              "written before its author knew",
+            );
+            return;
+          }
 
           // The operator wrote to its worker before the tap, so it hears of it with what comes next.
           await runtime.handleOpenAiFunctionCall({

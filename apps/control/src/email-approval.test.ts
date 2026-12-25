@@ -302,7 +302,7 @@ async function mailbox(
         stateDirectory,
         pluginsRoots: [pluginsRoot],
         resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
-        ownerCards: (session, generation) => approvals.cards(session, generation),
+        ownerCardNews: (session, generation) => approvals.news(session, generation),
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
@@ -791,7 +791,7 @@ test("a second card says what became of the one the owner had approved", async (
         "spawn_agent",
         { agent_type: "plugin", task_name: "Send", message: "Send it", plugins: ["mail"], wait },
         { toolCallId: crypto.randomUUID() },
-      )) as { data: { agentId: string } }
+      )) as { data: { agentId: string; ownerCards?: string } }
     ).data;
   const outcomes = () => mail.changes.map(({ state, earlier }) => earlier ?? state);
   try {
@@ -800,33 +800,30 @@ test("a second card says what became of the one the owner had approved", async (
     await mail.disconnect();
     mail.state.draft = { ...syntheticDraft(), text: "Something else" };
     mail.answer(first.approvalId, "approve");
-    await sending;
+    // The operator hears of it from the first worker that answers it afterwards, once.
+    expect((await sending).ownerCards).toMatch(/approved the message to "Mara".*came to nothing/u);
+    expect(mail.news()).toBeUndefined();
     expect(mail.changes[0]).toMatchObject({ to: "Mara" });
     expect(outcomes()).toEqual(["waiting", "approved", "not_run"]);
     expect(mail.cardSince(first.approvalId)).toBeUndefined();
-    const news = mail.news()!;
-    expect(news.text).toMatch(/approved the message to "Mara".*came to nothing/u);
-    news.accepted();
-    expect(mail.news()).toBeUndefined();
 
-    const { agentId } = await spawn(false);
+    void spawn(false);
     const second = await mail.card();
     expect(mail.changes.at(-1)).toMatchObject({ state: "waiting", earlier: "not_run" });
     expect(mail.cardSince(first.approvalId)).toMatchObject({
       approvalId: second.approvalId,
       state: "waiting",
     });
-    // Each state is told once.
-    expect(mail.news()!.text).toMatch(/^Since .*not answered it[^\n]*$/u);
-    const { agents } = (
-      (await binding.invoke("list_agents", {}, { toolCallId: "list" })) as {
-        data: { agents: { agentId: string; approvalCard: string }[] };
-      }
-    ).data;
+    const told = async () => {
+      const list = await binding.invoke("list_agents", {}, { toolCallId: crypto.randomUUID() });
+      const { agents } = (list as { data: { agents: { ownerCards?: string }[] } }).data;
+      return agents.flatMap(({ ownerCards }) => ownerCards ?? []);
+    };
     // The operator would otherwise take "I tapped Send" for an answer to this one.
-    expect(agents.find((agent) => agent.agentId === agentId)!.approvalCard).toMatch(
-      /approved the message to "Mara".*came to nothing.*\nSince .*not answered it.*tap.*another card/u,
-    );
+    expect(await told()).toEqual([
+      expect.stringMatching(/^Since .*not answered it.*tap.*another card[^\n]*$/u),
+    ]);
+    expect(await told()).toEqual([]);
 
     mail.answer(second.approvalId, "approve");
     await until(() => outcomes().at(-1) === "done" || mail.changes.at(-1)?.state === "done", "it");

@@ -3532,6 +3532,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       event.type === "TaskFailed" && event.payload.code === "operator_unavailable"
         ? ledger.taskDispatchForCommand(delegation.commandId)?.instruction
         : undefined;
+    // What she is given to say would otherwise count for more than what she knows about the card.
+    const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
+    if (generation && service.ownerCardNews(claimed.sessionId, generation))
+      realtime.noteWatch?.({
+        voiceSessionId: claimed.sessionId,
+        providerSessionId: claimed.providerSessionId,
+        key: `older-than-card:${claimed.taskId}`,
+        brief: controlPrompts(sessionLocale(claimed.sessionId)).olderThanCardBrief,
+        sources: [],
+        bare: true,
+      });
     try {
       await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
@@ -12872,7 +12883,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
     analysisCompanion,
     pendingApprovalNodes: service.pendingApprovalNodes,
-    ownerCards: service.ownerCards,
+    ownerCardNews: service.ownerCardNews,
     outboundErrands: outboundErrands!,
     watchRules,
     whatsappActivity,

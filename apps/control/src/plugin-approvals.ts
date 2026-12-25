@@ -92,7 +92,7 @@ export const cameToNothing = (
   state === "not_run" || state === "refused" || state === "unknown";
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
+function ownerCardsBrief(cards: readonly OwnerCard[]): string {
   return cards
     .map(({ at, plugin, tool, sendsMessage, to, state }) => {
       const what = sendsMessage
@@ -115,6 +115,8 @@ export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
     })
     .join("\n");
 }
+
+export type OwnerCardNews = { text: string; taskIds: string[]; accepted: () => void };
 
 /** Whether two cards ask for the same thing, as far as the owner can tell them apart by name. */
 const isSame = (one: OwnerCard, other: Pick<OwnerCard, "plugin" | "tool" | "to">) =>
@@ -228,7 +230,7 @@ export class PluginApprovals {
    * What the operator has not heard about these cards. One that was done is left to the worker's
    * result, which says with what.
    */
-  news(sessionId: string, threadGeneration: number) {
+  news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
     const cards = this.cards(sessionId, threadGeneration).filter(
       ({ state, told }) => state !== "done" && state !== told,
     );

@@ -138,6 +138,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
           return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
       }
     }),
+  olderThanCardBrief:
+    "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   reminderCardBrief: ({ action, title, timezone, toDueAt, state }) =>
     withQuotedTitle(title, (quoted) => {
       const change =

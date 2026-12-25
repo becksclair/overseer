@@ -8067,8 +8067,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (!card || card.state !== "pending") return;
       return { ...card, away: ownerAway(sessionId, dispatchId) };
     },
-    ownerCards: (sessionId: string, threadGeneration: number) =>
-      pluginApprovals.cards(sessionId, threadGeneration),
     ownerCardNews: (sessionId: string, threadGeneration: number) =>
       pluginApprovals.news(sessionId, threadGeneration),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
