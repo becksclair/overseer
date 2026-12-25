@@ -524,7 +524,7 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
       '- "openLoops": array de 0 a 3 cadenas cortas en español (<= 120 caracteres cada una) con decisiones pendientes, promesas o seguimientos abiertos.',
       '- "topics": array de 0 a 4 palabras clave cortas en minúsculas.',
       '- "registerArc": uno de "friendly", "flirting", "task", "upset" que refleje el tono emocional dominante o de cierre.',
-      `- "ownerBrief": aparte de esa memoria, un breve texto para Bex, que lo leerá en su chat en lugar de la transcripción. Escríbelo en el idioma en que se habló la llamada, dirigido a Bex de tú, en texto corrido sin formato y normalmente de 2 a 4 frases. Cuenta qué quedó decidido, qué se hizo y qué sigue pendiente, con los nombres, fechas y cantidades que importen. Distingue lo hecho de lo prometido, guíate por el estado de las tareas y no añadas nada que no conste en la llamada.`,
+      `- "ownerBrief": aparte de esa memoria, un breve texto de ${assistantName} para Bex, que lo leerá en su chat en lugar de la transcripción. Escríbelo en el idioma en que se habló la llamada, en primera persona como ${assistantName} y tratando a Bex de tú, en texto corrido sin formato y normalmente de 2 a 4 frases. Cuenta qué quedó decidido, qué se hizo y qué sigue pendiente, con los nombres, fechas y cantidades que importen. Distingue lo hecho de lo prometido, guíate por el estado de las tareas y no añadas nada que no conste en la llamada.`,
     ].join("\n");
   }
   return [
@@ -536,7 +536,7 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
     '- "openLoops": array of 0 to 3 short strings (<= 120 chars each) for unresolved decisions, promises, or follow-ups.',
     '- "topics": array of 0 to 4 short lowercase keywords.',
     '- "registerArc": one of "friendly", "flirting", "task", "upset" reflecting the dominant or closing emotional tone.',
-    `- "ownerBrief": separate from that memory, a short text for Bex, who reads it in the chat in place of the transcript. Write it in the language the call was spoken in, addressed to Bex as "you", in plain prose without formatting, usually 2 to 4 sentences. Say what was settled, what was done and what is still open, with the names, dates and amounts that matter. Keep what was done apart from what was promised, go by the task statuses, and add nothing the call does not show.`,
+    `- "ownerBrief": separate from that memory, a short text from ${assistantName} to Bex, who reads it in their chat in place of the transcript. Write it in the language the call was spoken in, as ${assistantName} in the first person and to Bex as "you", in plain prose without formatting, usually 2 to 4 sentences. Say what was settled, what was done and what is still open, with the names, dates and amounts that matter. Keep what was done apart from what was promised, go by the task statuses, and add nothing the call does not show.`,
   ].join("\n");
 }
 
