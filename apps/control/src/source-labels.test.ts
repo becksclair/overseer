@@ -146,7 +146,7 @@ test("the bulk check hides the same events of a session as the check of one", ()
           : type === "TaskCompleted"
             ? { summary: "Looked" }
             : { turnId: eventId, text: "Words" },
-    });
+    } as Parameters<Ledger["appendEvent"]>[2]);
     events.push({ eventId, sequence: ledger.sessionEventSequence("today"), type, taskId });
   };
   // One call over two connections, and one from before logical calls.
