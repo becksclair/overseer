@@ -95,7 +95,7 @@ import {
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import { callLimit, limitCall, readCleared } from "./call-limits.ts";
-import { recapSessions, recordCallReads } from "./call-reads.ts";
+import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
@@ -1999,6 +1999,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         new Date(connection.closedAtMs ?? Date.now()).toISOString(),
         !mayBriefSession(sessionId),
       );
+      // The call can go on once the daemon is back.
+      if (!closing) forgetCallReads(ledger.database, sessionId, callId);
     } catch (error) {
       options.onError?.(error);
     }
@@ -3181,18 +3183,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
-  /** Its call counts as one that had the Reset once one of these sessions has one. */
+  /**
+   * Its call counts as one that had the Reset once one of these sessions has one. Ask it right before
+   * telling, since a part of a text can arrive without the rest. If it returns false, tell nothing.
+   */
   const noteTold = (
-    connection: OpenAiConnection,
-    sessionId: string,
+    { voiceSessionId: sessionId, providerSessionId }: CallIdentity,
     sources: Iterable<string>,
     readAt?: string,
-  ) => {
+  ): boolean => {
     try {
-      const { providerSessionId } = connection;
       recordCallReads(ledger.database, { sessionId, providerSessionId }, sources, readAt);
+      return true;
     } catch (error) {
       options.onError?.(error);
+      return false;
     }
   };
   const recapsOf = (items: readonly AmbientItem[] = []) =>
@@ -3762,7 +3767,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const connection = openAiConnections.get(sessionId);
     connection?.screen?.finish();
     if (connection) {
-      delete connection.pointerBinding;
+      // What was looked up until now was bound to the old one, and is not told any more.
+      connection.pointerBinding = ledger.operatorGeneration(sessionId);
       delete connection.pointerSnapshot;
       connection.deliveredPeeks?.clear();
     }
@@ -7621,6 +7627,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw new Error("Voice call ended during signaling");
                 if (!analysisSwap)
                   ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+                const told = {
+                  voiceSessionId: sessionId,
+                  providerSessionId: call.providerSessionId,
+                };
+                if (!noteTold(told, recapsOf(ownerBriefing?.included.get("episodes")), briefedAt))
+                  throw new Error("What the call was told could not be recorded");
                 connection = nextConnection;
                 if (!analysisSwap && settings.state !== "applied")
                   ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
@@ -7634,12 +7646,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
-              noteTold(
-                connection,
-                sessionId,
-                recapsOf(ownerBriefing?.included.get("episodes")),
-                briefedAt,
-              );
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
@@ -10144,19 +10150,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (index.hasUntrusted) connection.privateStartup = true;
         if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
+        const { pointerBinding } = connection;
         options.openAiRealtime.addBackground({
-          onSent: () =>
-            noteTold(
-              connection,
-              call.voiceSessionId,
-              named.flatMap(({ pointerId, parentSessionId }) =>
-                index.titled.has(pointerId) ? parentSessionId : [],
-              ),
-            ),
           isCurrent() {
-            if (closing || pointerConnection(call) !== connection) return false;
+            if (
+              closing ||
+              pointerConnection(call) !== connection ||
+              connection.pointerBinding !== pointerBinding
+            )
+              return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
-            if (tellable.size === named.length) return true;
+            if (tellable.size === named.length)
+              return noteTold(
+                call,
+                named.flatMap(({ pointerId, parentSessionId }) =>
+                  index.titled.has(pointerId) ? parentSessionId : [],
+                ),
+              );
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
               delete connection.pointerSnapshot;
@@ -10252,17 +10262,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               sessionTrustTier(sessionId) === "owner" &&
               ownsSessionSince(ledger.database, sessionId, active.ownerEventId) &&
               (!restores || canPeekContext(sessionId));
-            if (!mayTell || isCurrent()) return mayTell;
+            if (!mayTell) return false;
+            if (isCurrent())
+              return (
+                source !== "episodes" ||
+                withdraws === true ||
+                noteTold({ voiceSessionId: sessionId, providerSessionId }, recapsOf(items))
+              );
             // What it was made from is outdated, perhaps only in part.
             queueMicrotask(() => pruneAmbient(ambient));
             return false;
           },
           onPartial: message.onPartial,
-          onSent() {
-            if (source === "episodes" && !withdraws)
-              noteTold(connection, sessionId, recapsOf(items));
-            message.onSent?.();
-          },
+          onSent: message.onSent,
         });
       },
       onDelivered() {
@@ -10582,11 +10594,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (hits.some(({ pointer }) => pointer.parentSessionId !== call.voiceSessionId))
       connection.heardOthers = true;
     const found = hits.map(({ pointer }) => pointer);
+    const { pointerBinding } = connection;
     options.openAiRealtime?.addBackground?.({
       isCurrent() {
-        if (closing || pointerConnection(call) !== connection) return false;
+        if (
+          closing ||
+          pointerConnection(call) !== connection ||
+          connection.pointerBinding !== pointerBinding
+        )
+          return false;
         const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
-        if (tellable.size === found.length) return true;
+        if (tellable.size === found.length)
+          return noteTold(
+            call,
+            found.map(({ parentSessionId }) => parentSessionId),
+          );
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
           queueMicrotask(() =>
@@ -10600,12 +10622,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
-      onSent: () =>
-        noteTold(
-          connection,
-          call.voiceSessionId,
-          found.map(({ parentSessionId }) => parentSessionId),
-        ),
       brief: fastPeekText(hits),
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",

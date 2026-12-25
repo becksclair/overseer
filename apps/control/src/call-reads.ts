@@ -7,6 +7,8 @@ import { tableExists } from "./main-conversation.ts";
 /**
  * Schema 87. Which other sessions each call was told something of. What a call knows cannot be taken
  * back, so once such a session is Reset, a call that is still up counts as one that had the Reset.
+ * A call that hung up has no rows. One that lost its connection or its daemon keeps them, because it
+ * can go on.
  */
 export function createCallReads(database: Database): void {
   database.exec(`
@@ -18,6 +20,9 @@ export function createCallReads(database: Database): void {
       PRIMARY KEY (session_id, provider_session_id, source_session_id)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS call_reads_source ON call_reads (source_session_id);
+    -- The connections of a call. A session can have thousands of them.
+    CREATE INDEX IF NOT EXISTS voice_call_usage_call
+      ON voice_call_usage (voice_session_id, COALESCE(logical_call_id, provider_session_id));
   `);
 }
 
@@ -61,6 +66,18 @@ export function recordCallReads(
   })();
 }
 
+/** The call hung up, so it cannot tell anything any more. */
+export function forgetCallReads(database: Database, sessionId: string, callId: string): void {
+  if (!hasCallReads(database)) return;
+  database
+    .query(`
+      DELETE FROM call_reads WHERE session_id = ?1 AND provider_session_id IN (
+        SELECT provider_session_id FROM voice_call_usage
+        WHERE voice_session_id = ?1 AND COALESCE(logical_call_id, provider_session_id) = ?2)
+    `)
+    .run(sessionId, callId);
+}
+
 /** The sessions that these recaps are from. */
 export const recapSessions = (database: Database, episodeIds: readonly string[]): string[] =>
   database
@@ -73,8 +90,8 @@ export const recapSessions = (database: Database, episodeIds: readonly string[])
 
 /**
  * A Reset of one session reaches the calls that are up in others and were told of it, directly or by
- * a Brain that opened something of it for them. Belongs in the transaction of the Reset, before what
- * was read of the session is withdrawn.
+ * the Brain that they gave work, if that had opened something of it. Belongs in the transaction of
+ * the Reset, before what was read of the session is withdrawn.
  */
 export function limitCallsThatHeard(database: Database, sourceSessionId: string): void {
   if (!hasCallReads(database) || !tableExists(database, "call_records")) return;
@@ -84,21 +101,31 @@ export function limitCallsThatHeard(database: Database, sourceSessionId: string)
       WITH RECURSIVE cleared (id) AS (
         SELECT ?1 UNION SELECT o.objective_id
         FROM objective_sources o JOIN cleared ON o.session_id = cleared.id
+      ), heard (session_id, call_id) AS (
+        SELECT told.session_id, COALESCE(u.logical_call_id, told.provider_session_id)
+        FROM call_reads told LEFT JOIN voice_call_usage u
+          ON u.voice_session_id = told.session_id
+            AND u.provider_session_id = told.provider_session_id
+        WHERE told.source_session_id IN cleared
+        UNION
+        SELECT r.voice_session_id, r.call_id
+        FROM call_records r
+        JOIN voice_call_usage u ON u.voice_session_id = r.voice_session_id
+          AND COALESCE(u.logical_call_id, u.provider_session_id) = r.call_id
+        JOIN delegations d ON d.session_id = r.voice_session_id
+          AND d.provider_session_id = u.provider_session_id
+        -- The thread that was active then did the work. One from before a Reset had no part in it.
+        JOIN leg_reads opened ON opened.source_session_id IN cleared
+          AND opened.thread_id = d.session_id || '/' || (
+            SELECT max(b.thread_generation) FROM operator_thread_bindings b
+            WHERE b.voice_session_id = d.session_id AND b.created_at <= d.created_at)
+        WHERE r.ended_at IS NULL
       )
-      SELECT DISTINCT u.voice_session_id AS sessionId, u.provider_session_id AS providerSessionId
-      FROM call_records r JOIN voice_call_usage u ON u.voice_session_id = r.voice_session_id
-        AND COALESCE(u.logical_call_id, u.provider_session_id) = r.call_id
-      JOIN voice_call_usage heard ON heard.voice_session_id = r.voice_session_id
-        AND COALESCE(heard.logical_call_id, heard.provider_session_id) = r.call_id
-      WHERE r.ended_at IS NULL AND r.voice_session_id <> ?1 AND (
-        EXISTS (SELECT 1 FROM call_reads told
-          WHERE told.session_id = r.voice_session_id AND told.source_session_id IN cleared
-            AND told.provider_session_id = heard.provider_session_id)
-        OR EXISTS (SELECT 1 FROM delegations d
-          WHERE d.session_id = r.voice_session_id
-            AND d.provider_session_id = heard.provider_session_id)
-          AND EXISTS (SELECT 1 FROM leg_reads opened
-            WHERE opened.session_id = r.voice_session_id AND opened.source_session_id IN cleared))
+      SELECT heard.session_id AS sessionId,
+        COALESCE(u.provider_session_id, heard.call_id) AS providerSessionId
+      FROM heard LEFT JOIN voice_call_usage u ON u.voice_session_id = heard.session_id
+        AND COALESCE(u.logical_call_id, u.provider_session_id) = heard.call_id
+      WHERE heard.session_id <> ?1
     `)
     .all(sourceSessionId);
   const pointers = new ContextPointerStore(database, { ensureSchema: false });

@@ -7,6 +7,9 @@ import type {
   OperatorResult,
   OperatorTarget,
 } from "@overseer/operator-contract";
+import type { Ledger } from "./ledger.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+
 export class IdleOperatorManager implements OperatorManagerContract {
   async catalog(): Promise<OperatorCatalog> {
     return { providers: [] };
@@ -92,5 +95,52 @@ export async function openSocket(
     messages,
     send: (message: object) => ws.send(JSON.stringify(message)),
     close: () => ws.close(),
+  };
+}
+
+type Gateway = NonNullable<Parameters<typeof createOperatorRuntime>[0]["openAiRealtime"]>;
+export type LiveCallOptions = Partial<Pick<Gateway, "createCall" | "addBackground">> & {
+  onError?: (error: unknown) => void;
+};
+/** A daemon over the ledger with a desktop in the session, and a voice that is made up. */
+export async function liveCalls(
+  ledger: Ledger,
+  sessionId: string,
+  { onError, ...gateway }: LiveCallOptions = {},
+) {
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    onError,
+    openAiRealtime: {
+      createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId: "live-leg" }),
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+      addBackground() {},
+      ...gateway,
+    },
+  });
+  const desktop = await openSocket(runtime.port!, {
+    type: "resume",
+    afterSequence: 0,
+    sessionId,
+    provider: "openai",
+    owner: "desktop",
+  });
+  const request = (method: string, body: object) =>
+    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: desktop.epoch, ...body }),
+    });
+  return {
+    runtime,
+    desktop,
+    start: () => request("POST", { sdp: "v=0\r\n" }),
+    end: (reason?: string) => request("DELETE", { ...(reason && { reason }) }),
+    close: () => runtime.close(),
   };
 }

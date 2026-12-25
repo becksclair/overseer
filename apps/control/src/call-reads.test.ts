@@ -1,15 +1,14 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { until } from "@overseer/test-support";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { growth, until } from "@overseer/test-support";
 import { readCleared } from "./call-limits.ts";
-import { recapSessions, recordCallReads } from "./call-reads.ts";
+import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords } from "./call-records.ts";
 import { Ledger } from "./ledger.ts";
 import { recordLegReads } from "./leg-reads.ts";
-import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-import { exchange, reset, saveCall, startSession } from "./main-conversation-fixture.ts";
+import { liveCalls, type LiveCallOptions } from "./live-context-test-support.ts";
+import { exchange, reset, saveCall, startSession, tick } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
-import { createOperatorRuntime } from "./runtime.ts";
 
 const SOURCE = "workshop";
 const CALLER = "kitchen";
@@ -21,7 +20,10 @@ beforeEach(() => {
   startSession(ledger, CALLER);
   calls = new CallRecords(ledger.database);
 });
-afterEach(() => ledger.close());
+afterEach(() => {
+  ledger.close();
+  setSystemTime();
+});
 
 /** A connection of a call that is up in the other session. */
 const connect = (leg: string, callId: string) => {
@@ -78,6 +80,14 @@ test.each<[string, () => void]>([
     () => told("first", objective(SOURCE, "Hide the kayak")),
   ],
   [
+    "was told of it, and waits for a daemon that ended",
+    () => {
+      told("first", SOURCE);
+      // The daemon ends the cards of its calls as it stops.
+      calls.end(CALLER, "call", new Date().toISOString(), true);
+    },
+  ],
+  [
     "handed over work, for which the Brain opened something of it",
     () => {
       opened(SOURCE);
@@ -109,10 +119,24 @@ test.each<[string, () => void]>([
     },
   ],
   [
-    "had ended",
+    "hung up",
     () => {
       told("first", SOURCE);
       calls.end(CALLER, "call", new Date().toISOString(), true);
+      forgetCallReads(ledger.database, CALLER, "call");
+    },
+  ],
+  [
+    "asked the Brain only after a Reset of its own session, which the Brain had read something before",
+    () => {
+      calls.end(CALLER, "call", new Date().toISOString(), true);
+      opened(SOURCE);
+      tick();
+      reset(ledger, CALLER);
+      ledger.database.query("DELETE FROM hindsight_call_limits").run();
+      tick();
+      connect("fresh", "fresh-call");
+      delegate("fresh");
     },
   ],
 ])("it leaves alone a call that %s", (_why, hear) => {
@@ -123,10 +147,21 @@ test.each<[string, () => void]>([
   expect(limited()).toEqual([]);
 });
 
-test("a Reset between reading and telling counts, and one from before the reading does not", async () => {
+test("work counts for the thread that did it, also once there is a later one", () => {
+  connect("first", "call");
+  delegate("first");
+  opened(SOURCE);
+  tick();
+  reset(ledger, CALLER);
+  ledger.database.query("DELETE FROM hindsight_call_limits").run();
+  reset(ledger, SOURCE);
+  expect(limited()).toEqual(["first"]);
+});
+
+test("a Reset between reading and telling counts, and one from before the reading does not", () => {
   connect("first", "call");
   reset(ledger, SOURCE);
-  await Bun.sleep(2);
+  tick();
   const readAt = new Date().toISOString();
   told("first", SOURCE, readAt);
   expect(limited()).toEqual([]);
@@ -154,6 +189,13 @@ test("the recap of a dropped connection goes, since it was written from the whol
   expect(ledger.contextPointers.listPointers(CALLER)).toEqual([]);
 });
 
+/** A daemon over the ledger, with a call that is up in the other session. */
+async function withCall(options: LiveCallOptions = {}) {
+  const daemon = await liveCalls(ledger, CALLER, options);
+  expect((await daemon.start()).status).toBe(200);
+  return daemon;
+}
+
 test.each([
   ["the list of recent pointers", "Active & recent context pointers", true],
   ["what was looked up for its words", "[Silent context pointer peek", true],
@@ -163,37 +205,14 @@ test.each([
   const recap = saveCall(ledger, SOURCE, "kayak");
   const sent: string[] = [];
   const providerSessionId = "live-leg";
-  const runtime = await createOperatorRuntime({
-    ledger,
-    port: 0,
-    operators: new IdleOperatorManager(),
-    openAiRealtime: {
-      createCall: async () => ({ answerSdp: "v=0\r\nanswer", providerSessionId }),
-      async waitUntilConnected() {},
-      async sendFunctionOutput() {},
-      closeCall() {},
-      closeAll() {},
-      addBackground({ brief, onSent }: { brief: string; onSent?: () => void }) {
-        if (!start || !brief.startsWith(start)) return;
-        sent.push(brief);
-        onSent?.();
-      },
+  const { runtime, close } = await withCall({
+    addBackground({ brief, isCurrent }) {
+      if (!start || !brief.startsWith(start) || isCurrent?.() === false) return;
+      // The rest of it may never arrive.
+      sent.push(brief);
     },
   });
   try {
-    const { epoch } = await openSocket(runtime.port!, {
-      type: "resume",
-      afterSequence: 0,
-      sessionId: CALLER,
-      provider: "openai",
-      owner: "desktop",
-    });
-    const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sessionId: CALLER, connectionEpoch: epoch, sdp: "v=0\r\n" }),
-    });
-    expect(response.ok).toBeTrue();
     new CallEpisodeStore(ledger.database).save({
       episodeId: recap.refId,
       voiceSessionId: SOURCE,
@@ -214,6 +233,80 @@ test.each([
     reset(ledger, SOURCE);
     expect(limited()).toEqual(isTold ? [providerSessionId] : []);
   } finally {
-    await runtime.close();
+    await close();
+  }
+});
+
+test("a call is told nothing if that cannot be recorded", async () => {
+  saveCall(ledger, SOURCE, "kayak");
+  ledger.database.exec(`
+    CREATE TRIGGER full BEFORE INSERT ON call_reads BEGIN SELECT RAISE(ABORT, 'full'); END
+  `);
+  const asked: boolean[] = [];
+  const errors: string[] = [];
+  const call = { voiceSessionId: CALLER, providerSessionId: "live-leg" };
+  const daemon = await withCall({
+    onError: (error) => errors.push(String(error)),
+    addBackground: ({ brief, isCurrent }) => {
+      if (brief.includes("kayak")) asked.push(isCurrent?.() ?? true);
+    },
+  });
+  daemon.runtime.handleOpenAiMemoryRecall({ ...call, conversation: "What about the kayak?" });
+  await daemon.close();
+  expect(asked.length).toBeGreaterThan(0);
+  expect(new Set(asked)).toEqual(new Set([false]));
+  expect(errors.join()).toContain("full");
+});
+
+const rows = () => ledger.database.query("SELECT 1 FROM call_reads").all().length;
+test("what a call was told is kept while it can go on, and goes once it hangs up", async () => {
+  const first = await withCall();
+  told("live-leg", SOURCE);
+  expect((await first.end("media-recovery")).status).toBe(200);
+  expect(rows()).toBe(1);
+  await first.close();
+
+  const next = await withCall();
+  told("live-leg", SOURCE);
+  await next.close();
+  // The daemon stopped in the middle of the call.
+  expect(rows()).toBeGreaterThan(0);
+
+  const last = await withCall();
+  connect("other", "other-call");
+  told("other", SOURCE);
+  expect((await last.end()).status).toBe(200);
+  // That of the other call stays.
+  expect(rows()).toBe(1);
+  await last.close();
+});
+
+test("reading what a Reset cleared costs no more than the calls there were", async () => {
+  const ledgers = new Map<number, Ledger>();
+  const filled = (count: number) => {
+    let other = ledgers.get(count);
+    if (other) return other;
+    other = new Ledger(":memory:");
+    ledgers.set(count, other);
+    startSession(other, CALLER);
+    const { usage } = other;
+    other.database.transaction(() => {
+      for (let at = 0; at < count; at++)
+        usage.upsertVoiceUsage({
+          voiceSessionId: CALLER,
+          providerSessionId: `leg-${at}`,
+          logicalCallId: `call-${at}`,
+          seconds: 1,
+        });
+    })();
+    reset(other, CALLER);
+    return other;
+  };
+  try {
+    const read = (count: number) => readCleared(filled(count).database, CALLER).legs.size;
+    expect(read(1_000)).toBe(1_000);
+    expect(await growth(read, 250)).toBeLessThan(8);
+  } finally {
+    for (const other of ledgers.values()) other.close();
   }
 });
