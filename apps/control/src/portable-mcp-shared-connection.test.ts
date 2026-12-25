@@ -12,7 +12,11 @@ import {
   OverseerMcpOAuthProvider,
   PortableMcpAuthRequiredError,
 } from "./portable-mcp-oauth.ts";
-import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
+import {
+  PortableMcpPool,
+  type AllowedCallOutcome,
+  type PortableMcpCallAuthorization,
+} from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 
 type Message = {
@@ -40,6 +44,12 @@ function pluginServer() {
   let hangs = false;
   const annotations = { readOnlyHint: true };
   const inputSchema = { type: "object" };
+  const send = {
+    name: "send",
+    inputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    _meta: { "heliasar/message-review": { tool: "show", arguments: ["name"], digest: "name" } },
+  };
   const tools = [
     ...["look_up", "answer", "state", "show", "stop", "refuse", "linger", "hang"].map((name) => ({
       name,
@@ -51,11 +61,15 @@ function pluginServer() {
       inputSchema,
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
+    send,
     {
-      name: "send",
-      inputSchema,
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-      _meta: { "heliasar/message-review": { tool: "show", arguments: ["name"], digest: "name" } },
+      ...send,
+      name: "send_checked",
+      outputSchema: {
+        type: "object",
+        properties: { status: { type: "string" } },
+        required: ["status"],
+      },
     },
   ];
   const run = async (id: number, tool: string, { name }: { name: string }) => {
@@ -326,13 +340,20 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     async send(signal?: AbortSignal, tool = "send") {
       const card = Promise.withResolvers<string>();
       const answer = Promise.withResolvers<boolean>();
-      const authorize: PortableMcpCallAuthorization = ({ message }) => {
+      const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+      const authorize: PortableMcpCallAuthorization = ({ message, outcome }) => {
         card.resolve(message?.text ?? "");
+        ended.resolve(outcome);
         return answer.promise;
       };
       const result = pool.callTool(id, tool, { name: "v1" }, { authorize, signal });
       result.catch(card.reject);
-      return { shown: await card.promise, approve: () => answer.resolve(true), result };
+      return {
+        shown: await card.promise,
+        approve: () => answer.resolve(true),
+        result,
+        cameTo: ended.promise,
+      };
     },
     disable: () => ledger.plugins.setEnabled("notes", false),
     evict: () => pool.evict(id),
@@ -578,6 +599,60 @@ describe.each<Transport>(["http", "stdio"])("a card whose %s connection was lost
 });
 
 describe("a card", () => {
+  // A server may send the very codes with which the client reports its own trouble.
+  test.each<[string, object]>([
+    ["a result", { result: { content: [{ type: "text", text: "No such chat" }], isError: true } }],
+    ["a protocol error", { error: { code: -32603, message: "No such chat" } }],
+    ["a timeout of its own", { error: { code: -32001, message: "No such chat" } }],
+    ["a lost connection of its own", { error: { code: -32000, message: "No such chat" } }],
+  ])("hears that the plugin answered what it allowed with an error: %s", async (_name, answer) => {
+    await using plugin = await connectedPlugin("http");
+    const sending = await plugin.send();
+    plugin.web.instead = ({ id, method }) =>
+      method === "tools/call" ? Response.json({ jsonrpc: "2.0", id, ...answer }) : undefined;
+    sending.approve();
+    const said = await sending.result.then(({ text }) => text, String);
+    expect(said).toContain("No such chat");
+    expect(said).not.toContain("no answer");
+    expect(await sending.cameTo).toBe("refused");
+  });
+
+  test("hears that the plugin answered when Overseer cannot read the answer", async () => {
+    // The client refuses the first, the pool the second.
+    for (const result of [{ content: "Sent" }, { content: [], structuredContent: { sent: 1 } }]) {
+      await using plugin = await connectedPlugin("http");
+      const sending = await plugin.send(undefined, "send_checked");
+      plugin.web.instead = ({ id, method }) =>
+        method === "tools/call" ? Response.json({ jsonrpc: "2.0", id, result }) : undefined;
+      sending.approve();
+      const said = await sending.result.then(({ text }) => text, String);
+      expect(said).toContain("The plugin answered");
+      expect(said).toContain("may or may not have been sent");
+      expect(await sending.cameTo).toBe("unreadable");
+    }
+  });
+
+  test("does not take a lost connection or a call that ran out of time for an answer", async () => {
+    for (const ending of ["lost", "late"] as const) {
+      await using plugin = await connectedPlugin("http");
+      const sending = await plugin.send();
+      using timers = stoppedClock();
+      const asked = Promise.withResolvers<void>();
+      plugin.web.instead = ({ method }) => {
+        if (method !== "tools/call") return undefined;
+        asked.resolve();
+        return new Promise<Response>(() => {});
+      };
+      sending.approve();
+      sending.result.catch(() => {});
+      await asked.promise;
+      if (ending === "lost") await plugin.evict();
+      else await timers.pass(120_000);
+      await expect(sending.result).rejects.toThrow("may or may not have been sent");
+      expect(await sending.cameTo).toBe("unknown");
+    }
+  });
+
   test("sends nothing when its connection was lost and the message is another one now", async () => {
     await using plugin = await connectedPlugin("http");
     const sending = await plugin.send();
@@ -633,6 +708,7 @@ describe("a card", () => {
     const refused = await sending.result.catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(PortableMcpAuthRequiredError);
     expect(String(refused)).toMatch(nothingSent);
+    expect(await sending.cameTo).toBe("not_run");
     expect(plugin.server.state.sent).toBe(0);
   });
 
@@ -642,6 +718,7 @@ describe("a card", () => {
     plugin.web.accepted = "expired";
     sending.approve();
     await sending.result;
+    expect(await sending.cameTo).toBe("done");
     expect(plugin.web.sentAs).toEqual(["Bearer access-1"]);
   });
 });

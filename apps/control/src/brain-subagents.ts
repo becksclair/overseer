@@ -23,6 +23,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
+import type { OwnerCardNews } from "./plugin-approvals.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -253,6 +254,8 @@ export type BrainSubagentCoordinatorOptions = {
    * anyone but the owner may not, and their workers answer in plain text as before.
    */
   allowResults?: (voiceSessionId: string) => boolean;
+  /** What the main Brain has not heard about the cards on the owner's screen. */
+  ownerCardNews?: (voiceSessionId: string, threadGeneration: number) => OwnerCardNews | undefined;
   /** A file the owner attached in this session, for a plugin worker to pass on. */
   readUpload?: (voiceSessionId: string, id: string) => ReturnType<ReadUpload>;
   /** The models this daemon has credentials for. Without it no profile can run. */
@@ -708,6 +711,11 @@ export class BrainSubagentCoordinator {
     }
     const result = this.results.get(record);
     if (result && !unheard) this.#feed.told(result);
+    // The owner can answer a card while she works, and her last word on it would be out of date.
+    const news = unheard
+      ? undefined
+      : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
+    news?.accepted();
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
@@ -716,6 +724,7 @@ export class BrainSubagentCoordinator {
           ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app."
           : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
+      ...(news && { ownerCards: news.text }),
     };
   }
 

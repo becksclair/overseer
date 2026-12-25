@@ -123,11 +123,11 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
 function Fence({
   node,
   options,
-  sessionId,
+  row: { id: rowId, sessionId, createdAt },
 }: {
   node: Element | undefined;
   options: ChatTimelineOptions;
-  sessionId?: string;
+  row: ChatTimelineRow;
 }) {
   const codeElement = node?.children.find(
     (child) => child.type === "element" && child.tagName === "code",
@@ -190,6 +190,13 @@ function Fence({
         <EditableTableCard
           table={table}
           onSubmit={onSubmit ? (markdown) => onSubmit(markdown, sessionId) : undefined}
+          edits={options.tableEdits}
+          place={{
+            key: `${rowId}:${node?.position?.start.offset}`,
+            rowId,
+            sessionId,
+            at: Date.parse(createdAt ?? "") || undefined,
+          }}
         />
       );
     }
@@ -254,15 +261,21 @@ export function ChatMarkdown({
   row: ChatTimelineRow;
   options: ChatTimelineOptions;
 }) {
+  const latest = useRef({ row, options });
+  latest.current = { row, options };
+  // The same components with every change, so that nothing the reader has open or edits is lost.
   const renderers = useMemo<Components>(() => {
+    const now = () => latest.current;
     const openLink = (event: MouseEvent<HTMLAnchorElement>) => {
-      if (!options.openLink || event.button > 1) return;
+      const { openLink: open } = now().options;
+      if (!open || event.button > 1) return;
       event.preventDefault();
-      options.openLink(event.currentTarget.href);
+      open(event.currentTarget.href);
     };
     const showMedia = (source: string, label: string, imageSyntax: boolean) => {
+      const { assets, sessionId } = now().row;
       const id = assetId(source);
-      const asset = row.assets?.find((item) => item.id === id);
+      const asset = assets?.find((item) => item.id === id);
       if (id !== undefined && !asset) return <span>{label || "Attachment"} · Unavailable</span>;
       const kind = asset?.kind ?? mediaKind(source) ?? (imageSyntax ? "image" : undefined);
       if (!kind) return undefined;
@@ -272,19 +285,20 @@ export function ChatMarkdown({
           source={source}
           kind={kind}
           title={asset?.title || label || source.split("/").at(-1) || "Attachment"}
-          options={options}
-          sessionId={row.sessionId}
+          options={now().options}
+          sessionId={sessionId}
         />
       );
     };
-    const request = options.apparition;
     return {
-      ...(row.role === "assistant" && {
-        p: ({ children, className }) => (
-          <p className={className}>{embedApparitionScenes(children, request)}</p>
-        ),
-      }),
-      pre: ({ node }) => <Fence node={node} options={options} sessionId={row.sessionId} />,
+      p: ({ children, className }) => (
+        <p className={className}>
+          {now().row.role === "assistant"
+            ? embedApparitionScenes(children, now().options.apparition)
+            : children}
+        </p>
+      ),
+      pre: ({ node }) => <Fence node={node} {...now()} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
           <MathExpression value={String(children)} block={false} />
@@ -300,7 +314,7 @@ export function ChatMarkdown({
             title={title}
             containsMedia={node !== undefined && containsImage(node)}
             openLink={openLink}
-            preview={options.githubPreview}
+            preview={now().options.githubPreview}
           >
             {children}
           </MarkdownLink>
@@ -309,7 +323,7 @@ export function ChatMarkdown({
         )),
       table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
     };
-  }, [options, row.assets, row.role, row.sessionId]);
+  }, []);
 
   // Append unmentioned attachments after parsing, so code examples and escaped Markdown
   // never hide a real attachment and reference-style links resolve like inline links.

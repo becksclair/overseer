@@ -2,7 +2,54 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { syntheticWhatsApp, whatsappPlugin } from "./synthetic-whatsapp.ts";
+import { syntheticWhatsApp, whatsappPlugin, type SendFault } from "./synthetic-whatsapp.ts";
+
+/** A connector with a chat to write to, called the way the daemon does. */
+async function connector(sendFault: SendFault) {
+  const home = await mkdtemp(join(tmpdir(), "synthetic-whatsapp-"));
+  const whatsapp = syntheticWhatsApp(() => ({}), {
+    drafts: [{ id: "open", kind: "direct", name: "Ada" }],
+    sendFault,
+  });
+  await whatsapp.plugin.setup(home, "http://127.0.0.1:1");
+  const config = join(home, ".overseer", "plugins", whatsappPlugin, ".mcp.json");
+  const { url } = JSON.parse(await readFile(config, "utf8")).mcpServers.whatsapp;
+  const post = (method: string, params: object = {}) =>
+    fetch(url, { method: "POST", body: JSON.stringify({ id: 1, method, params }) });
+  const tool = (name: string, args: object) => post("tools/call", { name, arguments: args });
+  const prepared = await (await tool("prepare_draft", { chat_id: "open", text: "Monday?" })).json();
+  const { proposal_id, proof } = prepared.result.structuredContent;
+  return {
+    whatsapp,
+    post,
+    show: async () => (await tool("show_draft", { proposal_id, proof })).text(),
+    send: () => tool("confirm_draft", { proposal_id, proof, decision: "send" }),
+    async [Symbol.asyncDispose]() {
+      whatsapp.stop();
+      await rm(home, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a connector that never answers a send leaves open whether it went out, and counts a second", async () => {
+  await using fake = await connector("no_answer");
+  expect((await fake.send()).ok).toBe(false);
+  expect(await fake.show()).toContain("may or may not have gone out");
+  expect(fake.whatsapp.drafts()).toEqual([{ to: "Ada", text: "Monday?", status: "unconfirmed" }]);
+  await fake.send();
+  expect(fake.whatsapp.drafts()).toMatchObject([{ sends: 2 }]);
+});
+
+test("a connector replaced under a card says so while it is read, and has other tools after that", async () => {
+  await using fake = await connector("not_run");
+  const tools = async () => {
+    await fake.post("initialize");
+    return (await fake.post("tools/list")).text();
+  };
+  const before = await tools();
+  expect(await fake.show()).toContain("notifications/tools/list_changed");
+  expect(await tools()).not.toBe(before);
+});
 
 test("a chat that cannot be written to says why, and a slow answer is waited for", async () => {
   const home = await mkdtemp(join(tmpdir(), "synthetic-whatsapp-"));

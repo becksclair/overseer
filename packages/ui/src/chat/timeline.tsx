@@ -49,6 +49,7 @@ import { createRange } from "./range.ts";
 import { createRecords } from "./records.ts";
 import { SubagentRow } from "./subagent.tsx";
 import type { Findable } from "./search.tsx";
+import { createTableEdits } from "../table-edits.ts";
 import "./timeline.css";
 
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
@@ -814,8 +815,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   }
   let empty: string | undefined = container.textContent.trim();
   let assistantName = options.assistantName?.trim() || "Kate";
+  const tableEdits = createTableEdits({ onLost: options.onLostTable });
   const baseOptions: ChatTimelineOptions = {
     ...options,
+    tableEdits,
     writesTo: isOwn,
     onRetryBrief:
       options.onRetryBrief && ((callId) => options.onRetryBrief!(callId, callLegs.get(callId))),
@@ -1050,6 +1053,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     hydrated = true;
     if (options.searchButton) options.searchButton.hidden = !canSearch();
     leaveGoneCall();
+    tableEdits.release(
+      ({ rowId, sessionId, at = since }) =>
+        !isOwn(sessionId) || (at > since && records.get(rowId!) === undefined),
+    );
     const rows = records.rows();
     cards ??= Array.from(calls.values());
     const marks = {
@@ -1370,6 +1377,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       closeCall();
       removeCallView();
       clearMotionMarks();
+      tableEdits.clear();
       empty = message;
       chat.reset();
       render();

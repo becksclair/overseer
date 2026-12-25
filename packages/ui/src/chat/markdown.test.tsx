@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { mountComponent, type RenderedElement } from "../component-fixture.ts";
 import { ChatMarkdown } from "./markdown.tsx";
-import { groupRows, type ChatAsset } from "./model.ts";
+import { groupRows, type ChatAsset, type ChatTimelineRow } from "./model.ts";
 
 function render(text: string, assets: ChatAsset[] = []) {
   return renderToStaticMarkup(
@@ -244,4 +245,17 @@ test("a table of another leg can only be read, and says where it can be edited, 
   expect(table("earlier")).not.toContain("You can edit");
   expect(table("earlier")).not.toContain("<input");
   expect(table("phone")).toContain("<input");
+});
+
+test("a message keeps its parts when what it is shown with changes", () => {
+  const text = "```editable-table\n| Day |\n|---|\n| Mon |\n```";
+  const row: ChatTimelineRow = { id: "row", role: "assistant", text, sessionId: "phone" };
+  const shown = mountComponent(ChatMarkdown, { row, options: {} });
+  const parts = () => (shown.tree() as RenderedElement).props.components;
+  const before = parts();
+  shown.setProps({ row: { ...row, assets: [] }, options: { assistantName: "Kate" } });
+  // Another component in its place would begin anew, for example with the table as it was.
+  expect(parts().pre).toBe(before.pre);
+  const fence = parts().pre({}) as RenderedElement;
+  expect(fence.props.options).toEqual({ assistantName: "Kate" });
 });

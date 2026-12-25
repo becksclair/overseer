@@ -11,7 +11,8 @@ import type { Appended } from "./live-awareness-tap.ts";
 
 export type AwarenessCheck = {
   id: string;
-  status: "pass" | "fail" | "review" | "unverified";
+  /** `invalid`: the trial itself was spoiled, so this says nothing either way. */
+  status: "pass" | "fail" | "review" | "unverified" | "invalid";
   detail: string;
 };
 

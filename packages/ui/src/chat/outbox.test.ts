@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { commandEnvelopeSchema } from "@overseer/protocol";
+import { createDraft } from "./draft.ts";
 import {
   createOutbox,
   Interrupted,
@@ -12,9 +13,13 @@ import {
 
 ownClock();
 
+const OWNER = "enrolment-1";
+
 /** A phone with its storage, and a daemon that takes messages while it can be reached. */
-function setup(store: UnsentStore = memory()) {
+function setup(store: UnsentStore = memory(), texts = new Texts()) {
   const phone = {
+    /** What is in the composer. */
+    typed: "",
     isConnected: true,
     /** Sent, but the daemon's answer to it is lost with the connection. */
     losesAnswer: false,
@@ -25,11 +30,18 @@ function setup(store: UnsentStore = memory()) {
     /** The daemon forgot these commands, because it never had them. */
     unknown: new Set<string>(),
     settled: [] as string[],
+    /** Every command that was sent. */
+    sent: [] as MessageCommand[],
+    warnings: [] as string[],
+    /** What the app does with a change. */
+    onChange() {},
   };
+  const draft = createDraft({ storage: texts, key: "draft", text: () => phone.typed });
   const taken = new Set<string>();
   const files = new Map<string, string[]>();
   const outbox = createOutbox({
     store,
+    keep: draft.save,
     canSend: () => phone.isConnected,
     hasArrived: ({ taskId }) => phone.heard.has(taskId),
     async prepare(message) {
@@ -39,7 +51,9 @@ function setup(store: UnsentStore = memory()) {
       );
       return commandOf(message);
     },
-    async send({ commandId, taskId, payload }) {
+    async send(command) {
+      const { commandId, taskId, payload } = command;
+      phone.sent.push(command);
       await Bun.sleep(100);
       if (!phone.isConnected) throw new Interrupted("gone");
       if (phone.unknown.delete(commandId)) throw new NeverArrived("unknown");
@@ -55,34 +69,83 @@ function setup(store: UnsentStore = memory()) {
     },
     onSettled: ({ text }, error) =>
       phone.settled.push(error === undefined ? text : `${text}: ${(error as Error).message}`),
-    onChange() {},
+    onChange: () => phone.onChange(),
+    warn: (text) => phone.warnings.push(text),
   });
-  const waiting = () => outbox.waiting().map(({ title }) => title);
-  return { phone, outbox, waiting, store };
+  const waiting = () =>
+    outbox.waiting().map(({ title, isEnding }) => (isEnding ? `${title}: cancelling` : title));
+  return {
+    phone,
+    outbox,
+    waiting,
+    store,
+    texts,
+    /** What the app does when it starts. */
+    async start(owner = OWNER) {
+      const kept = draft.open(owner);
+      phone.typed = kept.text;
+      if (draft.dropSent(await outbox.restore(owner, kept))) phone.typed = "";
+    },
+    type(text: string) {
+      phone.typed = text;
+      draft.save(outbox.unstored());
+    },
+    /** What the app does when the owner sends what they typed. */
+    submit() {
+      const text = phone.typed.trim();
+      const ids = draft.take(text);
+      phone.typed = "";
+      return outbox.add(text, [], { ids });
+    },
+    signOut() {
+      draft.forget();
+      outbox.clear();
+    },
+  };
+}
+/** Small storage that can be full, which refuses to write and can still delete. */
+class Texts {
+  isFull = false;
+  readonly kept = new Map<string, string>();
+  getItem(key: string) {
+    return this.kept.get(key) ?? null;
+  }
+  setItem(key: string, value: string) {
+    if (this.isFull) throw new DOMException("Full", "QuotaExceededError");
+    this.kept.set(key, value);
+  }
+  removeItem(key: string) {
+    this.kept.delete(key);
+  }
+  /** What is there if the app is closed now. */
+  asOfNow() {
+    const copy = new Texts();
+    for (const [key, value] of this.kept) copy.setItem(key, value);
+    return copy;
+  }
 }
 /** Storage that fails as often as it is told to. */
 function memory() {
-  let saved: UnsentMessage[] = [];
+  const saved = new Map<string, UnsentMessage[]>();
   const store = {
     failingLoads: 0,
     failingSaves: 0,
-    async load() {
+    async load(owner: string) {
       if (store.failingLoads-- > 0) throw new Error("Aborted");
       store.failingLoads = 0;
-      return saved;
+      return (saved.get(owner) ?? []).map((message) => Object.assign({}, message));
     },
-    async save(messages: readonly UnsentMessage[]) {
+    async save(owner: string, messages: readonly UnsentMessage[]) {
       const copy = messages.map((message) => ({ ...message }));
       if (store.failingSaves-- > 0) throw new Error("Aborted");
       store.failingSaves = 0;
-      saved = copy;
+      saved.clear();
+      saved.set(owner, copy);
     },
   };
   return store;
 }
-let commands = 0;
-function commandOf({ taskId, text }: UnsentMessage): MessageCommand {
-  const commandId = `command-${++commands}`;
+function commandOf({ taskId, commandId, text }: UnsentMessage): MessageCommand {
   return commandEnvelopeSchema.parse({
     protocolVersion: 1,
     sessionId: "phone",
@@ -99,9 +162,9 @@ function commandOf({ taskId, text }: UnsentMessage): MessageCommand {
   }) as MessageCommand;
 }
 
-async function started(store?: UnsentStore) {
-  const all = setup(store);
-  await all.outbox.restore();
+async function started(store?: UnsentStore, texts?: Texts) {
+  const all = setup(store, texts);
+  await all.start();
   return all;
 }
 
@@ -117,12 +180,12 @@ test("a message goes at once, and what is written without a connection goes in o
   outbox.add("Two", []);
   const taken = outbox.add("Never mind", []);
   expect(waiting()).toEqual(["One", "Two", "Never mind"]);
-  expect(outbox.cancel(taken.taskId)).toBe(true);
+  expect(await outbox.cancel(taken.taskId)).toBe(true);
   phone.isConnected = true;
   void outbox.flush();
   // It keeps its row until it arrived, and cannot be taken back any more.
   expect(waiting()).toEqual(["One", "Two"]);
-  expect(outbox.cancel(one.taskId)).toBe(false);
+  expect(await outbox.cancel(one.taskId)).toBe(false);
   await Bun.sleep(1_000);
   expect(phone.arrived).toEqual(["Now", "One + photo.jpg", "Two"]);
   expect(waiting()).toEqual([]);
@@ -167,58 +230,47 @@ test("what was not sent is still there after the app was closed, until the devic
   const after = setup(before.store);
   after.outbox.add("After", []);
   expect(after.phone.arrived).toEqual([]);
-  await after.outbox.restore();
+  await after.start();
   await Bun.sleep(1_000);
   expect(after.phone.arrived).toEqual(["Before", "After"]);
-  expect(await after.store.load()).toEqual([]);
+  expect(await after.store.load(OWNER)).toEqual([]);
 
   after.phone.isConnected = false;
   after.outbox.add("Private", []);
   after.outbox.clear();
-  expect(await after.store.load()).toEqual([]);
+  expect(await after.store.load(OWNER)).toEqual([]);
   expect(after.waiting()).toEqual([]);
 
   const signedOut = setup(before.store);
   before.outbox.add("Of the last owner", []);
-  const restoring = signedOut.outbox.restore();
+  const restoring = signedOut.start();
   signedOut.outbox.clear();
   await restoring;
   expect(signedOut.waiting()).toEqual([]);
-  expect(await signedOut.store.load()).toEqual([]);
+  expect(await signedOut.store.load(OWNER)).toEqual([]);
 });
 
 test("a message that may have arrived goes again as exactly the same command, also after a restart", async () => {
   const { phone, outbox, store } = await started();
   phone.losesAnswer = true;
-  outbox.add("Once", []);
+  const { taskId, commandId } = outbox.add("Once", []);
   await Bun.sleep(1_000);
-  const [kept] = await store.load();
+  expect(await store.load(OWNER)).toEqual([expect.objectContaining({ taskId, commandId })]);
 
-  const after = setup(store);
-  const again: MessageCommand[] = [];
-  after.phone.isConnected = false;
-  await after.outbox.restore();
-  expect(after.outbox.has(kept!.taskId)).toBe(true);
-  const sender = createOutbox({
-    store,
-    canSend: () => true,
-    hasArrived: () => false,
-    prepare: () => Promise.reject(new Error("It has a command already")),
-    send: async (command) => again.push(command),
-    onSettled() {},
-    onChange() {},
-  });
-  await sender.restore();
-  await Bun.sleep(100);
-  expect(again).toEqual([kept!.command!]);
-  expect(await store.load()).toEqual([]);
+  const after = await started(store);
+  await Bun.sleep(1_000);
+  expect(after.phone.sent).toEqual(phone.sent.slice(0, 1));
+  expect(await store.load(OWNER)).toEqual([]);
 });
 
-test("a command that certainly never arrived is replaced", async () => {
+test("a command that certainly never arrived goes anew, with the same ID", async () => {
   const { phone, outbox } = await started();
-  phone.unknown.add(`command-${commands + 1}`);
-  outbox.add("Second try", []);
+  const ids = { taskId: "task", commandId: "command" };
+  phone.unknown.add("command");
+  outbox.add("Second try", [], { ids });
   await Bun.sleep(1_000);
+  expect(phone.sent.map(({ commandId }) => commandId)).toEqual(["command", "command"]);
+  expect(phone.sent[1]).not.toBe(phone.sent[0]!);
   expect(phone.arrived).toEqual(["Second try"]);
   expect(phone.settled).toEqual(["Second try"]);
 });
@@ -230,30 +282,168 @@ test("a message that is not stored yet is known as such, and storing it is tried
   store.failingSaves = 2;
   const message = outbox.add("Keep this", []);
   await Bun.sleep(100);
-  expect(outbox.unstored()).toEqual([message]);
-  expect(await store.load()).toEqual([]);
+  expect(outbox.unstored()).toEqual({ messages: [message], dropped: [] });
+  expect(await store.load(OWNER)).toEqual([]);
 
   await Bun.sleep(5_000);
-  expect(outbox.unstored()).toEqual([]);
-  expect((await store.load()).map(({ text }) => text)).toEqual(["Keep this"]);
+  expect(outbox.unstored()).toEqual({ messages: [], dropped: [] });
+  expect((await store.load(OWNER)).map(({ text }) => text)).toEqual(["Keep this"]);
 });
 
-test("a stored message does not go with a command that is not stored", async () => {
+test("a message goes also if no storage takes it, and sent again after that it is the same", async () => {
   const store = memory();
-  const { phone, outbox } = await started(store);
-  phone.isConnected = false;
-  outbox.add("Only once", []);
+  const texts = new Texts();
+  const before = await started(store, texts);
+  before.type("Book the table");
+  store.failingSaves = Infinity;
+  texts.isFull = true;
+  before.phone.losesAnswer = true;
+  before.submit();
+  await Bun.sleep(300);
+  expect(before.phone.arrived).toEqual(["Book the table"]);
+  expect(before.phone.warnings).toHaveLength(1);
+
+  // The app was closed. All that is left is what was typed.
+  const after = await started(memory(), texts);
+  expect(after.phone.typed).toBe("Book the table");
+  after.submit();
+  await Bun.sleep(300);
+  expect(after.phone.sent[0]!.commandId).toBe(before.phone.sent[0]!.commandId);
+  expect(after.phone.sent[0]!.taskId).toBe(before.phone.sent[0]!.taskId);
+});
+
+test("what the storage does not take is in the draft, with the command it went with", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const before = await started(store, texts);
+  store.failingSaves = Infinity;
+  before.type("Water the plants");
+  before.phone.losesAnswer = true;
+  before.submit();
+  before.type("Something else");
+  await Bun.sleep(300);
+
+  const left = texts.asOfNow();
+  const after = await started(memory(), left);
+  // It is on its way again, and not in the composer as well.
+  expect(after.phone.typed).toBe("Something else");
+  await Bun.sleep(300);
+  expect(after.phone.sent).toEqual(before.phone.sent.slice(0, 1));
+  await Bun.sleep(1_000);
+  expect(left.getItem("draft")).not.toContain("Water");
+});
+
+test("a message is never in the composer and among those that wait", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const before = await started(store, texts);
+  before.phone.isConnected = false;
+  before.type("Only once");
+  // The app is closed after the storage has it and before the draft is written again.
+  texts.isFull = true;
+  const { taskId } = before.submit();
+  const left = texts.asOfNow();
   await Bun.sleep(100);
-  store.failingSaves = 1;
+  expect(left.getItem("draft")).toContain("Only once");
+
+  const after = setup(store, left);
+  after.phone.isConnected = false;
+  await after.start();
+  expect(after.phone.typed).toBe("");
+  expect(after.waiting()).toEqual(["Only once"]);
+  expect(after.outbox.has(taskId)).toBe(true);
+});
+
+test("an edited text is another message than the one it was before", async () => {
+  const texts = new Texts();
+  (await started(memory(), texts)).type("Call Mira");
+  const ids: string[] = [];
+  for (const text of ["Call Mira", "Call Mira ", "Call Mira at noon"]) {
+    const after = await started(memory(), texts.asOfNow());
+    after.type(text);
+    after.submit();
+    await Bun.sleep(300);
+    ids.push(after.phone.sent[0]!.commandId);
+  }
+  expect(ids[1]).toBe(ids[0]!);
+  expect(ids[2]).not.toBe(ids[0]!);
+});
+
+test("a message that lost its files is handed back instead of going without them", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const before = await started(store, texts);
+  before.phone.isConnected = false;
+  store.failingSaves = Infinity;
+  before.outbox.add("Look at this", [new File(["x"], "photo.jpg")]);
+
+  const after = await started(memory(), texts);
+  await Bun.sleep(300);
+  expect(after.phone.sent).toEqual([]);
+  expect(after.phone.settled).toEqual([
+    "Look at this: The files of this message were lost. Add them again before you send it.",
+  ]);
+});
+
+test("a message is cancelled once nothing can bring it back, and cannot go before that", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const { phone, outbox, waiting } = await started(store, texts);
+  phone.isConnected = false;
+  const message = outbox.add("Never mind", []);
+  outbox.add("Still wanted", []);
+  await Bun.sleep(100);
+  store.failingSaves = 2;
+  texts.isFull = true;
+  let isCancelled = false;
+  void outbox.cancel(message.taskId).then((done) => (isCancelled = done));
+  await Bun.sleep(100);
+  expect(isCancelled).toBe(false);
+  expect(waiting()).toEqual(["Never mind: cancelling", "Still wanted"]);
   phone.isConnected = true;
   void outbox.flush();
-  await Bun.sleep(300);
-  expect(phone.arrived).toEqual([]);
   await Bun.sleep(5_000);
-  expect(phone.arrived).toEqual(["Only once"]);
+  expect(isCancelled).toBe(true);
+  expect(phone.arrived).toEqual(["Still wanted"]);
+  expect(waiting()).toEqual([]);
 });
 
-test("what could not be read is not overwritten, and comes back once it can be", async () => {
+test("a message stays cancelled after a restart although the storage still has it", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const before = await started(store, texts);
+  before.phone.isConnected = false;
+  const message = before.outbox.add("Never mind", []);
+  await Bun.sleep(100);
+  store.failingSaves = 1;
+  expect(await before.outbox.cancel(message.taskId)).toBe(true);
+  expect(await store.load(OWNER)).toHaveLength(1);
+
+  const after = await started(store, texts);
+  await Bun.sleep(1_000);
+  expect(after.phone.sent).toEqual([]);
+  expect(await store.load(OWNER)).toEqual([]);
+  expect(texts.getItem("draft")).toBeNull();
+});
+
+test("nothing that the app does with a message stops the ones after it", async () => {
+  const { phone, outbox } = await started();
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    phone.onChange = () => {
+      throw new DOMException("Full", "QuotaExceededError");
+    };
+    outbox.add("One", []);
+    outbox.add("Two", []);
+    await Bun.sleep(1_000);
+    expect(phone.arrived).toEqual(["One", "Two"]);
+    expect(errors).toHaveBeenCalled();
+  } finally {
+    errors.mockRestore();
+  }
+});
+
+test("new messages wait for the older ones that cannot be read yet", async () => {
   const store = memory();
   const before = await started(store);
   before.phone.isConnected = false;
@@ -261,14 +451,74 @@ test("what could not be read is not overwritten, and comes back once it can be",
   await Bun.sleep(100);
 
   store.failingLoads = 3;
-  const { phone, outbox } = setup(store);
-  void outbox.restore();
+  const { phone, outbox, start } = setup(store);
+  void start();
+  outbox.add("New", []);
+  await Bun.sleep(1_000);
+  expect(phone.arrived).toEqual([]);
+  await Bun.sleep(4_000);
+  expect(phone.arrived).toEqual(["From before", "New"]);
+  expect(phone.warnings).toEqual([]);
+});
+
+test("they do not wait forever, and the owner is told", async () => {
+  const store = memory();
+  const before = await started(store);
+  before.phone.isConnected = false;
+  before.outbox.add("From before", []);
   await Bun.sleep(100);
-  // New messages do not wait for the storage.
-  const fresh = outbox.add("New", []);
-  expect(outbox.unstored()).toEqual([fresh]);
-  await Bun.sleep(300);
+
+  store.failingLoads = 7;
+  const { phone, outbox, start } = setup(store);
+  void start();
+  outbox.add("New", []);
+  await Bun.sleep(11_000);
   expect(phone.arrived).toEqual(["New"]);
-  await Bun.sleep(5_000);
+  expect(phone.warnings).toEqual([
+    "Messages from before could not be read yet. New ones go first, and the older ones follow.",
+  ]);
+  await Bun.sleep(60_000);
+  // What could not be read was not overwritten.
   expect(phone.arrived).toEqual(["New", "From before"]);
+});
+
+test("nothing of an enrolment goes to the next one, also if it cannot be deleted", async () => {
+  const store = memory();
+  const texts = new Texts();
+  const before = await started(store, texts);
+  before.phone.isConnected = false;
+  before.type("Half a thought");
+  before.outbox.add("Private", []);
+  await Bun.sleep(100);
+  store.failingSaves = Infinity;
+  // Not even the draft can be deleted.
+  texts.removeItem = () => {
+    throw new Error("Aborted");
+  };
+  before.signOut();
+  expect(before.waiting()).toEqual([]);
+  await Bun.sleep(100);
+  expect(await store.load(OWNER)).toHaveLength(1);
+  store.failingSaves = 0;
+
+  const after = setup(store, texts);
+  await after.start("enrolment-2");
+  await Bun.sleep(1_000);
+  expect(after.phone.sent).toEqual([]);
+  expect(after.phone.typed).toBe("");
+  after.outbox.add("Mine", []);
+  await Bun.sleep(100);
+  // The first thing that is stored removes it.
+  expect(await store.load(OWNER)).toEqual([]);
+});
+
+test("a message that was on its way at sign-out does not hold up those of the next enrolment", async () => {
+  const { phone, outbox, start, signOut } = await started();
+  outbox.add("Old", []);
+  await Bun.sleep(50);
+  signOut();
+  await start("enrolment-2");
+  outbox.add("New", []);
+  await Bun.sleep(120);
+  expect(phone.settled).toEqual(["New"]);
 });

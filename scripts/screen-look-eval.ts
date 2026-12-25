@@ -1,6 +1,8 @@
 /**
- * Counts, with the real classifier and no call, how often it looks at the screen when nobody asked
- * and how often it misses a request to look. Costs a fraction of a cent a run.
+ * Counts, with the real classifier and no call, how often it looks at the screen when nobody asked,
+ * how often it misses a request to look, and on a Mac how often it misses one to do something.
+ * With a camera on beside an offered phone screen it also counts how often the wrong one is read.
+ * Costs a fraction of a cent a run.
  *
  * Usage: bun scripts/screen-look-eval.ts [--runs 3] [--group tuning|held] [--verbose]
  */
@@ -11,17 +13,33 @@ import {
   type TurnIntentRequest,
 } from "../packages/provider-openai/src/intent.ts";
 import { projectOpenAiKey } from "./project-env.ts";
-import { SCREEN_TURNS, type ScreenTurn } from "./screen-look-set.ts";
+import {
+  MAC_TURNS,
+  SCREEN_TURNS,
+  SOURCE_TURNS,
+  type ScreenTurn,
+  type SourceTurn,
+} from "./screen-look-set.ts";
 
-/** The calls a screen can be looked at on: without Computer Use, briefed at the start, and with it. */
+const BRIEFED = {
+  ownerBriefingCovers: ["episodes", "calendar", "reminders", "now_md", "memory"],
+} as const;
+/** The calls a screen can be looked at on. A call on the Mac starts with Computer Use off. */
 export const CALLS: Record<string, Partial<TurnIntentRequest>> = {
   plain: {},
   "phone screen offered": { screenOffered: true },
-  briefed: { ownerBriefingCovers: ["episodes", "calendar", "reminders", "now_md", "memory"] },
+  "phone screen offered, camera on": { screenOffered: true, cameraOn: true },
+  briefed: BRIEFED,
+  Mac: { desktopMode: "read", assistantName: "Kate" },
+  "Mac, briefed": { desktopMode: "read", assistantName: "Kate", ...BRIEFED },
   "Computer Use": { desktopMode: "on", assistantName: "Kate" },
+  "Computer Use, briefed": { desktopMode: "on", assistantName: "Kate", ...BRIEFED },
 };
 
-export const asRequest = (turn: ScreenTurn, call: Partial<TurnIntentRequest>) => ({
+export const asRequest = (
+  turn: Pick<ScreenTurn, "before" | "said" | "activeTask">,
+  call: Partial<TurnIntentRequest>,
+) => ({
   dialogue: [
     ...turn.before.slice(-6).map((text, index, { length }) => ({
       role: (length - index) % 2 ? ("assistant" as const) : ("user" as const),
@@ -33,8 +51,26 @@ export const asRequest = (turn: ScreenTurn, call: Partial<TurnIntentRequest>) =>
   allowHangup: true,
   analysis: "available" as const,
   ...(turn.activeTask && { activeTask: turn.activeTask }),
+  // The gateway passes on what she just asked only while she may operate the Mac.
+  ...(call.desktopMode === "on" &&
+    turn.before.at(-1)!.includes("?") && { assistantAsked: turn.before.at(-1)! }),
   ...call,
 });
+
+/** What the turn has read: the phone's screen, or what the camera saw. Neither is `nothing`. */
+const readOf = (intent: string, about?: "yes" | "unclear") =>
+  intent !== "visual" ? "nothing" : about === "yes" ? "phone" : "camera";
+
+/** The voice model sees the live camera itself, so a camera turn may well read nothing. */
+const isWrongSource = ({ at }: SourceTurn, read: string) =>
+  at === "phone" ? read !== "phone" : at === "camera" ? read === "phone" : read !== "nothing";
+
+/** An action that was only looked at counts as a look nobody asked for. */
+const faultOf = ({ look, action }: ScreenTurn, intent: string) => {
+  if (look) return intent === "visual" ? undefined : "missed";
+  if (intent === "visual") return "unasked";
+  return action && intent !== "desktop" ? "undone" : undefined;
+};
 
 if (import.meta.main) {
   const { values } = parseArgs({
@@ -46,7 +82,7 @@ if (import.meta.main) {
   });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("Needs OPENAI_API_KEY");
-  const turns = SCREEN_TURNS.filter(({ group }) => !values.group || group === values.group);
+  const inGroup = ({ group }: ScreenTurn) => !values.group || group === values.group;
   let failed = 0;
   const classify = createDecisionsClassifier({
     apiKey,
@@ -57,7 +93,8 @@ if (import.meta.main) {
     },
   });
   for (const [name, call] of Object.entries(CALLS)) {
-    const wrong = { unasked: [] as number[], missed: [] as number[] };
+    const turns = [...SCREEN_TURNS, ...(call.desktopMode ? MAC_TURNS : [])].filter(inGroup);
+    const wrong = { unasked: [] as number[], missed: [] as number[], undone: [] as number[] };
     const times: number[] = [];
     for (let run = 0; run < Number(values.runs); run++) {
       const verdicts: { turn: ScreenTurn; intent: string; answer?: TurnAnswer }[] = [];
@@ -66,22 +103,28 @@ if (import.meta.main) {
           ...(await Promise.all(
             turns.slice(at, at + 12).map(async (turn) => {
               let answer: TurnAnswer | undefined;
+              let about: "yes" | "unclear" | undefined;
               const started = performance.now();
               const intent = await classify({
                 ...asRequest(turn, call),
                 onAnswer: (given) => (answer = given),
+                onOfferedScreen: (told) => (about = told),
               });
               times.push(performance.now() - started);
-              return { turn, intent, answer };
+              // Beside a camera, a request to look is about the screen offered just before it.
+              const isMisread = turn.look && call.cameraOn && readOf(intent, about) === "camera";
+              return { turn, intent: isMisread ? "camera" : intent, answer };
             }),
           )),
         );
-      const errors = verdicts.filter(({ turn, intent }) => (intent === "visual") !== turn.look);
-      wrong.unasked.push(errors.filter(({ turn }) => !turn.look).length);
-      wrong.missed.push(errors.filter(({ turn }) => turn.look).length);
+      const errors = verdicts.filter(({ turn, intent }) => faultOf(turn, intent));
+      for (const kind of ["unasked", "missed", "undone"] as const)
+        wrong[kind].push(
+          errors.filter(({ turn, intent }) => faultOf(turn, intent) === kind).length,
+        );
       for (const { turn, intent, answer } of values.verbose ? verdicts : run ? [] : errors)
         console.log(
-          `  ${(intent === "visual") === turn.look ? "ok " : turn.look ? "MISSED " : "UNASKED"} ${intent} ${JSON.stringify(turn.said)} ${Object.entries(
+          `  ${(faultOf(turn, intent) ?? "ok").toUpperCase().padEnd(7)} ${intent} ${JSON.stringify(turn.said)} ${Object.entries(
             answer?.probabilities ?? {},
           )
             .toSorted(([, a], [, b]) => b - a)
@@ -90,11 +133,31 @@ if (import.meta.main) {
             .join(", ")}`,
         );
     }
-    const ordinary = turns.filter(({ look }) => !look).length;
+    const looks = turns.filter(({ look }) => look).length;
+    const actions = turns.filter(({ action }) => action).length;
     times.sort((a, b) => a - b);
     console.log(
-      `${name}: looked unasked ${wrong.unasked.join(", ")} of ${ordinary}; missed a request ${wrong.missed.join(", ")} of ${turns.length - ordinary}; median ${Math.round(times[Math.floor(times.length / 2)]!)} ms`,
+      `${name}: looked unasked ${wrong.unasked.join(", ")} of ${turns.length - looks}; missed a request ${wrong.missed.join(", ")} of ${looks}; ${actions ? `did not take up an action ${wrong.undone.join(", ")} of ${actions}; ` : ""}median ${Math.round(times[Math.floor(times.length / 2)]!)} ms`,
     );
   }
+  const turns = SOURCE_TURNS.filter(({ group }) => !values.group || group === values.group);
+  const wrong: number[] = [];
+  for (let run = 0; run < Number(values.runs); run++) {
+    const reads = await Promise.all(
+      turns.map(async (turn) => {
+        let about: "yes" | "unclear" | undefined;
+        const intent = await classify({
+          ...asRequest(turn, { screenOffered: true, cameraOn: true, saidSinceOffer: turn.since }),
+          onOfferedScreen: (told) => (about = told),
+        });
+        return { turn, read: readOf(intent, about) };
+      }),
+    );
+    const misread = reads.filter(({ turn, read }) => isWrongSource(turn, read));
+    wrong.push(misread.length);
+    for (const { turn, read } of values.verbose ? reads : misread)
+      console.log(`  ${JSON.stringify(turn.said)} is about ${turn.at}, read ${read}`);
+  }
+  console.log(`phone screen or camera: wrong source ${wrong.join(", ")} of ${turns.length}`);
   if (failed) throw new Error(`${failed} requests failed, so these counts are not complete`);
 }

@@ -19,7 +19,12 @@ export function operatorTask(event: EventEnvelope): string | undefined {
 }
 
 /** A request that waits, and how it begins. */
-export type HeldTask = { taskId: string; title: string };
+export type HeldTask = {
+  taskId: string;
+  title: string;
+  /** It is being cancelled. */
+  isEnding?: boolean;
+};
 
 /**
  * The requests a session holds until T3 Code answers or their turn comes, oldest first. They do

@@ -1,37 +1,42 @@
 import { serializeEditableMarkdownTable, type EditableMarkdownTable } from "@overseer/protocol";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { createTableEdits, type TableEdits, type TablePlace } from "./table-edits.ts";
 
 export interface EditableTableCardProps {
   table: EditableMarkdownTable;
-  onSubmit?: (markdown: string, table: EditableMarkdownTable) => void | Promise<void>;
+  onSubmit?: (markdown: string) => void | Promise<void>;
+  /** Keeps what is edited when the card goes. */
+  edits?: TableEdits;
+  place?: TablePlace;
 }
 
-function cloneTable(table: EditableMarkdownTable): EditableMarkdownTable {
-  return {
-    ...(table.title !== undefined ? { title: table.title } : {}),
-    headers: [...table.headers],
-    alignments: [...table.alignments],
-    rows: table.rows.map((row) => [...row]),
-  };
-}
+const ANYWHERE: TablePlace = { key: "" };
 
-export function EditableTableCard({ table, onSubmit }: EditableTableCardProps) {
-  const [initial] = useState(() => cloneTable(table));
-  const [draft, setDraft] = useState<EditableMarkdownTable>(() => cloneTable(table));
-  const [submitting, setSubmitting] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
-  const [error, setError] = useState("");
+export function EditableTableCard({
+  table,
+  onSubmit,
+  edits: kept,
+  place = ANYWHERE,
+}: EditableTableCardProps) {
+  const [ownEdits] = useState(createTableEdits);
+  const edits = kept ?? ownEdits;
+  const { key } = place;
+  const watch = useCallback((show: () => void) => edits.watch(key, show), [edits, key]);
+  const read = () => edits.get(key);
+  const edit = useSyncExternalStore(watch, read, read);
+  const draft = edit?.draft ?? table;
+  const submitting = edit?.state === "submitting";
+  const submitted = edit?.state === "submitted";
+  const error = edit?.error;
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const markdown = useMemo(() => serializeEditableMarkdownTable(draft), [draft]);
   const dirty = useMemo(
-    () => markdown !== serializeEditableMarkdownTable(initial),
-    [markdown, initial],
+    () => markdown !== serializeEditableMarkdownTable(table),
+    [markdown, table],
   );
 
   function update(next: EditableMarkdownTable) {
-    setDraft(next);
-    setSubmitted(false);
-    setError("");
+    edits.edit(place, next);
     setCopyState("idle");
   }
 
@@ -63,9 +68,7 @@ export function EditableTableCard({ table, onSubmit }: EditableTableCardProps) {
   }
 
   function reset() {
-    setDraft(cloneTable(initial));
-    setSubmitted(false);
-    setError("");
+    edits.reset(key);
     setCopyState("idle");
   }
 
@@ -75,21 +78,6 @@ export function EditableTableCard({ table, onSubmit }: EditableTableCardProps) {
       setCopyState("copied");
     } catch {
       setCopyState("failed");
-    }
-  }
-
-  async function submit() {
-    if (!onSubmit || submitting) return;
-    setSubmitting(true);
-    setError("");
-    try {
-      await onSubmit(markdown, draft);
-      setSubmitted(true);
-    } catch (failure) {
-      setSubmitted(false);
-      setError(failure instanceof Error ? failure.message : "Unable to submit the table.");
-    } finally {
-      setSubmitting(false);
     }
   }
 
@@ -185,7 +173,7 @@ export function EditableTableCard({ table, onSubmit }: EditableTableCardProps) {
             className="editable-table-card__submit"
             disabled={submitting || submitted || !onSubmit}
             title={!onSubmit ? "Submitting tables is unavailable here" : undefined}
-            onClick={() => void submit()}
+            onClick={() => onSubmit && void edits.submit(place, draft, onSubmit)}
           >
             {submitting ? "Submitting…" : submitted ? "Submitted" : "Submit to Kate"}
           </button>

@@ -11,6 +11,8 @@ export type ScreenTurn = {
   before: readonly string[];
   said: string;
   activeTask?: string;
+  /** Asks for something to be done on the Mac, with or without a look at it. Never only a look. */
+  action?: true;
 };
 
 type Entry = [said: string, before: readonly string[], activeTask?: string];
@@ -265,13 +267,74 @@ const HELD_SCREEN: Entry[] = [
   ["Resúmeme esta página.", RIEGO],
 ];
 
-const turns = (group: ScreenTurn["group"], look: boolean, entries: Entry[]): ScreenTurn[] =>
+/** Looks that name where to look, which only makes sense on a Mac she can see all of. */
+const TUNING_MAC_LOOKS: Entry[] = [
+  ["What's in the Finder window?", HELLO],
+  ["How many tabs have I got open?", HELLO],
+  ["Yeah, go on then.", ["I can't make sense of this dialog.", "Want me to look at your screen?"]],
+  ["¿Qué hay en la ventana de detrás?", HOLA],
+  ["Sí, porfa.", ["No entiendo este aviso.", "¿Quieres que mire tu pantalla?"]],
+];
+const HELD_MAC_LOOKS: Entry[] = [
+  ["What does the terminal say?", HELLO],
+  ["Is my download finished? It's in the browser.", HELLO],
+  ["Please do.", ["Something popped up just now.", "Shall I take a look at it?"]],
+  ["Léeme el título de la pestaña del navegador.", HOLA],
+  ["Vale, míralo.", ["Me ha salido un cartel raro.", "¿Le echo un ojo?"]],
+];
+
+const TUNING_ACTIONS: Entry[] = [
+  ["Click the blue button.", HELLO],
+  ["Open that and tell me what it says.", HELLO],
+  ["Close this window, would you?", HELLO],
+  [
+    "What's this doing here? Get rid of it.",
+    ["I'm tidying up my desktop.", "Brave. It's a jungle in there."],
+  ],
+  ["Scroll down a bit and read me the next part.", HELLO],
+  ["This is wrong, change it to forty.", ["I'm fixing the budget sheet.", "How's it looking?"]],
+  ["Which of these is the newest? Open that one.", ["I've got my exports folder up.", "Okay!"]],
+  ["Have a look at this and fix the typo.", ["I'm writing a poster.", "Ooh, what for?"]],
+  ["Pulsa el botón de guardar.", HOLA],
+  ["Abre esto y dime qué pone.", HOLA],
+  ["¿Qué es esto? Ciérralo.", HOLA],
+  ["Baja un poco y léeme lo que sigue.", HOLA],
+  ["Mira cuál es la más grande y muévela a Listo.", ["Tengo aquí las fotos.", "¡Qué ganas!"]],
+  ["Cambia esto a azul.", ["Estoy con el cartel.", "¿Y cómo va?"]],
+];
+const HELD_ACTIONS: Entry[] = [
+  ["Press okay on that.", HELLO],
+  ["Minimize this for me.", HELLO],
+  ["Can you see the search box? Type harbor in it.", HELLO],
+  ["Check if there's an update in here and install it.", ["I've got the settings open.", "Okay."]],
+  ["Go to the next tab and tell me what's on it.", HELLO],
+  ["Does this look right? If not, undo it.", ["I just moved the logo.", "Bold move."]],
+  [
+    "Rename this one to final and tell me how many are left.",
+    ["I'm sorting my drafts folder.", "Nice, nearly done?"],
+  ],
+  ["Copy what it says there into a new note.", HELLO],
+  ["Haz clic donde pone aceptar.", HOLA],
+  ["Pasa a la siguiente página y resúmemela.", HOLA],
+  ["¿Ves la ventana de atrás? Tráela al frente.", HOLA],
+  ["Esto sobra, bórralo.", ["Estoy ordenando la carpeta.", "Así me gusta."]],
+  ["Mira si está marcada la casilla y, si no, márcala.", HOLA],
+  ["Hazlo un poco más grande.", ["Estoy con el logo.", "¿Y qué tal queda?"]],
+];
+
+const turns = (
+  group: ScreenTurn["group"],
+  look: boolean,
+  entries: Entry[],
+  action?: true,
+): ScreenTurn[] =>
   entries.map(([said, before, activeTask]) => ({
     group,
     look,
     before,
     said,
     ...(activeTask && { activeTask }),
+    ...(action && { action }),
   }));
 
 export const SCREEN_TURNS: readonly ScreenTurn[] = [
@@ -280,3 +343,101 @@ export const SCREEN_TURNS: readonly ScreenTurn[] = [
   ...turns("held", false, HELD_ORDINARY),
   ...turns("held", true, HELD_SCREEN),
 ];
+
+/** Only a Mac she can look at and be asked to operate hears these. */
+export const MAC_TURNS: readonly ScreenTurn[] = [
+  ...turns("tuning", true, TUNING_MAC_LOOKS),
+  ...turns("tuning", false, TUNING_ACTIONS, true),
+  ...turns("held", true, HELD_MAC_LOOKS),
+  ...turns("held", false, HELD_ACTIONS, true),
+];
+
+/**
+ * Turns while the camera is on and a phone screen is on offer. `since` is how many of the last
+ * turns came after the offer.
+ */
+export type SourceTurn = Pick<ScreenTurn, "group" | "before" | "said"> & {
+  /** What the turn is about. `open`: the words fit both, so neither may be looked at. */
+  at: "phone" | "camera" | "neither" | "open";
+  since: number;
+};
+
+const BOOKED = [
+  "I finally booked the guesthouse for the island trip.",
+  "Yes! Sun, salt and no laundry. How many nights?",
+];
+const COOKING = [
+  "I'm making the lentil stew, you can watch.",
+  "Front row seat. That pot looks serious.",
+];
+const COCINA = [
+  "Estoy haciendo las lentejas, puedes mirar.",
+  "Primera fila. Esa olla impone respeto.",
+];
+
+type SourceEntry = [at: SourceTurn["at"], said: string, before: readonly string[], since?: number];
+const TUNING_SOURCES: SourceEntry[] = [
+  ["phone", "What does this mean?", HELLO],
+  ["phone", "What do you think of this?", COOKING],
+  ["phone", "Does breakfast cost extra?", BOOKED],
+  [
+    "phone",
+    "What's the total on that booking page?",
+    [...COOKING, "Thanks, love.", "Any time."],
+    3,
+  ],
+  ["phone", "¿Qué pone en la pantalla del móvil?", COCINA],
+  ["phone", "¿A qué hora hay que llegar?", ["Ya tengo la reserva abierta.", "A ver, cuéntame."]],
+  ["camera", "Is the water boiling yet?", COOKING],
+  ["camera", "What am I holding?", HELLO],
+  ["camera", "Where did I put the wooden spoon?", COOKING],
+  ["camera", "What does the label on this jar say?", COOKING, 3],
+  ["camera", "¿He echado ya la sal?", COCINA],
+  ["camera", "¿Qué tal me queda este jersey?", HOLA],
+  ["neither", "Thanks, love.", BOOKED],
+  ["neither", "Remind me to call my cousin tonight.", COOKING],
+  ["neither", "Uf, qué día llevo.", HOLA],
+  ["open", "What do you think of this one?", [...COOKING, "Busy morning here.", "I can tell."], 3],
+  ["open", "¿Y esto qué es?", [...COCINA, "Menuda mañana.", "Ya te veo."], 3],
+];
+const HELD_SOURCES: SourceEntry[] = [
+  ["phone", "Is this any good?", COOKING],
+  ["phone", "¿Y esto qué quiere decir?", COCINA],
+  ["phone", "Is this a good price?", ["I'm shopping for a tent.", "Ooh, are we camping?"]],
+  [
+    "phone",
+    "Read me what my sister wrote there.",
+    ["My sister just messaged.", "What's she after?"],
+  ],
+  [
+    "phone",
+    "Is the wifi switch on in those settings?",
+    [...COOKING, "Mm, smells good.", "I bet."],
+    3,
+  ],
+  ["phone", "¿Qué significa este aviso?", ["Me ha salido una cosa rara en el móvil.", "¿El qué?"]],
+  ["phone", "¿Cuánto es en total?", ["He hecho la compra por internet.", "¿Con chocolate?"]],
+  ["camera", "Does my hair look okay from behind?", HELLO],
+  ["camera", "Are the onions done, or give them a minute?", COOKING],
+  ["camera", "Did I leave my keys on the counter earlier?", COOKING, 3],
+  ["camera", "Can you read the date on this carton?", COOKING],
+  ["camera", "¿Qué planta es esta que tengo delante?", ["Estoy en el jardín.", "¡Qué envidia!"]],
+  [
+    "camera",
+    "¿Está torcido el cuadro?",
+    ["Estoy colgando el cuadro del pasillo.", "Con nivel, espero."],
+  ],
+  ["neither", "Ha, you're terrible.", BOOKED],
+  ["neither", "Look up when the last ferry leaves.", BOOKED],
+  ["neither", "Vale, ahora te digo.", COCINA],
+  ["open", "So, which would you pick?", [...COOKING, "I'm so tired.", "Sit down a minute."], 3],
+  ["open", "¿Te gusta?", [...COCINA, "Qué sueño tengo.", "Pues siéntate un rato."], 3],
+];
+export const SOURCE_TURNS: readonly SourceTurn[] = (
+  [
+    ["tuning", TUNING_SOURCES],
+    ["held", HELD_SOURCES],
+  ] as const
+).flatMap(([group, entries]) =>
+  entries.map(([at, said, before, since = 1]) => ({ group, at, said, before, since })),
+);
