@@ -4972,6 +4972,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? askedSources(ledger.database, claimed.sessionId, asked.providerSessionId)
                   : [],
                 sent?.transcriptTail?.sources ?? [],
+                attachments!.length ? [{ kind: "files" }] : [],
                 currentTrustTier === "owner" ? (background?.sources ?? []) : [],
                 sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
