@@ -31,6 +31,19 @@ A result filed before a turn breaks off stands. A report may have any length, an
 One that lacks its evidence, or that names another project, is refused with the reason, so the worker
 can correct it.
 
+A worker cannot see the owner's screen. If one of its calls needed an approval card, the line opens
+with Overseer's own record of it, ahead of what the worker says:
+
+```text
+[ag_3d0f623c2dbd] Write to Mara. Overseer's own record, not the worker's: on 2026-12-25 18:32 UTC
+the owner was shown a card with the message to "Mara" through "mail" and approved it there. The
+plugin answered the call. Answered: Sent, word for word. …
+```
+
+The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
+when the owner declined, did not answer or was never asked, and when an approved call came to
+nothing. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+
 ## Who holds what
 
 | Part                             | Job                                                                      |

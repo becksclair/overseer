@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import type { Sources } from "@overseer/protocol";
 import { growth, until } from "@overseer/test-support";
 import { readCleared } from "./call-limits.ts";
 import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
@@ -7,7 +8,14 @@ import { CallRecords } from "./call-records.ts";
 import { Ledger } from "./ledger.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import { liveCalls, type LiveCallOptions } from "./live-context-test-support.ts";
-import { exchange, reset, saveCall, startSession, tick } from "./main-conversation-fixture.ts";
+import {
+  exchange,
+  pointerTools,
+  reset,
+  saveCall,
+  startSession,
+  tick,
+} from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 
 const SOURCE = "workshop";
@@ -234,6 +242,86 @@ test.each([
     expect(limited()).toEqual(isTold ? [providerSessionId] : []);
   } finally {
     await close();
+  }
+});
+
+test.each<[string, boolean, Sources]>([
+  ["says that its sources are unknown", true, "unknown"],
+  ["is from before there were labels", false, []],
+])("a recap that %s is read so, however it is reached", async (_what, isLabelled, read) => {
+  const recap = saveCall(ledger, CALLER, "kayak");
+  if (isLabelled)
+    ledger.database
+      .query(`UPDATE context_pointers SET sources = '"unknown"' WHERE pointer_id = ?`)
+      .run(recap.pointerId);
+  const { peek, search } = pointerTools(ledger, CALLER);
+  expect(await peek(recap.pointerId)).toMatchObject({ sourceLabels: read });
+  expect(await search("kayak")).toMatchObject({ sourceLabels: read });
+
+  const listed: (Sources | undefined)[] = [];
+  const briefed: (Sources | undefined)[] = [];
+  const { runtime, close } = await withCall({
+    addBackground({ brief, sources, isCurrent }) {
+      if (isCurrent?.() === false) return;
+      if (brief.startsWith("Active & recent context pointers")) listed.push(sources);
+      if (brief.startsWith("Recent calls & open loops")) briefed.push(sources);
+    },
+  });
+  try {
+    // A recap that came while the call was up.
+    new CallEpisodeStore(ledger.database).save({
+      episodeId: recap.refId,
+      voiceSessionId: CALLER,
+      providerSessionId: "earlier-leg",
+      startedAt: recap.createdAt,
+      endedAt: recap.createdAt,
+      registerArc: "friendly",
+      summary: "They talked about the kayak.",
+      openLoops: [],
+      topics: ["kayak"],
+      turnCount: 2,
+      source: "deterministic",
+    });
+    runtime.handleOpenAiContextCompacted({
+      voiceSessionId: CALLER,
+      providerSessionId: "live-leg",
+    });
+    await until(() => listed.length > 0 && briefed.length > 0);
+    // The call that is up is told it as at its start: it names nothing, and only memory is spared.
+    expect([listed.at(-1), briefed.at(-1)]).toEqual([[], []]);
+    expect(ledger.database.query("SELECT cause FROM hindsight_call_limits").all()).toEqual(
+      isLabelled ? [{ cause: "unrecorded" }] : [],
+    );
+  } finally {
+    await close();
+  }
+});
+
+test("a recap that says it is unknown limits nothing if its session is Reset before it is sent", async () => {
+  const recap = saveCall(ledger, CALLER, "kayak");
+  ledger.database
+    .query(`UPDATE context_pointers SET sources = '"unknown"' WHERE pointer_id = ?`)
+    .run(recap.pointerId);
+  // What waits while she speaks is asked about only right before it is sent.
+  const queued: { brief: string; isCurrent?: () => boolean }[] = [];
+  const daemon = await withCall({ addBackground: (input) => queued.push(input) });
+  const call = { voiceSessionId: CALLER, providerSessionId: "live-leg" };
+  const waiting = () => queued.filter(({ brief }) => brief.includes("kayak"));
+  try {
+    daemon.runtime.handleOpenAiContextCompacted(call);
+    daemon.runtime.handleOpenAiMemoryRecall({ ...call, conversation: "What about the kayak?" });
+    await until(() => waiting().length > 1);
+    expect(ledger.database.query("SELECT cause FROM hindsight_call_limits").all()).toEqual([]);
+
+    tick();
+    reset(ledger, CALLER);
+    expect(waiting().map(({ isCurrent }) => isCurrent?.())).not.toContain(true);
+    expect(
+      ledger.database.query("SELECT 1 FROM hindsight_call_limits WHERE cause <> 'reset'").all(),
+    ).toEqual([]);
+  } finally {
+    setSystemTime();
+    await daemon.close();
   }
 });
 

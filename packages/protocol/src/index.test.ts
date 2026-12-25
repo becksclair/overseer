@@ -1214,6 +1214,21 @@ describe("protocol envelopes", () => {
     ).toBe("SessionResume");
   });
 
+  test("a session can be resumed as a visit, which its connection then says", () => {
+    const resume = (visit: unknown) =>
+      parseCommandEnvelope({
+        ...base,
+        commandId: "command-1",
+        type: "SessionResume",
+        payload: { afterSequence: 4, visit },
+      }).payload;
+    expect(resume(true)).toEqual({ afterSequence: 4, visit: true });
+    expect(() => resume("yes")).toThrow();
+    const payload = { owner: "desktop", resumed: true, replayFrom: 4, visit: true };
+    const ready = parseEventEnvelope({ ...base, sequence: 1, type: "SessionReady", payload });
+    expect<unknown>(ready.payload).toEqual(payload);
+  });
+
   test("rejects a client-assigned event sequence", () => {
     expect(() =>
       parseCommandEnvelope({

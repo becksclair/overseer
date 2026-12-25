@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
+import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,8 +9,9 @@ import { until } from "@overseer/test-support";
 import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import { Ledger } from "./ledger.ts";
-import { append } from "./main-conversation-fixture.ts";
+import { append, pointerTools, startSession } from "./main-conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -17,6 +19,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import {
   FakeOpenAiRealtime,
   FakeOperator,
+  openAiCall,
   cleanUpRuntimeDatabases,
   operatorFinish,
   operatorReply,
@@ -27,6 +30,7 @@ import {
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
   workerResultState,
+  withoutWords,
   workerResultText,
   type WorkerReport,
   type WorkerResult,
@@ -337,7 +341,10 @@ test.each<[string, Sources]>([
     const { items } = workerResultState(results());
     expect(JSON.stringify(items)).toContain("€342.60");
     expect(ambientSources(ledger.database, SESSION, "results", items)).toEqual(sources);
-    expect(coordinator.nextResults(SESSION, 1)).toMatchObject({ sources });
+    // The next job gets no words that may repeat what a camera showed, and draws nothing from them.
+    const next = coordinator.nextResults(SESSION, 1)!;
+    expect(next.text.includes("€342.60")).toBe(sources !== "kept-out");
+    expect(next.sources).toEqual(sources === "kept-out" ? [] : sources);
   };
   // While it still runs, when the daemon stops then, and once it has ended.
   given(first);
@@ -387,7 +394,9 @@ test.each(
     expect(items).toMatchObject([{ text: expect.stringContaining(task_name) }]);
     const sources = read === "unknown" ? "unknown" : recorded;
     expect(ambientSources(second.ledger.database, SESSION, "results", items)).toEqual(sources);
-    expect(second.coordinator.nextResults(SESSION, 1)).toMatchObject({ sources });
+    expect(second.coordinator.nextResults(SESSION, 1)).toMatchObject({
+      sources: sources === "kept-out" ? [] : sources,
+    });
   },
 );
 
@@ -772,6 +781,21 @@ describe("reading files", () => {
     expect(offered.flat()).not.toContain("read_file");
     expect(offered.flat()).not.toContain("find_files");
   });
+
+  test("whoever may write for the owner knows which name goes to others, and no other session does", async () => {
+    for (const allowed of [true, false]) {
+      const { brain, spawn } = session(async () => "done", { allow: () => allowed });
+      const create = brain.createSubagent.bind(brain);
+      const prompts: string[] = [];
+      brain.createSubagent = (id, model, prompt, options) => {
+        prompts.push(prompt);
+        return create(id, model, prompt, options);
+      };
+      await spawn("Write to the plumber", { agent_type: "plugin", plugins: ["notes"] });
+      await spawn("Draft a letter");
+      expect(prompts.map((prompt) => prompt.includes(OWNER_NAME))).toEqual([allowed, allowed]);
+    }
+  });
 });
 
 describe("access", () => {
@@ -983,6 +1007,39 @@ describe("a live call's slot", () => {
     expect(JSON.stringify(sent)).not.toContain("€342.60");
   });
 
+  test("says of a card what is known, also when the plugin's answer says nothing", () => {
+    const card = {
+      id: "card-1",
+      plugin: "whatsapp",
+      tool: "confirm_draft",
+      sendsMessage: true,
+      to: "Nora",
+      at: "2026-08-01T10:00:00.000Z",
+    };
+    const said = (state: "unreadable" | "unknown", locale: "en" | "es-ES") =>
+      workerResultText({ ...result, cards: [{ ...card, state }] }, locale);
+    expect(said("unreadable", "en")).toMatch(/The plugin answered,.*nobody knows whether/u);
+    expect(said("unreadable", "es-ES")).toMatch(/El plugin respondió,.*no se sabe si/u);
+    expect(said("unknown", "en")).toMatch(/No answer came back.*nobody knows whether/u);
+    expect(said("unknown", "es-ES")).toMatch(/No llegó respuesta.*no se sabe si/u);
+  });
+
+  test("still says of a card what is known when the words of the work are withheld", () => {
+    const card = {
+      id: "card-1",
+      plugin: "whatsapp",
+      tool: "confirm_draft",
+      sendsMessage: true,
+      to: "Nora",
+      at: "2026-08-01T10:00:00.000Z",
+      state: "not_run" as const,
+    };
+    const text = workerResultText(withoutWords({ ...result, cards: [card] }));
+    expect(text).toContain("came to nothing before it reached the plugin");
+    expect(text).not.toContain("Nora");
+    expect(text).not.toContain(result.decision!);
+  });
+
   test("speaks Spanish to Marta", () => {
     const text = workerResultText({ ...result, supersededBy: "export-8" }, "es-ES");
     expect(text).toContain("Desactualizado: el proyecto va por export-8.");
@@ -1004,6 +1061,104 @@ function listening() {
 }
 
 describe("through the runtime", () => {
+  test("a report that may repeat what a camera showed reaches the call that asked and no later one", async () => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const { ledger, coordinator, call } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered, "kept-out");
+        return "Filed the bill for €342.60.";
+      },
+      {
+        allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+        onChanged: () => voice?.workerResultsChanged(SESSION),
+      },
+    );
+    ledger.subagents.sourcesOf = () => "kept-out";
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const { heard, realtime } = listening();
+    const job = await voiceTask(operator, {
+      ledger,
+      brainSubagents: coordinator,
+      openAiRealtime: realtime,
+    });
+    cleanups.push(job.close);
+    voice = job.runtime;
+    const asked = ledger.replay(SESSION, 0).events.find(({ type }) => type === "TaskAccepted")!;
+    const args = { task_name: "Oak hire", message: "Reconcile Oak", ...oak, wait: false };
+    const spawned = await call("spawn_agent", args, 1, asked.taskId);
+    await until(() => heard.some((brief) => brief.includes("Answered: Pay €342.60")));
+
+    const connectionEpoch = job.session.connectionEpoch;
+    await openAiCall(job.runtime, "DELETE", { connectionEpoch });
+    const before = heard.length;
+    realtime.providerSessionId = "rtc_new";
+    await openAiCall(job.runtime, "POST", { connectionEpoch });
+    const next = [
+      realtime.created.at(-1)!.persona.effectiveLiveInstructions,
+      ...heard.slice(before),
+    ].join("\n");
+    expect(next).toContain("(This reply is not shown here.)");
+    expect(next).not.toContain("€342.60");
+
+    // Nor does another session get it through the helper's pointer.
+    refreshScopedPointers(ledger, SESSION, 1);
+    startSession(ledger, "second");
+    const { pointerId } = ledger.contextPointers.getByRef(
+      SESSION,
+      "subagent",
+      spawned.data.agentId,
+    )!;
+    const opened = JSON.stringify(await pointerTools(ledger, "second").peek(pointerId));
+    expect(opened).toContain("(This reply is not shown here.)");
+    expect(opened).not.toContain("€342.60");
+    // After a Reset the work is of a thread that is gone, and is not told, masked or whole.
+    expect(coordinator.workerResults(SESSION, 2, {})).toEqual([]);
+  });
+
+  test("a report filed while the media of its call is replaced is not for an attempt that takes its place", async () => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const finish = Promise.withResolvers<void>();
+    const { ledger, coordinator, call } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await finish.promise;
+        await report(tools, answered, "kept-out");
+        return "Filed the bill for €342.60.";
+      },
+      {
+        allow: () => voice?.canHoldWorkerResults(SESSION) === true,
+        onChanged: () => voice?.workerResultsChanged(SESSION),
+      },
+    );
+    ledger.subagents.sourcesOf = () => "kept-out";
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const { heard, realtime } = listening();
+    const job = await voiceTask(operator, {
+      ledger,
+      brainSubagents: coordinator,
+      openAiRealtime: realtime,
+    });
+    cleanups.push(job.close);
+    voice = job.runtime;
+    const asked = ledger.replay(SESSION, 0).events.find(({ type }) => type === "TaskAccepted")!;
+    const args = { task_name: "Oak hire", message: "Reconcile Oak", ...oak, wait: false };
+    await call("spawn_agent", args, 1, asked.taskId);
+
+    const connectionEpoch = job.session.connectionEpoch;
+    await openAiCall(job.runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+    finish.resolve();
+    await until(() => coordinator.workerResults(SESSION, 1, {})?.length);
+    const before = heard.length;
+    realtime.providerSessionId = "rtc_new";
+    await openAiCall(job.runtime, "POST", {
+      connectionEpoch,
+      desktopAttemptId: crypto.randomUUID(),
+    });
+    await until(() => heard.slice(before).some((brief) => brief.includes("Answered")));
+    expect(heard.slice(before).join("\n")).not.toContain("€342.60");
+  });
+
   test("what the owner adds to running work carries a result that came in meanwhile once", async () => {
     let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
     const { ledger, coordinator, spawn } = workers(

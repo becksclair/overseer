@@ -1,9 +1,12 @@
+import type { Database } from "bun:sqlite";
+import { spyOn } from "bun:test";
 import type { EventEnvelope } from "@overseer/protocol";
 import { CallRecords } from "./call-records.ts";
 import { ConversationReader } from "./conversation-reader.ts";
 import type { UnsettledCall } from "./conversation-snapshot.ts";
 import type { Ledger } from "./ledger.ts";
 import { append, enrollPhone, startSession } from "./main-conversation-fixture.ts";
+import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 
 /** The reader as the runtime makes it, over the calls that the ledger has. */
 export function conversationReader(
@@ -67,8 +70,45 @@ export function delegate(
   ledger.database.exec("PRAGMA foreign_keys = ON");
 }
 
+/** Records that the Brain asked for a secret in the thread of now. */
+export function askForSecret(ledger: Ledger, sessionId: string, isCut = false) {
+  const call = { type: "toolCall", id: "one", name: OP_RESOLVE_SECRET_TOOL_NAME, arguments: {} };
+  const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
+  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${threadGeneration}`, {
+    kind: "message",
+    payload: JSON.stringify(
+      isCut
+        ? { removed: { calls: [{ id: call.id, name: call.name }] } }
+        : { message: { role: "assistant", content: [call], timestamp: 1 } },
+    ),
+  });
+}
+
+/** Counts the rows that are read, and the queries that read them. */
+export function countReads(database: Database) {
+  let rows = 0;
+  let queries = 0;
+  const query = database.query.bind(database);
+  const spy = spyOn(database, "query").mockImplementation(((sql: string) => {
+    const statement = query(sql);
+    return new Proxy(statement, {
+      get(target, name) {
+        const member = Reflect.get(target, name, target);
+        if (typeof member !== "function") return member;
+        return (...params: unknown[]) => {
+          const result = member.apply(target, params);
+          if (["all", "get", "values"].includes(String(name))) queries++;
+          if (Array.isArray(result)) rows += result.length;
+          return result;
+        };
+      },
+    });
+  }) as typeof database.query);
+  return { rows: () => rows, queries: () => queries, restore: () => spy.mockRestore() };
+}
+
 /** Numbers that look random and are the same for each seed. */
-function numbers(seed: number) {
+export function numbers(seed: number) {
   let state = seed + 1;
   return (below: number) => {
     state = (state * 48_271) % 2_147_483_647;

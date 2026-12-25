@@ -15,35 +15,48 @@ type Candidate = {
   work: 0 | 1 | 2;
 };
 
+const HAS_QUEUED_WORK = (leg: string) => `EXISTS (
+  SELECT 1 FROM task_dispatches WHERE session_id = ${leg}.session_id AND state = 'queued')`;
+/** What the owner did to a request that waits its turn waits with it. */
+const IS_OF_QUEUED = (work: string) => `EXISTS (
+  SELECT 1 FROM task_dispatches queued WHERE queued.session_id = ${work}.session_id
+    AND queued.task_id = ${work}.task_id AND queued.state = 'queued')`;
+
 /**
- * What runs in a leg and would be left behind. Two things do not count, since nothing ever
- * ends them: a callback whose delivery stays uncertain, and a coding thread that has its
- * instructions, because the ledger does not say whether it still works on them.
+ * What runs in a leg and would be left behind. A callback that waits for the end of its request
+ * says nothing about that request, which can still be queued. Two things do not count, since
+ * nothing ever ends them: a callback whose delivery stays uncertain, and a coding thread that has
+ * its instructions, because the ledger does not say whether it still works on them.
  */
 const HAS_ACTIVE_WORK = (leg: string) => `(
   EXISTS (SELECT 1 FROM task_dispatches WHERE session_id = ${leg}.session_id
     AND state IN ('pending', 'dispatching', 'active', 'indeterminate'))
-  OR EXISTS (SELECT 1 FROM operator_actions WHERE session_id = ${leg}.session_id
-    AND state IN ('pending', 'dispatching', 'indeterminate'))
-  OR EXISTS (SELECT 1 FROM delegation_steers WHERE session_id = ${leg}.session_id
-    AND state IN ('pending', 'dispatching'))
+  OR EXISTS (SELECT 1 FROM operator_actions action WHERE action.session_id = ${leg}.session_id
+    AND action.state IN ('pending', 'dispatching', 'indeterminate')
+    AND NOT ${IS_OF_QUEUED("action")})
+  OR EXISTS (SELECT 1 FROM delegation_steers steer WHERE steer.session_id = ${leg}.session_id
+    AND steer.state IN ('pending', 'dispatching') AND NOT ${IS_OF_QUEUED("steer")})
   OR EXISTS (SELECT 1 FROM delegations WHERE session_id = ${leg}.session_id
-    AND callback_state IN ('waiting_terminal', 'sending'))
+    AND callback_state = 'sending')
   OR EXISTS (SELECT 1 FROM coordinator_worker_tasks WHERE session_id = ${leg}.session_id
     AND state = 'active')
   OR EXISTS (SELECT 1 FROM coding_worker_jobs WHERE session_id = ${leg}.session_id
     AND (state IN ('launching', 'cancelling') OR (send_id IS NOT NULL AND delivery_unknown = 0)))
   OR EXISTS (SELECT 1 FROM brain_subagents WHERE voice_session_id = ${leg}.session_id
     AND status = 'running'))`;
-const HAS_QUEUED_WORK = (leg: string) => `EXISTS (
-  SELECT 1 FROM task_dispatches WHERE session_id = ${leg}.session_id AND state = 'queued')`;
 
 /** When a leg last connected, by a clock that `connectionTime` never lets go back. */
-const CONNECTED_AT = (session: string) => `COALESCE((
+const CONNECTED_AT = (session: string, which = "TRUE") => `COALESCE((
   SELECT created_at FROM session_events ready
-  WHERE ready.session_id = ${session}.session_id AND ready.event_type = 'SessionReady'
+  WHERE ready.session_id = ${session}.session_id AND ready.event_type = 'SessionReady' AND ${which}
   ORDER BY ready.sequence DESC LIMIT 1
 ), ${session}.created_at)`;
+/** A visit goes on with a leg only if the owner said or wrote something there after it began. */
+const GOES_ON = `(ready.envelope_json ->> '$.payload.visit' IS NULL OR EXISTS (
+  SELECT 1 FROM session_events said WHERE said.session_id = ready.session_id
+    AND said.sequence > ready.sequence AND (said.event_type = 'UserTurnFinal'
+      OR (said.event_type = 'TaskAccepted'
+        AND said.envelope_json ->> '$.payload.submission' IS NOT NULL))))`;
 
 /**
  * The time to record for a connection. It is later than that of each other leg of the device, also
@@ -119,7 +132,7 @@ export function chooseLeg(
       WHERE leg.conversation_id = ? AND s.android_device_id IS ? AND s.provider = ?
         AND ${isShownLeg("leg")}
         AND leg.session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-      ORDER BY ${CONNECTED_AT("s")} DESC, leg.rowid DESC
+      ORDER BY ${CONNECTED_AT("s", GOES_ON)} DESC, leg.rowid DESC
     `)
     .all(ledger.conversation.id ?? "", deviceId ?? null, provider);
   const resume = ({ sessionId }: Candidate) => ({ sessionId, provider, mode: "resume" as const });

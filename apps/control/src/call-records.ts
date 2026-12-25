@@ -10,6 +10,7 @@ type RecordRow = {
   ended_at: string | null;
   private: number;
   brief: string | null;
+  told: string | null;
 };
 type LegRow = { leg: string; call_id: string; first_seen_at: string; seconds: number };
 type EpisodeRow = {
@@ -42,6 +43,10 @@ type AnswerRow = {
   text: string | null;
 };
 type Answer = NonNullable<SessionCall["answers"]>[number];
+/** An answer that the call was given to tell, and all of it as the chat has it. */
+export type GivenAnswer = Answer & { id: string; leg: string; taskId: string; text: string };
+/** By answer, whether she told all of it that matters. One without a verdict is not in here. */
+export type Told = Readonly<Record<string, boolean>>;
 type Call = {
   callId: string;
   legs: string[];
@@ -49,13 +54,13 @@ type Call = {
   episode?: EpisodeRow;
   userTurns: number;
   turns: number;
-  answers: Answer[];
+  answers: GivenAnswer[];
 };
 /**
  * The answer of each delegated task that was handed over, or null if the chat keeps it, by session.
  * The calls are listed often, and once a result was handed over nothing about it changes.
  */
-const handedOver = new WeakMap<Database, Map<string, Map<string, Answer | null>>>();
+const handedOver = new WeakMap<Database, Map<string, Map<string, GivenAnswer | null>>>();
 /** What the ledger does not hold about the calls of a session. */
 type Now = { liveCallId?: string; writing: (callId: string) => boolean; canWrite: boolean };
 
@@ -163,16 +168,25 @@ export class CallRecords {
         PRIMARY KEY (voice_session_id, call_id)
       ) STRICT;
     `);
+    // A call from before this column has none, and its card keeps every answer it was given.
+    const columns = database.query<{ name: string }, []>("PRAGMA table_info(call_records)").all();
+    if (!columns.some(({ name }) => name === "told"))
+      database.exec("ALTER TABLE call_records ADD COLUMN told TEXT");
   }
 
-  /** A leg connected. A call that recovers goes on, so what was written about it no longer holds. */
+  /**
+   * A leg connected. A call that recovers goes on, so what was written about it no longer holds. What
+   * she told stays told, and what she did not she can still tell.
+   */
   open(sessionId: string, callId: string, startedAt: string, isPrivate: boolean) {
     this.#database
       .query(`
-        INSERT INTO call_records (voice_session_id, call_id, started_at, private)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO call_records (voice_session_id, call_id, started_at, private, told)
+        VALUES (?, ?, ?, ?, '{}')
         ON CONFLICT DO UPDATE SET
-          ended_at = NULL, brief = NULL, private = max(private, excluded.private)
+          ended_at = NULL, brief = NULL, private = max(private, excluded.private),
+          told = (SELECT json_group_object(key, json('true')) FROM json_each(call_records.told)
+                  WHERE value)
       `)
       .run(sessionId, callId, startedAt, Number(isPrivate));
   }
@@ -217,14 +231,22 @@ export class CallRecords {
       .run(sessionId, call.callId, call.startedAt, call.endedAt);
   }
 
-  /** Does nothing for a private call, or once the session was deleted. */
-  saveBrief(sessionId: string, callId: string, brief: string) {
+  /**
+   * Does nothing for a private call, or once the session was deleted. The first verdict on an answer
+   * stands, so that asking for a brief again moves nothing.
+   */
+  saveBrief(sessionId: string, callId: string, brief: string, told: Told = {}) {
     this.#database
       .query(`
-        UPDATE call_records SET brief = ?
+        UPDATE call_records SET brief = ?, told = json_patch(?, told)
         WHERE voice_session_id = ? AND call_id = ? AND private = 0
       `)
-      .run(brief, sessionId, callId);
+      .run(brief, JSON.stringify(told), sessionId, callId);
+  }
+
+  /** The answers that these legs of a call were given to tell, said or not. */
+  given(sessionId: string, legs: readonly string[]): GivenAnswer[] {
+    return this.#answers(sessionId, JSON.stringify(legs));
   }
 
   /**
@@ -232,10 +254,10 @@ export class CallRecords {
    * once the provider connection took it. One that came after the hangup, that failed on the way or
    * whose delivery is uncertain has another state.
    */
-  #answers(sessionId: string, legs?: string): (Answer & { leg: string })[] {
+  #answers(sessionId: string, legs?: string): GivenAnswer[] {
     const sessions = handedOver.get(this.#database) ?? new Map<string, never>();
     handedOver.set(this.#database, sessions);
-    const known: Map<string, Answer | null> = sessions.get(sessionId) ?? new Map();
+    const known: Map<string, GivenAnswer | null> = sessions.get(sessionId) ?? new Map();
     const rows = this.#database
       .query<HandoverRow, string[]>(`
         SELECT d.delegation_id AS id, d.provider_session_id AS leg, d.task_id AS task,
@@ -252,12 +274,12 @@ export class CallRecords {
         answer = this.#answer(sessionId, row);
         known.set(row.id, answer);
       }
-      return answer ? [{ ...answer, leg: row.leg }] : [];
+      return answer ?? [];
     });
   }
 
   /** An answer with anything to see in it is none of the card, whichever of its messages has it. */
-  #answer(sessionId: string, { task, end, instruction }: HandoverRow): Answer | null {
+  #answer(sessionId: string, { id, leg, task, end, instruction }: HandoverRow): GivenAnswer | null {
     const events = this.#database
       .query<AnswerRow, [string, string, number]>(`
         SELECT sequence, event_id, event_type, envelope_json ->> '$.ingestionPolicy' AS policy,
@@ -281,6 +303,10 @@ export class CallRecords {
     // all that was said there, or one that a passphrase was taken out of. The chat shows neither.
     const accepted = events.find(({ event_type }) => event_type === "TaskAccepted");
     return {
+      id,
+      leg,
+      taskId: task,
+      text: ended.text,
       eventIds: [...parts, ended].map(({ event_id }) => event_id),
       ...(instruction && accepted?.policy === "eligible" && { request: instruction }),
     };
@@ -367,13 +393,13 @@ export class CallRecords {
       call.times.push(episode.started_at, episode.ended_at);
     }
 
-    for (const { leg, ...answer } of this.#answers(sessionId, legsJson))
-      byLeg.get(leg)?.answers.push(answer);
+    for (const answer of this.#answers(sessionId, legsJson))
+      byLeg.get(answer.leg)?.answers.push(answer);
 
     const records = new Map(
       this.#database
         .query<RecordRow, string[]>(`
-          SELECT call_id, started_at, ended_at, private, brief FROM call_records
+          SELECT call_id, started_at, ended_at, private, brief, told FROM call_records
           WHERE voice_session_id = ? ${among("call_id", legsJson)}
         `)
         .all(sessionId, ...(only ? [JSON.stringify([...calls.keys()])] : []))
@@ -383,6 +409,10 @@ export class CallRecords {
       const record = records.get(call.callId);
       const live = now.liveCallId === call.callId;
       const times = call.times.toSorted();
+      const told = typeof record?.told === "string" ? (JSON.parse(record.told) as Told) : undefined;
+      const answers = call.answers.flatMap(({ id, eventIds, request }) =>
+        !told || told[id] ? { eventIds, ...(request && { request }) } : [],
+      );
       return {
         callId: call.callId,
         legs: call.legs,
@@ -390,7 +420,7 @@ export class CallRecords {
         // A daemon that stopped mid-call recorded no end, so the last sign of the call stands in.
         endedAt: live ? null : (record?.ended_at ?? times.at(-1)!),
         brief: briefOf(call, record, now),
-        ...(call.answers.length > 0 && { answers: call.answers }),
+        ...(answers.length > 0 && { answers }),
       };
     }).toSorted((a, b) => a.startedAt.localeCompare(b.startedAt));
   }

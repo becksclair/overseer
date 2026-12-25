@@ -3,6 +3,7 @@ import type { BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorContract, OperatorModelSelection } from "@overseer/operator-contract";
 import { parseEventEnvelope, type BtwAskResponse, type EventEnvelope } from "@overseer/protocol";
 import { readCleared } from "./call-limits.ts";
+import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 export type BtwBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
 
@@ -103,7 +104,7 @@ export function readBtwContextSnapshot(
   database: Database,
   sessionId: string,
   maxItems = 12,
-  /** The call that is up, if any. It keeps what was said in it since a Reset. */
+  /** The call that is up, if any. It keeps what it said, and what was said in it since a Reset. */
   currentCallId?: string,
 ): BtwContextMessage[] {
   const limit = Math.max(1, Math.floor(maxItems));
@@ -162,7 +163,9 @@ export function readBtwContextSnapshot(
       const text = parsed.payload.text.trim();
       if (text) newestFirst.push({ role: "user", text });
     } else if (parsed.type === "AssistantTurnFinal") {
-      const text = parsed.payload.text.trim();
+      const text = isHiddenReply(database, sessionId, parsed.eventId, currentCallId)
+        ? REPLY_NOT_SHOWN
+        : parsed.payload.text.trim();
       if (text) newestFirst.push({ role: "assistant", text });
     } else if (parsed.type === "TaskAccepted") {
       const text = parsed.payload.submission?.text.trim();

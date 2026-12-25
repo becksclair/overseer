@@ -8,9 +8,14 @@ import {
   type AmbientMessage,
   type AmbientState,
 } from "./ambient-context.ts";
-import type { BrainSubagentRecord, BrainSubagentStatus } from "./brain-subagent-store.ts";
+import type {
+  BrainSubagentRecord,
+  BrainSubagentStatus,
+  WorkerCard,
+} from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
-import { helperWorkSources, parseSources } from "./source-labels.ts";
+import { quotedLabel } from "./prompts/en.ts";
+import { helperWorkSources, parseSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 export const REPORT_RESULT_TOOL_NAME = "report_result" as const;
 
@@ -65,7 +70,7 @@ export const workerReportSchema = z
   });
 export type WorkerReport = z.infer<typeof workerReportSchema>;
 
-export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is.`;
+export const WORKER_REPORT_RULE = `Your sources stay with you. The main Brain sees only what you file with ${REPORT_RESULT_TOOL_NAME}, so call it once for each new job, and again if a correction changes your answer. Then end with one short line of text. When a follow-up only asks for a detail, answer it in text and leave the filed result as it is. Overseer adds its own record of what the owner was asked on an approval card and answered, so leave cards out of your account.`;
 
 /** What a finished run says. Only code sets `failed` and `cancelled`. */
 export type WorkerOutcome = WorkerReport["outcome"] | "unfiled" | "failed" | "cancelled";
@@ -87,8 +92,12 @@ export type WorkerResult = {
   profile?: string;
   /** The project has moved to this revision since. */
   supersededBy?: string;
+  /** What the owner was asked about its calls and answered, as Overseer itself saw it. */
+  cards?: readonly WorkerCard[];
   /** How the latest run ended that filed nothing new, and how many there were since the result. */
   followUp?: { state: "unfiled" | "failed" | "cancelled"; number: number };
+  /** Its words are kept from this reader. What was asked and how it ended stay. */
+  isHidden?: true;
 };
 
 type RunRow = {
@@ -398,6 +407,23 @@ export class WorkerResultStore {
     return [...new Set(rows.map(({ session }) => session))];
   }
 
+  /** Every card of these workers in its latest state, oldest first. */
+  #cards(voiceSessionId: string, threadGeneration: number) {
+    const cards = new Map<string, Map<string, WorkerCard>>();
+    const rows = this.#db()
+      .query<{ agent_id: string; detail_json: string }, [string, number]>(
+        `SELECT agent_id, detail_json FROM brain_subagent_events
+         WHERE event_type = 'owner_card' AND agent_id IN (SELECT agent_id FROM brain_worker_runs
+           WHERE voice_session_id = ? AND thread_generation = ?) ORDER BY seq`,
+      )
+      .all(voiceSessionId, threadGeneration);
+    for (const { agent_id, detail_json } of rows) {
+      const card = JSON.parse(detail_json) as WorkerCard;
+      cards.set(agent_id, (cards.get(agent_id) ?? new Map()).set(card.id, card));
+    }
+    return cards;
+  }
+
   /** Every worker of a session generation that has finished something, oldest first. */
   list(voiceSessionId: string, threadGeneration: number): WorkerResult[] {
     const rows = this.#db()
@@ -420,6 +446,7 @@ export class WorkerResultStore {
       seen.add(known);
       workers.set(row.agent_id, [...(workers.get(row.agent_id) ?? []), row]);
     }
+    const cards = this.#cards(voiceSessionId, threadGeneration);
     return [...workers.values()].flatMap((runs) => {
       const results = runs.filter(({ state }) => filed(state));
       const settled = runs.filter((run) => settledState(run));
@@ -435,6 +462,7 @@ export class WorkerResultStore {
       const revision =
         run.used_revision ??
         runs.findLast(({ seq, used_revision }) => seq < run.seq && used_revision)?.used_revision;
+      const asked = cards.get(run.agent_id);
       const result: WorkerResult = {
         handle: run.agent_id,
         taskName: scrubOwnerPointerText(run.task_name),
@@ -444,6 +472,7 @@ export class WorkerResultStore {
         sources: filed(outcome)
           ? parseSources(run.sources)
           : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
+        ...(asked && { cards: [...asked.values()] }),
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
@@ -475,8 +504,37 @@ export class WorkerResultStore {
   }
 }
 
+const minute = (at: string) => `${at.slice(0, 16).replace("T", " ")} UTC`;
+
 const words = {
   en: {
+    card: ({ plugin, tool, sendsMessage, to, at, state }: WorkerCard) => {
+      const what = sendsMessage
+        ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+      const shown = `the owner was shown a card with ${what}`;
+      const approved = `${shown} and approved it there`;
+      const went = `a card with ${what} went away before the owner had answered it`;
+      const notAsked = `the owner was not asked about ${what}`;
+      const how = {
+        approved: `${approved}. The call is under way`,
+        done: `${approved}. The plugin answered the call`,
+        refused: `${approved}. The plugin answered the call with an error`,
+        not_run: `${approved}. The call then came to nothing before it reached the plugin`,
+        unreadable: `${approved}. The plugin answered, but Overseer could not read the answer, so nobody knows whether it went through`,
+        unknown: `${approved}. No answer came back from the plugin, so nobody knows whether it went through`,
+        declined: `${shown} and declined it`,
+        unanswered: `${shown}, which closed without an answer`,
+        away: went,
+        withdrawn: went,
+        screen_lost: went,
+        over: notAsked,
+        no_screen: notAsked,
+        outdated_app: notAsked,
+        busy: notAsked,
+      }[state];
+      return `Overseer's own record, not the worker's: on ${minute(at)} ${how}.`;
+    },
     answered: "Answered: ",
     empty: "Looked and found nothing: ",
     unknown: "Not settled by the evidence: ",
@@ -501,6 +559,33 @@ const words = {
     profile: "Worker profile: ",
   },
   "es-ES": {
+    card: ({ plugin, tool, sendsMessage, to, at, state }: WorkerCard) => {
+      const what = sendsMessage
+        ? `el mensaje ${to ? `para ${quotedLabel(to)} ` : ""}por ${quotedLabel(plugin)}`
+        : `la acción ${quotedLabel(tool)} de ${quotedLabel(plugin)}`;
+      const shown = `le salió en pantalla una tarjeta con ${what}`;
+      const approved = `${shown} y la aprobó ahí`;
+      const went = `una tarjeta con ${what} desapareció antes de que respondiera`;
+      const notAsked = `no se le preguntó por ${what}`;
+      const how = {
+        approved: `${approved}. La llamada está en marcha`,
+        done: `${approved}. El plugin respondió a la llamada`,
+        refused: `${approved}. El plugin respondió a la llamada con un error`,
+        not_run: `${approved}. La llamada se quedó en nada antes de llegar al plugin`,
+        unreadable: `${approved}. El plugin respondió, pero Overseer no pudo leer la respuesta, así que no se sabe si llegó a hacerse`,
+        unknown: `${approved}. No llegó respuesta del plugin, así que no se sabe si llegó a hacerse`,
+        declined: `${shown} y la rechazó`,
+        unanswered: `${shown}, que se cerró sin respuesta`,
+        away: went,
+        withdrawn: went,
+        screen_lost: went,
+        over: notAsked,
+        no_screen: notAsked,
+        outdated_app: notAsked,
+        busy: notAsked,
+      }[state];
+      return `Registro de Overseer, no del trabajo: el ${minute(at)} ${how}.`;
+    },
     answered: "Resuelto: ",
     empty: "Ha buscado y no hay nada: ",
     unknown: "Los datos no lo aclaran: ",
@@ -533,8 +618,10 @@ const sentence = (text: string) => (/[.!?…]$/u.test(text) ? text : text + ".")
 export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en"): string {
   const w = words[locale];
   const { outcome, decision, reference, uncertain, source, supersededBy } = result;
-  const body: string[] = [];
-  if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
+  // Ahead of the worker's account, which can only infer what the owner saw.
+  const body = (result.cards ?? []).map(w.card);
+  if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
+  else if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
   else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
   else {
     if (supersededBy) body.push(w.superseded(supersededBy));
@@ -548,6 +635,28 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   if (result.followUp) body.push(w.followUp[result.followUp.state](result.followUp.number));
   return `[${result.handle}] ${result.taskName}. ${body.join(" ").trim()}`;
 }
+
+/**
+ * A result for a model that may not repeat what a camera or a screen showed. Whether something was
+ * sent stays known, but not to whom, because the worker chose those words.
+ */
+export const withoutWords = ({
+  handle,
+  taskName,
+  plugins,
+  number,
+  outcome,
+  cards,
+}: WorkerResult): WorkerResult => ({
+  handle,
+  taskName,
+  plugins,
+  number,
+  outcome,
+  ...(cards && { cards: cards.map((card) => ({ ...card, to: undefined })) }),
+  sources: [],
+  isHidden: true,
+});
 
 export function workerResultItem(result: WorkerResult, locale: VoiceLocale = "en"): AmbientItem {
   const { handle, number, sources } = result;
