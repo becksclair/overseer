@@ -94,11 +94,11 @@ const OTHER_WORDS: Record<VoiceLocale, Map<string, string>> = {
 
 /** Web and email addresses, and paths. Codes inside them are not read out on their own. */
 const ADDRESS = String.raw`(?<!\S)\S*(?:://|@|/)\S*`;
-/** Holds a marked code together that is written with a space. */
-const JOINED = "\u00a0";
+/** An invisible sign that holds a marked code together where it is written with a space. */
+const JOINER = "\u2060";
 /** Not an amount, or part of a longer word or code. */
-const STARTS = String.raw`(?<![\p{L}\p{N}_.,+${JOINED}-]|[€$£] ?)`;
-const ENDS = String.raw`(?![\p{L}\p{N}_%€$£${JOINED}]|[.,:]\d|-[\p{L}\d]| ?(?:€|%|EUR\b|euros?\b))`;
+const STARTS = String.raw`(?<![\p{L}\p{N}_.,+${JOINER}-]|[€$£] ?)`;
+const ENDS = String.raw`(?![\p{L}\p{N}_%€$£]| ?${JOINER}|[.,:]\d|-[\p{L}\d]| ?(?:€|%|EUR\b|euros?\b))`;
 /** A phone number, or a run of capitals, digits and hyphens. */
 const CODE = String.raw`${STARTS}(?:\+?\d{2,4}(?: \d{2,4}){2,4}|\+\d{1,3} ?\d{6,12}|[A-Z0-9]+(?:-[A-Z0-9]+)*)${ENDS}`;
 const TOKENS = new RegExp(`${ADDRESS}|(${CODE})`, "gu");
@@ -214,7 +214,11 @@ export function withMarkedCodes(
     .join("|");
   const marked = new RegExp(String.raw`(?<!\S)\S*(?:://|@)\S*|${STARTS}(${written})${ENDS}`, "gu");
   return text.replaceAll(marked, (match, code: string | undefined, at: number) =>
-    code ? withWords(text, at, code.replaceAll(" ", JOINED), signs.get(code)!, locale) : match,
+    code
+      ? withWords(text, at, code, signs.get(code)!, locale).replace(code, (found) =>
+          found.replaceAll(" ", ` ${JOINER}`),
+        )
+      : match,
   );
 }
 

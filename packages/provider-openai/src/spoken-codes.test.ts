@@ -87,7 +87,7 @@ const spelt = (code: string, codes = [code]) =>
 
 test("spells a marked code however it is written", () => {
   expect(spelt("hbn vdt")).toBe(
-    "hbn\u00a0vdt (say it as: H for Hotel, B for Bravo, N for November, V for Victor, D for Delta, T for Tango)",
+    "hbn \u2060vdt (say it as: H for Hotel, B for Bravo, N for November, V for Victor, D for Delta, T for Tango)",
   );
   expect(spelt("#AB/1234")).toBe(
     "#AB/1234 (say it as: A, B for Bravo, slash, one two, three four)",
@@ -100,6 +100,9 @@ test("spells a marked code however it is written", () => {
   );
   expect(spelt("ES0021000000000001AA0F")).toContain("(say it as: E for Echo, S for Sierra,");
   expect(spelt("RES-408")).toBe(withSpokenCodes("RES-408"));
+  // A no-break space from a web page is no part of a code.
+  expect(withSpokenCodes("Pedido\u00a000745218\u00a0(pagado)")).toContain("(say it as: zero zero");
+  expect(withMarkedCodes("PNR\u00a0HBNVDT", ["HBNVDT"])).toContain("(say it as: H for Hotel,");
   expect(spelt("+44 20 7946 0001")).toContain("(say it as: plus four four,");
   for (const code of ["123456 HBN", "123456 hbn", "123456 HBN/2", "0075 1234", "AB1234 567890"])
     expect(withSpokenCodes(spelt(code))).toBe(spelt(code));
