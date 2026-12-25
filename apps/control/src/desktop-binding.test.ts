@@ -1841,6 +1841,7 @@ function quietMenu() {
       return {
         kind: "menu",
         observationId: fixture.state.latest!,
+        window: { pid: 1, window_id: 1 },
         commands: [{ id: 3, command: "File > Export" }],
         remaining: 0,
       };

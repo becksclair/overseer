@@ -509,6 +509,7 @@ function readEvidence({ original, data }: Frame) {
     observation: view,
     inFront: undefined,
     behind: undefined,
+    menuCommands: undefined,
     activeWindow:
       active && typeof active === "object" ? { ...active, observedAtMs: undefined } : undefined,
     repeatedRoute: undefined,
@@ -948,6 +949,50 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
   };
 }
 
+/** The items of a pop-up or context menu that is open in the observed window. */
+function openChoices(data: unknown): unknown[] {
+  const { observation } = (data ?? {}) as { observation?: { elements?: unknown } };
+  if (!Array.isArray(observation?.elements)) return [];
+  return observation.elements.filter((row) => row?.role === "menu_item");
+}
+
+const openListNote =
+  "An open list shows every choice its control has now, and a click outside it only closes the list. If what you need is missing, the app's menu bar may change it (desktop_list_menu_commands). Close an open dialog first.";
+
+/** What a search or an open menu offered. The next step no longer sees it, and without this
+ * she looks for the same missing choice again. The count covers names that are left out. */
+function choicesSeen({ original, data }: Frame, name: (label: string) => string | undefined) {
+  const { kind, commands, elements, remaining, next } = (data ?? {}) as Record<string, unknown>;
+  const labels = (rows: unknown[], key: "command" | "label") =>
+    rows.slice(0, 12).flatMap((row) => {
+      const label = (row as Record<string, unknown> | null)?.[key];
+      if (typeof label !== "string") return [];
+      const title = label
+        .split(" > ")
+        .at(-1)!
+        .replaceAll(/…$|\s*\(\.\w+\)/gu, "");
+      return name(title) ?? [];
+    });
+  const { find, skip } = original.arguments;
+  const searchedFor = typeof find === "string" ? name(find) : undefined;
+  if (kind === "menu" && Array.isArray(commands)) {
+    const [on, off] = [false, true].map((disabled) =>
+      commands.filter((row) => (row?.disabled === true) === disabled),
+    );
+    return {
+      searchedFor,
+      matches: Number(skip ?? 0) + commands.length + Number(remaining ?? 0),
+      menuCommands: labels(on!, "command"),
+      unavailableMenuCommands: labels(off!, "command"),
+    };
+  }
+  if (kind === "elements" && searchedFor && Array.isArray(elements) && !next)
+    return { searchedFor, matches: elements.length };
+  const offered = openChoices(data);
+  if (offered.length)
+    return { choiceCount: offered.length, offeredChoices: labels(offered, "label") };
+}
+
 function pixel(value: unknown) {
   return typeof value === "number" && value >= 0 && value <= 4096 ? Math.round(value) : undefined;
 }
@@ -1048,7 +1093,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
     enteredSaveName?: string;
     filePanelSubmitted?: "save" | "open";
     alertShown?: string;
-  };
+  } & Partial<ReturnType<typeof choicesSeen>>;
 type VerifiedInput = {
   input: string;
   fileName?: string;
@@ -2144,6 +2189,7 @@ class StepHistory {
       listedWindow = false,
       refusedDrag = false,
       repeatedRoute = false,
+      offers = false,
       menu: "listed" | "empty" | undefined;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
@@ -2157,6 +2203,7 @@ class StepHistory {
       completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
       listedWindow ||= kind === "windows" && Array.isArray(row?.windows) && row.windows.length > 0;
+      offers ||= openChoices(row).length > 0;
       if (row?.kind === "menu")
         menu = Array.isArray(row.commands) && row.commands.length > 0 ? "listed" : "empty";
       checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
@@ -2208,11 +2255,11 @@ class StepHistory {
         ));
     // Only the app name survives a read without pixels. A refresh still goes
     // through the host's current window selection and normal target checks.
-    // A menu list belongs to the window she already has. Looking again ends it.
     const refresh = menu
-      ? menu === "listed"
-        ? " A listed menu command can be pressed now, with this list's observationId. A new look at the window ends the list."
-        : ""
+      ? (menu === "listed"
+          ? " A listed menu command can be pressed now, with this list's observationId."
+          : " No menu command matched.") +
+        " desktop_observe({}) shows the same window again, and the listed commands with it."
       : previousApp &&
           !frames.some((frame) => frame.image) &&
           !verified &&
@@ -2422,6 +2469,7 @@ class StepHistory {
     if (repeatedRoute)
       return (
         change +
+        (offers ? "\n" + openListNote : "") +
         "\nThese controls look familiar. Compare the current result with the request. If exporting a whole document and the preview shows only a selection, change the export setting or clear the selection. If an open dialog can still complete the step, use its controls directly instead of dismissing and reopening the same menu or dialog. Otherwise try a different step, or if blocked, report verified progress and the specific obstacle."
       );
     if (emptyListing || repeatedPage) {
@@ -2433,9 +2481,11 @@ class StepHistory {
           " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",
       );
     }
-    return refresh
-      ? notice(menu ? "Use the checked facts." : "Use the checked facts. Answer now if complete.")
-      : change;
+    if (refresh)
+      return notice(
+        menu ? "Use the checked facts." : "Use the checked facts. Answer now if complete.",
+      );
+    return offers && !onlyReads ? notice(openListNote) : change;
   }
 
   add(step: PriorStep, single: boolean, capturedApp?: string) {
@@ -2522,6 +2572,10 @@ class StepHistory {
         proofKind?: string;
         folderName?: string;
         sourceFolderName?: string;
+        searchedFor?: string;
+        menuCommands?: string[];
+        unavailableMenuCommands?: string[];
+        offeredChoices?: string[];
       },
     >(
       step: T,
@@ -2564,6 +2618,11 @@ class StepHistory {
       if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
+      if (!allowed(clean.searchedFor)) delete clean.searchedFor;
+      for (const key of ["menuCommands", "unavailableMenuCommands", "offeredChoices"] as const) {
+        const names = step[key]?.filter(allowed);
+        clean[key] = names?.length ? names : undefined;
+      }
       if (step.controls)
         clean.controls = step.controls.map((label) => (label && allowed(label) ? label : null));
       if (step.selected && !step.selected.every(allowed)) {
@@ -3006,6 +3065,7 @@ export class ObservationRun {
         enteredSaveName: frame.enteredSaveName,
         filePanelSubmitted: submittedPanel(frame.original.name, frame.data),
         alertShown: shownAlert(frame.data),
+        ...choicesSeen(frame, (label) => displayName(label, this.#ids, this.#edits)),
         control: frame.control,
         controls: frame.controls?.some(Boolean) ? frame.controls : undefined,
         captured: !!frame.image,
@@ -3018,8 +3078,13 @@ export class ObservationRun {
 
   /** A command's id means nothing once its list is gone, so keep its title with the press. */
   #nameMenuCommands({ data }: Frame, next: Slot[]) {
-    const { kind, observationId, commands } = (data ?? {}) as Record<string, unknown>;
-    if (kind !== "menu" || !Array.isArray(commands)) return;
+    const row = (data ?? {}) as Record<string, unknown>;
+    const looked = row.kind === "observation";
+    const commands = looked ? row.menuCommands : row.commands;
+    const observationId = looked
+      ? (row.observation as { id?: unknown } | undefined)?.id
+      : row.observationId;
+    if ((!looked && row.kind !== "menu") || !Array.isArray(commands)) return;
     for (const { call } of next) {
       const { name, arguments: args } = call.original;
       if (name !== PRESS_MENU_COMMAND || args.observation !== observationId) continue;
@@ -3751,7 +3816,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|searchedFor|(?:unavailableM|m)enuCommands|offeredChoices|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

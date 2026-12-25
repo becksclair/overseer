@@ -47,6 +47,7 @@ test("commands are listed with their menus, shortcuts and states, for the observ
   expect(await invoke(LIST, { observation })).toEqual({
     kind: "menu",
     observationId: observation,
+    window: { pid: 42, window_id: 7 },
     commands: [
       { id: 0, command: "File > Save…", shortcut: "Cmd+S" },
       { id: 1, command: "File > Export as PDF…" },
@@ -98,6 +99,32 @@ test("an incomplete or background list says so", async () => {
   );
 });
 
+test("another look at the window brings the listed commands along, under their new ids", async () => {
+  await invoke(LIST, { observation, find: "PDF" });
+  service.menus.commands.splice(1, 0, command("File/Duplicate"));
+  const again = await invoke("desktop_observe", {});
+  if (again.kind !== "observation") throw new Error(again.kind);
+  expect(again.menuCommands).toEqual([{ id: 2, command: "File > Export as PDF…" }]);
+  const { id } = again.observation;
+  // What she was not shown stays unknown, and the old list is gone.
+  expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject({ kind: "refused" });
+  expect(await invoke(PRESS, { observation: id, command: 1 })).toMatchObject({
+    kind: "refused",
+    code: "UnknownCommand",
+  });
+  expect(await invoke(PRESS, { observation: id, command: 2 })).toMatchObject({ completed: true });
+  expect(service.actions()).toHaveLength(1);
+});
+
+test("another look shows no commands when none were listed or none are left", async () => {
+  expect(await invoke("desktop_observe", {})).not.toHaveProperty("menuCommands");
+  expect(listings()).toEqual([]);
+  observation = (await observe()).id;
+  await invoke(LIST, { observation, find: "PDF" });
+  service.menus.commands = [command("File/Save…")];
+  expect(await invoke("desktop_observe", {})).not.toHaveProperty("menuCommands");
+});
+
 test("a press sends the listed command and spends the observation", async () => {
   await invoke(LIST, { observation, find: "PDF" });
   const pressed = await invoke(PRESS, { observation, command: 1 });
@@ -112,8 +139,6 @@ test("a command that was never listed for this observation is not sent", async (
   expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject(unknown);
   await invoke(LIST, { observation });
   expect(await invoke(PRESS, { observation, command: 5 })).toMatchObject(unknown);
-  const { id } = await observe();
-  expect(await invoke(PRESS, { observation: id, command: 1 })).toMatchObject(unknown);
   expect(service.actions()).toEqual([]);
 });
 
@@ -180,4 +205,12 @@ test("only a Mac offers the menu tools", () => {
   expect(names(elsewhere)).not.toContain(LIST);
   expect(names(elsewhere)).not.toContain(PRESS);
   elsewhere.dispose();
+});
+
+test("a TextEdit window says that its formats are in the menu bar", async () => {
+  expect((await observe()).note ?? "").not.toContain("Make Plain Text");
+  service.windows[0]!.app_id = "com.apple.TextEdit";
+  expect((await observe({ pid: 42, window_id: 7 })).note).toContain(
+    "Make Plain Text in the Format menu",
+  );
 });

@@ -4145,10 +4145,57 @@ describe("Fireworks foreground Brain", () => {
     ]);
     expect(history.at(-1)).toMatchObject([
       { input: "observe" },
-      { input: "list_menu_commands" },
+      { input: "list_menu_commands", matches: 1, menuCommands: ["Export as PDF"] },
       { input: "press_menu_command", effect: "changed", target: "menu", control: "Export as PDF" },
     ]);
-    expect(JSON.stringify(history)).not.toContain("private-find");
+  });
+
+  test("desktop remembers what a search and an open menu offered", async () => {
+    const menu = { kind: "menu", observationId: "o1", commands: [] as object[], remaining: 0 };
+    const popup = observedView("Untitled");
+    popup.observation.elements.push(
+      ...["Rich Text Document", "Web Page (.html)"].map((label, i) => ({
+        id: 60 + i,
+        role: "menu_item",
+        states: [],
+        label,
+        box: [10, 20 * i, 100, 18],
+      })),
+    );
+    const { history } = await actionSequence([
+      ["observe", {}, observedView("Untitled")],
+      ["list_menu_commands", { observation: "o1", find: "Plain" }, menu],
+      [
+        "list_menu_commands",
+        { observation: "o1", find: "Make" },
+        {
+          ...menu,
+          commands: [
+            { id: 1, command: "Format > Make Rich Text", shortcut: "Shift+Cmd+T" },
+            { id: 2, command: "Format > Make Layout Orientation Vertical", disabled: true },
+          ],
+        },
+      ],
+      [
+        "inspect_elements",
+        { observation: "o1", find: "Plain" },
+        { kind: "elements", elements: [] },
+      ],
+      ["click", { x: 20, y: 20 }, popup],
+      ["observe", {}, observedView("Untitled")],
+    ]);
+    expect(history.at(-1)).toMatchObject([
+      { input: "observe" },
+      { input: "list_menu_commands", searchedFor: "Plain", matches: 0 },
+      {
+        searchedFor: "Make",
+        matches: 2,
+        menuCommands: ["Make Rich Text"],
+        unavailableMenuCommands: ["Make Layout Orientation Vertical"],
+      },
+      { input: "inspect_elements", searchedFor: "Plain", matches: 0 },
+      { input: "click", choiceCount: 2, offeredChoices: ["Rich Text Document", "Web Page"] },
+    ]);
   });
 
   test("desktop offers the listed menu commands instead of another look", async () => {
@@ -4167,9 +4214,25 @@ describe("Fireworks foreground Brain", () => {
       const last = JSON.parse(wire[at]!).at(-1);
       return last.role === "system" ? last.content : "";
     };
-    expect(note(2)).not.toContain("desktop_observe");
+    expect(note(2)).toContain("No menu command matched");
     expect(note(3)).toContain("A listed menu command can be pressed now");
-    expect(note(3)).not.toContain("desktop_observe");
+    expect(note(3)).not.toContain("Answer now");
+  });
+
+  test("desktop remembers the title of a command pressed from another look", async () => {
+    const again = {
+      ...observedView("Draft"),
+      menuCommands: [{ id: 31, command: "File > Export as PDF…" }],
+    };
+    const { history } = await actionSequence([
+      ["observe", {}, again],
+      ["press_menu_command", { observation: again.observation.id, command: 31 }],
+      ["observe", {}, observedView("Draft")],
+    ]);
+    expect(history.at(-1)?.at(-1)).toMatchObject({
+      input: "press_menu_command",
+      control: "Export as PDF",
+    });
   });
 
   test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {
@@ -4685,7 +4748,13 @@ describe("Fireworks foreground Brain", () => {
         selected: ["North"],
         observedSelectedCount: 1,
       },
-      { input: "observe", captured: true, windowTitle: "Projects" },
+      {
+        input: "observe",
+        captured: true,
+        windowTitle: "Projects",
+        choiceCount: 1,
+        offeredChoices: ["Open Folder"],
+      },
       {
         input: "element",
         operation: "activate",

@@ -144,6 +144,8 @@ export type SkyDesktopResult =
   | {
       kind: "menu";
       observationId: string;
+      /** The observed window, so it can be looked at again without a new search for it. */
+      window: Pick<SkyDesktopWindow, "pid" | "window_id">;
       commands: SkyDesktopMenuCommand[];
       remaining: number;
       next?: number;
@@ -155,6 +157,8 @@ export type SkyDesktopResult =
       /** Shown windows that overlap the observed one, nearest first. */
       inFront?: SkyDesktopWindow[];
       behind?: SkyDesktopWindow[];
+      /** Commands listed for the previous look at this window that its app still has. */
+      menuCommands?: SkyDesktopMenuCommand[];
     }
   | { kind: "screen"; screen: SkyDesktopScreen; omitted: number }
   | {
@@ -528,12 +532,34 @@ export function skyDesktop(
     if (!isLive(live)) return cancelled(false);
     const found = choose(windows, args, selected);
     if ("code" in found) return refused(found.code, attached(found.windows));
+    const earlier = latest;
     const { observed, png } = await see(found.window, live);
+    const menuCommands = await listAgain(observed, earlier, live);
+    if (!isLive(live)) {
+      png.fill(0);
+      return cancelled(false);
+    }
     return {
       kind: "observation" as const,
       observation: view(observed, png, args.find),
       ...around(windows, found.window),
+      ...(menuCommands?.length && { menuCommands }),
     };
+  }
+
+  /** Reads the commands she already chose from again, so another look does not take them away. */
+  async function listAgain(observed: Observed, earlier: Observed | undefined, live: Live) {
+    const { window, shot } = observed;
+    if (!earlier?.menu?.shown.size || windowKey(earlier.window) !== windowKey(window)) return;
+    if (!shot.capabilities.has("mac.menu.v1")) return;
+    const { commands, shown } = earlier.menu;
+    const listed = new Set([...shown].map((id) => commands[id]!.path.join(" > ")));
+    // The look itself succeeded. Without a menu she can still list the commands herself.
+    const menu = await native.menu(window, shot, live).catch(() => undefined);
+    if (!menu) return;
+    const rows = menuRows(menu).filter(({ command }) => listed.has(command));
+    observed.menu = { ...menu, shown: new Set(rows.map(({ id }) => id)) };
+    return rows;
   }
 
   /** A picture of everything, which no input can be aimed at. */
@@ -631,7 +657,13 @@ export function skyDesktop(
     if (!isLive(live)) return cancelled(false);
     const page = pageMenu(held.menu, find, skip ?? 0);
     for (const { id } of page.commands) held.menu.shown.add(id);
-    return { kind: "menu", observationId: observation, ...page };
+    const { pid, windowId } = window;
+    return {
+      kind: "menu",
+      observationId: observation,
+      window: { pid, window_id: windowId },
+      ...page,
+    };
   }
 
   async function act(
@@ -2613,6 +2645,14 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
   ].map(Math.round) as [number, number, number, number];
 }
 
+/** What an app does that its window does not show, by bundle ID. */
+const appNotes = new Map([
+  [
+    "com.apple.textedit",
+    "TextEdit saves a document only in formats of its current kind. Make Plain Text in the Format menu is there while the document is rich text, and Make Rich Text while it is plain.",
+  ],
+]);
+
 function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
     pid,
@@ -2657,12 +2697,14 @@ function view(observed: Observed, png: Uint8Array, find?: string) {
   const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find, window);
+  const notes = [appNotes.get(window.appId.toLowerCase()), listed.note].filter(Boolean).join(" ");
   return {
     id,
     window: describe({ ...window, title: shot.title }),
     width,
     height,
     ...listed,
+    ...(notes && { note: notes }),
     accessibility,
     ...(canCheck(observed) && { canPlan: true as const }),
     png,
@@ -2713,17 +2755,19 @@ const isMenuTool = (name: string) =>
 /** Menu titles use either form of an ellipsis, and a model can write the other one. */
 const plainly = (text: string) => text.replaceAll("...", "…").toLowerCase();
 
+const menuRows = (menu: SkyMenu) =>
+  menu.commands.map(({ path, enabled, mark, shortcut }, id): SkyDesktopMenuCommand => ({
+    id,
+    command: path.join(" > "),
+    ...(shortcut && { shortcut }),
+    ...(mark && { mark }),
+    ...(!enabled && { disabled: true }),
+  }));
+
 /** One page of the commands that contain `find`, in menu order. */
 function pageMenu(menu: SkyMenu, find: string | undefined, skip: number) {
   const wanted = find && plainly(find);
-  const rows = menu.commands
-    .map(({ path, enabled, mark, shortcut }, id): SkyDesktopMenuCommand => ({
-      id,
-      command: path.join(" > "),
-      ...(shortcut && { shortcut }),
-      ...(mark && { mark }),
-      ...(!enabled && { disabled: true }),
-    }))
+  const rows = menuRows(menu)
     .filter(
       ({ command, shortcut }) =>
         !wanted || plainly(`${command}\n${shortcut ?? ""}`).includes(wanted),
