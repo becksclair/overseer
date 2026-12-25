@@ -1,3 +1,4 @@
+import { setSystemTime } from "bun:test";
 import { DEFAULT_VOICE_SETTINGS, type SourceLabel } from "@overseer/protocol";
 import {
   createContextPointerToolBinding,
@@ -8,6 +9,12 @@ import type { EventDraft, Ledger } from "./ledger.ts";
 let count = 0;
 /** An ID that the ledger of an older version, which tests open, cannot have. */
 const unique = (name: string) => `new-${name}-${++count}`;
+
+/**
+ * Moves the clock on by a millisecond, so that what follows is later. From then on it stands still
+ * between calls, until `setSystemTime()` lets it run again.
+ */
+export const tick = () => void setSystemTime(Date.now() + 1);
 
 /** Starts a session of a persona, on an enrolled phone if one is named. */
 export function startSession(

@@ -95,7 +95,7 @@ test("earlier voice quotes keep corrections together and stop at a reset", () =>
     });
     expect(recall()).toEqual([]);
     say(original);
-    expect(recall()).toEqual([original]);
+    expect(recall()).toEqual([]);
     say("Correction, it's amber now.", "later");
     expect(recall()).toEqual([]);
     store.upsertPointer({

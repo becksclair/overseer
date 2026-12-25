@@ -6,6 +6,7 @@ import {
   type PhoneInboxItem,
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
+import { readCleared, type Cleared } from "./call-limits.ts";
 import type { Ledger } from "./ledger.ts";
 import { wholeReply } from "./voice-note.ts";
 
@@ -253,18 +254,23 @@ export class JobAlerts {
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
-    const verdict = await this.options.judge?.(
-      {
-        request: this.#request(row),
-        result,
-        said: this.#saidSince(sessionId, since, "AssistantTurnFinal"),
-        asked: this.#saidSince(sessionId, since, "UserTurnFinal"),
-        callPlaced: ledger.phoneErrands
-          .listErrands({ sessionId })
-          .some(({ createdAt }) => createdAt >= since),
-      },
-      commandId,
-    );
+    // After a Reset no model reads the job or the words around it. The owner is rather told twice.
+    const cleared = readCleared(this.#database, sessionId);
+    const verdict =
+      cleared.at >= since
+        ? undefined
+        : await this.options.judge?.(
+            {
+              request: this.#request(row),
+              result,
+              said: this.#saidSince(sessionId, since, "AssistantTurnFinal", cleared),
+              asked: this.#saidSince(sessionId, since, "UserTurnFinal", cleared),
+              callPlaced: ledger.phoneErrands
+                .listErrands({ sessionId })
+                .some(({ createdAt }) => createdAt >= since),
+            },
+            commandId,
+          );
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
     // An errand reports its own outcome.
@@ -350,21 +356,23 @@ export class JobAlerts {
     return dispatch?.instruction.trim() || "Your request";
   }
 
-  /** What either of them said on calls of this conversation since then. */
+  /** What either of them said on calls of this conversation since then, for a judge to read. */
   #saidSince(
     sessionId: string,
     at: string,
     turn: "AssistantTurnFinal" | "UserTurnFinal",
+    cleared: Cleared,
   ): string[] {
     return this.#database
-      .query<{ text: string }, [string, string, string]>(
-        `SELECT envelope_json->>'$.payload.text' AS text FROM session_events
+      .query<{ eventId: string; sequence: number; text: string }, [string, string, string]>(
+        `SELECT event_id AS eventId, sequence, envelope_json->>'$.payload.text' AS text
+         FROM session_events
          WHERE session_id = ? AND event_type = ? AND created_at >= ?
            AND envelope_json->>'$.source' = 'openai'
          ORDER BY sequence`,
       )
       .all(sessionId, turn, at)
-      .map(({ text }) => text);
+      .flatMap((said) => (cleared.hides(said) ? [] : said.text));
   }
 
   #seenThrough(taskId: string): number {

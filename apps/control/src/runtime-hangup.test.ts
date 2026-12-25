@@ -15,6 +15,7 @@ import {
   Inbox,
   managerFor,
   openAiCall,
+  resetCommand,
 } from "./runtime-fixture.ts";
 
 /** A job the owner delegated by voice, with the tools it was given and the call still up. */
@@ -453,6 +454,16 @@ test("calling straight back does not lose what she asked for as she hung up", as
   ).toBeTrue();
   await job.lastWords("Look up the museum's hours");
   expect(job.accepted()).toHaveLength(2);
+});
+
+test("what she asked for before a Reset does not start after it", async () => {
+  await using job = await delegatedJob();
+  await job.hangUp();
+  await job.finish();
+  job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.connectionEpoch)));
+  await until(() => job.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+  await job.lastWords("Look up the museum's hours");
+  expect(job.accepted()).toHaveLength(1);
 });
 
 test.each([

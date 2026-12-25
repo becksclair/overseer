@@ -9,9 +9,9 @@ import { conversation } from "./spoken-conversation-fixture.ts";
  */
 const SEEDS = (
   process.env.CALL_SEEDS ??
-  // The last two are orders that once failed: a provider that hung up before the last words were
-  // judged, and a screen request while others still were.
-  "1-20,138,480"
+  // The last three are orders that once failed: a call after one that had a Reset, a provider that
+  // hung up before the last words were judged, and a screen request while others still were.
+  "1-20,72,138,480"
 )
   .split(",")
   .flatMap((range) => {
@@ -77,6 +77,14 @@ class Model {
     for (const turn of this.turns) turn.isCleared = true;
   }
 
+  /** What the owner cleared, and all of a call that had a Reset, once another call asks. */
+  isClosed({ call, isCleared }: Spoken): boolean {
+    return (
+      isCleared === true ||
+      (call !== this.call && call.limits.some(({ cause }) => cause === "reset"))
+    );
+  }
+
   /** Another connection goes on with the call. It counts what is still open as a limit. */
   takeOver() {
     this.#connect(
@@ -96,7 +104,7 @@ class Model {
     this.#asked = undefined;
     const history = this.turns
       .map((turn, at) => ({ ...turn, at }))
-      .filter(({ asked, isCleared }) => !isCleared && (!asked || asked.verdict === "ordinary"));
+      .filter((turn) => !this.isClosed(turn) && (!turn.asked || turn.asked.verdict === "ordinary"));
     let last = history.slice(-12);
     // It never starts with an answer to a question it leaves out. If all of them answer that one,
     // it makes room for it.
@@ -169,11 +177,22 @@ async function run(seed: number) {
     judged.settle();
     await timers.pass(80);
   };
+  /** Looks for what a Reset closed in all that a connection was started with. */
+  const checkGiven = () => {
+    const told = host.created.at(-1)!;
+    for (const turn of model.turns)
+      if (
+        model.isClosed(turn) &&
+        new RegExp(`${turn.text.replace(MORE_WORDS, "")}(?!\\d)`, "u").test(told)
+      )
+        failures.push(`given after a Reset: ${turn.text}`);
+  };
   const undecided = () => [...open].filter(([, { verdict }]) => verdict === "open");
   const startCall = async () => {
     attempt = { desktopAttemptId: crypto.randomUUID() };
     model.startCall();
     await call("POST");
+    checkGiven();
   };
 
   /** Some turns are long, so that a stretch also ends where the next one would not fit. */
@@ -238,6 +257,7 @@ async function run(seed: number) {
       await call("DELETE", { ...attempt, reason: "media-recovery" });
       model.takeOver();
       await call("POST");
+      checkGiven();
     },
     async restart() {
       isUp = false;
@@ -250,6 +270,7 @@ async function run(seed: number) {
       save();
       model.takeOver();
       await call("POST");
+      checkGiven();
     },
     async hangUp() {
       cutShort();

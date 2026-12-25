@@ -402,11 +402,12 @@ test("the title of another call is never told again once that session takes it b
   expect(JSON.stringify(later)).not.toContain(old.pointerId);
 });
 
-test("a call that heard of another session is no start for a later one", async () => {
-  const checkpoints = async (type: "start" | "resume") => {
+test("a call that heard of another session, or had a Reset, is no start for a later one", async () => {
+  const checkpoints = async (type: "start" | "resume", during = () => {}) => {
     const connectionEpoch = await connect("voice-1", { type });
     await openAiCall(runtime, "POST", { connectionEpoch });
     talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+    during();
     await openAiCall(runtime, "DELETE", { connectionEpoch });
     const { onStored } = realtime.created.at(-1) as { onStored?: (id: string) => void };
     onStored!(call.providerSessionId);
@@ -415,6 +416,8 @@ test("a call that heard of another session is no start for a later one", async (
     return stored.length;
   };
   expect(await checkpoints("start")).toBe(1);
+  // A call that had a Reset still knows what was cleared.
+  expect(await checkpoints("resume", () => reset(ledger, "voice-1"))).toBe(0);
   startSession(ledger, "monday");
   saveCall(ledger, "monday", "beekeeping");
   expect(await checkpoints("resume")).toBe(0);
@@ -535,18 +538,16 @@ test("a recap that is taken back while a fork is made does not reach it", async 
   recap("monday", BEES);
 
   expect((await openAiCall(runtime, "POST", { connectionEpoch, forkPointerId })).ok).toBe(true);
-  const { forkFrom } = realtime.created.at(-1) as {
-    forkFrom?: { current(): LiveCallStart | undefined };
-  };
-  const before = forkFrom!.current()!;
+  const { current } = realtime.created.at(-1) as { current?: () => LiveCallStart | undefined };
+  const before = current!()!;
   expect(before.briefing).toContain("beekeeping");
   expect(before.effectiveLiveInstructions).toContain(before.briefing);
   reset(ledger, "monday");
-  const after = forkFrom!.current()!;
+  const after = current!()!;
   expect(JSON.stringify(after)).not.toContain("beekeeping");
   // The session itself is still the same, unless it is reset too.
   reset(ledger, "voice-1");
-  expect(forkFrom!.current()).toBeUndefined();
+  expect(current!()).toBeUndefined();
 });
 
 test("a memory of what someone else claimed is told as their claim, never as the owner's own", async () => {

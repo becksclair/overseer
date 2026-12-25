@@ -410,6 +410,33 @@ describe("T3OperatorManager", () => {
         ...MODEL,
         options: [{ id: "reasoningEffort", value: "low" }],
       });
+
+      // What it says is checked again after each wait, up to the launch and between attempts.
+      const sent = () => t3.calls.filter((call) => call.tool === "t3_thread_launch").length;
+      for (const [checks, launched, uploaded] of [
+        [0, 0, 0],
+        [1, 0, 1],
+        [2, 1, 1],
+      ] as const) {
+        const earlier = [sent(), t3.uploads.length];
+        let passed = 0;
+        t3.override("t3_project_list", list);
+        t3.override("t3_thread_launch", unavailable, () => receipt);
+        await expect(
+          manager.launchProblemReport({
+            ...request,
+            requestId: `overtaken-${checks}`,
+            message: "Report",
+            assertCurrent: () => {
+              if (passed++ === checks) throw new Error("reset");
+            },
+          }),
+        ).rejects.toThrow("reset");
+        expect([sent(), t3.uploads.length]).toEqual([
+          earlier[0]! + launched,
+          earlier[1]! + uploaded,
+        ]);
+      }
     } finally {
       if (previousProject === undefined) delete process.env.OVERSEER_PROJECT_DIR;
       else process.env.OVERSEER_PROJECT_DIR = previousProject;

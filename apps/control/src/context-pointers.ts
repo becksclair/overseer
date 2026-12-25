@@ -12,6 +12,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import {
+  hasLegs,
   isPrivatePointer,
   isSharedPointer,
   readableConversation,
@@ -1856,9 +1857,15 @@ export class ContextPointerStore {
    * a call private, which nobody asked for when the daemon looks by itself.
    */
   #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
+    // What the owner cleared is closed to their own session too.
     const own = {
       join: "",
-      where: "cp.parent_session_id = ? AND cp.kind <> 'archived_session'",
+      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session'${
+        hasLegs(this.#database)
+          ? ` AND cp.created_at > COALESCE(
+              (SELECT cleared_at FROM conversation_legs WHERE session_id = cp.parent_session_id), '')`
+          : ""
+      }`,
       params: [sessionId],
     };
     const conversationId = readableConversation(this.#database, sessionId);
@@ -2129,14 +2136,12 @@ export class ContextPointerStore {
   }
 
   getLatestCompletedEpisode(parentSessionId: string): ContextPointer | undefined {
-    const row = this.#database
-      .query<ContextPointerRow, [string]>(
-        `SELECT * FROM context_pointers
-         WHERE parent_session_id = ? AND kind IN ('episode', 'live_fork') AND state = 'completed'
-         ORDER BY completed_at DESC, created_at DESC LIMIT 1`,
-      )
-      .get(parentSessionId);
-    return row ? rowToContextPointer(row) : undefined;
+    const [own] = this.#scopes(parentSessionId);
+    return this.#select(
+      own!,
+      { where: ["cp.kind IN ('episode', 'live_fork')", "cp.state = 'completed'"] },
+      { by: "cp.completed_at DESC, cp.created_at DESC", limit: 1 },
+    )[0];
   }
 
   getLatestForkableEpisode(parentSessionId: string): ContextPointer | undefined {

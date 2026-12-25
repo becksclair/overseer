@@ -138,7 +138,8 @@ export function createConversationTables(database: Database): void {
         AND (NEW.kind <> OLD.kind OR NEW.conversation_id <> OLD.conversation_id)
       BEGIN SELECT RAISE(ABORT, 'The main conversation cannot be replaced'); END;
 
-    -- What was cleared or withheld stays readable in its own session, never from another leg.
+    -- What was cleared is closed to every model. What was withheld stays readable in its own
+    -- session, never from another leg. The owner finds both in the session itself.
     CREATE TABLE IF NOT EXISTS conversation_legs (
       session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
       conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
@@ -209,16 +210,19 @@ export const hasMainConversation = (database: Database): boolean =>
 
 /** Databases known to have the tables, which are never removed. A call asks many times. */
 const withLegs = new WeakSet<Database>();
+export function hasLegs(database: Database): boolean {
+  if (withLegs.has(database)) return true;
+  const isThere = tableExists(database, "conversation_legs");
+  if (isThere) withLegs.add(database);
+  return isThere;
+}
 
 /**
  * The conversation whose other legs this session may read, if any. A phone revoked a moment ago
  * loses them at once, so the answer is never kept.
  */
 export function readableConversation(database: Database, sessionId: string): string | undefined {
-  if (!withLegs.has(database)) {
-    if (!tableExists(database, "conversation_legs")) return undefined;
-    withLegs.add(database);
-  }
+  if (!hasLegs(database)) return undefined;
   return database
     .query<{ conversation_id: string }, [string]>(`
       SELECT leg.conversation_id FROM conversation_legs leg
@@ -383,7 +387,8 @@ export class MainConversation {
 
   /**
    * Whether a session may hear the recap of a call. Before the move every call is told, as it always
-   * was. After it, only a leg hears of the others, and only what they share.
+   * was. After it, only a leg hears of the others, and only what they share. What a Reset cleared is
+   * told to nobody.
    */
   showsRecap(
     viewerSessionId: string | undefined,
@@ -396,9 +401,10 @@ export class MainConversation {
     return (
       this.#database
         .query(`
-          SELECT 1 WHERE NOT ${isPrivateWork(this.#database, "?1", "'episode'", "?2")} AND (?3 OR EXISTS (
-            SELECT 1 FROM conversation_legs
-            WHERE session_id = ?1 AND withheld = 0 AND cleared_at < ?4
+          SELECT 1 WHERE NOT ${isPrivateWork(this.#database, "?1", "'episode'", "?2")} AND NOT EXISTS (
+            SELECT 1 FROM conversation_legs WHERE session_id = ?1 AND cleared_at >= ?4
+          ) AND (?3 OR EXISTS (
+            SELECT 1 FROM conversation_legs WHERE session_id = ?1 AND withheld = 0
           ))
         `)
         .get(recap.voiceSessionId, recap.episodeId, isOwn ? 1 : 0, recap.startedAt) !== null

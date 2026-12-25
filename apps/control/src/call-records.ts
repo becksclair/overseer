@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { spokenRichReply } from "@overseer/operator-contract/display";
 import { voiceTurnLeg, type SessionCall } from "@overseer/protocol";
+import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 
 type RecordRow = {
@@ -19,6 +20,7 @@ type EpisodeRow = {
   source: string;
 };
 type TurnRow = {
+  sequence: number;
   event_id: string;
   event_type: string;
   created_at: string;
@@ -332,6 +334,7 @@ export class CallRecords {
       );
 
     const turns = (only ?? [undefined]).flatMap((leg) => this.#turns(sessionId, leg));
+    const cleared = readCleared(this.#database, sessionId);
     for (const turn of turns) {
       const leg = voiceTurnLeg(turn.event_id);
       if (!leg || (only && !only.includes(leg))) continue;
@@ -339,6 +342,8 @@ export class CallRecords {
       const call = byLeg.get(leg) ?? addLeg(leg, leg);
       call.times.push(turn.created_at);
       if (turn.policy === "exclude" || !isEligibleEpisodeText(turn.text)) continue;
+      // No model reads it any more, so no brief can be written from it. One there is stays.
+      if (cleared.hides({ eventId: turn.event_id, sequence: turn.sequence })) continue;
       call.turns++;
       if (turn.event_type === "UserTurnFinal") call.userTurns++;
     }
@@ -389,7 +394,7 @@ export class CallRecords {
   #turns(sessionId: string, leg?: string): TurnRow[] {
     return this.#database
       .query<TurnRow, [string, string, string]>(`
-        SELECT event_id, event_type, created_at, envelope_json ->> '$.payload.text' AS text,
+        SELECT sequence, event_id, event_type, created_at, envelope_json ->> '$.payload.text' AS text,
                envelope_json ->> '$.ingestionPolicy' AS policy
         FROM session_events ${leg ? "" : "INDEXED BY session_events_type"}
         WHERE ${leg ? "+" : ""}session_id = ? AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')

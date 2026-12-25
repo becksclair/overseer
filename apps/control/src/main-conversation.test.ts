@@ -211,7 +211,7 @@ describe("pointers across legs", () => {
     expect(historyText()).toEqual([]);
   });
 
-  test("Reset hides the past from the other legs, and what comes after is shared again", async () => {
+  test("Reset hides the past from every leg, and what comes after is shared again", async () => {
     startSession(ledger, "monday");
     startSession(ledger, "friday");
     const before = saveCall(ledger, "monday", "beekeeping");
@@ -219,7 +219,7 @@ describe("pointers across legs", () => {
     await Bun.sleep(2);
     reset(ledger, "monday");
     expect(await reach("friday", before.pointerId, "beekeeping")).toEqual(nowhere);
-    expect(await reach("monday", before.pointerId, "beekeeping")).toEqual(everywhere);
+    expect(await reach("monday", before.pointerId, "beekeeping")).toEqual(nowhere);
     // The recap of a call that began before the Reset may be written after it.
     const late = saveCall(ledger, "monday", "honey", { at: before.createdAt });
     expect(await reach("friday", late.pointerId, "honey")).toEqual(nowhere);

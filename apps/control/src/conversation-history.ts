@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { SessionChatMessage } from "@overseer/protocol";
 import { z } from "zod";
+import { readCleared } from "./call-limits.ts";
 import { projectSessionChatMessages } from "./ledger-projections.ts";
 import {
   EVENT_TASK,
@@ -134,21 +135,24 @@ export function readConversationHistory(
   };
 }
 
-/** What one leg shares with the others up to an event, oldest first. A model reads it. */
+/** What one leg shares with the others up to an event, oldest first. A model reads it, so what a
+ * Reset cleared is not there. The owner finds it in `readConversationHistory` or the session. */
 export function readSharedMessages(
   database: Database,
   sessionId: string,
   through = Number.MAX_SAFE_INTEGER,
 ): SessionChatMessage[] {
+  const cleared = readCleared(database, sessionId);
   const events = database
-    .query<Pick<EventRow, "sequence" | "begun">, [string, number]>(`
-      SELECT e.sequence, ${BEGUN} AS begun
+    .query<Pick<EventRow, "sequence" | "begun"> & { eventId: string }, [string, number]>(`
+      SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
       WHERE e.session_id = ? AND e.sequence <= ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
         AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
       ORDER BY e.sequence
     `)
-    .all(sessionId, through);
+    .all(sessionId, through)
+    .filter((event) => !cleared.hides(event));
   if (events.length === 0) return [];
   const messages = projectEvents(database, sessionId, events);
   return events.flatMap(({ sequence }) => messages.get(sequence) ?? []);

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
 import type { EventEnvelope, SessionCall } from "@overseer/protocol";
 import type { MemoryObserver } from "@overseer/provider-openai";
@@ -7,7 +7,10 @@ import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
+import { append, reset, tick } from "./main-conversation-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
+
+afterEach(() => void setSystemTime());
 
 const SESSION = "sess-cards";
 const RECAP = "They settled the ferry and left the hotel open.";
@@ -18,9 +21,12 @@ const written = async () => ({ summary: RECAP, ownerBrief: BRIEF });
 /** A daemon whose Brain answers the closing request of a call with `reply`. */
 async function daemon(ledger = new Ledger(":memory:")) {
   const instructions: string[] = [];
+  /** What each call was given of what was said before, oldest first. */
+  const histories: string[][] = [];
   const requests: string[] = [];
   const excluded = new Set<string>();
   let reply: () => Promise<unknown> = written;
+  let opening: Promise<void> | undefined;
   let lastWords: Promise<void> | undefined;
   let observer: MemoryObserver | undefined;
   /** What the call was each time that memory heard of new words. */
@@ -40,8 +46,14 @@ async function daemon(ledger = new Ledger(":memory:")) {
       spoke: (sessionId) => void spoke.push(runtime.openCall(sessionId) ? "open" : "closed"),
     },
     openAiRealtime: {
-      async createCall({ persona }: { persona: { effectiveLiveInstructions: string } }) {
-        instructions.push(persona.effectiveLiveInstructions);
+      async createCall(start: {
+        persona: { effectiveLiveInstructions: string };
+        contextSnapshot?: { dialogue: readonly { text: string }[] };
+      }) {
+        instructions.push(start.persona.effectiveLiveInstructions);
+        histories.push(
+          (start.contextSnapshot?.dialogue ?? []).map(({ text }) => text).toReversed(),
+        );
         return { answerSdp: "v=0\r\nanswer", providerSessionId: `live_${++leg}` };
       },
       async waitUntilConnected() {},
@@ -54,6 +66,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
       model: { instanceId: "brain", model: "test", options: [] },
       brain: {
         async createEphemeral() {
+          await opening;
           return {
             async events() {
               return (async function* () {
@@ -112,6 +125,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
     runtime,
     connect,
     instructions,
+    histories,
     requests,
     spoke,
     settleTurns: () =>
@@ -119,6 +133,8 @@ async function daemon(ledger = new Ledger(":memory:")) {
     exclude: (sessionId: string) => excluded.add(sessionId),
     lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
     replyWith: (next: () => Promise<unknown>) => (reply = next),
+    /** The Brain takes until then to open the thread for a recap. */
+    opensAfter: (ready: Promise<void>) => (opening = ready),
     say(role: "user" | "assistant", text: string, sessionId = SESSION) {
       runtime.recordVoiceTurn({
         voiceSessionId: sessionId,
@@ -753,4 +769,329 @@ test("one call reads the same alone as among all of them", () => {
   } finally {
     ledger.close();
   }
+});
+
+const NOTE = "Part of this call is not shown here.";
+const FERRY = /ferry|Port Ellen/iu;
+const said = (host: Daemon) =>
+  host.ledger.sessionChatMessages(SESSION).messages.map(({ text }) => text);
+/** Lets the clock move on, so that nothing falls into the instant of the Reset. */
+const clear = (host: Daemon, sessionId = SESSION) => {
+  tick();
+  reset(host.ledger, sessionId);
+  tick();
+};
+const finish = (host: Daemon, title: string, summary: string) =>
+  append(host.ledger, SESSION, {
+    type: "TaskCompleted",
+    taskId: `task-${title}`,
+    payload: { summary },
+  });
+/** All that the newest call was told before it began. */
+const toldAtStart = (host: Daemon) =>
+  [host.instructions.at(-1)!, ...host.histories.at(-1)!].join("\n");
+const nextCall = async (host: Daemon, sessionId = SESSION) => {
+  const owner = await host.connect("resume", sessionId);
+  await owner.call("POST");
+  const told = toldAtStart(host);
+  await owner.call("DELETE");
+  return told;
+};
+const ended = (card: SessionCall | undefined) =>
+  Boolean(card?.endedAt) && card!.brief.state !== "writing";
+
+describe("after a Reset", () => {
+  test("a call that went on tells only what was done since, and that something is missing", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      typedTask(host.ledger, owner.epoch, "Compare the ferry times");
+      typedTask(host.ledger, owner.epoch, "Ask the ferry office");
+      clear(host);
+      host.say("user", "Then let us talk about the garden.");
+      host.say("assistant", "Gladly, after your trip to Port Ellen.");
+      typedTask(host.ledger, owner.epoch, "Order the tulips");
+      finish(host, "Order the tulips", "The tulips are ordered");
+      // It was asked for before the Reset and ends after it.
+      finish(host, "Ask the ferry office", "The ferry office is closed.");
+      await owner.call("DELETE");
+      await until(() => ended(owner.card()));
+
+      expect(host.requests).toEqual([]);
+      expect(owner.card()!.brief).toEqual({
+        state: "ready",
+        text: `Completed: The tulips are ordered. ${NOTE}`,
+      });
+      const told = await nextCall(host);
+      expect(told).toContain(`Completed: The tulips are ordered. ${NOTE}`);
+      expect(told).not.toMatch(FERRY);
+      expect(told).not.toContain("garden");
+      // The owner still finds every word in the session itself.
+      expect(said(host)).toContain("Which ferry should I take to Port Ellen?");
+      expect(said(host)).toContain("Gladly, after your trip to Port Ellen.");
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a call of which only words are left says no more than that", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      clear(host);
+      talk(host);
+      clear(host);
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => ended(owner.card()));
+      expect(host.requests).toEqual([]);
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: NOTE });
+      const told = await nextCall(host);
+      expect(told).toContain(NOTE);
+      expect(told).not.toMatch(FERRY);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("no brief is begun for a call that had ended", async () => {
+    const host = await daemon();
+    const settled = Promise.withResolvers<void>();
+    host.lastWordsAfter(settled.promise);
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.endedAt);
+      clear(host);
+      // The last words were said before the Reset and arrive after it.
+      host.say("user", "And the ferry back?");
+      settled.resolve();
+      await until(() => ended(owner.card()));
+      expect(host.requests).toEqual([]);
+      expect(owner.card()!.brief).toEqual({ state: "none" });
+      const told = await nextCall(host);
+      expect(told).not.toMatch(FERRY);
+      expect(told).not.toContain(NOTE);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test.each(["is being written", "was written"])(
+    "a brief that %s stays the owner's, and no call hears of it",
+    async (state) => {
+      const host = await daemon();
+      const gate = Promise.withResolvers<void>();
+      host.replyWith(async () => {
+        await gate.promise;
+        return written();
+      });
+      try {
+        const owner = await host.connect();
+        await owner.call("POST");
+        talk(host);
+        await owner.call("DELETE");
+        await until(() => host.requests.length === 1);
+        if (state === "was written") {
+          gate.resolve();
+          await until(() => owner.card()?.brief.state === "ready");
+        }
+        clear(host);
+        gate.resolve();
+        await until(() => owner.card()?.brief.state === "ready");
+        expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+        // The recap a model wrote is not kept for her once the call is cleared.
+        const kept = host.ledger.database
+          .query<{ summary: string }, []>("SELECT summary FROM call_episode_summaries")
+          .all();
+        expect(kept.map(({ summary }) => summary === RECAP)).toEqual([state === "was written"]);
+        const told = await nextCall(host);
+        expect(told).not.toMatch(FERRY);
+        expect(told).not.toContain(NOTE);
+        expect(host.requests).toHaveLength(1);
+      } finally {
+        await stop(host);
+      }
+    },
+  );
+
+  test("a recap is not asked for if the Reset comes while the Brain opens a thread for it", async () => {
+    const host = await daemon();
+    const ready = Promise.withResolvers<void>();
+    host.opensAfter(ready.promise);
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "writing");
+      clear(host);
+      ready.resolve();
+      await until(() => ended(owner.card()));
+      expect(host.requests).toEqual([]);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a missing brief is not offered again, because writing it would read the call", async () => {
+    const host = await daemon();
+    host.replyWith(async () => ({ summary: RECAP, ownerBrief: "" }));
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+      clear(host);
+      const before = owner.cards().length;
+      const { callId } = owner.card()!;
+      owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+      await until(() => owner.cards().length > before);
+      expect(owner.card()!.brief).toEqual({ state: "none" });
+      expect(host.requests).toHaveLength(1);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a restart and a reconnect change nothing", async () => {
+    const ledger = new Ledger(":memory:");
+    const desktopAttemptId = crypto.randomUUID();
+    const host = await daemon(ledger);
+    const owner = await host.connect();
+    await owner.call("POST", { desktopAttemptId });
+    talk(host);
+    clear(host);
+    host.say("user", "Now for the garden.");
+    host.say("assistant", "Tulips, as you like them.");
+    await host.runtime.close();
+
+    const next = await daemon(ledger);
+    try {
+      const back = await next.connect("resume");
+      await back.call("POST", { desktopAttemptId });
+      // The call that goes on keeps what was said in it since.
+      expect(next.histories.at(-1)).toEqual(["Now for the garden.", "Tulips, as you like them."]);
+      expect(toldAtStart(next)).not.toMatch(FERRY);
+      // So does work that it hands over.
+      expect(ledger.liveCallId(SESSION)).toBe(back.card()!.callId);
+      next.say("user", "Plant them on Sunday.");
+      next.say("assistant", "Before the ferry leaves, then.");
+      await back.call("DELETE", { desktopAttemptId });
+      await until(() => ended(back.card()));
+      expect(next.requests).toEqual([]);
+      expect(back.card()!.brief).toEqual({ state: "ready", text: NOTE });
+
+      const told = await nextCall(next);
+      expect(told).toContain(NOTE);
+      expect(told).not.toMatch(FERRY);
+      expect(told).not.toMatch(/tulips|Sunday/iu);
+    } finally {
+      await next.runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("the next call is remembered as always", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      clear(host);
+      await owner.call("DELETE");
+      await until(() => ended(owner.card()));
+      const again = await host.connect("resume");
+      await again.call("POST");
+      host.say("user", "Which tulips should I plant this year?");
+      host.say("assistant", "The striped ones did well last spring.");
+      host.replyWith(async () => ({
+        summary: "They chose striped tulips.",
+        ownerBrief: "Tulips.",
+      }));
+      await again.call("DELETE");
+      await until(() => again.cards().some(({ brief }) => brief.state === "ready"));
+      expect(host.requests).toHaveLength(1);
+      expect(host.requests[0]).not.toMatch(FERRY);
+      const told = await nextCall(host);
+      expect(told).toContain("They chose striped tulips.");
+      expect(told).toContain("The striped ones did well last spring.");
+    } finally {
+      await stop(host);
+    }
+  });
+});
+
+describe("after a Reset of another session", () => {
+  const OTHER = "sess-other";
+  /** A call in the main session was recapped, and one in another session is up. */
+  const twoCalls = async (firstCall?: (host: Daemon) => void) => {
+    const host = await daemon();
+    const owner = await host.connect();
+    await owner.call("POST");
+    talk(host);
+    await owner.call("DELETE");
+    await until(() => owner.card()?.brief.state === "ready");
+    firstCall?.(host);
+    const other = await host.connect("start", OTHER);
+    await other.call("POST");
+    return { host, other };
+  };
+  const repeat = (host: Daemon) => {
+    host.say("user", "When do we leave again?", OTHER);
+    host.say("assistant", "With the nine o'clock ferry to Port Ellen.", OTHER);
+  };
+
+  test("a call that was told of it counts as one that had the Reset", async () => {
+    const { host, other } = await twoCalls();
+    try {
+      expect(toldAtStart(host)).toMatch(FERRY);
+      const asked = host.requests.length;
+      clear(host);
+      repeat(host);
+      await other.call("DELETE");
+      await until(() => ended(other.card()));
+      expect(host.requests).toHaveLength(asked);
+      expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
+      for (const session of [SESSION, OTHER])
+        expect(await nextCall(host, session)).not.toMatch(FERRY);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("one that was told nothing of it, or had ended, is recapped as always", async () => {
+    // The first Reset comes before the other call, which therefore hears nothing of the session.
+    const { host, other } = await twoCalls(clear);
+    try {
+      expect(toldAtStart(host)).not.toMatch(FERRY);
+      clear(host);
+      host.say("user", "Which tulips should I plant?", OTHER);
+      host.say("assistant", "The striped ones.", OTHER);
+      host.replyWith(async () => ({ summary: "They chose tulips.", ownerBrief: "Tulips." }));
+      await other.call("DELETE");
+      await until(() => ended(other.card()));
+      expect(other.card()!.brief).toEqual({ state: "ready", text: "Tulips." });
+      // The next call is told of these tulips, but has ended when they are cleared.
+      const owner = await host.connect("resume");
+      await owner.call("POST");
+      expect(toldAtStart(host)).toContain("They chose tulips.");
+      host.say("user", "And the garden path?");
+      host.say("assistant", "Gravel is best.");
+      host.replyWith(async () => ({ summary: "They chose gravel.", ownerBrief: "Gravel." }));
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+      clear(host, OTHER);
+      expect(await nextCall(host, OTHER)).toContain("They chose gravel.");
+    } finally {
+      await stop(host);
+    }
+  });
 });

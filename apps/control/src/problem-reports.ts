@@ -7,6 +7,7 @@ import {
   type ProblemReportResult,
 } from "@overseer/protocol";
 import type { OperatorManagerContract } from "@overseer/operator-contract";
+import { readCleared } from "./call-limits.ts";
 import { mediaMime, safeFilename } from "./display-assets.ts";
 import type { Ledger } from "./ledger.ts";
 
@@ -113,19 +114,23 @@ export class ProblemReports {
       return problemReportResultSchema.parse(JSON.parse(boundary.receipt_json));
     const pending = this.pending.get(key);
     if (pending) return pending;
-    const events = report.sessionId
+    // A coding thread reads them, so what a Reset cleared stays out, also from a retry after it.
+    const cleared = report.sessionId ? readCleared(db, report.sessionId) : undefined;
+    const recorded = report.sessionId
       ? this.ledger
           .replay(report.sessionId, boundary.context_start)
           .events.filter((event) => event.sequence <= boundary.through_sequence)
-          .map(({ sequence, createdAt, type, source, taskId, payload }) => ({
-            sequence,
-            createdAt,
-            type,
-            source,
-            taskId,
-            payload,
-          }))
       : [];
+    const kept = recorded.filter((event) => !cleared?.hides(event));
+    const events = kept.map(({ sequence, createdAt, type, source, taskId, payload }) => ({
+      sequence,
+      createdAt,
+      type,
+      source,
+      taskId,
+      payload,
+    }));
+    const leftOutAfterReset = recorded.length - events.length;
     const evidence = {
       platform: report.platform,
       appVersion: report.appVersion,
@@ -134,6 +139,7 @@ export class ProblemReports {
       capturedAt: boundary.captured_at,
       throughSequence: boundary.through_sequence,
       events,
+      ...(leftOutAfterReset > 0 && { leftOutAfterReset }),
     };
     const submission = this.launch({
       requestId: key,
@@ -148,6 +154,14 @@ export class ProblemReports {
       ].join("\n\n"),
       images: report.images,
       choice: report.choice,
+      // It can take a while until T3 Code is ready for it.
+      assertCurrent: () => {
+        if (report.sessionId && kept.some(readCleared(db, report.sessionId).hides))
+          throw new ReportRequestError(
+            "The conversation was reset while the report was being sent. Send it again to report without what was cleared.",
+            409,
+          );
+      },
     })
       .then((value) => {
         const result = problemReportResultSchema.parse(value);
