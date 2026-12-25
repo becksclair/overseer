@@ -683,6 +683,10 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         expect(String(ledger.conversationMove.error)).toContain("disk full");
         expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 80 });
         expect(ledger.sessionChatMessages("kate-desktop").messages.length).toBeGreaterThan(0);
+        // The coding lane still records which request wrote an instruction.
+        expect(() =>
+          ledger.database.query("SELECT send_task FROM coding_worker_jobs"),
+        ).not.toThrow();
       });
     } finally {
       ContextPointerStore.prototype.upsertPointer = upsert;
