@@ -146,9 +146,13 @@ describe("what a model is given of a call that had a Reset", () => {
 
   test("a task gets it from that call and from no other", async () => {
     await interruptedCall();
+    ledger.liveCallId = () => "call-1";
     expect(tail("openai")).toEqual(SINCE);
     expect(tail("desktop")).toEqual([]);
     connect("third", "call-2");
+    // It can hand over work before anything said in it is saved.
+    ledger.liveCallId = () => "call-2";
+    expect(tail("openai")).toEqual([]);
     say("third", "user", "Plan it now, please.");
     expect(tail("openai")).toEqual(["Plan it now, please."]);
   });

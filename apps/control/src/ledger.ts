@@ -31,7 +31,6 @@ import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
-  voiceTurnLeg,
   contextSnapshotRequestSchema,
   contextSnapshotSchema,
   clientDeliveryAckSchema,
@@ -7624,6 +7623,9 @@ export class Ledger {
     });
   }
 
+  /** The call that is up in a session, if any. The runtime says which. */
+  liveCallId: (sessionId: string) => string | undefined = () => undefined;
+
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
@@ -7642,14 +7644,12 @@ export class Ledger {
     if (binding.context_start_sequence > capturedThroughSequence)
       throw new Error("TaskSteer transcript boundary exceeds the committed session timeline");
 
-    const start = binding.context_start_sequence;
-    const newestTurns = (limit: number, cleared?: Cleared) =>
-      this.newestTurnsInside(sessionId, start, capturedThroughSequence, limit, cleared);
-    // A call that goes on after a Reset keeps what was said in it since. It has the newest turn.
-    const [newest] = isSpoken ? newestTurns(1) : [];
-    const leg = newest && voiceTurnLeg(newest.eventId);
-    const callId = leg && (this.usage.logicalCallForLeg(sessionId, leg) ?? leg);
-    const candidates = newestTurns(
+    // A call that goes on after a Reset keeps what was said in it since.
+    const callId = isSpoken ? this.liveCallId(sessionId) : undefined;
+    const candidates = this.newestTurnsInside(
+      sessionId,
+      binding.context_start_sequence,
+      capturedThroughSequence,
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
       readCleared(this.database, sessionId, callId),
     ).filter(

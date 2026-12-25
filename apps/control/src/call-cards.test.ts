@@ -950,6 +950,8 @@ describe("after a Reset", () => {
       // The call that goes on keeps what was said in it since.
       expect(next.histories.at(-1)).toEqual(["Now for the garden.", "Tulips, as you like them."]);
       expect(toldAtStart(next)).not.toMatch(FERRY);
+      // So does work that it hands over.
+      expect(ledger.liveCallId(SESSION)).toBe(back.card()!.callId);
       next.say("user", "Plant them on Sunday.");
       next.say("assistant", "Before the ferry leaves, then.");
       await back.call("DELETE", { desktopAttemptId });

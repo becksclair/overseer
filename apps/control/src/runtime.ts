@@ -1859,6 +1859,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? callIdForUsage(connection)
       : undefined;
   };
+  ledger.liveCallId = liveCallId;
   /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
