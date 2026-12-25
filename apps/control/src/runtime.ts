@@ -345,8 +345,11 @@ type ActiveTask = TaskDispatch & {
   learningOwner?: DaemonToolScope;
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
   cancelledBy?: string;
-  /** A refused retry cannot end a different follow-up that T3 took in the meantime. */
-  latestAcceptedFollowup?: string;
+  /**
+   * What the operator accepted after the task's own prompt, in order. A refused retry cannot end a
+   * different follow-up that it took in the meantime.
+   */
+  acceptedFollowups?: string[];
   /** The initial run ended or handed over to another turn of this task. */
   foregroundToolsClosed?: boolean;
   /** The original live call's binding, including its approval state and phone access ceiling. */
@@ -4226,7 +4229,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         workerPrincipalId: report.workerPrincipalId,
         reportId: report.reportId,
       });
-      task.latestAcceptedFollowup = commandId;
+      (task.acceptedFollowups ??= []).push(commandId);
     } finally {
       holdCancelledReport(task);
       answered();
@@ -5002,7 +5005,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
-          task.latestAcceptedFollowup = action.commandId;
+          (task.acceptedFollowups ??= []).push(action.commandId);
           if (voiceSteerTools) task.foregroundToolsClosed = false;
         }
       }
@@ -8390,7 +8393,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     kind: keyof typeof SEND_BACK,
     base: OperatorEventBase,
   ): Promise<boolean> {
-    const previousFollowup = task.latestAcceptedFollowup;
+    const previousFollowup = task.acceptedFollowups?.at(-1);
     const commandId = `${task.commandId}:${kind}`;
     // This attempt can end the task only once all sends have answered and none owns more work.
     const otherWorkRemains = async () => {
@@ -8398,7 +8401,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return (
         !isActive(task) ||
         task.state === "indeterminate" ||
-        task.latestAcceptedFollowup !== previousFollowup
+        task.acceptedFollowups?.at(-1) !== previousFollowup
       );
     };
     // A command committed before these IDs were reserved may own this one or its abort. The operator
@@ -8425,7 +8428,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // it owns the next result. A queued send-back would close its tools and mask that result.
       if (task.voiceTools) {
         while (slot.state === "sending" && isActive(task)) await slot.afterSends();
-        if (task.latestAcceptedFollowup !== previousFollowup) return true;
+        if (task.acceptedFollowups?.at(-1) !== previousFollowup) return true;
       }
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
@@ -8647,15 +8650,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (terminal && !alreadyRecorded && !task.voiceTools) task.foregroundToolsClosed = true;
     if (event.kind === "completed" && task.cancelledBy)
       (task.completionsDuringCancel ??= new Set()).add(eventId);
-    // Pi may finish while checking a steer's credentials, or before consuming it. This cannot wait
-    // for a send: the daemon may end first, and only what is recorded by then is known afterwards.
+    // Pi may finish while checking a steer's credentials, or before consuming it. Which part ended
+    // is known once every send has its answer. Only a stop of a part that another accepted one
+    // followed is certain before: it is recorded at once, because the daemon may end first.
+    const followups = task.acceptedFollowups ?? [];
+    const isAnswered = slot.state !== "sending" && task.state !== "indeterminate";
     if (
       task.voiceTools &&
       terminal &&
       event.lastPromptId &&
-      task.latestAcceptedFollowup &&
-      event.lastPromptId !== task.latestAcceptedFollowup &&
-      !(event.kind === "cancelled" && ledger.taskCancelRequested(task.sessionId, task.taskId))
+      followups.length &&
+      event.lastPromptId !== followups.at(-1) &&
+      (event.kind === "cancelled"
+        ? !ledger.taskCancelRequested(task.sessionId, task.taskId) &&
+          (isAnswered || [task.commandId, ...followups].includes(event.lastPromptId))
+        : isAnswered)
     ) {
       if (event.kind === "cancelled" && !alreadyRecorded) stopFirstPart(task, eventId);
       return;

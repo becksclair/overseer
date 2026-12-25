@@ -159,6 +159,83 @@ const stopBeforeAddition = async (
   };
 };
 
+const isOver = (type?: string) => ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type!);
+
+/** Holds back its answers to what is sent from `isHolding` on. */
+class LateAnswerOperator extends HeldSendOperator {
+  isHolding = false;
+
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (this.isHolding) this.held.add(action.commandId);
+    return super.dispatch(action);
+  }
+}
+
+/** A Brain task with one accepted addition, whose next sends are answered only by `answerPrompt`. */
+const lateAnswers = async (options: Parameters<typeof voiceTask>[1] = {}) => {
+  const operator = new LateAnswerOperator();
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const voice = await voiceTask(operator, {
+    ledger,
+    partialReplyDelayMs: 600_000,
+    ...options,
+  });
+  const add = (providerCallId: string) =>
+    voice.runtime.handleOpenAiFunctionCall({
+      ...voice.voiceCall,
+      providerCallId,
+      name: "steer_operator",
+      instruction: `Also count ${providerCallId}`,
+    });
+  await add("tests");
+  const [first, addition] = operator.actions.map(({ commandId }) => commandId);
+  operator.isHolding = true;
+  const events = () => ledger.replay("voice-1", 0).events;
+  const messages = () =>
+    events().flatMap((event) => (event.type === "TaskProgress" ? [event.payload.message] : []));
+  let ends = 0;
+  return {
+    ...voice,
+    operator,
+    ledger,
+    first: first!,
+    addition: addition!,
+    messages,
+    last: () => events().at(-1),
+    /** Sends one more prompt and returns its ID while the operator's answer is still missing. */
+    async sending(send: () => unknown) {
+      const { length } = operator.actions;
+      void send();
+      await until(() => operator.actions.length > length);
+      return operator.actions.at(-1)!.commandId;
+    },
+    add,
+    /** The run whose last prompt is `lastPromptId` ends, and the runtime has seen it. */
+    async end(kind: "completed" | "failed" | "cancelled", lastPromptId: string) {
+      const eventId = `end-${(ends += 1)}`;
+      const { threadId } = operator.target;
+      operator.emit({
+        ...(kind === "failed"
+          ? { kind, message: "The line went dead" }
+          : kind === "cancelled"
+            ? { kind, reason: "source-withdrawn" }
+            : { kind }),
+        eventId,
+        threadId,
+        lastPromptId,
+      });
+      operator.emit({ kind: "progress", eventId, threadId, text: eventId });
+      await until(() => messages().includes(eventId) || isOver(events().at(-1)?.type));
+    },
+    async close() {
+      await voice.close();
+      ledger.close();
+    },
+  };
+};
+
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
     const operator = new FakeOperator();
@@ -1762,6 +1839,139 @@ describe("sending work back to the operator", () => {
         await until(() => tasks().includes("TaskCancelled"));
         expect(tasks()).not.toContain("TaskProgress");
         expect(last()).toMatchObject({ type: "TaskCancelled", payload: {} });
+      } finally {
+        await close();
+      }
+    });
+  });
+
+  describe("a run that ends while a send is still unanswered", () => {
+    const { firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
+    describe.each(["addition", "retry", "rest", "report"] as const)("of its own %s", (sent) => {
+      test.each(["completed", "failed", "cancelled"] as const)("%s", async (kind) => {
+        const task = await lateAnswers(
+          sent === "rest" ? { judgeReply: async () => "partial" } : undefined,
+        );
+        const { operator, ledger, first, addition, messages, last, runtime, close } = task;
+        try {
+          const latest = await task.sending(() => {
+            if (sent === "addition") return task.add("ferns");
+            if (sent === "report") return submitReport(runtime, "r1");
+            if (sent === "rest") operatorReply(operator, "part", "Two hundred files");
+            return task.end(sent === "rest" ? "completed" : "failed", addition);
+          });
+          operatorReply(operator, "answer", "Forty tests");
+          await task.end(kind, latest);
+          expect(ledger.taskDispatchForCommand(first)?.state).toBe("active");
+          operator.answerPrompt(latest, "accepted");
+
+          if (kind === "failed" && sent !== "retry")
+            // Its one quiet retry, as after any other failure.
+            await until(() => operator.actions.at(-1)!.commandId === `${first}:retry`);
+          else if (kind === "completed" && sent === "report")
+            // The worker has not finished, so the end is kept for it.
+            await until(
+              () =>
+                ledger.coordinatorParentCompletionDeferral(
+                  "voice-1",
+                  ledger.taskDispatchForCommand(first)!.taskId,
+                ) !== undefined,
+            );
+          else {
+            await until(() => isOver(last()?.type));
+            expect(last()).toMatchObject(
+              {
+                completed: {
+                  type: "TaskCompleted",
+                  payload: { summary: expect.stringContaining("Forty tests") },
+                },
+                failed: { type: "TaskFailed", payload: { message: "The line went dead" } },
+                cancelled: { type: "TaskCancelled", payload: { reason: sourceWithdrawn } },
+              }[kind],
+            );
+          }
+          expect(messages()).not.toContain(firstPartWithdrawn);
+        } finally {
+          await close();
+        }
+      });
+    });
+
+    test.each(["accepted", "rejected"] as const)(
+      "of an earlier part is recorded at once if it was stopped, and the rest goes on (%s)",
+      async (answer) => {
+        const task = await lateAnswers();
+        const { operator, first, addition, messages, last, close } = task;
+        try {
+          const latest = await task.sending(() => task.add("ferns"));
+          await task.end("cancelled", first);
+          // The daemon may end before the answer comes.
+          expect(messages()).toContain(firstPartWithdrawn);
+          operator.answerPrompt(latest, answer);
+          operatorReply(operator, "answer", "Forty tests");
+          await task.end("completed", answer === "accepted" ? latest : addition);
+          await until(() => isOver(last()?.type));
+          expect(last()).toMatchObject({
+            type: "TaskCompleted",
+            payload: { summary: `${firstPartWithdrawn}\n\nForty tests` },
+          });
+          expect(messages().filter((message) => message === firstPartWithdrawn)).toHaveLength(1);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test.each(["completed", "failed", "cancelled"] as const)(
+      "of the part before it is final once the send is refused (%s)",
+      async (kind) => {
+        const task = await lateAnswers();
+        const { operator, first, addition, messages, last, close } = task;
+        try {
+          const refused = await task.sending(() => task.add("ferns"));
+          operatorReply(operator, "answer", "Forty tests");
+          await task.end(kind, addition);
+          expect(messages()).not.toContain(firstPartWithdrawn);
+          operator.answerPrompt(refused, "rejected");
+          if (kind === "failed")
+            await until(() => operator.actions.at(-1)!.commandId === `${first}:retry`);
+          else {
+            await until(() => isOver(last()?.type));
+            expect(last()?.type).toBe(kind === "completed" ? "TaskCompleted" : "TaskCancelled");
+          }
+          expect(messages()).not.toContain(firstPartWithdrawn);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test("with two additions on their way waits for both answers", async () => {
+      const task = await lateAnswers();
+      const { operator, ledger, first, messages, last, close } = task;
+      try {
+        const second = await task.sending(() => task.add("ferns"));
+        const third = await task.sending(() => task.add("boats"));
+        await task.end("cancelled", second);
+        operator.answerPrompt(second, "accepted");
+        await until(
+          () =>
+            ledger.database
+              .query("SELECT 1 FROM delegation_steers WHERE steer_id = ? AND state = 'completed'")
+              .get(second) !== null,
+        );
+        // It ends the task if the third one is refused, and only a part of it otherwise.
+        expect(messages()).not.toContain(firstPartWithdrawn);
+        operator.answerPrompt(third, "accepted");
+        await until(() => messages().includes(firstPartWithdrawn));
+        expect(ledger.taskDispatchForCommand(first)?.state).toBe("active");
+        operatorReply(operator, "answer", "Three boats");
+        await task.end("completed", third);
+        await until(() => isOver(last()?.type));
+        expect(last()).toMatchObject({
+          type: "TaskCompleted",
+          payload: { summary: `${firstPartWithdrawn}\n\nThree boats` },
+        });
       } finally {
         await close();
       }
