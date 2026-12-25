@@ -168,19 +168,22 @@ describe("phone inbox delivery to a closed app", () => {
     expect(JSON.stringify(pending)).not.toContain("PRIVATE");
   });
 
-  test("a busy chat cannot push an unread result out of the inbox", () => {
+  test("a busy chat cannot push an unread result or a device alert out of the inbox", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});
     errand(ledger).upsertInboxItem(result("finished", { updatedAt: inHours(-1) }));
+    errand(ledger).upsertInboxItem(
+      result("renewal", { kind: "device_health", errandId: undefined, updatedAt: inHours(-2) }),
+    );
     for (let index = 0; index < 220; index++)
       errand(ledger).upsertInboxItem(
         result(`chat-${index}`, { kind: "whatsapp", errandId: undefined, priority: "normal" }),
       );
-    expect(itemIds(inbox.pending("phone-1"))).toEqual(["finished"]);
+    expect(itemIds(inbox.pending("phone-1")).toSorted()).toEqual(["finished", "renewal"]);
     const { items } = ledger.phoneErrands.getInboxSnapshot();
     expect(items).toHaveLength(200);
     // Still the oldest of them: only the selection changed, not the order.
-    expect(items.at(-1)!.itemId).toBe("finished");
+    expect(items.slice(-2).map(({ itemId }) => itemId)).toEqual(["finished", "renewal"]);
   });
 
   test("lists what may stay on the phone, so a replaced or answered entry is taken down", () => {
@@ -762,6 +765,42 @@ describe("alerts on the iPad and the desktop app", () => {
     expect((await call(iPad, ALERTS)).status).toBe(200);
     ledger.revokeAndroidDevice(iPad);
     expect((await call(iPad, ALERTS)).status).toBe(403);
+  });
+});
+
+describe("a device that needs the owner", () => {
+  const REPORT = "/v1/phone-inbox/device-health";
+  const desktop = `/v1/alerts?desktop=${crypto.randomUUID()}`;
+
+  test("a report reaches the owner once, and goes when it is settled", async () => {
+    const { ledger, other: iPad, call } = start();
+    const alert = {
+      title: "Overseer on Skadi cannot be renewed",
+      summary: "Sign into your Apple account in Xcode.",
+      expiresAt: inHours(48),
+    };
+    const report = (body: object, identity = "admin") =>
+      call(identity, REPORT, "POST", { key: "ipad-renewal:account", ...body });
+    const items = () => ledger.phoneErrands.getInboxSnapshot().items;
+
+    expect((await report({ alert }, iPad)).status).toBe(403);
+    expect((await report({ alert: { title: "Only a title" } })).status).toBe(400);
+    expect((await report({ alert })).status).toBe(200);
+    expect(items()).toMatchObject([
+      { kind: "device_health", priority: "high", state: "unread", ...alert },
+    ]);
+    const [{ itemId }] = items() as [PhoneInboxItem];
+    expect((await json(call("admin", desktop))).items).toEqual([
+      expect.objectContaining({ itemId }),
+    ]);
+
+    // Saying it again is not a second alert.
+    await report({ alert });
+    expect(items()).toMatchObject([{ itemId }]);
+
+    expect((await report({ alert: null })).status).toBe(200);
+    expect(items()).toEqual([]);
+    expect((await json(call("admin", desktop))).current).toEqual([]);
   });
 });
 

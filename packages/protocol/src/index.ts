@@ -660,7 +660,9 @@ export {
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
+  deviceHealthReportSchema,
   whatsappAudioSchema,
+  type DeviceHealthReport,
   type PhoneInboxWsRequest,
   type PhoneInboxWsResponse,
 } from "./phone-inbox.ts";
