@@ -66,6 +66,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -2390,6 +2391,27 @@ describe("sending work back to the operator", () => {
       // The second reply ends the task without another verdict.
       expect(judged).toHaveLength(1);
       expect(operator.actions).toHaveLength(2);
+    } finally {
+      await close();
+    }
+  });
+
+  test("shows the judge what a reply left to the voice, apart from the reply", async () => {
+    const operator = new FakeOperator();
+    const judged: Array<{ reply: string; leftToVoice?: string }> = [];
+    const { openAiRealtime, close } = await voiceTask(operator, {
+      judgeReply: async (input) => {
+        judged.push(input);
+        return "complete";
+      },
+    });
+    try {
+      const tag = voiceNoteTag("voice-1");
+      const note = "The branch is on a card she has in front of her.";
+      operatorReply(operator, "first", `Two hundred files\n\n<${tag}>${note}</${tag}>`);
+      operatorFinish(operator, "run-1:completed");
+      await until(() => openAiRealtime.outputs.length === 1);
+      expect(judged).toMatchObject([{ reply: "Two hundred files", leftToVoice: note }]);
     } finally {
       await close();
     }

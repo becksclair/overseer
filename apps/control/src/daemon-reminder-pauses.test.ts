@@ -163,18 +163,37 @@ test("a reminder that changed after the card was shown is not paused", () => {
       change(context, id);
       const changed = row(id);
       const history = items();
-      expect(pauses.respond(respond(pause.approvalId, `approve-${label}`), current)).toEqual({
-        duplicate: false,
-        outcome: { status: "failed", eventRefs: [] },
-      });
-      expect(ledger.database.query("SELECT status FROM daemon_reminder_pauses").get()).toEqual({
-        status: "stale",
-      });
+      const approve = () => pauses.respond(respond(pause.approvalId, `approve-${label}`), current);
+      // Once the slot has come, the card's own deadline has passed with it.
+      if (context.clock.now >= DUE) expect(approve).toThrow("Reminder pause expired");
+      else {
+        expect(approve()).toEqual({
+          duplicate: false,
+          outcome: { status: "failed", eventRefs: [] },
+        });
+        expect(ledger.database.query("SELECT status FROM daemon_reminder_pauses").get()).toEqual({
+          status: "stale",
+        });
+      }
       expect(row(id)).toEqual(changed);
       expect(items()).toEqual(history);
     } finally {
       ledger.close();
     }
+  }
+});
+
+test("a pause's wait ends when the slot it would pause comes due", async () => {
+  const { ledger, pauses, clock, daily, proposed } = open();
+  try {
+    // The card opens a minute before the slot, so its usual two minutes would outlast it.
+    const pause = proposed(daily());
+    expect(pause.expiresAt).toBe(DUE);
+    const waiting = pauses.awaitDecision(pause.approvalId, { isCurrent: () => true });
+    clock.now = DUE;
+    expect(await waiting).toMatchObject({ outcome: "expired" });
+  } finally {
+    ledger.close();
   }
 });
 

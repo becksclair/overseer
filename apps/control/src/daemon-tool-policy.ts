@@ -202,6 +202,22 @@ export class DaemonToolPolicy {
     };
   }
 
+  /** The owner's own voice call reads their reminders. A typed request has this through `bind`. */
+  bindReminderRead(): OperatorToolBinding {
+    return {
+      tools: [listReminders],
+      invoke: async (name, args) => {
+        if (name !== listReminders.name || !listReminders.inputSchema.safeParse(args).success)
+          return { kind: "denied", reason: "Invalid reminder lookup arguments" };
+        return {
+          kind: "untrusted",
+          source: "reminders",
+          data: this.ledger.reminders.foregroundList(),
+        };
+      },
+    };
+  }
+
   bind(
     trigger: DaemonToolTrigger,
     currentScope: () => DaemonToolScope | undefined,

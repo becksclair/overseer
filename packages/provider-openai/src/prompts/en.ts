@@ -83,6 +83,7 @@ export type FunctionOutputPrompts = {
   readonly completedRest: (summary: string) => string;
   /** The part of a long result that is given to say. The parts before it went in silently. */
   readonly lastPart: (parts: number, text: string) => string;
+  readonly cameWhileTalking: (about: string) => string;
   readonly completedAlreadyHeard: string;
   readonly completedWrapUpThinking: string;
   readonly completedDefault: string;
@@ -536,6 +537,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     completedRest: (summary) => `The rest of the result is in: ${summary}`,
     lastPart: (parts, text) =>
       `This result came in ${parts} parts, and the silent notes just before this one are its beginning, not background. Its last part: ${text}`,
+    cameWhileTalking: (about) => `This reached you while they were still talking: “${about}”`,
     completedAlreadyHeard:
       "That work has now finished. She has already heard the whole answer. Do not repeat it.",
     completedWrapUpThinking:
