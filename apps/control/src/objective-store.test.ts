@@ -24,7 +24,7 @@ import {
   reset,
   startSession,
 } from "./main-conversation-fixture.ts";
-import type { ObjectiveAuthor } from "./objective-changes.ts";
+import { stamper, type ObjectiveAuthor } from "./objective-changes.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { recordSources } from "./source-labels.ts";
 
@@ -351,6 +351,23 @@ describe("changes", () => {
     const limits = [{ op: "add" as const, id: "wool", text: "Nothing with wool" }];
     const next = world.update(first, { limits }, more);
     expect(next.limits.map(({ from }) => from)).toEqual([[start.turn], [more.turn]]);
+  });
+
+  test("many turns are compared once each, and each one is kept once", () => {
+    let reads = 0;
+    const counted = (sessionId: string, id: number) => ({
+      get sessionId() {
+        reads++;
+        return sessionId;
+      },
+      id: `turn-${id}`,
+    });
+    const read = ["today", "tomorrow", "today"].flatMap((sessionId) =>
+      Array.from({ length: 500 }, (_, id) => counted(sessionId, id)),
+    );
+    const { from } = stamper({ ...kate, read }, NOW)();
+    expect(from).toHaveLength(1000);
+    expect(reads).toBeLessThan(10 * read.length);
   });
 
   test("steps cannot depend on each other in a circle, or cite evidence that is not there", () => {

@@ -33,11 +33,14 @@ export class InvalidObjectiveChange extends Error {}
 
 const newId = (kind: string) => `${kind}_${crypto.randomUUID().slice(0, 8)}`;
 
-const unique = (turns: readonly TurnRef[]): TurnRef[] =>
-  turns.filter(
-    ({ sessionId, id }, index) =>
-      index === turns.findIndex((turn) => turn.sessionId === sessionId && turn.id === id),
-  );
+/** A long objective has thousands of turns, so each one is looked at once. */
+function unique(turns: readonly TurnRef[]): TurnRef[] {
+  const known = new Set<string>();
+  return turns.filter(({ sessionId, id }) => {
+    const before = known.size;
+    return known.add(JSON.stringify([sessionId, id])).size > before;
+  });
+}
 
 /** What nobody can tell now stays out of memory for good, as in `recordSources`. */
 const told = (sources: Sources): ObjectiveStamp["sources"] => {
