@@ -221,7 +221,11 @@ export function settleIngestion(
             AND e.sequence <= leg.archived_through_sequence))
     `)
     .get(sessionId, eventId ?? null, taskId ?? null);
-  if (!isArchived) return;
+  if (isArchived) rewriteArchive(database, sessionId);
+}
+
+/** Writes an archive again, and takes back what others have read of it if it changed. */
+function rewriteArchive(database: Database, sessionId: string): void {
   const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
     sessionId,
     "archived_session",
@@ -232,6 +236,21 @@ export function settleIngestion(
   // It can have been without this already. Then nothing that others have read of it changes.
   if (pointer && readSearchText(database, sessionId) !== before)
     withdrawPointer(database, pointer.pointerId);
+}
+
+/**
+ * Schema 87. Takes what was said on a call that had a Reset out of the archives, which quoted it if
+ * it was said after the last one. Belongs in a transaction.
+ */
+export function rewriteClearedArchives(database: Database): void {
+  for (const { sessionId } of database
+    .query<{ sessionId: string }, []>(`
+      SELECT session_id AS sessionId FROM conversation_legs
+      WHERE archived_through_sequence > 0 AND withheld = 0 AND session_id IN (
+        SELECT session_id FROM hindsight_call_limits WHERE cause = 'reset')
+    `)
+    .all())
+    rewriteArchive(database, sessionId);
 }
 
 /**

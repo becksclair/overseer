@@ -121,7 +121,12 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
+import { createCallReads, limitCallsThatHeard } from "./call-reads.ts";
+import {
+  restoreArchiveSearch,
+  rewriteClearedArchives,
+  settleIngestion,
+} from "./conversation-archive.ts";
 import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import {
@@ -1550,6 +1555,12 @@ export class Ledger {
       this.transaction(() => {
         migrateObjectives(this.database);
         this.database.exec("PRAGMA user_version = 86");
+      });
+    if (version < 87)
+      this.transaction(() => {
+        rewriteClearedArchives(this.database);
+        createCallReads(this.database);
+        this.database.exec("PRAGMA user_version = 87");
       });
   }
 
@@ -4186,12 +4197,14 @@ export class Ledger {
         this.session(command.sessionId).last_event_sequence,
         now,
       );
+      // Before `clear`, which forgets who read of the session.
+      limitCallsAtReset(this.database, command.sessionId);
+      limitCallsThatHeard(this.database, command.sessionId);
       this.conversation.clear(
         command.sessionId,
         this.session(command.sessionId).last_event_sequence,
         now,
       );
-      limitCallsAtReset(this.database, command.sessionId);
       const outcome: CommandOutcome = {
         status: "succeeded",
         eventRefs: [],

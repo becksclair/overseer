@@ -76,6 +76,21 @@ export function limitCallsAtReset(database: Database, sessionId: string): void {
     .run(sessionId);
 }
 
+/** The same for one connection, whose call was told what another session has now cleared. */
+export function limitCallAtReset(
+  database: Database,
+  sessionId: string,
+  providerSessionId: string,
+): void {
+  if (!hasLimits(database)) return;
+  database
+    .query(`
+      INSERT OR IGNORE INTO ${LIMITS}
+      SELECT session_id, ?, 'reset', last_event_sequence FROM sessions WHERE session_id = ?
+    `)
+    .run(providerSessionId, sessionId);
+}
+
 /** The turn was not about the screen. Returns the event after which it had limited the call. */
 export function liftLimit(
   database: Database,
@@ -149,7 +164,7 @@ export type Cleared = {
   at: string;
   /** The last event before it. */
   through: number;
-  /** The connections of the calls that had a Reset. */
+  /** The connections of the calls that had a Reset, or were told what another session cleared. */
   legs: ReadonlySet<string>;
   hides(turn: { eventId: string; sequence: number }): boolean;
 };

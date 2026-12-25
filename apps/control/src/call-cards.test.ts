@@ -774,9 +774,9 @@ const FERRY = /ferry|Port Ellen/iu;
 const said = (host: Daemon) =>
   host.ledger.sessionChatMessages(SESSION).messages.map(({ text }) => text);
 /** Lets the clock move on, so that nothing falls into the instant of the Reset. */
-const clear = async (host: Daemon) => {
+const clear = async (host: Daemon, sessionId = SESSION) => {
   await Bun.sleep(2);
-  reset(host.ledger, SESSION);
+  reset(host.ledger, sessionId);
   await Bun.sleep(2);
 };
 const finish = (host: Daemon, title: string, summary: string) =>
@@ -788,8 +788,8 @@ const finish = (host: Daemon, title: string, summary: string) =>
 /** All that the newest call was told before it began. */
 const toldAtStart = (host: Daemon) =>
   [host.instructions.at(-1)!, ...host.histories.at(-1)!].join("\n");
-const nextCall = async (host: Daemon) => {
-  const owner = await host.connect("resume");
+const nextCall = async (host: Daemon, sessionId = SESSION) => {
+  const owner = await host.connect("resume", sessionId);
   await owner.call("POST");
   const told = toldAtStart(host);
   await owner.call("DELETE");
@@ -1021,6 +1021,73 @@ describe("after a Reset", () => {
       const told = await nextCall(host);
       expect(told).toContain("They chose striped tulips.");
       expect(told).toContain("The striped ones did well last spring.");
+    } finally {
+      await stop(host);
+    }
+  });
+});
+
+describe("after a Reset of another session", () => {
+  const OTHER = "sess-other";
+  /** A call in the main session was recapped, and one in another session is up. */
+  const twoCalls = async (firstCall?: (host: Daemon) => Promise<void>) => {
+    const host = await daemon();
+    const owner = await host.connect();
+    await owner.call("POST");
+    talk(host);
+    await owner.call("DELETE");
+    await until(() => owner.card()?.brief.state === "ready");
+    await firstCall?.(host);
+    const other = await host.connect("start", OTHER);
+    await other.call("POST");
+    return { host, other };
+  };
+  const repeat = (host: Daemon) => {
+    host.say("user", "When do we leave again?", OTHER);
+    host.say("assistant", "With the nine o'clock ferry to Port Ellen.", OTHER);
+  };
+
+  test("a call that was told of it counts as one that had the Reset", async () => {
+    const { host, other } = await twoCalls();
+    try {
+      expect(toldAtStart(host)).toMatch(FERRY);
+      const asked = host.requests.length;
+      await clear(host);
+      repeat(host);
+      await other.call("DELETE");
+      await until(() => ended(other.card()));
+      expect(host.requests).toHaveLength(asked);
+      expect(other.card()!.brief).toEqual({ state: "ready", text: NOTE });
+      for (const session of [SESSION, OTHER])
+        expect(await nextCall(host, session)).not.toMatch(FERRY);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("one that was told nothing of it, or had ended, is recapped as always", async () => {
+    // The first Reset comes before the other call, which therefore hears nothing of the session.
+    const { host, other } = await twoCalls(clear);
+    try {
+      expect(toldAtStart(host)).not.toMatch(FERRY);
+      await clear(host);
+      host.say("user", "Which tulips should I plant?", OTHER);
+      host.say("assistant", "The striped ones.", OTHER);
+      host.replyWith(async () => ({ summary: "They chose tulips.", ownerBrief: "Tulips." }));
+      await other.call("DELETE");
+      await until(() => ended(other.card()));
+      expect(other.card()!.brief).toEqual({ state: "ready", text: "Tulips." });
+      // The next call is told of these tulips, but has ended when they are cleared.
+      const owner = await host.connect("resume");
+      await owner.call("POST");
+      expect(toldAtStart(host)).toContain("They chose tulips.");
+      host.say("user", "And the garden path?");
+      host.say("assistant", "Gravel is best.");
+      host.replyWith(async () => ({ summary: "They chose gravel.", ownerBrief: "Gravel." }));
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+      await clear(host, OTHER);
+      expect(await nextCall(host, OTHER)).toContain("They chose gravel.");
     } finally {
       await stop(host);
     }

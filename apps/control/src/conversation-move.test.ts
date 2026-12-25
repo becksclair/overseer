@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ContextPointerStore } from "./context-pointers.ts";
+import { readCleared } from "./call-limits.ts";
 import { Ledger } from "./ledger.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
@@ -418,6 +419,64 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       expect(await found()).toContain("ptr_");
       excludeTask(ledger, "kate-queued", "task-trampoline");
       expect(await found()).not.toContain("ptr_");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("an archive loses what a call said after a Reset, and the owner keeps it", async () => {
+    const { path } = oldLedger();
+    const session = "marta-reset";
+    const secret = "Esconde el kayak detrás del cobertizo";
+    {
+      using database = new Database(path);
+      // The call began before the Reset and went on after it.
+      database.run(
+        `INSERT INTO voice_call_usage (voice_session_id, provider_session_id, provider, model,
+           pricing_version, seconds, active_seconds, paused_seconds, video_active_seconds, cost_usd,
+           first_seen_at, updated_at)
+         VALUES (?1, 'old-leg', 'openai', 'gpt-live', 'old', 1, 1, 0, 0, 0, ?2, ?2)`,
+        [session, "2026-11-05T09:05:00.000Z"],
+      );
+      const turn = {
+        protocolVersion: 1,
+        sessionId: session,
+        provider: "openai",
+        connectionEpoch: 1,
+        eventId: "voice:old-leg:user:7",
+        source: "openai",
+        ingestionPolicy: "eligible",
+        createdAt: "2026-11-06T09:02:00.000Z",
+        sequence: 7,
+        type: "UserTurnFinal",
+        payload: { turnId: "voice:old-leg:user:7", text: secret },
+      };
+      database.run(
+        `INSERT INTO session_events (session_id, sequence, event_id, event_type, envelope_json,
+           created_at, history_generation, protocol_version, connection_epoch, event_class)
+         VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, 'timeline')`,
+        [session, 7, turn.eventId, turn.type, JSON.stringify(turn), turn.createdAt],
+      );
+      database.run("UPDATE sessions SET last_event_sequence = 7 WHERE session_id = ?", [session]);
+    }
+    const ledger = new Ledger(path);
+    try {
+      expect(readCleared(ledger.database, session).legs).toContain("old-leg");
+      startSession(ledger, "today");
+      const { search, peek } = pointerTools(ledger, "today");
+      const archive = ledger.contextPointers.getByRef(session, "archived_session", session)!;
+      expect(JSON.stringify(await search("vivero limoneros"))).toContain(archive.pointerId);
+      expect(JSON.stringify(await search("kayak cobertizo"))).not.toContain(archive.pointerId);
+      const opened = JSON.stringify(await peek(archive.pointerId));
+      expect(opened).toContain("abre a las diez");
+      expect(opened).not.toContain("kayak");
+      const written = ledger.database
+        .query("SELECT text FROM archived_transcripts WHERE session_id = ?")
+        .get(session);
+      expect(JSON.stringify([archive, written])).not.toContain("kayak");
+
+      const { messages } = ledger.conversationHistory({ kind: "admin" }, { limit: 200 });
+      expect(messages.map(({ text }) => text)).toContain(secret);
     } finally {
       ledger.close();
     }

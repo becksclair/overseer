@@ -95,6 +95,7 @@ import {
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
 import { callLimit, limitCall, readCleared } from "./call-limits.ts";
+import { recapSessions, recordCallReads } from "./call-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
@@ -3129,6 +3130,25 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
+  /** Its call counts as one that had the Reset once one of these sessions has one. */
+  const noteTold = (
+    connection: OpenAiConnection,
+    sessionId: string,
+    sources: Iterable<string>,
+    readAt?: string,
+  ) => {
+    try {
+      const { providerSessionId } = connection;
+      recordCallReads(ledger.database, { sessionId, providerSessionId }, sources, readAt);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  const recapsOf = (items: readonly AmbientItem[] = []) =>
+    recapSessions(
+      ledger.database,
+      items.map(({ key }) => key),
+    );
   const recentWeather = (fix: CallLocality) => {
     const key = weatherKey(fix);
     const cached = weatherByLocality.get(key);
@@ -7127,6 +7147,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : undefined;
               creation.ambient = ambient;
               let ownerBriefing: OwnerBriefing | undefined;
+              const briefedAt = new Date().toISOString();
               // Analysis can last a while, so the session after it also confirms what it is told.
               if (ambient && analysisSwap !== "enter") {
                 noteDeviceCalendar(ambient);
@@ -7502,6 +7523,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
+              noteTold(
+                connection,
+                sessionId,
+                recapsOf(ownerBriefing?.included.get("episodes")),
+                briefedAt,
+              );
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
@@ -9953,6 +9980,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         options.openAiRealtime.addBackground({
+          onSent: () =>
+            noteTold(
+              connection,
+              call.voiceSessionId,
+              named.flatMap(({ pointerId, parentSessionId }) =>
+                index.titled.has(pointerId) ? parentSessionId : [],
+              ),
+            ),
           isCurrent() {
             if (closing || pointerConnection(call) !== connection) return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
@@ -10058,7 +10093,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             return false;
           },
           onPartial: message.onPartial,
-          onSent: message.onSent,
+          onSent() {
+            if (source === "episodes" && !withdraws)
+              noteTold(connection, sessionId, recapsOf(items));
+            message.onSent?.();
+          },
         });
       },
       onDelivered() {
@@ -10396,6 +10435,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
+      onSent: () =>
+        noteTold(
+          connection,
+          call.voiceSessionId,
+          found.map(({ parentSessionId }) => parentSessionId),
+        ),
       brief: fastPeekText(hits),
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",
