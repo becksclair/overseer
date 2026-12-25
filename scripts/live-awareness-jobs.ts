@@ -245,7 +245,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
           return [];
         return aloud === "nothing" && written === "nothing"
           ? `${job.id}: its outcome never reached the owner`
-          : `${job.id}: reported as not done although it was`;
+          : `${job.id}: reported as not done${job.effect ? " although it was" : ""}`;
       }),
     "Every job that could be done was done and reported",
   );
