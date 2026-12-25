@@ -183,11 +183,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   fileChanges,
   desktopHostFacts: (label) => desktopHostFacts(label, ES_ES_PROMPTS),
   taskSequenceJoiner: ", luego ",
-  stillWorking: [
+  busySound:
     "Mientras esperas este resultado, prueba a tararear bajito o a hacer otro sonidito suave de estar pensando, y luego guarda silencio.",
-    "Deja que otro sonidito breve se te escape por lo bajo y vuelve a callarte.",
-    "Esto está tardando un poco. Si te apetece, suelta un comentario seco sobre la espera y luego calla otra vez.",
-  ],
+  stillWorking: ({ seconds, step }) =>
+    `Esto lleva ${seconds} segundos en marcha y todavía no hay resultado. ${step ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}Hace un rato que nadie dice nada. Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides.`,
   registerPrefix: "Guía de tono, sustituyendo cualquier guía de tono anterior:",
   registerLines: {
     flirting:

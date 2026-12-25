@@ -60,6 +60,7 @@ import {
   openAiPrompts,
   type DesktopHostLabelInput,
   type OpenAiLivePrompts,
+  type WorkState,
 } from "./prompts/index.ts";
 import type { DesktopPhrase } from "./desktop-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
@@ -604,6 +605,8 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
+  /** What the operator last said it was doing for that work, and when. */
+  activeStep?: (voiceSessionId: string) => { text: string; at: number } | undefined;
   /** The request that could not start, awaiting consent or held for a later attempt. */
   waitingTask?: (voiceSessionId: string) => WaitingTask | undefined;
   /** She talked past the offer `offerId`, so her later turns no longer answer it. */
@@ -1056,7 +1059,7 @@ type ActiveCall = {
   /** Settles once the latest work start has returned, so its task is visible. */
   starting?: Promise<void>;
   /** The work in progress: its call id, later delegations folded into it, and its updates. */
-  work?: { callId: string; folded: string[]; nudges: number; timer?: Timer };
+  work?: { callId: string; folded: string[]; nudges: number; startedAt: number; timer?: Timer };
   workEndedAt?: number;
   appends: number;
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
@@ -1497,6 +1500,8 @@ function connectGreetingMessages(
       : `${prompts.connectGreeting(pickGreeting(prompts.greetingStyles))}${input.greetingHint?.trim() ? " " + input.greetingHint.trim() : ""}`;
   return [developerMessage(deviceNote + greeting)];
 }
+
+const secondsSince = (at: number) => Math.round((Date.now() - at) / 1000);
 
 export class OpenAiLiveGateway {
   private readonly eligibility = new WeakMap<
@@ -6402,7 +6407,7 @@ export class OpenAiLiveGateway {
     }
     if (name === "delegate_to_operator") {
       if (call.work?.timer) clearTimeout(call.work.timer);
-      call.work = { callId: providerCallId, folded: [...folded], nudges: 0 };
+      call.work = { callId: providerCallId, folded: [...folded], nudges: 0, startedAt: Date.now() };
       this.scheduleNudge(call, call.work);
     }
     this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
@@ -6487,12 +6492,21 @@ export class OpenAiLiveGateway {
       if (call.work !== work || call.closed || call.standby) return;
       if (quietLeft() > 0) return this.scheduleNudge(call, work, from);
       if (!call.open.user && !call.open.assistant && call.userSpeechStopped !== false) {
-        const lines = openAiPrompts(call.locale).stillWorking;
-        this.append(call, kind, work.callId, lines[work.nudges % lines.length]!);
+        const { busySound, stillWorking } = openAiPrompts(call.locale);
+        const cue = work.nudges ? stillWorking(this.workState(call, work.startedAt)) : busySound;
+        this.append(call, kind, work.callId, cue);
         work.nudges += 1;
       }
       this.scheduleNudge(call, work);
     }, quietLeft());
+  }
+
+  private workState(call: ActiveCall, startedAt: number): WorkState {
+    const step = this.opts.activeStep?.(call.voiceSessionId);
+    return {
+      seconds: secondsSince(startedAt),
+      ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
+    };
   }
 
   /** What stops a message from going out now, until she has been told of it as one was asked for. */

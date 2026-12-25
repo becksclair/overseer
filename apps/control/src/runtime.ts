@@ -343,6 +343,8 @@ type ActiveTask = TaskDispatch & {
   foregroundToolsClosed?: boolean;
   /** The original live call's binding, including its approval state and phone access ceiling. */
   voiceTools?: OperatorToolBinding;
+  /** The latest step the operator described, and when it began. */
+  step?: { text: string; at: number };
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -8256,6 +8258,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             name: "operator_permission",
             outcome: "approval_required",
           });
+        if (event.activity) task.step = { text: event.activity, at: Date.now() };
         append(task, {
           ...base,
           type: "TaskProgress",
@@ -10647,6 +10650,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     /** The instruction of the task running for a voice session, if one is. */
     bindDaemonTools(sessionId: string, dispatchId: string, trigger: DaemonToolTrigger) {
       return service.bindDaemonTools(sessionId, dispatchId, trigger, sessionTrustTier(sessionId));
+    },
+    /** What the operator last said it was doing for that task. */
+    activeTaskStep(sessionId: string) {
+      const task = slot.task;
+      return task?.state === "active" && task.sessionId === sessionId ? task.step : undefined;
     },
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;

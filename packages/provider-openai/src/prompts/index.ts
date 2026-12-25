@@ -17,6 +17,7 @@ export type {
   FunctionOutputPrompts,
   OpenAiLivePrompts,
   WaitingStatus,
+  WorkState,
 } from "./en.ts";
 export { EN_OPENAI_LIVE_PROMPTS } from "./en.ts";
 export { ES_ES_OPENAI_LIVE_PROMPTS } from "./es-ES.ts";
