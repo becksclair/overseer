@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
+import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
+import { claimLine } from "./claim-line.ts";
 import { HindsightMcpClient, HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 
 export const memoryRecallInput = z.strictObject({
@@ -142,7 +144,11 @@ export class HindsightMemory {
   async retain(
     requestId: string,
     input: unknown,
-    options: { captureRole?: "user" | "assistant"; canDispatch?: () => boolean } = {},
+    options: {
+      captureRole?: "user" | "assistant";
+      sources?: readonly SourceLabel[];
+      canDispatch?: () => boolean;
+    } = {},
   ) {
     const id = memoryRetainRequestId.safeParse(requestId).data;
     const request = (options.captureRole ? captureInput : memoryRetainInput).safeParse(input).data;
@@ -155,7 +161,12 @@ export class HindsightMemory {
         {
           content: request.content,
           context: options.captureRole
-            ? `Overseer conversation capture (${options.captureRole})`
+            ? [
+                `Overseer conversation capture (${options.captureRole})`,
+                claimLine("", options.sources ?? []).trim(),
+              ]
+                .filter(Boolean)
+                .join(". ")
             : "Overseer explicit memory",
           document_id: documentId,
         },

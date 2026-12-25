@@ -1,315 +1,223 @@
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
-import { eventEnvelopeSchema, REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
-import {
-  hindsightRequestId,
-  type HindsightReceipts,
-  type HindsightRetainRequest,
-  type HindsightScope,
+import { areNamed, eventEnvelopeSchema, joinSources, voiceTurnLeg } from "@overseer/protocol";
+import { createCallLimits, legLimit, type CallLimit } from "./call-limits.ts";
+import type {
+  HindsightReceipts,
+  HindsightRetainRequest,
+  HindsightScope,
 } from "./hindsight-receipts.ts";
+import { tableExists } from "./main-conversation.ts";
+import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
+import { hasSourceLabels, parseSources } from "./source-labels.ts";
 
-/** No transcript scan on migration or enablement. Only a settled exchange creates references. */
+const POSITIONS = "hindsight_speech_positions";
+
+/** Speech is saved from here on. What was said before the update is not. */
 export function migrateHindsightLive(database: Database) {
-  if (
-    !database
-      .query("SELECT 1 FROM pragma_table_info('hindsight_capture_policy') WHERE name = 'epoch'")
-      .get()
-  )
-    database.exec(
-      "ALTER TABLE hindsight_capture_policy ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
-    );
   database.exec(`
-    CREATE TABLE IF NOT EXISTS hindsight_live_queue (
-      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      thread_generation INTEGER NOT NULL,
-      exchange INTEGER NOT NULL,
-      ordinal INTEGER NOT NULL,
-      sequence INTEGER NOT NULL,
-      brain_through INTEGER NOT NULL,
-      envelope_digest TEXT NOT NULL,
-      request_id TEXT NOT NULL UNIQUE,
-      PRIMARY KEY (session_id, thread_generation, exchange, ordinal)
-    ) STRICT, WITHOUT ROWID;
-
-    CREATE TRIGGER IF NOT EXISTS hindsight_live_revoke
-    AFTER UPDATE OF destination ON hindsight_capture_policy
-    WHEN OLD.destination IS NOT NEW.destination
-    BEGIN
-      UPDATE hindsight_capture_policy SET epoch = epoch + 1 WHERE singleton = 1;
-      DELETE FROM hindsight_live_queue;
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS hindsight_live_reset
-    AFTER UPDATE OF status ON operator_thread_bindings
-    WHEN NEW.status <> 'active'
-    BEGIN
-      DELETE FROM hindsight_live_queue
-      WHERE session_id = OLD.voice_session_id AND thread_generation = OLD.thread_generation;
-    END;
+    DROP TRIGGER IF EXISTS hindsight_live_revoke;
+    DROP TRIGGER IF EXISTS hindsight_live_reset;
+    DROP TABLE IF EXISTS hindsight_live_queue;
+    -- The last event up to which the words of each speaker are saved. The assistant's follow the
+    -- owner's, so between the two records of a stretch the owner's position marks its end.
+    CREATE TABLE IF NOT EXISTS ${POSITIONS} (
+      session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      user_through INTEGER NOT NULL,
+      assistant_through INTEGER NOT NULL CHECK (assistant_through <= user_through)
+    ) STRICT;
   `);
+  const hasEpoch = database
+    .query("SELECT 1 FROM pragma_table_info('hindsight_capture_policy') WHERE name = 'epoch'")
+    .get();
+  if (hasEpoch) database.exec("ALTER TABLE hindsight_capture_policy DROP COLUMN epoch");
+  skipSpeech(database);
+  createCallLimits(database);
 }
 
-type Boundary = HindsightScope & {
-  connectionEpoch: number;
-  after: number;
-  brainThrough: number;
-};
-type Queued = {
-  exchange: number;
-  brainThrough: number;
-  digest: string;
-  envelope: string | null;
-  requestId: string;
-  reserved: number;
-};
-const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-
-export class HindsightLiveQueue {
-  readonly #epoch: number | null;
-  #checked?: HindsightScope & { through: number };
-
-  constructor(
-    private readonly receipts: HindsightReceipts,
-    private readonly destination: string,
-  ) {
-    this.#epoch =
-      receipts.database
-        .query<{ epoch: number }, [string]>(
-          "SELECT epoch FROM hindsight_capture_policy WHERE singleton = 1 AND destination = ?",
-        )
-        .get(destination)?.epoch ?? null;
-  }
-
-  boundary(sessionId: string) {
-    if (this.#epoch === null) return null;
-    return this.receipts.database
-      .query<Boundary, [string, string, number]>(`
-      SELECT s.session_id AS sessionId, b.thread_generation AS threadGeneration,
-             s.connection_epoch AS connectionEpoch, s.last_event_sequence AS after,
-             CASE WHEN b.driver = 'brain' THEN COALESCE((
-               SELECT MAX(sequence) FROM brain_transcript_entries
-               WHERE voice_session_id = s.session_id AND thread_generation = b.thread_generation
-             ), 0) ELSE 0 END AS brainThrough
-      FROM sessions s JOIN operator_thread_bindings b ON b.voice_session_id = s.session_id
-      JOIN hindsight_capture_policy p ON p.singleton = 1
-      WHERE s.session_id = ? AND s.provider = 'openai' AND s.status = 'active'
-        AND b.status = 'active' AND p.destination = ? AND p.epoch = ?
-        AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions WHERE session_id = s.session_id)
+/** Passes everything said so far without saving it, in one session or in all. */
+export function skipSpeech(database: Database, sessionId: string | null = null) {
+  if (!tableExists(database, POSITIONS)) return;
+  database
+    .query(`
+      INSERT INTO ${POSITIONS}
+      SELECT session_id, last_event_sequence, last_event_sequence FROM sessions
+      WHERE ?1 IS NULL OR session_id = ?1
+      ON CONFLICT DO UPDATE SET user_through = excluded.user_through,
+        assistant_through = excluded.assistant_through
     `)
-      .get(sessionId, this.destination, this.#epoch);
+    .run(sessionId);
+}
+
+/**
+ * The call that a session is on. While `isSettled` is false, some of its turns can still turn out to
+ * be about the screen or not.
+ */
+export type OpenCall = { providerSessionId: string; isSettled: boolean };
+
+/**
+ * A stretch ends before either speaker has said more than this. One document holds 2,700 bytes, and
+ * its envelope with a line that names a few sources takes about 1,100.
+ */
+const STRETCH_BYTES = 1_500;
+
+type Position = { user: number; assistant: number };
+/** What one speaker said in a stretch of a call. */
+export type Speech = MemorableTurn & {
+  /** The same after a restart, and different for every record. */
+  id: string;
+  occurredAt: string;
+  /** Where the session stands once this is saved. */
+  position: Position;
+};
+
+/**
+ * Saves what was said on calls, from the committed turns of the ledger. Each turn is judged by what
+ * the ledger says when its stretch is read, which happens again right before it is sent.
+ */
+export class HindsightSpeech {
+  readonly #isReady: boolean;
+
+  constructor(private readonly receipts: HindsightReceipts) {
+    // A ledger whose move to the main conversation failed has no labels either.
+    this.#isReady = tableExists(receipts.database, POSITIONS);
   }
 
-  /** The caller attests routing and speech settlement. Check the entire committed exchange
-   * before queuing any of it, including when a late user final follows its answer in SQLite. */
-  enqueue(open: Boundary, ids: readonly string[]) {
-    const { sessionId, threadGeneration, connectionEpoch, after } = open;
-    if (!ids.length || ids.length !== new Set(ids).size) return false;
-    const db = this.receipts.database;
-    return db
-      .transaction(() => {
-        const current = this.boundary(sessionId);
-        if (
-          current?.threadGeneration !== threadGeneration ||
-          current.connectionEpoch !== connectionEpoch
-        )
-          return false;
-
-        const read = db.query<
-          { envelope: string; sequence: number },
-          [string, string, number, number, string, string]
-        >(`
-        SELECT envelope_json AS envelope, sequence FROM session_events
-        WHERE event_id = ? AND session_id = ? AND connection_epoch = ? AND sequence > ?
-          AND NOT EXISTS (SELECT 1 FROM hindsight_retain_receipts WHERE request_id = ?)
-          AND NOT EXISTS (SELECT 1 FROM hindsight_live_queue WHERE request_id = ?)
-      `);
-        const rows = [];
-        let call: string | undefined;
-        for (const id of ids) {
-          // Brain uses decimal sequences as its capture keys. Live uses the canonical voice ID.
-          const requestId = hindsightRequestId(open, "capture", id);
-          const row = read.get(id, sessionId, connectionEpoch, after, requestId, requestId);
-          if (!row) return false;
-          const event = eventEnvelopeSchema.safeParse(JSON.parse(row.envelope)).data;
-          if (
-            !event ||
-            event.provider !== "openai" ||
-            event.source !== "openai" ||
-            event.ingestionPolicy !== "eligible" ||
-            event.taskId ||
-            event.commandId ||
-            event.causationId ||
-            event.sessionId !== sessionId ||
-            event.connectionEpoch !== connectionEpoch ||
-            event.sequence !== row.sequence ||
-            event.eventId !== id ||
-            (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") ||
-            (event.type === "AssistantTurnFinal" && event.payload.displayed) ||
-            event.payload.turnId !== id ||
-            !event.payload.text.trim() ||
-            legacyBackground(event.payload.text) ||
-            event.payload.text.includes(REDACTED_PASSPHRASE_MARKER)
-          )
-            return false;
-          const match = /^voice:(.+):(user|assistant):\d+(?:\.\d+)?$/u.exec(id);
-          if (!match || match[2] !== (event.type === "UserTurnFinal" ? "user" : "assistant"))
-            return false;
-          call ??= match[1];
-          if (call !== match[1]) return false;
-
-          rows.push({ sequence: row.sequence, digest: digest(row.envelope), requestId });
-        }
-        const insert = db.query(`
-        INSERT INTO hindsight_live_queue
-          (session_id, thread_generation, exchange, ordinal, sequence, brain_through, envelope_digest, request_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-        for (const [ordinal, row] of rows.entries())
-          insert.run(
-            sessionId,
-            threadGeneration,
-            rows[0]!.sequence,
-            ordinal,
-            row.sequence,
-            current.brainThrough,
-            row.digest,
-            row.requestId,
-          );
-        return true;
-      })
-      .immediate();
-  }
-
-  pending() {
+  /** The conversations with speech that is not saved yet. */
+  pending(sessionId: string | null = null): HindsightScope[] {
+    if (!this.#isReady) return [];
     return this.receipts.database
-      .query<HindsightScope, []>(`
-      SELECT DISTINCT q.session_id AS sessionId, q.thread_generation AS threadGeneration
-      FROM hindsight_live_queue q JOIN operator_thread_bindings b
-        ON b.voice_session_id = q.session_id AND b.thread_generation = q.thread_generation
-      WHERE b.status = 'active'
-    `)
-      .all();
+      .query<HindsightScope, [string | null]>(`
+        SELECT b.voice_session_id AS sessionId, b.thread_generation AS threadGeneration
+        FROM operator_thread_bindings b LEFT JOIN ${POSITIONS} p ON p.session_id = b.voice_session_id
+        WHERE b.status = 'active' AND (?1 IS NULL OR b.voice_session_id = ?1) AND EXISTS (
+          SELECT 1 FROM session_events INDEXED BY session_events_type
+          WHERE session_id = b.voice_session_id
+            AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            AND sequence > max(COALESCE(p.assistant_through, 0), COALESCE(b.context_start_sequence, 0))
+            AND event_id >= 'voice:' AND event_id < 'voice;')
+      `)
+      .all(sessionId);
   }
 
-  /** Keep the references for already reserved siblings until the last reservation. If a
-   * source is missing or changed, including a late exclusion, discard the whole remainder. */
-  next({ sessionId, threadGeneration }: HindsightScope) {
-    if (this.#epoch === null) return;
-    const db = this.receipts.database;
-    const head = db.query<Queued, [string, number, string, number]>(`
-      SELECT q.exchange, q.brain_through AS brainThrough, q.envelope_digest AS digest,
-             q.request_id AS requestId, e.envelope_json AS envelope, r.request_id IS NOT NULL AS reserved
-      FROM hindsight_live_queue q
-      JOIN operator_thread_bindings b
-        ON b.voice_session_id = q.session_id AND b.thread_generation = q.thread_generation
-      JOIN hindsight_capture_policy p ON p.singleton = 1
-      LEFT JOIN session_events e ON e.session_id = q.session_id AND e.sequence = q.sequence
-      LEFT JOIN hindsight_retain_receipts r ON r.request_id = q.request_id
-      WHERE q.session_id = ?1 AND q.thread_generation = ?2 AND b.status = 'active'
-        AND p.destination = ?3 AND p.epoch = ?4
-        AND NOT EXISTS (SELECT 1 FROM deletion_operation_sessions WHERE session_id = q.session_id)
-        AND q.exchange = (SELECT exchange FROM hindsight_live_queue
-          WHERE session_id = ?1 AND thread_generation = ?2 ORDER BY exchange LIMIT 1)
-      ORDER BY q.ordinal
-    `);
+  /** The next record to save, if a stretch is complete. */
+  next({ sessionId, threadGeneration }: HindsightScope, open?: OpenCall): Speech | undefined {
+    if (!this.#isReady || open?.isSettled === false) return;
+    const start = this.receipts.database
+      .query<Position & { reset: number }, [string, number]>(`
+        SELECT COALESCE(b.context_start_sequence, 0) AS reset,
+               COALESCE(p.user_through, 0) AS user, COALESCE(p.assistant_through, 0) AS assistant
+        FROM operator_thread_bindings b LEFT JOIN ${POSITIONS} p ON p.session_id = b.voice_session_id
+        WHERE b.voice_session_id = ? AND b.thread_generation = ? AND b.status = 'active'
+      `)
+      .get(sessionId, threadGeneration);
+    if (!start) return;
+
+    const { reset } = start;
+    let user = Math.max(start.user, reset);
+    let assistant = Math.max(start.assistant, reset);
     for (;;) {
-      const rows = head.all(sessionId, threadGeneration, this.destination, this.#epoch);
-      const group = rows[0];
-      if (!group) return;
-      const pending = rows.filter((row) => !row.reserved);
-      const next = pending[0];
-      if (
-        next?.envelope &&
-        rows.every((row) => row.envelope && digest(row.envelope) === row.digest)
-      ) {
-        const event = eventEnvelopeSchema.parse(JSON.parse(next.envelope));
-        if (
-          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-          event.payload.text.includes(REDACTED_PASSPHRASE_MARKER)
-        ) {
-          this.discard(sessionId, threadGeneration, group.exchange);
-          continue;
-        }
-        // Prior private context can influence the answer. The caller's own fresh
-        // words remain eligible, subject to the same whole-exchange integrity check.
-        if (
-          event.type === "UserTurnFinal" ||
-          (event.type === "AssistantTurnFinal" &&
-            !this.hasPrivateContext(sessionId, threadGeneration, group.brainThrough))
-        )
-          return {
-            exchange: group.exchange,
-            requestId: next.requestId,
-            last: pending.length === 1,
-            eventId: event.eventId,
-            occurredAt: event.createdAt,
-            role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
-            text: event.payload.text,
-          };
-      }
-      this.discard(sessionId, threadGeneration, group.exchange);
+      const role = user > assistant ? "assistant" : "user";
+      const from = assistant;
+      const through = role === "assistant" ? user : this.#stretchEnd(sessionId, from, open);
+      if (through === undefined) return;
+      if (role === "assistant") assistant = through;
+      else user = through;
+
+      const said = [...this.#turns(sessionId, from, through)].flatMap(({ kept }) =>
+        kept?.role === role ? kept : [],
+      );
+      const sources = joinSources(said.map((turn) => turn.sources));
+      if (said.length > 0 && areNamed(sources))
+        return {
+          id: `voice:${role}:${from}`,
+          role,
+          text: said.map(({ text }) => text).join("\n"),
+          sources,
+          occurredAt: said[0]!.occurredAt,
+          position: { user, assistant },
+        };
     }
   }
 
-  reserve(request: HindsightRetainRequest) {
-    if (request.destination !== this.destination) return false;
-    return this.receipts.database
+  /** Counts a record as saved, in one commit with its receipt, unless anything about it changed. */
+  reserve(request: HindsightRetainRequest, speech: Speech, open?: OpenCall): boolean {
+    const { database } = this.receipts;
+    return database
       .transaction(() => {
-        const next = this.next(request.scope);
-        if (next?.requestId !== request.id || !this.receipts.reserve(request)) return false;
-        if (next.last)
-          this.discard(request.scope.sessionId, request.scope.threadGeneration, next.exchange);
+        if (!Bun.deepEquals(this.next(request.scope, open), speech)) return false;
+        if (!this.receipts.reserve(request)) throw new Error("Speech already has a retain receipt");
+        const { user, assistant } = speech.position;
+        database
+          .query(`
+            INSERT INTO ${POSITIONS} VALUES (?, ?, ?)
+            ON CONFLICT DO UPDATE SET user_through = excluded.user_through,
+              assistant_through = excluded.assistant_through
+          `)
+          .run(request.scope.sessionId, user, assistant);
         return true;
       })
       .immediate();
   }
 
-  /** Brain records are append-only. Check the prefix at settlement off the speech path.
-   * A later read cannot taint an earlier exchange waiting for a receipt. */
-  private hasPrivateContext(sessionId: string, threadGeneration: number, through: number) {
-    if (!through) return false;
-    const checked = this.#checked;
-    if (
-      checked?.sessionId === sessionId &&
-      checked.threadGeneration === threadGeneration &&
-      checked.through === through
-    )
-      return false;
-    const records = this.receipts.database.query<
-      { sequence: number; kind: string; payload: string },
-      [string, number, number]
-    >(`
-      SELECT sequence, kind, payload FROM brain_transcript_entries
-      WHERE voice_session_id = ? AND thread_generation = ? AND sequence <= ?
-        AND kind IN ('message', 'interrupted', 'admission')
-      ORDER BY sequence
-    `);
-    for (const row of records.iterate(sessionId, threadGeneration, through)) {
-      if (row.kind === "admission") {
-        try {
-          const admission = JSON.parse(row.payload);
-          if (admission?.eligible !== true || admission.background) return true;
-        } catch {
-          return true;
-        }
-      } else if (firstPrivateRead([row]) !== undefined) return true;
+  /** The last event of the stretch that begins after `from`, or undefined while it can still grow. */
+  #stretchEnd(sessionId: string, from: number, open?: OpenCall) {
+    const bytes = { user: 0, assistant: 0 };
+    let first: string | undefined;
+    let end: number | undefined;
+    for (const { sequence, leg, kept } of this.#turns(sessionId, from, Infinity)) {
+      first ??= leg;
+      if (leg !== first) return end;
+      if (kept) {
+        bytes[kept.role] += Buffer.byteLength(kept.text) + 1;
+        if (end !== undefined && bytes[kept.role] > STRETCH_BYTES) return end;
+      }
+      end = sequence;
     }
-    this.#checked = { sessionId, threadGeneration, through };
-    return false;
+    return open?.providerSessionId === first ? undefined : end;
   }
 
-  discardAll({ sessionId, threadGeneration }: HindsightScope) {
-    this.receipts.database
-      .query("DELETE FROM hindsight_live_queue WHERE session_id = ? AND thread_generation = ?")
-      .run(sessionId, threadGeneration);
-  }
+  /** The spoken turns of a session, each with what memory may keep of it now. */
+  *#turns(sessionId: string, from: number, through: number) {
+    const { database } = this.receipts;
+    const labels = hasSourceLabels(database)
+      ? `(SELECT labels FROM source_labels
+          WHERE session_id = session_events.session_id AND source = event_id)`
+      : "NULL";
+    const rows = database
+      .query<
+        { sequence: number; envelope: string; labels: string | null },
+        [string, number, number]
+      >(`
+        SELECT sequence, envelope_json AS envelope, ${labels} AS labels FROM session_events
+        WHERE session_id = ? AND sequence > ? AND sequence <= ?
+          AND event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+          AND event_id >= 'voice:' AND event_id < 'voice;'
+        ORDER BY sequence
+      `)
+      .iterate(sessionId, from, Math.min(through, Number.MAX_SAFE_INTEGER));
+    const limits = new Map<string, CallLimit>();
+    for (const row of rows) {
+      const event = eventEnvelopeSchema.safeParse(JSON.parse(row.envelope)).data;
+      if (event?.type !== "UserTurnFinal" && event?.type !== "AssistantTurnFinal") continue;
+      const leg = voiceTurnLeg(event.eventId);
+      if (leg === undefined) continue;
+      if (!limits.has(leg)) limits.set(leg, legLimit(database, sessionId, leg));
 
-  private discard(sessionId: string, threadGeneration: number, exchange: number) {
-    this.receipts.database
-      .query(`
-      DELETE FROM hindsight_live_queue WHERE session_id = ? AND thread_generation = ? AND exchange = ?
-    `)
-      .run(sessionId, threadGeneration, exchange);
+      const isUser = event.type === "UserTurnFinal";
+      const turn: Turn & { occurredAt: string } = {
+        role: isUser ? "user" : "assistant",
+        text: event.payload.text,
+        // Whatever the call holds, the owner's words are their own.
+        sources: isUser ? [] : parseSources(row.labels),
+        occurredAt: event.createdAt,
+      };
+      const mayKeep =
+        event.source === "openai" &&
+        event.ingestionPolicy === "eligible" &&
+        !event.taskId &&
+        !(event.type === "AssistantTurnFinal" && event.payload.displayed) &&
+        row.sequence <= limits.get(leg)![turn.role];
+      yield { sequence: row.sequence, leg, kept: mayKeep && isMemorable(turn) ? turn : undefined };
+    }
   }
 }

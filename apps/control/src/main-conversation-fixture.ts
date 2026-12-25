@@ -1,4 +1,4 @@
-import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import { DEFAULT_VOICE_SETTINGS, type SourceLabel } from "@overseer/protocol";
 import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
@@ -142,10 +142,16 @@ export function saveCall(
   ledger: Ledger,
   sessionId: string,
   topic: string,
-  options: { summary?: string; trusted?: boolean; at?: string } = {},
+  options: {
+    summary?: string;
+    trusted?: boolean;
+    at?: string;
+    /** Null for what is kept out of memory. Missing for a call from before labels. */
+    sources?: readonly SourceLabel[] | null;
+  } = {},
 ) {
   const at = options.at ?? new Date().toISOString();
-  return ledger.contextPointers.upsertPointer({
+  const pointer = ledger.contextPointers.upsertPointer({
     parentSessionId: sessionId,
     kind: "episode",
     refId: unique("episode"),
@@ -157,6 +163,11 @@ export function saveCall(
     createdAt: at,
     now: at,
   });
+  if (options.sources === undefined) return pointer;
+  ledger.database
+    .query("UPDATE context_pointers SET sources = ? WHERE pointer_id = ?")
+    .run(JSON.stringify(options.sources), pointer.pointerId);
+  return ledger.contextPointers.getPointer(pointer.pointerId)!;
 }
 
 /** The two tools of the Brain, as a session has them. */

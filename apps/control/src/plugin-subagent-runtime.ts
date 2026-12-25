@@ -15,6 +15,8 @@ import {
   type CodeModeTool,
 } from "@overseer/brain-operator/codemode";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { joinSources } from "@overseer/protocol";
+import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
 import type { BrainSubagentStore } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
@@ -650,7 +652,7 @@ export async function createPluginSubagentRuntime(
               reason: `Skill "${parsed.data.skill}" not found in plugin "${pkg.name}".`,
             };
           }
-          return { kind: "untrusted", source: "portable-mcp", data: loaded };
+          return { kind: "untrusted", source: "portable-mcp", sourceLabels: [], data: loaded };
         } catch (error) {
           return {
             kind: "denied",
@@ -693,6 +695,7 @@ export async function createPluginSubagentRuntime(
           return {
             kind: "untrusted",
             source: "portable-mcp",
+            sourceLabels: [],
             data: {
               plugin: pkg.name,
               skill: skillMeta.name,
@@ -725,6 +728,7 @@ export async function createPluginSubagentRuntime(
         }
 
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
+        const called = new Set<string>();
         const started = performance.now();
 
         const clock = scriptClock(runTimeoutMs);
@@ -781,6 +785,7 @@ export async function createPluginSubagentRuntime(
               }
             }
 
+            called.add(pkg.name);
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
             const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
@@ -946,6 +951,7 @@ export async function createPluginSubagentRuntime(
         return {
           kind: "untrusted",
           source: "portable-mcp",
+          sourceLabels: joinSources([...called].map(pluginSources)),
           data: {
             ok: result.ok,
             ...(result.ok ? { value: result.value } : { error: result.error }),

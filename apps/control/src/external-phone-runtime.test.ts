@@ -127,7 +127,7 @@ function portableBinding(toolNames: readonly string[], onInvoke: () => void) {
       onInvoke();
       return {
         kind: "result" as const,
-        value: { trust: "untrusted" as const, data: {} },
+        value: { trust: "untrusted" as const, plugin: "fixture", data: {} },
       };
     },
   };
@@ -1262,7 +1262,6 @@ describe("external phone runtime integration", () => {
     });
 
     test("production phone_call session auto-attaches PhoneTrustGate without manual registerPhoneTrustGate and blocks owner tools and paths", async () => {
-      let liveCaptureCalls = 0;
       let portableInvocations = 0;
       let nodeReplInvocations = 0;
       const endedCalls: Array<{ sessionId: string; reason: string }> = [];
@@ -1273,10 +1272,7 @@ describe("external phone runtime integration", () => {
           bind: (() => undefined) as unknown as NonNullable<
             OperatorRuntimeOptions["hindsight"]
           >["bind"],
-          beginLiveCapture: () => {
-            liveCaptureCalls += 1;
-            return () => {};
-          },
+          spoke() {},
         },
         portableRead: {
           bind: () =>
@@ -1337,7 +1333,7 @@ describe("external phone runtime integration", () => {
 
         await openCall(fixture.runtime, sessionId, epoch, { sessionChannel: "phone_call" });
         const providerSessionId = `rtc_${sessionId}`;
-        expect(liveCaptureCalls).toBe(0);
+        expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
         expect(fixture.realtime.created[0]?.callDevice).toBeUndefined();
 
         // Owner-only paths are all blocked automatically.
@@ -1459,7 +1455,8 @@ describe("external phone runtime integration", () => {
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
         await openCall(fixture.runtime, sessionId, epoch);
         expect(fixture.runtime.sessionTrustTier(sessionId)).toBe("owner");
-        expect(liveCaptureCalls).toBe(1);
+        // Others were on the calls of this session.
+        expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
       } finally {
         socket.close();
         await fixture.close();

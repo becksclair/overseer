@@ -405,7 +405,6 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
     visionInspections: 0,
     portableReadInvocations: 0,
     nodeReplInvocations: 0,
-    liveCaptureCalls: 0,
   };
   const analysisBrain: AnalysisBrainFactory = {
     async createEphemeral() {
@@ -526,7 +525,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
           counters.portableReadInvocations += 1;
           return {
             kind: "result" as const,
-            value: { trust: "untrusted" as const, data: {} },
+            value: { trust: "untrusted" as const, plugin: "fixture", data: {} },
           };
         },
       }),
@@ -553,10 +552,7 @@ async function createWave1Fixture(options: Wave1FixtureOptions = {}) {
       bind: (() => undefined) as unknown as NonNullable<
         OperatorRuntimeOptions["hindsight"]
       >["bind"],
-      beginLiveCapture: () => {
-        counters.liveCaptureCalls += 1;
-        return () => {};
-      },
+      spoke() {},
     },
     onError: (error) => {
       errors.push(error);
@@ -1670,7 +1666,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(row.envelope_json).not.toContain(wrong2);
           expect(row.envelope_json).not.toContain(wrong3);
         }
-        expect(fixture.counters.liveCaptureCalls).toBe(0);
+        expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
       } finally {
         session.socket.close();
       }
@@ -1824,7 +1820,7 @@ describe("Wave 1 phone end-to-end integration", () => {
           expect(fixture.realtime.instructions.every((i) => !i.content.includes(PASSPHRASE))).toBe(
             true,
           );
-          expect(fixture.counters.liveCaptureCalls).toBe(0);
+          expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
 
           // Safe unlock broadcast + observer event, never containing the passphrase.
           await until(
@@ -1958,7 +1954,7 @@ describe("Wave 1 phone end-to-end integration", () => {
         for (const row of rows) {
           expect(row.envelope_json).not.toContain(PASSPHRASE);
         }
-        expect(fixture.counters.liveCaptureCalls).toBe(0);
+        expect(fixture.ledger.conversation.has(sessionId)).toBe(false);
       } finally {
         session.socket.close();
       }

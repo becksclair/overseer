@@ -1,7 +1,19 @@
 import { isPrivatePersona } from "@overseer/personas";
+import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
+import { isEligibleEpisodeText } from "./call-episodes.ts";
 import { hasSecretRequest, isPhoneLineSession } from "./conversation-move.ts";
 import type { HindsightScope } from "./hindsight-receipts.ts";
 import type { Ledger } from "./ledger.ts";
+
+export type Turn = { role: "user" | "assistant"; text: string; sources: Sources };
+export type MemorableTurn = Turn & { sources: readonly SourceLabel[] };
+
+/**
+ * Whether memory may keep a turn of a conversation that it may keep. Both capture paths ask this
+ * right before they save one. Its sources have to be named, and its text fit for a recap.
+ */
+export const isMemorable = (turn: Turn): turn is MemorableTurn =>
+  areNamed(turn.sources) && isEligibleEpisodeText(turn.text);
 
 /**
  * Whether a session may read private memory and add to it. Every reader and both capture paths ask

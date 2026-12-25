@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
-import { HindsightLiveQueue } from "./hindsight-live.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { addDiagnosticSink } from "./diagnostic-note.ts";
 import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
@@ -832,7 +832,7 @@ describe("phone trust gate", () => {
     expect(shouldExcludePhoneTurnFromHindsight("owner", "owner_unlocked", "clean")).toBe(false);
   });
 
-  test("HindsightLiveQueue rejects exchanges containing the redaction marker", async () => {
+  test("what is saved of a call leaves out a turn with the redaction marker", async () => {
     const sessionId = "phone-gate-live";
     const stamp = "2026-12-18T10:00:00.000Z";
     const ledger = new Ledger(":memory:");
@@ -856,31 +856,25 @@ describe("phone trust gate", () => {
         syntheticHindsightTransport,
       )!;
       try {
-        const receipts = new HindsightReceipts(ledger.database);
-        const destination = receipts.captureDestination()!;
-        const queue = new HindsightLiveQueue(receipts, destination);
-        const open = queue.boundary(sessionId)!;
-        expect(open).toBeDefined();
-
-        let turn = 0;
-        const append = (role: "user" | "assistant", text: string) => {
-          const eventId = `voice:synthetic-call:${role}:${++turn}`;
+        for (const [turn, text] of [
+          "Clean question",
+          `Echo ${REDACTED_PASSPHRASE_MARKER}`,
+          "Another one",
+        ].entries()) {
+          const eventId = `voice:synthetic-call:user:${turn}`;
           ledger.appendEvent(sessionId, connectionEpoch, {
             eventId,
             source: "openai",
             ingestionPolicy: "eligible",
             createdAt: stamp,
-            type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
+            type: "UserTurnFinal",
             payload: { turnId: eventId, text },
           });
-          return eventId;
-        };
-        const clean = append("user", "Clean question");
-        const redacted = append("assistant", `Echo ${REDACTED_PASSPHRASE_MARKER}`);
-        expect(queue.enqueue(open, [clean, redacted])).toBe(false);
-        expect(ledger.database.query("SELECT * FROM hindsight_live_queue").all()).toHaveLength(0);
-        expect(queue.enqueue(open, [clean])).toBe(true);
-        expect(ledger.database.query("SELECT * FROM hindsight_live_queue").all()).toHaveLength(1);
+        }
+        const speech = new HindsightSpeech(new HindsightReceipts(ledger.database));
+        expect(speech.next({ sessionId, threadGeneration: 1 })?.text).toBe(
+          "Clean question\nAnother one",
+        );
       } finally {
         await memory.close();
       }

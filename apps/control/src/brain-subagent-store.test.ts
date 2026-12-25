@@ -68,7 +68,7 @@ test("persists subagent metadata, isolated transcripts, skills, and structured e
     payload: JSON.stringify({
       message: { role: "assistant", content: [{ type: "text", text: "Blade Runner is playing." }] },
     }),
-    capture: { role: "assistant", text: "Blade Runner is playing." },
+    capture: { role: "assistant", text: "Blade Runner is playing.", sources: [] },
   });
 
   expect(store.transcripts.load("subagent:ag_test1")).toHaveLength(2);

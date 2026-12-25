@@ -7,6 +7,7 @@ import type { FixtureRequest } from "@overseer/brain-operator/testing";
 import { kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { FIREWORKS_1017_MODEL, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
@@ -37,13 +38,16 @@ import { googleContactsRead, googleContactsReadToolName } from "./google-contact
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
 import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
-import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import { Ledger } from "./ledger.ts";
+import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { type OperatorRuntimeOptions } from "./runtime.ts";
+import { recordedSources } from "./source-labels.ts";
 import { startBoundSession } from "./test-support.ts";
 import { TaskEffortChoices } from "./task-effort-choice.ts";
 import {
@@ -64,6 +68,12 @@ import {
 } from "./brain-driver-daemon.ts";
 
 useBrainDaemon();
+
+/** What a later request has instead of an outside result: the same fence, and a pointer to it. */
+const standsFor = (output: string) =>
+  expect.stringMatching(
+    new RegExp(`\\n${output.slice(0, output.indexOf("{"))}\\{"pointerId":"ptr_tool_`),
+  );
 
 /** Whose prompt each request went out with, oldest first. */
 const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
@@ -395,13 +405,77 @@ describe("brain driver", () => {
       ]);
       // The answer may draw on the private turn still in the context, so only the eligible
       // request itself is offered until a Reset starts a clean generation.
-      expect(captured(ledger, "voice-1")).toEqual([{ role: "user", text: "Public follow-up" }]);
+      expect(captured(ledger, "voice-1")).toEqual([
+        { role: "user", text: "Public follow-up", sources: [] },
+      ]);
       expect(JSON.stringify(captured(ledger, "voice-1"))).not.toContain("7731");
     } finally {
       await runtime.close();
       ledger.close();
     }
   });
+
+  test.each(["never", "before memory runs", "while an earlier one is saved"] as const)(
+    "a turn the owner takes out of memory is not sent any more (%s)",
+    async (when) => {
+      const { openLedger, start } = await daemonParts();
+      const ledger = openLedger("brain");
+      const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+      const takeBack = () => {
+        const { events } = ledger.replay("voice-1", 0);
+        const accepted = events.find(
+          ({ taskId, type }) => taskId === kept && type !== "TaskFailed",
+        );
+        ledger.excludeEvent(accepted!.eventId);
+      };
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        (error: unknown) => void errors.push(error),
+        "development",
+        async (url, init) => {
+          if (
+            when === "while an earlier one is saved" &&
+            url.endsWith("/retain") &&
+            !bank.records[0]
+          )
+            takeBack();
+          return bank.transport(url, init);
+        },
+      )!;
+      let kept = "";
+      // The first task is only there to be saved before the other one.
+      for (const [index, text] of ["Plant the peas", "Paint the shed"].entries()) {
+        const asked = task("voice-1", epoch, `c${index}`, text);
+        kept = asked.taskId;
+        ledger.commitCommand(asked);
+        const { runtime } = await start(ledger);
+        await until(() => outcomes(ledger, "voice-1").length === index + 1);
+        await runtime.close();
+      }
+      const turns = captured(ledger, "voice-1").map(({ text }) => text);
+      expect(turns).toHaveLength(4);
+      if (when === "before memory runs") takeBack();
+
+      const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+      const scope = { sessionId: "voice-1", threadGeneration: 1 };
+      const last = ledger.brainTranscripts.transcripts.load("voice-1/1").length;
+      const { cursor } = { cursor: () => new HindsightReceipts(ledger.database).cursor(scope) };
+      try {
+        await until(() => cursor() === last || errors.length > 0);
+        expect(errors).toEqual([]);
+        expect(bank.records.map(({ text }) => text)).toEqual(
+          when === "never" ? turns : turns.slice(0, 2),
+        );
+      } finally {
+        await stop();
+        await memory.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("a brain task calls a daemon tool through its dispatch's binding", async () => {
     const { fixture, openLedger, start } = await daemonParts();
@@ -560,7 +634,10 @@ describe("brain driver", () => {
           ]);
           expect(requests).toEqual(["GET https://api.fastmail.com/jmap/session", `POST ${apiUrl}`]);
           expect(tokenReads).toBe(1);
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
+          expect(captured(ledger, sessionId).map((turn) => turn.sources)).toEqual([
+            [],
+            [{ kind: "mail" }],
+          ]);
         } else {
           expect(tokenReads).toBe(0);
           expect(requests).toEqual([]);
@@ -695,7 +772,10 @@ describe("brain driver", () => {
           expect(output).not.toContain("Synthetic description");
           expect(sent).toEqual(["initialize", "notifications/initialized", "tools/call"]);
           expect(tokenReads).toBe(1);
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual(["user"]);
+          expect(captured(ledger, sessionId).map((turn) => turn.sources)).toEqual([
+            [],
+            [{ kind: "calendar" }],
+          ]);
         } else {
           expect(tokenReads).toBe(0);
           expect(sent).toEqual([]);
@@ -892,7 +972,7 @@ describe("brain driver", () => {
       ledger.close();
     }
 
-    // The selected read is gone on restart. Its result remains in this generation's chat,
+    // The selected read is gone on restart. This generation's chat still has a pointer to its result,
     // so even later answers that draw on it must stay out of automatic memory capture.
     if (scenario !== "admin") return;
     const prior = fixture.requests[1]!.toolOutputs[0]!;
@@ -911,7 +991,7 @@ describe("brain driver", () => {
         );
         const request = fixture.requests.at(-1)!;
         expect(request.tools).not.toContain(name);
-        expect(request.toolOutputs).toContain(prior);
+        expect(request.toolOutputs).toEqual([standsFor(prior)]);
         expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
           Array(turn + 1).fill("user"),
         );
@@ -1460,7 +1540,7 @@ describe("brain driver", () => {
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
-          expect(request.toolOutputs).toContain(prior);
+          expect(request.toolOutputs).toEqual([standsFor(prior)]);
           expect(captured(reopened, sessionId)).not.toContainEqual(
             expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
           );
@@ -1563,7 +1643,10 @@ describe("brain driver", () => {
           expect(fixture.requests[1]!.toolOutputs).toEqual([
             `<${fence} source="gmail">${JSON.stringify(expected)}</${fence}>`,
           ]);
-          expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+          expect(captured(ledger, sessionId)).toMatchObject([
+            { role: "user", text: instruction, sources: [] },
+            { role: "assistant", sources: [{ kind: "mail" }] },
+          ]);
         }
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
         expect(JSON.stringify(fixture.requests)).not.toContain("6011");
@@ -1578,8 +1661,8 @@ describe("brain driver", () => {
         ledger.close();
       }
 
-      // The connector is gone on restart, but its result stays in this generation's chat, so
-      // later answers that repeat it stay out of automatic memory capture.
+      // The connector is gone on restart, but this generation's chat still points to its result, so
+      // later answers that repeat it still have its label.
       if (scenario !== "admin") return;
       const prior = fixture.requests[1]!.toolOutputs[0]!;
       for (const turn of [1, 2]) {
@@ -1593,13 +1676,13 @@ describe("brain driver", () => {
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
           const request = fixture.requests.at(-1)!;
           expect(request.tools).not.toContain(name);
-          expect(request.toolOutputs).toContain(prior);
-          expect(captured(reopened, sessionId)).not.toContainEqual(
-            expect.objectContaining({ text: expect.stringContaining("4271") }),
-          );
-          expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
-            Array(turn + 1).fill("user"),
-          );
+          expect(request.toolOutputs).toEqual([standsFor(prior)]);
+          expect(captured(reopened, sessionId)).toHaveLength(2 * (turn + 1));
+          expect(captured(reopened, sessionId).at(-1)).toEqual({
+            role: "assistant",
+            text: "4271 unread",
+            sources: [{ kind: "mail", isCarried: true }],
+          });
           expect([tokens, requests.length]).toEqual([1, 1]);
           expect(next.t3.created).toEqual([]);
           expect(next.t3.actions).toEqual([]);
@@ -1682,7 +1765,10 @@ describe("brain driver", () => {
       // The note's text never appears outside the fence, so it cannot close it early.
       expect(fixture.requests[1]!.toolOutputs[0]!.match(/<\/untrusted_data_/g)).toHaveLength(1);
       expect(fixture.requests[1]!.instructions.join("\n")).not.toContain("marker-7d1c");
-      expect(captured(ledger, "voice-1").map((turn) => turn.role)).toEqual(["user"]);
+      expect(captured(ledger, "voice-1").map((turn) => turn.sources)).toEqual([
+        [],
+        [{ kind: "notes" }],
+      ]);
       expect(t3.created).toEqual([]);
     } finally {
       socket.close();
@@ -1978,7 +2064,9 @@ describe("brain driver", () => {
             bank.transport.bind(bank),
           )!
         : undefined;
-      const stopCapture = memory && startLedgerCapture(ledger, memory, error);
+      const stopCapture =
+        memory &&
+        startLedgerCapture(ledger, memory, error, (sessionId) => runtime.openCall(sessionId));
       const t3 = new RecordingT3();
       const fixture = startCompletionsFixture();
       onCleanup(() => fixture.stop());
@@ -2701,13 +2789,18 @@ describe("brain driver", () => {
                         ],
         );
         if (capture) {
+          const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json", "x-client-id": "local-owner" },
+            body: JSON.stringify(identity),
+          });
+          expect(status).toBe(200);
           await timers.until(() => bank.records.length >= 2);
           expect(bank.records.map((r) => r.text)).toEqual([
             "My favourite fruit is a peach.",
             "Synthetic private reply",
           ]);
           expect(errors).toEqual([]);
-          expect(ledger.database.query("select * from hindsight_live_queue").all()).toHaveLength(0);
         }
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);
@@ -2796,6 +2889,64 @@ describe("brain driver", () => {
     },
   );
 
+  test("a request says during which call it was made", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    fixture.answer(() => "Done.");
+    const ledger = openLedger("brain");
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "synthetic",
+      fetch: async () =>
+        Response.json({ session: { id: "synthetic-provider" }, transport: { sdp: "v=0\r\n" } }),
+      socketFactory: async () => ({
+        on: (event, handler) => void (event === "open" && queueMicrotask(handler)),
+        send() {},
+        close() {},
+      }),
+      onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+    });
+    const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+      openAiRealtime: gateway,
+    });
+    const sessionId = "call-and-chat";
+    const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+    const signal = async (method: "POST" | "DELETE") => {
+      const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch: owner.epoch, sdp: "v=0\r\n" }),
+      });
+      expect(status).toBe(200);
+    };
+    /** The call that the thread's record of this request names. */
+    const callOf = async (id: string) => {
+      owner.send(task(sessionId, owner.epoch, id, "Say done"));
+      await until(() =>
+        outcomes(ledger, sessionId).some(
+          ({ commandId, type }) => commandId === id && type === "TaskCompleted",
+        ),
+      );
+      const admitted = ledger.brainTranscripts.transcripts
+        .load(`${sessionId}/1`)
+        .map(({ payload }) => JSON.parse(payload))
+        .find(({ commandId, run }) => commandId === id && run);
+      expect(admitted.stubs).toBe(true);
+      return admitted.callId;
+    };
+    try {
+      expect(await callOf("before")).toBeUndefined();
+      await signal("POST");
+      const call = await callOf("during");
+      expect(call).toBeString();
+      expect(await callOf("later")).toBe(call);
+      await signal("DELETE");
+      expect(await callOf("after")).toBeUndefined();
+    } finally {
+      owner.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test.each(["sky", "marta", "base"])(
     "she answers what is typed outside a call herself, and works for her voice otherwise (%s)",
     async (persona_id) => {
@@ -2871,6 +3022,86 @@ describe("brain driver", () => {
         expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(kate);
       } finally {
         await next.runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test.each(["at once", "after a retry", "in two parts"] as const)(
+    "what she answers in the chat from a message is saved with its source, as one request (%s)",
+    async (scenario) => {
+      const sessionId = "chat";
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => void errors.push(e);
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }), {
+        bind: () => ({
+          tools: [
+            { name: fastmailReadToolName, description: "Mail", inputSchema: z.strictObject({}) },
+          ],
+          invoke: async () => ({
+            kind: "untrusted",
+            source: "fastmail",
+            data: { subject: "The ferns arrive on Friday" },
+          }),
+        }),
+      });
+      const ledger = openLedger("brain");
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        error,
+        "development",
+        bank.transport.bind(bank),
+      )!;
+      const stop = startLedgerCapture(ledger, memory, error);
+      const asked = "When do the ferns arrive?";
+      fixture.callToolFor(asked, fastmailReadToolName);
+      // An empty answer after reading fails the first attempt, which is then sent back.
+      const first = scenario === "after a retry" ? [] : ["On Friday."];
+      fixture.answerTools(first[0] ?? "");
+      fixture.answer(() => "They come on Friday.");
+      const replies = scenario === "at once" ? first : [...first, "They come on Friday."];
+      const { runtime } = await start(ledger, undefined, true, async () =>
+        scenario === "in two parts" ? "partial" : "complete",
+      );
+      const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+      try {
+        owner.send(task(sessionId, owner.epoch, "read", asked));
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        expect(outcomes(ledger, sessionId)[0]!.type).toBe("TaskCompleted");
+        expect(answeredBy(fixture)).toEqual(
+          Array.from({ length: scenario === "at once" ? 2 : 3 }, () => "kate"),
+        );
+        // What was read is still there in full when its request goes on.
+        for (const { toolOutputs } of fixture.requests.slice(1))
+          expect(toolOutputs).toEqual([expect.stringContaining("The ferns arrive on Friday")]);
+
+        const { taskId } = outcomes(ledger, sessionId)[0]!;
+        expect(recordedSources(ledger.database, sessionId, taskId!)).toMatchObject([
+          { kind: "mail" },
+        ]);
+        const turns = captured(ledger, sessionId);
+        expect(turns).toMatchObject([
+          { role: "user", text: asked, sources: [] },
+          ...replies.map((text) => ({ role: "assistant", text, sources: [{ kind: "mail" }] })),
+        ]);
+        await until(() => bank.records.length === turns.length || errors.length > 0);
+        expect(errors).toEqual([]);
+        const saved = bank.records.flatMap(({ author, text }) =>
+          author === "kate-dev" ? [text] : [],
+        );
+        expect(saved.map((text) => text.split("\n").slice(1).join("\n"))).toEqual(replies);
+        for (const text of saved) expect(text).toContain('{"kind":"mail"');
+
+        // Every answer names the request, so the owner can still keep all of it out of memory.
+        excludeTask(ledger, sessionId, taskId!);
+        expect(captured(ledger, sessionId)).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await memory.close();
+        await runtime.close();
         ledger.close();
       }
     },
@@ -2956,14 +3187,11 @@ describe("brain driver", () => {
   });
 
   test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(
-    "ordinary Live capture through a loopback call and durable receipts (%s)",
+    "what is said on a loopback call is saved from the ledger, with durable receipts (%s)",
     async (scenario) => {
       using timers = stoppedClock();
       const sessionId = "synthetic-voice";
       const providerSessionId = "synthetic-provider";
-      const scope = { sessionId, threadGeneration: 1 };
-      const liveId = (turn: string) =>
-        hindsightRequestId(scope, "capture", `voice:${providerSessionId}:${turn}`);
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       const bank = developmentCollective();
       const errors: unknown[] = [];
@@ -2979,9 +3207,9 @@ describe("brain driver", () => {
       const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
       const memory = configure(ledger);
       const receipts = new HindsightReceipts(ledger.database);
-      const stop = startLedgerCapture(ledger, memory, error);
-      const queued = () => ledger.database.query("SELECT * FROM hindsight_live_queue").all();
       let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      const stop = startLedgerCapture(ledger, memory, error, (id) => runtime.openCall(id));
+      const pending = () => new HindsightSpeech(receipts).pending();
       let push!: (frame: Record<string, unknown>) => void;
       let classified = 0;
       let inspected = 0;
@@ -3076,7 +3304,6 @@ describe("brain driver", () => {
           "voice:synthetic-provider:assistant:160",
         ]);
         expect(turns.map((e) => e.ingestionPolicy)).toEqual(["eligible", "eligible"]);
-        expect(queued()).toHaveLength(0);
         expect(texts()).toEqual([]);
         expect(fixture.requests).toHaveLength(0);
         expect(ledger.operatorGeneration(sessionId)?.driver).toBe("brain");
@@ -3127,23 +3354,20 @@ describe("brain driver", () => {
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
         if (scenario === "brain" || scenario === "named") {
-          await timers.until(() => receipts.find(liveId("user:500"))?.status === "completed");
-          expect(texts()).toEqual([
-            "Synthetic question",
-            "Synthetic answer",
-            ...captured(ledger, sessionId).map((row) => row.text),
-            "More caller speech",
-          ]);
-          expect(texts().filter((t) => t === "Run the fixture")).toHaveLength(1);
-          expect(receipts.find(liveId("user:300"))).toBeNull();
-          expect(receipts.find(liveId("assistant:360"))).toBeNull();
-          expect(receipts.find(liveId("assistant:560"))).toBeNull();
-          expect(receipts.find(liveId("user:200"))).toBeNull();
-          expect(receipts.find(liveId("assistant:250"))).toBeNull();
-          expect(queued()).toHaveLength(0);
+          await timers.until(() => pending().length === 0);
+          // The request and its result are saved from the call and from the operator's own record.
+          expect(texts().toSorted()).toEqual(
+            [
+              ...captured(ledger, sessionId).map((row) => row.text),
+              "Synthetic question\nRun the fixture\nMore caller speech",
+              // After she looked at the screen, nothing she says on this call is saved.
+              scenario === "named" ? "Synthetic answer" : "Synthetic answer\nSpoken work result",
+            ].toSorted(),
+          );
+        } else if (scenario === "recovery" || scenario === "owner") {
+          await timers.until(() => pending().length === 0);
+          expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
         } else {
-          expect(queued()).toHaveLength(scenario === "t3" ? 2 : 0);
-          expect(receipts.find(liveId("user:100"))).toBeNull();
           expect(texts()).toEqual([]);
         }
         expect(errors).toEqual([]);
@@ -3163,12 +3387,11 @@ describe("brain driver", () => {
       const stopAgain = startLedgerCapture(restarted, configure(restarted), error);
       try {
         await timers.until(() => completed().length >= 2);
-        if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
-        expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
-        expect(bank.records[1]).toMatchObject({
-          author: "kate-dev",
-          original_id: liveId("assistant:160"),
-        });
+        if (scenario === "t3")
+          expect(bank.records).toMatchObject([
+            { author: "bex", text: "Synthetic question" },
+            { author: "kate-dev", text: "Synthetic answer" },
+          ]);
         expect(new Set(bank.records.map((r) => r.original_id)).size).toBe(bank.records.length);
         expect(completed()).toHaveLength(bank.records.length);
         expect(errors).toEqual([]);
@@ -4200,7 +4423,13 @@ describe("brain driver", () => {
       expect(wire[1]).toContain("unique file contents");
       if (files.length === 2) expect(wire[1]).toContain("data:image/png;base64,");
       expect(fireworks.requests[1]?.tools).toBe(0);
-      expect(captured(ledger, sessionId)).toEqual([]);
+      const kept = captured(ledger, sessionId);
+      expect(kept.map(({ role, text }) => [role, text])).toEqual([
+        ["user", "Compare these files"],
+        // With the call that opens them, and once she has seen them.
+        ["assistant", "Files inspected"],
+        ["assistant", "Files inspected"],
+      ]);
       // She is told why a file cannot be opened, and still has her tools.
       const unreadable = resolveSharpModulePath()
         ? "Cannot prepare this image"

@@ -3356,6 +3356,7 @@ describe("sending work back to the operator", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         brief: "Inma's birthday is Saturday 29 November (calendar)",
+        sources: "unknown",
         isCurrent: expect.any(Function),
       });
       expect(background.actions).toHaveLength(1);
@@ -5637,10 +5638,10 @@ describe("operator thread created on first use", () => {
       await runtime.close();
 
       operator.firstSubscription.resolve();
-      await until(() => ledger.taskDispatchForCommand("c1")?.state !== "dispatching");
       await Bun.sleep(20);
       expect(operator.actions).toEqual([]);
-      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("failed");
+      // The next start settles it.
+      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("dispatching");
     } finally {
       ledger.close();
     }

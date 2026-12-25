@@ -5,7 +5,10 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
-import { command, task } from "./brain-driver-fixture.ts";
+import { command, developmentCollective, task } from "./brain-driver-fixture.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
+import { excludeTask } from "./main-conversation-fixture.ts";
 import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
 import { type Call, send, startTypedWork } from "./typed-work-fixture.ts";
 
@@ -134,6 +137,64 @@ test("a picture she shows reaches the conversation, and she learns whether it is
   expect(refused.at(-1)?.text).toContain("is not a picture, video or sound");
   expect(displays()).toHaveLength(1);
 });
+
+test.each([
+  { picture: "a picture is shown", isExcluded: false, saved: ["Show me this", "Done"] },
+  { picture: "a picture is shown", isExcluded: true, saved: [] },
+  { picture: "nothing is shown", isExcluded: true, saved: [] },
+])(
+  "memory keeps a request by what the owner decided, once ($picture, excluded: $isExcluded)",
+  async ({ picture, isExcluded, saved }) => {
+    const work = await startTypedWork();
+    const { ledger } = work;
+    const owner = await work.owner("picture");
+    const bank = developmentCollective();
+    const errors: unknown[] = [];
+    const fail = (error?: unknown) => void errors.push(error ?? "capture failed");
+    const configure = () =>
+      configureHindsight(
+        ledger.database,
+        bank.environment,
+        fail,
+        "development",
+        bank.transport.bind(bank),
+      )!;
+    // Memory follows what comes after it was first set up.
+    await configure().close();
+
+    const isShown = picture === "a picture is shown";
+    const id = await owner.upload(
+      "lighthouse.png",
+      Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    );
+    const turn = owner.say("show", "Show me this", [id], isShown ? [show(id)] : []);
+    if (isShown) {
+      const display = () =>
+        ledger.replay("picture", 0).events.find(({ type }) => type === "TaskDisplay");
+      await until(() => !!display());
+      owner.socket.send({
+        ...command("picture", owner.socket.epoch, "seen"),
+        type: "ClientAck",
+        payload: { throughSequence: display()!.sequence, seen: true },
+      });
+    }
+    await turn;
+    if (isExcluded) excludeTask(ledger, "picture", "task-show");
+
+    const last = ledger.brainTranscripts.transcripts.load("picture/1").length;
+    // The second start finds nothing left to send.
+    for (let start = 0; start < 2; start++) {
+      const stop = startLedgerCapture(ledger, configure(), fail);
+      const receipts = new HindsightReceipts(ledger.database);
+      const cursor = () => receipts.cursor({ sessionId: "picture", threadGeneration: 1 });
+      await until(() => cursor() >= last || errors.length > 0);
+      await stop();
+    }
+    expect(errors).toEqual([]);
+    expect(bank.records.map(({ text }) => text.split("\n").at(-1))).toEqual([...saved]);
+    if (saved.length) expect(bank.records[1]!.text).toContain('"kind":"files"');
+  },
+);
 
 /** She is at work on another request of the owner, until `finish` runs. */
 async function busyOwner(sessionId = "busy") {

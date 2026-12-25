@@ -83,6 +83,7 @@ import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
+import { recalledSources } from "./hindsight-recall.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
@@ -1055,6 +1056,7 @@ async function startDaemon(
         | "handleSilentVisualDelegation"
         | "activeOpenAiProviderSessionId"
         | "hasActiveCall"
+        | "openCall"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
@@ -1630,6 +1632,7 @@ async function startDaemon(
                         return {
                           kind: "untrusted",
                           source: "hindsight",
+                          sourceLabels: recalledSources(res.value.results),
                           data: { results: res.value.results, ...res.value.page },
                         };
                       }
@@ -1967,7 +1970,12 @@ async function startDaemon(
       .catch(() => undefined),
   ]);
   const stopHindsight = hindsight?.captureEnabled
-    ? startLedgerCapture(ledger, hindsight, () => console.error("Hindsight capture failed"))
+    ? startLedgerCapture(
+        ledger,
+        hindsight,
+        () => console.error("Hindsight capture failed"),
+        (sessionId) => voice?.openCall(sessionId),
+      )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   if (cameraEnabledByEnv)

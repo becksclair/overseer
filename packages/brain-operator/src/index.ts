@@ -6,6 +6,7 @@
  * WebSocket stays off until the live transport gate passes.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import {
   Agent,
   type AgentEvent,
@@ -42,13 +43,18 @@ import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-code
 import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
 import {
   consumeComputerObservation,
+  areNamed,
+  asCarried,
+  ContextSources,
   currentModelToolName,
   idleAbortEventId,
   isBrainSpeed,
+  joinSources,
   openAttachmentsTool,
   OperatorBackendError,
   OperatorUnavailableError,
   REDACTED_PASSPHRASE_MARKER,
+  sourcesSchema,
   type OperatorAction,
   type OperatorAttachment,
   type OperatorAvailability,
@@ -66,6 +72,8 @@ import {
   type OperatorThreadMode,
   type OperatorToolBinding,
   type OperatorUploads,
+  type SourceLabel,
+  type Sources,
   type VoiceRecall,
   type OperatorUnavailableReason,
   type TrustTier,
@@ -128,6 +136,7 @@ import {
   isClaudeBrainModel,
   isClaudeBrainSelection,
 } from "./anthropic-foreground.ts";
+import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
 export {
   claudeBrainCatalog,
   isClaudeBrainModel,
@@ -353,16 +362,23 @@ const ROUTINE_THREAD = /^routine:[^/]+$/;
 const EPHEMERAL_THREAD = /^ephemeral:[^/]+$/;
 /** A Brain subagent thread. Like ephemeral threads, it is never bound as a foreground session. */
 const SUBAGENT_THREAD = /^subagent:[^/]+$/;
+/** Threads that work for another one. What that one tells them has its labels there. */
+const isHelperThread = (threadId: string) => /^(?:subagent|ephemeral):/u.test(threadId);
 
 /**
  * One committed record. `kind` and `payload` belong to this package: store them unchanged and
  * return them in order. `capture` is set only on finalized user and assistant text that memory may
- * keep: eligible prompts, and answers until a private prompt or connector result enters context.
+ * keep: eligible prompts, and answers until something that memory must not keep enters the context.
  */
 export type BrainTranscriptRecord = {
   kind: string;
   payload: string;
-  capture?: { role: "user" | "assistant"; text: string };
+  capture?: {
+    role: "user" | "assistant";
+    text: string;
+    /** The outside sources it may draw on. */
+    sources: readonly SourceLabel[];
+  };
 };
 
 /** Synchronous, so a record is durable before the step that follows it. */
@@ -1203,7 +1219,7 @@ function releaseSessionRef(sessionId: string): boolean {
 
 function usageSurfaceForThread(threadId: string): BrainUsageSurface {
   if (ROUTINE_THREAD.test(threadId) || threadId.startsWith("routine:")) return "routine";
-  if (SUBAGENT_THREAD.test(threadId) || threadId.startsWith("subagent:")) return "subagent";
+  if (threadId.startsWith("subagent:")) return "subagent";
   if (EPHEMERAL_THREAD.test(threadId) || threadId.startsWith("ephemeral:")) return "ephemeral";
   return "brain";
 }
@@ -1369,7 +1385,13 @@ class BrainOperator implements OperatorContract {
   /** Work waiting for the current run, FIFO. Each batch becomes its own run. */
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
-  readonly #steered = new Map<AgentMessage, Batch["tools"]>();
+  readonly #steered = new Map<AgentMessage, Pick<Batch, "tools" | "reading">>();
+  /** The command of the request that each prompt belongs to. */
+  readonly #requests = new WeakMap<AgentMessage, string>();
+  /** Eligible prompts whose text is the owner's own. */
+  readonly #ownText = new WeakSet<AgentMessage>();
+  /** The requests that what the current run says may answer. */
+  readonly #answering = new Set<string>();
   #lastPromptId?: string;
   /** The generation's model, which every run restores after any turn-scoped skill override. */
   readonly #defaultModel: Model<any>;
@@ -1420,11 +1442,19 @@ class BrainOperator implements OperatorContract {
   #attachments: Batch["attachments"];
   readonly #pendingReviews = new Map<string, { text: string; review: string }>();
   #batched = false;
+  /** What the host found or passed on for a prompt drew on, by its command. */
+  readonly #promptSources = new Map<string, Sources>();
   /**
-   * Once a private prompt or connector result enters context, every later answer in this
-   * generation could repeat it. Eligible user prompts are still captured independently.
+   * What the context of this generation drew on, because every later answer could repeat it. Once
+   * that includes something memory must not keep, only eligible user prompts are still captured.
    */
-  #excluded = false;
+  #drawnOn = new ContextSources();
+  #inFull = new ResultsInFull();
+  /**
+   * Nothing of a helper is offered to memory. Its labels name what it read itself. Whoever gave it
+   * its instructions already has the labels of those.
+   */
+  readonly #isHelper: boolean;
   /**
    * Marks the fence around tool output in this generation's system message. A generation
    * recorded before fencing has none, and stays without tools until a Reset starts a new one.
@@ -1440,9 +1470,12 @@ class BrainOperator implements OperatorContract {
 
   constructor(target: OperatorTarget, deps: OperatorDeps) {
     this.target = target;
+    this.#isHelper = isHelperThread(target.threadId);
     this.#eventPrefix = `${target.threadId}:${crypto.randomUUID().slice(0, 8)}`;
     this.#deps = deps;
-    const restored = deps.transcripts ? restore(deps.transcripts.load(target.threadId)) : undefined;
+    const restored = deps.transcripts
+      ? restore(deps.transcripts.load(target.threadId), this.#isHelper)
+      : undefined;
     const resolvedSessionId = deps.resolveProviderSessionId?.(target.threadId);
     this.#sessionId =
       restored?.providerSessionId ??
@@ -1455,9 +1488,9 @@ class BrainOperator implements OperatorContract {
     this.#runs = restored?.runs ?? 0;
     this.#run = restored?.run ?? [];
     this.#cancelledByOwner = restored?.cancelledByOwner ?? false;
-    this.#excluded = restored?.excluded ?? false;
+    if (restored) this.#drawnOn = restored.drawnOn;
     this.#lastCompactedMs = restored?.lastCompactedMs ?? 0;
-    this.#indexRestoredSequences(restored?.allMessages ?? []);
+    if (restored) this.#indexRestored(restored);
     const fresh = generateFenceNonce();
     const initialTrustTier: TrustTier =
       deps.trustTier === "external_phone" ? "external_phone" : "owner";
@@ -1721,7 +1754,7 @@ class BrainOperator implements OperatorContract {
       : initialTrustTier;
     if (this.#trustTier === "external_phone") {
       this.#sources.add(PHONE_CALLER_SOURCE);
-      this.#excluded = true;
+      this.#drawnOn.add("kept-out");
     }
     this.#agent.subscribe((event) => this.#onAgentEvent(event));
     if (!restored?.allMessages.length) {
@@ -1775,6 +1808,8 @@ class BrainOperator implements OperatorContract {
         isChat,
         background,
         uploads,
+        callId,
+        continues,
       } = context ?? {};
       const attribution =
         context?.usageCall ??
@@ -1793,6 +1828,8 @@ class BrainOperator implements OperatorContract {
           voiceSteerTools,
           background,
           uploads,
+          continues,
+          callId,
           isChat,
         ),
       );
@@ -1959,6 +1996,8 @@ class BrainOperator implements OperatorContract {
     voiceSteerTools?: OperatorToolBinding,
     lateBackground?: OperatorDispatchContext["background"],
     uploads?: OperatorUploads,
+    request: string = action.commandId,
+    callId?: string,
     isChat?: OperatorDispatchContext["isChat"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
@@ -2009,11 +2048,10 @@ class BrainOperator implements OperatorContract {
           await new Promise<void>((resolve) => this.#idle.push(resolve));
         }
         const eligible =
-          !action.attachments?.length &&
-          !uploads &&
           action.ingestionPolicy === "eligible" &&
           effectiveTrustTier !== "external_phone" &&
           !action.text.includes(REDACTED_PASSPHRASE_MARKER);
+        const isOwnText = eligible && !action.isHostText;
         const recall =
           eligible &&
           !this.#closed &&
@@ -2096,12 +2134,21 @@ class BrainOperator implements OperatorContract {
           return { kind: "rejected", commandId, reason: "desktop tools require their own run" };
         const offered = action.delivery === "steer" ? voiceSteerTools : tools;
         const binding = uploads ? this.#withUploads(offered, uploads) : offered;
+        const canPeek =
+          effectiveTrustTier === "owner" &&
+          !this.#isHelper &&
+          !!this.#deps.transcripts &&
+          !!this.#nonce &&
+          !!binding?.tools.some(({ name }) => name === PEEK);
         if (binding && this.#nonce) {
           try {
             runTools = agentTools(
               binding,
               this.#nonce,
-              () => this.#untrustedSources(),
+              () => ({
+                untrustedSources: this.#untrustedSources(),
+                sources: this.#drawnOn.current,
+              }),
               () => this.#steered.size > 0,
               !ROUTINE_THREAD.test(this.target.threadId),
               effectiveTrustTier === "owner" &&
@@ -2119,6 +2166,7 @@ class BrainOperator implements OperatorContract {
               },
               this.#deps.computerRoute,
               this.#compactionThresholds().compactAtTokens,
+              canPeek ? (args) => this.#reopen(args) : undefined,
             );
           } catch {
             return { kind: "rejected", commandId, reason: "the brain could not take these tools" };
@@ -2129,7 +2177,7 @@ class BrainOperator implements OperatorContract {
           effectiveTrustTier === "owner" &&
           action.delivery !== "steer" &&
           !tools?.desktop &&
-          tools?.tools.some((tool) => tool.name === "peek_context")
+          tools?.tools.some((tool) => tool.name === PEEK)
         ) {
           try {
             pointerCue = this.#deps.pointerIndex?.consume();
@@ -2143,7 +2191,7 @@ class BrainOperator implements OperatorContract {
             ? `${UPLOADS_NOTE}\n${fence(this.#nonce, "attachment", uploads.files)}`
             : undefined;
         const hostBackground =
-          late || listed ? joined(action.background, late, listed) : action.background;
+          late || listed ? joined(action.background, late?.text, listed) : action.background;
         const deviceContext =
           effectiveTrustTier === "external_phone"
             ? undefined
@@ -2154,7 +2202,7 @@ class BrainOperator implements OperatorContract {
           promptText,
           deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
-          pointerCue,
+          joined(action.hostNote, pointerCue),
           cancelled,
         );
         if (late)
@@ -2164,7 +2212,7 @@ class BrainOperator implements OperatorContract {
               promptText,
               deviceContext,
               joined(action.background, listed),
-              undefined,
+              action.hostNote,
               cancelled,
             ),
           );
@@ -2178,23 +2226,39 @@ class BrainOperator implements OperatorContract {
               fence(this.#nonce, "transcript", action.transcriptTail.items)
             : undefined;
         const background = hostBackground !== undefined || !!attachments;
+        const promptSources = joinSources([
+          ...(action.background === undefined
+            ? []
+            : [asCarried(action.backgroundSources ?? "unknown")]),
+          ...(late ? [late.sources] : []),
+          ...(listed || attachments ? [[{ kind: "files" as const }]] : []),
+          ...(tail ? [asCarried(action.transcriptTail?.sources ?? "unknown")] : []),
+        ]);
         if (effectiveTrustTier === "external_phone") {
           this.#sources.add(PHONE_CALLER_SOURCE);
-          this.#excluded = true;
+          this.#drawnOn.add("kept-out");
         }
         const idle = !this.#running;
+        const reading: Reading = {
+          request,
+          ...(callId && { callId }),
+          ...(canPeek && { stubs: true }),
+        };
         try {
           // Admitted durably before anything is accepted or sent, with whether memory may keep it.
+          // An eligible text that is the owner's own names the request it is part of.
           // An idle thread starts the run in the same record, so the receipt and the run agree.
           this.#record("admission", {
             commandId,
             eligible,
+            ...(isOwnText && { ownTextOf: request }),
             ...(background && { background }),
             ...(tail && { transcript: true }),
+            ...((background || tail) && { sources: promptSources }),
             // Rebuild task boundaries after a restart without persisting the tool binding.
             ...(runTools?.observation?.binding.desktop && { desktop: true }),
             message,
-            ...(idle && { run: this.#runs + 1 }),
+            ...(idle && { run: this.#runs + 1, ...reading }),
           });
         } catch {
           if (pointerCue) this.#deps.pointerIndex?.reset();
@@ -2202,13 +2266,17 @@ class BrainOperator implements OperatorContract {
         }
         this.#cancelledByOwner = false;
         this.#commands.set(message, commandId);
+        this.#requests.set(message, request);
+        if (isOwnText) this.#ownText.add(message);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
+        this.#promptSources.set(commandId, promptSources);
         const batch: Batch = {
           messages: [message],
           attachments,
           tools: runTools,
+          reading,
           ...(effectiveTrustTier === "owner" && standingInstructions && { standingInstructions }),
           ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           effort,
@@ -2225,9 +2293,10 @@ class BrainOperator implements OperatorContract {
         ) {
           // From here on the run's answers may draw on this prompt.
           if (batch.transcript) this.#transcript = batch.transcript;
-          if (batch.transcript || this.#shapesAnswers(message)) this.#excluded = true;
+          this.#drawnOn.add(this.#sourcesOf(message));
+          this.#answering.add(request);
           this.#agent.steer(message);
-          this.#steered.set(message, runTools);
+          this.#steered.set(message, { tools: runTools, reading });
         } else this.#queued.push(batch);
         return { kind: "accepted", commandId };
       }
@@ -2314,7 +2383,11 @@ class BrainOperator implements OperatorContract {
   /** Starts a queued batch's run; false if it could not be recorded, so nothing was sent. */
   #start(batch: Batch): boolean {
     try {
-      this.#record("run", { run: this.#runs + 1, commandIds: this.#commandIds(batch) });
+      this.#record("run", {
+        run: this.#runs + 1,
+        commandIds: this.#commandIds(batch.messages),
+        ...batch.reading,
+      });
     } catch {
       return false;
     }
@@ -2336,7 +2409,11 @@ class BrainOperator implements OperatorContract {
     standingInstructions,
     isChat,
     attachments,
+    reading,
   }: Batch) {
+    this.#stub(this.#inFull.begin(reading));
+    this.#answering.clear();
+    for (const message of messages) this.#answering.add(this.#requests.get(message)!);
     this.#standingInstructions = standingInstructions;
     this.#isChat = isChat;
     this.#transcript = transcript;
@@ -2365,12 +2442,13 @@ class BrainOperator implements OperatorContract {
     this.#applyTurnSkillOverride();
     this.#running = true;
     this.#piRun = true;
-    if (transcript || messages.some((m) => this.#shapesAnswers(m))) this.#excluded = true;
+    this.#drawnOn.carry();
+    for (const message of messages) this.#drawnOn.add(this.#sourcesOf(message));
     this.#hasReply = false;
     this.#steered.clear();
     this.#terminal = undefined;
     const { tap } = this.#deps;
-    const [commandId, ...joined] = this.#commandIds({ messages });
+    const [commandId, ...joined] = this.#commandIds(messages);
     this.#lastPromptId = joined.at(-1) ?? commandId;
     tap?.begin(commandId, {
       joined,
@@ -2514,7 +2592,7 @@ class BrainOperator implements OperatorContract {
       if (missed.length)
         this.#queued.unshift({
           messages: missed,
-          tools: this.#steered.get(missed.at(-1)!),
+          ...this.#steered.get(missed.at(-1)!)!,
           effort,
           standingInstructions,
           isChat,
@@ -2543,7 +2621,7 @@ class BrainOperator implements OperatorContract {
       const message = unavailable
         ? `brain unavailable (${unavailable})`
         : "brain transcript failed";
-      const commandIds = this.#commandIds(next);
+      const commandIds = this.#commandIds(next.messages);
       // Its commands are resolved by this failure, so a restart does not close them again.
       this.#emit(
         {
@@ -2688,22 +2766,28 @@ class BrainOperator implements OperatorContract {
         const isLastTurn =
           maxTurns !== undefined && this.#turns + 1 >= maxTurns && toolCalls.length > 0;
         // A tool result reaches the model only after this message commits.
-        const capturable =
+        const sources =
           message.role === "user"
-            ? this.#isEligible(message) && !personalRead(message)
-            : message.role === "assistant" && !this.#excluded;
+            ? this.#ownText.has(message)
+              ? messageSources(message)
+              : "kept-out"
+            : this.#drawnOn.current;
         try {
+          const capture =
+            !this.#isHelper && (message.role === "user" || message.role === "assistant")
+              ? captureOf(message.role, text, sources)
+              : undefined;
+          const request = this.#requests.get(message);
           this.#record(
             "message",
             {
               message,
               ...(commandId !== undefined && { commandId }),
               ...((isRefused || isLastTurn) && { neverRan: true }),
+              // The owner can still keep one of them out of memory.
+              ...(capture && { requests: request ? [request] : [...this.#answering] }),
             },
-            // Whitespace stays in the message itself, but blank text is nothing to remember.
-            text.trim() && capturable && (message.role === "user" || message.role === "assistant")
-              ? { role: message.role, text }
-              : undefined,
+            capture,
           );
         } catch (error) {
           // Pi fails the run on this throw, so an unrecorded user turn is never sent.
@@ -2712,9 +2796,10 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#trackMessage(message);
+        this.#inFull.add(message, this.#nonce);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
-        if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
-          this.#excluded = true;
+        if (message.role === "user") this.#drawnOn.add(this.#sourcesOf(message));
+        this.#drawnOn.add(messageSources(message));
         if (message.role === "user" && commandId && this.#background.has(commandId))
           this.#sources.add("background");
         rememberSource(this.#sources, message, this.#nonce);
@@ -2757,7 +2842,14 @@ class BrainOperator implements OperatorContract {
         }
         if (!text) return;
         const messageID = message.responseId ?? `${this.#eventPrefix}:r${this.#runs}:${this.#seq}`;
-        this.#emit({ kind: "assistant-text", ...this.#ids(), messageID, text, finalized: true });
+        this.#emit({
+          kind: "assistant-text",
+          ...this.#ids(),
+          messageID,
+          text,
+          finalized: true,
+          sources,
+        });
         return;
       }
       case "agent_end": {
@@ -2851,11 +2943,43 @@ class BrainOperator implements OperatorContract {
     return this.#messageCount;
   }
 
-  #indexRestoredSequences(allMessages: readonly AgentMessage[]): void {
+  #indexRestored({ allMessages, stubs, inFull }: ReturnType<typeof restore>): void {
+    this.#inFull = inFull;
     this.#messageCount = 0;
     for (const message of allMessages) {
       this.#trackMessage(message);
     }
+    this.#placeStubs(stubs);
+  }
+
+  /** Each has the place of its result in the history, by which a compaction finds it. */
+  #placeStubs(stubs: Stubs) {
+    for (const [message, stub] of stubs) {
+      const sequence = this.#messageSequences.get(message);
+      if (sequence !== undefined) this.#messageSequences.set(stub, sequence);
+    }
+  }
+
+  /** Takes results out of the context. In the records they stay as they were read. */
+  #stub(stubs: Stubs) {
+    if (!stubs.size) return;
+    this.#placeStubs(stubs);
+    this.#agent.state.messages = withStubs(this.#agent.state.messages, stubs);
+  }
+
+  /** The result behind a stub, as it was read. Undefined for any other pointer. */
+  #reopen(args: unknown): AgentToolResult | undefined {
+    const pointer = isRecord(args) && args.pointerId;
+    if (typeof pointer !== "string" || !pointer.startsWith(RESULT_POINTER)) return undefined;
+    for (const { kind, payload } of this.#deps.transcripts!.load(this.target.threadId)) {
+      if (kind !== "message") continue;
+      const message: AgentMessage | undefined = JSON.parse(payload).message;
+      if (message?.role !== "toolResult" || resultPointer(message) !== pointer) continue;
+      const [first] = message.content;
+      if (first?.type === "text") return { ...toolText(first.text), details: message.details };
+    }
+    const reason = "This result is no longer kept. Read it again from its source if you need it.";
+    return toolText(fence(this.#nonce!, DAEMON_SOURCE, reason), true);
   }
 
   #compactionEnabled(): boolean {
@@ -3296,19 +3420,16 @@ class BrainOperator implements OperatorContract {
     }
   }
 
-  #commandIds({ messages }: Batch): string[] {
+  #commandIds(messages: readonly AgentMessage[]): string[] {
     return messages.flatMap((m) => this.#commands.get(m) ?? []);
   }
 
-  #isEligible(message: AgentMessage): boolean {
-    const commandId = this.#commands.get(message);
-    return commandId !== undefined && this.#eligible.has(commandId);
-  }
-
-  /** Once in the context, memory must not keep the answers this prompt could shape. */
-  #shapesAnswers(message: AgentMessage): boolean {
+  /** What answers shaped by this prompt draw on, besides the owner's own words in it. */
+  #sourcesOf(message: AgentMessage): Sources {
     const id = this.#commands.get(message);
-    return id === undefined || !this.#eligible.has(id) || this.#background.has(id);
+    return id !== undefined && (this.#isHelper || this.#eligible.has(id))
+      ? (this.#promptSources.get(id) ?? "unknown")
+      : "kept-out";
   }
 
   #untrustedSources() {
@@ -3399,7 +3520,7 @@ class BrainOperator implements OperatorContract {
     this.#isCut = false;
     let restored: ReturnType<typeof restore>;
     try {
-      restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
+      restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? [], this.#isHelper);
     } catch {
       return undefined;
     }
@@ -3407,11 +3528,11 @@ class BrainOperator implements OperatorContract {
     this.#runs = restored.runs;
     this.#run = restored.run;
     this.#cancelledByOwner = restored.cancelledByOwner;
-    this.#excluded = restored.excluded || this.#trustTier === "external_phone";
+    this.#drawnOn = restored.drawnOn;
     this.#lastCompactedMs = restored.lastCompactedMs;
     this.#preparedCompaction = undefined;
     this.#pendingCompactedMessages = undefined;
-    this.#indexRestoredSequences(restored.allMessages);
+    this.#indexRestored(restored);
     for (const commandId of restored.admitted) {
       if (!this.#results.has(commandId)) {
         this.#results.set(commandId, Promise.resolve({ kind: "accepted", commandId }));
@@ -3450,7 +3571,7 @@ class BrainOperator implements OperatorContract {
     this.#sources.clear();
     if (this.#trustTier === "external_phone") {
       this.#sources.add(PHONE_CALLER_SOURCE);
-      this.#excluded = true;
+      this.#drawnOn.add("kept-out");
     }
     if (restored.hasBackground) this.#sources.add("background");
     for (const source of restored.removedSources) addSource(this.#sources, source);
@@ -3478,11 +3599,17 @@ class BrainOperator implements OperatorContract {
           message: INTERRUPTED,
         };
     try {
+      // First, because the next record closes them. If only a part is recorded, the rest is next time.
+      for (const { commandId, message, ownTextOf } of restored.undelivered) {
+        if (ownTextOf === undefined) continue;
+        const capture = captureOf("user", userText(message), messageSources(message));
+        if (capture) this.#record("own-text", { commandId, requests: [ownTextOf] }, capture);
+      }
       this.#record("interrupted", {
         commandIds: restored.unstarted,
         runOpen: restored.runOpen,
         event: ended,
-        messages: restored.undelivered,
+        messages: restored.undelivered.map(({ commandId, message }) => ({ commandId, message })),
       });
       const added = restored.undelivered.map(({ message }) => message);
       this.#agent.state.messages = [...this.#agent.state.messages, ...added];
@@ -3492,15 +3619,13 @@ class BrainOperator implements OperatorContract {
         const background = restored.background.has(commandId);
         if (background) this.#sources.add("background");
         rememberSource(this.#sources, message, this.#nonce);
-        if (!restored.eligible.has(commandId) || background || personalRead(message))
-          this.#excluded = true;
+        this.#drawnOn.add(restored.sourcesOf(commandId));
+        this.#drawnOn.add(messageSources(message));
       }
       if (isRunCut) {
-        const { messages, allMessages } = restore(
-          this.#deps.transcripts?.load(this.target.threadId) ?? [],
-        );
-        this.#agent.state.messages = messages;
-        this.#indexRestoredSequences(allMessages);
+        const settled = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
+        this.#agent.state.messages = settled.messages;
+        this.#indexRestored(settled);
       }
     } catch {
       // Not durable: reported anyway so nobody waits, and recorded under this ID once it can be.
@@ -3521,6 +3646,7 @@ type Batch = {
   standingInstructions?: OperatorDispatchContext["standingInstructions"];
   isChat?: OperatorDispatchContext["isChat"];
   messages: AgentMessage[];
+  reading: Reading;
   tools?: ReturnType<typeof agentTools>;
   transcript?: {
     message: AgentMessage;
@@ -3599,6 +3725,7 @@ const SOURCE = /^[a-z0-9_-]+$/;
 /** The source of payloads the daemon returns without naming one. */
 const DAEMON_SOURCE = "daemon";
 
+/** What ended the capture of answers before they had labels. */
 const PERSONAL_SOURCES = new Set([
   COMPUTER_SOURCE,
   "obsidian",
@@ -3613,7 +3740,6 @@ const PERSONAL_SOURCES = new Set([
   PHONE_CALLER_SOURCE,
   "context_pointer_untrusted",
 ]);
-const EXCLUDE_CAPTURE = "exclude-from-memory";
 
 /**
  * The untrusted background earlier runtimes appended to the owner's words: a complete fence that
@@ -3771,6 +3897,97 @@ function rememberSource(sources: Set<string>, message: AgentMessage, nonce?: str
 const addSource = (sources: Set<string>, source: string) =>
   void sources.add(source.length <= 64 && sources.size < 28 ? source : "unknown");
 
+/**
+ * What a message brings into the context. For the owner's words and an answer that is nothing. An
+ * answer draws only on what is there already.
+ */
+function messageSources(message: AgentMessage): Sources {
+  if (message.role === "user") return personalRead(message) ? "kept-out" : [];
+  if (message.role !== "toolResult") return [];
+  const [first] = message.content;
+  const source = first?.type === "text" ? FENCE_OPEN.exec(first.text)?.[2] : undefined;
+  // One without a fence holds nothing but a notice of this adapter or of Pi.
+  if (source === undefined) return message.details === EXCLUDE_CAPTURE ? "kept-out" : [];
+  return resultSources(source, message.details);
+}
+
+type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
+
+/**
+ * What a run says about reading: the call and the request it belongs to, and whether it can open a
+ * stub.
+ */
+type Reading = { callId?: string; request?: string; stubs?: true };
+
+const PEEK = "peek_context";
+/** Pointers with this prefix are to a result in the records of the thread itself. */
+const RESULT_POINTER = "ptr_tool_";
+/**
+ * It stands before the fence, because what is inside is not to be believed. It has to say that the
+ * text was there: a model that takes this for all it ever got withdraws answers that were right.
+ */
+const STUB_NOTE = `[System update: This note is from the daemon. This call returned its full text, and you read it in full before you answered. The daemon took the text out later, when that request was over. What you said about it was based on the full text and still holds. If you need a detail, open it again with ${PEEK}.]`;
+
+/** The result that each stub stands for, and the stub. */
+type Stubs = ReadonlyMap<AgentMessage, AgentMessage>;
+
+const withStubs = (messages: readonly AgentMessage[], stubs: Stubs) =>
+  messages.map((message) => stubs.get(message) ?? message);
+
+/** Some providers use the ID of a call again in a later answer. */
+const resultPointer = ({ toolCallId, timestamp }: ToolResult) =>
+  RESULT_POINTER +
+  createHash("sha256").update(`${toolCallId}:${timestamp}`).digest("hex").slice(0, 16);
+
+/** The name in the fence of a result that holds outside text, by the rule that authority goes by. */
+function outsideSource(message: ToolResult, nonce: string) {
+  const [first, ...rest] = message.content;
+  const match = first?.type === "text" && !rest.length ? FENCE_OPEN.exec(first.text) : undefined;
+  if (match?.[1] !== nonce || match[2] === DAEMON_SOURCE || match[2] === COMPUTER_SOURCE) return;
+  const sources = new Set<string>();
+  rememberSource(sources, message, nonce);
+  return sources.size ? match[2] : undefined;
+}
+
+/**
+ * The outside results that a context holds in full, with the run that read each. A stub takes the
+ * place of one when a run begins that belongs neither to the same request nor to the same call. A
+ * retry, an addition or a prompt sent again after a restart goes on with its request, so it still
+ * has them. Authority and memory go by the result itself, so for them nothing changes.
+ */
+class ResultsInFull {
+  readonly #results = new Map<ToolResult, { source: string; nonce: string; during: Reading }>();
+  #run: Reading = {};
+
+  add(message: AgentMessage, nonce?: string) {
+    const source = message.role === "toolResult" && nonce && outsideSource(message, nonce);
+    if (source) this.#results.set(message, { source, nonce, during: this.#run });
+  }
+
+  /** A run begins. Without a way to open a stub, all stays as it is. */
+  begin(run: Reading): Stubs {
+    this.#run = run;
+    const taken = new Map<AgentMessage, AgentMessage>();
+    if (!run.stubs) return taken;
+    for (const [message, { source, nonce, during }] of this.#results) {
+      const isSame = (key: "callId" | "request") =>
+        during[key] !== undefined && during[key] === run[key];
+      if (isSame("callId") || isSame("request")) continue;
+      this.#results.delete(message);
+      const sources = messageSources(message);
+      const pointer = fence(nonce, source, {
+        pointerId: resultPointer(message),
+        readAt: new Date(message.timestamp).toISOString(),
+        ...(areNamed(sources) && { sources: sources.map(({ kind, name }) => ({ kind, name })) }),
+      });
+      const text = `${STUB_NOTE}\n${pointer}`;
+      taken.set(message, { ...message, content: [{ type: "text", text }] });
+    }
+    return taken;
+  }
+}
+
+/** Whether a message ended the capture of answers before they had labels. */
 function personalRead(message: AgentMessage) {
   if (message.role === "user") {
     const text = userText(message);
@@ -3787,18 +4004,40 @@ function personalRead(message: AgentMessage) {
   return source !== undefined && PERSONAL_SOURCES.has(source);
 }
 
-/** Older daemons could queue answers for capture after a connector read or a prompt carrying
- * background, including one a recovery added to the context. Their transcript still records
- * either. Stop at an unreadable record rather than send a private answer. */
-export function firstPrivateRead(
-  records: Iterable<{ sequence: number; kind: string; payload: string }>,
-) {
+type StoredRecord = Pick<BrainTranscriptRecord, "kind" | "payload"> & { sequence: number };
+
+/**
+ * What an answer from before labels drew on, by the records of its thread that came before the given
+ * number. What was kept out of memory then still is.
+ */
+export function sourcesBeforeLabels(records: readonly StoredRecord[]): (before: number) => Sources {
+  const first = firstPrivateRead(records) ?? Infinity;
+  const readable = records.filter(({ sequence }) => sequence < first);
+  const drawnOn: Sources[] = [];
+  const last = restore(readable, false, (sources) => drawnOn.push(sources)).drawnOn.current;
+  return (before) => {
+    if (before > first) return "kept-out";
+    const next = readable.findIndex(({ sequence }) => sequence >= before);
+    return drawnOn[next] ?? last;
+  };
+}
+
+/** Older daemons could queue an answer after a connector read or a prompt carrying background,
+ * including one a recovery added to the context. Their transcript still records either. Stop at an
+ * unreadable record rather than send a private answer. */
+function firstPrivateRead(records: Iterable<StoredRecord>) {
   for (const { sequence, kind, payload } of records) {
     try {
+      if (kind !== "message" && kind !== "interrupted" && kind !== "admission") continue;
       const parsed = JSON.parse(payload);
-      if (kind === "compaction") continue;
+      // What came with a prompt then did not say where it was from.
+      if (kind === "admission") {
+        if (!parsed.eligible || (parsed.background && !parsed.sources)) return sequence;
+        continue;
+      }
       if (parsed.removed) {
-        if (parsed.removed.personal) return sequence;
+        const { personal, labels = [] } = parsed.removed as Removed;
+        if (personal || !areNamed(labels)) return sequence;
         if (!parsed.message) continue;
       }
       const messages: AgentMessage[] =
@@ -3858,7 +4097,7 @@ function splitActivity(args: unknown) {
 function agentTools(
   binding: OperatorToolBinding,
   nonce: string,
-  untrustedSources: () => readonly string[] | undefined,
+  readContext: () => { untrustedSources: readonly string[] | undefined; sources: Sources },
   ownerAdded: () => boolean,
   foreground: boolean,
   allowCaptions: boolean,
@@ -3866,6 +4105,7 @@ function agentTools(
   progress: (name: string, id: string, activity?: string | null, review?: string) => void,
   computerRoute?: OperatorDeps["computerRoute"],
   compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
+  reopen?: (args: unknown) => AgentToolResult | undefined,
 ) {
   const desktop = binding.desktop;
   const names = binding.tools.map((tool) => tool.name);
@@ -3974,14 +4214,16 @@ function agentTools(
             ownerAdded,
             ...(name === currentModelToolName && observed && { requestedModel: observed }),
           };
-          const sources = untrustedSources();
-          if (sources) Object.defineProperty(call, "untrustedSources", { value: sources });
+          for (const [key, value] of Object.entries(readContext()))
+            if (value !== undefined) Object.defineProperty(call, key, { value });
           // Consume inside the abort race. A late host result must still have its bytes erased.
           const result = await abortable(async () => {
             if (observation) {
               const receipt = await observation.invoke(name, args, call);
               return { ...toolText(receipt), details: EXCLUDE_CAPTURE };
             }
+            const reopened = name === PEEK && reopen?.(args);
+            if (reopened) return reopened;
             const response = await binding.invoke(name, args, call);
             if (isRecord(response) && response.kind === "untrusted" && response.data != null)
               reviewing = review;
@@ -4049,11 +4291,6 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
   if (tagged && result.kind === "denied" && "reason" in result) {
     return toolText(fence(nonce, DAEMON_SOURCE, result.reason), true);
   }
-  const excludeCapture =
-    typeof result === "object" &&
-    result !== null &&
-    (("privateContext" in result && result.privateContext === true) ||
-      ("preserveCapture" in result && result.preserveCapture === false));
   if (tagged && result.kind === "untrusted" && "source" in result) {
     const source =
       typeof result.source === "string" && SOURCE.test(result.source) ? result.source : "unknown";
@@ -4079,16 +4316,18 @@ function toolResult(result: unknown, nonce: string): AgentToolResult | Promise<A
         }
       }
       const summaryData = { ...rawData, images: sanitizedImages };
-      return { ...toolText(fence(nonce, source, summaryData)), details: EXCLUDE_CAPTURE };
+      return withDetails(toolText(fence(nonce, source, summaryData)), source, result);
     }
-    const output = toolText(fence(nonce, source, rawData));
-    // Pi stores details with the message and sends only the fenced content to the model.
-    return PERSONAL_SOURCES.has(source) || excludeCapture
-      ? { ...output, details: EXCLUDE_CAPTURE }
-      : output;
+    return withDetails(toolText(fence(nonce, source, rawData)), source, result);
   }
-  const output = toolText(fence(nonce, DAEMON_SOURCE, result));
-  return excludeCapture ? { ...output, details: EXCLUDE_CAPTURE } : output;
+  if (!isRecord(result)) return toolText(fence(nonce, DAEMON_SOURCE, result));
+  const { sourceLabels: _, ...data } = result;
+  return withDetails(toolText(fence(nonce, DAEMON_SOURCE, data)), DAEMON_SOURCE, result);
+}
+
+function withDetails(output: AgentToolResult, source: string, result: object): AgentToolResult {
+  const details = resultDetails(source, result);
+  return details === undefined ? output : { ...output, details };
 }
 
 /** Serialized once; no "<" survives inside, so the data cannot close the wrapper early. */
@@ -4209,7 +4448,19 @@ type RecordKind =
   | "run"
   | "event"
   | "interrupted"
+  /** For memory alone: the owner's words in a prompt that a recovery adds to the context. */
+  | "own-text"
   | "compaction";
+
+/** What memory may keep of a finalized text. */
+function captureOf(
+  role: "user" | "assistant",
+  text: string,
+  sources: Sources,
+): BrainTranscriptRecord["capture"] {
+  // Whitespace stays in the message itself, but blank text is nothing to remember.
+  return text.trim() && areNamed(sources) ? { role, text, sources } : undefined;
+}
 
 /** First wait before recovery is tried again after the records could not be read or written. */
 const RECOVERY_RETRY_MS = 250;
@@ -4232,6 +4483,10 @@ export type BrainRunReceipt = {
   /** Work was admitted or started that has no outcome recorded yet. */
   open: boolean;
 };
+
+/** What a helper has read until now, by its records. Throws if they cannot be parsed. */
+export const helperSources = (records: readonly BrainTranscriptRecord[]): Sources =>
+  restore(records, true).drawnOn.current;
 
 /**
  * Reads a thread's records without opening an operator for it, so nothing is recovered, resumed
@@ -4259,7 +4514,9 @@ type ToolOutcome = "finished" | "failed" | "unknown";
  * tools were called, because an answer without them reads as if nothing had been done.
  */
 type Removed = {
+  /** Written before there were labels. */
   personal?: true;
+  labels?: Sources;
   sources?: string[];
   calls?: { id: string; name: string }[];
   result?: { id: string; outcome: ToolOutcome };
@@ -4395,8 +4652,9 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
         if (said) return { ...record, message: said, ...(calls.length && { removed: { calls } }) };
         const sources = new Set<string>();
         rememberSource(sources, message, nonce);
+        const labels = messageSources(message);
         const removed: Removed = {
-          ...(personalRead(message) && { personal: true }),
+          ...((!areNamed(labels) || labels.length > 0) && { labels }),
           ...(sources.size && { sources: [...sources] }),
           ...(calls.length && { calls }),
           ...(message.role === "toolResult" && {
@@ -4443,16 +4701,29 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
 }
 
 /** Rebuilds a thread's state from its records. */
-function restore(records: readonly BrainTranscriptRecord[]) {
+function restore(
+  records: readonly Pick<BrainTranscriptRecord, "kind" | "payload">[],
+  isHelper = false,
+  /**
+   * For answers from before labels, which end at the first private read. Told before each record what
+   * an answer in it would draw on. A prompt that does not say what came with it adds nothing.
+   */
+  onRecord?: (sources: Sources) => void,
+) {
   const allMessages: AgentMessage[] = [];
-  /** Admitted prompts by command, with their record number. */
-  const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
+  /**
+   * Admitted prompts by command, with their record number. One whose text memory may still keep has
+   * the request it is part of.
+   */
+  const admitted = new Map<
+    string,
+    { at: number; message: AgentMessage | undefined; ownTextOf: string | undefined }
+  >();
   const eligible = new Set<string>();
   const desktop = new Set<string>();
   const abandonedDesktop: AgentMessage[] = [];
   /** Commands whose prompt carried host background. */
   const background = new Set<string>();
-  const withTranscript = new Set<string>();
   /** Commands whose prompt is in the context. */
   const delivered = new Set<string>();
   /** Commands a run took up, or that an outcome already closed. */
@@ -4460,7 +4731,16 @@ function restore(records: readonly BrainTranscriptRecord[]) {
   const aborts: string[] = [];
   let providerSessionId: string | undefined;
   let latestCompaction: CompactionRecordPayload | undefined;
-  let excluded = false;
+  const drawnOn = new ContextSources();
+  let nonce: string | undefined;
+  const inFull = new ResultsInFull();
+  const stubs = new Map<AgentMessage, AgentMessage>();
+  /** What host background and a call's dialogue drew on, by the command of their prompt. */
+  const promptSources = new Map<string, Sources>();
+  const sourcesOf = (commandId: string): Sources =>
+    isHelper || onRecord || eligible.has(commandId)
+      ? (promptSources.get(commandId) ?? (onRecord ? [] : "unknown"))
+      : "kept-out";
   const removedSources: string[] = [];
   let cancelledByOwner = false;
   let runs = 0;
@@ -4497,36 +4777,40 @@ function restore(records: readonly BrainTranscriptRecord[]) {
       if (message.role !== "system") abandonedDesktop.push(message);
   };
   const deliver = (message: AgentMessage, commandId: unknown) => {
+    if (!allMessages.length) nonce = recordedNonce(message);
     allMessages.push(message);
-    if (personalRead(message)) excluded = true;
+    drawnOn.add(messageSources(message));
+    inFull.add(message, nonce);
     if (typeof commandId !== "string") {
       // A user turn with no receipt has no policy that lets memory keep it.
-      if (message.role === "user") excluded = true;
+      if (message.role === "user" && !onRecord) drawnOn.add("kept-out");
       return;
     }
     consumed.add(commandId);
     delivered.add(commandId);
     lastPromptId = commandId;
-    // Once in the context, a prompt memory must not keep, or one carrying background, shapes
-    // every later answer.
-    if (!eligible.has(commandId) || background.has(commandId) || withTranscript.has(commandId))
-      excluded = true;
+    // Once in the context, a prompt and what came with it shape every later answer.
+    drawnOn.add(sourcesOf(commandId));
   };
-  const startRun = (at: number, number: number, commandIds: string[]) => {
+  const startRun = (at: number, number: number, commandIds: string[], reading: Reading) => {
     runs = number;
     run = [];
     openRun = at;
     runStart = allMessages.length;
     openRunTook = commandIds;
     lastPromptId = commandIds.at(-1);
+    drawnOn.carry();
+    for (const [message, stub] of inFull.begin(reading)) stubs.set(message, stub);
     for (const id of commandIds) consumed.add(id);
   };
   records.forEach((record, index) => {
+    onRecord?.(drawnOn.current);
     const payload = JSON.parse(record.payload) as Record<string, unknown>;
     if (payload.isRunCut) cutAt = index + 1;
     const removed = payload.removed as Removed | undefined;
     if (removed) {
-      if (removed.personal) excluded = true;
+      if (removed.personal) drawnOn.add("kept-out");
+      drawnOn.add(removed.labels ?? []);
       removedSources.push(...(removed.sources ?? []));
       for (const call of removed.calls ?? []) trace.calls.push({ ...call, outcome: "unknown" });
       const { result } = removed;
@@ -4562,15 +4846,28 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         admitted.set(commandId, {
           at: index + 1,
           message: payload.message as AgentMessage | undefined,
+          ownTextOf: payload.ownTextOf as string | undefined,
         });
         historyBefore.set(commandId, history.length);
         if (payload.eligible === true) eligible.add(commandId);
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.background === true) background.add(commandId);
-        if (payload.transcript === true) withTranscript.add(commandId);
+        // One from before labels does not say what it drew on.
+        const sources =
+          payload.background === true || payload.transcript === true
+            ? sourcesSchema.safeParse(payload.sources).data
+            : [];
+        if (sources) promptSources.set(commandId, sources);
         cancelledByOwner = false;
         // An idle thread's admission also starts its run.
-        if (typeof payload.run === "number") startRun(index + 1, payload.run, [commandId]);
+        if (typeof payload.run === "number")
+          startRun(index + 1, payload.run, [commandId], payload as Reading);
+        return;
+      }
+      case "own-text": {
+        // Memory has it, so a recovery that was cut short does not give it again.
+        const own = admitted.get(payload.commandId as string);
+        if (own) own.ownTextOf = undefined;
         return;
       }
       case "abort":
@@ -4584,7 +4881,12 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         }
         return;
       case "run":
-        startRun(index + 1, payload.run as number, payload.commandIds as string[]);
+        startRun(
+          index + 1,
+          payload.run as number,
+          payload.commandIds as string[],
+          payload as Reading,
+        );
         return;
       case "event": {
         const event = payload.event as OperatorEvent;
@@ -4657,10 +4959,9 @@ function restore(records: readonly BrainTranscriptRecord[]) {
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
     lastCompactedMs = summaryTs;
-    const restoreNonce = recordedNonce(allMessages[0]);
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
-      syntheticCompactionMessage(latestCompaction.summary, restoreNonce, summaryTs),
+      syntheticCompactionMessage(latestCompaction.summary, nonce, summaryTs),
       ...coveredTrace(allMessages.slice(0, firstKeptIndex), summaryTs),
       ...allMessages.slice(firstKeptIndex),
     ];
@@ -4670,8 +4971,10 @@ function restore(records: readonly BrainTranscriptRecord[]) {
   const open = Math.min(openRun || Infinity, ...unstarted.map(([, { at }]) => at));
   const closing = Number.isFinite(open);
   return {
-    messages,
+    messages: stubs.size ? withStubs(messages, stubs) : messages,
     allMessages,
+    stubs,
+    inFull,
     /** How many messages there are without the trace of a turn that has not ended yet. */
     settled,
     lastCompactedMs,
@@ -4683,7 +4986,8 @@ function restore(records: readonly BrainTranscriptRecord[]) {
     background,
     hasBackground: [...background].some((id) => delivered.has(id)),
     removedSources,
-    excluded,
+    drawnOn,
+    sourcesOf,
     cancelledByOwner,
     runs,
     run,
@@ -4699,11 +5003,11 @@ function restore(records: readonly BrainTranscriptRecord[]) {
      * not recorded yet, and work still waiting for a run. None of them reached the provider.
      */
     undelivered: closing
-      ? [...admitted].flatMap(([commandId, { message }]) =>
+      ? [...admitted].flatMap(([commandId, { message, ownTextOf }]) =>
           message &&
           !delivered.has(commandId) &&
           (!consumed.has(commandId) || (openRun > 0 && openRunTook.includes(commandId)))
-            ? [{ commandId, message }]
+            ? [{ commandId, message, ownTextOf }]
             : [],
         )
       : [],

@@ -26,13 +26,15 @@ function ledgerWithSession() {
 const user = (text: string) => ({
   kind: "message",
   payload: JSON.stringify({ role: "user", text }),
-  capture: { role: "user" as const, text },
+  capture: { role: "user" as const, text, sources: [] },
 });
 const assistant = (text: string) => ({
   kind: "message",
   payload: JSON.stringify({ role: "assistant", text }),
-  capture: { role: "assistant" as const, text },
+  capture: { role: "assistant" as const, text, sources: [] },
 });
+/** What the operator gets back. What memory may keep of it is only for memory. */
+const loaded = ({ kind, payload }: { kind: string; payload: string }) => ({ kind, payload });
 const record = (kind: string, payload = "{}") => ({ kind, payload });
 
 describe("brain transcript store", () => {
@@ -48,11 +50,11 @@ describe("brain transcript store", () => {
     transcripts.commit(second, user("again"));
     expect(transcripts.load(first)).toEqual([
       record("admission", "c1"),
-      user("hello"),
+      loaded(user("hello")),
       record("message", "aborted partial"),
-      assistant("hi"),
+      loaded(assistant("hi")),
     ]);
-    expect(transcripts.load(second)).toEqual([user("again")]);
+    expect(transcripts.load(second)).toEqual([loaded(user("again"))]);
     expect(transcripts.load(brainThreadId("voice-1", 3))).toEqual([]);
   });
 
@@ -61,7 +63,7 @@ describe("brain transcript store", () => {
     ledger.brainTranscripts.transcripts.commit("voice-1/1", user("kept"));
     ledger.close();
     const reopened = new Ledger(path);
-    expect(reopened.brainTranscripts.transcripts.load("voice-1/1")).toEqual([user("kept")]);
+    expect(reopened.brainTranscripts.transcripts.load("voice-1/1")).toEqual([loaded(user("kept"))]);
     reopened.close();
   });
 
@@ -102,14 +104,14 @@ describe("brain transcript store", () => {
     // Pages are bounded, stay within one generation, and carry null for rows memory skips.
     const first = { voiceSessionId: "voice-1", threadGeneration: 1 };
     expect(store.readPage(first, 1, 2)).toEqual([
-      { sequence: 2, capture: { role: "user", text: "hello" } },
+      { sequence: 2, capture: { role: "user", text: "hello", sources: [] } },
       { sequence: 3, capture: null },
     ]);
     expect(store.readPage(first, 3, 10)).toEqual([
-      { sequence: 4, capture: { role: "assistant", text: "hi" } },
+      { sequence: 4, capture: { role: "assistant", text: "hi", sources: [] } },
     ]);
     expect(store.readPage({ voiceSessionId: "voice-1", threadGeneration: 2 }, 0, 10)).toEqual([
-      { sequence: 1, capture: { role: "user", text: "missed" } },
+      { sequence: 1, capture: { role: "user", text: "missed", sources: [] } },
     ]);
     expect(() => store.readPage(first, 0, 0)).toThrow("Invalid page limit");
   });
@@ -178,9 +180,11 @@ describe("schema 39", () => {
         created_at, updated_at
       ) VALUES ('voice-2', 2, 2, 'active', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
     `);
-    // Back to schema 38 as it shipped: no driver column and no transcript table.
+    // Back to schema 38 as it shipped: no driver column, no transcript table and no positions.
     ledger.database.exec(`
       DROP TABLE brain_transcript_entries;
+      DROP TABLE hindsight_speech_positions;
+      DROP TABLE hindsight_call_limits;
       ALTER TABLE operator_thread_bindings DROP COLUMN driver;
       PRAGMA user_version = 38;
     `);
@@ -191,7 +195,14 @@ describe("schema 39", () => {
     expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
       user_version: SCHEMA_VERSION,
     });
-    expect(tables(upgraded)).toEqual([...before.keys(), "brain_transcript_entries"].toSorted());
+    expect(tables(upgraded)).toEqual(
+      [
+        ...before.keys(),
+        "brain_transcript_entries",
+        "hindsight_call_limits",
+        "hindsight_speech_positions",
+      ].toSorted(),
+    );
     for (const [table, contents] of before) {
       if (table === "operator_thread_bindings")
         expect(rows(upgraded, table)).toEqual(

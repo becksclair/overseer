@@ -1,8 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
-import { OpenAiLiveGateway, openAiPrompts, type LiveDiagnostic } from "./index.ts";
+import {
+  OpenAiLiveGateway,
+  openAiPrompts,
+  type LiveCallStart,
+  type LiveDiagnostic,
+} from "./index.ts";
 
 function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<Response>) {
   const offers: string[] = [];
+  const bodies: string[] = [];
   const hangups: string[] = [];
   const sent: string[] = [];
   const diagnostics: LiveDiagnostic[] = [];
@@ -20,6 +26,7 @@ function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<
           headers: { "content-type": "audio/wav" },
         });
       offers.push(endpoint);
+      bodies.push(String(init?.body));
       if (response && endpoint.endsWith("/fork")) return response(init?.signal);
       return Response.json(
         {
@@ -45,10 +52,20 @@ function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<
     voiceSessionId: "owner",
     sdp: "v=0\r\n",
     persona: { effectiveLiveInstructions: "Be concise.", voice: "marin", assistantName: "Kate" },
-    forkFrom: { providerSessionId: "parent", required: false, briefing: "BRIEFING_TANGERINE" },
+    forkFrom: {
+      providerSessionId: "parent",
+      required: false,
+      current: (): LiveCallStart | undefined => ({
+        effectiveLiveInstructions: "Be concise.",
+        briefing: "BRIEFING_TANGERINE",
+        greetingHint: "GREETING_VIOLET",
+        ownerBriefingCovers: undefined,
+        startup: { sources: [] },
+      }),
+    },
     greetingHint: "GREETING_VIOLET",
   } as const;
-  return { gateway, offers, sent, hangups, diagnostics, input };
+  return { gateway, offers, bodies, sent, hangups, diagnostics, input };
 }
 
 for (const recovering of [false, true]) {
@@ -204,6 +221,43 @@ for (const status of [404, 410, 502, 200]) {
   });
 }
 
+test.each(["the fork", "the fallback offer"])(
+  "what is taken back while the provider answers is not in %s",
+  async (sentIn) => {
+    let briefing = "RECAP_MARZIPAN";
+    const f = fixture(() => {
+      briefing = "RECAP_NONE";
+      return sentIn === "the fork"
+        ? Response.json(
+            {
+              session: { id: "child", store: true },
+              transport: { type: "webrtc", sdp: "v=0\r\nanswer" },
+            },
+            { status: 201 },
+          )
+        : new Response("{}", { status: 404 });
+    });
+    const current = () => ({
+      ...f.input.forkFrom.current()!,
+      briefing,
+      effectiveLiveInstructions: `Be concise. ${briefing}`,
+    });
+    try {
+      const { forkedFrom } = await f.gateway.createCall({
+        ...f.input,
+        persona: { ...f.input.persona, ...current() },
+        forkFrom: { ...f.input.forkFrom, current },
+      });
+      expect(!!forkedFrom).toBe(sentIn === "the fork");
+      const sent = [...f.sent, ...f.bodies.slice(1)].join("");
+      expect(sent).toContain("RECAP_NONE");
+      expect(sent).not.toContain("RECAP_MARZIPAN");
+    } finally {
+      f.gateway.closeAll();
+    }
+  },
+);
+
 test("a strict checkpoint never falls back and a stale binding receives no refresh", async () => {
   for (const refused of [false, true]) {
     const f = fixture(refused ? () => new Response("{}", { status: 404 }) : undefined);
@@ -211,7 +265,7 @@ test("a strict checkpoint never falls back and a stale binding receives no refre
       await expect(
         f.gateway.createCall({
           ...f.input,
-          forkFrom: { ...f.input.forkFrom, required: true, isCurrent: () => false },
+          forkFrom: { ...f.input.forkFrom, required: true, current: () => undefined },
         }),
       ).rejects.toThrow();
       expect(f.offers).toHaveLength(1);
