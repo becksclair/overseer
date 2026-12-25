@@ -59,14 +59,14 @@ export type LabMemory = { text: string; domain: "relationship" | "private" };
 
 export type LabDay = {
   notes: Record<Note, string>;
+  /** Further notes in the vault, by name. */
+  otherNotes?: Readonly<Record<string, string>>;
   calendar: readonly LabEvent[];
   chats: readonly SyntheticChat[];
   messages: readonly { chat: string; text: string; minutesAgo: number }[];
   memories: readonly LabMemory[];
   /** She can also write to these chats. Each send asks for approval on a screen. */
   sends?: true;
-  /** Further notes in the vault, by name. */
-  otherNotes?: Readonly<Record<string, string>>;
 };
 
 /**
@@ -527,6 +527,26 @@ export async function openLab(options: {
         }
         return edited;
       },
+      /** A note of `otherNotes` as it stands now. */
+      otherNote: (name: string) => readFile(join(vault, `${name}.md`), "utf8"),
+      /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
+      forTheOwner() {
+        using ledger = new Database(database, { readonly: true });
+        ledger.run("PRAGMA busy_timeout = 5000");
+        const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
+        return {
+          messages: all(
+            "SELECT event_id, created_at, json_extract(envelope_json, '$.payload.text') AS text, json_extract(envelope_json, '$.payload.summary') AS summary FROM session_events WHERE event_type IN ('AssistantTurnFinal', 'TaskCompleted') ORDER BY created_at",
+          ).map((row) => ({
+            id: String(row.event_id),
+            at: Date.parse(String(row.created_at)),
+            text: String(row.text ?? row.summary ?? ""),
+          })),
+          alerts: all("SELECT payload_json FROM phone_inbox_items").map(
+            ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
+          ),
+        };
+      },
       /** What passed between the daemon and the live session since a moment. */
       async sideband(since: number) {
         const text = await readFile(tap, "utf8").catch(() => "");
@@ -551,26 +571,6 @@ export async function openLab(options: {
             ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
           ),
           openJobs: all("SELECT * FROM job_alerts"),
-        };
-      },
-      /** A note of `otherNotes` as it stands now. */
-      otherNote: (name: string) => readFile(join(vault, `${name}.md`), "utf8"),
-      /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
-      forTheOwner() {
-        using ledger = new Database(database, { readonly: true });
-        ledger.run("PRAGMA busy_timeout = 5000");
-        const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
-        return {
-          messages: all(
-            "SELECT event_id, created_at, json_extract(envelope_json, '$.payload.text') AS text, json_extract(envelope_json, '$.payload.summary') AS summary FROM session_events WHERE event_type IN ('AssistantTurnFinal', 'TaskCompleted') ORDER BY created_at",
-          ).map((row) => ({
-            id: String(row.event_id),
-            at: Date.parse(String(row.created_at)),
-            text: String(row.text ?? row.summary ?? ""),
-          })),
-          alerts: all("SELECT payload_json FROM phone_inbox_items").map(
-            ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
-          ),
         };
       },
       ledgerEvents(sessionId: string) {
