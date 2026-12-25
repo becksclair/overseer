@@ -6,7 +6,15 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { ConversationCard, DraftMessage, PhoneInboxItem } from "@overseer/protocol";
 import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
-import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import {
+  connect,
+  enrollPhone,
+  onCleanup,
+  outcomes,
+  reset,
+  useBrainDaemon,
+} from "./brain-driver-daemon.ts";
+import { REQUEST_OVER } from "./brain-subagents.ts";
 import { cardAnswer, type CardAnswer, type RetiredCardKind } from "./card-answers.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
@@ -274,6 +282,38 @@ describe("a card is answered on whichever device the owner has", () => {
     pocket.elsewhere(pocket.approval(card));
     await isDone(work, "code");
     expect(jobs).toEqual(["Fix the formatter."]);
+    // Or she would say that it was not started, and start it again when asked.
+    expect(work.requests.at(-1)!.text).toContain("jobId");
+    expect(work.requests.at(-1)!.text).not.toContain(REQUEST_OVER.reason);
+  });
+
+  test("another computer takes over: the approved call is made, and nothing more is read", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const id = await desk.upload("menu.txt", "Menu");
+    work.follow([send("Ana", `overseer-file:${id}`), ["get_daemon_health"]]);
+    const input = task(
+      "mac",
+      desk.socket.epoch,
+      "send",
+      "Send Ana the menu, then look at the daemon",
+    );
+    input.payload.attachmentIds.push(id);
+    desk.socket.send(input);
+    const card = await pocket.sees();
+    const init = { type: "resume", owner: "desktop", ...ALL_CARDS };
+    const other = await connect(work.runtime.port!, "mac", init, "other-computer");
+    onCleanup(() => other.close());
+
+    expect(await pocket.sees(card.cardId)).toMatchObject({ card: { state: "pending" } });
+    const now = await pocket.sees();
+    pocket.elsewhere(pocket.approval(now));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+    const [sent, health] = work.requests.slice(-2).map(({ text }) => text);
+    expect(sent).not.toContain(REQUEST_OVER.reason);
+    expect(health).toContain(REQUEST_OVER.reason);
   });
 
   test("a call that runs on one device goes on while the card is answered on another", async () => {

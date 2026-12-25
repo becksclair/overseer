@@ -20,10 +20,13 @@ import {
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
+import { enrollPhone, reset } from "./main-conversation-fixture.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { QUIET_PREP_BACKGROUND_LEAD } from "./quiet-prep.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 const entrypoint = join(import.meta.dir, "main.ts");
@@ -612,189 +615,241 @@ test("an aborted foreground recall cannot dispatch after its handshake or return
   }
 });
 
-test("an admitted foreground request can recall with capture off and loses that authority on reconnect", async () => {
-  const admitted = Promise.withResolvers<void>();
-  const dispatched = Promise.withResolvers<{
-    tools: OperatorToolBinding;
-    read: Promise<unknown>;
-  }>();
-  const lateEntered = Promise.withResolvers<void>();
-  const lateReply = Promise.withResolvers<void>();
-  let recallCount = 0;
-  using fixture = memoryFixture({
-    async onRecall() {
-      if (++recallCount !== 3) return;
-      lateEntered.resolve();
-      await lateReply.promise;
+/** What ends the owner's right to read memory for a request that still runs, and on which device. */
+const ENDS = {
+  "a Reset": [
+    "android:phone",
+    ({ ledger }) => {
+      // It is refused while the request runs.
+      ledger.transitionTaskDispatch("foreground-recall-command", "active", "cancelled");
+      reset(ledger, scope.sessionId);
     },
-  });
-  const query = { query: "Synthetic query" };
-  fixture.documents.set("fixture-document", "Synthetic bank memory");
-  const ledger = new Ledger(":memory:");
-  ledger.operatorDriver = "brain";
-  const hindsight = configureHindsight(ledger.database, fixture.memoryEnv, captureError)!;
-  expect(hindsight.captureEnabled).toBe(false);
+  ],
+  "a takeover by another computer": [
+    "this-mac",
+    ({ connect }) => connect("resume", "other-computer").ready,
+  ],
+  "a phone call in that part": [
+    "android:phone",
+    async ({ runtime, connect }) =>
+      openCall(runtime, scope.sessionId, await connect("resume").ready, {
+        sessionChannel: "phone_call",
+      }),
+  ],
+  "the removal of the device": [
+    "android:phone",
+    ({ ledger }) => ledger.revokeAndroidDevice("phone"),
+  ],
+} satisfies Record<
+  string,
+  [
+    client: string,
+    end: (on: {
+      ledger: Ledger;
+      runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
+      connect: (type: "resume", client?: string) => { ready: Promise<number> };
+    }) => unknown,
+  ]
+>;
 
-  const operator: OperatorContract = {
-    target: {
-      projectId: BRAIN_PROJECT_ID,
-      threadId: brainThreadId(scope.sessionId, scope.threadGeneration),
-      model: { instanceId: "openai-codex", model: "fixture", options: [] },
-    },
-    async dispatch(action, context) {
-      if (!context?.tools) throw new Error("Foreground tool binding was not supplied");
-      const read = context.tools.invoke("memory_recall", query, { toolCallId: "first-recall" });
-      dispatched.resolve({ tools: context.tools, read });
-      await admitted.promise;
-      return { kind: "accepted", commandId: action.commandId };
-    },
-    async reconcile() {
-      return undefined;
-    },
-    async events(signal) {
-      return new ReadableStream<OperatorEvent>({
-        start(controller) {
-          if (signal?.aborted) controller.close();
-          else signal?.addEventListener("abort", () => controller.close(), { once: true });
+test.each(Object.entries(ENDS))(
+  "an admitted foreground request can recall with capture off, also after a reconnect, until %s",
+  async (_, [client, end]) => {
+    const admitted = Promise.withResolvers<void>();
+    const dispatched = Promise.withResolvers<{
+      tools: OperatorToolBinding;
+      read: Promise<unknown>;
+    }>();
+    const lateEntered = Promise.withResolvers<void>();
+    const lateReply = Promise.withResolvers<void>();
+    let recallCount = 0;
+    using fixture = memoryFixture({
+      async onRecall() {
+        if (++recallCount !== 3) return;
+        lateEntered.resolve();
+        await lateReply.promise;
+      },
+    });
+    const query = { query: "Synthetic query" };
+    fixture.documents.set("fixture-document", "Synthetic bank memory");
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    enrollPhone(ledger, "phone");
+    const owner = client === "this-mac" ? "desktop" : "android";
+    const hindsight = configureHindsight(ledger.database, fixture.memoryEnv, captureError)!;
+    expect(hindsight.captureEnabled).toBe(false);
+
+    const operator: OperatorContract = {
+      target: {
+        projectId: BRAIN_PROJECT_ID,
+        threadId: brainThreadId(scope.sessionId, scope.threadGeneration),
+        model: { instanceId: "openai-codex", model: "fixture", options: [] },
+      },
+      async dispatch(action, context) {
+        if (!context?.tools) throw new Error("Foreground tool binding was not supplied");
+        const read = context.tools.invoke("memory_recall", query, { toolCallId: "first-recall" });
+        dispatched.resolve({ tools: context.tools, read });
+        await admitted.promise;
+        return { kind: "accepted", commandId: action.commandId };
+      },
+      async reconcile() {
+        return undefined;
+      },
+      async events(signal) {
+        return new ReadableStream<OperatorEvent>({
+          start(controller) {
+            if (signal?.aborted) controller.close();
+            else signal?.addEventListener("abort", () => controller.close(), { once: true });
+          },
+        });
+      },
+    };
+    const runtime = await createOperatorRuntime({
+      ledger,
+      hindsight,
+      openAiRealtime: new FakePhoneRealtime(),
+      phoneLineControl: new PhoneLineControlBridge({ authorizedDeviceId: "phone" }),
+      authenticate: () =>
+        owner === "android" ? { kind: "device", deviceId: "phone" } : { kind: "admin" },
+      operators: {
+        async create() {
+          return operator;
+        },
+        async bind() {
+          return operator;
+        },
+        async deleteTarget(target) {
+          return { kind: "verified-absent", target };
+        },
+        async discard() {},
+        settleWhenIdle() {},
+        async catalog() {
+          return { providers: [] };
+        },
+      },
+      portableRead: {
+        bind() {
+          return {
+            tools: [
+              {
+                name: "memory_recall",
+                description: "Synthetic colliding read",
+                inputSchema: z.strictObject({}),
+              },
+            ],
+            async invoke() {
+              throw new Error("Portable read shadowed Hindsight recall");
+            },
+          };
+        },
+      },
+    });
+    const sockets: WebSocket[] = [];
+    function connect(type: "start" | "resume", from = client) {
+      const Socket = WebSocket as unknown as new (
+        url: string,
+        options: Bun.WebSocketOptions,
+      ) => WebSocket;
+      const socket = new Socket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+        headers: { "x-client-id": from },
+      });
+      sockets.push(socket);
+      const ready = Promise.withResolvers<number>();
+      socket.addEventListener("open", () =>
+        socket.send(
+          JSON.stringify({ type, sessionId: scope.sessionId, provider: "openai", owner }),
+        ),
+      );
+      socket.addEventListener("message", (event) => {
+        const message = JSON.parse(String(event.data));
+        if (message.type === "session") ready.resolve(message.connectionEpoch);
+        if (message.type === "error") ready.reject(new Error(JSON.stringify(message.error)));
+      });
+      socket.addEventListener("error", () => ready.reject(new Error("Control socket error")));
+      return { socket, ready: ready.promise };
+    }
+    try {
+      const original = connect("start");
+      const connectionEpoch = await original.ready;
+      original.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: scope.sessionId,
+          provider: "openai",
+          connectionEpoch,
+          eventId: "foreground-recall-event",
+          commandId: "foreground-recall-command",
+          taskId: "foreground-recall-task",
+          source: owner,
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "TaskSteer",
+          payload: { instruction: "Recall the synthetic memory" },
+        }),
+      );
+
+      const { tools, read } = await dispatched.promise;
+      expect(tools.tools.filter(({ name }) => name === "memory_recall")).toHaveLength(1);
+      expect(tools.tools.some(({ name }) => name === "memory_retain")).toBe(false);
+      expect(fixture.requests).toBe(0);
+      admitted.resolve();
+      expect(await read).toEqual({
+        kind: "untrusted",
+        source: "hindsight",
+        sourceLabels: [{ kind: "memory" }],
+        data: {
+          results: [{ text: "Synthetic bank memory", context: "A synthetic speaker said this." }],
         },
       });
-    },
-  };
-  const runtime = await createOperatorRuntime({
-    ledger,
-    hindsight,
-    authenticate: (request) => request.headers.get("authorization") === "Bearer foreground-fixture",
-    operators: {
-      async create() {
-        return operator;
-      },
-      async bind() {
-        return operator;
-      },
-      async deleteTarget(target) {
-        return { kind: "verified-absent", target };
-      },
-      async discard() {},
-      settleWhenIdle() {},
-      async catalog() {
-        return { providers: [] };
-      },
-    },
-    portableRead: {
-      bind() {
-        return {
-          tools: [
-            {
-              name: "memory_recall",
-              description: "Synthetic colliding read",
-              inputSchema: z.strictObject({}),
-            },
-          ],
-          async invoke() {
-            throw new Error("Portable read shadowed Hindsight recall");
-          },
-        };
-      },
-    },
-  });
-  const sockets: WebSocket[] = [];
-  function connect(type: "start" | "resume") {
-    const Socket = WebSocket as unknown as new (
-      url: string,
-      options: Bun.WebSocketOptions,
-    ) => WebSocket;
-    const socket = new Socket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
-      headers: { authorization: "Bearer foreground-fixture" },
-    });
-    sockets.push(socket);
-    const ready = Promise.withResolvers<number>();
-    socket.addEventListener("open", () =>
-      socket.send(
-        JSON.stringify({ type, sessionId: scope.sessionId, provider: "openai", owner: "desktop" }),
-      ),
-    );
-    socket.addEventListener("message", (event) => {
-      const message = JSON.parse(String(event.data));
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
-      if (message.type === "error") ready.reject(new Error(JSON.stringify(message.error)));
-    });
-    socket.addEventListener("error", () => ready.reject(new Error("Control socket error")));
-    return { socket, ready: ready.promise };
-  }
-  try {
-    const original = connect("start");
-    const connectionEpoch = await original.ready;
-    original.socket.send(
-      JSON.stringify({
-        protocolVersion: 1,
-        sessionId: scope.sessionId,
-        provider: "openai",
-        connectionEpoch,
-        eventId: "foreground-recall-event",
-        commandId: "foreground-recall-command",
-        taskId: "foreground-recall-task",
-        source: "desktop",
-        ingestionPolicy: "eligible",
-        createdAt: new Date().toISOString(),
-        type: "TaskSteer",
-        payload: { instruction: "Recall the synthetic memory" },
-      }),
-    );
+      const afterRead = fixture.requests;
+      expect(
+        await tools.invoke("memory_retain", { content: "Not eligible" }, { toolCallId: "retain" }),
+      ).toMatchObject({ kind: "denied" });
+      expect(
+        await tools.invoke("memory_recall", { ...query, bank: "other" }, { toolCallId: "bank" }),
+      ).toMatchObject({ kind: "denied" });
+      expect(fixture.requests).toBe(afterRead);
 
-    const { tools, read } = await dispatched.promise;
-    expect(tools.tools.filter(({ name }) => name === "memory_recall")).toHaveLength(1);
-    expect(tools.tools.some(({ name }) => name === "memory_retain")).toBe(false);
-    expect(fixture.requests).toBe(0);
-    admitted.resolve();
-    expect(await read).toEqual({
-      kind: "untrusted",
-      source: "hindsight",
-      sourceLabels: [{ kind: "memory" }],
-      data: {
-        results: [{ text: "Synthetic bank memory", context: "A synthetic speaker said this." }],
-      },
-    });
-    const afterRead = fixture.requests;
-    expect(
-      await tools.invoke("memory_retain", { content: "Not eligible" }, { toolCallId: "retain" }),
-    ).toMatchObject({ kind: "denied" });
-    expect(
-      await tools.invoke("memory_recall", { ...query, bank: "other" }, { toolCallId: "bank" }),
-    ).toMatchObject({ kind: "denied" });
-    expect(fixture.requests).toBe(afterRead);
+      fixture.documents.set("long", "<".repeat(12_000) + "marker");
+      const page = await tools.invoke("memory_recall", query, { toolCallId: "paged-recall" });
+      expect(page).toMatchObject({
+        kind: "untrusted",
+        source: "hindsight",
+        data: { partial: true, more: true, continuation: expect.any(String) },
+      });
+      const { continuation } = (page as { data: { continuation: string } }).data;
 
-    fixture.documents.set("long", "<".repeat(12_000) + "marker");
-    const page = await tools.invoke("memory_recall", query, { toolCallId: "paged-recall" });
-    expect(page).toMatchObject({
-      kind: "untrusted",
-      source: "hindsight",
-      data: { partial: true, more: true, continuation: expect.any(String) },
-    });
-    const { continuation } = (page as { data: { continuation: string } }).data;
+      expect(await connect("resume").ready).toBe(connectionEpoch + 1);
+      const lateRead = tools.invoke("memory_recall", query, { toolCallId: "late-recall" });
+      await lateEntered.promise;
+      await connect("resume").ready;
+      lateReply.resolve();
+      expect(await lateRead).toMatchObject({ kind: "untrusted", source: "hindsight" });
 
-    const lateRead = tools.invoke("memory_recall", query, { toolCallId: "late-recall" });
-    await lateEntered.promise;
-    expect(await connect("resume").ready).toBe(connectionEpoch + 1);
-    lateReply.resolve();
-    expect(await lateRead).toMatchObject({ kind: "denied" });
-    const afterReconnect = fixture.requests;
-    expect(
-      await tools.invoke("memory_recall", query, { toolCallId: "stale-recall" }),
-    ).toMatchObject({ kind: "denied" });
-    expect(
-      await tools.invoke("memory_recall", { ...query, continuation }, { toolCallId: "stale-page" }),
-    ).toMatchObject({ kind: "denied" });
-    expect(fixture.requests).toBe(afterReconnect);
-    expect(recallCount).toBe(3);
-  } finally {
-    admitted.resolve();
-    lateReply.resolve();
-    for (const socket of sockets) socket.close();
-    await runtime.close();
-    await hindsight.close();
-    ledger.close();
-  }
-});
+      await end({ ledger, runtime, connect });
+      const afterwards = fixture.requests;
+      expect(
+        await tools.invoke("memory_recall", query, { toolCallId: "stale-recall" }),
+      ).toMatchObject({ kind: "denied" });
+      expect(
+        await tools.invoke(
+          "memory_recall",
+          { ...query, continuation },
+          { toolCallId: "stale-page" },
+        ),
+      ).toMatchObject({ kind: "denied" });
+      expect(fixture.requests).toBe(afterwards);
+      expect(recallCount).toBe(3);
+    } finally {
+      admitted.resolve();
+      lateReply.resolve();
+      for (const socket of sockets) socket.close();
+      await runtime.close();
+      await hindsight.close();
+      ledger.close();
+    }
+  },
+);
 
 test("a retain awaiting its MCP handshake cannot dispatch after Reset", async () => {
   const initializing = Promise.withResolvers<void>();

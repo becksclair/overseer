@@ -175,6 +175,8 @@ import { CodingApprovals } from "./coding-approvals.ts";
 import {
   brainSubagentToolNames,
   REQUEST_OVER,
+  SEND_INPUT_TOOL_NAME,
+  SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
@@ -1940,7 +1942,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return {
       sessionId,
       connectionEpoch: session.epoch,
-      ownerId: session.deviceId ? `android:${session.deviceId}` : "desktop",
+      ownerId: session.deviceId
+        ? `android:${session.deviceId}`
+        : (holders.get(sessionId) ?? "desktop"),
       ...desktopHolder(session),
       threadGeneration: generation.threadGeneration,
       contextEpoch: generation.contextEpoch,
@@ -1980,14 +1984,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
       socket,
     );
   }
-  /** Whether a dispatch's scope still has its owner: the same client, generation and epochs. */
-  function sameDispatchOwner(expected: DaemonToolScope): boolean {
+  /** The scope of a dispatch as it is now, if its request is still the owner's. */
+  function currentDispatchScope(expected: DaemonToolScope): DaemonToolScope | undefined {
     const current = daemonToolScopeForDispatch(expected.sessionId, expected);
-    return (
-      current !== undefined &&
-      daemonToolScopeKey(current) === daemonToolScopeKey(heldScope(expected))
-    );
+    return current && daemonToolScopeKey(current) === daemonToolScopeKey(heldScope(expected))
+      ? current
+      : undefined;
   }
+  /**
+   * Whether the request is still the owner's, in the same generation. Its cards and the way to its
+   * end need no more than that, so they go on after another desktop app took the conversation over.
+   */
+  const sameDispatchOwner = (expected: DaemonToolScope) =>
+    currentDispatchScope(expected) !== undefined;
+  /**
+   * Whether the app that asked was also the last to have the conversation. What a request may read
+   * and do by itself needs this: a reconnect of that app keeps it, and a takeover ends it.
+   */
+  const heldByAsker = (expected: DaemonToolScope) =>
+    currentDispatchScope(expected)?.ownerId === expected.ownerId;
   /** Whether the session's owner is the admin desktop app, on a brain generation. */
   function hasDesktopBrainOwner(sessionId: string, localOnly = false): boolean {
     const target = targetFor(ledger.actionSession(sessionId), false);
@@ -7025,7 +7040,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     },
     /** The admin desktop owner on a brain generation still owns this dispatch. */
     ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
-      return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
+      return heldByAsker(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
     bindOperatorTools(
       bound: DaemonToolScope,
@@ -7060,12 +7075,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const sameOwner = () => sameDispatchOwner(expected);
       // The owner may hang up between handing the job over and this.
       if (!(isCurrentRun() && sameOwner()) && !bindOptions?.afterCall?.jobRuns()) return;
-      const isCurrent = () => {
+      const requestLives = () => {
         if (!isCurrentRun()) return false;
         if (ephemeralReplay) return sameOwner();
         const current = daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
+      const isCurrent = () => requestLives() && heldByAsker(expected);
       const effectivePhoneTrust: ExternalPhoneBindOptions | undefined =
         phoneTrust ??
         (options.isPhoneCallSession?.(sessionId) === true
@@ -7244,6 +7260,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
       const jobContinues = () => isOwnerCurrent() || jobRuns();
       const stillBound = () => isCurrent() || jobRuns();
+      /** Also after another desktop app took over: what waits on a card, and what comes of it. */
+      const reachesItsEnd = () => requestLives() || jobRuns();
+      const cardsLive = () => (requestLives() && ownerTrusted()) || jobRuns();
       let turnTainted = false;
       const ownerToolsAllowed =
         !lookup &&
@@ -7386,7 +7405,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // it, and after they hung up.
       const cardsContinue = () =>
         desktopBrainCurrent() ||
-        (jobContinues() &&
+        (cardsLive() &&
           ownerReturns(expected) &&
           ledger.operatorGeneration(sessionId)?.driver === "brain");
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
@@ -7407,6 +7426,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
+      const coding =
+        desktopBrain && !ephemeralReplay
+          ? options.codingWorkers?.bind(
+              expected,
+              cardsContinue,
+              codingApprovals.bind(
+                expected,
+                cardsContinue,
+                () =>
+                  cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
+                  !pluginApprovals.currentCard(expected) &&
+                  daemonTools.currentCard(expected, expected)?.state !== "pending",
+                refreshCards,
+              ),
+            )
+          : undefined;
       const desktopBrainTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
@@ -7443,23 +7478,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   }),
                 ]
               : []),
-            ...(!ephemeralReplay
-              ? [
-                  options.codingWorkers?.bind(
-                    expected,
-                    cardsContinue,
-                    codingApprovals.bind(
-                      expected,
-                      cardsContinue,
-                      () =>
-                        cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
-                        !pluginApprovals.currentCard(expected) &&
-                        daemonTools.currentCard(expected, expected)?.state !== "pending",
-                      refreshCards,
-                    ),
-                  ),
-                ]
-              : []),
+            coding,
           ]
         : [];
       const offered = options.portableRead?.bind({
@@ -7571,7 +7590,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const approve = !ephemeralReplay
         ? pluginApprovals.bind(
             expected,
-            jobContinues,
+            cardsLive,
             (message) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
@@ -7612,7 +7631,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               sessionId,
               threadGeneration: expected.threadGeneration,
               taskId: expected.taskId,
-              isCurrent: stillBound,
+              isCurrent: reachesItsEnd,
               ephemeralReplay,
               isPhoneCallSession: phoneCallSession,
               ...(phoneCallSession && { sessionChannel: "phone_call" as const }),
@@ -7643,7 +7662,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const pointerEligible = () =>
         !options.isPhoneCallSession?.(sessionId) && options.canPeekContext?.(sessionId) === true;
       const pointerAccess = () => jobContinues() && pointerEligible();
-      const canRecall = () => isCurrentRun() && sameOwner() && pointerEligible();
+      const canRecall = () => isCurrentRun() && heldByAsker(expected) && pointerEligible();
       const pointers =
         !lookup &&
         !ephemeralReplay &&
@@ -7853,7 +7872,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return { kind: "untrusted", source: "weather", data: weather.read() };
           }
           if (draftTool && name === draftTool.name) {
-            const scope = jobContinues() && ownerShowsDrafts() && daemonToolScope(sessionId);
+            const scope = cardsLive() && ownerShowsDrafts() && daemonToolScope(sessionId);
             if (!scope) return denied;
             const parsed = draftMessageSchema.safeParse(args);
             if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };
@@ -7865,7 +7884,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             try {
               return await drafts.awaitDecision(draft.draftId, {
                 signal: call.signal,
-                isCurrent: jobContinues,
+                isCurrent: cardsLive,
               });
             } finally {
               refreshCards();
@@ -7891,7 +7910,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             try {
               return await reminderCreates.awaitDecision(proposal.approvalId, {
                 signal: call.signal,
-                isCurrent: () => jobContinues() && ownerShowsReminderCreates(),
+                isCurrent: () => cardsLive() && ownerShowsReminderCreates(),
               });
             } finally {
               refreshCards();
@@ -7917,16 +7936,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
             group?.tools.some((tool) => tool.name === name),
           );
           if (desktopTool) {
-            if (!desktopBrainCurrent()) return denied;
+            // What the owner approved on another device was started, whether or not a desktop is here.
+            const mayRun = desktopTool === coding ? cardsContinue : desktopBrainCurrent;
+            if (!mayRun()) return denied;
             const result = await desktopTool.invoke(name, args, call);
-            if (call.signal?.aborted || !desktopBrainCurrent()) return denied;
+            if (call.signal?.aborted || !mayRun()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;
           }
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
-            if (!stillBound()) return denied;
+            // A helper that runs can be waited for, and what it did is told.
+            const startsWork = name === SPAWN_AGENT_TOOL_NAME || name === SEND_INPUT_TOOL_NAME;
+            if (!(startsWork ? stillBound() : reachesItsEnd())) return denied;
             const result = await subagentBinding.invoke(name, args, call);
-            if (call.signal?.aborted || !stillBound()) return denied;
+            if (call.signal?.aborted || !reachesItsEnd()) return denied;
             if (!isDeniedToolResult(result)) turnTainted = true;
             return result;
           }
@@ -8023,6 +8046,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (codingApprovals.currentCard(expected) || pluginApprovals.currentCard(expected))
           )
             return denied;
+          if (!isCurrent()) return denied;
           const result = binding.invoke(name, args);
           if (isUntrustedToolResult(result)) turnTainted = true;
           if (result.kind !== "approval-required") return result;
@@ -8031,7 +8055,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           try {
             return await daemonTools.awaitDecision(result.approval.approvalId, {
               signal: call.signal,
-              isCurrent: jobContinues,
+              isCurrent: cardsLive,
             });
           } finally {
             refreshCards();
