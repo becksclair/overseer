@@ -7,6 +7,7 @@ import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-s
 import {
   buildPointerRelationshipContext,
   computePointerSalience,
+  CONTEXT_POINTER_KINDS,
   containsWordBoundaryToken,
   contextPointerKindSchema,
   foldPointerSearchText,
@@ -24,6 +25,7 @@ import {
   type PointerSalienceConfig,
   type PointerSalienceTier,
 } from "./context-pointers.ts";
+import { readSharedMessages } from "./conversation-history.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
 
@@ -61,7 +63,7 @@ export const peekContextArgsSchema = z.strictObject({
 
 export const searchPointersArgsSchema = z.strictObject({
   query: z.string().trim().min(1).max(240),
-  kinds: z.array(contextPointerKindSchema).min(1).max(6).optional(),
+  kinds: z.array(contextPointerKindSchema).min(1).max(CONTEXT_POINTER_KINDS.length).optional(),
   includeFaded: z.boolean().optional(),
   limit: z.number().int().min(1).max(20).optional(),
 });
@@ -155,14 +157,25 @@ export type PeekRoutineRunSlice = {
   turns?: readonly { role: "user" | "assistant"; text: string }[];
 };
 
+export type PeekReadOptions = {
+  focus?: string;
+  maxChars: number;
+  /** Another leg reads. It gets nothing of a task that is kept out of memory in part. */
+  shared?: boolean;
+};
+
 export type ContextPointerPeekResolvers = {
+  readArchivedSession?: (
+    pointer: ContextPointer,
+    options: PeekReadOptions,
+  ) => Promise<PeekEpisodeSlice | undefined> | PeekEpisodeSlice | undefined;
   readEpisode?: (
     pointer: ContextPointer,
-    options: { focus?: string; maxChars: number },
+    options: PeekReadOptions,
   ) => Promise<PeekEpisodeSlice | undefined> | PeekEpisodeSlice | undefined;
   readSubagent?: (
     pointer: ContextPointer,
-    options: { focus?: string; maxChars: number },
+    options: PeekReadOptions,
   ) => Promise<PeekSubagentSlice | undefined> | PeekSubagentSlice | undefined;
   inspectSubagent?: (
     pointer: ContextPointer,
@@ -171,11 +184,11 @@ export type ContextPointerPeekResolvers = {
     Partial<Pick<T3ReadOnlyInspector, "listPendingQuestions">>;
   readPhoneCall?: (
     pointer: ContextPointer,
-    options: { focus?: string; maxChars: number },
+    options: PeekReadOptions,
   ) => Promise<PeekPhoneCallSlice | undefined> | PeekPhoneCallSlice | undefined;
   readRoutineRun?: (
     pointer: ContextPointer,
-    options: { focus?: string; maxChars: number },
+    options: PeekReadOptions,
   ) => Promise<PeekRoutineRunSlice | undefined> | PeekRoutineRunSlice | undefined;
 };
 
@@ -415,8 +428,10 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       recentTurns: input.recentTurns,
       activePointerIds: input.activePointerIds,
       activeRefIds: input.activeRefIds,
+      quick: true,
     },
   );
+  const salienceConfig = { ...input.salienceConfig, viewerSessionId: input.parentSessionId };
   const directTokenSet = new Set(tokenizePointerSearchText(utterance));
   const relContext = buildPointerRelationshipContext({
     recentTurns: input.recentTurns,
@@ -458,7 +473,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
           };
         })();
       if (meta) {
-        if (meta.voiceSessionId !== input.parentSessionId) continue;
+        if (meta.voiceSessionId !== pointer.parentSessionId) continue;
         const isPhoneOnly =
           meta.isPhoneCallOnly === true ||
           Boolean(meta.plugins?.some((pluginName) => phoneCallOnlySet.has(pluginName)));
@@ -475,7 +490,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
       }
     }
     if (!allowUntrusted && isUntrustedPointerTrust(trust)) continue;
-    const salience = computePointerSalience(pointer, nowMs, input.salienceConfig);
+    const salience = computePointerSalience(pointer, nowMs, salienceConfig);
     const match = scoreUtteranceAgainstPointer(utterance, pointer, salience.tier);
     const matchedFields = new Set(match.matchedFields);
     let baseScore = match.score;
@@ -1072,7 +1087,7 @@ export function createSqliteContextPointerResolvers(options: {
   const readSessionTurnsAndTasks = (
     sessionId: string,
     window?: { startedAt?: string | null; endedAt?: string | null },
-    readOptions?: { focus?: string; providerSessionId?: string | null },
+    readOptions?: { focus?: string; providerSessionId?: string | null; shared?: boolean },
   ): {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
@@ -1173,10 +1188,13 @@ export function createSqliteContextPointerResolvers(options: {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
             type?: string;
+            taskId?: string;
             ingestionPolicy?: string;
             payload?: Record<string, unknown>;
           };
           if (envelope.ingestionPolicy === "exclude") continue;
+          if (readOptions?.shared && envelope.taskId && excludedTaskIds.has(envelope.taskId))
+            continue;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") continue;
           if (typeof payload.text === "string" && payload.text.trim()) {
@@ -1380,8 +1398,16 @@ export function createSqliteContextPointerResolvers(options: {
       return readSessionTurnsAndTasks(pointer.parentSessionId, window, {
         focus: peekOptions?.focus,
         providerSessionId: pointer.providerSessionId,
+        shared: peekOptions?.shared,
       });
     },
+    readArchivedSession: (pointer, { focus }) => ({
+      turns: selectFocusedTurns(
+        readSharedMessages(options.database, pointer.parentSessionId),
+        focus,
+        40,
+      ),
+    }),
     inspectSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
       const record = options.subagents.get(pointer.refId);
@@ -1460,7 +1486,7 @@ export function createSqliteContextPointerResolvers(options: {
  * Speed 2 — Deep Brain Tools (`peek_context` & `search_pointers`) exposed as an `OperatorToolBinding`.
  *
  * Enforces:
- * - Cross-session isolation (`pointer.parentSessionId === currentSessionId`).
+ * - Session isolation: a pointer is the session's own, or shared by another leg of its conversation.
  * - Strict `external_phone` isolation (phone calls can never peek or search owner pointers).
  * - Cross-`threadGeneration` read-only subagent peek within the same owner session.
  * - Re-warming `last_touched_at` on every `peek_context` hit.
@@ -1486,8 +1512,8 @@ export function createContextPointerToolBinding(
       {
         name: PEEK_CONTEXT_TOOL_NAME,
         description:
-          "Read bounded details from a context pointer (`ptr_...`) in the current session, " +
-          "including past call episodes, live forks, prior-generation subagents, T3 threads, " +
+          "Read bounded details from a context pointer (`ptr_...`) of this session or of an earlier " +
+          "one with the owner, including past call episodes, archived sessions, live forks, prior-generation subagents, T3 threads, " +
           "fenced phone calls, or routine runs. Re-warms the pointer on hit.",
         inputSchema: peekContextArgsSchema,
         validateRawArguments: true,
@@ -1495,8 +1521,9 @@ export function createContextPointerToolBinding(
       {
         name: SEARCH_POINTERS_TOOL_NAME,
         description:
-          "Search all context pointers in SQLite for the current session (including older faded " +
-          "pointers omitted from the prompt index) by keywords, topic, or pointer ID.",
+          "Search all context pointers of this session and of earlier ones with the owner (including " +
+          "older faded pointers omitted from the prompt index) by keywords, topic, or pointer ID. " +
+          "A match on `transcript` has the words somewhere in that session: peek with them as focus.",
         inputSchema: searchPointersArgsSchema,
         validateRawArguments: true,
       },
@@ -1524,13 +1551,17 @@ export function createContextPointerToolBinding(
         const { pointerId, focus } = parsed.data;
         const maxChars = parsed.data.maxChars ?? DEFAULT_PEEK_MAX_CHARS;
 
-        const pointer = options.store.getPointer(pointerId);
-        if (!pointer || pointer.parentSessionId !== options.currentSessionId) {
-          return {
-            kind: "denied",
-            reason: "Context pointer not found or inaccessible in this session.",
-          } satisfies ContextPointerDeniedResult;
-        }
+        const inaccessible: ContextPointerDeniedResult = {
+          kind: "denied",
+          reason: "Context pointer not found or inaccessible in this session.",
+        };
+        const pointer = options.store.getVisiblePointer(options.currentSessionId, pointerId);
+        if (!pointer) return inaccessible;
+        const read = {
+          focus,
+          maxChars,
+          shared: pointer.parentSessionId !== options.currentSessionId,
+        };
 
         let effectiveTrust = effectiveTrustOf(pointer);
         const resolvers = options.resolvers;
@@ -1539,18 +1570,13 @@ export function createContextPointerToolBinding(
         switch (pointer.kind) {
           case "episode":
           case "live_fork": {
-            const slice = await resolvers?.readEpisode?.(pointer, { focus, maxChars });
+            const slice = await resolvers?.readEpisode?.(pointer, read);
             formatted = formatEpisodeExcerpt(pointer, slice, focus, maxChars);
             break;
           }
           case "subagent": {
-            const slice = await resolvers?.readSubagent?.(pointer, { focus, maxChars });
-            if (slice && slice.voiceSessionId !== options.currentSessionId) {
-              return {
-                kind: "denied",
-                reason: "Context pointer not found or inaccessible in this session.",
-              } satisfies ContextPointerDeniedResult;
-            }
+            const slice = await resolvers?.readSubagent?.(pointer, read);
+            if (slice && slice.voiceSessionId !== pointer.parentSessionId) return inaccessible;
             if (slice) {
               let sliceIsPhoneCallOnly = slice.isPhoneCallOnly === true;
               if (!sliceIsPhoneCallOnly && slice.plugins && slice.plugins.length > 0) {
@@ -1618,18 +1644,26 @@ export function createContextPointerToolBinding(
             );
             break;
           }
+          case "archived_session": {
+            const slice = await resolvers?.readArchivedSession?.(pointer, read);
+            formatted = formatEpisodeExcerpt(pointer, slice, focus, maxChars);
+            break;
+          }
           case "phone_call": {
-            const slice = await resolvers?.readPhoneCall?.(pointer, { focus, maxChars });
+            const slice = await resolvers?.readPhoneCall?.(pointer, read);
             formatted = formatPhoneCallExcerpt(pointer, slice, focus, maxChars);
             break;
           }
           case "routine_run": {
-            const slice = await resolvers?.readRoutineRun?.(pointer, { focus, maxChars });
+            const slice = await resolvers?.readRoutineRun?.(pointer, read);
             formatted = formatRoutineRunExcerpt(pointer, slice, focus, maxChars);
             break;
           }
         }
 
+        // A Reset, a deletion or a revoked phone may have come while the details were read.
+        if (!options.store.getVisiblePointer(options.currentSessionId, pointerId))
+          return inaccessible;
         const touched = options.store.touchPointer(pointer.pointerId, nowMs) ?? pointer;
 
         if (isUntrustedPointerTrust(effectiveTrust)) {
@@ -1727,7 +1761,7 @@ export function createContextPointerToolBinding(
               (await options.resolvers?.inspectSubagent?.(match.pointer)) ??
               (await options.resolvers?.readSubagent?.(match.pointer, { maxChars: 0 }));
             if (meta) {
-              if (meta.voiceSessionId !== options.currentSessionId) continue;
+              if (meta.voiceSessionId !== match.pointer.parentSessionId) continue;
               let metaIsPhoneCallOnly = meta.isPhoneCallOnly === true;
               if (!metaIsPhoneCallOnly && meta.plugins && meta.plugins.length > 0) {
                 if (
