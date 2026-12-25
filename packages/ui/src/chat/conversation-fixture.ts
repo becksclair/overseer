@@ -46,6 +46,11 @@ export function createFakeConversation({
   const isOpen = ({ events }: Item) =>
     events.some(({ type }) => type === "TaskAccepted") &&
     !events.some(({ type }) => /^Task(?:Completed|Failed|Cancelled)$/u.test(type));
+  /** The call in which this was said, which keeps its turns together. */
+  const callOf = ({ eventId }: EventEnvelope) =>
+    Array.from(items.values())
+      .map(({ call }) => call?.call)
+      .find((call) => call?.legs.some((part) => eventId.startsWith(`voice:${part}:`)))?.callId;
   const position = (value: string) => {
     const [made, at] = value.split(":").map(Number);
     return made === generation ? at! : undefined;
@@ -67,11 +72,11 @@ export function createFakeConversation({
       sessionId: string,
       type: EventEnvelope["type"],
       payload: unknown,
-      extra: { taskId?: string; eventId?: string } = {},
+      { createdAt, ...extra }: Partial<EventEnvelope> = {},
     ): EventEnvelope {
       const sequence = daemon.lastSequence(sessionId) + 1;
       sequences.set(sessionId, sequence);
-      daemon.clock += 60_000;
+      daemon.clock = createdAt ? Date.parse(createdAt) : daemon.clock + 60_000;
       const event = eventEnvelopeSchema.parse({
         protocolVersion: 1,
         provider: "openai",
@@ -86,7 +91,7 @@ export function createFakeConversation({
         type,
         payload,
       });
-      const key = event.taskId ?? event.eventId;
+      const key = event.taskId ?? callOf(event) ?? event.eventId;
       const item = items.get(key) ?? { events: [], moved: 0, at: 0 };
       item.events.push(event);
       item.moved = ++step;

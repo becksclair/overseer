@@ -44,14 +44,14 @@ function conversation() {
   return { typed, spoken, call };
 }
 
-/** Runs in the page: fills the stand-in daemon before the session opens. */
-async function fill(page) {
+/** What the stand-in daemon has before the conversation opens. */
+function sampleHistory() {
   const { typed, spoken, call } = conversation();
   const turns = (leg, count, from, step) =>
     Array.from({ length: count }, (_, index) =>
       spoken(leg, index, from + index * step, LINES[index % LINES.length]),
     );
-  const history = [
+  return [
     call("long", ["leg-1", "leg-2"], 20, 68, { state: "ready", text: BRIEF }),
     call("failed", ["leg-3"], 120, 124, { state: "missing" }),
     ...Array.from({ length: 6 }, (_, index) => [
@@ -69,7 +69,6 @@ async function fill(page) {
       typed(`One more thing for the list: item ${index + 1}`, 130 + index),
     ),
   ];
-  await page.evaluate((items) => (window.qaCall.history = items), history);
 }
 
 export async function proveCallCards(page, { open, press, picture, theme }) {
@@ -78,8 +77,7 @@ export async function proveCallCards(page, { open, press, picture, theme }) {
     await page.waitForTimeout(500);
     await picture(name);
   };
-  await fill(page);
-  await open();
+  await open(sampleHistory());
   const chat = page.locator(".chat-timeline").first();
   const cards = chat.locator(".chat-call");
   const view = page.locator(".chat-call-view");
@@ -323,10 +321,16 @@ const inside = (heading) =>
   });
 
 /** Shows a call with someone else for as long as the phone inbox has it, and keeps nothing of it. */
-export async function proveCallsWithOthers(page, { press, picture, theme, endAccess }) {
+export async function proveCallsWithOthers(
+  page,
+  { press, picture, theme, endAccess, isOneConversation },
+) {
   const chat = page.locator(".chat-timeline").first();
   const view = page.locator(".chat-call-view");
   const { typed } = conversation();
+  // In the one conversation a call belongs here no matter which device asked for it.
+  const here = isOneConversation ? "another" : SESSION;
+  const elsewhere = () => (isOneConversation ? [] : [item("elsewhere", "another")]);
   const SAID = [
     ["caller", "Port Ellen Cycles, good morning."],
     ["assistant", "Hello, I'm calling for a customer. Do you have two bikes for Saturday?"],
@@ -379,7 +383,7 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
 
   await event(typed("Could you ask the bike shop about Saturday?", 530));
   await page.evaluate(() => (window.qaCall.sent.length = 0));
-  await setInbox(item("bikes", SESSION), item("elsewhere", "another"));
+  await setInbox(item("bikes", here), ...elsewhere());
   await card.getByText("Still open: Who collects them").waitFor();
   assert.equal(await chat.locator('[data-call-id="elsewhere"]').count(), 0);
   await chat.evaluate((element) => (element.scrollTop = element.scrollHeight));
@@ -411,7 +415,7 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   await view.locator("[data-found]").getByText("Ask for Finlay").waitFor();
 
   // Its item is deleted while the transcript is open.
-  await setInbox(item("elsewhere", "another"));
+  await setInbox(...elsewhere());
   await view.waitFor({ state: "detached" });
   await card.waitFor({ state: "detached" });
   assert.equal(await chat.evaluate((element) => element.inert), false);
@@ -420,7 +424,7 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   await chat.getByText("Could you ask the bike shop").waitFor();
 
   // A message with the outcome leaves the card only what it lacks.
-  await setInbox(item("bikes", SESSION));
+  await setInbox(item("bikes", here));
   await card.getByText("Two bikes for Saturday").waitFor();
   const [type, payload, extra] = typed(
     "Outbound call summary — Port Ellen Cycles (Confirmed)\n- Goal: Two bikes for Saturday\n- Price: **thirty pounds** each",
@@ -457,8 +461,8 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
 
   // A long name wraps on a narrow screen, on the card and above the transcript.
   const size = page.viewportSize();
-  const long = { ...item("long-name", SESSION), title: LONG_NAME };
-  await setInbox(item("bikes", SESSION), long);
+  const long = { ...item("long-name", here), title: LONG_NAME };
+  await setInbox(item("bikes", here), long);
   const longCard = chat.locator('[data-call-id="long-name"]');
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: size.height });
@@ -472,7 +476,7 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   await longCard.scrollIntoViewIfNeeded();
   await shot("other-call-long");
   await page.setViewportSize(size);
-  await setInbox(item("bikes", SESSION));
+  await setInbox(item("bikes", here));
   await longCard.waitFor({ state: "detached" });
 
   if (endAccess) {
