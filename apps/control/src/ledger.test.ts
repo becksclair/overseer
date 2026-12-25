@@ -1761,7 +1761,12 @@ describe("SQLite ledger", () => {
         "call-coordinator",
       ),
     ).toBeNull();
-    expect(ledger.eligibleDelegation("session-1", "rtc-coordinator")).toBeNull();
+    expect(
+      ledger.recoverEligibleDelegations({
+        sessionId: "session-1",
+        providerSessionId: "rtc-coordinator",
+      }),
+    ).toEqual([]);
     expect(JSON.stringify(first.candidate)).not.toContain("SECRET_CHILD_REPORT");
     ledger.close();
   });
@@ -2130,7 +2135,9 @@ describe("SQLite ledger", () => {
       type: "TaskCompleted",
       payload: { summary: "done" },
     });
-    expect(ledger.eligibleDelegation("session-1", "rtc-1")?.terminalEventSequence).toBe(2);
+    expect(
+      ledger.recoverEligibleDelegations({ sessionId: "session-1", providerSessionId: "rtc-1" }),
+    ).toMatchObject([{ terminalEventSequence: 2 }]);
     ledger.commitCommand(
       command(epoch, { commandId: "command-2", eventId: "request-2", taskId: "task-2" }),
       () => [{ ...accepted("accepted-second-delegation"), taskId: "task-2" }],

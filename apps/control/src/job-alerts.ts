@@ -7,6 +7,7 @@ import {
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import type { Ledger } from "./ledger.ts";
+import { wholeReply } from "./voice-note.ts";
 
 /** How long an open app gets to report that the owner has the result in front of them. */
 const SEEN_WAIT_MS = 3_000;
@@ -243,10 +244,12 @@ export class JobAlerts {
     if (workers.running) return;
     // The answer can only cover what the job had received by then.
     const later = workers.finished.filter(({ toldAt }) => !toldAt || toldAt > terminal.createdAt);
-    const answer =
+    const answer = wholeReply(
       stopped ||
-      (terminal.type === "TaskFailed" && terminal.payload.message) ||
-      (terminal.type === "TaskCompleted" && terminal.payload.summary);
+        (terminal.type === "TaskFailed" ? terminal.payload.message : undefined) ||
+        (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined),
+      "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined,
+    );
     const result = [answer, ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();

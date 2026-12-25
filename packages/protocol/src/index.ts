@@ -2084,6 +2084,8 @@ const eventPayloadSchemas = {
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
     text: z.string(),
+    /** What an operator left for the voice alone. It is no part of what the owner reads. */
+    forVoice: z.string().min(1).optional(),
     /**
      * From the operator: a TaskDisplay already showed this reply, so the chat does not repeat it.
      * From `system`: the daemon wrote it for the owner's screen, often with the words of someone
@@ -2160,13 +2162,20 @@ const eventPayloadSchemas = {
     uri: z.string().min(1),
     title: z.string().min(1).optional(),
   }),
-  TaskCompleted: z.object({ summary: z.string().optional() }),
+  TaskCompleted: z.object({
+    summary: z.string().optional(),
+    forVoice: z.string().min(1).optional(),
+  }),
   TaskFailed: z.object({
     code: z.string().min(1),
     message: z.string().min(1),
     retryable: z.boolean(),
+    forVoice: z.string().min(1).optional(),
   }),
-  TaskCancelled: z.object({ reason: z.string().optional() }),
+  TaskCancelled: z.object({
+    reason: z.string().optional(),
+    forVoice: z.string().min(1).optional(),
+  }),
   HistoryDeleted: z.discriminatedUnion("scope", [
     z.object({ scope: z.literal("session"), targetSessionId: z.string().min(1) }).strict(),
     z.object({ scope: z.literal("all"), targetSessionId: z.never().optional() }).strict(),

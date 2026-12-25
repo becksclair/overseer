@@ -8475,17 +8475,27 @@ export class OpenAiLiveGateway {
     /** Only for what is worded here. */
     const deliver = (kind: "commentary" | "thinking" | "conclude", content: string) =>
       send(kind, id, content, []);
+    const prompts = openAiPrompts(call.locale);
+    const outputPrompts = prompts.functionOutput;
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
-      // Only the last part should trigger speech and release the native delegation.
-      const parts = splitText(summary, APPEND_TOKENS);
+      // Only the last part should trigger speech and release the native delegation. The silent
+      // ones look like background, so the last part says that they are the same result.
+      const room =
+        byteLength(summary) > APPEND_TOKENS
+          ? APPEND_TOKENS - byteLength(outputPrompts.lastPart(summary.length, ""))
+          : APPEND_TOKENS;
+      const parts = splitText(summary, room);
       const final = parts.pop()!;
       const { sources = "unknown" } = input;
       for (const part of parts) send("thinking", undefined, part, sources);
-      send("commentary", id, final, sources);
+      send(
+        "commentary",
+        id,
+        parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
+        sources,
+      );
     };
-    const prompts = openAiPrompts(call.locale);
-    const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const told = (result: string) => {
       call.results.push(clip(result, 300, prompts.cutShort));
