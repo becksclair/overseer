@@ -8,6 +8,7 @@ import {
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
+import { withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
@@ -1109,8 +1110,14 @@ function renderOutboundBriefPrompt(
 ): string {
   const isSpanish = brief.targetLanguage === "es-ES";
   const fence = (value: string) =>
-    escapePromptData(
-      kind === "errand" ? sanitizeClientNameForExternalParty(value, brief.officialBusiness) : value,
+    withMarkedCodes(
+      escapePromptData(
+        kind === "errand"
+          ? sanitizeClientNameForExternalParty(value, brief.officialBusiness)
+          : value,
+      ),
+      brief.mandate?.codes ?? [],
+      brief.targetLanguage,
     );
 
   const objective = fence(brief.goal);
@@ -6097,7 +6104,7 @@ export class OutboundErrandOrchestrator {
         {
           name: placeOutboundPhoneErrandToolName,
           description:
-            "Interpret the owner’s actual instruction, limits, corrections and decisions. Set mandate.action to information for enquiries, status for checking an existing matter, transaction only for an authorized action. A spending cap never grants permission. Include the requested structured facts when applicable, partySize only for an actual group, preferenceScope for the applicable private preference category, useUsual for an explicitly requested usual, searchReceipts for relevant receipts, officialBusiness for formal identity. Link an open shared objective by planItemId and prerequisite item IDs in dependsOn. Use each call as evidence. Reassess the shared objective, alternatives and dependencies after every update before completing it or taking a dependent action. Keep unrelated plan content private. " +
+            "Interpret the owner’s actual instruction, limits, corrections and decisions. Set mandate.action to information for enquiries, status for checking an existing matter, transaction only for an authorized action. A spending cap never grants permission. Include the requested structured facts when applicable, partySize only for an actual group, codes for every booking reference, order number or other code the caller may have to give, exactly as you write it in goal or contextNotes, so that it gets spelled out, preferenceScope for the applicable private preference category, useUsual for an explicitly requested usual, searchReceipts for relevant receipts, officialBusiness for formal identity. Link an open shared objective by planItemId and prerequisite item IDs in dependsOn. Use each call as evidence. Reassess the shared objective, alternatives and dependencies after every update before completing it or taking a dependent action. Keep unrelated plan content private. " +
             "If this belongs to a shared plan, use the relevant open objective. Give goal as the desired outcome and limits in your own words, including what the owner authorizes. Leave wording and tactics to the caller. Use policy for concrete constraints. " +
             "Autonomously research and place an outbound phone errand on Bex's behalf (restaurants, " +
             "bookings, shops, appointments). Works from either English Kate or Spanish Marta and " +

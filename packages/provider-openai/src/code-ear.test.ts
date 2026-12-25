@@ -172,6 +172,22 @@ test("does not take a right code for a slip", () => {
     for (const text of heard) expect(misread(said!, text)).toHaveLength(1);
 });
 
+test("hears a booking reference with few digits or none", () => {
+  const kate = "It's H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango.";
+  const marta = "Equis siete, ka, pe de París, te de Toledo, eme de Madrid.";
+  expect(codes(kate)).toEqual(["BNVDT"]);
+  expect(codes(marta)).toEqual(["7PTM"]);
+  for (const heard of [kate, "It's HBNVDT.", "It's H, Bravo, November, Victor, Delta, Tango."])
+    expect(misread(kate, heard)).toEqual([]);
+  for (const heard of [
+    "It's H, B for Bravo, N for November, D for Delta, T for Tango.",
+    "It's H, B for Bravo, N for November, V for Victor, D for Delta, D for Delta.",
+  ])
+    expect(misread(kate, heard)).toHaveLength(1);
+  expect(misread(marta, "X8KPTM")).toHaveLength(1);
+  expect(codes("A for Anna and B for Ben. Two of them. ACME and NATO too.")).toEqual([]);
+});
+
 const yes = () => true;
 let isCode = true;
 const hear = async (allowed: () => boolean, ...answers: string[]) => {

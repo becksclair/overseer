@@ -211,11 +211,12 @@ function signsIn(
   let singles = 0;
   let digits = 0;
   let capitals = false;
-  let spelt = false;
+  let spelt = 0;
   let span: [number, number] | undefined;
   const end = () => {
-    // Counting to two, a time or a house number is not a code. "RES 408" is.
-    const code = singles >= 3 || digits >= 5 || (capitals && digits >= 3);
+    // Counting to two, a time or a house number is not a code. "RES 408" is, and so are three
+    // letters in a row that each have their word.
+    const code = singles >= 3 || digits >= 5 || (capitals && digits >= 3) || spelt >= 3;
     if (codes && code) {
       const found = {
         signs: run.flatMap(({ sign, loose }) => (loose ? [] : sign!)).join(""),
@@ -228,7 +229,7 @@ function signsIn(
     singles = 0;
     digits = 0;
     capitals = false;
-    spelt = false;
+    spelt = 0;
     span = undefined;
   };
   const joined = (index: number) => /^[\s-]*$/u.test(between(text, matches, index));
@@ -253,7 +254,7 @@ function signsIn(
       // "C for Karl" may be either letter.
       run.push({ sign: signOf(spelled.letter), loose: spelled.letter !== letters.at(-1) });
       capitals = true;
-      spelt = true;
+      spelt += 1;
       index += used - 1;
       continue;
     }

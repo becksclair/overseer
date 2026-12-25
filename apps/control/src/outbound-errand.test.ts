@@ -18,6 +18,7 @@ import {
   type PhoneLineCallStateEvent,
   type PhoneLineControlSnapshot,
   type TrustTier,
+  phoneErrandMandateSchema,
 } from "@overseer/protocol";
 import type {
   OperatorAvailability,
@@ -5540,3 +5541,25 @@ test.each([false, true])(
     expect(current().items[0]?.status).toBe(edit ? "pending" : "done");
   },
 );
+
+test("spells out the codes the owner's side marked", async () => {
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: new FakePhoneLineControl(),
+  });
+  const dialed = await orchestrator.executeOutboundErrand("origin", {
+    goal: "Ask whether the flight with booking HBNVDT is on time",
+    mandate: { action: "status", codes: ["HBNVDT", "CEMENT"] },
+    contextNotes: "The return is CEMENT. ACME paid for both.",
+    venueName: "Meridian Air",
+    phoneNumber: KEBAB_NUMBER,
+    targetLanguage: "en",
+  });
+  if (dialed.status !== "dialing") throw Error(dialed.status);
+  const { renderedPrompt, goal, mandate } = dialed.brief;
+  expect(renderedPrompt).toContain("HBNVDT (say it as: H, B for Bravo, N for November,");
+  expect(renderedPrompt).toContain("CEMENT (say it as: C for Charlie,");
+  expect(renderedPrompt).toContain("ACME paid for both.");
+  expect(goal).toEndWith("booking HBNVDT is on time");
+  expect(phoneErrandMandateSchema.parse(mandate).codes).toEqual(["HBNVDT", "CEMENT"]);
+});

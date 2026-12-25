@@ -156,10 +156,30 @@ function aloud(group: string, locale: VoiceLocale): string {
 
 /** `text` with the exact words for each code beside it. Prices, sizes, dates and links are left alone. */
 export function withSpokenCodes(text: string, language?: VoiceLocale): string {
+  return withWords(text, isCode, language);
+}
+
+/**
+ * The same for `codes` only. A booking reference can be nothing but letters, or read like a word,
+ * so whoever wrote the text has to say which ones are codes.
+ */
+export function withMarkedCodes(
+  text: string,
+  codes: readonly string[],
+  language?: VoiceLocale,
+): string {
+  return withWords(text, (token) => codes.includes(token), language);
+}
+
+function withWords(
+  text: string,
+  chosen: (token: string) => boolean,
+  language?: VoiceLocale,
+): string {
   const locale = resolveVoiceLocale(language);
   const { label } = SPOKEN[locale];
-  return text.replaceAll(TOKENS, (match, code: string | undefined) => {
-    if (!code || !isCode(code)) return match;
+  return text.replaceAll(TOKENS, (match, code: string | undefined, at: number) => {
+    if (!code || !chosen(code) || text.startsWith(` (${label}: `, at + code.length)) return match;
     const said = groups(code).map((group) => aloud(group, locale));
     return `${code} (${label}: ${said.join(", ")})`;
   });

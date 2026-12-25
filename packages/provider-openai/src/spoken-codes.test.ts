@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { withSpokenCodes } from "./spoken-codes.ts";
+import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 
 test("puts the exact words beside each code, with every repeated digit", () => {
   expect(withSpokenCodes("Referencia 00745218, original.", "es-ES")).toBe(
@@ -69,4 +69,21 @@ test("reads a long unbroken string quickly", () => {
   const started = performance.now();
   expect(withSpokenCodes(text)).toBe(text);
   expect(performance.now() - started).toBeLessThan(500);
+});
+
+test("spells a code of letters only where it is marked as one", () => {
+  const brief = "Rebecca's bookings: HBNVDT and CEMENT. ACME sent the cement for MARTA.";
+  expect(withSpokenCodes(brief)).toBe(brief);
+  expect(withMarkedCodes(brief, ["HBNVDT", "CEMENT"])).toBe(
+    "Rebecca's bookings: HBNVDT (say it as: H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango) and CEMENT (say it as: C for Charlie, E for Echo, M for Mike, E for Echo, N for November, T for Tango). ACME sent the cement for MARTA.",
+  );
+  expect(withMarkedCodes("Localizador X7KPTM.", ["X7KPTM"], "es-ES")).toBe(
+    "Localizador X7KPTM (se dice así: equis siete, ka, pe de París, te de Toledo, eme de Madrid).",
+  );
+});
+
+test("puts the words beside a code once", () => {
+  const marked = withMarkedCodes("Order 5WB2203K7, booking B4DV2N.", ["5WB2203K7", "B4DV2N"]);
+  expect(marked.match(/say it as/g)).toHaveLength(2);
+  expect(withSpokenCodes(marked)).toBe(marked);
 });

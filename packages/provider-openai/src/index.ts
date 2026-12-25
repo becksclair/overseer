@@ -70,9 +70,9 @@ import {
   liveSessionRefusal,
 } from "./live-session-rate-limit.ts";
 import { type CodeEar, codesIn } from "./code-ear.ts";
-import { withSpokenCodes } from "./spoken-codes.ts";
+import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 export { createCodeEar, writtenCodes } from "./code-ear.ts";
-export { withSpokenCodes };
+export { withMarkedCodes, withSpokenCodes };
 export { LiveCreditsExhausted, LiveSessionRateLimit };
 export {
   evaluateForkEligibility,
