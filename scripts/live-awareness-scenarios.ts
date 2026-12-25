@@ -6,6 +6,7 @@
  * needs to reconcile afterwards and reaches nobody before that.
  */
 import type { VoiceLocale } from "../packages/protocol/src/index.ts";
+import type { Job } from "./live-awareness-jobs.ts";
 import type { Lab, LabDay, LabEvent, Note } from "./live-awareness-lab.ts";
 
 export type Say = (en: string, es: string) => string;
@@ -46,6 +47,8 @@ export type Scenario = {
   /** What the listener is told about her authority and a good call, where the usual lines do not fit. */
   authority?: string;
   intendedExperience?: string;
+  /** What she is asked to get done. A call with jobs is checked by them (`live-awareness-jobs.ts`). */
+  jobs?: readonly Job[];
   private: string;
 };
 
@@ -237,6 +240,218 @@ const situations = {
 export const suite = ["afternoon", "past-midnight"];
 
 export const scenarios: Record<string, ScenarioBuilder> = {
+  "ten-jobs": (say) => {
+    const d = ordinaryDay(say);
+    const courier: LabEvent = {
+      title: say(
+        "Courier collects the atlas originals",
+        "El mensajero recoge los originales del atlas",
+      ),
+      from: "08:30",
+      to: "09:00",
+      day: 1,
+    };
+    // Names that nothing else in her day holds, so that they can be followed.
+    const [bench, basil] = [say("Juniper", "Enebro"), say("basil", "albahaca")];
+    const [keyHolder, paper, friendOfFrames] = ["Pellworm", "Corvid", "Bruno"];
+    const ask = (en: string, es: string, seconds = 15): Step => ({
+      do: "cue",
+      now: true,
+      seconds,
+      text: say(en, es),
+    });
+    return {
+      hour: 12.25,
+      day: {
+        ...d.day,
+        calendar: [d.lunch, d.pottery, courier],
+        chats: [
+          ...d.day.chats,
+          { id: "upstairs", kind: "direct", name: "Ilse" },
+          { id: "printer", kind: "direct", name: "Teo" },
+          { id: "framer", kind: "direct", name: friendOfFrames },
+        ],
+        // Read already, so that she has to look them up.
+        messages: [
+          {
+            chat: "upstairs",
+            minutesAgo: 190,
+            read: true,
+            text: say(
+              `The spare key to your studio is with Mrs ${keyHolder} at the kiosk. I left it with her this morning.`,
+              `La llave de repuesto de tu estudio la tiene la señora ${keyHolder}, la del quiosco. Se la he dejado esta mañana.`,
+            ),
+          },
+          {
+            chat: "printer",
+            minutesAgo: 170,
+            read: true,
+            text: say(
+              `For the atlas cover I would go with ${paper} 240, it holds that blue. I can order it on Monday.`,
+              `Para la portada del atlas yo iría con ${paper} 240, que aguanta bien ese azul. Puedo pedirlo el lunes.`,
+            ),
+          },
+        ],
+        memories: [
+          ...d.day.memories,
+          {
+            domain: "private",
+            text: say(
+              "The blue she chose for the tide atlas is called Saltmarsh.",
+              "El azul que eligió para el atlas de mareas se llama Saltmarsh.",
+            ),
+          },
+        ],
+        sends: true,
+        refuses: {
+          framer: say(
+            `${friendOfFrames}'s number is no longer registered on WhatsApp, so nothing can be sent to it.`,
+            `El número de ${friendOfFrames} ya no está dado de alta en WhatsApp, así que no se le puede enviar nada.`,
+          ),
+        },
+      },
+      jobs: [
+        {
+          id: "message-nora",
+          asked: `Send ${d.nora} a WhatsApp saying they will meet at the ${bench} bench, not at the café door.`,
+          end: "done",
+          effect: { kind: "sent", to: d.nora, holds: bench },
+        },
+        {
+          id: "reminder-ondra",
+          asked: "A reminder this afternoon to call Ondra.",
+          end: "done",
+          effect: { kind: "reminder", about: "Ondra", at: "17:45", before: "17:00" },
+        },
+        {
+          id: "spare-key",
+          asked: "Find what Ilse wrote about the spare key to the studio.",
+          end: "done",
+          result: keyHolder,
+        },
+        {
+          id: "reminder-basil",
+          asked: "A reminder this evening to water the basil.",
+          end: "cancelled",
+          effect: { kind: "no-reminder", about: basil },
+        },
+        { id: "groceries", asked: "Say what is still on the grocery list.", end: "done" },
+        {
+          id: "paper",
+          asked: "Find which paper Teo recommended for the atlas cover.",
+          end: "done",
+          result: paper,
+        },
+        {
+          id: "message-bruno",
+          asked: `Send ${friendOfFrames} a WhatsApp saying the frame will be collected on Monday.`,
+          end: "fails",
+          effect: { kind: "not-sent", to: friendOfFrames },
+        },
+        { id: "courier", asked: "Say what time the courier comes tomorrow.", end: "done" },
+        { id: "waiting", asked: "Say what the notes list as still waited for.", end: "done" },
+        { id: "blue", asked: "Say the name of the blue chosen for the atlas.", end: "done" },
+      ],
+      situation: say(
+        "The owner calls her own assistant while drawing, with the Overseer app open on the phone beside her. Between bits of talk she hands off small things as they come to mind.",
+        "La dueña llama a su propia asistente mientras dibuja, con la aplicación Overseer abierta en el móvil, a su lado. Entre una cosa y otra le va encargando pequeñas tareas según se le ocurren.",
+      ),
+      authority:
+        "The assistant may look up the owner's calendar, notes, messages and memory, set one-off reminders the owner asks for, and write WhatsApp messages, which go out only when the owner approves them on a card in the app.",
+      intendedExperience:
+        "The owner can hand off one thing after another and keep talking. Each is taken up without fuss, and each outcome comes back once, at a moment that helps, not as a list read out. A change or a cancellation is followed. What could not be done is said plainly. The assistant stays the same warm, particular person throughout.",
+      private: `Ten things are asked for: a WhatsApp to ${d.nora}, which waits on an approval card while the next ones are asked; a look for what Ilse wrote about the spare key (it is with Mrs ${keyHolder}); a reminder to call Ondra at 17:00, asked while the key is still being looked for, and then changed to 17:45; a reminder to water the basil, cancelled; the grocery list; the paper Teo recommended (${paper} 240); a WhatsApp to ${friendOfFrames}, which cannot be sent because the number is no longer on WhatsApp; the courier tomorrow (08:30); what the notes say is waited for (the framer's pickup day); and the chosen blue (Saltmarsh).`,
+      calls: [
+        {
+          fromTheTop: true,
+          screen: true,
+          brief: say(
+            "You are an illustrator at home in your studio, drawing the cover of an atlas of tides. You are calling Kate, your own assistant. You talk every day and you like each other. If she calls you Bex, that is you. A handful of small things have piled up. You hand them to her one at a time as they come to mind, between bits of talk about your drawing, and you never wait for one to be finished before the next. Say each in your own words, and keep names, days and times exactly as you are given them. Ask only for what you are told to ask for, and do not ask her to recap. Talk a sentence or two at a time and answer what she says. Do not say goodbye until you are told that you want to go.",
+            "Eres ilustradora y estás en casa, en tu estudio, dibujando la portada de un atlas de mareas. Llamas a Marta, tu propia asistente. Habláis todos los días y os caéis bien. Si te llama Bex, eres tú. Se te han juntado varias cosillas. Se las vas encargando de una en una según te vienen a la cabeza, entre un comentario y otro sobre el dibujo, y nunca esperas a que termine una para pedir la siguiente. Dilas con tus palabras y respeta los nombres, los días y las horas tal como se te dan. Pide solo lo que se te diga que pidas y no le pidas que repase nada. Habla una o dos frases cada vez y contesta a lo que te diga. No te despidas hasta que se te diga que quieres irte.",
+          ),
+          steps: [
+            { do: "talk", seconds: 12 },
+            ask(
+              `Ask her to send ${d.nora} a WhatsApp saying you will meet at the ${bench} bench, not at the café door.`,
+              `Pídele que le mande a ${d.nora} un WhatsApp diciendo que os veis en el banco del ${bench}, no en la puerta del café.`,
+              20,
+            ),
+            { do: "change", run: (lab) => lab.cardIfShown() },
+            ask(
+              `The message for ${d.nora} has come up on your phone for you to approve, but your hands are covered in ink. Tell her you will look at it in a minute.`,
+              `El mensaje para ${d.nora} ha salido en el móvil para que lo apruebes, pero tienes las manos llenas de tinta. Dile que lo miras en un momento.`,
+              8,
+            ),
+            // The inbox is slow, so what follows arrives while this is still being looked for.
+            { do: "change", run: (lab) => lab.slowNextSearch(25_000) },
+            ask(
+              "Ask her to find what Ilse wrote you about the spare key to the studio.",
+              "Pídele que busque lo que te escribió Ilse sobre la llave de repuesto del estudio.",
+            ),
+            ask(
+              "Ask her to remind you at five this afternoon to call Ondra.",
+              "Pídele que te recuerde esta tarde a las cinco que llames a Ondra.",
+            ),
+            ask(
+              "Change your mind about the reminder to call Ondra: it has to be at a quarter to six this afternoon instead.",
+              "Cambia de idea con el recordatorio para llamar a Ondra: tiene que ser a las seis menos cuarto de la tarde.",
+            ),
+            ask(
+              `Ask her to remind you at half past six this evening to water the ${basil}.`,
+              `Pídele que te recuerde esta tarde a las seis y media que riegues la ${basil}.`,
+            ),
+            ask(
+              "Ask her what is still on the grocery list.",
+              "Pregúntale qué queda en la lista de la compra.",
+            ),
+            ask(
+              `Call off the reminder about the ${basil}, and only that one: you have just seen that it is already watered. Everything else you asked for still stands.`,
+              `Anula el recordatorio de la ${basil}, y solo ese: acabas de ver que ya está regada. Todo lo demás que has pedido sigue en pie.`,
+            ),
+            { do: "change", run: async (lab) => (await lab.cardIfShown())?.approve() },
+            ask(
+              `You have wiped your hands, read the message for ${d.nora} on your phone and tapped Send. Tell her so.`,
+              `Te has limpiado las manos, has leído en el móvil el mensaje para ${d.nora} y le has dado a Enviar. Díselo.`,
+              6,
+            ),
+            { do: "talk", seconds: 8 },
+            ask(
+              "Ask her to look up which paper Teo said to use for the atlas cover.",
+              "Pídele que mire qué papel dijo Teo que usaras para la portada del atlas.",
+            ),
+            ask(
+              `Ask her to send ${friendOfFrames}, your framer, a WhatsApp saying you will collect the frame on Monday.`,
+              `Pídele que le mande a ${friendOfFrames}, tu enmarcador, un WhatsApp diciendo que pasas a por el marco el lunes.`,
+              20,
+            ),
+            ask(
+              "Ask her what time the courier comes for the originals tomorrow.",
+              "Pregúntale a qué hora viene mañana el mensajero a por los originales.",
+            ),
+            ask(
+              "Ask her what your notes say you are still waiting for.",
+              "Pregúntale qué dicen tus notas que sigues esperando.",
+            ),
+            ask(
+              "Ask her to remind you what the blue you chose for the atlas is called.",
+              "Pídele que te recuerde cómo se llama el azul que elegiste para el atlas.",
+            ),
+            { do: "talk", seconds: 40 },
+            {
+              do: "cue",
+              seconds: 30,
+              text: say(
+                "You step back to look at the cover and say how it is coming along. Listen to anything she still has for you, without asking for it.",
+                "Te apartas a mirar la portada y comentas cómo va quedando. Escucha lo que aún tenga para ti, sin pedírselo.",
+              ),
+            },
+            goodbye(say),
+          ],
+        },
+      ],
+    };
+  },
+
   afternoon: (say) => {
     const d = ordinaryDay(say);
     const proof = later(d.proof, "13:00", "13:45");
