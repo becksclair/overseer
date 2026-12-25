@@ -59,9 +59,11 @@ export async function openSocket(
       : undefined,
   );
   const queue: Record<string, unknown>[] = [];
+  const messages: Record<string, unknown>[] = [];
   const waiters: Array<(msg: Record<string, unknown>) => void> = [];
   ws.addEventListener("message", (event) => {
     const parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+    messages.push(parsed);
     const waiter = waiters.shift();
     if (waiter) waiter(parsed);
     else queue.push(parsed);
@@ -85,6 +87,8 @@ export async function openSocket(
   }
   return {
     epoch: session.connectionEpoch as number,
+    /** Everything received so far, in order. */
+    messages,
     send: (message: object) => ws.send(JSON.stringify(message)),
     close: () => ws.close(),
   };

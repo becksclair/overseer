@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -42,6 +42,7 @@ async function delegatedJob(options: { opened?: Promise<void>; lastWordsWaitMs?:
     openAiRealtime: realtime,
     authenticate: () => ({ kind: "admin" }),
     lastWordsWaitMs: options.lastWordsWaitMs,
+    jobAlertTiming: { seenWaitMs: 20 },
   });
   const inboxes: Inbox[] = [];
   const finished: string[] = [];
@@ -189,6 +190,26 @@ test("hanging up before the job has started leaves it the same tools", async () 
   await job.given();
   expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
   expect(await job.invoke("end_voice_call", {})).toMatchObject({ kind: "denied" });
+});
+
+test("a result reaches the owner once a dropped call can no longer recover", async () => {
+  await using job = await delegatedJob();
+  const timers = spyOn(globalThis, "setTimeout");
+  const dropped = await openAiCall(job.runtime, "DELETE", {
+    connectionEpoch: job.connectionEpoch,
+    reason: "media-recovery",
+  });
+  expect(dropped.ok).toBeTrue();
+  const [giveUp, ...others] = timers.mock.calls.filter(([, delay]) => delay === 60_000);
+  timers.mockRestore();
+  expect(others).toEqual([]);
+
+  await job.finish();
+  await Bun.sleep(50);
+  expect(job.alerts()).toEqual([]);
+  // Nobody came back within the minute.
+  (giveUp![0] as () => void)();
+  await until(() => job.alerts().length === 1);
 });
 
 test("cancelling the job ends its tools", async () => {

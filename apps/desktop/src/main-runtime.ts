@@ -121,6 +121,7 @@ import {
   approvalFileRequestSchema,
   btwAskCommandSchema,
   btwCancelCommandSchema,
+  callBriefRequestSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
   OPENAI_OUT_OF_CREDITS,
@@ -2085,6 +2086,12 @@ ipcMain.handle("control-send", (event, message) => {
     const parsed = approvalFileRequestSchema.safeParse(message);
     if (!parsed.success || parsed.data.sessionId !== record.identity?.sessionId)
       return { sent: false, reason: "The approval is no longer on screen." };
+    return sendControlFrame(record.socket, parsed.data);
+  }
+  if (message?.type === "session.call.brief") {
+    const parsed = callBriefRequestSchema.safeParse(message);
+    if (!parsed.success || parsed.data.sessionId !== record.identity?.sessionId)
+      return { sent: false, reason: "The call belongs to another session." };
     return sendControlFrame(record.socket, parsed.data);
   }
   if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {

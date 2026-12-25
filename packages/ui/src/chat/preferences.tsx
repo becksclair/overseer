@@ -15,7 +15,7 @@ export { readChatPreferences } from "./preference-store.ts";
 
 const labels = {
   copy: "Message copy buttons",
-  timestamps: "Call and gap timestamps",
+  timestamps: "Day and gap timestamps",
   thinking: "Thinking animation",
 } satisfies Record<Preference, string>;
 const sampleText = "Find me a ferry to Cádiz tomorrow.";
@@ -34,9 +34,7 @@ export function ChatSample({ preferences }: { preferences: Preferences }) {
         Preview
       </span>
       {preferences.timestamps && (
-        <TimeDividerRow
-          divider={{ kind: "time", id: "sample", at: startedAt, callStarted: true, newDay: false }}
-        />
+        <TimeDividerRow divider={{ kind: "time", id: "sample", at: startedAt, newDay: false }} />
       )}
       <article
         className="chat-row chat-row--user"

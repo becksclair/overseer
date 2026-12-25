@@ -1,4 +1,4 @@
-import type { OperatorSubagent } from "@overseer/protocol";
+import type { OperatorSubagent, SessionCall } from "@overseer/protocol";
 
 export function activeSubagent(agent: OperatorSubagent) {
   return agent.status === "pending" || agent.status === "running" || agent.status === "waiting";
@@ -24,12 +24,8 @@ export interface ChatTimelineRow {
   forceScroll?: boolean;
   detail?: { kind: "command" | "diff" | "plan"; text: string };
   assets?: readonly ChatAsset[];
-}
-
-/** A voice call the app saw connect. The timeline draws one divider for it and never infers one. */
-export interface ChatCallStart {
-  id: string;
-  startedAt: string;
+  /** The leg that carried these words, for a turn spoken on a call. */
+  voiceLeg?: string;
 }
 
 export interface GithubPreview {
@@ -55,28 +51,37 @@ export interface ChatTimelineOptions {
   onPinnedChange?: (pinned: boolean) => void;
   /** Submit an edited `editable-table` card back into the conversation. */
   onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
+  /** Shows what was said without a way to change it or to send it again. */
+  readOnly?: boolean;
   assistantName?: string;
+  /** Asks for the missing brief of a call. The changed call arrives through `setCall`. */
+  onRetryBrief?: (callId: string) => Promise<void>;
 }
 
 export type IdentifiedRow = ChatTimelineRow & {
   id: string;
   /** `createdAt` when the row first appeared. Later updates to a work row keep its place. */
   firstCreatedAt?: string;
-  /** Orders a row without `createdAt` against call starts. Never shown. */
+  /** Orders a row without `createdAt` against calls. Never shown. */
   seenAt?: number;
 };
 export interface TimeDivider {
   kind: "time";
   id: string;
   at: number;
-  callStarted: boolean;
   newDay: boolean;
 }
-export type FeedEntry = IdentifiedRow | TimeDivider;
+export interface CallCard {
+  kind: "call";
+  id: string;
+  call: SessionCall;
+}
+export type FeedEntry = IdentifiedRow | TimeDivider | CallCard;
 type AgentGroup = { kind: "agents"; rows: (IdentifiedRow & { subagent: OperatorSubagent })[] };
 export type FeedItem =
   | AgentGroup
   | TimeDivider
+  | CallCard
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
 
@@ -86,52 +91,83 @@ export function calendarDayIndex(date: Date): number {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86_400_000;
 }
 
+const rowTime = (row: IdentifiedRow): number | undefined => {
+  const at = Date.parse(row.firstCreatedAt ?? row.createdAt ?? "");
+  return Number.isFinite(at) ? at : undefined;
+};
+
 /**
- * Places a divider at each recorded call start, each new local day and each silence of three hours
- * or more. A first message from an earlier day than `today` also shows its day.
+ * Puts one card where each call began, in place of what was spoken on it. Everything else that
+ * happened during the call keeps its own place. Without the call, its turns stay as they were.
  */
-export function withTimeDividers(
+export function withCallCards(
   rows: readonly IdentifiedRow[],
-  calls: readonly ChatCallStart[],
-  today: Date = new Date(),
-): FeedEntry[] {
-  const starts = calls
-    .map((call) => ({ id: call.id, at: Date.parse(call.startedAt) }))
-    .filter((call) => Number.isFinite(call.at))
-    .toSorted((a, b) => a.at - b.at);
-  const result: FeedEntry[] = [];
-  let previous: number | undefined;
-  let next = 0;
-
-  function mark(id: string, at: number, callStarted: boolean) {
-    const later = previous === undefined || at > previous;
-    const newDay =
-      later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous ?? today));
-    const silence = previous !== undefined && at - previous >= DIVIDER_GAP_MS;
-    if (callStarted || newDay || silence)
-      result.push({ kind: "time", id, at, callStarted, newDay });
-    if (later) previous = at;
-  }
-  function markCallsThrough(time: number) {
-    while (next < starts.length && starts[next]!.at <= time) {
-      mark(`call:${starts[next]!.id}`, starts[next]!.at, true);
-      next += 1;
+  calls: readonly SessionCall[],
+): (IdentifiedRow | CallCard)[] {
+  const spoken = new Set(calls.flatMap((call) => call.legs));
+  const waiting = calls.toSorted((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+  const result: (IdentifiedRow | CallCard)[] = [];
+  const cardsThrough = (time: number) => {
+    while (waiting.length && Date.parse(waiting[0]!.startedAt) <= time) {
+      const call = waiting.shift()!;
+      result.push({ kind: "call", id: `call:${call.callId}`, call });
     }
-  }
-
+  };
   for (const row of rows) {
-    const parsed = Date.parse(row.firstCreatedAt ?? row.createdAt ?? "");
-    const at = Number.isFinite(parsed) ? parsed : undefined;
-    const placed = at ?? row.seenAt;
-    if (placed !== undefined) markCallsThrough(placed);
-    if (at !== undefined) mark(`time:${row.id}`, at, false);
+    if (row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) continue;
+    const at = rowTime(row) ?? row.seenAt;
+    if (at !== undefined) cardsThrough(at);
     result.push(row);
   }
-  markCallsThrough(Number.POSITIVE_INFINITY);
+  cardsThrough(Number.POSITIVE_INFINITY);
   return result;
 }
 
-export function groupRows(rows: readonly IdentifiedRow[]): Exclude<FeedItem, TimeDivider>[];
+/** What was said on a call, with everything that reached the chat while it lasted. */
+export function callTranscript(
+  rows: readonly IdentifiedRow[],
+  call: SessionCall,
+): readonly IdentifiedRow[] {
+  const from = Date.parse(call.startedAt);
+  const to = call.endedAt === null ? Number.POSITIVE_INFINITY : Date.parse(call.endedAt);
+  return rows.filter((row) => {
+    if (row.voiceLeg !== undefined) return call.legs.includes(row.voiceLeg);
+    const at = rowTime(row) ?? row.seenAt;
+    return at !== undefined && at >= from && at <= to;
+  });
+}
+
+/**
+ * Places a divider at each new local day and each silence of three hours or more. A first message
+ * from an earlier day than `today` also shows its day.
+ */
+export function withTimeDividers(
+  entries: readonly (IdentifiedRow | CallCard)[],
+  today: Date = new Date(),
+): FeedEntry[] {
+  const result: FeedEntry[] = [];
+  let previous: number | undefined;
+  for (const entry of entries) {
+    const at = "role" in entry ? rowTime(entry) : Date.parse(entry.call.startedAt);
+    if (at !== undefined) {
+      const later = previous === undefined || at > previous;
+      const newDay =
+        later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous ?? today));
+      const silence = previous !== undefined && at - previous >= DIVIDER_GAP_MS;
+      if (newDay || silence) result.push({ kind: "time", id: `time:${entry.id}`, at, newDay });
+      if (later) previous = at;
+      // The silence that counts is the one after they hung up.
+      if (!("role" in entry) && entry.call.endedAt)
+        previous = Math.max(previous ?? at, Date.parse(entry.call.endedAt));
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
+export function groupRows(
+  rows: readonly IdentifiedRow[],
+): Exclude<FeedItem, TimeDivider | CallCard>[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   const result: FeedItem[] = [];
@@ -143,7 +179,8 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   }
   for (const entry of entries) {
     if (!("role" in entry)) {
-      dividers.push(entry);
+      if (entry.kind === "call") push(entry);
+      else dividers.push(entry);
       continue;
     }
     const row = entry;
@@ -167,7 +204,6 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
       previous.rows.push(row);
     else push({ kind: "work", rows: [row], taskId: row.taskId });
   }
-  result.push(...dividers.filter((divider) => divider.callStarted));
   return result;
 }
 

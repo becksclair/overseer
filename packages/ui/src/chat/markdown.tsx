@@ -146,6 +146,28 @@ function Fence({ node, options }: { node: Element | undefined; options: ChatTime
   if (["math", "latex", "tex"].includes(language)) return <MathExpression value={code} block />;
   if (language === EDITABLE_TABLE_FENCE) {
     const table = parseEditableMarkdownTable(code);
+    if (table && options.readOnly)
+      return (
+        <MarkdownTable>
+          {table.title && <caption>{table.title}</caption>}
+          <thead>
+            <tr>
+              {table.headers.map((header, column) => (
+                <th key={column}>{header}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {table.rows.map((row, index) => (
+              <tr key={index}>
+                {table.headers.map((_, column) => (
+                  <td key={column}>{row[column]}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </MarkdownTable>
+      );
     if (table) {
       const onSubmit = options.onSubmitEditableTable;
       return (

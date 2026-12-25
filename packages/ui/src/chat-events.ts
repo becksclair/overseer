@@ -1,4 +1,9 @@
-import { voiceWorkStatusLabel, type VoiceWorkStatus, type EventEnvelope } from "@overseer/protocol";
+import {
+  voiceTurnLeg,
+  voiceWorkStatusLabel,
+  type VoiceWorkStatus,
+  type EventEnvelope,
+} from "@overseer/protocol";
 import { activeSubagent, type ChatTimelineRow } from "./chat/model";
 import { renderHaloWorkLabel, usesHaloWorkLabel } from "./halo-work-label.ts";
 
@@ -82,10 +87,12 @@ export function createChatProjection() {
       activeTaskId = started;
     }
     const key = { id: event.eventId, taskId: event.taskId, createdAt: event.createdAt };
+    const voiceLeg = voiceTurnLeg(event.eventId);
+    const spoken = voiceLeg === undefined ? {} : { voiceLeg };
     const activity = (text: string): ChatTimelineRow => ({ ...key, role: "activity", text });
     switch (event.type) {
       case "UserTurnFinal":
-        return [{ ...key, role: "user", text: event.payload.text }];
+        return [{ ...key, ...spoken, role: "user", text: event.payload.text }];
       case "AssistantTurnFinal": {
         const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
         if (taskId) {
@@ -94,7 +101,7 @@ export function createChatProjection() {
           else replies.set(taskId, [event.payload.text]);
         }
         if (event.payload.displayed) return [];
-        return [{ ...key, taskId, role: "assistant", text: event.payload.text }];
+        return [{ ...key, ...spoken, taskId, role: "assistant", text: event.payload.text }];
       }
       case "TaskDisplay":
         return [

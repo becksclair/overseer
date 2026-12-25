@@ -19,12 +19,16 @@ export function installCalls(catalogItem) {
     hold: undefined,
     background: () => emit("SecureCredential", "foregroundLost", {}),
     foreground: () => emit("SecureCredential", "foregroundReady", { resuming: true }),
+    /** Sends what a page test stored in `history`: control messages and events, in order. */
+    history: [],
+    sent: [],
+    receive: (message) => control(message),
     dropMedia: () => emit("NativeOpenAiMedia", "state", { id: qa.peer, state: "failed" }),
   });
   const control = (message) =>
     emit("SecureCredential", "controlMessage", { message: JSON.stringify(message) });
   let session;
-  const event = (type, payload) =>
+  const event = (type, payload, extra) =>
     control({
       type: "event",
       event: {
@@ -39,8 +43,10 @@ export function installCalls(catalogItem) {
         ingestionPolicy: "exclude",
         type,
         payload,
+        ...extra,
       },
     });
+  qa.event = event;
   const native = {
     checkPermissions: () => ({ microphone: qa.microphone }),
     requestPermissions: () => ({ microphone: qa.microphone }),
@@ -60,6 +66,10 @@ export function installCalls(catalogItem) {
         livePersona: { provider: "openai", voice: "marin" },
       };
       control(session);
+      for (const item of qa.history) {
+        if (item.call) control(item);
+        else event(...item);
+      }
       event("SessionReady", { owner: "android", resumed: true });
       return {};
     },
@@ -67,6 +77,7 @@ export function installCalls(catalogItem) {
     disconnectControl: () => ({ closed: true }),
     sendControl({ message }) {
       const request = JSON.parse(message);
+      qa.sent.push(request);
       if (request.type === "analysis-mode.set") {
         qa.requests.push(request.active);
         const { requestId, active } = request;

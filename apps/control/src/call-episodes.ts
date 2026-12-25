@@ -94,7 +94,8 @@ function cleanLine(value: string, maxChars = Infinity): string {
   return `${wordEnd > maxChars / 2 ? slice.slice(0, wordEnd) : slice}…`;
 }
 
-function isEligibleEpisodeText(text: string): boolean {
+/** Whether a turn may appear in a summary of the call. */
+export function isEligibleEpisodeText(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (trimmed.includes(REDACTED_PASSPHRASE_MARKER)) return false;
@@ -523,6 +524,7 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
       '- "openLoops": array de 0 a 3 cadenas cortas en español (<= 120 caracteres cada una) con decisiones pendientes, promesas o seguimientos abiertos.',
       '- "topics": array de 0 a 4 palabras clave cortas en minúsculas.',
       '- "registerArc": uno de "friendly", "flirting", "task", "upset" que refleje el tono emocional dominante o de cierre.',
+      `- "ownerBrief": aparte de esa memoria, un breve texto de ${assistantName} para Bex, que lo leerá en su chat en lugar de la transcripción. Escríbelo en el idioma en que se habló la llamada, en primera persona como ${assistantName} y tratando a Bex de tú, en texto corrido sin formato y normalmente de 2 a 4 frases. Cuenta qué quedó decidido, qué se hizo y qué sigue pendiente, con los nombres, fechas y cantidades que importen. Distingue lo hecho de lo prometido, guíate por el estado de las tareas y no añadas nada que no conste en la llamada.`,
     ].join("\n");
   }
   return [
@@ -534,6 +536,7 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
     '- "openLoops": array of 0 to 3 short strings (<= 120 chars each) for unresolved decisions, promises, or follow-ups.',
     '- "topics": array of 0 to 4 short lowercase keywords.',
     '- "registerArc": one of "friendly", "flirting", "task", "upset" reflecting the dominant or closing emotional tone.',
+    `- "ownerBrief": separate from that memory, a short text from ${assistantName} to Bex, who reads it in their chat in place of the transcript. Write it in the language the call was spoken in, as ${assistantName} in the first person and to Bex as "you", in plain prose without formatting, usually 2 to 4 sentences. Say what was settled, what was done and what is still open, with the names, dates and amounts that matter. Keep what was done apart from what was promised, go by the task statuses, and add nothing the call does not show.`,
   ].join("\n");
 }
 
@@ -549,7 +552,12 @@ const synthesizedPayloadSchema = z.object({
     .max(CALL_EPISODE_MAX_TOPICS)
     .default([]),
   registerArc: callEpisodeRegisterSchema.optional(),
+  // A brief that is missing or malformed never costs her the recap.
+  ownerBrief: z.string().trim().min(1).optional().catch(undefined),
 });
+
+/** The recap for the next call, and the brief the owner reads. The two are never mixed. */
+export type RefinedCallEpisode = { episode: CallEpisodeSummary; ownerBrief?: string };
 
 /**
  * Optionally refines a deterministic baseline episode using an ephemeral toolless Brain thread.
@@ -566,7 +574,7 @@ export async function refineCallEpisodeWithBrain(input: {
   locale?: VoiceLocale;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<CallEpisodeSummary | undefined> {
+}): Promise<RefinedCallEpisode | undefined> {
   const locale: VoiceLocale = input.locale ?? "en";
   const assistantName = input.assistantName?.trim() || (locale === "es-ES" ? "Marta" : "Kate");
   const cleanTurns = input.turns
@@ -586,7 +594,7 @@ export async function refineCallEpisodeWithBrain(input: {
     `</${tag}>`,
   ].join("\n");
 
-  const deadline = AbortSignal.timeout(input.timeoutMs ?? 12_000);
+  const deadline = AbortSignal.timeout(input.timeoutMs ?? 30_000);
   const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
   try {
     const reply = await brainReply({
@@ -608,7 +616,7 @@ export async function refineCallEpisodeWithBrain(input: {
       .join("; ");
     // Code puts her name on it, so the next call can always tell whose advice it was.
     const advised = `${locale === "es-ES" ? `Consejo de ${assistantName}` : `${assistantName}'s advice`}: ${advice}.`;
-    return callEpisodeSummarySchema.parse({
+    const episode = callEpisodeSummarySchema.parse({
       ...input.baseline,
       summary: advice ? `${recap} ${cleanLine(advised, MAX_ADVICE_CHARS)}` : recap,
       openLoops: parsed.data.openLoops.map((loop) =>
@@ -618,6 +626,7 @@ export async function refineCallEpisodeWithBrain(input: {
       registerArc: parsed.data.registerArc ?? input.baseline.registerArc,
       source: "synthesized",
     });
+    return { episode, ownerBrief: parsed.data.ownerBrief };
   } catch {
     return undefined;
   }

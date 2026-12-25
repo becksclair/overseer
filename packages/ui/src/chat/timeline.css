@@ -749,6 +749,142 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   }
 }
 
+.chat-call {
+  border: 1px solid var(--t3-border);
+  border-radius: 1rem;
+  background: var(--t3-card);
+}
+.chat-call[data-live] {
+  border-color: var(--halo-edge);
+}
+.chat-timeline .chat-call-open {
+  display: flex;
+  justify-content: flex-start;
+  gap: 0.7rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: inherit;
+  text-align: start;
+}
+.chat-timeline .chat-call-open:active:not(:disabled) {
+  transform: none;
+}
+.chat-call-icon,
+.chat-call-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+.chat-call[data-live] .chat-call-icon {
+  color: var(--t3-primary-text);
+}
+.chat-call-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.6rem;
+  line-height: 1.3;
+}
+.chat-call-heading strong {
+  color: var(--t3-foreground);
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.chat-call-times {
+  color: var(--t3-foreground-muted);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.chat-call-more {
+  gap: 0.15rem;
+  font-size: 0.8125rem;
+}
+.chat-call-brief,
+.chat-call-note {
+  margin: 0;
+  padding: 0 0.85rem 0.8rem;
+  line-height: 1.45;
+}
+.chat-call-brief {
+  color: var(--t3-foreground);
+  font-size: 1rem;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.chat-call-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 0.75rem;
+  color: var(--t3-foreground-muted);
+  font-size: 0.875rem;
+}
+.chat-timeline .chat-call-retry {
+  min-height: 2.75rem;
+  margin-block: -0.5rem;
+  padding-inline: 0.6rem;
+  color: var(--t3-primary-text);
+  font-weight: 600;
+}
+.chat-timeline .chat-call-retry:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* The transcript covers the chat, which stays laid out beneath it at its own scroll position. */
+.chat-timeline[data-behind] {
+  visibility: hidden;
+}
+:is(.thread-feed, .conversation):has(> .chat-call-view) {
+  overflow: clip;
+}
+.chat-timeline.chat-call-view {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.chat-call-view[data-leaving] {
+  display: none;
+}
+.chat-call-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  box-sizing: border-box;
+  width: min(100%, 52rem);
+  margin: 0 auto;
+  padding: 0.15rem clamp(0.25rem, 2vw, 0.75rem);
+  border-bottom: 1px solid var(--t3-border);
+}
+.chat-timeline .chat-call-bar button {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+}
+.chat-call-bar button svg {
+  width: 1.2rem;
+  height: 1.2rem;
+}
+.chat-call-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scroll-padding-bottom: calc(var(--chat-composer-height, 0px) + 0.8rem);
+}
+.chat-call-scroll:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: -2px;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .chat-thinking {
     animation: chat-step-in 180ms ease-out;
@@ -759,6 +895,35 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   .chat-row--user[data-entering="true"] {
     animation: chat-message-in-user 220ms var(--t3-ease-drawer);
   }
+  .chat-timeline:has(+ .chat-call-view) {
+    transition:
+      translate 240ms var(--t3-ease-drawer),
+      opacity 240ms ease;
+  }
+  /* Hidden only once it has slid away, and back at once, so that it can take focus. */
+  .chat-timeline[data-behind] {
+    transition:
+      translate 240ms var(--t3-ease-drawer),
+      opacity 240ms ease,
+      visibility 240ms;
+    translate: -18%;
+    opacity: 0;
+  }
+  .chat-call-view {
+    transition:
+      translate 240ms var(--t3-ease-drawer),
+      opacity 240ms ease;
+    @starting-style {
+      translate: 100%;
+      opacity: 0;
+    }
+  }
+  .chat-call-view[data-leaving] {
+    display: flex;
+    translate: 100%;
+    opacity: 0;
+  }
+  .chat-call[data-entering="true"],
   .chat-compaction[data-entering="true"],
   .chat-divider[data-entering="true"] {
     animation: chat-compaction-in 260ms var(--t3-ease-drawer);

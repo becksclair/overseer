@@ -82,6 +82,13 @@ test("associates taskless operator replies only with the current task", () => {
   expect(feed.rows(reply)[0]?.taskId).toBeUndefined();
 });
 
+test("only a spoken turn names the leg that carried it", () => {
+  const feed = createChatProjection();
+  const turn = event("UserTurnFinal", { text: "Hello", turnId: "turn" });
+  expect(feed.rows({ ...turn, eventId: "voice:live_1:user:240" })[0]?.voiceLeg).toBe("live_1");
+  expect(feed.rows(turn)[0]?.voiceLeg).toBeUndefined();
+});
+
 test("running work and its final details update the same row during replay", () => {
   const feed = createChatProjection();
   const running = feed.rows(

@@ -161,6 +161,7 @@ import {
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
+import { purgeCallRecords } from "./call-records.ts";
 import {
   ContextPointerStore,
   migrateContextPointers,
@@ -8471,6 +8472,7 @@ export class Ledger {
       purgeDaemonReminderCreates(this.database, expected.session_id);
       purgeSessionPlans(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
+      purgeCallRecords(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);
       this.phoneErrands.purgeSession(expected.session_id);
       this.database

@@ -26,6 +26,7 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  sessionCallControlMessageSchema,
   sessionPlanControlMessageSchema,
   sessionPlanMutationResultSchema,
   sessionPlanSuccessResultSchema,
@@ -1206,6 +1207,16 @@ const chatTimeline = mountChatTimeline(conversation, {
     if (pinned) seenReporter.check();
   },
   onSubmitEditableTable: submitEditedTable,
+  onRetryBrief: async (callId) => {
+    const { sent } = await Native.sendControl({
+      message: JSON.stringify({
+        type: "session.call.brief",
+        sessionId: thread.identity?.sessionId,
+        callId,
+      }),
+    });
+    if (!sent) throw new Error("Control is disconnected");
+  },
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
@@ -2060,6 +2071,11 @@ async function onControlMessage(raw: string) {
     document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
     return;
   }
+  if (message.type === "session.call") {
+    const parsed = sessionCallControlMessageSchema.parse(message);
+    if (parsed.sessionId === thread.identity?.sessionId) chatTimeline.setCall(parsed.call);
+    return;
+  }
   if (message.type === "session.plan") {
     const parsed = sessionPlanControlMessageSchema.parse(message);
     planChecklist.updatePlan(parsed.sessionId, parsed.plan);
@@ -2701,7 +2717,6 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         const destination = target ?? newThread();
         const id = crypto.randomUUID();
         const start = performance.now();
-        const callStartedAt = new Date().toISOString();
         callShell.trackCost({ voiceSessionId: destination.sessionId, logicalCallId: id });
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
@@ -2728,7 +2743,6 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
           });
         await startOpenAiMedia(current, generation, id);
         voiceCall.assertCurrent(generation);
-        chatTimeline.recordCallStart({ id, startedAt: callStartedAt });
         publishUsageCall({ voiceSessionId: current.sessionId, logicalCallId: id });
         finishCostReceipt = callCostReceipt(current.sessionId, id, () =>
           Native.getUsage({ sessionId: current.sessionId, callId: id }),
@@ -2854,6 +2868,7 @@ async function releaseVoice(
       controlDisconnected: !thread.ready,
     };
   interruptButton.disabled = true;
+  chatTimeline.endLiveCalls();
   if (thread.ready || sessionConnectionLabel !== "Disconnected") setSessionConnection();
   if (!nativeBackgroundFence && thread.ready) chatDrawerController.open();
   setActivity("idle");

@@ -64,6 +64,7 @@ import {
   sessionPlanSuccessResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
 import type {
@@ -577,6 +578,8 @@ type ComposerAttachment = ComposerFenceFile & {
 const composerAttachments = new Map<string, ComposerAttachment>();
 /** Set when the control socket drops, even while a call keeps the old identity for recovery. */
 let controlLost = false;
+/** The owner chose another conversation while the connected one was still opening. */
+let leftConversation = false;
 const btwDrawerRoot = element<HTMLElement>("#btw-drawer-root");
 const btwClient = createBtwControlClient({
   send: (message) => window.overseer.control.send(message),
@@ -1543,6 +1546,15 @@ const chatTimeline = mountChatTimeline(timeline, {
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
     if (pinned) seenReporter.check();
+  },
+  onRetryBrief: async (callId) => {
+    await ensureComposerControl();
+    const { sent, reason } = await window.overseer.control.send({
+      type: "session.call.brief",
+      sessionId: identity?.sessionId,
+      callId,
+    });
+    if (!sent) throw new Error(reason);
   },
   apparition: async (input, signal) => {
     const key = crypto.randomUUID();
@@ -2800,7 +2812,9 @@ const showSessionError = (fallback: string) => async (error: unknown) => {
 };
 
 function checkSessionResults(item: SessionCatalogItem) {
-  if (selectedCatalogItem()?.sessionId !== item.sessionId) {
+  // Choosing another conversation empties the chat, so its cursor no longer says what is shown.
+  const replayAll = selectedCatalogItem()?.sessionId !== item.sessionId;
+  if (replayAll) {
     selectSession(item);
     renderSessionCatalog();
   }
@@ -2809,7 +2823,7 @@ function checkSessionResults(item: SessionCatalogItem) {
     .then(async () => {
       const found = running
         ? await requestLateOutcome()
-        : await withLifecycleControl(() => requestLateOutcome());
+        : await withLifecycleControl(() => requestLateOutcome(), { replayAll });
       renderSessionCatalog();
       sessionLibraryStatus.textContent = found
         ? "Recovered the newest completed result."
@@ -3506,8 +3520,15 @@ window.overseer.control.onMessage((raw) => {
       return;
     }
     if (btwClient.handleMessage(message) || approvalFiles.handleMessage(message)) return;
+    if (leftConversation && message.type !== "session") return;
     if (message.type === "session") {
-      identity = owningClientSessionSchema.parse(message);
+      const connected = owningClientSessionSchema.parse(message);
+      leftConversation = connected.sessionId !== sessionSelection.sessionId;
+      if (leftConversation) {
+        rejectControlReady?.(new Error("Selected conversation changed"));
+        return;
+      }
+      identity = connected;
       void phoneInbox.refresh();
       setActiveAssistantName(identity.persona.displayName, identity.persona.id);
       controlLost = false;
@@ -3570,6 +3591,13 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "waiting_tasks") {
       heldTasks.restore(waitingTasksControlMessageSchema.parse(message).tasks);
       updateComposerAvailability();
+    } else if (message.type === "session.call") {
+      const parsed = sessionCallControlMessageSchema.parse(message);
+      if (
+        parsed.sessionId === identity?.sessionId &&
+        parsed.sessionId === sessionSelection.sessionId
+      )
+        chatTimeline.setCall(parsed.call);
     } else if (message.type === "session.plan") {
       const parsed = sessionPlanControlMessageSchema.parse(message);
       planChecklist.updatePlan(parsed.sessionId, parsed.plan);
@@ -3690,6 +3718,7 @@ window.overseer.control.onStatus(() => {
     analysisMode.setCallRunning(false);
     syncDesktopOrb(false);
     void bubbleClient.setAnalysisMode(false).catch(() => {});
+    chatTimeline.stopAwaitingBriefs();
     updateComposerAvailability();
     return;
   }
@@ -3779,6 +3808,7 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
     await voiceDefaults.settled();
     if (sessionSelection.sessionId !== sessionId) throw new Error("Selected conversation changed");
   }
+  leftConversation = false;
   const result = await window.overseer.control.connect({
     mode,
     sessionId,
@@ -3787,6 +3817,7 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
     afterSequence,
   });
   if (!result.available) throw new Error(result.reason);
+  if (sessionSelection.sessionId !== sessionId) throw new Error("Selected conversation changed");
   const connected = await waitForControl();
   if (connected.sessionId !== sessionId || sessionSelection.sessionId !== sessionId)
     throw new Error("Selected conversation changed");
@@ -3833,6 +3864,7 @@ async function withLifecycleControl<T>(
     await deliveryMessageTask;
     await window.overseer.control.disconnect();
     identity = undefined;
+    chatTimeline.stopAwaitingBriefs();
     computerUse.reset(true);
     updateComposerAvailability();
   }
@@ -4555,10 +4587,12 @@ async function stopSession() {
   const receipt = finishCostReceipt;
   finishCostReceipt = undefined;
   let response: unknown;
+  let hungUp = false;
   if (identity && openAiHangup) {
     const target = { ...identity, ...openAiHangup };
     openAiHangup = undefined;
     const result = await window.overseer.endCall(target);
+    hungUp = result.available;
     response = result.available ? result.body : undefined;
     if (!result.available) endCallError = new Error(result.reason);
   }
@@ -4570,6 +4604,14 @@ async function stopSession() {
   updateComposerAvailability();
   interruptButton.disabled = true;
   setActivity("idle");
+  // The brief is written after the call. Ask for the conversation back to receive it, unless
+  // another device took it over.
+  const briefDue = hungUp && chatTimeline.awaitingCall();
+  chatTimeline.endLiveCalls({ briefDue });
+  if (briefDue)
+    void ensureComposerControl().catch(() => {
+      if (!identity) chatTimeline.stopAwaitingBriefs();
+    });
   await refreshSessionCatalog().catch((error) => {
     sessionLibraryStatus.textContent =
       error instanceof Error ? error.message : "Unable to refresh sessions";
@@ -4641,16 +4683,11 @@ async function startSession() {
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");
     const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
     callLifetime.signal.throwIfAborted();
-    const callStartedAt = new Date().toISOString();
     await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs, forkPointerId);
     callLifetime.signal.throwIfAborted();
     allowAnalysisOnceConnected(callLifetime.signal);
     callMeter.start();
     const attemptId = openAiHangup?.desktopAttemptId;
-    chatTimeline.recordCallStart({
-      id: attemptId ?? crypto.randomUUID(),
-      startedAt: callStartedAt,
-    });
     if (attemptId)
       publishUsageCall({ voiceSessionId: currentIdentity.sessionId, logicalCallId: attemptId });
     finishCostReceipt = callCostReceipt(
