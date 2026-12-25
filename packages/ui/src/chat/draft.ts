@@ -1,0 +1,122 @@
+import {
+  newMessageIds,
+  type MessageCommand,
+  type MessageIds,
+  type UnsentMessage,
+  type Unstored,
+} from "./outbox.ts";
+
+type KeptMessage = MessageIds & {
+  text: string;
+  sessionId?: string;
+  command?: MessageCommand;
+  hasFiles: boolean;
+};
+type Kept = MessageIds & {
+  owner: string;
+  text: string;
+  messages: KeptMessage[];
+  dropped: string[];
+};
+
+/**
+ * What the owner typed and did not send, with the messages that the storage does not have. All of
+ * it is written at once, so a message is never in both, and it belongs to one enrolment. The text
+ * has the IDs of its message already: sent again after the app was closed at a bad moment, it is
+ * the same message for the daemon.
+ */
+export function createDraft(options: {
+  storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+  key: string;
+  /** What is typed now. */
+  text(): string;
+}) {
+  let owner: string | undefined;
+  let ids = newMessageIds();
+  /** What was typed before the app was closed, which can have been sent since. */
+  let restored: string | undefined;
+
+  function read(enrolment: string): Kept | undefined {
+    try {
+      const kept = JSON.parse(options.storage.getItem(options.key) ?? "null") as Kept | null;
+      return kept?.owner === enrolment ? kept : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  /** A text that is not the one from before any more is another message. */
+  function compare(text: string) {
+    if (restored === undefined || text.trim() === restored.trim()) return;
+    restored = undefined;
+    ids = newMessageIds();
+  }
+  return {
+    /** Returns what this enrolment left. What another one left never shows. */
+    open(enrolment: string): Unstored & { text: string } {
+      const kept = read(enrolment);
+      owner = enrolment;
+      ids = kept?.text ? { taskId: kept.taskId, commandId: kept.commandId } : newMessageIds();
+      restored = kept?.text || undefined;
+      return {
+        text: kept?.text ?? "",
+        messages: (kept?.messages ?? []).map(({ hasFiles, ...message }): UnsentMessage =>
+          Object.assign(message, { files: [], isWithoutFiles: hasFiles }),
+        ),
+        dropped: kept?.dropped ?? [],
+      };
+    },
+    /** Returns whether it is written. */
+    save({ messages, dropped }: Unstored): boolean {
+      if (owner === undefined) return false;
+      const text = options.text();
+      compare(text);
+      try {
+        if (!text && !messages.length && !dropped.length) options.storage.removeItem(options.key);
+        else {
+          const kept: Kept = {
+            owner,
+            ...ids,
+            text,
+            messages: messages.map(({ files, isWithoutFiles, ...message }) =>
+              Object.assign(message, { hasFiles: isWithoutFiles || files.length > 0 }),
+            ),
+            dropped,
+          };
+          options.storage.setItem(options.key, JSON.stringify(kept));
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    /**
+     * Forgets a text that was sent before the app was closed, going by what the storage had.
+     * Returns whether it is still what is typed.
+     */
+    dropSent(stored: readonly MessageIds[]): boolean {
+      if (restored === undefined || !stored.some(({ taskId }) => taskId === ids.taskId))
+        return false;
+      const isTyped = options.text() === restored;
+      restored = undefined;
+      ids = newMessageIds();
+      return isTyped;
+    },
+    /** The IDs for the message that is sent now. */
+    take(sent: string): MessageIds {
+      compare(sent);
+      const taken = ids;
+      ids = newMessageIds();
+      restored = undefined;
+      return taken;
+    },
+    forget() {
+      owner = restored = undefined;
+      ids = newMessageIds();
+      try {
+        options.storage.removeItem(options.key);
+      } catch {
+        // It belongs to an enrolment that is over, so nothing reads it.
+      }
+    },
+  };
+}

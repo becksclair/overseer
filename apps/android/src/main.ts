@@ -53,20 +53,26 @@ import {
   type VoiceProvider,
   type VoiceSettings,
 } from "@overseer/protocol";
-import { createAndroidCommand, AndroidCommandReceipts, PendingCleanup } from "./control.ts";
+import {
+  createAndroidCommand,
+  CommandRefused,
+  createCommandSender,
+  PendingCleanup,
+} from "./control.ts";
 import { currentAppearance } from "./appearance.ts";
 import {
   AcceptanceTaskEventProjection,
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
-import { createConversation } from "@overseer/ui/conversation";
+import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountCallShell } from "./call-shell.ts";
 import { mountChatDrawer } from "./chat-drawer.ts";
+import { connectionLabel } from "./connection-label.ts";
 import { mountComposerAttachments, uploadProblem } from "./composer-attachments.ts";
 import { createCaptionPresenter, mountWorkStatus } from "@overseer/ui/chat-events";
 import { createWaitingMessages } from "@overseer/ui/waiting-messages";
@@ -94,18 +100,24 @@ import {
 } from "./assistant-launch.ts";
 import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
-import { AndroidThreadConnection } from "./thread-connection.ts";
+import { AndroidThreadConnection, ThreadRefused, type AndroidThread } from "./thread-connection.ts";
+import { createDraft } from "@overseer/ui/draft";
 import { createLegConnection } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
   deviceUnsentStore,
   Interrupted,
+  NeverArrived,
+  type MessageCommand,
   type UnsentMessage,
 } from "@overseer/ui/outbox";
 import { createOwnWork } from "@overseer/ui/own-work";
 import { createCallAudioControls } from "./call-audio.ts";
 import { createLiveCameraControls } from "./live-camera.ts";
 import { createMobileLiveVideoStatsPublisher } from "./live-video-stats.ts";
+import type { ControlMessage } from "./control-messages.ts";
+import { createSurfacedOutcomes } from "./surfaced-outcomes.ts";
+import { createSignOut } from "./sign-out.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import {
   liveInterruptInstruction,
@@ -211,7 +223,8 @@ type NativeBridge = {
   scanEnrollment(): Promise<EnrollmentStatus>;
   status(): Promise<EnrollmentStatus>;
   firstScreenReady(): Promise<void>;
-  revoke(): Promise<{ revoked: boolean }>;
+  /** With `local` only on this device, because the daemon does not know it any more. */
+  revoke(options?: { local: boolean }): Promise<{ revoked: boolean }>;
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<unknown>;
   getSessionCatalogStatus(): Promise<unknown>;
   getConversationPage(options: { limit: number; before?: string }): Promise<unknown>;
@@ -250,6 +263,8 @@ type NativeBridge = {
     provider: VoiceProvider;
     voiceCallId?: string;
     captureId?: string;
+    /** Only looks after something in this leg. The device goes on with the one from before. */
+    visit?: boolean;
   }): Promise<{ state: string }>;
   uploadChatAttachment(options: {
     sessionId: string;
@@ -404,9 +419,12 @@ const thread = new AndroidThreadConnection({
     chat.lost();
   },
 });
+function sendControl<T extends ControlMessage>(message: T) {
+  return Native.sendControl({ message: JSON.stringify(message) });
+}
 const btwClient = createBtwControlClient({
   send: async (message) => {
-    const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
+    const { sent } = await sendControl(message);
     return { sent };
   },
   sessionId: () => thread.identity?.sessionId,
@@ -417,7 +435,7 @@ const btwDrawer = mountBtwDrawer($("#btw-drawer-root"), {
 });
 const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
   send: async (message) => {
-    const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
+    const { sent } = await sendControl(message);
     return { sent };
   },
   ...(phoneLineController
@@ -451,8 +469,6 @@ let androidDeviceId: string | undefined;
 let isCaughtUp = false;
 /** Another leg that is connected only to be Reset. Nothing of it shows as this device's own. */
 let visiting: string | undefined;
-/** The daemon does not know this device any more. */
-let isSignedOut = false;
 let lifecycleBusy = false;
 let suspended = false;
 let enrolled = false;
@@ -462,6 +478,7 @@ let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
 let sessionConnectionLabel: string | undefined;
+let chatReach: Reach = "fine";
 const CONTROL_RECOVERY = "Voice connected · Reconnecting control";
 
 const unlockPhoneButton = $<HTMLButtonElement>("#unlock-phone-call");
@@ -488,7 +505,7 @@ const phoneInboxClient = createAndroidPhoneInboxClient({
     unlockPhoneButton.hidden = !approve;
   },
   send: async (message) => {
-    const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
+    const { sent } = await sendControl(message);
     return { sent };
   },
   onRejected: () => {
@@ -556,14 +573,18 @@ async function openPhoneInboxAction(): Promise<void> {
 
 function renderConnectionBadge() {
   connection.hidden = !enrolled;
-  connection.textContent =
-    sessionConnectionLabel ??
-    (serviceOnline === undefined ? "Checking…" : serviceOnline ? "Online" : "Offline");
-  connection.dataset.online = String(!sessionConnectionLabel && serviceOnline === true);
+  const label = connectionLabel({
+    session: sessionConnectionLabel,
+    reach: chatReach,
+    isReady: thread.ready,
+    isServiceUp: serviceOnline,
+  });
+  connection.textContent = label;
+  connection.dataset.online = String(!sessionConnectionLabel && label === "Online");
   connection.dataset.healthy = String(
     sessionConnectionLabel
       ? sessionConnectionLabel === "Connected" || voiceCall?.phase === "connecting"
-      : serviceOnline !== false,
+      : label === "Online" || label === "Checking…",
   );
   connection.dataset.short =
     sessionConnectionLabel === CONTROL_RECOVERY ? "Reconnecting" : (connection.textContent ?? "");
@@ -649,7 +670,8 @@ const renderWaitingMessages = createWaitingMessages($("#waiting-messages"), asyn
   try {
     if (!outbox.has(taskId))
       await sendCommand("TaskCancel", { reason: "Stopped from chat" }, taskId);
-    else if (!outbox.cancel(taskId)) throw new Error("This message is on its way already.");
+    else if (!(await outbox.cancel(taskId))) throw new Error("This message is on its way already.");
+    settleTable(taskId, new Error("This was not sent."));
   } catch (error) {
     showError(error);
     throw error;
@@ -658,14 +680,16 @@ const renderWaitingMessages = createWaitingMessages($("#waiting-messages"), asyn
 let stoppingTaskId: string | undefined;
 let pendingApproval: { approvalId: string; taskId: string } | undefined;
 let pendingQuestion: Extract<EventEnvelope, { type: "TaskQuestion" }> | undefined;
-let controlSerial: Promise<unknown> = Promise.resolve();
-const commandReceipts = new AndroidCommandReceipts();
-const awaitingReceipts = new Map<string, ReturnType<typeof createAndroidCommand>>();
+const commands = createCommandSender({
+  connection: () => thread.identity,
+  send: sendControl,
+});
+const sendCommand = commands.send;
 let currentActivity: VoiceOrbActivity | "connecting" = "idle";
 let voiceCallMinEpoch: number | undefined;
 let voiceCallMinSequence = 0;
 const analysisModeControl = createAnalysisModeControl(async (message) => {
-  const { sent } = await Native.sendControl({ message });
+  const { sent } = await sendControl(message);
   if (!sent) throw new Error("Control connection is not ready");
 });
 let lastAnalysisToneActive = false;
@@ -715,7 +739,7 @@ const analysisCompanion = mountAnalysisCompanion(analysisCompanionRoot, {
       thread.identity.connectionEpoch !== request.connectionEpoch
     )
       throw new Error("The connection changed");
-    const { sent } = await Native.sendControl({ message: JSON.stringify(request) });
+    const { sent } = await sendControl(request);
     if (!sent) throw new Error("Analysis action unavailable");
   },
   onSelect: async ({ requestId, analysisEpoch, turnId, view }) => {
@@ -929,7 +953,7 @@ const liveVideoStatsPublisher = createMobileLiveVideoStatsPublisher({
   getActiveSource: () => (liveCamera.currentState().active ? "camera" : "none"),
   getPeerGeneration: () => openAiPeerGeneration,
   readStats: async () => (openAiMedia?.sessionStarted ? await openAiMedia.stats() : null),
-  send: (payload) => Native.sendControl({ message: JSON.stringify(payload) }),
+  send: sendControl,
 });
 const liveCamera = createLiveCameraControls({
   toggleButton: $<HTMLButtonElement>("#live-camera-toggle"),
@@ -956,7 +980,7 @@ const liveCamera = createLiveCameraControls({
   },
   onError: showError,
 });
-const renderedLateOutcomeDeliveries = new Set<string>();
+const surfacedOutcomes = createSurfacedOutcomes(localStorage);
 const spokenLateOutcomeDeliveries = new Set<string>();
 const pendingOutcomeSpeech = new Map<string, string>();
 let outcomeSpeechDrain = Promise.resolve();
@@ -994,7 +1018,7 @@ async function sendDeliveryControl(message: ClientDeliveryControlClientMessage) 
     message.type === "client.late_outcome.retrieve"
       ? { type: "client.late_outcome.retrieve" as const, request: message.request }
       : message;
-  const sent = await Native.sendControl({ message: JSON.stringify(normalized) });
+  const sent = await sendControl(normalized);
   if (!sent.sent) throw new Error("Work status receipt was not sent");
 }
 
@@ -1015,21 +1039,8 @@ const deliveryController = createOwningClientDeliveryController({
   onPresentationError: showError,
   onLateOutcome: (delivery) => {
     const information = delivery.payload.outcome.information;
-    const storageKey = `overseer.lateOutcomeDelivery:${delivery.deliveryId}`;
-    const previouslySurfaced = localStorage.getItem(storageKey) !== null;
-    localStorage.setItem(
-      storageKey,
-      JSON.stringify({
-        sessionId: delivery.voiceSessionId,
-        threadGeneration: delivery.threadGeneration,
-        contextEpoch: delivery.contextEpoch,
-        information,
-      }),
-    );
-    if (!previouslySurfaced && !renderedLateOutcomeDeliveries.has(delivery.deliveryId)) {
-      renderedLateOutcomeDeliveries.add(delivery.deliveryId);
+    if (surfacedOutcomes.add(delivery.deliveryId))
       chatTimeline.append({ role: "assistant", text: information });
-    }
     const requestId = delivery.deliveryId.replace(/^late-outcome-recovery:/, "");
     return {
       requestId,
@@ -1084,14 +1095,12 @@ function setResult(message: string) {
 $("#dismiss-result").addEventListener("click", () => setResult(""));
 function updateComposer() {
   const instruction = taskInput.value.trim();
-  const btwQuestion = parseBtwCommand(instruction);
   taskInput.disabled = !enrolled;
   const { running } = ownWork;
   const stop = ownWork.stopTarget();
   // A message sent while she works waits its turn.
   sendTaskButton.hidden = !!running && !instruction;
-  sendTaskButton.disabled =
-    !enrolled || !instruction || (!!composerMessage && btwQuestion === null);
+  sendTaskButton.disabled = !enrolled || !instruction;
   const held = ownWork.waiting();
   renderWaitingMessages([
     ...held,
@@ -1108,9 +1117,8 @@ function updateComposer() {
     thread.ready ? thread.identity?.sessionId : undefined,
     thread.identity?.threadGeneration,
   );
-  pickAttachments.disabled =
-    !enrolled || !!composerMessage || selectedFiles.size >= MAX_ATTACHMENT_FILES;
-  if (!enrolled || composerMessage || lifecycleBusy) composerAttachments.close();
+  pickAttachments.disabled = !enrolled || selectedFiles.size >= MAX_ATTACHMENT_FILES;
+  if (!enrolled || lifecycleBusy) composerAttachments.close();
 }
 function renderActivity() {
   const value = voiceCall.phase === "ending" ? "ending" : currentActivity;
@@ -1145,12 +1153,12 @@ const seenReporter = createSeenReporter({
     document.visibilityState === "visible" &&
     chatDrawer.dataset.open === "true" &&
     chatTimeline.atLatest(),
-  report: (sessionId, throughSequence) => {
-    if (!thread.ready) return;
+  async report(sessionId, throughSequence) {
+    if (!thread.ready) return false;
     if (sessionId === thread.identity?.sessionId)
-      return void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => undefined);
+      return (await sendCommand("ClientAck", { throughSequence, seen: true })).sent;
     const seen: ConversationSeen = { type: "conversation.seen", sessionId, throughSequence };
-    void Native.sendControl({ message: JSON.stringify(seen) }).catch(() => undefined);
+    return (await sendControl(seen)).sent;
   },
 });
 const chatTimeline = mountChatTimeline(conversation, {
@@ -1174,24 +1182,24 @@ const chatTimeline = mountChatTimeline(conversation, {
     if (pinned) seenReporter.check();
   },
   onSubmitEditableTable: submitEditedTable,
+  onLostTable(markdown, because) {
+    putBackIntoComposer({ text: markdown, files: [] });
+    setResult(because);
+  },
   onRetryBrief: async (callId, sessionId) => {
-    const { sent } = await Native.sendControl({
-      message: JSON.stringify({
-        type: "session.call.brief",
-        sessionId,
-        callId,
-      }),
-    });
+    const { sent } = await sendControl({ type: "session.call.brief", sessionId, callId });
     if (!sent) throw new Error("Control is disconnected");
   },
 });
 /** Reads the shared conversation. A device that was removed keeps nothing of it. */
 async function readConversation<T>(read: Promise<unknown>, schema: { parse(input: unknown): T }) {
+  // The answer can come when this device is paired anew already.
+  const enrolment = androidDeviceId;
   try {
     return schema.parse(await read);
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;
-    if (code === "HTTP_401" || code === "HTTP_403") signedOut();
+    if (code === "HTTP_401" || code === "HTTP_403") removed(enrolment);
     throw error;
   }
 }
@@ -1208,13 +1216,17 @@ const chat = createConversation({
     updateComposer();
   },
   onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+  onMissed: applyToOwnWork,
+  onReach(reach) {
+    chatReach = reach;
+    renderConnectionBadge();
+  },
 });
 const legConnection = createLegConnection({
   next: () => chat.next(),
   connect: (leg) => connectThread(leg),
   current: () => (thread.ready || thread.opening ? thread.target?.sessionId : undefined),
-  isAllowed: () =>
-    enrolled && !isSignedOut && !suspended && !lifecycleBusy && voiceCall.phase === "idle",
+  isAllowed: () => enrolled && !suspended && !lifecycleBusy && voiceCall.phase === "idle",
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
 function closePanel() {
@@ -1277,32 +1289,49 @@ function leaveLeg() {
   btwDrawer.dismiss();
 }
 /** Nothing of the conversation stays on a device that may not see it any more. */
-function forgetChat(message?: string) {
+function forgetChat() {
   thread.forget();
   ownWork.clear();
   seenReporter.clear();
   leaveLeg();
   lastIdentity = undefined;
   publishSettingsScope();
-  chat.clear(message);
+  chat.clear();
 }
 /** Nor does what the owner wrote and it did not send. */
 function forgetUnsent() {
+  taskInput.value = "";
+  selectedFiles.clear();
+  sentTables.clear();
+  unsentOf = undefined;
+  draft.forget();
   outbox.clear();
   composerAttachments.reset();
-  selectedFiles.clear();
-  taskInput.value = "";
-  saveDraft();
   renderSelectedFiles();
 }
-function signedOut() {
-  if (isSignedOut) return;
-  isSignedOut = true;
-  forgetUnsent();
-  forgetChat(
-    `This ${isIPad ? "iPad" : "phone"} was removed from Overseer. To use it again, revoke it in Settings under Pairing and pair it anew.`,
-  );
-  void Native.disconnectControl().catch(() => undefined);
+const signOut = createSignOut({
+  storage: localStorage,
+  forget: [
+    // From here on nothing connects and nothing more can be typed.
+    () => (enrolled = false),
+    forgetUnsent,
+    forgetChat,
+    surfacedOutcomes.clear,
+    () =>
+      setResult(
+        `This ${isIPad ? "iPad" : "phone"} was removed from Overseer. Pair it again to go on.`,
+      ),
+    closePanel,
+    () => deactivatePhoneInbox("This device was removed.", { clearNotifications: true }),
+  ],
+  endCall,
+  unenroll: () => Native.revoke({ local: true }),
+  show: showApp,
+});
+/** The daemon does not know this enrolment any more. */
+function removed(enrolment: string | undefined) {
+  if (enrolled && enrolment === androidDeviceId)
+    void signOut.leave(androidDeviceId).catch(showError);
 }
 
 const chatDrawerController = mountChatDrawer(
@@ -1454,66 +1483,6 @@ function renderControls() {
   updateComposer();
 }
 
-async function sendCommandNow(
-  type: Parameters<typeof createAndroidCommand>[1],
-  payload: unknown,
-  taskId?: string,
-) {
-  if (!thread.identity) throw new Error("Not connected right now. Try again in a moment.");
-  const command = createAndroidCommand(thread.identity, type, payload, taskId);
-  if (type === "ClientAck") {
-    const sent = await Native.sendControl({ message: JSON.stringify(command) });
-    if (!sent.sent) throw new Error("Control command was not sent");
-    return { sent: true as const, duplicate: false, outcome: undefined };
-  }
-  const receipt = commandReceipts.wait(command.commandId, 30_000);
-  awaitingReceipts.set(command.commandId, command);
-  try {
-    const sent = await Native.sendControl({ message: JSON.stringify(command) });
-    if (!sent.sent) {
-      commandReceipts.reject(command.commandId, "Control command was not sent");
-      throw new Error("Control command was not sent");
-    }
-  } catch (error) {
-    commandReceipts.reject(
-      command.commandId,
-      error instanceof Error ? error.message : "Control command was not sent",
-    );
-  }
-  try {
-    return await receipt;
-  } finally {
-    awaitingReceipts.delete(command.commandId);
-  }
-}
-
-async function reconcileCommandReceipts(session: OwningClientSession) {
-  for (const command of awaitingReceipts.values()) {
-    if (thread.identity !== session) return;
-    if (
-      command.sessionId === session.sessionId &&
-      command.connectionEpoch < session.connectionEpoch
-    )
-      await Native.sendControl({
-        message: JSON.stringify({ type: "client.command.lookup", command }),
-      });
-  }
-}
-
-function sendCommand(
-  type: Parameters<typeof createAndroidCommand>[1],
-  payload: unknown,
-  taskId?: string,
-) {
-  const owner = thread.identity;
-  const operation = controlSerial.then(() => {
-    if (!owner || owner !== thread.identity) throw new Error("Control connection changed");
-    return sendCommandNow(type, payload, taskId);
-  });
-  controlSerial = operation.catch(() => undefined);
-  return operation;
-}
-
 /** Takes back what waits for the owner's answer, of one task or of all. */
 function clearTask(taskId?: string) {
   actionApprovalCard.clearPending(taskId);
@@ -1605,6 +1574,20 @@ function showPendingPrompt(
   updateComposer();
 }
 
+/** Also for what came while there was no connection, which the connection does not send again. */
+function applyToOwnWork(event: EventEnvelope) {
+  ownWork.apply(event);
+  switch (event.type) {
+    case "TaskCompleted":
+    case "TaskFailed":
+    case "TaskCancelled":
+      return clearTask(event.taskId);
+    case "TaskProgress":
+    case "TaskAccepted":
+      updateComposer();
+  }
+}
+
 function handleEvent(event: EventEnvelope, replay: boolean) {
   if (visiting) return;
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
@@ -1613,7 +1596,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
   }
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
   chat.event(event);
-  ownWork.apply(event);
+  applyToOwnWork(event);
   switch (event.type) {
     case "VoiceAnalysisModeChanged": {
       if (
@@ -1661,10 +1644,6 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       analysisAudioGate.setActive(nextActive);
       return;
     }
-    case "TaskProgress":
-    case "TaskAccepted":
-      updateComposer();
-      break;
     case "TaskDisplay":
       // Something she was asked to show, so a call does not leave it behind the closed drawer.
       if (!replay && event.payload.assets.length) chatDrawerController.open();
@@ -1673,16 +1652,11 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     case "TaskApprovalRequired":
       if (!replay) showPendingPrompt(event);
       break;
-    case "TaskCompleted":
-    case "TaskFailed":
-    case "TaskCancelled":
-      clearTask(event.taskId);
-      break;
   }
 }
 
 const approvalFiles = createApprovalFiles({
-  send: (message) => Native.sendControl({ message: JSON.stringify(message) }),
+  send: sendControl,
   sessionId: () => thread.identity?.sessionId,
 });
 const actionApprovalCard = mountActionApprovalCard(
@@ -1938,21 +1912,19 @@ async function onControlMessage(raw: string) {
       }
     }
   } else if (message.type === "command" && typeof message.commandId === "string") {
-    commandReceipts.accept(message.commandId, message.duplicate === true, message.outcome);
+    commands.accept(message.commandId, message.duplicate === true, message.outcome);
   } else if (message.type === "error") {
-    const recoveryError = message.error as { message?: unknown } | undefined;
-    const failure = new Error(
-      typeof recoveryError?.message === "string" ? recoveryError.message : "Control request failed",
-    );
-    rejectPendingLateOutcomeRequests(failure.message);
+    const error = message.error as { code?: string; message?: string } | undefined;
+    const errorMessage = error?.message ?? "Request failed";
+    // The daemon is busy or in a call, and has not decided anything.
+    const isUndecided = error?.code === "unavailable" || error?.code === "call_elsewhere";
+    rejectPendingLateOutcomeRequests(errorMessage);
     // An error before the session frame is the daemon refusing the start or resume itself.
     const wasOpening = thread.opening;
     if (wasOpening) {
-      thread.disconnect(failure.message);
+      thread.disconnect(isUndecided ? errorMessage : new ThreadRefused(errorMessage));
       deactivatePhoneInbox("Control disconnected.");
     }
-    const error = message.error as { message?: string } | undefined;
-    const errorMessage = error?.message ?? "Request failed";
     if (
       import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1" &&
       acceptanceStartupEvents.length < 64
@@ -1960,7 +1932,10 @@ async function onControlMessage(raw: string) {
       acceptanceStartupEvents.push(`control-error:${errorMessage}`);
     const isHandled =
       typeof message.commandId === "string" &&
-      commandReceipts.reject(message.commandId, errorMessage);
+      commands.reject(
+        message.commandId,
+        isUndecided ? new Error(errorMessage) : new CommandRefused(errorMessage),
+      );
     // The next try can work. A call that could not begin says so itself.
     if (!isHandled && !wasOpening) chatTimeline.append({ role: "error", text: errorMessage });
   }
@@ -2388,6 +2363,7 @@ function connectedVoiceLabel() {
 function onConnected(session: OwningClientSession) {
   if (visiting) return;
   void outbox.flush();
+  seenReporter.check();
   void chat.connected(session.sessionId).then(() => {
     if (!thread.ready || thread.identity !== session) return;
     isCaughtUp = true;
@@ -2395,6 +2371,12 @@ function onConnected(session: OwningClientSession) {
   });
 }
 
+/** The enrolment that made the connection. */
+let connectedAs: string | undefined;
+function connectControl(options: Parameters<typeof Native.connectControl>[0]) {
+  connectedAs = androidDeviceId;
+  return Native.connectControl(options);
+}
 async function connectThread(leg: ConversationLeg, voiceCallId?: string, captureId?: string) {
   const { sessionId, provider, mode } = leg;
   const isSameLeg = thread.target?.sessionId === sessionId;
@@ -2407,10 +2389,10 @@ async function connectThread(leg: ConversationLeg, voiceCallId?: string, capture
       acceptanceTaskEvents.clearForNewVoiceSession();
   }
   setSessionConnection(openAiMedia?.sessionStarted ? CONTROL_RECOVERY : "Connecting");
-  commandReceipts.rejectAll("Control connection changed before acknowledgement");
+  commands.rejectAll("Control connection changed before acknowledgement");
   try {
     const session = await thread.connect({ sessionId, provider, mode, afterSequence }, (request) =>
-      Native.connectControl({ ...request, provider, voiceCallId, captureId }),
+      connectControl({ ...request, provider, voiceCallId, captureId }),
     );
     setSessionConnection(voiceCallId === undefined ? connectedVoiceLabel() : "Connecting voice");
     void phoneInboxHost?.sync().then(phoneInboxOpener.run);
@@ -2526,6 +2508,10 @@ function stopVoice(signal = true, nativeBackgroundFence = false): Promise<void> 
   return voiceCall.end(() => releaseVoice(signal, nativeBackgroundFence));
 }
 
+async function endCall() {
+  if (voiceCall.phase === "active" || voiceCall.phase === "connecting") await stopVoice();
+}
+
 function finishConversation() {
   return voiceCall.end(() => releaseVoice(true, false, true));
 }
@@ -2634,6 +2620,7 @@ async function releaseVoice(
     await playbackAfterRelease().catch((error: unknown) => {
       endError ??= error;
     });
+  void outbox.flush();
   if (endError) throw endError;
 }
 
@@ -2646,10 +2633,13 @@ function feedbackMessage(error: unknown): string {
 }
 
 const historyBlocker = () => (voiceCall.phase === "idle" ? undefined : "End the call first.");
-/** The chat goes on by itself afterwards, in whatever leg is next. */
 async function whileHistoryChanges<T>(work: () => Promise<T>): Promise<T> {
   const blocker = historyBlocker();
   if (blocker) throw new Error(blocker);
+  return whileAway(work);
+}
+/** Uses the connection for something else. The chat goes on by itself afterwards, in its next leg. */
+async function whileAway<T>(work: () => Promise<T>): Promise<T> {
   lifecycleBusy = true;
   renderControls();
   try {
@@ -2666,18 +2656,32 @@ async function changeHistory(change: HistoryChange): Promise<unknown> {
   if (!thread.ready) await soon(legConnection.check());
   return whileHistoryChanges(() => sendHistoryChange(change));
 }
-async function sendHistoryChange(change: HistoryChange): Promise<unknown> {
+/**
+ * Does the work over a connection to this leg, of which nothing shows. It ends afterwards, and the
+ * daemon goes on with the leg from before.
+ */
+async function visit<T>(
+  { sessionId, provider }: AndroidThread,
+  work: () => Promise<T>,
+  afterSequence = 0,
+): Promise<T> {
   try {
-    const isElsewhere =
-      change.action === "reset" && change.item.sessionId !== thread.identity?.sessionId;
-    if (isElsewhere) {
-      const { sessionId, provider, lastSequence } = change.item;
+    if (sessionId !== thread.identity?.sessionId) {
       visiting = sessionId;
-      await thread.connect(
-        { sessionId, provider, mode: "resume", afterSequence: lastSequence },
-        (request) => Native.connectControl({ ...request, provider }),
+      await thread.connect({ sessionId, provider, mode: "resume", afterSequence }, (request) =>
+        connectControl({ ...request, provider, visit: true }),
       );
     }
+    return await work();
+  } finally {
+    await Native.disconnectControl().catch(() => undefined);
+    thread.forget();
+    visiting = undefined;
+    setSessionConnection();
+  }
+}
+async function sendHistoryChange(change: HistoryChange): Promise<unknown> {
+  const work = async () => {
     const { outcome } = await (change.action === "reset"
       ? sendCommand("SessionReset", {
           expectedThreadGeneration: change.item.threadGeneration,
@@ -2692,12 +2696,10 @@ async function sendHistoryChange(change: HistoryChange): Promise<unknown> {
     if (change.action === "reset" && (outcome as { status?: unknown })?.status !== "succeeded")
       throw new Error("That did not work. Nothing was changed.");
     return outcome;
-  } finally {
-    await Native.disconnectControl().catch(() => undefined);
-    thread.forget();
-    visiting = undefined;
-    setSessionConnection();
-  }
+  };
+  if (change.action === "reset") return visit(change.item, work, change.item.lastSequence);
+  if (!thread.identity) throw new Error("Not connected right now. Try again in a moment.");
+  return visit(thread.identity, work);
 }
 mountHistoryPanel(
   {
@@ -3120,6 +3122,10 @@ function openChat() {
 }
 
 async function displayApp(status: EnrollmentStatus) {
+  if (status.enrolled && signOut.hasLeft(status.deviceId)) {
+    void Native.revoke({ local: true }).catch(() => undefined);
+    status = { ...status, enrolled: false };
+  }
   renderAndroidAppVersion(status.appVersion);
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
@@ -3146,13 +3152,11 @@ async function displayApp(status: EnrollmentStatus) {
     void phoneLineController?.stop().catch(() => undefined);
   }
   syncHealthPolling();
-  if (enrolled) {
-    isSignedOut = false;
-    restoreDraft();
-    void outbox.restore();
+  if (status.enrolled && status.deviceId) void restoreUnsent(status.deviceId).catch(showError);
+  if (isIPad) {
+    if (enrolled) openChat();
+    finishInitialScreen();
   }
-  if (isIPad && enrolled) openChat();
-  finishInitialScreen();
   if (enrolled) void configureCalendar().catch(showError);
   if (isIPad) {
     appReady = true;
@@ -3182,6 +3186,7 @@ async function displayApp(status: EnrollmentStatus) {
       renderConnectionBadge();
     },
     openChat,
+    showFirstScreen: finishInitialScreen,
     offerLocation: async () => {
       await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
       await Native.callMotion?.({ offer: true }).then(renderCallMotion).catch(showError);
@@ -3237,10 +3242,18 @@ const scanButton = $("#scan");
 scanButton.addEventListener("click", () => {
   setResult("");
   void Native.scanEnrollment()
-    .then(showApp, (error) => {
-      if (error?.code === "NO_SCAN_RESULT") $("#scan-label").textContent = "Scan again";
-      else if (error?.code !== "CANCELLED") showError(error);
-    })
+    .then(
+      () => {
+        // Nothing of an earlier enrolment goes on in the new one.
+        forgetUnsent();
+        surfacedOutcomes.clear();
+        return showApp();
+      },
+      (error) => {
+        if (error?.code === "NO_SCAN_RESULT") $("#scan-label").textContent = "Scan again";
+        else if (error?.code !== "CANCELLED") showError(error);
+      },
+    )
     .catch(showError);
 });
 function toggleVoice() {
@@ -3289,7 +3302,6 @@ function renderSelectedFiles() {
       selectedFiles.delete(file);
       renderSelectedFiles();
     });
-    remove.disabled = !!composerMessage;
     pickedFiles.append(remove);
   }
   pickedFiles.hidden = !selectedFiles.size;
@@ -3335,70 +3347,120 @@ taskForm.addEventListener("submit", (event) => {
   chatDrawerController.open();
   void submitTypedTask().catch(showError);
 });
-const DRAFT_KEY = "overseer:android:draft";
+const draft = createDraft({
+  storage: localStorage,
+  key: "overseer:android:draft",
+  text: () => taskInput.value,
+});
 /** What is typed but not sent stays, also when the app is closed. */
-function saveDraft() {
-  if (taskInput.value) localStorage.setItem(DRAFT_KEY, taskInput.value);
-  else localStorage.removeItem(DRAFT_KEY);
-}
-function restoreDraft() {
-  if (!taskInput.value) taskInput.value = localStorage.getItem(DRAFT_KEY) ?? "";
+const saveDraft = () => draft.save(outbox.unstored());
+/** The enrolment that `outbox` and `draft` belong to. */
+let unsentOf: string | undefined;
+/** Brings back what this enrolment typed and did not send. */
+async function restoreUnsent(enrolment: string) {
+  if (unsentOf === enrolment) return;
+  if (unsentOf !== undefined) forgetUnsent();
+  unsentOf = enrolment;
+  const kept = draft.open(enrolment);
+  if (kept.text) taskInput.value = kept.text;
+  updateComposer();
+  const stored = await outbox.restore(enrolment, kept);
+  if (unsentOf !== enrolment || !draft.dropSent(stored)) return;
+  taskInput.value = "";
+  saveDraft();
   updateComposer();
 }
-/** This message is still in the composer, until it arrived or has to wait. */
-let composerMessage: UnsentMessage | undefined;
-function takeOutOfComposer({ text, files }: UnsentMessage) {
-  if (taskInput.value.trim() === text) taskInput.value = "";
-  for (const file of files) selectedFiles.delete(file);
-  saveDraft();
-  renderSelectedFiles();
-}
-function putBackIntoComposer({ text, files }: UnsentMessage) {
+/** The owner can have begun another message meanwhile. Both stay. */
+function putBackIntoComposer({ text, files }: Pick<UnsentMessage, "text" | "files">) {
   taskInput.value = [text, taskInput.value.trim()].filter(Boolean).join("\n\n");
   for (const file of files) selectedFiles.add(file);
+  renderSelectedFiles();
+  saveDraft();
+  updateComposer();
 }
 
+/** What the edited tables that are on their way wait for. */
+const sentTables = new Map<string, { resolve(): void; reject(error: unknown): void }>();
+/** Returns whether it was a table of the chat, which then says itself what became of it. */
+function settleTable(taskId: string, error?: unknown) {
+  const table = sentTables.get(taskId);
+  sentTables.delete(taskId);
+  if (error === undefined) table?.resolve();
+  else table?.reject(error);
+  return table !== undefined;
+}
+
+const ASK_AGAIN_MS = 60_000;
+let askElsewhereFrom = 0;
+/** A call keeps the connection, and what failed is not tried again and again. */
+const canAskElsewhere = () => voiceCall.phase === "idle" && Date.now() >= askElsewhereFrom;
+/**
+ * Whether a message arrived, only the leg knows that it was sent to. This has to be settled before
+ * the message, or a later one, goes to another leg.
+ */
+async function askElsewhere(command: MessageCommand) {
+  try {
+    return await whileAway(() => visit(command, () => commands.deliver(command)));
+  } catch (error) {
+    if (error instanceof ThreadRefused)
+      throw new Error(
+        "This may have arrived in a part of your conversation that is gone. Have a look before you send it again.",
+        { cause: error },
+      );
+    if (error instanceof NeverArrived || error instanceof CommandRefused) throw error;
+    askElsewhereFrom = Date.now() + ASK_AGAIN_MS;
+    setTimeout(() => void outbox.flush(), ASK_AGAIN_MS);
+    throw new Interrupted("Overseer is out of reach right now.", { cause: error });
+  }
+}
 const outbox = createOutbox({
   store: deviceUnsentStore(),
+  keep: draft.save,
+  warn: setResult,
   // One that was on its way before can be in the chat already, once that has everything.
-  canSend: ({ isTried }) => thread.ready && !lifecycleBusy && (!isTried || isCaughtUp),
+  canSend: ({ command }) =>
+    thread.ready &&
+    !lifecycleBusy &&
+    (!command ||
+      (isCaughtUp && (command.sessionId === thread.identity?.sessionId || canAskElsewhere()))),
   hasArrived: ({ taskId }) => chat.hasRequest(taskId),
-  send: sendMessage,
-  onChange() {
-    if (composerMessage && outbox.sending !== composerMessage) {
-      const message = composerMessage;
-      composerMessage = undefined;
-      takeOutOfComposer(message);
-    }
-    updateComposer();
+  prepare: prepareMessage,
+  async send(command) {
+    if (command.sessionId === thread.identity?.sessionId) return commands.deliver(command);
+    return askElsewhere(command);
   },
+  onChange: updateComposer,
   onSettled(message, error) {
-    if (error === undefined) {
-      if (composerMessage === message) takeOutOfComposer(message);
-    } else {
-      if (composerMessage !== message) putBackIntoComposer(message);
-      saveDraft();
-      showError(error);
-    }
-    if (composerMessage === message) composerMessage = undefined;
-    renderSelectedFiles();
+    if (settleTable(message.taskId, error) || error === undefined) return;
+    putBackIntoComposer(message);
+    showError(error);
   },
 });
 
-async function sendMessage({ taskId, text, files }: UnsentMessage) {
+const OTHER_LEG =
+  "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
+
+/** Files belong to one connection, so each new command brings them again. */
+async function prepareMessage({ taskId, commandId, text, files, sessionId }: UnsentMessage) {
+  // Another device can have changed the persona or the Brain, and then the daemon goes on in another
+  // leg. Nothing tells this device, so it asks now. Without an answer the last one still works.
+  await soon(legConnection.check()).catch(() => {});
   const session = thread.identity;
   try {
     if (!session) throw new Error("Not connected");
+    if (sessionId !== undefined && sessionId !== session.sessionId) throw new Error(OTHER_LEG);
     const attachmentIds = [];
     for (const file of files) attachmentIds.push(await uploadFile(file, session));
     if (thread.identity !== session) throw new Error("The connection changed");
-    await sendCommand(
+    return createAndroidCommand(
+      session,
       "TaskSteer",
       { instruction: text, ...(attachmentIds.length ? { attachmentIds } : {}) },
       taskId,
+      commandId,
     );
   } catch (error) {
-    if (thread.ready && thread.identity === session) throw error;
+    if (session && thread.identity === session) throw error;
     throw new Interrupted("The connection was lost. Try again in a moment.", { cause: error });
   }
 }
@@ -3415,22 +3477,23 @@ async function submitTypedTask() {
     updateComposer();
     return;
   }
-  if (composerMessage) return;
-  const message = outbox.add(instruction, [...selectedFiles]);
-  if (outbox.sending !== message) return takeOutOfComposer(message);
-  composerMessage = message;
-  // From here on the outbox keeps it.
-  localStorage.removeItem(DRAFT_KEY);
+  const files = [...selectedFiles];
+  const ids = draft.take(instruction);
+  taskInput.value = "";
+  selectedFiles.clear();
+  outbox.add(instruction, files, { ids });
   renderSelectedFiles();
 }
-async function submitEditedTable(markdown: string) {
+async function submitEditedTable(markdown: string, sessionId?: string) {
   if (!thread.ready)
     throw new Error("Not connected right now. Your changes stay here, so try again in a moment.");
+  if (sessionId !== thread.identity?.sessionId) throw new Error(OTHER_LEG);
   if (ownWork.running) throw new Error("The operator is already handling a task.");
-  await sendMessage({ taskId: crypto.randomUUID(), text: markdown, files: [] });
+  const { taskId } = outbox.add(markdown, [], { sessionId });
+  await new Promise<void>((resolve, reject) => sentTables.set(taskId, { resolve, reject }));
 }
 taskInput.addEventListener("input", () => {
-  if (!composerMessage) saveDraft();
+  saveDraft();
   updateComposer();
 });
 taskInput.addEventListener("keydown", (event) => {
@@ -3480,21 +3543,11 @@ revokeButton.addEventListener("click", () => {
     return;
   }
   if (!confirm("Revoke this device? A new one-time QR will be required.")) return;
-  deactivatePhoneInbox("This phone was revoked.", { clearNotifications: true });
-  void (
-    voiceCall.phase === "active" || voiceCall.phase === "connecting"
-      ? stopVoice()
-      : Promise.resolve()
-  )
-    .then(() => {
-      // From here on nothing connects again.
-      isSignedOut = true;
-      forgetChat();
-      forgetUnsent();
-      return Native.disconnectControl();
-    })
+  const deviceId = androidDeviceId;
+  // Without the daemon the device stays enrolled, and keeps what it has.
+  void endCall()
     .then(() => Native.revoke())
-    .then(showApp)
+    .then(() => signOut.leave(deviceId))
     .catch(showError);
 });
 
@@ -3525,11 +3578,11 @@ void Native.addListener("controlStatus", (event) => {
         },
         async () => {},
       )
-      .then((session) => {
+      .then(() => {
         setSessionConnection(mediaRecovery ? "Reconnecting voice" : connectedVoiceLabel());
         void phoneInboxHost?.sync().then(phoneInboxOpener.run);
         renderControls();
-        void reconcileCommandReceipts(session).catch(showError);
+        void commands.reconcile().catch(showError);
         void speakPendingOpenAiResults().catch(showError);
         void recoverOpenAiMedia().catch(showError);
         if (!mediaRecovery && pendingReplayAnalysisSwap && voiceCall.phase === "active") {
@@ -3567,9 +3620,10 @@ void Native.addListener("controlStatus", (event) => {
   analysisCompanion.clear({ resetConnection: true });
   thread.disconnect(message);
   if (event.terminal) {
+    if (event.code === 4003 || event.code === 401) return removed(connectedAs);
     liveCamera.invalidateOwnerProfile();
     thread.forget();
-    commandReceipts.rejectAll("The connection was refused");
+    commands.rejectAll("The connection was refused");
     setSessionConnection("Disconnected");
     if (voiceCall.phase === "active" || voiceCall.phase === "connecting")
       void stopVoice().catch(showError);
@@ -3609,7 +3663,7 @@ void Native.addListener("foregroundLost", () => {
     void stopVoice(true, true).catch(showError);
   else {
     thread.disconnect("Control suspended");
-    commandReceipts.rejectAll("Control suspended");
+    commands.rejectAll("Control suspended");
     rejectPendingLateOutcomeRequests("Control suspended");
     if (thread.target) setSessionConnection();
     updateComposer();
@@ -3620,7 +3674,6 @@ void Native.addListener("foregroundReady", (event) => {
   foregroundEpoch = new AbortController();
   const signal = foregroundEpoch.signal;
   suspended = false;
-  isSignedOut = false;
   chat.back();
   reminderStrip.refresh();
   deactivatePhoneInbox("Device resumed.");

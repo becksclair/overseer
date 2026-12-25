@@ -33,11 +33,25 @@ export function createRange<T>(keyOf: (item: T) => string) {
     fromEnd = items.length - from;
   }
   return {
-    /** Takes all items, and returns those to lay out. */
-    apply(next: readonly T[]): readonly T[] {
+    /**
+     * Takes all items, and returns those to lay out. At the end of the conversation the newest push
+     * out older ones. With `isReading` they push out nothing, and only so many go in below.
+     */
+    apply(next: readonly T[], isReading = false, most = Infinity): readonly T[] {
+      const before = items.slice(first(), last() + 1);
+      if (isReading && before.length) set(first(), last());
+      const isOpen = end === undefined;
       items = next;
-      // The end of the conversation is open until the reader leaves the first items behind.
-      if (start !== undefined) set(first(), last());
+      if (start !== undefined) {
+        // Some can be gone or part of another one. The others say where the part is now.
+        const places = new Map(items.map((item, index) => [keyOf(item), index]));
+        const now = before.map((item) => places.get(keyOf(item)));
+        const from = now.findIndex((at) => at !== undefined);
+        const to = now.findLastIndex((at) => at !== undefined);
+        if (from >= 0) set(now[from]! - from, isOpen ? Infinity : now[to]! + now.length - 1 - to);
+      }
+      const size = Math.max(most, before.length);
+      if (isReading && last() - first() >= size) set(first(), first() + size - 1);
       const at = wanted ? items.findIndex(wanted) : -1;
       wanted = undefined;
       if (at >= 0 && (at < first() || at > last())) set(at - STEP, at + STEP);

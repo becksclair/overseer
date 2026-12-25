@@ -13,11 +13,18 @@ final class ControlResume {
     int epoch;
     boolean established;
     boolean ready;
+    /** Only looks after something in this session, so that it does not become the one to go on with. */
+    private final boolean visit;
     private boolean hasSessionFrame;
     private boolean calendarRequested;
     private int attempts;
 
     ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence) {
+        this(sessionId, provider, voiceCallId, afterSequence, false);
+    }
+
+    ControlResume(String sessionId, String provider, String voiceCallId, int afterSequence, boolean visit) {
+        this.visit = visit;
         this.sessionId = sessionId;
         this.provider = provider;
         this.voiceCallId = voiceCallId;
@@ -37,6 +44,7 @@ final class ControlResume {
             .put("messageApprovalCards", 1).put("chatApprovalCards", 1)
             .put("approvalFilePreviews", 2).put("draftCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+        if (visit) message.put("visit", true);
         // The phone can join for text and actions while the same call still uses wrist audio.
         if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
             return message.put("voiceCallId", wrist.call());

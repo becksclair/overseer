@@ -39,9 +39,9 @@ describe("Android control", () => {
     });
 
     const failed = receipts.wait("command-b");
-    expect(receipts.reject("other-command", "Unrelated request failed")).toBeFalse();
+    expect(receipts.reject("other-command", new Error("Unrelated request failed"))).toBeFalse();
     expect(
-      receipts.reject("command-b", "Reset is blocked by outstanding operator work"),
+      receipts.reject("command-b", new Error("Reset is blocked by outstanding operator work")),
     ).toBeTrue();
     await expect(failed).rejects.toThrow("outstanding operator work");
   });

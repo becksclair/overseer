@@ -6,8 +6,13 @@ import type {
   ConversationPage,
   ConversationUpdates,
   EventEnvelope,
+  SessionCall,
 } from "@overseer/protocol";
-import { CONVERSATION_PAGE_DEFAULT_LIMIT, CONVERSATION_PAGE_MAX_LIMIT } from "@overseer/protocol";
+import {
+  CONVERSATION_PAGE_DEFAULT_LIMIT,
+  CONVERSATION_PAGE_MAX_LIMIT,
+  voiceTurnLeg,
+} from "@overseer/protocol";
 import { createChatProjection } from "../chat-events.ts";
 import type { WorkElsewhere } from "./model.ts";
 import type { mountChatTimeline } from "./timeline.tsx";
@@ -29,8 +34,12 @@ type Timeline = Pick<
   | "show"
 >;
 
+/** Whether the chat can go on: it is out of reach, or the daemon is too old to have it. */
+export type Reach = "fine" | "offline" | "outdated";
+
 export interface ConversationOptions {
   timeline: Timeline;
+  /** Rejects with a `code` like `HTTP_409` if the daemon answered with an error. */
   page(request: { limit: number; before?: string }): Promise<ConversationPage>;
   updates(after: string): Promise<ConversationUpdates>;
   /**
@@ -39,6 +48,13 @@ export interface ConversationOptions {
    * of its open work and what arrived during the reading. The connection does not send them again.
    */
   onNewest?: (leg: ConversationLeg, events: readonly EventEnvelope[]) => void;
+  /**
+   * An event of the leg that this device writes to came while it had no connection. The connection
+   * goes on after it, so the app hears of it only here.
+   */
+  onMissed?: (event: EventEnvelope) => void;
+  /** What the chat says about its connection, so that nothing beside it says something else. */
+  onReach?: (reach: Reach) => void;
   /** The chat has everything of this leg up to this event. */
   onReceived?: (sessionId: string, sequence: number) => void;
 }
@@ -47,6 +63,17 @@ const LOADING = "Loading your conversation…";
 const OUT_OF_REACH =
   "Overseer is out of reach right now. Your conversation is safe and appears as soon as the connection is back.";
 const OFFLINE = "Offline. New messages appear as soon as the connection is back.";
+const OUTDATED =
+  "Overseer needs an update on the computer it runs on before your conversation can appear here. It appears by itself after that, and what you write until then waits.";
+const REACH = new Map<string | undefined, Reach>([
+  [OUT_OF_REACH, "offline"],
+  [OFFLINE, "offline"],
+  [OUTDATED, "outdated"],
+]);
+
+const codeOf = (error: unknown) => (error as { code?: unknown } | null)?.code;
+/** Something was deleted, so the position that was asked for is gone. */
+const isGone = (error: unknown) => codeOf(error) === "HTTP_409";
 
 /** A short break says nothing. */
 const BREAK_MS = 4_000;
@@ -89,6 +116,21 @@ function openTask(event: EventEnvelope, before: OpenTask | undefined): OpenTask 
   }
 }
 
+/** Whether a call has got further than in the other account of it, whenever they were given. */
+const isFurther = (call: SessionCall, than: SessionCall) =>
+  (call.endedAt !== null && than.endedAt === null) ||
+  call.legs.length > than.legs.length ||
+  (call.answers?.length ?? 0) > (than.answers?.length ?? 0) ||
+  (call.brief.state === "ready" && than.brief.state !== "ready");
+
+/** Rejects what waits for something that will not come any more. */
+function createEnd() {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<never>((_, fail) => (reject = fail));
+  promise.catch(() => {});
+  return { promise, reject };
+}
+
 const bySequence = (events: readonly EventEnvelope[]) =>
   Array.from(new Map(events.map((event) => [event.eventId, event])).values()).toSorted(
     (a, b) => a.sequence - b.sequence,
@@ -112,9 +154,18 @@ export function createConversation(options: ConversationOptions) {
   /** Every request that the chat has something of. */
   const requests = new Set<string>();
   const devices = new Map<string, ConversationDevice>();
+  /** The last account of each call, and which one of all accounts that was. */
+  const heard = new Map<string, { call: ConversationCall; count: number }>();
+  let accounts = 0;
+  /** The provider connections of the calls that the chat has heard of. */
+  const voices = new Set<string>();
+  /** Some of each leg's events that are here, by which it is known how far back they go. */
+  const loaded = new Map<string, { sequence: number; at: number }[]>();
   let leg: ConversationLeg | undefined;
   /** The leg this device writes to: the one it is connected to, or else the one it was given. */
   let own: string | undefined;
+  /** All that it wrote to since the app was opened. */
+  const mine = new Set<string>();
   /** The leg whose events the app got last. */
   let told: string | undefined;
   let connected = false;
@@ -133,15 +184,38 @@ export function createConversation(options: ConversationOptions) {
   let reading = 0;
   /** Changes when this device is signed out. */
   let lives = 0;
+  let signedOut = createEnd();
   let loading: Promise<void> | undefined;
   let catchingUp: Promise<void> | undefined;
   let readingOlder: Promise<boolean> | undefined;
   let olderFailed = false;
+  /** The daemon refused the last position it was asked for. */
+  let isRefused = false;
+  /** It refused two after another, and the second is never asked for again either. */
+  let isStale = false;
+  /** So often in a row it did not take the position after which updates were asked for. */
+  let refusals = 0;
   let again: (() => void) | undefined;
   let notice: string | undefined;
+  let isOutdated = false;
   /** Why there is no connection on purpose. */
   let resting: string | undefined;
   let breakTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Every question to the daemon goes through here. */
+  async function ask<T>(question: Promise<T>): Promise<T> {
+    const life = lives;
+    try {
+      const answer = await question;
+      if (life === lives) isOutdated = false;
+      return answer;
+    } catch (error) {
+      // It is reachable and does not know the conversation at all.
+      if (life === lives) isOutdated = codeOf(error) === "HTTP_404";
+      throw error;
+    }
+  }
+  const askPage = (request: { limit: number; before?: string }) => ask(options.page(request));
 
   function project(from: Map<string, Projection>, event: EventEnvelope) {
     let projection = from.get(event.sessionId);
@@ -158,12 +232,12 @@ export function createConversation(options: ConversationOptions) {
     if (next) tasks.set(event.taskId, next);
     else tasks.delete(event.taskId);
   }
-  /** An earlier leg of this device is not elsewhere. */
+  /** An earlier leg of this device is not elsewhere, as far as its name can tell. */
   function isHere(sessionId: string) {
-    if (sessionId === own) return true;
+    if (mine.has(sessionId)) return true;
     const device = devices.get(sessionId);
-    const mine = own === undefined ? undefined : devices.get(own);
-    return Boolean(device?.name) && device?.name === mine?.name && device?.kind === mine?.kind;
+    const here = own === undefined ? undefined : devices.get(own);
+    return Boolean(device?.name) && device?.name === here?.name && device?.kind === here?.kind;
   }
   function elsewhere(sessionId: string | undefined): string | undefined {
     if (sessionId === undefined || own === undefined || isHere(sessionId)) return;
@@ -177,12 +251,14 @@ export function createConversation(options: ConversationOptions) {
           taskId,
           state,
           text,
-          place: elsewhere(sessionId) ?? "on this device",
+          // Another device can have the same name.
+          place: mine.has(sessionId) ? "on this device" : placeOf(devices.get(sessionId)),
         })),
     );
   }
   function setOwn(sessionId: string | undefined) {
     own = sessionId;
+    if (own !== undefined) mine.add(own);
     timeline.setLegs(own);
     showElsewhere();
   }
@@ -203,28 +279,86 @@ export function createConversation(options: ConversationOptions) {
   function take(event: EventEnvelope) {
     if (event.sequence <= (known.get(event.sessionId) ?? 0)) return;
     known.set(event.sessionId, event.sequence);
+    remember([event]);
     follow(event);
     for (const row of project(projections, event)) timeline.append(row);
     options.onReceived?.(event.sessionId, event.sequence);
   }
-  /** A call that belongs to a page that is not loaded comes with it. */
-  function takeCall({ sessionId, call }: ConversationCall) {
-    if (timeline.hasCall(call.callId) || Date.parse(call.startedAt) > since)
+  function remember(events: readonly EventEnvelope[]) {
+    for (const { sessionId, sequence, createdAt } of events) {
+      const of = loaded.get(sessionId) ?? [];
+      of.push({ sequence, at: Date.parse(createdAt) });
+      loaded.set(sessionId, of);
+    }
+  }
+  /** Whether everything of this leg from this event on is here. A leg's events go by time. */
+  const reachesBack = (sessionId: string, to: number) =>
+    loaded.get(sessionId)?.some(({ sequence, at }) => sequence <= to && at > since) ?? false;
+
+  /**
+   * Keeps the newest account of a call and returns it. One that was asked for before the last one
+   * came, after so many accounts, can be older than that.
+   */
+  function newestOf(call: ConversationCall, asked = Infinity): ConversationCall {
+    const { callId, legs } = call.call;
+    const last = heard.get(callId);
+    if (last && last.count > asked && !isFurther(call.call, last.call.call)) return last.call;
+    heard.set(callId, { call, count: ++accounts });
+    for (const voice of legs) voices.add(voice);
+    return call;
+  }
+  /** A call that was over before what is loaded comes with its own page. */
+  function showCall({ sessionId, call }: ConversationCall) {
+    const { callId, startedAt, endedAt } = call;
+    if (timeline.hasCall(callId) || endedAt === null || Date.parse(endedAt ?? startedAt) > since)
       timeline.setCall(call, sessionId);
   }
+  const takeCall = (call: ConversationCall, asked?: number) => showCall(newestOf(call, asked));
+  /** Words of a call that began before all that is loaded. Its card has to come with them. */
+  async function findCall({ eventId }: EventEnvelope) {
+    const voice = voiceTurnLeg(eventId);
+    if (voice === undefined || voices.has(voice) || loading) return;
+    voices.add(voice);
+    const run = reading;
+    const asked = accounts;
+    // It has just moved, so it is on the newest page.
+    const page = await askPage({ limit: CONVERSATION_PAGE_DEFAULT_LIMIT }).catch(() => undefined);
+    const found = page?.calls.find(({ call }) => call.legs.includes(voice));
+    if (run !== reading) return;
+    // The next words ask again, unless the daemon has no such call.
+    if (!page) voices.delete(voice);
+    if (!found) return;
+    const { legs } = found.call;
+    const said = page!.events.filter((event) => legs.includes(voiceTurnLeg(event.eventId) ?? ""));
+    const into = new Map<string, Projection>();
+    timeline.addHistory(
+      bySequence(said).flatMap((event) => project(into, event)),
+      [newestOf(found, asked)],
+      since,
+    );
+  }
   function receive(message: ConversationControlMessage) {
-    if (message.type === "conversation.event") take(message.event);
-    else if (message.type === "conversation.call") takeCall(message);
+    if (message.type === "conversation.event") {
+      take(message.event);
+      void findCall(message.event);
+    } else if (message.type === "conversation.call")
+      // An answer that came while it waited can have more.
+      showCall(heard.get(message.call.callId)?.call ?? message);
   }
 
   /** Returns the events in the order in which the projections need them. The chat sorts by time. */
-  function addPage(page: ConversationPage, into = new Map<string, Projection>()) {
+  function addPage(page: ConversationPage, asked: number, into = new Map<string, Projection>()) {
     before = page.before;
     since = completeSince(page);
     const events = bySequence([...page.open, ...page.events]);
     const rows = events.flatMap((event) => project(into, event));
     if (learnDevices(page.devices)) setOwn(own);
-    timeline.addHistory(rows, page.calls, since);
+    remember(events);
+    timeline.addHistory(
+      rows,
+      page.calls.map((call) => newestOf(call, asked)),
+      since,
+    );
     timeline.setOlder(before === null ? undefined : "more");
     return events;
   }
@@ -232,13 +366,15 @@ export function createConversation(options: ConversationOptions) {
     projections = new Map();
     known = new Map();
     tasks = new Map();
+    loaded.clear();
+    voices.clear();
   }
-  function addNewest(page: ConversationPage) {
+  function addNewest(page: ConversationPage, asked: number) {
     timeline.forget();
     forget();
     leg = page.leg;
     through = page.through;
-    const events = addPage(page, projections);
+    const events = addPage(page, asked, projections);
     for (const event of events) {
       known.set(event.sessionId, event.sequence);
       follow(event);
@@ -264,7 +400,7 @@ export function createConversation(options: ConversationOptions) {
       const timer = setTimeout(done, retryAfter(failures));
       function done() {
         clearTimeout(timer);
-        again = undefined;
+        if (again === done) again = undefined;
         resolve();
       }
       again = done;
@@ -274,10 +410,11 @@ export function createConversation(options: ConversationOptions) {
     breakTimer = undefined;
     notice = next;
     timeline.setNotice(notice);
+    options.onReach?.(REACH.get(notice) ?? "fine");
   }
   function outOfReach() {
     if (isAway) return say(through === undefined ? LOADING : undefined);
-    say(through === undefined ? OUT_OF_REACH : OFFLINE);
+    say(isOutdated ? OUTDATED : through === undefined ? OUT_OF_REACH : OFFLINE);
   }
   function expectConnection() {
     clearTimeout(breakTimer);
@@ -304,8 +441,8 @@ export function createConversation(options: ConversationOptions) {
   }
 
   /**
-   * Everything else that arrived so far is on the page that is read next, or it was deleted. The
-   * connection sends each event of its own leg only once.
+   * Everything else comes with the updates that are asked for next. The connection sends each event
+   * of its own leg only once.
    */
   function keepOwnWaiting() {
     waiting = waiting.filter(
@@ -324,21 +461,29 @@ export function createConversation(options: ConversationOptions) {
   }
   async function readNewest() {
     const limit = CONVERSATION_PAGE_DEFAULT_LIMIT;
-    const page = await options.page({ limit });
+    const page = await askPage({ limit });
     // Asked after the leg was named, a page has everything up to then.
-    return reachesNamed(page) ? page : options.page({ limit });
+    return reachesNamed(page) ? page : askPage({ limit });
   }
 
-  /** Reads the conversation anew, back to where the reader is. Tries until it works. */
-  function load(): Promise<void> {
+  /**
+   * Reads the conversation anew, back to where the reader is, and at first waits as after so many
+   * failures. Tries until it works. Until then the chat keeps what it has.
+   */
+  function load(failed = 0): Promise<void> {
     const run = ++reading;
     isBehind = true;
     readingOlder = undefined;
+    isStale = false;
     named = undefined;
-    keepOwnWaiting();
+    // All of it is older than what is read now, so it is on that page or was taken back.
+    waiting = [];
     loading = (async () => {
       if (through === undefined) say(LOADING);
+      if (failed) await pause(failed);
+      if (run !== reading) return;
       for (let failures = 1; ; failures++) {
+        const asked = accounts;
         try {
           const newest = await readNewest();
           const pages: ConversationPage[] = [];
@@ -348,14 +493,19 @@ export function createConversation(options: ConversationOptions) {
             const at = timeline.readingSince();
             const next = reached().before;
             if (at === undefined || next === null || completeSince(reached()) < at) break;
-            pages.push(await options.page({ limit: CONVERSATION_PAGE_MAX_LIMIT, before: next }));
+            pages.push(await askPage({ limit: CONVERSATION_PAGE_MAX_LIMIT, before: next }));
+            isRefused = false;
           }
-          addNewest(newest);
-          for (const page of pages) addPage(page);
+          addNewest(newest, asked);
+          for (const page of pages) addPage(page, asked);
+          // What came while it was read is newer than the pages.
+          for (const { call, count } of heard.values()) if (count > asked) showCall(call);
           break;
-        } catch {
+        } catch (error) {
           if (run !== reading) return;
-          outOfReach();
+          // Something was deleted between two pages. That is no outage.
+          if (!isGone(error)) outOfReach();
+          else if (failures === 1) continue;
           await pause(failures);
           if (run !== reading) return;
         }
@@ -367,15 +517,26 @@ export function createConversation(options: ConversationOptions) {
     return loading;
   }
 
+  /** Reading anew does not help if the position it gives is refused again, so that gets rarer. */
+  const refused = () => void load(refusals++);
   async function readUpdates(run: number) {
     for (;;) {
-      const updates = await options.updates(through!);
+      const asked = accounts;
+      const updates = await ask(options.updates(through!));
       if (run !== reading) return;
-      if (updates.state === "reload") return void load();
+      if (updates.state === "reload") return refused();
+      refusals = 0;
       if (learnDevices(updates.devices)) setOwn(own);
       // The connection sends its own leg itself, also what the shared history leaves out.
-      for (const event of updates.events) if (!connected || event.sessionId !== own) take(event);
-      for (const call of updates.calls) takeCall(call);
+      for (const event of updates.events) {
+        const isOwn = event.sessionId === own;
+        if (isOwn && connected) continue;
+        const isNew = event.sequence > (known.get(event.sessionId) ?? 0);
+        take(event);
+        if (isOwn && isNew && told === own) options.onMissed?.(event);
+      }
+      for (const call of updates.calls) takeCall(call, asked);
+      for (const event of updates.events) void findCall(event);
       through = updates.through;
       if (!updates.hasMore) break;
     }
@@ -403,6 +564,7 @@ export function createConversation(options: ConversationOptions) {
           return await readUpdates(run);
         } catch (error) {
           if (run !== reading) return;
+          if (isGone(error)) return refused();
           outOfReach();
           if (!wasConnected) throw error;
           if (!connected) return;
@@ -417,33 +579,80 @@ export function createConversation(options: ConversationOptions) {
   function older(all: boolean): Promise<boolean> {
     if (readingOlder) return readingOlder;
     if (before === null || loading) return Promise.resolve(false);
+    if (isStale) {
+      void load();
+      return Promise.resolve(false);
+    }
     const run = reading;
+    const asked = accounts;
     timeline.setOlder("reading");
-    const current = options
-      .page({ limit: all ? CONVERSATION_PAGE_MAX_LIMIT : CONVERSATION_PAGE_DEFAULT_LIMIT, before })
-      .then(
-        (page) => {
-          if (run !== reading) return false;
-          readingOlder = undefined;
-          olderFailed = false;
-          addPage(page);
-          return true;
-        },
-        () => {
-          if (run !== reading) return false;
-          readingOlder = undefined;
-          olderFailed = true;
-          timeline.setOlder("failed");
+    const limit = all ? CONVERSATION_PAGE_MAX_LIMIT : CONVERSATION_PAGE_DEFAULT_LIMIT;
+    const current = askPage({ limit, before }).then(
+      (page) => {
+        if (run !== reading) return false;
+        readingOlder = undefined;
+        olderFailed = isRefused = false;
+        addPage(page, asked);
+        return true;
+      },
+      (error: unknown) => {
+        if (run !== reading) return false;
+        readingOlder = undefined;
+        if (isGone(error) && !isRefused) {
+          isRefused = true;
+          void load();
           return false;
-        },
-      );
+        }
+        isStale = isGone(error);
+        olderFailed = true;
+        timeline.setOlder("failed");
+        return false;
+      },
+    );
     readingOlder = current;
     return current;
   }
 
+  async function nextLeg(): Promise<ConversationLeg> {
+    const life = lives;
+    if (!leg || loading) {
+      // Going on does not wait for the whole page.
+      if (!loading) void load();
+      const found = await askPage({ limit: 1 }).then(
+        (page) => page.leg,
+        () => undefined,
+      );
+      if (life === lives && found && loading) {
+        leg = named = found;
+        if (!connected) setOwn(found.sessionId);
+      }
+    } else {
+      const [newest] = await Promise.all([askPage({ limit: 1 }), catchUp()]);
+      if (life === lives && !loading) {
+        leg = newest.leg;
+        // Events of a leg that is new here can be later than the updates that were just read.
+        if (!known.has(leg.sessionId)) await catchUp();
+        if (!connected) {
+          setOwn(leg.sessionId);
+          if (isNewToApp(leg.sessionId)) await load();
+        }
+      }
+    }
+    for (;;) {
+      if (life !== lives) throw new Error("This device was signed out");
+      if (leg && (!loading || leg === named)) break;
+      await (loading ?? load());
+    }
+    const applied = known.get(leg.sessionId);
+    // The page that is read now has all up to where the named leg was. Otherwise the leg can have
+    // moved on after the chat was brought up to date, and that has to come over the connection.
+    if (applied === undefined || (loading && applied < leg.afterSequence)) return leg;
+    return { ...leg, afterSequence: applied };
+  }
+
   return {
     /** Shows the conversation, once it can be read. Call it when the app opens. */
-    open: load,
+    open: () => load(),
     /** The chat needs what is older, for the reader or with `all` for a search. */
     older,
     /** Where a leg is if this device does not write to it. For `elsewhere` of the timeline. */
@@ -452,39 +661,9 @@ export function createConversation(options: ConversationOptions) {
      * The leg to go on with, and where to connect to it. Ask when the app comes back or something
      * changed that the daemon chooses the leg by.
      */
-    async next(): Promise<ConversationLeg> {
-      const life = lives;
-      if (!leg || loading) {
-        // Going on does not wait for the whole page.
-        if (!loading) void load();
-        const found = await options.page({ limit: 1 }).then(
-          (page) => page.leg,
-          () => undefined,
-        );
-        if (life === lives && found && loading) {
-          leg = named = found;
-          if (!connected) setOwn(found.sessionId);
-        }
-      } else {
-        const [newest] = await Promise.all([options.page({ limit: 1 }), catchUp()]);
-        if (life === lives && !loading) {
-          leg = newest.leg;
-          // Events of a leg that is new here can be later than the updates that were just read.
-          if (!known.has(leg.sessionId)) await catchUp();
-          if (!connected) {
-            setOwn(leg.sessionId);
-            if (isNewToApp(leg.sessionId)) await load();
-          }
-        }
-      }
-      for (;;) {
-        if (life !== lives) throw new Error("This device was signed out");
-        if (leg && (!loading || leg === named)) break;
-        await (loading ?? load());
-      }
-      const { sessionId, afterSequence } = leg;
-      return { ...leg, afterSequence: Math.max(known.get(sessionId) ?? 0, afterSequence) };
-    },
+    next: (): Promise<ConversationLeg> =>
+      // The answer to a question from before can take long, and nobody waits for it any more.
+      Promise.race([nextLeg(), signedOut.promise]),
     /** The connection to this leg is ready. */
     connected(sessionId: string) {
       connected = true;
@@ -536,16 +715,20 @@ export function createConversation(options: ConversationOptions) {
       // Reading anew forgets it, and the page may be older than it.
       if (loading) waiting.push({ type: "conversation.event", event });
       take(event);
+      void findCall(event);
     },
     /** A call of the leg this device is connected to. */
     call(call: ConversationCall) {
-      if (loading) waiting.push({ type: "conversation.call", ...call });
       takeCall(call);
     },
     /** What the connection says about other legs. */
     message(message: ConversationControlMessage) {
-      if (message.type === "conversation.reload") return void load();
+      if (message.type === "conversation.reload") {
+        isRefused = false;
+        return void load();
+      }
       if (message.device && learnDevices([message.device])) setOwn(own);
+      if (message.type === "conversation.call") newestOf(message);
       if (isBehind) return void waiting.push(message);
       receive(message);
       showElsewhere();
@@ -567,7 +750,11 @@ export function createConversation(options: ConversationOptions) {
       for (;;) {
         await loading;
         const row = timeline.rowAt(place);
-        const isLoaded = before === null || since < place.at;
+        const { sessionId, sequence, at } = place;
+        // It can have been reported long after it was said.
+        const isLoaded =
+          before === null ||
+          (sequence === undefined ? since < at : reachesBack(sessionId, sequence));
         if (row && (row.isExact || isLoaded) && timeline.show(row.id)) return "shown";
         if (before === null || (isLoaded && !row)) return "gone";
         if (!(await older(true)) && !loading) return "unreachable";
@@ -577,12 +764,18 @@ export function createConversation(options: ConversationOptions) {
     clear(message?: string) {
       reading++;
       lives++;
+      signedOut.reject(new Error("This device was signed out"));
+      signedOut = createEnd();
       loading = catchingUp = readingOlder = undefined;
       again?.();
       say(undefined);
       forget();
       devices.clear();
       requests.clear();
+      heard.clear();
+      mine.clear();
+      refusals = 0;
+      isOutdated = isRefused = isStale = false;
       leg = named = through = own = told = undefined;
       before = null;
       since = Number.NEGATIVE_INFINITY;

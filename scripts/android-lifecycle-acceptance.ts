@@ -115,11 +115,13 @@ const chosenLeg = () =>
     .map(({ sessionId }) => sessionId)
     .toSorted()[0] ?? "next";
 const calls = new CallRecords(ledger.database);
+const noBriefs = { writing: () => false, canWrite: false };
 const service = createControlService({
   conversation: new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
-    calls: (sessionId) => calls.list(sessionId, { writing: () => false, canWrite: false }),
+    calls: (sessionId) => calls.list(sessionId, noBriefs),
+    call: (sessionId, callId) => calls.get(sessionId, callId, noBriefs),
     unsettledCalls: () => [],
     chooseLeg: () => {
       const sessionId = chosenLeg();
@@ -435,8 +437,9 @@ try {
   const revocationBlocked = true;
   await waitFor(says("It is not certain that this was deleted"), "visible indeterminate deletion");
   const retry = `[...document.querySelectorAll(".history-panel article button")].find((button) => button.textContent === "Try to delete again")`;
-  const indeterminateVisible = Boolean(await evaluate(`!!${retry}`));
+  // The message comes first, and the button once the history was read again.
   await waitFor(`${retry}?.disabled === false`, "the retry of a deletion");
+  const indeterminateVisible = true;
   // At once, while the app still connects to the next session.
   await click(retry);
   await waitFor(

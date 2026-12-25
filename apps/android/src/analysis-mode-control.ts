@@ -1,4 +1,5 @@
 import type { AnalysisCompanionView } from "@overseer/protocol";
+import type { ControlMessage } from "./control-messages.ts";
 
 export interface AnalysisModeControlResult {
   active: boolean;
@@ -27,7 +28,7 @@ export interface AnalysisModeControl {
 const DEFAULT_TIMEOUT_MS = 8_000;
 
 export function createAnalysisModeControl(
-  send: (message: string) => Promise<void>,
+  send: (message: ControlMessage) => Promise<void>,
   options: AnalysisModeControlOptions = {},
 ): AnalysisModeControl {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -60,15 +61,15 @@ export function createAnalysisModeControl(
         pending.set(requestId, { resolve, reject, timer });
       });
 
-      const payload: Record<string, unknown> = {
-        type: "analysis-mode.set",
+      const payload = {
+        type: "analysis-mode.set" as const,
         requestId,
         active,
         ...(forget !== undefined ? { forget } : {}),
       };
 
       try {
-        await send(JSON.stringify(payload));
+        await send(payload);
       } catch (error) {
         const entry = settleDelete(requestId);
         // Prevent an unhandled rejection if response already has a rejection handler attached below.
@@ -85,13 +86,13 @@ export function createAnalysisModeControl(
     async select(input) {
       const requestId = input.requestId ?? createId();
       const payload = {
-        type: "analysis-mode.select",
+        type: "analysis-mode.select" as const,
         requestId,
         analysisEpoch: input.analysisEpoch,
         turnId: input.turnId,
         ...(input.view !== undefined ? { view: input.view } : {}),
       };
-      await send(JSON.stringify(payload));
+      await send(payload);
     },
 
     handleResult(message) {

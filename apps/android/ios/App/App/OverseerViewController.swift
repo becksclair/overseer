@@ -218,17 +218,18 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func revoke(_ call: CAPPluginCall) {
     Task { @MainActor in
       do {
-        if let device = try Enrollment.load() {
+        if call.getBool("local") != true, let device = try Enrollment.load() {
           var request = try device.request("/v1/android/devices/self")
           request.httpMethod = "DELETE"
           do { _ = try await DeviceAPI.perform(request) } catch let error as DeviceError
             where error.code == "HTTP_401"
           {}
-          control?.close()
-          control = nil
-          try Enrollment.remove()
-          OwnerAlerts.shared.clear()
         }
+        // Nothing here needs the credential, which may be unreadable. Its removal can fail.
+        control?.close()
+        control = nil
+        OwnerAlerts.shared.clear()
+        try Enrollment.remove()
         call.resolve(["revoked": true])
       } catch { call.fail(error) }
     }

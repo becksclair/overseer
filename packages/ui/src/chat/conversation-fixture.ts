@@ -20,6 +20,10 @@ interface Item {
   at: number;
 }
 
+/** An answer with an error, as every app's client passes it on. */
+export const refusal = (status: number, message = "Refused") =>
+  Object.assign(new Error(message), { code: `HTTP_${status}` });
+
 /**
  * A stand-in for the daemon's side of the one conversation, for tests and for looking at the apps.
  * It pages, updates and reloads as the contract in `@overseer/protocol` says.
@@ -67,6 +71,11 @@ export function createFakeConversation({
     },
     setUpdatesAtOnce: (count: number) => void (updatesAtOnce = count),
     device: (device: ConversationDevice) => void devices.set(device.sessionId, device),
+    /** What the connection of this leg sends after this event. */
+    eventsOf: (sessionId: string, after: number) =>
+      log.flatMap((entry) =>
+        "eventId" in entry && entry.sessionId === sessionId && entry.sequence > after ? entry : [],
+      ),
     lastSequence: (sessionId: string) => sequences.get(sessionId) ?? 0,
     add(
       sessionId: string,
@@ -128,6 +137,13 @@ export function createFakeConversation({
       if (sessionId !== daemon.leg.sessionId)
         tell({ type: "conversation.call", sessionId, call, device: devices.get(sessionId) });
     },
+    /** Hides a request again that was already told of, after which every device reads anew. */
+    takeBack(taskId: string) {
+      items.delete(taskId);
+      log = log.filter((entry) => !("eventId" in entry && entry.taskId === taskId));
+      generation++;
+      tell({ type: "conversation.reload" });
+    },
     /** Deletes a leg, after which every device reads the conversation anew. */
     delete(sessionId: string) {
       for (const [key, { events, call }] of items)
@@ -139,7 +155,7 @@ export function createFakeConversation({
     async page({ limit, before }: { limit: number; before?: string }): Promise<ConversationPage> {
       daemon.requests.push(before === undefined ? `page ${limit}` : `older ${limit}`);
       const end = before === undefined ? Infinity : position(before);
-      if (end === undefined) throw new Error("This position is gone");
+      if (end === undefined) throw refusal(409, "This position is gone");
       const further = Array.from(items.values())
         .filter(({ moved }) => moved < end)
         .toSorted((a, b) => a.moved - b.moved);
