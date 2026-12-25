@@ -399,33 +399,35 @@ function replacesRefreshToken(body: string, token: string): boolean {
 /** A provider that names the stored sign-in it reads, which several connections can share. */
 export type StoredSignInProvider = OAuthClientProvider & { readonly signIn: string };
 
-type Renewal = { tokens: OAuthTokens | undefined; renewed: boolean };
-
-const renewals = new Map<string, { rejected: string; result: Promise<Renewal> }>();
+const renewals = new Map<string, { rejected: string; result: Promise<string | undefined> }>();
 
 /**
- * Replaces an access token that the server rejected, one renewal at a time per stored sign-in.
- * `auth` reads the stored tokens late, so a second renewal would spend the new refresh token at
- * once and could cancel the access token another request is about to use. The stored tokens are
- * therefore compared only after claiming the turn. Requests with the same rejected token share the
- * result, also when it failed.
+ * Finds the access token that replaces one the server rejected, and renews the sign-in if
+ * `mayRenew` allows it. Returns nothing when the sign-in cannot be renewed.
+ *
+ * One renewal runs at a time per stored sign-in. `auth` reads the stored tokens late, so a second
+ * renewal would spend the new refresh token at once and could cancel the access token another
+ * request is about to use. The stored tokens are therefore compared only after claiming the turn.
+ * Requests with the same rejected token share the result, also when it failed.
  */
 async function replaceAccessToken(
   provider: StoredSignInProvider,
   rejected: string,
+  mayRenew: boolean,
   options: Parameters<typeof auth>[1],
-): Promise<Renewal> {
+): Promise<string | undefined> {
   for (let other; (other = renewals.get(provider.signIn));) {
     if (other.rejected === rejected) return other.result;
     await other.result.catch(() => undefined);
   }
+  if (!mayRenew) return (await provider.tokens())?.access_token;
 
   const replace = async () => {
     const stored = await provider.tokens();
-    if (stored?.access_token !== rejected || !stored.refresh_token)
-      return { tokens: stored, renewed: false };
+    if (stored?.access_token !== rejected) return stored?.access_token;
+    if (!stored.refresh_token) return;
     await auth(provider, options);
-    return { tokens: await provider.tokens(), renewed: true };
+    return (await provider.tokens())?.access_token;
   };
   const result = replace().finally(() => renewals.delete(provider.signIn));
   renewals.set(provider.signIn, { rejected, result });
@@ -434,7 +436,8 @@ async function replaceAccessToken(
 
 /**
  * Renews an expired sign-in and repeats the request that found out. The MCP client does this too,
- * but gives up on a request whose 401 arrives while another one is being repeated.
+ * but gives up on a request whose 401 arrives while another one is being repeated. A request that
+ * was repeated once can still pick up a newer token, but never causes another renewal.
  */
 export function renewExpiredSignIn(
   provider: StoredSignInProvider,
@@ -446,24 +449,21 @@ export function renewExpiredSignIn(
     if (init?.method === "DELETE") return baseFetch(resource, init);
 
     const headers = new Headers(init?.headers);
-    let renewed = false;
-    for (;;) {
+    for (let repeated = false; ; repeated = true) {
       const response = await baseFetch(resource, { ...init, headers });
       const rejected = /^Bearer (.+)$/.exec(headers.get("authorization") ?? "")?.[1];
       if (response.status !== 401 || !rejected) return response;
-      if (renewed) {
-        throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
-      }
 
-      const replacement = await replaceAccessToken(provider, rejected, {
+      const next = await replaceAccessToken(provider, rejected, !repeated, {
         serverUrl,
         ...extractWWWAuthenticateParams(response),
         fetchFn: baseFetch,
       });
-      const next = replacement.tokens?.access_token;
-      if (!next || (next === rejected && !replacement.renewed)) return response;
+      if (!next) return response;
+      if (repeated && next === rejected) {
+        throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
+      }
 
-      renewed = replacement.renewed;
       await response.body?.cancel();
       headers.set("authorization", `Bearer ${next}`);
     }
