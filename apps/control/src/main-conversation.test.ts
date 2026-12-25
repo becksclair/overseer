@@ -16,7 +16,6 @@ import {
   renderBrainPointerTable,
   renderLivePointerIndex,
 } from "./context-pointers.ts";
-import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger, SessionAuthorizationError } from "./ledger.ts";
 import {
   append,
@@ -1040,7 +1039,7 @@ describe("showing something", () => {
         });
         if (isUpgrade) {
           // As the schema before this step left it: the recap was written without the task, and nothing links them.
-          ledger.database.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+          ledger.database.exec("PRAGMA user_version = 84");
           ledger.close();
           ledger = new Ledger(path);
         }
@@ -1108,7 +1107,7 @@ describe("showing something", () => {
           (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
         WHERE session_id = 'monday'
       `);
-      ledger.database.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+      ledger.database.exec("PRAGMA user_version = 84");
       ledger.close();
       ledger = new Ledger(path);
 

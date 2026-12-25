@@ -1,0 +1,112 @@
+import { afterEach, expect, test } from "bun:test";
+import type { ObjectiveUpdate } from "@overseer/protocol";
+import { Ledger } from "./ledger.ts";
+import { exchange, startSession } from "./main-conversation-fixture.ts";
+import { createControlService, type ControlServiceOptions } from "./service.ts";
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+const authenticate: ControlServiceOptions["authenticate"] = (request) => {
+  const who = request.headers.get("x-fixture");
+  return who === "admin" ? { kind: "admin" } : who ? { kind: "device", deviceId: who } : false;
+};
+
+function start() {
+  const ledger = new Ledger(":memory:");
+  cleanups.push(() => ledger.close());
+  startSession(ledger, "today");
+  const turn = { sessionId: "today", id: exchange(ledger, "today", "Follow my parcel", "I will.") };
+  const created = ledger.objectives.create(
+    {
+      title: "Follow the parcel",
+      goal: "The parcel is here",
+      next: { kind: "waiting", for: "event", text: "The parcel arrives" },
+      seenOpen: [],
+      evidence: [
+        { id: "left", text: "It left", sources: [{ kind: "mail", ref: "mail-7", name: "Post" }] },
+      ],
+      steps: [{ op: "add", id: "ask", text: "Ask the shop", evidence: ["left"] }],
+    },
+    { by: "kate", turn, sources: [{ kind: "mail", ref: "mail-7" }] },
+  );
+  if (!created.ok) throw new Error(created.reason);
+  const output = ledger.objectives.update(
+    created.objective.id,
+    {
+      expectedRevision: 1,
+      steps: [{ op: "output", id: "ask", kind: "message", text: "Asked", ref: "message-1" }],
+    },
+    { by: "kate", turn },
+  );
+  if (!output.ok) throw new Error(output.reason);
+
+  const service = createControlService({ ledger, authenticate });
+  cleanups.push(() => service.close());
+  const call = async (path: string, method = "GET", body?: object, who = "admin") => {
+    const response = await fetch(`http://127.0.0.1:${service.port}/v1/objectives${path}`, {
+      method,
+      headers: who ? { "x-fixture": who } : {},
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    return { status: response.status, text, body: JSON.parse(text) };
+  };
+  return { ledger, call, id: created.objective.id };
+}
+
+test("the owner reads the list and one objective on every device", async () => {
+  const { call, id } = start();
+  for (const who of ["admin", "phone"]) {
+    expect((await call("", "GET", undefined, who)).body).toMatchObject({
+      objectives: [{ id, title: "Follow the parcel", state: "waiting" }],
+    });
+    const one = await call(`/${id}`, "GET", undefined, who);
+    expect(one.body).toMatchObject({
+      objective: {
+        evidence: [{ text: "It left", sources: [{ kind: "mail", name: "Post" }] }],
+        steps: [{ outputs: [{ ref: "message-1" }] }],
+      },
+      origin: { text: "Follow my parcel" },
+    });
+    // It finds the mail again, and only the daemon does that.
+    expect(one.text).not.toContain("mail-7");
+  }
+  expect((await call("", "GET", undefined, "")).status).toBe(401);
+  expect((await call("/nothing")).status).toBe(404);
+  expect((await call("", "POST", {})).status).toBe(405);
+});
+
+test("the owner changes, pauses and ends one, and an old revision changes nothing", async () => {
+  const { ledger, call, id } = start();
+  const change = (expectedRevision: number, changes: Partial<ObjectiveUpdate>) =>
+    call(`/${id}`, "PATCH", { expectedRevision, ...changes });
+  expect(await change(2, { title: "The blue parcel" })).toMatchObject({
+    status: 200,
+    body: { ok: true, objective: { title: "The blue parcel", revision: 3, updatedBy: "user" } },
+  });
+  const late = await change(2, { title: "Parcel" });
+  expect(late).toMatchObject({
+    status: 409,
+    body: { ok: false, reason: "conflict", current: { title: "The blue parcel" } },
+  });
+  expect(late.text).not.toContain("mail-7");
+  expect((await change(3, { title: "" })).status).toBe(400);
+  expect((await change(3, { steps: [{ op: "remove", id: "ask" }] })).status).toBe(400);
+
+  const paused = await call(`/${id}/pause`, "POST", { expectedRevision: 3 });
+  expect(paused.body).toMatchObject({ ok: true, objective: { isPaused: true } });
+  const over = { expectedRevision: 4, state: "stopped", result: { text: "Not needed any more" } };
+  expect((await call(`/${id}/end`, "POST", over)).body).toMatchObject({ ok: true });
+  expect(ledger.objectives.read(id)).toMatchObject({ state: "stopped", updatedBy: "user" });
+  expect((await call(`/${id}/end`, "POST", { ...over, expectedRevision: 5 })).status).toBe(409);
+});
+
+test("without the main conversation there are no objectives", async () => {
+  const { ledger, call } = start();
+  ledger.database.run("DROP TABLE objective_sources");
+  ledger.database.run("DROP TABLE objectives");
+  expect((await call("")).status).toBe(503);
+});

@@ -71,7 +71,10 @@ function projectEvents(
   );
 }
 
-/** One page of the conversation in time order, across its legs, ending just before a position. */
+/**
+ * One page of the conversation in time order, across its legs, ending just before a position. What
+ * an objective works out stays in its own leg.
+ */
 export function readConversationHistory(
   database: Database,
   conversationId: string,
@@ -92,7 +95,7 @@ export function readConversationHistory(
         CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
         WHERE e.event_type IN (${HISTORY_EVENT_TYPES})
           AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
-          AND leg.conversation_id = ?
+          AND leg.conversation_id = ? AND leg.kind <> 'objective'
           AND ${isSharedEvent("e", "leg", KEEPS_TASK_OUT)}
         ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC
         LIMIT ?

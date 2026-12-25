@@ -61,6 +61,11 @@ export function onLegReadsWithdrawn(
   return () => void all.delete(listener);
 }
 
+const takers = new WeakMap<Database, (sessionId: string) => void>();
+/** Called in the transaction that takes a leg back, for what else holds something of it. */
+export const onLegWithdrawn = (database: Database, take: (sessionId: string) => void): void =>
+  void takers.set(database, take);
+
 /** One commit for everything a withdrawal changes. Running threads hear of it only afterwards. */
 export function inOneTransaction<T>(database: Database, work: () => T): T {
   if (database.inTransaction) return database.transaction(work)();
@@ -249,8 +254,10 @@ function cutThread(database: Database, threadId: string, after: number): void {
 }
 
 /** A leg was cleared, withheld or removed, so nothing that was read of it before may stay. */
-export const withdrawLeg = (database: Database, sessionId: string): void =>
+export function withdrawLeg(database: Database, sessionId: string): void {
   withdraw(database, "source_session_id = ?", sessionId);
+  takers.get(database)?.(sessionId);
+}
 
 /** Deletion begins. These sessions go together, so what they read of each other is not looked at. */
 export function withdrawDeletedLegs(database: Database, sessionIds: readonly string[]): void {
@@ -260,6 +267,7 @@ export function withdrawDeletedLegs(database: Database, sessionIds: readonly str
     .query("DELETE FROM leg_reads WHERE session_id IN (SELECT value FROM json_each(?))")
     .run(deleted);
   withdraw(database, "source_session_id IN (SELECT value FROM json_each(?))", deleted);
+  for (const sessionId of sessionIds) takers.get(database)?.(sessionId);
 }
 
 /** What a pointer opens to is kept out now, or was written again without a part of it. */
