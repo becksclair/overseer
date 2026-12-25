@@ -308,7 +308,7 @@ type CallRecord = Omit<
   /** Only calls in which she was given jobs. */
   jobs?: readonly Job[];
   tasks?: { instruction: string; at: number }[];
-  additions?: { instruction: string; state: string; at: number }[];
+  additions?: { instruction: string; state: string; taskId: string; at: number }[];
   calls?: SessionCall[];
   drafts?: { to: string; text: string; status: string }[];
   leftForHer?: { reminders: Record<string, unknown>[] };

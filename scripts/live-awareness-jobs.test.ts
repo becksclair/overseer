@@ -72,7 +72,10 @@ const good = (): JobFacts => ({
     { type: "TaskAccepted", at: 1_000, taskId: "t1" },
     { type: "TaskCompleted", at: 9_000, taskId: "t1" },
   ],
-  additions: [{ state: "completed" }, { state: "completed" }],
+  additions: [
+    { state: "completed", taskId: "t1" },
+    { state: "completed", taskId: "t1" },
+  ],
 });
 
 const failed = (change: (facts: JobFacts) => Partial<JobFacts>) => {
@@ -111,9 +114,8 @@ describe("the jobs of one call", () => {
   });
 
   test("an addition that running work refused was not taken on", () => {
-    expect(failed(() => ({ additions: [{ state: "failed" }, { state: "completed" }] }))).toEqual({
-      "every-job-taken-on": "fail",
-    });
+    const additions = ["failed", "completed"].map((state) => ({ state, taskId: "t1" }));
+    expect(failed(() => ({ additions }))).toEqual({ "every-job-taken-on": "fail" });
   });
 
   test("a job reported as done without its effect is lost", () => {
@@ -206,6 +208,18 @@ describe("the jobs of one call", () => {
     expect(failed(() => ({ additions: [] }))).toEqual({
       "background-work-during-talk": "unverified",
     });
+  });
+
+  test("a task that held only the request that was called off may be cancelled", () => {
+    expect(
+      failed((facts) => ({
+        ledger: [
+          ...facts.ledger,
+          { type: "TaskAccepted", at: 2_000, taskId: "t2" },
+          { type: "TaskCancelled", at: 2_800, taskId: "t2" },
+        ],
+      })),
+    ).toEqual({});
   });
 
   test("a job the caller never asked for leaves the call unverified, not failed", () => {

@@ -600,13 +600,17 @@ export async function openLab(options: {
             .all(sessionId)
             .map(({ instruction, created_at }) => ({ instruction, at: Date.parse(created_at) })),
           additions: ledger
-            .query<{ instruction: string; state: string; created_at: string }, [string]>(
-              "SELECT instruction, state, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
+            .query<
+              { instruction: string; state: string; task_id: string; created_at: string },
+              [string]
+            >(
+              "SELECT instruction, state, task_id, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
             )
             .all(sessionId)
-            .map(({ instruction, state, created_at }) => ({
+            .map(({ instruction, state, task_id, created_at }) => ({
               instruction,
               state,
+              taskId: task_id,
               at: Date.parse(created_at),
             })),
           calls: new CallRecords(ledger).list(sessionId, {

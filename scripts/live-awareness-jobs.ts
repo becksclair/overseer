@@ -54,8 +54,8 @@ export type JobFacts = {
   reminders: readonly { title: string; at: string }[];
   drafts: readonly { to: string; text: string; status: string }[];
   ledger: readonly { type: string; at: number; taskId?: string }[];
-  /** Requests put on work that was already running. */
-  additions: readonly { state: string }[];
+  /** Requests put on work that was already running, and on which task. */
+  additions: readonly { state: string; taskId: string }[];
 };
 
 /**
@@ -373,7 +373,11 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
         [...running.values()].some(({ from, to }) => line.at > from && line.at < to),
     ).length;
   const [owner, assistant] = [during("owner"), during("assistant")];
-  const stopped = ledger.filter(({ type }) => type === "TaskCancelled").length;
+  // A task that held one request may be the one called off. Losing that one wrongly fails its own job.
+  const held = new Set(additions.map(({ taskId }) => taskId));
+  const stopped = ledger.filter(
+    ({ type, taskId }) => type === "TaskCancelled" && taskId && held.has(taskId),
+  ).length;
   checks.push({
     id: "background-work-during-talk",
     status: stopped
