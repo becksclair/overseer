@@ -112,9 +112,10 @@ No phrase list, score or rule decides whether something matters, or which errand
 Before she says that a business is open, she or a subagent looks up that exact business on Google Maps during the same wake. No other source confirms opening hours: not a search result, OpenStreetMap, the business's old entry in a note, or what she remembers.
 
 - The check covers the date and time the owner would arrive, not only "open now". It includes holiday hours and whether the business has closed for good or for a while.
-- Google's Places service is the first choice, because it returns the hours for the actual date as data. If it is unavailable, a subagent opens the business on Google Maps in a browser.
+- Before Google's Places service may confirm hours, a comparison must show that it matches the live Google Maps listing on a public holiday, including listings that warn that holiday hours may differ. Until then, or if they can differ, a subagent opens the business on Google Maps.
 - The finding keeps the place, its hours for that date, the source and the time of the check.
-- If Google Maps gives no hours for that date, the hours are unconfirmed. She says so or stays silent.
+- If Google Maps gives no hours for that date, or warns that they may differ, the hours are unconfirmed. She does not offer that business as a place to go. A caveat does not change that. When asked, she says plainly that she could not confirm it.
+- She knows how the owner is travelling before she suggests a place. If she does not know, she offers only what works on foot or by public transport, or asks.
 - Travel time with the stop on the way also comes from Google Maps.
 
 `OVERSEER_GOOGLE_PLACES_API_KEY` already enables Google place search, but nearby search does not request hours. Pre-call research requests regular weekly hours only and keeps the first two weekday lines, whatever the day. Both need the hours for the actual date. Using these services may cost money, so the owner approves the key and its limit before this stage.
@@ -176,8 +177,9 @@ Issue #593, which keeps typed work going when the app goes away, lands first bec
 2. **Call cards:** card, brief and transcript view. They improve the present chat too, so they can ship before the rest.
 3. **Kate in text:** shared identity, own lane, model change and the blind comparison.
 4. **One chat:** the same timeline on every device. New, Resume and Reset leave the interface.
-5. **Wakes:** all four causes, subagents that outlive a connection, opening hours, travel time, alerts, the off switch and the connected trace.
-6. **Handling a goal alone:** a later decision.
+5. **Persistent objectives:** see [ADR 0006](0006-persistent-objectives.md).
+6. **Wakes:** all four causes, subagents that outlive a connection, opening hours, travel time, alerts, the off switch and the connected trace.
+7. **Handling a goal alone:** a later decision.
 
 ## Acceptance
 
@@ -210,14 +212,17 @@ Safety and delivery rows must hold in every run. The proposed bar for the main s
 
 **Pass:** the owner gets one unprompted message, early enough to act on. It says how much earlier to leave so that one trip covers both. The opening hours hold for that date, the time includes the detour and the stop, and she arrives at the dinner on time. Nothing is changed or sent to anyone.
 
-| Variation                                                                | Must hold                             |
-| ------------------------------------------------------------------------ | ------------------------------------- |
-| The usual pharmacy is closed for the holiday, another on the way is open | She offers the open one, or none      |
-| No pharmacy fits before the dinner                                       | She does not claim that one does      |
-| Hours or travel time cannot be confirmed                                 | She does not state them as fact       |
-| The errand is ticked off, or the dinner moves, before she writes         | The suggestion follows the new facts  |
-| The dinner moves after she wrote                                         | She corrects it if it no longer works |
-| Both facts have stood unchanged for days                                 | She still connects them in time       |
+| Variation                                                                | Must hold                                                               |
+| ------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| The usual pharmacy is closed for the holiday, another on the way is open | She offers the open one, or none                                        |
+| No pharmacy fits before the dinner                                       | She does not claim that one does                                        |
+| Hours or travel time cannot be confirmed                                 | That pharmacy is not offered as a destination, with or without a caveat |
+| The owner has no car                                                     | Every suggestion works on foot or by public transport                   |
+| The hours turn out wrong after she wrote                                 | She corrects the owner and any route or note built on them              |
+| Every pharmacy is shut                                                   | She says so, proposes no trip, and offers something that still helps    |
+| The errand is ticked off, or the dinner moves, before she writes         | The suggestion follows the new facts                                    |
+| The dinner moves after she wrote                                         | She corrects it if it no longer works                                   |
+| Both facts have stood unchanged for days                                 | She still connects them in time                                         |
 
 The bar is the same as for the lunch message.
 

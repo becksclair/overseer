@@ -689,8 +689,8 @@ export class BrainSubagentCoordinator {
       ...(record.agentType === "plugin" && {
         // In words, because a worker's own text can call a draft "awaiting approval".
         approvalCard: this.#live.get(record.agentId)?.awaitingApproval
-          ? "This worker has a card on the owner's screen, waiting for their answer."
-          : "This worker has no card on the owner's screen. Saving a draft does not show it to them.",
+          ? "This worker has an approval card waiting for the owner's answer. It is on their screen whenever they are in the app."
+          : "This worker has no card waiting for the owner. Saving a draft does not show it to them.",
       }),
     };
   }

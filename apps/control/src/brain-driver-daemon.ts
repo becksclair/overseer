@@ -194,7 +194,7 @@ export async function until(read: () => boolean, timeoutMs = 5_000): Promise<voi
   }
 }
 
-export function enrollPhone(ledger: Ledger, deviceId: string) {
+export function enrollPhone(ledger: Ledger, deviceId: string, credential = "a".repeat(43)) {
   const enrollment = ledger.createAndroidEnrollmentTicket({
     origin: "https://fixture.invalid",
     displayName: "Fixture",
@@ -202,7 +202,7 @@ export function enrollPhone(ledger: Ledger, deviceId: string) {
   ledger.enrollAndroidDevice({
     ticket: JSON.parse(enrollment.payload).ticket,
     deviceId,
-    credential: "a".repeat(43),
+    credential,
     displayName: "Fixture",
   });
 }

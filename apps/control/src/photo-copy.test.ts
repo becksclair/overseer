@@ -47,10 +47,10 @@ describe.skipIf(!sharp)("a copy to send as a photo", () => {
   });
 
   test("is made smaller until it fits", async () => {
-    const photo = await phonePhoto(3000, 4000);
-    const copy = (await photoCopy(photo, { maxBytes: 40_000 }))!;
-    expect(copy.bytes.byteLength).toBeLessThanOrEqual(40_000);
-    expect(copy.width).toBeLessThan(2000);
+    const photo = await phonePhoto(600, 800);
+    const copy = (await photoCopy(photo, { maxBytes: 3000 }))!;
+    expect(copy.bytes.byteLength).toBeLessThanOrEqual(3000);
+    expect(copy.width).toBeLessThan(600);
     await expect(photoCopy(photo, { maxBytes: 100 })).rejects.toThrow("too large");
   });
 

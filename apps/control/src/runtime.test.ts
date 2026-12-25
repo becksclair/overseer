@@ -7321,9 +7321,13 @@ test("another command's acceptance never releases foreground tool authority", as
   }
 });
 
-test.each(["replaced", "revoked"])(
-  "an enrolled Android reminder binding is denied once its owner is %s",
-  async (change) => {
+test.each([
+  ["reconnected", "untrusted"],
+  ["handed over and back", "denied"],
+  ["revoked", "denied"],
+])(
+  "a reminder read typed on an enrolled phone, once its owner is %s, is %s",
+  async (change, kind) => {
     const offered = Promise.withResolvers<OperatorToolBinding | undefined>();
     const admit = Promise.withResolvers<void>();
     class ReminderOperator extends FakeOperator {
@@ -7387,7 +7391,15 @@ test.each(["replaced", "revoked"])(
       expect(await early).toMatchObject({ kind: "untrusted", source: "reminders" });
       expect(reads).toHaveBeenCalledTimes(1);
 
-      if (change === "replaced") {
+      if (change !== "revoked") {
+        if (change === "handed over and back")
+          runtime.appendEvent(sessionId, connectionEpoch, {
+            eventId: "handed-over",
+            source: "system",
+            ingestionPolicy: "eligible",
+            type: "SessionOwnerChanged",
+            payload: { owner: "none" },
+          });
         second = await Inbox.open(url, headers);
         second.socket.send(JSON.stringify({ type: "resume", ...session, lastSeenSequence: 0 }));
         expect((await second.type("session")).connectionEpoch).toBeGreaterThan(connectionEpoch);
@@ -7396,11 +7408,9 @@ test.each(["replaced", "revoked"])(
         expect(first.socket.readyState).toBe(WebSocket.OPEN);
       }
       expect(
-        await reminderBinding.invoke("list_reminders", {}, { toolCallId: "stale-read" }),
-      ).toMatchObject({
-        kind: "denied",
-      });
-      expect(reads).toHaveBeenCalledTimes(1);
+        await reminderBinding.invoke("list_reminders", {}, { toolCallId: "later-read" }),
+      ).toMatchObject({ kind });
+      expect(reads).toHaveBeenCalledTimes(kind === "denied" ? 1 : 2);
     } finally {
       admit.resolve();
       first.socket.close();

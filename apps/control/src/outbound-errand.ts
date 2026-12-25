@@ -12,6 +12,7 @@ import { withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
+  PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   phoneErrandPolicySchema,
@@ -1390,7 +1391,6 @@ function extractStructuredOutcomeFromTranscript(
     orderOrDetails: active.brief.orderOrDetails,
     theUsual: active.brief.theUsual,
     preferredTime: active.brief.preferredTime,
-    openingHours: active.brief.openingHours,
     escalated: active.escalated,
     lastEscalationQuestion: active.lastEscalation?.question,
     callbackDeadlineAt: active.policy?.callbackDeadlineAt,
@@ -1596,7 +1596,9 @@ function briefToSnapshot(
     orderOrDetails: truncateChars(baseOrderOrDetails, 1_000),
     ...(brief.theUsual ? { theUsual: truncateChars(brief.theUsual, 600) } : {}),
     ...(brief.preferredTime ? { preferredTime: truncateChars(brief.preferredTime, 160) } : {}),
-    ...(brief.openingHours ? { openingHours: truncateChars(brief.openingHours, 240) } : {}),
+    ...(brief.openingHours
+      ? { openingHours: truncateChars(brief.openingHours, PHONE_ERRAND_OPENING_HOURS_MAX_CHARS) }
+      : {}),
     ...(brief.venueAddress ? { venueAddress: truncateChars(brief.venueAddress, 240) } : {}),
     officialBusiness: brief.officialBusiness,
     clientNameForExternalParty: truncateChars(brief.clientNameForExternalParty, 120),
@@ -1952,7 +1954,6 @@ function callbackAnswers(
     orderOrDetails: matchedErrand.brief?.orderOrDetails,
     theUsual: matchedErrand.brief?.theUsual,
     preferredTime: matchedErrand.brief?.preferredTime,
-    openingHours: matchedErrand.brief?.openingHours,
     callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
     phoneSessionId,
     isCallback: true,
@@ -2066,6 +2067,51 @@ async function readBoundedResponseJson(
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(combined));
 }
 
+type GooglePlaceHours = {
+  businessStatus?: string;
+  regularOpeningHours?: { weekdayDescriptions?: string[] };
+  /** The next seven days, with holiday and other special hours applied. */
+  currentOpeningHours?: {
+    weekdayDescriptions?: string[];
+    specialDays?: { date?: { year?: number; month?: number; day?: number } }[];
+  };
+};
+
+const splitWeekday = (description: string): [day: string | undefined, hours: string] => {
+  const [, day, hours] = /^(\w+):\s+(.+)$/u.exec(description.trim()) ?? [];
+  return day && hours ? [day, hours] : [undefined, description.trim()];
+};
+
+/** The whole usual week, led by any closure and the special dates of the next seven days. */
+function googlePlaceHours(place: GooglePlaceHours): string | undefined {
+  const parts: string[] = [];
+  if (place.businessStatus === "CLOSED_PERMANENTLY") return "Permanently closed";
+  if (place.businessStatus === "CLOSED_TEMPORARILY") parts.push("Temporarily closed");
+  if (place.businessStatus === "FUTURE_OPENING") parts.push("Not open yet");
+
+  const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
+    if (!date?.year || !date.month || !date.day) continue;
+    const at = new Date(Date.UTC(date.year, date.month - 1, date.day));
+    const weekday = at.toLocaleDateString("en", { weekday: "long", timeZone: "UTC" });
+    const hours = upcoming.find(([day]) => day === weekday)?.[1];
+    if (hours) parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours}`);
+  }
+
+  const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  if (!usual.length && upcoming.length) parts.push("Next seven days only");
+  const week: { from?: string; to?: string; hours: string }[] = [];
+  for (const [day, hours] of usual.length ? usual : upcoming) {
+    const previous = week.at(-1);
+    if (day && previous?.from && previous.hours === hours) previous.to = day;
+    else week.push({ from: day, hours });
+  }
+  for (const { from, to, hours } of week)
+    parts.push(from ? `${to ? `${from}–${to}` : from}: ${hours}` : hours);
+
+  return parts.join("; ") || undefined;
+}
+
 /**
  * Helper adapter wrapping Google Places (`places.googleapis.com/v1/places:searchText` with phone &
  * hours fields) or a fallback `PlaceSearch` into an `OutboundResearchSourceFn` for `"places_web"`.
@@ -2104,6 +2150,7 @@ export function createPlacesWebResearchSource(options: {
         const body: Record<string, unknown> = {
           textQuery: rawLookupQuery,
           pageSize: 3,
+          languageCode: "en",
         };
         if (center) {
           body.locationBias = {
@@ -2116,7 +2163,7 @@ export function createPlacesWebResearchSource(options: {
             "content-type": "application/json",
             "x-goog-api-key": options.googlePlacesApiKey,
             "x-goog-fieldmask":
-              "places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.regularOpeningHours",
+              "places.id,places.displayName,places.formattedAddress,places.internationalPhoneNumber,places.businessStatus,places.regularOpeningHours,places.currentOpeningHours",
           },
           body: JSON.stringify(body),
           redirect: "error",
@@ -2129,19 +2176,20 @@ export function createPlacesWebResearchSource(options: {
             MAX_GOOGLE_PLACES_RESPONSE_BYTES,
           )) as
             | {
-                places?: Array<{
-                  id?: string;
-                  displayName?: { text?: string };
-                  formattedAddress?: string;
-                  internationalPhoneNumber?: string;
-                  regularOpeningHours?: { weekdayDescriptions?: string[] };
-                }>;
+                places?: Array<
+                  GooglePlaceHours & {
+                    id?: string;
+                    displayName?: { text?: string };
+                    formattedAddress?: string;
+                    internationalPhoneNumber?: string;
+                  }
+                >;
               }
             | undefined;
           for (const place of data?.places ?? []) {
             const name = place.displayName?.text?.trim();
             const phone = normalizeE164PhoneNumber(place.internationalPhoneNumber);
-            const hours = place.regularOpeningHours?.weekdayDescriptions?.slice(0, 2).join("; ");
+            const hours = googlePlaceHours(place);
             if (name || phone) {
               hits.push({
                 source: "places_web",
@@ -3642,7 +3690,10 @@ export class OutboundErrandOrchestrator {
             ? truncateChars(collapseWhitespace(await scrubStrict(raw.venueName, scrubOpts)), 200)
             : undefined;
           const scrubbedHours = raw.openingHours
-            ? truncateChars(collapseWhitespace(await scrubStrict(raw.openingHours, scrubOpts)), 240)
+            ? truncateChars(
+                collapseWhitespace(await scrubStrict(raw.openingHours, scrubOpts)),
+                PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
+              )
             : undefined;
           const scrubbedAddress = raw.address
             ? truncateChars(collapseWhitespace(await scrubStrict(raw.address, scrubOpts)), 240)
