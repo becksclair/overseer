@@ -169,10 +169,14 @@ export function readableConversation(database: Database, sessionId: string): str
     .get(sessionId)?.conversation_id;
 }
 
-/** Removes what the archive kept for search. Safe before the table exists. */
-export function purgeArchivedTranscript(database: Database, sessionId: string): void {
+/** Removes what the archive kept for search in one pass. Safe before the table exists. */
+export function purgeArchivedTranscripts(database: Database, sessionIds: readonly string[]): void {
   if (tableExists(database, "archived_transcripts"))
-    database.query("DELETE FROM archived_transcripts WHERE session_id = ?").run(sessionId);
+    database
+      .query(
+        "DELETE FROM archived_transcripts WHERE session_id IN (SELECT value FROM json_each(?))",
+      )
+      .run(JSON.stringify(sessionIds));
 }
 
 type Work = { sessionId: string; kind: WorkKind; refId: string };
@@ -282,7 +286,7 @@ export class MainConversation {
   leave(sessionId: string): void {
     if (!this.id || !this.has(sessionId)) return;
     this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
-    purgeArchivedTranscript(this.#database, sessionId);
+    purgeArchivedTranscripts(this.#database, [sessionId]);
     withdrawLeg(this.#database, sessionId);
   }
 
@@ -328,7 +332,7 @@ export class MainConversation {
         SET cleared_at = ?, cleared_through_sequence = ?, withheld = 0 WHERE session_id = ?
       `)
       .run(now, throughSequence, sessionId);
-    purgeArchivedTranscript(this.#database, sessionId);
+    purgeArchivedTranscripts(this.#database, [sessionId]);
     withdrawLeg(this.#database, sessionId);
   }
 

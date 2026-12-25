@@ -9,10 +9,11 @@ import {
 import { readSharedMessages } from "./conversation-history.ts";
 import { withdrawPointer } from "./leg-reads.ts";
 import {
+  createConversationTables,
   EVENT_TASK,
   isPrivateWork,
   MainConversation,
-  purgeArchivedTranscript,
+  purgeArchivedTranscripts,
   settleSource,
   tableExists,
 } from "./main-conversation.ts";
@@ -92,7 +93,7 @@ export function writeArchive(database: Database, sessionId: string): boolean {
   const pointers = new ContextPointerStore(database, { ensureSchema: false });
   const existing = pointers.getByRef(sessionId, "archived_session", sessionId);
   // Looking for a transcript reads all of them. Without a pointer there is none.
-  if (existing) purgeArchivedTranscript(database, sessionId);
+  if (existing) purgeArchivedTranscripts(database, [sessionId]);
   const remove = () => existing && pointers.deletePointer(existing.pointerId);
   let archive: Archive;
   try {
@@ -132,6 +133,11 @@ export function writeArchive(database: Database, sessionId: string): boolean {
     ...(existing && { lastTouchedAt: existing.lastTouchedAt }),
   });
   // The pointer has room for the first words and the recaps. A search still finds the rest.
+  writeSearchText(database, sessionId, archive);
+  return true;
+}
+
+const writeSearchText = (database: Database, sessionId: string, archive: Archive) =>
   database.query("INSERT INTO archived_transcripts (session_id, text) VALUES (?, ?)").run(
     sessionId,
     scrubPointerText(
@@ -141,7 +147,34 @@ export function writeArchive(database: Database, sessionId: string): boolean {
       { preserveNewlines: true },
     ),
   );
-  return true;
+
+/**
+ * Creates a lost search table again and fills it from what the archived sessions still share.
+ * Belongs in a transaction.
+ */
+export function restoreArchiveSearch(database: Database): void {
+  createConversationTables(database);
+  // An archive without a pointer shares nothing.
+  for (const leg of database
+    .query<{ sessionId: string; through: number; endedBy: string }, []>(`
+      SELECT leg.session_id AS sessionId, leg.archived_through_sequence AS through,
+        leg.joined_at AS endedBy
+      FROM conversation_legs leg JOIN context_pointers cp
+        ON cp.parent_session_id = leg.session_id AND cp.ref_id = leg.session_id
+          AND cp.kind = 'archived_session'
+      WHERE leg.archived_through_sequence > 0 AND leg.withheld = 0
+        AND cp.created_at > leg.cleared_at
+    `)
+    .all()) {
+    let archive: Archive;
+    try {
+      archive = readArchive(database, leg.sessionId, leg);
+    } catch {
+      new MainConversation(database).withhold(leg.sessionId);
+      continue;
+    }
+    if (archive.messages.length > 0) writeSearchText(database, leg.sessionId, archive);
+  }
 }
 
 /**

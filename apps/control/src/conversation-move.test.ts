@@ -45,6 +45,11 @@ function oldLedger() {
   return { directory, path, backup: `${path}.v80-before-main-conversation` };
 }
 
+const texts = (ledger: Ledger) =>
+  ledger.database
+    .query("SELECT session_id, text FROM archived_transcripts ORDER BY session_id")
+    .all();
+
 function using<T>(path: string, read: (ledger: Ledger) => T): T {
   const ledger = new Ledger(path);
   try {
@@ -294,6 +299,40 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       const answer = JSON.stringify(await opening);
       expect(answer).toContain("bakery");
       expect(answer).not.toContain("trampoline");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("a lost archive search comes back with what the sessions still share", async () => {
+    const { path } = oldLedger();
+    const before = using(path, (ledger) => {
+      const all = texts(ledger);
+      excludeTask(ledger, "kate-only-queued", "task-periscope");
+      reset(ledger, "kate-pending");
+      ledger.conversation.leave("marta-reset");
+      expect(texts(ledger)).toHaveLength(all.length - 3);
+      return texts(ledger);
+    });
+    expect(before).not.toBeEmpty();
+    for (const lost of [
+      ["archived_transcripts"],
+      ["archived_transcripts", "context_pointers_fts"],
+    ]) {
+      using(path, ({ database }) => {
+        for (const table of lost) database.run(`DROP TABLE ${table}`);
+      });
+      using(path, (ledger) => expect(texts(ledger)).toEqual(before));
+    }
+
+    const ledger = new Ledger(path);
+    try {
+      startSession(ledger, "today");
+      const { search } = pointerTools(ledger, "today");
+      const found = async () => JSON.stringify(await search("trampoline"));
+      expect(await found()).toContain("ptr_");
+      excludeTask(ledger, "kate-queued", "task-trampoline");
+      expect(await found()).not.toContain("ptr_");
     } finally {
       ledger.close();
     }

@@ -119,12 +119,13 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { settleIngestion } from "./conversation-archive.ts";
+import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
 import { moveToMainConversation } from "./conversation-move.ts";
 import {
   hasMainConversation,
   MainConversation,
-  purgeArchivedTranscript,
+  purgeArchivedTranscripts,
+  tableExists,
 } from "./main-conversation.ts";
 import { backupLedger } from "./ledger-backup.ts";
 import { AndroidEnrollmentLedger } from "./ledger-android-enrollment.ts";
@@ -983,14 +984,12 @@ export class Ledger {
       throw new Error(
         `Database schema ${version} is newer than supported schema ${SCHEMA_VERSION}`,
       );
-    const hasContextPointersFts = Boolean(
-      this.database
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'context_pointers_fts'",
-        )
-        .get(),
-    );
-    if (version === SCHEMA_VERSION && hasContextPointersFts) return;
+    const hasContextPointersFts = tableExists(this.database, "context_pointers_fts");
+    if (version === SCHEMA_VERSION) {
+      const isArchiveLost = !tableExists(this.database, "archived_transcripts");
+      if (isArchiveLost) this.transaction(() => restoreArchiveSearch(this.database));
+      if (hasContextPointersFts) return;
+    }
 
     // The first change waits for a copy of the database as it was. Without one there is no move:
     // the sessions stay on their own, as before, and the next start tries again.
@@ -8530,6 +8529,10 @@ export class Ledger {
         .run(JSON.stringify(["all", row.command_id]), generation - 1, row.command_id, now);
     }
 
+    purgeArchivedTranscripts(
+      this.database,
+      frozen.map((session) => session.session_id),
+    );
     const events: EventEnvelope[] = [];
     for (const expected of frozen) {
       const current = this.session(expected.session_id);
@@ -8569,7 +8572,6 @@ export class Ledger {
       purgeCallEpisodes(this.database, expected.session_id);
       purgeCallRecords(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);
-      purgeArchivedTranscript(this.database, expected.session_id);
       this.phoneErrands.purgeSession(expected.session_id);
       this.database
         .query(`
