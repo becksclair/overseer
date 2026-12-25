@@ -653,7 +653,7 @@ export const withoutWords = ({
   plugins,
   number,
   outcome,
-  ...(cards && { cards: cards.map(({ to: _, ...card }) => card) }),
+  ...(cards && { cards: cards.map((card) => ({ ...card, to: undefined })) }),
   sources: [],
   isHidden: true,
 });
