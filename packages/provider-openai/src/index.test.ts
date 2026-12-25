@@ -272,6 +272,9 @@ const earlierSnapshot: ContextSnapshot = {
   metrics: { dialogue: budget(12, 12_000, 2, 13), tasks: budget(8, 4_000, 0, 0) },
 };
 
+/** Long enough for a turn that has gone quiet to count as finished. */
+const pastTurnGap = () => Bun.sleep(TIMING.userTurnGapMs * 3);
+
 function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   const live = harness({ intent: "none", ...options });
   function speak(role: "user" | "assistant", start: number, end: number, text = "Ordinary speech") {
@@ -1488,6 +1491,48 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
   });
 
+  test("a bare fact reaches her silently, with no word on what to do with it", async () => {
+    const live = harness();
+    await live.start();
+    const note = (brief: string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key: "reminder-card:1",
+        brief,
+        bare: true,
+      });
+    const long = `The card was approved: ${"water the plants ".repeat(40)}`.trim();
+    note("A card is waiting.");
+    note(long);
+    expect(live.appends("thinking").map(({ content }) => content)).toEqual([
+      "A card is waiting.",
+      long,
+    ]);
+    expect(live.appends("commentary")).toBeEmpty();
+    expect(live.appends("instructions")).toBeEmpty();
+    // Two tool calls waiting on one card report it twice over.
+    note(long);
+    expect(live.appends("thinking")).toHaveLength(2);
+  });
+
+  test("a card's state survives a compaction, and the cut is marked", async () => {
+    const live = harness();
+    await live.start();
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: "reminder-card:1",
+      brief: `Waiting for an answer: ${"a card to water the plants ".repeat(12)}`,
+      bare: true,
+    });
+    for (const usage_ratio of [0.92, 0.31])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+    const restated = live.appends("instructions").at(-1)!.content as string;
+    expect(restated).toContain("Latest watch update: Waiting for an answer");
+    expect(restated).toMatch(/… \S[^\n]*\nstate>>>$/u);
+  });
+
   test("a rule Overseer enforces is told as one, once she stops speaking", async () => {
     const live = harness();
     await live.start();
@@ -1727,6 +1772,138 @@ describe("OpenAiLiveGateway", () => {
     const [, tail] = parts.at(-1)!.split(/Its last part: /u);
     expect(parts.at(-1)).toContain(`came in ${parts.length} parts`);
     expect([...parts.slice(0, -1), tail].join("")).toBe(summary);
+  });
+
+  describe("a result and the owner's speech", () => {
+    const summary = "The basil order is cancelled.";
+
+    async function conversation() {
+      const live = dialogueHarness();
+      await live.start();
+      async function send(output: object = { status: "completed", summary }) {
+        await live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId: "item_1",
+          output,
+        });
+      }
+      const sentId = () => live.appends("commentary").at(-1)!.event_id;
+      /** Live says where on the session clock what was sent arrived. */
+      const acknowledge = (startMs: number) =>
+        live.push({
+          type: "session.commentary.appended",
+          client_event_id: sentId(),
+          start_ms: startMs,
+          end_ms: startMs + 200,
+        });
+      async function outcome(startMs: number, output?: object) {
+        await send(output);
+        acknowledge(startMs);
+      }
+      /** What she was told about the result, besides the result itself. */
+      const notes = () =>
+        live
+          .appends("thinking")
+          .map((frame) => String(frame.content))
+          .filter((content) => content.includes(summary));
+      return { ...live, send, sentId, acknowledge, outcome, notes };
+    }
+
+    test("is noted once when it arrives while the owner is talking", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while you are there, ");
+      await live.outcome(1_500);
+      live.speak("user", 1_600, 3_000, "look at the thyme too.");
+      expect(live.notes()).toEqual([]);
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+
+      live.speak("user", 5_000, 6_000, "Thanks.");
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+    });
+
+    test.each([
+      ["began", 1_000],
+      ["ended", 2_000],
+    ])("is not noted when it only touches where their words %s", async (_, startMs) => {
+      const live = await conversation();
+      live.speak("user", 1_000, 2_000, "Look at the thyme too.");
+      await live.outcome(startMs);
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is not noted when they interrupt her telling it and she finishes afterwards", async () => {
+      const live = await conversation();
+      await live.outcome(500);
+      live.speak("assistant", 700, 1_100, "So the basil order ");
+      live.speak("user", 1_000, 1_500, "Sorry, one moment.");
+      await pastTurnGap();
+      live.speak("assistant", 1_700, 2_400, "is cancelled.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is not noted when she told it in a gap between their phrases", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And one more thing.");
+      await live.outcome(1_600);
+      live.speak("assistant", 1_900, 2_500, "The basil order is cancelled.");
+      live.speak("user", 2_700, 2_900, "Great.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is noted when she told it over their words", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while you are there, ");
+      await live.outcome(1_600);
+      live.speak("assistant", 1_900, 2_500, "The basil order is cancelled.");
+      live.speak("user", 2_200, 3_000, "look at the thyme too.");
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+    });
+
+    test("is noted once when Live places it after the turn has closed", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while ");
+      await live.send();
+      live.speak("user", 1_600, 3_000, "you are there, look at the thyme.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+      live.acknowledge(1_500);
+      expect(live.notes()).toHaveLength(1);
+      live.speak("user", 5_000, 6_000, "So?");
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+    });
+
+    test("is let go when Live refuses it", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while ");
+      await live.send();
+      live.push({
+        type: "error",
+        error: { code: "invalid", message: "too long", client_event_id: live.sentId() },
+      });
+      // Nothing would place a refused result. If something did, it is no longer waiting.
+      live.acknowledge(1_500);
+      live.speak("user", 1_600, 3_000, "you are there, look at the thyme.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is not noted for an acknowledgement that carries no result", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while you are there, ");
+      await live.outcome(1_500, { status: "queued" });
+      live.speak("user", 1_600, 3_000, "look at the thyme too.");
+      const before = live.appends("thinking").length;
+      await pastTurnGap();
+      expect(live.appends("thinking").slice(before)).toEqual([]);
+    });
   });
 
   test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {
@@ -3266,6 +3443,29 @@ describe("Decisions judges", () => {
       })(input),
     ).toBe("complete");
     expect(errors).toHaveLength(1);
+  });
+
+  test("the reply judge is told what was left to the voice, apart from the reply", async () => {
+    const { bodies, fetcher } = answering([{ choice: "complete", confidence: 0.9 }]);
+    const judge = createReplyJudge({ apiKey: "key", fetch: fetcher });
+    const asked = ["Count the files", "And when is the dentist?"];
+    const leftToVoice = "The dentist is in your calendar, so please say when.";
+    await judge({ asked, reply: "Two hundred", leftToVoice });
+    await judge({ asked, reply: "", leftToVoice });
+    const [beside, alone] = bodies.map((body) =>
+      body.input.slice(1 + asked.length).map((message: any) => ({
+        role: message.role,
+        text: typeof message.content === "string" ? message.content : message.content[0].text,
+      })),
+    );
+    const handover = {
+      role: "developer",
+      text: expect.stringContaining("leaves to the voice assistant"),
+    };
+    const note = { role: "assistant", text: leftToVoice };
+    expect(beside).toEqual([{ role: "assistant", text: "Two hundred" }, handover, note]);
+    // A reply that was all for the voice adds no empty message of its own.
+    expect(alone).toEqual([handover, note]);
   });
 
   test("a spoken answer is matched to the choices offered, question by question", async () => {
