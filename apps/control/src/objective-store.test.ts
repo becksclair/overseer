@@ -11,8 +11,10 @@ import type {
 } from "@overseer/protocol";
 import { searchPointersArgsSchema } from "./context-pointer-peek.ts";
 import { renderLivePointerIndex } from "./context-pointers.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { readConversationHistory } from "./conversation-history.ts";
 import { Ledger } from "./ledger.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
   append,
   beginDeletion,
@@ -24,6 +26,7 @@ import {
 } from "./main-conversation-fixture.ts";
 import type { ObjectiveAuthor } from "./objective-changes.ts";
 import { ObjectiveStore } from "./objective-store.ts";
+import { recordSources } from "./source-labels.ts";
 
 const NOW = "2026-03-02T09:00:00.000Z";
 const at = (time: string) => new Date(time).toISOString();
@@ -725,6 +728,15 @@ function withTwoTurns(world = open()) {
   return { world, start, later, objective: second };
 }
 
+/** A request shows a file on the screen of its owner. */
+const showFile = (ledger: Ledger, sessionId: string, taskId: string) =>
+  append(ledger, sessionId, {
+    type: "TaskDisplay",
+    payload: { text: "", assets: [] },
+    taskId,
+    ingestionPolicy: "exclude",
+  });
+
 /** Kate, who works in the leg of this objective. */
 const heard = ({ id: sessionId }: Objective): ObjectiveAuthor => ({
   ...kate,
@@ -1074,6 +1086,38 @@ describe("forgetting", () => {
     for (const { id } of [first!, second!]) expect(world.store.read(id)!.evidence).toEqual([]);
   });
 
+  test("a request that showed something stays, and goes once it is found to have used a camera", () => {
+    const { world, start, later, objective } = withTwoTurns();
+    const { ledger, store } = world;
+    // A check in its own leg has no request there.
+    const own = { sessionId: objective.id, id: "check-1" };
+    world.update(
+      objective,
+      { evidence: [{ id: "own", text: "The label is torn", sources: [] }] },
+      { ...kate, turn: own },
+    );
+    for (const { sessionId, id } of [start.turn, later.turn, own]) {
+      recordSources(ledger.database, sessionId, id, [mail]);
+      showFile(ledger, sessionId, id);
+    }
+    const kept = store.read(objective.id)!;
+    expect(kept).toMatchObject({
+      revision: 3,
+      evidence: [{ id: "sent" }, { id: "lost" }, { id: "own" }],
+    });
+    expect(store.origin(kept)).toMatchObject({ text: "Follow the return of my lamp" });
+
+    for (const { sessionId, id } of [later.turn, own])
+      recordTaskSources(ledger.database, sessionId, id, "kept-out");
+    expect(store.read(objective.id)).toMatchObject({
+      origin: start.turn,
+      evidence: [{ id: "sent" }],
+      latest: { text: "", isRemoved: true },
+    });
+    recordTaskSources(ledger.database, "today", start.turn.id, "kept-out");
+    expect(store.read(objective.id)).toMatchObject({ origin: null, isUnconfirmed: true });
+  });
+
   test("a turn in its own leg can be taken back too", () => {
     const world = open();
     const first = world.create(world.asked("Follow the return"));
@@ -1114,6 +1158,43 @@ describe("forgetting", () => {
     excludeTask(world.ledger, "today", later.turn.id);
     expect(reads()).toEqual({ n: 0 });
   });
+});
+
+const beforeObjectives = "DROP TABLE objective_sources; DROP TABLE objectives;";
+test.each([
+  [85, beforeObjectives],
+  [84, beforeObjectives],
+  [83, `${beforeObjectives} ALTER TABLE coding_worker_jobs DROP COLUMN send_task;`],
+])("a ledger of schema %i can keep objectives about what it has", (version, before) => {
+  const world = open();
+  const showed = world.asked("Show me the receipt of the lamp");
+  const sawCamera = world.asked("Look whether the parcel is at the door");
+  for (const { turn } of [showed, sawCamera]) showFile(world.ledger, "today", turn.id);
+  recordSources(world.ledger.database, "today", showed.turn.id, [mail]);
+  recordSources(world.ledger.database, "today", sawCamera.turn.id, "kept-out");
+  const tables = () =>
+    world.ledger.database
+      .query("SELECT name FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+      .all();
+  const current = tables();
+  world.ledger.database.exec(`${before} PRAGMA user_version = ${version};`);
+
+  world.restart();
+  const { database } = world.ledger;
+  expect(database.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+  expect(database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(tables()).toEqual(current);
+  expect(world.store.list()).toEqual([]);
+
+  const objective = world.create(showed);
+  expect(world.store.origin(objective)).toMatchObject({ text: "Show me the receipt of the lamp" });
+  const input = {
+    title: "Wait for the parcel",
+    goal: "The parcel is in the house",
+    next: { kind: "wake" as const },
+    seenOpen: [objective.id],
+  };
+  expect(refused(world.store.create(input, sawCamera))).toBe("source_unavailable");
 });
 
 describe("a leg of the main conversation", () => {
