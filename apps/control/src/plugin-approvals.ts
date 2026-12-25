@@ -307,9 +307,9 @@ export class PluginApprovals {
     options: {
       signal?: AbortSignal;
       /**
-       * Whether the same owner still has this conversation open. A worker can outlive the turn that
-       * started it: the owner may still answer a message it asked about, and it may still look up
-       * what came of it.
+       * Whether the same owner still has this conversation. A worker can outlive the turn that
+       * started it: the owner may still answer what it asked about, and it may still look up what
+       * came of it. What it may do without asking ends with the turn.
        */
       ownerStays?: () => boolean;
       /**
@@ -353,7 +353,7 @@ export class PluginApprovals {
       const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
       const withMessage = message !== undefined;
       const outlivesTurn =
-        withMessage || (decision === "allow" && tool.annotations?.readOnlyHint === true);
+        withMessage || decision !== "allow" || tool.annotations?.readOnlyHint === true;
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
       const to = message && recipients(message);
