@@ -27,6 +27,8 @@ import {
   Inbox,
   managerFor,
   openAiCall,
+  operatorFinish,
+  operatorReply,
   resetCommand,
   taskCommand,
 } from "./runtime-fixture.ts";
@@ -541,13 +543,30 @@ async function lookAtTheCamera() {
 }
 
 /** She hands a job over by voice, with the last words of the call. */
-const handOver = (providerCallId: string) =>
+const handOver = (providerCallId: string, providerSessionId = call.providerSessionId) =>
   runtime.handleOpenAiFunctionCall({
     ...call,
+    providerSessionId,
     providerCallId,
     name: "delegate_to_operator",
     instruction: "Report readiness",
   });
+
+const completed = () =>
+  ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskCompleted").length;
+
+/** The words of the call that the work she hands over is given. */
+const handedTail = async (providerCallId: string, leg?: string) => {
+  const before = operator.actions.length;
+  await handOver(providerCallId, leg);
+  await until(() => operator.actions.length > before);
+  const sent = operator.actions.at(-1)!;
+  const finished = completed();
+  operatorReply(operator, `${providerCallId}-reply`, "Ready, submarine and all.");
+  operatorFinish(operator, providerCallId);
+  await until(() => completed() > finished);
+  return JSON.stringify(sent.kind === "prompt" && sent.transcriptTail?.items);
+};
 
 const dialogueOf = (index: number) =>
   realtime.created[index]!.contextSnapshot.dialogue.map(({ text }) => text).toReversed();
@@ -952,7 +971,8 @@ test("a call with a look and a Reset gives neither to anything that comes later"
   await say("assistant", "Tulips, to go with the submarine.", 5_500, []);
   await say("user", "What is on the screen?", 6_000, []);
   await say("assistant", "A pistachio airship.", 6_500, "kept-out");
-  const gone = /marzipan|submarine|kayak|tulips|pistachio|airship|not shown here\.\)/u;
+  const words = /marzipan|submarine|kayak|tulips|pistachio|airship/u;
+  const gone = new RegExp(`${words.source}|not shown here\\.\\)`, "u");
   const side = (callId?: string) =>
     JSON.stringify(readBtwContextSnapshot(ledger.database, "voice-1", 12, callId));
   // The call that goes on keeps what it said since, and no other reader gets any of the call.
@@ -960,28 +980,36 @@ test("a call with a look and a Reset gives neither to anything that comes later"
   expect(side(up)).toContain("A pistachio airship.");
   expect(side(up)).not.toContain("marzipan");
   expect(side()).not.toMatch(gone);
+  // So does work that it hands over, and no work of another call.
+  const own = await handedTail("report");
+  expect(own).toContain("A pistachio airship.");
+  expect(own).not.toContain("marzipan");
   await openAiCall(runtime, "DELETE", { connectionEpoch });
 
   const episode = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
-  expect(episode.summary).toBe(PARTIAL);
-  // Nothing of it was read, so it draws on nothing, which is not the same as unknown.
+  // Work asked for since the Reset keeps its title, and no result.
+  expect(episode.summary).toBe(`Completed: Report readiness. ${PARTIAL}`);
+  // No word of it was read, so it draws on nothing, which is not the same as unknown.
   expect(episode.sources).toEqual([]);
 
   realtime.providerSessionId = "rtc_voice_2";
   await openAiCall(runtime, "POST", {
     connectionEpoch: await connect("voice-1", { type: "resume" }),
   });
-  expect(JSON.stringify(realtime.created.at(-1))).not.toMatch(gone);
+  // What the work since the Reset answered is not cleared, and is kept out like a look.
+  expect(JSON.stringify(realtime.created.at(-1))).not.toMatch(words);
   expect(
     ledger.database
       .query("SELECT cause FROM hindsight_call_limits WHERE provider_session_id = 'rtc_voice_2'")
       .all(),
   ).toEqual([]);
-  expect(JSON.stringify(readSharedMessages(ledger.database, "voice-1"))).not.toMatch(gone);
+  expect(await handedTail("later", "rtc_voice_2")).not.toMatch(words);
+  const shared = readSharedMessages(ledger.database, "voice-1").filter(({ isHidden }) => !isHidden);
+  expect(JSON.stringify(shared)).not.toMatch(words);
 
-  startSession(ledger, "friday");
-  const { peek, search } = pointerTools(ledger, "friday");
-  expect(JSON.stringify(ledger.contextPointers.listPointers("friday"))).not.toMatch(gone);
+  startSession(ledger, "monday");
+  const { peek, search } = pointerTools(ledger, "monday");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("monday"))).not.toMatch(gone);
   expect(JSON.stringify(await peek(episode.pointerId))).not.toMatch(gone);
   expect(await search("submarine tulips airship")).toMatchObject({ matches: [] });
   ledger.database
@@ -992,16 +1020,40 @@ test("a call with a look and a Reset gives neither to anything that comes later"
     `)
     .run(new Date(Date.now() + 1_000).toISOString());
   writeArchive(ledger.database, "voice-1");
-  expect(readArchivedText(ledger.database, "voice-1") ?? "").not.toMatch(gone);
+  expect(readArchivedText(ledger.database, "voice-1") ?? "").not.toMatch(words);
 
-  // The recap holds no word of the call, so hearing it is hearing nothing of that session.
+  // A call that hears the title has heard of that session.
+  await callFriday();
+  expect(toldOf("friday")).toEqual(["voice-1"]);
+});
+
+/** A call in another session, which is told the recaps of the others. */
+async function callFriday() {
+  startSession(ledger, "friday");
   realtime.providerSessionId = "rtc_friday";
   await openAiCall(runtime, "POST", {
     sessionId: "friday",
     connectionEpoch: await connect("friday", { type: "resume" }),
   });
+}
+const toldOf = (sessionId: string) =>
+  ledger.database
+    .query<{ source: string }, [string]>(
+      "SELECT source_session_id AS source FROM call_reads WHERE session_id = ?",
+    )
+    .all(sessionId)
+    .map(({ source }) => source);
+
+test("a recap with no word of its call tells a later call of no session", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  sockets.at(-1)!.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+  await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+  await say("user", "Order the tulips now.", 5_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")!.summary).toBe(PARTIAL);
+  await callFriday();
   expect(realtime.created.at(-1)!.persona.effectiveLiveInstructions).toContain(PARTIAL);
-  expect(ledger.database.query("SELECT * FROM call_reads").all()).toEqual([]);
+  expect(toldOf("friday")).toEqual([]);
 });
 
 test("a recap that is taken back while a fork is made does not reach it", async () => {

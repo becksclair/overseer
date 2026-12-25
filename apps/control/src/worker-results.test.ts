@@ -1062,6 +1062,8 @@ describe("through the runtime", () => {
     const opened = JSON.stringify(await pointerTools(ledger, "second").peek(pointerId));
     expect(opened).toContain("(This reply is not shown here.)");
     expect(opened).not.toContain("€342.60");
+    // After a Reset the work is of a thread that is gone, and is not told, masked or whole.
+    expect(coordinator.workerResults(SESSION, 2, {})).toEqual([]);
   });
 
   test("the next Brain turn of an owner's call carries a finished background result once", async () => {
