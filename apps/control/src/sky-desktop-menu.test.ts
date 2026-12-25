@@ -124,7 +124,15 @@ test("another look shows no commands when none were listed or none are left", as
   service.menus.commands = [command("File/Save…")];
   const gone = await invoke("desktop_observe", {});
   expect(gone).not.toHaveProperty("menuCommands");
-  expect(gone).toMatchObject({ menuNote: expect.stringMatching(/^1 menu commands .* gone/u) });
+  expect(gone).toMatchObject({ menuNote: expect.stringMatching(/gone.*: 1\./u) });
+  // Without a complete read, a missing command may just not have been shown.
+  observation = (await observe()).id;
+  await invoke(LIST, { observation });
+  Object.assign(service.menus, { commands: [], complete: false });
+  const partial = await invoke("desktop_observe", {});
+  if (partial.kind !== "observation") throw new Error(partial.kind);
+  expect(partial.menuNote).toMatch(/may still exist.*did not show all/u);
+  expect(partial.menuNote).not.toContain("gone");
 });
 
 test("repeated commands keep their warnings and fit on a page", async () => {
@@ -140,7 +148,7 @@ test("repeated commands keep their warnings and fit on a page", async () => {
   if (again.kind !== "observation") throw new Error(again.kind);
   const shown = again.menuCommands!.length;
   expect(shown).toBeLessThan(900);
-  expect(again.menuNote).toContain(`${900 - shown} more commands`);
+  expect(again.menuNote).toContain(`not repeated here: ${900 - shown}.`);
   expect(again.menuNote).toMatch(/does not have the keyboard.*can be missing/u);
   const { id } = again.observation;
   expect(await invoke(PRESS, { observation: id, command: shown })).toMatchObject({

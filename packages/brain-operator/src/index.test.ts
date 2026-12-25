@@ -4289,6 +4289,25 @@ describe("Fireworks foreground Brain", () => {
     expect(wire.join()).not.toContain("An open list shows");
   });
 
+  test("desktop calls an open list whole only when the look was not a search", async () => {
+    const popup = observedView("Untitled");
+    popup.observation.elements.push({
+      id: 60,
+      role: "menu_item",
+      layer: "menu",
+      states: [],
+      label: "Rich Text Document",
+      box: [10, 20, 100, 18],
+    } as (typeof popup.observation.elements)[number]);
+    const { wire } = await actionSequence([
+      ["click", { x: 20, y: 20 }, popup],
+      ["observe", { find: "Rich" }, popup],
+    ]);
+    const note = (at: number) => JSON.parse(wire[at]!).at(-1).content;
+    expect(note(1)).toContain("An open list shows every choice");
+    expect(note(2)).not.toContain("An open list shows every choice");
+  });
+
   test("desktop remembers the title of a command pressed from another look", async () => {
     const again = {
       ...observedView("Draft"),

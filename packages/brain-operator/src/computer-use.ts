@@ -2217,7 +2217,8 @@ class StepHistory {
       completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
       listedWindow ||= kind === "windows" && Array.isArray(row?.windows) && row.windows.length > 0;
-      offers ||= openChoices(row).length > 0;
+      // A search shows only the choices that match it.
+      offers ||= !frame.original.arguments.find && openChoices(row).length > 0;
       if (row?.kind === "menu" && Array.isArray(row.commands) && menu !== "listed") {
         if (row.commands.some((command) => command?.disabled !== true)) menu = "listed";
         else if (row.commands.length > 0) menu = "disabled";

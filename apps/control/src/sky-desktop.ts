@@ -569,10 +569,13 @@ export function skyDesktop(
     observed.menu = { ...menu, shown: new Set(page.commands.map(({ id }) => id)) };
     const gone = listed.size - new Set(rows.map(({ command }) => command)).size;
     const menuNote = [
-      gone > 0 && `${gone} menu commands listed before are gone or have another title now.`,
+      gone > 0 &&
+        (menu.complete
+          ? `Menu commands listed before that are gone or have another title now: ${gone}.`
+          : `Menu commands listed before that this read did not find: ${gone}. They may still exist.`),
       page.remaining > 0 &&
-        `${page.remaining} more commands listed before are not repeated here. List them again to use one.`,
-      page.commands.length > 0 && page.note,
+        `Commands listed before that are not repeated here: ${page.remaining}. List them again to use one.`,
+      (page.commands.length > 0 || !menu.complete) && page.note,
     ]
       .filter(Boolean)
       .join(" ");
