@@ -622,6 +622,23 @@ test("the daemon starts although a wake cannot be written", async () => {
   expect(runs).toHaveLength(2);
 });
 
+/** One objective learned something, and there is a run of another one. */
+async function twoObjectives() {
+  const daemon = world();
+  const { create, asked, update, runs } = daemon;
+  const other = await create({ next: { kind: "wake", at: iso(900) } });
+  const later = asked("The page needs a login");
+  await update(other, fact("It needs a login"), later);
+  const id = await create({ ...hourly, title: "Follow the parcel" });
+  const readOther = () =>
+    expect(runs[0]!.read(other)).toMatchObject({ evidence: [{ text: "It needs a login" }] });
+  const forget = async () => {
+    excludeTask(daemon.ledger, "today", later.turn.id);
+    await settle();
+  };
+  return { ...daemon, other, id, run: runs[0]!, turn: later.turn, readOther, forget };
+}
+
 describe("an interruption", () => {
   test.each(["restart", "crash"] as const)(
     "a %s during a look records it as failed and continues from the last recorded step",
@@ -782,6 +799,62 @@ describe("an interruption", () => {
     });
     excludeTask(ledger, "today", first.turn.id);
     expect(JSON.stringify(read(id))).not.toContain("login");
+  });
+
+  test("what a run read in another objective stands behind what it writes", async () => {
+    const { other, id, run, turn, read, readOther, forget } = await twoObjectives();
+    readOther();
+    const latest = { text: "It needs a login" };
+    const written = run.update({ expectedRevision: 1, latest }, { sources: [] });
+    if (!written.ok) throw new Error(written.reason);
+    expect(written.objective.latest).toMatchObject({
+      from: expect.arrayContaining([turn, { sessionId: other, id: other }]),
+      sources: [{ kind: "mail" }],
+    });
+    await forget();
+    expect(JSON.stringify(read(id))).not.toContain("login");
+  });
+
+  test("a run that read what is forgotten in another objective starts again", async () => {
+    const { id, run, read, readOther, forget, at, runs } = await twoObjectives();
+    readOther();
+    await at(1);
+    await forget();
+    expect(run.signal.aborted).toBe(true);
+    await run.finish(saw("It needs a login"));
+    expect(JSON.stringify(read(id))).not.toContain("login");
+    await at(2);
+    expect(runs).toHaveLength(2);
+  });
+
+  test("an unsaved result does not bring back what was forgotten in another objective", async () => {
+    // Read as a whole, or in one of its checks that no turn stands for.
+    for (const isWhole of [true, false]) {
+      const daemon = await twoObjectives();
+      const { other, id, run, read, readOther, forget, reconcile, refuseWrites } = daemon;
+      if (isWhole) readOther();
+      const from = isWhole ? [] : [{ sessionId: other, id: "check-1" }];
+      const writeAgain = refuseWrites("objectives");
+      await run.finish({ ...saw("It needs a login"), read: from });
+      writeAgain();
+      await forget();
+      await reconcile();
+      expect(read(id).lastCheck).toMatchObject({
+        outcome: "completed",
+        text: "",
+        isRemoved: true,
+      });
+      expect(JSON.stringify(read(id))).not.toContain("login");
+    }
+  });
+
+  test("a run reads nothing of an unconfirmed plan of another objective", async () => {
+    const { create, runs, ledger, store, read } = world();
+    const other = await create({ next: { kind: "wake", at: iso(900) } });
+    await create({ title: "Follow the parcel" });
+    excludeTask(ledger, "today", read(other).origin!.id);
+    expect(store.read(other)).toMatchObject({ title: "Watch the shoe page" });
+    expect(runs[0]!.read(other)).toMatchObject({ title: "Objective", isUnconfirmed: true });
   });
 
   test("a deleted one leaves no run and no wake behind", async () => {

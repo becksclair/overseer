@@ -362,7 +362,9 @@ export class ObjectiveStore {
       if (!current || current.lastCheck?.runId === check.runId) return;
       const now = this.#now().toISOString();
       const { runId, outcome } = check;
-      const isRemoved = authorTurns(check.author).some((turn) => !isReadable(this.#database, turn));
+      const isRemoved =
+        check.isRemoved ||
+        authorTurns(check.author).some((turn) => !isReadable(this.#database, turn));
       const isDiscarded = !isObjectiveOpen(current) && !check.hasEndedIt;
       const text = isDiscarded ? DISCARDED : isRemoved ? "" : check.text;
       const evidence = isDiscarded ? [] : check.evidence;
@@ -574,6 +576,8 @@ export type CheckRecord = {
   chosen?: readonly (string | undefined)[];
   /** It ended the objective itself. */
   hasEndedIt?: boolean;
+  /** Something it had read was forgotten before it was saved. */
+  isRemoved?: boolean;
 };
 
 const DISCARDED = "The objective ended before this check did, so the check was discarded";

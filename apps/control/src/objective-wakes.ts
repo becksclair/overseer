@@ -14,7 +14,13 @@ import {
   type ObjectiveToolOffer,
   type ObjectiveTools,
 } from "./objective-authority.ts";
-import { objectiveSources, objectiveTurns, type ObjectiveAuthor } from "./objective-changes.ts";
+import {
+  authorTurns,
+  objectiveSources,
+  objectiveTurns,
+  seenByOthers,
+  type ObjectiveAuthor,
+} from "./objective-changes.ts";
 import {
   isDue,
   setObjectiveAlarm,
@@ -49,7 +55,11 @@ export type PreparedObjectiveRun = {
   origin: ObjectiveOrigin | null;
   /** These read or write to the owner. There are no others. */
   tools: ObjectiveTools;
-  read: () => Objective | undefined;
+  /**
+   * This objective as it is now, or another one. What another one says may only reach the run through
+   * here, so that all that is behind it also stands behind what the run writes.
+   */
+  read: (id?: string) => Objective | undefined;
   update: Bound<"update">;
   correct: Bound<"correct">;
   end: Bound<"end">;
@@ -73,7 +83,7 @@ export type ObjectiveRunner = {
 type OpenRun = {
   claim: RoutineClaim;
   abort: AbortController;
-  /** The objective, in each version that the run was given. */
+  /** The objective and any other that it read, in each version that it was given. */
   seen: Objective[];
   /** The wakes that it decided on. */
   chosen: (string | undefined)[];
@@ -84,11 +94,22 @@ type OpenRun = {
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
 
 /** What a run writes can repeat anything that it was given, so all of that stands behind it. */
-const authorOf = ({ seen }: OpenRun, { sources, read = [] }: RunSources): ObjectiveAuthor => ({
-  by: "kate",
-  sources: joinSources([sources, ...seen.map(objectiveSources)]),
-  read: [...read, ...seen.flatMap(objectiveTurns)],
-});
+function authorOf({ claim, seen }: OpenRun, { sources, read = [] }: RunSources): ObjectiveAuthor {
+  const own = objectiveIdOf(claim);
+  // Another one can be deleted as a whole, or lose something that has no turn.
+  const others = seen.filter(({ id }) => id !== own).map(({ id }) => ({ sessionId: id, id }));
+  return {
+    by: "kate",
+    sources: joinSources([sources, ...seen.map(objectiveSources)]),
+    read: [...read, ...seen.flatMap(objectiveTurns), ...others],
+  };
+}
+
+/** The daemon's own words in one stay. They draw on nothing. */
+const withoutWords = (record: CheckRecord): CheckRecord =>
+  record.author.by === "overseer"
+    ? record
+    : { ...record, text: "", evidence: [], author: { by: "overseer" }, isRemoved: true };
 
 /** The objective says why. This record outlives what it was about, so it has no words of it. */
 const FAILED: RoutineOutcome = { status: "failed", error: "The check failed or was cut off" };
@@ -185,14 +206,23 @@ export class ObjectiveWakes {
   }
 
   #changed(id: string, isForgotten: boolean): void {
+    if (isForgotten) this.#forget(id);
     const run = this.#open.get(id);
-    if (run) {
+    if (run && !run.isInterrupted && !run.hasEndedIt) {
       const objective = this.#store.readable(id);
-      if (isForgotten || !objective) this.#interrupt(id, "Something it rests on was removed");
-      else if (!run.hasEndedIt && (objective.isPaused || !isObjectiveOpen(objective)))
-        run.abort.abort();
+      if (!objective || objective.isPaused || !isObjectiveOpen(objective)) run.abort.abort();
     }
     this.#onArmed();
+  }
+
+  /** Nothing that a run had read of this objective may come back through what it still writes. */
+  #forget(id: string): void {
+    for (const [runId, { id: written, record }] of this.#unsaved)
+      if (written === id || authorTurns(record.author).some(({ sessionId }) => sessionId === id))
+        this.#unsaved.set(runId, { id: written, record: withoutWords(record) });
+    for (const [reading, { seen }] of this.#open)
+      if (seen.some((objective) => objective.id === id))
+        this.#attempt(() => this.#interrupt(reading, "Something it rests on was removed"));
   }
 
   /** An answer from then on no longer counts. */
@@ -349,10 +379,12 @@ export class ObjectiveWakes {
           });
         },
       },
-      read: () => {
-        const current = this.#store.readable(id);
-        if (current) run.seen.push(current);
-        return current;
+      read: (wanted = id) => {
+        signal.throwIfAborted();
+        const current = this.#store.readable(wanted);
+        const shown = current && seenByOthers(current);
+        if (shown) run.seen.push(shown);
+        return shown;
       },
       update: (input, drawnOn) => {
         const result = answered(this.#store.update(id, input, by(drawnOn)));
