@@ -447,6 +447,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     "El control del ordenador está apagado. Pídele que lo encienda para manejar su Mac.",
   androidScreenNotNeeded:
     "Este turno no necesita la pantalla del móvil ofrecida. Atiende la petición con normalidad.",
+  androidScreenUnclear:
+    "Estas palabras pueden referirse a la pantalla del móvil que ha ofrecido o a otra cosa que te está enseñando, y no dicen a cuál. La pantalla del móvil no se ha leído para ellas y sigue disponible.",
   desktopUnverifiedRest: "No he podido verificar el resto de esa petición del Mac.",
   desktopUnverifiedOutcome: "No he podido verificar el resultado de esa petición del Mac.",
   desktopStopUpdate:

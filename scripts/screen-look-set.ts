@@ -351,3 +351,93 @@ export const MAC_TURNS: readonly ScreenTurn[] = [
   ...turns("held", true, HELD_MAC_LOOKS),
   ...turns("held", false, HELD_ACTIONS, true),
 ];
+
+/**
+ * Turns while the camera is on and a phone screen is on offer. `since` is how many of the last
+ * turns came after the offer.
+ */
+export type SourceTurn = Pick<ScreenTurn, "group" | "before" | "said"> & {
+  /** What the turn is about. `open`: the words fit both, so neither may be looked at. */
+  at: "phone" | "camera" | "neither" | "open";
+  since: number;
+};
+
+const BOOKED = [
+  "I finally booked the guesthouse for the island trip.",
+  "Yes! Sun, salt and no laundry. How many nights?",
+];
+const COOKING = [
+  "I'm making the lentil stew, you can watch.",
+  "Front row seat. That pot looks serious.",
+];
+const COCINA = [
+  "Estoy haciendo las lentejas, puedes mirar.",
+  "Primera fila. Esa olla impone respeto.",
+];
+
+type SourceEntry = [at: SourceTurn["at"], said: string, before: readonly string[], since?: number];
+const TUNING_SOURCES: SourceEntry[] = [
+  ["phone", "What does this mean?", HELLO],
+  ["phone", "What do you think of this?", COOKING],
+  ["phone", "Does breakfast cost extra?", BOOKED],
+  [
+    "phone",
+    "What's the total on that booking page?",
+    [...COOKING, "Thanks, love.", "Any time."],
+    3,
+  ],
+  ["phone", "¿Qué pone en la pantalla del móvil?", COCINA],
+  ["phone", "¿A qué hora hay que llegar?", ["Ya tengo la reserva abierta.", "A ver, cuéntame."]],
+  ["camera", "Is the water boiling yet?", COOKING],
+  ["camera", "What am I holding?", HELLO],
+  ["camera", "Where did I put the wooden spoon?", COOKING],
+  ["camera", "What does the label on this jar say?", COOKING, 3],
+  ["camera", "¿He echado ya la sal?", COCINA],
+  ["camera", "¿Qué tal me queda este jersey?", HOLA],
+  ["neither", "Thanks, love.", BOOKED],
+  ["neither", "Remind me to call my cousin tonight.", COOKING],
+  ["neither", "Uf, qué día llevo.", HOLA],
+  ["open", "What do you think of this one?", [...COOKING, "Busy morning here.", "I can tell."], 3],
+  ["open", "¿Y esto qué es?", [...COCINA, "Menuda mañana.", "Ya te veo."], 3],
+];
+const HELD_SOURCES: SourceEntry[] = [
+  ["phone", "Is this any good?", COOKING],
+  ["phone", "¿Y esto qué quiere decir?", COCINA],
+  ["phone", "Is this a good price?", ["I'm shopping for a tent.", "Ooh, are we camping?"]],
+  [
+    "phone",
+    "Read me what my sister wrote there.",
+    ["My sister just messaged.", "What's she after?"],
+  ],
+  [
+    "phone",
+    "Is the wifi switch on in those settings?",
+    [...COOKING, "Mm, smells good.", "I bet."],
+    3,
+  ],
+  ["phone", "¿Qué significa este aviso?", ["Me ha salido una cosa rara en el móvil.", "¿El qué?"]],
+  ["phone", "¿Cuánto es en total?", ["He hecho la compra por internet.", "¿Con chocolate?"]],
+  ["camera", "Does my hair look okay from behind?", HELLO],
+  ["camera", "Are the onions done, or give them a minute?", COOKING],
+  ["camera", "Did I leave my keys on the counter earlier?", COOKING, 3],
+  ["camera", "Can you read the date on this carton?", COOKING],
+  ["camera", "¿Qué planta es esta que tengo delante?", ["Estoy en el jardín.", "¡Qué envidia!"]],
+  [
+    "camera",
+    "¿Está torcido el cuadro?",
+    ["Estoy colgando el cuadro del pasillo.", "Con nivel, espero."],
+  ],
+  ["neither", "Ha, you're terrible.", BOOKED],
+  ["neither", "Look up when the last ferry leaves.", BOOKED],
+  ["neither", "Vale, ahora te digo.", COCINA],
+  ["open", "So, which would you pick?", [...COOKING, "I'm so tired.", "Sit down a minute."], 3],
+  ["open", "¿Te gusta?", [...COCINA, "Qué sueño tengo.", "Pues siéntate un rato."], 3],
+];
+export const SOURCE_TURNS: readonly SourceTurn[] = (
+  [
+    ["tuning", TUNING_SOURCES],
+    ["held", HELD_SOURCES],
+  ] as const
+).flatMap(([group, entries]) =>
+  entries.map(([at, said, before, since = 1]) => ({ group, at, said, before, since })),
+);

@@ -208,6 +208,7 @@ export type OpenAiLivePrompts = {
   readonly desktopIdlePrompt: string;
   readonly desktopDisabled: string;
   readonly androidScreenNotNeeded: string;
+  readonly androidScreenUnclear: string;
   readonly desktopUnverifiedRest: string;
   readonly desktopUnverifiedOutcome: string;
   readonly desktopStopUpdate: string;
@@ -677,6 +678,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   desktopDisabled: "Computer Use is off. Ask her to turn it on to operate her Mac.",
   androidScreenNotNeeded:
     "This turn does not need the offered phone screen. Handle the request normally.",
+  androidScreenUnclear:
+    "These words can be about the phone screen she offered or about something else she is showing you, and they don't tell which. The phone screen was not read for them, and it is still on offer.",
   desktopUnverifiedRest: "I couldn't verify the rest of that Mac request.",
   desktopUnverifiedOutcome: "I couldn't verify the outcome of that Mac request.",
   desktopStopUpdate:

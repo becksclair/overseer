@@ -1141,6 +1141,37 @@ test("phone offers remain exclusive even if the desktop callback is configured",
   expect(f.actions).toEqual([]);
 });
 
+test("with Computer Use on, an offered phone screen takes only the turns that are about it", async () => {
+  const f = await fixture();
+  let reads = 0;
+  const offer = {
+    connectionEpoch: 5,
+    signal: new AbortController().signal,
+    async read() {
+      reads++;
+      return "fixture";
+    },
+    finish() {},
+  };
+  f.gateway.offerAndroidScreen(session.voiceSessionId, session.providerSessionId, offer);
+  f.state.intent = "desktop";
+  f.speak("Open Notes", "notes");
+  await Bun.sleep(30);
+  expect(f.actions.map(({ question }) => question)).toEqual(["Open Notes"]);
+  expect(f.judged[0]).toMatchObject({ desktopMode: "on", screenOffered: true });
+
+  // Asked while the Mac works, it is an aside there, and that work goes on.
+  f.state.classify = async ({ onOfferedScreen }) => (onOfferedScreen?.("yes"), "visual");
+  f.speak("What does the booking on my phone cost?", "phone");
+  await Bun.sleep(30);
+  expect(f.reads.map(({ androidScreen, desktopMode }) => [androidScreen, desktopMode])).toEqual([
+    [offer, undefined],
+  ]);
+  expect(f.phases.map(({ phase }) => phase)).not.toContain("cancel");
+  expect(f.result(f.actions[0]!, "Notes is open.")).toBe(true);
+  expect(reads).toBe(0);
+});
+
 test("waking on a stop holds a standby answer before any deferred speech", async () => {
   const f = await fixture();
   f.speak("What is in Notes?", "notes");

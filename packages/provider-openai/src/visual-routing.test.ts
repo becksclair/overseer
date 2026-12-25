@@ -2668,6 +2668,17 @@ describe("ordinary speech on a call that can see the screen", () => {
   });
 });
 
+/** Judges by the words, as the real one would tell the phone's screen from the other view. */
+const bySource: NonNullable<LiveGatewayOptions["classify"]> = async ({
+  dialogue,
+  onOfferedScreen,
+}) => {
+  const { text } = dialogue.at(-1)!;
+  if (text.includes("booking")) onOfferedScreen?.("yes");
+  if (text.includes("one")) onOfferedScreen?.("unclear");
+  return text.includes("booking") || text.includes("spoon") ? "visual" : "none";
+};
+
 describe("Android assist screen offer", () => {
   test.each(["clear", "reader failure", "replace"] as const)(
     "reconnect restores only the current screen instruction after %s",
@@ -2676,6 +2687,7 @@ describe("Android assist screen offer", () => {
       const reader = Promise.withResolvers<void>();
       const started = Promise.withResolvers<void>();
       const { gateway, socket, sockets } = await setupCall({
+        canInspectScreen: () => false,
         classify: async () => "visual",
         onVisualQuestion: () => {
           started.resolve();
@@ -2755,6 +2767,7 @@ describe("Android assist screen offer", () => {
   );
   test("a failed phone reader releases a screen turn without a delegation", async () => {
     const { gateway, socket } = await setupCall({
+      canInspectScreen: () => false,
       classify: async () => "visual",
       onVisualQuestion: () => {
         throw new Error("reader unavailable");
@@ -2782,6 +2795,7 @@ describe("Android assist screen offer", () => {
     async (question) => {
       const capture = androidScreenOffer();
       const { gateway, socket, visualQuestions } = await setupCall({
+        canInspectScreen: () => false,
         classify: async () => "visual",
       });
       try {
@@ -3078,6 +3092,118 @@ describe("Android assist screen offer", () => {
       const notes = silentNotes(sockets.at(-1)!).join("\n");
       expect(notes).not.toContain("offered her phone screen");
       expect(notes).not.toContain("no longer active");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test.each(["camera", "computer screen"] as const)(
+    "a question about the %s leaves the offered phone screen for its own question",
+    async (other) => {
+      const capture = androidScreenOffer();
+      const judged: Array<Parameters<NonNullable<LiveGatewayOptions["classify"]>>[0]> = [];
+      const { gateway, socket, visualQuestions } = await setupCall({
+        canInspectScreen: () => other === "computer screen",
+        cameraOn: () => other === "camera",
+        classify: (request) => (judged.push(request), bySource(request)),
+      });
+      try {
+        gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+        say(socket, "input", "Where did I put the spoon?", 100);
+        await Bun.sleep(80);
+        expect(visualQuestions).toHaveLength(1);
+        expect(visualQuestions[0]?.androidScreen).toBeUndefined();
+        expect(!!visualQuestions[0]?.camera).toBe(other === "camera");
+        expect(capture.signal.aborted).toBeFalse();
+
+        say(socket, "input", "What does the booking cost?", 3000);
+        await Bun.sleep(80);
+        expect(visualQuestions[1]?.androidScreen).toBe(capture);
+        expect(visualQuestions[1]?.camera).toBeUndefined();
+        expect(judged[0]).toMatchObject({ screenOffered: true, saidSinceOffer: 1 });
+        expect(!!judged[0]?.cameraOn).toBe(other === "camera");
+        expect(!!judged[0]?.computerShared).toBe(other === "computer screen");
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
+
+  test("the judge hears how long ago the screen was offered beside the camera", async () => {
+    const since: Array<number | undefined> = [];
+    const { gateway, socket, turns } = await setupCall({
+      canInspectScreen: () => false,
+      cameraOn: () => true,
+      classify: async ({ saidSinceOffer }) => (since.push(saidSinceOffer), "none"),
+    });
+    try {
+      say(socket, "input", "Watch me cook.", 100);
+      await until(() => turns.length === 1);
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", androidScreenOffer());
+      for (const [index, words] of ["Thanks, love.", "Busy morning.", "Anyway."].entries()) {
+        say(socket, "input", words, 2000 + index * 1000);
+        await until(() => turns.some(({ text, visual }) => text === words && !visual));
+      }
+      expect(since).toEqual([undefined, 1, 2, 3]);
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("words that fit the camera and the offered screen alike read neither, and say so", async () => {
+    const capture = androidScreenOffer();
+    const { gateway, socket, visualQuestions } = await setupCall({
+      canInspectScreen: () => false,
+      cameraOn: () => true,
+      classify: bySource,
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+      say(socket, "input", "What about this one?", 100);
+      await Bun.sleep(80);
+      expect(visualQuestions).toHaveLength(0);
+      expect(capture.reads).toBe(0);
+      expect(capture.signal.aborted).toBeFalse();
+      expect(silentNotes(socket).at(-1)).toContain("they don't tell which");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("a second question about a used phone screen does not go to the camera", async () => {
+    const capture = androidScreenOffer();
+    const verdict = Promise.withResolvers<void>();
+    const { gateway, socket, visualQuestions } = await setupCall({
+      canInspectScreen: () => false,
+      cameraOn: () => true,
+      classify: async (request) => (await verdict.promise, bySource(request)),
+    });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+      say(socket, "input", "Read me the booking.", 100);
+      await Bun.sleep(40);
+      say(socket, "input", "And what does the booking cost?", 2000);
+      await Bun.sleep(40);
+      verdict.resolve();
+      await Bun.sleep(80);
+      expect(visualQuestions.map(({ androidScreen }) => androidScreen)).toEqual([capture]);
+      expect(silentNotes(socket).at(-1)).toContain("no longer active");
+    } finally {
+      gateway.closeAll();
+    }
+  });
+
+  test("an armed capture is used for its question, not the phone screen on offer", async () => {
+    const capture = androidScreenOffer();
+    const { gateway, socket, visualQuestions } = await setupCall({ classify: bySource });
+    try {
+      gateway.offerAndroidScreen("sess-vis", "live_vis_1", capture);
+      gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+      say(socket, "input", "What is wrong with this button?", 100);
+      await Bun.sleep(80);
+      expect(visualQuestions[0]?.trigger).toBe("armed");
+      expect(visualQuestions[0]?.androidScreen).toBeUndefined();
+      expect(capture.signal.aborted).toBeFalse();
     } finally {
       gateway.closeAll();
     }

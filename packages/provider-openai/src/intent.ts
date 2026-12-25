@@ -85,6 +85,15 @@ export type TurnIntentRequest = {
   cameraOn?: boolean;
   /** The user has offered what is on her phone screen, and no turn has used it yet. */
   screenOffered?: boolean;
+  /** How many of the last turns in `dialogue` were said since that offer. */
+  saidSinceOffer?: number;
+  /** The computer screen can be looked at too, on a call without Computer Use. */
+  computerShared?: boolean;
+  /**
+   * Beside a camera or a computer screen, `visual` does not tell which one the turn is about. This
+   * is told when it is about the offered phone screen, or could be about either.
+   */
+  onOfferedScreen?: (about: "yes" | "unclear") => void;
   /** Offered only on an app-owned desktop call. Routing does not grant permission. */
   desktopMode?: "read" | "on";
   /** The configured voice persona, never inferred from caller speech. */
@@ -133,6 +142,8 @@ export type TurnAnswer = {
   needsScreen?: { choice: string; confidence: number };
   /** Whether the turn asks for something to be done on her screen, where it was asked. */
   operatesScreen?: { choice: string; confidence: number };
+  /** Which of several things on show the turn is about, where it was asked. */
+  shown?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -207,6 +218,40 @@ const NEEDS_SCREEN: Question = {
   ],
 };
 
+/** Asked while the user's phone screen is on offer and there is something else to look at too. */
+const SHOWN = (view: "camera" | "computer"): Question => ({
+  name: "shown",
+  instructions: "What would the assistant have to look at to answer the user's last turn?",
+  choices: [
+    {
+      value: "phone_screen",
+      description:
+        "The phone screen the user offered: what it says, shows or means, such as a page, a message, a booking, a price or a setting on it. Also what the user points at right after offering it, with nothing said in between",
+    },
+    view === "camera"
+      ? {
+          value: "camera",
+          description:
+            "What the user's camera shows or showed: the things, people and places around the user, something held up to it, or print on a real object",
+        }
+      : {
+          value: "computer",
+          description:
+            "The user's computer screen: its windows, apps and files, or something to be done there",
+        },
+    {
+      value: "unclear",
+      description:
+        "Points at something to look at, and neither the words nor the conversation tell which of the two it is on",
+    },
+    {
+      value: "nothing",
+      description:
+        "Neither. What it is about was said in the conversation, or is something to say, write, plan, remember, look up or do elsewhere. Includes sending, saving, changing or finding something",
+    },
+  ],
+});
+
 /**
  * Asked beside it on a Mac. "Scroll down and read me the rest" takes both, and looking alone would
  * leave out what was asked for.
@@ -267,6 +312,20 @@ const CAMERA_CHOICE = {
   description:
     "Asks for historical camera lookback from earlier in the call (such as 'where did I put the spoon earlier?', 'did I already add the salt?', or 'what was on the counter a few minutes ago?'), fine-text OCR / tiny labels / receipts / serial numbers, or an outdoor place / building / landmark lookup. Excludes live-view questions about what is currently visible right now (choose none for those, since the voice model sees live video directly).",
 };
+
+/**
+ * What a turn can ask for and still need a look first. Stopping, leaving and lasting rules are
+ * about the call, whatever else she points at.
+ */
+const LOOKED_INTO = new Set([
+  "visual",
+  "none",
+  "acknowledge",
+  "offer",
+  "delegate",
+  "steer",
+  "other_work",
+]);
 
 const HANGUP_MIN_CONFIDENCE = 0.7;
 const ANALYSIS_MIN_CONFIDENCE = 0.7;
@@ -542,6 +601,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       allowHangup,
       cameraOn,
       screenOffered,
+      saidSinceOffer = 1,
+      computerShared,
+      onOfferedScreen,
       desktopMode,
       desktopActive,
       assistantName,
@@ -681,6 +743,15 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ),
       ];
     }
+    const beside = cameraOn ? "camera" : desktopMode || computerShared ? "computer" : undefined;
+    const askShown = allowVisual && screenOffered ? beside : undefined;
+    const heard: Message[] = [...dialogue];
+    // Said where it happened, because what she points at is often what she has just shared.
+    if (askShown)
+      heard.splice(-saidSinceOffer, 0, {
+        role: "developer",
+        text: "The user offers her phone screen here.",
+      });
     // A look would take the place of Mac work that is running, so there it stays one more choice.
     const askScreen = allowVisual && !cameraOn && !desktopActive;
     const ordinaryContext =
@@ -842,7 +913,19 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                       : ""
                   }`,
           },
-          ...(screenOffered
+          ...(askShown
+            ? [
+                {
+                  role: "developer" as const,
+                  text: `The user has offered her phone screen, and nobody has looked at it yet. ${
+                    askShown === "camera"
+                      ? "Her camera is on as well"
+                      : "The assistant can look at her computer screen as well"
+                  }, so she can mean either. Classify an unrelated request normally.`,
+                },
+              ]
+            : []),
+          ...(screenOffered && !askShown
             ? [
                 {
                   role: "developer" as const,
@@ -933,7 +1016,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
                 ...dialogue.slice(-1),
               ]
-            : dialogue),
+            : heard),
         ],
         [
           {
@@ -994,9 +1077,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(onSendsMessage ? [SENDS_MESSAGE] : []),
           ...(askScreen ? [NEEDS_SCREEN] : []),
           ...(askScreen && desktopMode ? [OPERATES_SCREEN] : []),
+          ...(askShown ? [SHOWN(askShown)] : []),
         ],
         signal,
       );
+      const shown = askShown ? additional.pop() : undefined;
       const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;
       const sends = onSendsMessage && additional.pop();
@@ -1019,24 +1104,34 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(settledBy && { settledBy: verdictOf(settledBy) }),
           ...(needsScreen && { needsScreen: verdictOf(needsScreen) }),
           ...(operatesScreen && { operatesScreen: verdictOf(operatesScreen) }),
+          ...(shown && { shown: verdictOf(shown) }),
         },
       );
       if (!answer) return "unsure";
+      if (LOOKED_INTO.has(answer.choice)) {
+        if (shown?.choice === "phone_screen") {
+          onOfferedScreen?.("yes");
+          return "visual";
+        }
+        // Looking at the wrong one would answer about something else, and the phone gives its
+        // screen only once. So nothing is looked at, and she can ask which one is meant.
+        if (
+          shown?.choice === "unclear" &&
+          (answer.choice === "visual" || answer.choice === "none")
+        ) {
+          onOfferedScreen?.("unclear");
+          return "none";
+        }
+      }
       if (answer.choice === "visual") {
         // Something to be done on the screen is never only looked at.
         if (operatesScreen?.choice === "yes") return "desktop";
         if (needsScreen?.choice === "no") return "none";
       }
-      // Stopping, leaving and lasting rules are about the call, whatever else she points at.
       if (
         needsScreen?.choice === "yes" &&
         operatesScreen?.choice !== "yes" &&
-        (answer.choice === "none" ||
-          answer.choice === "acknowledge" ||
-          answer.choice === "offer" ||
-          answer.choice === "delegate" ||
-          answer.choice === "steer" ||
-          answer.choice === "other_work")
+        LOOKED_INTO.has(answer.choice)
       )
         return "visual";
       // Only a choice offered for this turn can reach here. The selected intent
