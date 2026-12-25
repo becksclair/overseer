@@ -605,6 +605,52 @@ test("opening an answer keeps it in place, and closing it follows the chat again
     container.scrollHeight = 1_000;
   }
 
+  // A message that comes along with the brief waits below, and following goes on from there.
+  container.scrollTop = 600;
+  follower.settle();
+  container.scrollHeight = 1_180;
+  follower.shift(40);
+  follower.settle();
+  follower.follow();
+  expect(container.scrollTop).toBe(640);
+  expect(follower.pinned()).toBe(true);
+  container.scrollHeight = 1_300;
+  follower.follow();
+  expect(container.scrollTop).toBe(900);
+
+  // The same when what is above the answer got shorter.
+  container.scrollHeight = 1_310;
+  follower.shift(-40);
+  follower.settle();
+  container.scrollHeight = 1_400;
+  follower.follow();
+  expect(container.scrollTop).toBe(1_000);
+  container.scrollHeight = 1_300;
+  container.scrollTop = 900;
+  follower.settle();
+
+  // A status line that goes and returns ends at the same height, but it is new again.
+  follower.shift(0);
+  container.scrollHeight = 1_270;
+  container.scrollTop = 870;
+  follower.settle();
+  follower.follow();
+  container.scrollHeight = 1_300;
+  follower.follow();
+  expect(container.scrollTop).toBe(900);
+
+  // Scrolling away from the place that was kept still leaves the end.
+  container.scrollHeight = 1_500;
+  follower.shift(0);
+  container.scrollTop = 700;
+  follower.settle();
+  expect(follower.pinned()).toBe(false);
+  container.scrollTop = 1_100;
+  follower.settle();
+  container.scrollHeight = 1_000;
+  container.scrollTop = 600;
+  follower.settle();
+
   // The button to the latest message leads to the end all the same.
   container.scrollTop = 580;
   follower.settle();

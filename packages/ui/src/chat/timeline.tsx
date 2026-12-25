@@ -532,8 +532,8 @@ function Feed({
 /** Keeps a scrolled view at its end until the reader leaves it, and again once they return. */
 function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) {
   let lastFollowTop = 0;
-  /** The end of the content at which the reader keeps the place they have. */
-  let heldBottom: number | undefined;
+  /** The place the reader keeps, for as long as the end of the content is the one it was then. */
+  let held: { top: number; bottom: number } | undefined;
   function setPinned(next: boolean) {
     if (pinned === next) return;
     pinned = next;
@@ -553,20 +553,24 @@ function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) 
       setPinned(false);
       return;
     }
-    if (bottom === heldBottom) return;
+    if (bottom === held?.bottom) return;
+    held = undefined;
     view.scrollTop = bottom;
     lastFollowTop = view.scrollTop;
   }
   /** Where the reader is now decides, after they scrolled or opened something. */
   function settle() {
     if (!view.clientHeight) return;
-    const atEnd = view.scrollHeight - view.scrollTop - view.clientHeight <= 32;
+    const bottom = view.scrollHeight - view.clientHeight;
+    // It was moved to the kept place by itself, so they did not leave the end.
+    if (pinned && view.scrollTop === held?.top && bottom === held.bottom) return;
+    const atEnd = bottom - view.scrollTop <= 32;
     if (atEnd) lastFollowTop = view.scrollTop;
     setPinned(atEnd);
   }
   function reset() {
     lastFollowTop = 0;
-    heldBottom = undefined;
+    held = undefined;
     setPinned(true);
   }
   view.addEventListener("scroll", settle, { passive: true });
@@ -580,7 +584,8 @@ function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) 
      */
     shift(by: number) {
       view.scrollTop += by;
-      heldBottom = view.scrollHeight - view.clientHeight;
+      lastFollowTop = view.scrollTop;
+      held = { top: view.scrollTop, bottom: view.scrollHeight - view.clientHeight };
     },
     pinned: () => pinned,
     jump() {
