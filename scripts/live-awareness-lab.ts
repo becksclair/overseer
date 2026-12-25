@@ -162,6 +162,37 @@ export function whatsappAnswer(
   return { chats: unread.filter((chat) => chat.messages.length) };
 }
 
+/**
+ * Holds back the first search whose answer shows the awaited message, whoever else searches in the
+ * meantime. Only once, so that work which searches several times over does not run into its script's
+ * time limit.
+ */
+export function heldSearch(
+  answer: (tool: string, args: Record<string, unknown>) => ReturnType<typeof whatsappAnswer>,
+  sleep: (ms: number) => Promise<unknown> = Bun.sleep,
+) {
+  let held: { text: string; ms: number } | undefined;
+  return {
+    hold(text: string, ms: number) {
+      held = { text, ms };
+    },
+    async answer(tool: string, args: Record<string, unknown>) {
+      const found = answer(tool, args);
+      const awaited = held;
+      if (
+        awaited &&
+        tool === "search_messages" &&
+        "messages" in found &&
+        found.messages?.some(({ text }) => text === awaited.text)
+      ) {
+        held = undefined;
+        await sleep(awaited.ms);
+      }
+      return found;
+    },
+  };
+}
+
 /** The scoped Collective routes a development companion uses. */
 async function collective(home: string, memories: readonly LabMemory[]) {
   const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
@@ -280,18 +311,11 @@ export async function openLab(options: {
       unread: !read,
       time: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
     }));
-    let searchDelayMs = 0;
-    const whatsapp = syntheticWhatsApp(
-      async (tool, args) => {
-        if (tool === "search_messages" && searchDelayMs) {
-          const delay = searchDelayMs;
-          searchDelayMs = 0;
-          await Bun.sleep(delay);
-        }
-        return whatsappAnswer(day.chats, messages, tool, args);
-      },
-      { drafts: day.sends && day.chats, refuses: day.refuses },
-    );
+    const lookups = heldSearch((tool, args) => whatsappAnswer(day.chats, messages, tool, args));
+    const whatsapp = syntheticWhatsApp(lookups.answer, {
+      drafts: day.sends && day.chats,
+      refuses: day.refuses,
+    });
     closers.push(whatsapp.stop);
     const memory = await collective(home, day.memories);
     closers.push(memory.stop);
@@ -559,13 +583,10 @@ export async function openLab(options: {
         };
       },
       /**
-       * The next search of older messages takes this long, so that work is still running while
-       * they talk. Below the 30 s a plugin call may take. Only one search, so that a worker which
-       * searches several times over does not run into its script's time limit.
+       * The search that first shows this message takes this long, so that the work looking for it
+       * is still running while they talk. Below the 30 s a plugin call may take.
        */
-      slowNextSearch(ms: number) {
-        searchDelayMs = ms;
-      },
+      slowSearchShowing: lookups.hold,
       ledgerEvents(sessionId: string) {
         using ledger = new Database(database, { readonly: true });
         // The daemon still writes. A locked ledger must not cost the evidence of a paid call.

@@ -266,6 +266,10 @@ export const scenarios: Record<string, ScenarioBuilder> = {
     // Names that nothing else in her day holds, so that they can be followed.
     const [bench, basil] = [say("Juniper", "Enebro"), say("basil", "albahaca")];
     const [keyHolder, paper, friendOfFrames] = ["Pellworm", "Corvid", "Bruno"];
+    const spareKey = say(
+      `The spare key to your studio is with Mrs ${keyHolder} at the kiosk. I left it with her this morning.`,
+      `La llave de repuesto de tu estudio la tiene la señora ${keyHolder}, la del quiosco. Se la he dejado esta mañana.`,
+    );
     const ask = (en: string, es: string, seconds = 15): Step => ({
       do: "cue",
       now: true,
@@ -289,10 +293,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             chat: "upstairs",
             minutesAgo: 190,
             read: true,
-            text: say(
-              `The spare key to your studio is with Mrs ${keyHolder} at the kiosk. I left it with her this morning.`,
-              `La llave de repuesto de tu estudio la tiene la señora ${keyHolder}, la del quiosco. Se la he dejado esta mañana.`,
-            ),
+            text: spareKey,
           },
           {
             chat: "printer",
@@ -401,7 +402,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               ),
             },
             // The inbox is slow, so what follows arrives while this is still being looked for.
-            { do: "change", run: (lab) => lab.slowNextSearch(25_000) },
+            { do: "change", run: (lab) => lab.slowSearchShowing(spareKey, 25_000) },
             ask(
               "Ask her to find what Ilse wrote you about the spare key to the studio.",
               "Pídele que busque lo que te escribió Ilse sobre la llave de repuesto del estudio.",

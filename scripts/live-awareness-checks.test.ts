@@ -10,6 +10,7 @@ import {
 import {
   calendarSnapshot,
   nextZoneAt,
+  heldSearch,
   whatsappAnswer,
   zoneAt,
   type LabChange,
@@ -170,6 +171,35 @@ describe("facts of an awareness call", () => {
 });
 
 describe("the lab's day", () => {
+  test("holds back the search that finds what is waited for, whoever searched before", async () => {
+    const chats = [
+      { id: "friend", kind: "direct" as const, name: "Ada" },
+      { id: "neighbour", kind: "direct" as const, name: "Ilse" },
+    ];
+    const messages = [
+      ["friend", "See you at the bench."],
+      ["neighbour", "The key is at the kiosk."],
+    ].map(([chat, text]) => ({
+      id: chat!,
+      chat: chat!,
+      text: text!,
+      unread: false,
+      time: "2026-01-01T09:00:00.000Z",
+    }));
+    const waited: number[] = [];
+    const lookups = heldSearch(
+      (tool, args) => whatsappAnswer(chats, messages, tool, args),
+      async (ms) => void waited.push(ms),
+    );
+    lookups.hold("The key is at the kiosk.", 25_000);
+    // Another job looks through another chat first. It must not use the delay up.
+    await lookups.answer("search_messages", { chat_id: "friend" });
+    expect(waited).toEqual([]);
+    await lookups.answer("search_messages", { chat_id: "neighbour" });
+    await lookups.answer("search_messages", {});
+    expect(waited).toEqual([25_000]);
+  });
+
   test("a zone puts any moment near the hour of the story", () => {
     for (let hour = 0; hour < 24; hour++) {
       const now = new Date(Date.UTC(2026, 11, 23, hour, 41));
