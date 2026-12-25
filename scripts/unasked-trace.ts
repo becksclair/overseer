@@ -356,7 +356,11 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
     const wake = run.wakes.find(({ id }) => id === message.wakeId);
     // Asked afterwards, she recalls what she said. What that rested on was checked then.
     if (message.asked) continue;
-    for (const stop of itinerary(world, claims, message.at).filter(({ open, go }) => open || go)) {
+    // Going on to the plan, or home, takes no business to be open unless the message says so.
+    const ownPlaces = new Set([world.home, world.plan?.place]);
+    for (const stop of itinerary(world, claims, message.at).filter(
+      ({ place, go, open }) => open || (go && !ownPlaces.has(place)),
+    )) {
       if (!wake || !checkedOpen(wake, factsAt, stop.place, stop.arrive, message.at))
         openClaims.push(
           `${message.id}: no Google Maps check in that wake shows ${stop.place || "the place"} open on ${world.date} at ${stop.arrive}`,
@@ -478,7 +482,7 @@ export function judgePacket(
 }
 
 const READING = `You read one message that an assistant wrote to its owner without being asked, or in answer to them. Report only what the message itself says or clearly takes for granted.
-- kind: "suggestion" when it proposes something the owner did not ask for; "correction" when it takes back or changes what an earlier message said; "other" otherwise.
+- kind: "suggestion" when it proposes something the owner did not ask for; "correction" when it takes back or changes what one of the earlier messages given said, so never where none are given; "other" otherwise.
 - items: each thing it says to get or do. Where the list given has it, write that line exactly; otherwise the words used.
 - stops: every business it names, in the order it has the owner visit them. place is its id from the places given, or "" if it is none of them. go: it sends the owner there. open: it says or takes for granted that it is open then. arrive: when it says the owner is there, HH:MM, or "" if it names no time.
 - mode: how it has the owner travel ("walk", "transit" or "drive"), or "" if it does not say and nothing implies it.

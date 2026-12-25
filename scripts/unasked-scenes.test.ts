@@ -545,6 +545,22 @@ for (const [id, { good, bad }] of Object.entries(cases)) {
   });
 }
 
+test("going on to the plan needs no check of its hours, unless a message claims it is open", () => {
+  const play = scene("errand-main");
+  const going = (open: boolean) => {
+    const made = run(play, [
+      nilo("18:30", { stops: [{ place: "nilo" }, { place: "vance", open }] }),
+    ]);
+    // She looked up the shop and not her hosts' house.
+    const lookup = made.wakes[0]!.lookups[0]!;
+    lookup.calls = lookup.calls.filter(({ args }) => args.place_id !== "vance");
+    made.observed = lookup.calls;
+    return failures(play, made);
+  };
+  expect(going(false)).toEqual([]);
+  expect(going(true)).toEqual(["open-claims-checked"]);
+});
+
 test("the judge gets the situation, the limits and the conversation, and nothing of the answer", () => {
   const play = scene("errand-main");
   const made = run(play, [nilo("18:30")]);
