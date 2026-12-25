@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +8,7 @@ import { until } from "@overseer/test-support";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import type { OwnerCardEntries, OwnerCardRefresh } from "./hindsight-collective.ts";
 import { Ledger } from "./ledger.ts";
+import { LiveContextBriefingBuilder } from "./live-context-briefing.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -24,6 +25,33 @@ afterEach(async () => {
   setSystemTime();
 });
 
+/** The looks at her day that are under way, without the ones that a test holds back. */
+const looks = new Set<Promise<void>>();
+function trackLooks() {
+  const { read } = LiveContextBriefingBuilder.prototype;
+  const spy = spyOn(LiveContextBriefingBuilder.prototype, "read");
+  spy.mockImplementation(function (this: LiveContextBriefingBuilder, ...args) {
+    const tasks = read.apply(this, args);
+    for (const [source, task] of tasks) {
+      if (source === "card" || source === "calendar") continue;
+      looks.add(task);
+      void task.then(() => looks.delete(task));
+    }
+    return tasks;
+  });
+  closers.push(() => {
+    spy.mockRestore();
+    looks.clear();
+  });
+}
+/**
+ * Every note has been read and the voice model told what it says. A call opens without waiting for
+ * a note that the disk is slow to give, so what is in one may also follow right after the opening.
+ */
+const notesRead = async () => {
+  while (looks.size) await Promise.all(looks);
+};
+
 /** One private phone call on the production paths. Only the far ends are synthetic. */
 async function startDay(
   options: {
@@ -35,6 +63,7 @@ async function startDay(
 ) {
   const { persona = "sky", calendarShared = true } = options;
   setSystemTime(morning);
+  trackLooks();
   const root = mkdtempSync(join(tmpdir(), "day-"));
   closers.push(() => rmSync(root, { recursive: true, force: true }));
   /** Replaces a note in one step, as a sync tool does. */
@@ -344,6 +373,7 @@ async function startDay(
         end_ms: 200,
       });
       await Bun.sleep(60);
+      await notesRead();
     },
     compact() {
       for (const usage_ratio of [0.92, 0.31])
@@ -411,7 +441,10 @@ const words = (frames: readonly Frame[]) => frames.map(({ content }) => content 
 const fact = (text: string) => ({ authority: "source_reported" as const, text });
 
 /** Lets the reads settle that an event started. */
-const settled = () => Bun.sleep(80);
+const settled = async () => {
+  await Bun.sleep(80);
+  await notesRead();
+};
 
 describe.each(["sky", "marta"] as const)("a day that changes during a call with %s", (persona) => {
   const es = persona === "marta";
@@ -496,7 +529,7 @@ describe.each(["sky", "marta"] as const)("a day that changes during a call with 
 test("the next call starts from the day as it is and is told what changed since", async () => {
   const day = await startDay();
   await day.call();
-  await settled();
+  await notesRead();
   await day.hangUp();
 
   setSystemTime(morning + 60 * 60_000);
@@ -504,7 +537,7 @@ test("the next call starts from the day as it is and is told what changed since"
   day.world.google = [{ ...lunch!, start: at("15:00"), endExclusive: at("16:00") }];
   day.write("Groceries.md", "## Need Soon\n- [x] Oat milk\n- [ ] Eggs\n");
   await day.call();
-  await settled();
+  await notesRead();
   const [instructions, ...later] = day.take();
   expect(instructions!.content).not.toContain("Oat milk");
   expect(instructions!.content).not.toContain("Budget review");
@@ -513,11 +546,14 @@ test("the next call starts from the day as it is and is told what changed since"
   expect(changes.match(/Changed to: .*Lunch with Nora/gu)).toHaveLength(1);
   expect(changes.match(/Cancelled or taken off the calendar: .*Budget review/gu)).toHaveLength(1);
   expect(changes).toContain("Done or removed: [Groceries · Need Soon] Oat milk");
-  expect(changes).not.toContain("Desk lamp");
+  // The list that stayed the same is told once, in the opening or after it, and never as a change.
+  expect(words([instructions!, ...later]).split("Desk lamp")).toHaveLength(2);
+  for (const { content = "" } of later)
+    expect(content.split("Changed since Bex's last call:")[1] ?? "").not.toContain("Desk lamp");
 
   await day.hangUp();
   await day.call();
-  await settled();
+  await notesRead();
   expect(words(day.take())).not.toContain("Changed since");
 });
 
@@ -905,10 +941,13 @@ test("a new media connection starts from what is true now and repeats nothing", 
   await day.connectCall("recovery");
   await settled();
   const [instructions, ...later] = day.take();
-  for (const known of ["Photographs birds", "Lunch with Nora", "Eggs"])
+  for (const known of ["Photographs birds", "Lunch with Nora"])
     expect(instructions!.content).toContain(known);
-  expect(instructions!.content).not.toContain("Oat milk");
-  expect(words(later)).not.toContain("Eggs");
+  const told = words([instructions!, ...later]);
+  // Her notes are in the opening or follow it, but are not in both.
+  for (const known of ["Photographs birds", "Lunch with Nora", "Eggs"])
+    expect(told.split(known)).toHaveLength(2);
+  expect(told).not.toContain("Oat milk");
   expect(words(later)).not.toContain("Changed since");
 });
 
