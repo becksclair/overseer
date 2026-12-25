@@ -20,7 +20,7 @@ import { protectText } from "./diagnostic-note.ts";
 import type { PluginStateStore } from "./plugin-state-store.ts";
 import { PortableMcpEventError, scrubEventErrorText } from "./portable-mcp-events.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
-import type { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { awaitWithAbort, type PortableMcpPool } from "./portable-mcp-pool.ts";
 import { PortableMcpError } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import {
@@ -825,6 +825,12 @@ export class ConnectorEventManager {
     options?: { signal?: AbortSignal },
   ): Promise<ConnectorEventSubscriptionSummary> {
     this.#assertOpen();
+    const signal = this.#combineSignal(options?.signal);
+    // A replacement skips subscriptions with an operation in flight, so none may start during one.
+    const { plugin } = this.#store.getSubscription(id) ?? {};
+    for (let swap; plugin && (swap = this.#pool.replacementOf([plugin]));)
+      await awaitWithAbort(swap, signal);
+    this.#assertOpen();
     const existing = this.#store.getSubscription(id);
     if (!existing || existing.state === "revoking") {
       throw new ConnectorEventManagerError("not_found", `Subscription "${id}" was not found.`, 404);
@@ -847,7 +853,6 @@ export class ConnectorEventManager {
 
     const newSecret = generateWebhookSecret();
     this.#protect(newSecret);
-    const signal = this.#combineSignal(options?.signal);
 
     this.#inFlightSubscribes.add(id);
     let rotationStarted = false;

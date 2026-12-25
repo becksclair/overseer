@@ -1678,6 +1678,65 @@ test.each(["renewed", "moved to a new address"])(
   },
 );
 
+test.each(["rotating a secret", "unsubscribing", "renewing"])(
+  "%s while an update waits leaves nothing behind on the old server",
+  async (work) => {
+    let now = Date.now();
+    const h = await createTestHarness({ now: () => now });
+    const moved = startMockMcpEventsServer({ events: EVENTS_WITH_SSE });
+    try {
+      const event = {
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.chat_activity",
+      };
+      const sub = await h.manager.subscribe(event);
+      now += sub.refreshBeforeMs! - now - 60_000;
+      const source = join(h.root, "moved");
+      writeTestPlugin(source, "whatsapp", "connector", moved.url);
+      const order: string[] = [];
+      h.mockServer.behavior.onUnsubscribe = async () => {
+        await Bun.sleep(20);
+        order.push("unsubscribed");
+        return { removed: true };
+      };
+      const { backgroundWorkDone, evict } = h.pool;
+      spyOn(h.pool, "evict").mockImplementation((id) => {
+        order.push("replaced");
+        return evict.call(h.pool, id);
+      });
+      const other = Promise.withResolvers<void>();
+      void h.pool.inBackground("whatsapp", new AbortController().signal, () => other.promise);
+      let started!: Promise<unknown>;
+      spyOn(h.pool, "backgroundWorkDone").mockImplementation((...args) => {
+        const done = backgroundWorkDone.apply(h.pool, args);
+        started = (
+          work === "unsubscribing"
+            ? h.manager.unsubscribe(sub.id)
+            : work === "renewing"
+              ? h.manager.reconcileOnce()
+              : h.manager.rotateSecret(sub.id)
+        ).catch((error: Error) => error);
+        other.resolve();
+        return done;
+      });
+
+      await h.pluginManager.install(
+        { source: join(source, "whatsapp"), replace: true, enable: true },
+        { allowLocalPaths: true },
+      );
+      const result = await started;
+      if (work === "rotating a secret") expect(String(result)).toContain("was not found");
+      expect(order.slice(0, 2)).toEqual(["unsubscribed", "replaced"]);
+      expect(h.ledger.connectorEvents.listSubscriptions()).toEqual([]);
+      expect(moved.calls.filter(({ method }) => method !== "events/list")).toEqual([]);
+    } finally {
+      await h.close();
+      await moved.close();
+    }
+  },
+);
+
 test.each(["subscribes", "rotates a secret"])(
   "an update is refused while the owner %s",
   async (work) => {

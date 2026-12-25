@@ -17,6 +17,7 @@ import {
   startPortableMcpOAuthConnect,
 } from "./portable-mcp-oauth.ts";
 import {
+  awaitWithAbort,
   evaluatePluginToolPermission,
   isModelVisibleMcpTool,
   PortableMcpPool,
@@ -330,6 +331,15 @@ test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, r
     rmSync(root, { recursive: true, force: true });
   }
 }, 15_000);
+
+test("a request that is cancelled before it starts fails quietly", async () => {
+  const lost = Promise.withResolvers<void>();
+  await expect(
+    awaitWithAbort(lost.promise, AbortSignal.abort(new Error("Cancelled."))),
+  ).rejects.toThrow("Cancelled.");
+  lost.reject(new Error("Nobody waits for this."));
+  await Bun.sleep(0);
+});
 
 test("a server is not switched off by a load that reads its files while they are being replaced", async () => {
   using mockServer = startMockMcpHttpServer();

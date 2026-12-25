@@ -418,10 +418,13 @@ export class PortableMcpPool {
     };
   }
 
-  /** Settles when the background work that is under way has ended. */
+  /** Settles when no background work is left, including any that starts during the wait. */
   async backgroundWorkDone(plugin: string, signal?: AbortSignal): Promise<void> {
-    const work = [...(this.#activeWork.get(plugin) ?? [])].filter(({ background }) => background);
-    await awaitWithAbort(Promise.all(work.map(({ done }) => done)), signal);
+    for (;;) {
+      const work = [...(this.#activeWork.get(plugin) ?? [])].filter(({ background }) => background);
+      if (work.length === 0) return;
+      await awaitWithAbort(Promise.all(work.map(({ done }) => done)), signal);
+    }
   }
 
   /**
