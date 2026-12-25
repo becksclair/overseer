@@ -48,6 +48,7 @@ import {
   affectedBy,
   applyLimitOps,
   applyStepOps,
+  askToGoOn,
   InvalidObjectiveChange,
   isHeld,
   learned,
@@ -304,11 +305,7 @@ export class ObjectiveStore {
       const objective = this.#save({
         ...current,
         state: "waiting",
-        waitingFor: current.waitingFor ?? {
-          ...learned({ text: "Paused" }, stamper(author, now)),
-          kind: "owner",
-          isGoOnEnough: true,
-        },
+        waitingFor: current.waitingFor ?? askToGoOn("Paused", now),
         isPaused: true,
         updatedAt: now,
         updatedBy: author.by,

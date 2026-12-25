@@ -83,6 +83,17 @@ export const learned = (
   stamp: Stamper,
 ): ObjectiveLearned => ({ text, evidence, ...stamp(evidence) });
 
+/** The daemon's own question. Only the owner can say so, and to go on is the whole answer. */
+export const askToGoOn = (text: string, at: string): NonNullable<Objective["waitingFor"]> => ({
+  kind: "owner",
+  text,
+  evidence: [],
+  by: "overseer",
+  from: [],
+  sources: [],
+  at,
+});
+
 export function newEvidence(
   { id = newId("fact"), text, sources, at }: NewObjectiveEvidence,
   stamp: Stamper,
@@ -387,16 +398,7 @@ export function withoutTurns(
   return {
     ...asking,
     state: "waiting",
-    waitingFor: {
-      kind: "owner",
-      isGoOnEnough: true,
-      text: `${removed} was removed. Should it go on?`,
-      evidence: [],
-      by: "overseer",
-      from: [],
-      sources: [],
-      at: now,
-    },
+    waitingFor: askToGoOn(`${removed} was removed. Should it go on?`, now),
   };
 }
 

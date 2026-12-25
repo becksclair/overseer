@@ -89,11 +89,7 @@ export const objectiveLimitSchema = objectiveStampSchema.extend({ id, ...limitFi
 export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
-const waitingForSchema = learnedSchema.extend({
-  kind: objectiveWaitKindSchema,
-  /** To go on is the whole answer. Any other question to the owner needs their words. */
-  isGoOnEnough: z.literal(true).optional(),
-});
+const waitingForSchema = learnedSchema.extend({ kind: objectiveWaitKindSchema });
 
 export const objectiveStateSchema = z.enum(["active", "waiting", "done", "stopped"]);
 export type ObjectiveState = z.infer<typeof objectiveStateSchema>;
@@ -177,9 +173,12 @@ export const objectiveSchema = z
   });
 export type Objective = z.infer<typeof objectiveSchema>;
 
-/** Whether it waits for an answer that only the owner's words can give. */
+/**
+ * Whether it waits for an answer that only the owner's words can give. The daemon itself only asks
+ * whether it should go on.
+ */
 export const needsOwnerWords = ({ waitingFor }: Pick<Objective, "waitingFor">) =>
-  waitingFor?.kind === "owner" && !waitingFor.isGoOnEnough;
+  waitingFor?.kind === "owner" && waitingFor.by !== "overseer";
 
 /** What came of it was believed then. Nobody changes a result, so readers have to be told. */
 export const isObjectiveResultCorrected = ({ result, evidence }: Objective) =>

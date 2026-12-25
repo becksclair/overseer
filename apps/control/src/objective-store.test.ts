@@ -818,7 +818,7 @@ describe("forgetting", () => {
       expect(asking).toMatchObject({
         isUnconfirmed: true,
         origin: first.origin,
-        waitingFor: { kind: "owner", isGoOnEnough: true },
+        waitingFor: { kind: "owner", by: "overseer" },
       });
       // The plan is still there for its owner.
       expect(asking).toMatchObject({ title: changed.title, goal: changed.goal });
