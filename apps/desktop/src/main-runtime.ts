@@ -67,6 +67,7 @@ import {
 import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycle.ts";
 import { alertInstallationId, savedAlerts, startDesktopAlerts } from "./desktop-alerts.ts";
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
+import { createPickedFiles, type PickedFile } from "./picked-files.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { installLinuxReleaseUpdater } from "./linux-release-updater.ts";
 import {
@@ -88,11 +89,7 @@ import { createCameraFollow } from "./camera-follow.ts";
 import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import { bootstrapFrame, readBootstrap } from "./control-bootstrap.ts";
-import {
-  attachmentSelectionError,
-  attachmentUploadHeaders,
-  uploadedAttachment,
-} from "./attachment-policy.ts";
+import { attachmentSelectionError, attachmentUploadHeaders } from "./attachment-policy.ts";
 import {
   controlHttpBaseUrl as routedControlHttpBaseUrl,
   type DesktopControlRoute,
@@ -2175,20 +2172,31 @@ ipcMain.handle("open-chat-link", (event, value) => {
   if (["https:", "http:", "mailto:"].includes(url.protocol)) return shell.openExternal(url.href);
 });
 
+const pickedFiles = createPickedFiles({
+  connection: (windowId) => controlSockets.get(windowId)?.identity,
+  upload: (windowId, { sessionId, connectionEpoch }, filePath) =>
+    controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: "POST",
+      headers: attachmentUploadHeaders({
+        clientId: controlSockets.get(windowId)!.clientId,
+        connectionEpoch,
+        filename: path.basename(filePath),
+      }),
+      body: createReadStream(filePath),
+      duplex: "half",
+    }),
+});
 ipcMain.handle("attachments-pick", async (event, request) => {
   const record = controlSockets.get(event.sender.id);
   if (
     !record?.identity ||
     !request ||
-    typeof request.requestId !== "string" ||
-    !request.requestId ||
     !Number.isInteger(request.existingCount) ||
     request.existingCount < 0 ||
     !Number.isInteger(request.existingSizeBytes) ||
     request.existingSizeBytes < 0
   )
     return { available: false, reason: "Control session is not ready" };
-  const requestId = request.requestId;
   const parentWindow = BrowserWindow.fromWebContents(event.sender);
   const dialogOptions = {
     title: "Attach files",
@@ -2213,54 +2221,18 @@ ipcMain.handle("attachments-pick", async (event, request) => {
   );
   if (selectionError) return { available: false, reason: selectionError };
 
-  const identity = { ...record.identity };
-  for (const { filePath } of files) {
-    const uploadId = crypto.randomUUID();
-    const filename = path.basename(filePath);
-    const publish = (update: Record<string, unknown>) => {
-      if (!event.sender.isDestroyed())
-        event.sender.send("attachment-upload-update", {
-          requestId,
-          uploadId,
-          filename,
-          sessionId: identity.sessionId,
-          connectionEpoch: identity.connectionEpoch,
-          ...update,
-        });
-    };
-    publish({ state: "uploading" });
-    try {
-      const current = controlSockets.get(event.sender.id);
-      if (
-        current !== record ||
-        current.identity?.sessionId !== identity.sessionId ||
-        current.identity?.connectionEpoch !== identity.connectionEpoch
-      )
-        throw new Error("Control session changed before upload");
-      const response = await controlHttpRequest(
-        `/v1/sessions/${encodeURIComponent(identity.sessionId)}/attachments`,
-        {
-          method: "POST",
-          headers: attachmentUploadHeaders({
-            clientId: record.clientId,
-            connectionEpoch: identity.connectionEpoch,
-            filename,
-          }),
-          body: createReadStream(filePath),
-          duplex: "half",
-        },
-      );
-      if (!response.available) throw new Error(response.reason);
-      publish({ state: "ready", attachment: uploadedAttachment(response.body) });
-    } catch (error) {
-      publish({
-        state: "failed",
-        error: error instanceof Error ? error.message : "Attachment upload failed",
-      });
-    }
-  }
+  const picked = files.map(({ filePath }) => pickedFiles.add(event.sender.id, filePath));
+  const publish = (file: PickedFile) => {
+    if (!event.sender.isDestroyed()) event.sender.send("attachment-upload-update", file);
+  };
+  picked.forEach(publish);
+  for (const { uploadId } of picked) publish(await pickedFiles.upload(event.sender.id, uploadId));
   return { available: true };
 });
+/** A file that the owner picked before, which the window knows by its ID. */
+ipcMain.handle("attachments-upload", (event, uploadId) =>
+  pickedFiles.upload(event.sender.id, String(uploadId)),
+);
 
 ipcMain.handle("attachments-remove", async (event, attachmentId) => {
   const record = controlSockets.get(event.sender.id);

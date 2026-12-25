@@ -295,6 +295,7 @@ if (regionOverlay) {
     },
     attachments: {
       pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),
+      upload: (uploadId: string) => ipcRenderer.invoke("attachments-upload", uploadId),
       remove: (attachmentId: string) => ipcRenderer.invoke("attachments-remove", attachmentId),
       onUpdate: (listener: (update: unknown) => void) => {
         const handler = (_event: Electron.IpcRendererEvent, update: unknown) => listener(update);

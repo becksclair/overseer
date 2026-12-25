@@ -496,10 +496,10 @@ function pick(filePaths) {
 async function proveCompleteAttachmentSend(page) {
   const files = join(home, "attachments");
   await mkdir(files);
-  const ready = ["まとめ.md", "🌤.txt", "plain.md"];
+  const ready = ["まとめ.md", "plain.md", "🌤.txt"];
   for (const name of ready) await writeFile(join(files, name), `synthetic ${name}\n`);
   await writeFile(join(files, "binary.txt"), Buffer.from([0, 1, 2, 3]));
-  const paths = [...ready.slice(0, 2), "binary.txt", ready[2]].map((name) => join(files, name));
+  const paths = (names) => names.map((name) => join(files, name));
   const dangerColour = { light: "rgb(174, 52, 82)", dark: "rgb(255, 132, 163)" };
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
@@ -527,34 +527,26 @@ async function proveCompleteAttachmentSend(page) {
     );
 
   await input.fill("Synthetic attachment check");
-  await pick([paths[0], paths[3]]);
+  await pick(paths(ready.slice(0, 2)));
   await page.locator("#add-attachment").click();
   await page.waitForFunction(
     () => document.querySelectorAll('.attachment-chip[data-state="ready"]').length === 2,
     undefined,
     { timeout: 20000 },
   );
-  // Files belong to one connection. Another computer ends it.
+  // Another computer ends the connection that these were uploaded over. They stay, and go again.
   await otherComputer({ port, token, sessionId: marker });
-  await page.waitForFunction(
-    () => document.querySelectorAll('.attachment-chip[data-state="failed"]').length === 2,
-  );
+  await page.getByText("Your other computer has the conversation now.").first().waitFor();
   await input.click();
   await openConversation(page);
   assert.deepEqual(await chipStates(), [
-    ["まとめ.md", "failed"],
-    ["plain.md", "failed"],
+    ["まとめ.md", "ready"],
+    ["plain.md", "ready"],
   ]);
-  assert.match(await chips.first().getAttribute("title"), /The connection changed/);
-  assert(await send.isDisabled(), "Send must stay disabled after the connection changed");
   assert.equal(await input.inputValue(), "Synthetic attachment check");
-  await shot("attachments-stale");
-  for (const name of ["まとめ.md", "plain.md"])
-    await page.getByRole("button", { name: `Remove ${name}` }).click();
-  await page.waitForFunction(() => !document.querySelector(".attachment-chip"));
-  assert.equal(await input.inputValue(), "Synthetic attachment check");
+  await shot("attachments-kept");
 
-  await pick(paths);
+  await pick(paths([ready[2], "binary.txt"]));
   await page.locator("#add-attachment").click();
   await page.waitForFunction(
     () =>
@@ -566,9 +558,9 @@ async function proveCompleteAttachmentSend(page) {
   const states = await chipStates();
   assert.deepEqual(states, [
     ["まとめ.md", "ready"],
+    ["plain.md", "ready"],
     ["🌤.txt", "ready"],
     ["binary.txt", "failed"],
-    ["plain.md", "ready"],
   ]);
   assert(await send.isDisabled(), "Send must stay disabled while a file has failed");
   const hint = await page.locator(".attachment-hint").innerText();

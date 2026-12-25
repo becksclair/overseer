@@ -10,16 +10,18 @@ type Kept = UnsentMessage & { overseer: string };
  */
 export function unsentForEach(store: UnsentStore): UnsentStore {
   let others: Kept[] | undefined;
+  async function write(own: Kept[]) {
+    if (!others) throw new Error("What is stored was not read yet");
+    await store.save(THIS_COMPUTER, [...others, ...own]);
+  }
   return {
     async load(overseer) {
       const all = (await store.load(THIS_COMPUTER)) as Kept[];
       others = all.filter((message) => message.overseer !== overseer);
       return all.filter((message) => message.overseer === overseer);
     },
-    async save(overseer, messages) {
-      if (!others) throw new Error("What is stored was not read yet");
-      const own = messages.map((message) => ({ ...message, overseer }));
-      await store.save(THIS_COMPUTER, [...others, ...own]);
-    },
+    save: (overseer, messages) => write(messages.map((message) => ({ ...message, overseer }))),
+    /** Removes only those of the Overseer that was loaded. */
+    clear: () => write([]),
   };
 }

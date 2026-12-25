@@ -507,7 +507,7 @@ select {
 .attachment-chip[data-entering="true"] {
   animation: desktop-float-in 180ms var(--t3-ease-drawer);
 }
-.attachment-chip[data-state="failed"] {
+.attachment-chip:is([data-state="failed"], [data-state="missing"]) {
   border-color: var(--t3-danger-border);
   color: var(--t3-danger-foreground);
 }

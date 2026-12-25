@@ -40,6 +40,9 @@ function start({ stored = new Map<string, string>(), isInUse = true } = {}) {
       otherComputer.connected();
     },
     current: () => app.current,
+    connection: () => (app.current ? LEG : undefined),
+    named: () => LEG.sessionId,
+    held: () => undefined,
     isAllowed: () => !otherComputer.isResting,
   });
   const otherComputer = createOtherComputer({

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { CommandEnvelope } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
+import { createLegConnection } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
   Interrupted,
@@ -134,11 +135,22 @@ async function startApp(
 ) {
   const settled: string[] = [];
   const app = { isConnected: true, isAlive: true };
+  const { sessionId } = daemon.owner;
+  const leg = createLegConnection({
+    next: async () => ({ sessionId, provider: "openai", mode: "resume", afterSequence: 0 }),
+    connect: async () => {},
+    current: () => sessionId,
+    connection: () => daemon.owner,
+    named: () => sessionId,
+    held: () => undefined,
+    isAllowed: () => app.isConnected && app.isAlive,
+  });
   const outbox = createOutbox({
     store: {
       load: async () => stored.messages,
       save: async (_owner, messages) =>
         void (stored.messages = messages.map((item) => ({ ...item }))),
+      clear: async () => void (stored.messages = []),
     },
     keep: () => false,
     warn: (text) => settled.push(text),
@@ -154,7 +166,9 @@ async function startApp(
         commandId,
       ) as MessageCommand;
     },
-    send: (command) => delivery.deliverMessage(command, daemon.owner.connectionEpoch),
+    leg,
+    deliver: (command) => delivery.deliverMessage(command, daemon.owner.connectionEpoch),
+    askElsewhere: () => Promise.reject(new Error("There is only one leg")),
     onSettled: ({ text }, error) => settled.push(error ? `${text}: ${error}` : text),
     onChange() {},
   });

@@ -56,17 +56,11 @@ export function installDesktop(data) {
         message.type === "conversation.event" && message.event.sessionId === connected;
       if (!isUp || !isTwice) listeners["control.onMessage"](JSON.stringify(message));
     },
-    /** A file of the owner that was added on the connection of now. */
-    attach: (filename) =>
-      listeners["attachments.onUpdate"]({
-        uploadId: filename,
-        sessionId: connected,
-        connectionEpoch: epoch,
-        filename,
-        sizeBytes: 9,
-        state: "ready",
-        attachment: { id: filename },
-      }),
+    /** The owner picks a file, which is uploaded on the connection of now. */
+    attach: (filename, uploadId = filename) =>
+      listeners["attachments.onUpdate"]({ ...upload(filename), uploadId }),
+    /** Files that are no longer on the computer. */
+    gone: [],
     hangUps: [],
     /** What the history section lists. */
     parts: data.getSessionCatalogPage.sessions,
@@ -77,10 +71,23 @@ export function installDesktop(data) {
         qa.receive({ type: "event", event: { ...event, connectionEpoch: epoch } });
     },
   });
+  const upload = (filename) =>
+    qa.gone.includes(filename)
+      ? { uploadId: filename, filename, state: "missing" }
+      : {
+          uploadId: filename,
+          sessionId: connected,
+          connectionEpoch: epoch,
+          filename,
+          sizeBytes: 9,
+          state: "ready",
+          attachment: { id: `${filename} for ${epoch}` },
+        };
   const read = async (kind, request) => {
     if (qa.offline) return away;
     if (qa.outdated) return { available: false, reason: "Not found", status: 404 };
-    if (qa.refusesReads) return { available: false, reason: "Broken", status: 500 };
+    if (qa.refusesReads === "all" || (qa.refusesReads && request.limit !== 1))
+      return { available: false, reason: "Broken", status: 500 };
     const { code, answer } = await window.readConversation(kind, request);
     if (code)
       return { available: false, reason: "Refused", status: Number(code.replace("HTTP_", "")) };
@@ -91,6 +98,7 @@ export function installDesktop(data) {
     "service.health": () => ({ online: !qa.offline }),
     "service.address": () => localStorage.getItem("qa-overseer") ?? "home",
     "attachments.remove": () => ({ available: true }),
+    "attachments.upload": upload,
     "voice.microphoneAccess": () => ({ granted: true, synthetic: true }),
     async createCall(sdp) {
       const provider = (qa.provider = new RTCPeerConnection());
@@ -324,6 +332,30 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   const event = (type, payload, taskId = "tide") =>
     page.evaluate((said) => window.qaCall.event(...said), [type, payload, { taskId }]);
 
+  const online = () =>
+    page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
+  const input = page.locator("#task-form textarea");
+  const write = async (text) => {
+    await input.fill(text);
+    await page.keyboard.press("Enter");
+  };
+  const isSent = (text) =>
+    page.evaluate(
+      (wanted) => window.qaCall.sent.some(({ payload }) => payload?.instruction === wanted),
+      text,
+    );
+  const sent = async (text) => {
+    const found = await page.waitForFunction(
+      (wanted) => window.qaCall.sent.find(({ payload }) => payload?.instruction === wanted),
+      text,
+    );
+    return found.jsonValue();
+  };
+  const attach = async (filename) => {
+    await page.evaluate((picked) => window.qaCall.attach(picked), filename);
+    await page.waitForFunction(() => window.qaCall.idle.busyReason === "composer-attachments");
+  };
+
   // An earlier part is reset. The conversation goes on where it was.
   const [item] = await page.evaluate(() => window.qaCall.parts);
   await page.evaluate((part) => (window.qaCall.parts = [part]), { ...item, sessionId: "earlier" });
@@ -339,28 +371,49 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   assert.deepEqual([back.sessionId, back.visit], [OWN, undefined]);
   await closeSettings();
 
-  // What she still works on holds the leg, and so do files. After that a message goes to the next.
+  // What she still works on holds the leg. After that a message goes to the next.
   await event("TaskAccepted", { title: "Look up the tide" });
   name(NEW);
   await event("TaskCompleted", {});
-  await page.locator("#task-form textarea").fill("Which pier is it?");
-  await page.keyboard.press("Enter");
-  const message = await page.waitForFunction(() =>
-    window.qaCall.sent.find(({ payload }) => payload?.instruction === "Which pier is it?"),
-  );
-  const { sessionId, taskId } = await message.jsonValue();
+  await write("Which pier is it?");
+  const { sessionId, taskId } = await sent("Which pier is it?");
   assert.equal(sessionId, NEW);
   await chat.getByText("Which pier is it?").waitFor();
   await event("TaskCompleted", {}, taskId);
   assert.equal(await last(), NEW);
-  await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
-  await page.evaluate(() => window.qaCall.attach("map.pdf"));
-  await page.waitForFunction(() => window.qaCall.idle.busyReason === "composer-attachments");
+  await online();
+
+  // A file goes with its message, also to another leg than the one it was picked in.
+  await attach("map.pdf");
   name(OWN);
-  await page.getByRole("button", { name: "Remove map.pdf" }).click();
+  await write("Here is the map");
+  const map = await sent("Here is the map");
+  assert.equal(map.sessionId, OWN);
+  assert.deepEqual(map.payload.attachmentIds, ["map.pdf for 5"]);
   await connectsIn(page, 5);
-  assert.equal(await last(), OWN);
-  await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
+  await event("TaskCompleted", {}, map.taskId);
+
+  // If it is not there any more, the message comes back and says so.
+  await attach("plan.pdf");
+  await page.evaluate(() => {
+    window.qaCall.gone = ["plan.pdf"];
+    window.qaCall.drop();
+    window.qaCall.restore();
+  });
+  await connectsIn(page, 6);
+  await online();
+  await write("Here is the plan");
+  await page.locator('.attachment-chip[data-state="missing"]').getByText("plan.pdf").waitFor();
+  assert.equal(await input.inputValue(), "Here is the plan");
+  assert.equal(await isSent("Here is the plan"), false);
+  for (const mode of ["light", "dark"]) {
+    await theme(mode);
+    await page.waitForTimeout(500);
+    await picture(`file-missing-${mode}`);
+  }
+  await page.getByRole("button", { name: "Remove plan.pdf" }).click();
+  await input.fill("");
+  await page.waitForFunction(() => window.qaCall.idle.busyReason !== "composer-attachments");
 
   // A question that was answered does not open again with an event that comes late.
   await event("TaskAccepted", { title: "Look up the tide" }, "late");
@@ -391,38 +444,37 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   name(NEW);
   daemon.add(OWN, "TaskCompleted", {}, { taskId: "moon" });
   daemon.delete("nobody");
-  await connectsIn(page, 6);
-  assert.equal(await last(), NEW);
-  await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
-  name(OWN);
-
-  // The conversation cannot be read after a request, but the connection is up. A message still goes.
-  await event("TaskAccepted", { title: "Look up the wind" }, "wind");
-  await page.evaluate(() => (window.qaCall.refusesReads = true));
-  await event("TaskCompleted", {}, "wind");
-  await page.locator("#task-form textarea").fill("Is it windy?");
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(() =>
-    window.qaCall.sent.some(({ payload }) => payload?.instruction === "Is it windy?"),
-  );
-  assert.equal(await page.evaluate(() => window.qaCall.questions), 0);
-  await page.evaluate(() => (window.qaCall.refusesReads = false));
-  const { taskId: windy } = await page.evaluate(() =>
-    window.qaCall.sent.find(({ payload }) => payload?.instruction === "Is it windy?"),
-  );
-  await event("TaskCompleted", {}, windy);
   await connectsIn(page, 7);
-  assert.equal(await last(), OWN);
+  assert.equal(await last(), NEW);
+  await online();
+
+  // A message needs only the name of the leg. Without that it waits in sight, and then goes there.
+  await event("TaskAccepted", { title: "Look up the wind" }, "wind");
+  await page.evaluate(() => (window.qaCall.refusesReads = "all but the leg"));
+  await event("TaskCompleted", {}, "wind");
+  await write("Is it windy?");
+  const windy = await sent("Is it windy?");
+  assert.equal(windy.sessionId, NEW);
+  assert.equal(await page.evaluate(() => window.qaCall.questions), 0);
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  name(OWN);
+  await event("TaskCompleted", {}, windy.taskId);
+  await write("Is it raining?");
+  await page.locator("#waiting-messages").getByText("Is it raining?").waitFor();
+  assert.equal(await isSent("Is it raining?"), false);
+  await page.evaluate(() => (window.qaCall.refusesReads = undefined));
+  const rainy = await sent("Is it raining?");
+  assert.equal(rainy.sessionId, OWN);
+  await event("TaskCompleted", {}, rainy.taskId);
 
   // A call asks as well, also with a file that was not sent, and keeps its leg over a break.
-  await page.evaluate(() => window.qaCall.attach("chart.pdf"));
-  await page.waitForFunction(() => window.qaCall.idle.busyReason === "composer-attachments");
+  await attach("chart.pdf");
   name(NEW);
   const press = () => page.locator("#start-session").evaluate((button) => button.click());
   await press();
   await page.waitForFunction(() => window.qaCall.provider);
   assert.equal(await last(), NEW);
-  await page.locator('.attachment-chip[data-state="failed"]').getByText("chart.pdf").waitFor();
+  await page.locator('.attachment-chip[data-state="ready"]').getByText("chart.pdf").waitFor();
   const calls = (await connects(page)).length;
   name(OWN);
   await page.evaluate(() => window.qaCall.drop());
@@ -470,6 +522,32 @@ export async function proveUnsent(page, { served }) {
   await holds("Typed in this one");
   // An update can restart the app, since nothing is lost by that.
   await isIdle(undefined);
+
+  // Files are lost by it. Each one is named until it is there again, also if two have one name.
+  const chips = (state) => page.locator(`.attachment-chip[data-state="${state}"]`);
+  const has = async (missing, ready) => {
+    await page.waitForFunction(
+      (wanted) =>
+        ["missing", "ready"].every(
+          (state, index) =>
+            document.querySelectorAll(`.attachment-chip[data-state="${state}"]`).length ===
+            wanted[index],
+        ),
+      [missing, ready],
+    );
+  };
+  await page.evaluate(() => {
+    window.qaCall.attach("scan.pdf", "front");
+    window.qaCall.attach("scan.pdf", "back");
+  });
+  await isIdle("composer-attachments");
+  await page.reload();
+  await has(2, 0);
+  await isIdle(undefined);
+  await page.evaluate(() => window.qaCall.attach("scan.pdf"));
+  await has(1, 1);
+  for (const state of ["missing", "ready"]) await chips(state).getByRole("button").click();
+  await has(0, 0);
   await page.evaluate(() => {
     const { setItem } = Storage.prototype;
     window.fillStorage = (isFull) => {
@@ -585,4 +663,15 @@ export async function provePatience(page) {
   const { length } = await connects(page);
   // At once and after 1, 2, 4, 8, 16 and 30 seconds.
   assert(length >= 3 && length <= 7, `It connects ${length} times in a minute`);
+
+  // Without a word on where a call belongs, there is none.
+  await page.evaluate(() => {
+    window.qaCall.refusesConnections = false;
+    window.qaCall.refusesReads = "all";
+  });
+  await page.locator("#start-session").evaluate((button) => button.click());
+  await page.getByText("Connecting…").first().waitFor({ state: "attached" });
+  for (let second = 0; second < 16; second++) await page.clock.runFor(1_000);
+  await page.getByText("Overseer is out of reach right now.").first().waitFor();
+  assert.equal(await page.evaluate(() => window.qaCall.provider), undefined);
 }

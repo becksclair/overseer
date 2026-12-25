@@ -9,16 +9,7 @@ type AttachmentMetadata = {
   sizeBytes: number;
   sha256: string;
 };
-type AttachmentUploadUpdate = {
-  requestId: string;
-  uploadId: string;
-  filename: string;
-  sessionId: string;
-  connectionEpoch: number;
-  state: "uploading" | "ready" | "failed";
-  attachment?: AttachmentMetadata;
-  error?: string;
-};
+type PickedFile = import("./picked-files.ts").PickedFile;
 
 interface Window {
   overseer: {
@@ -301,12 +292,13 @@ interface Window {
     };
     attachments: {
       pick(request: {
-        requestId: string;
         existingCount: number;
         existingSizeBytes: number;
       }): Promise<{ available: true } | { available: false; reason: string }>;
+      /** Uploads a file again that was picked before, over the connection of now. */
+      upload(uploadId: string): Promise<PickedFile>;
       remove(attachmentId: string): Promise<SettingsResponse>;
-      onUpdate(listener: (update: AttachmentUploadUpdate) => void): () => void;
+      onUpdate(listener: (file: PickedFile) => void): () => void;
     };
     snapshots: {
       captureRegion(): Promise<Availability>;

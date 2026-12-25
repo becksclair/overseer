@@ -16,7 +16,7 @@ Questions and approvals open the text drawer because their original structured c
 
 Type a message and attach up to **five files**, at most **10 MiB each** and **20 MiB total**. Both clients preserve file order.
 
-- **Desktop** uploads on selection. Electron's main process keeps local paths out of the renderer. Uploading or failed files block Send, even if other files are ready. Remove failed files and add them again if needed. Removing a ready file requests deletion of its upload.
+- **Desktop** uploads on selection. Electron's main process keeps local paths out of the renderer. Uploading, failed or missing files block Send, even if other files are ready. Remove them, or add them again if needed. Removing a ready file requests deletion of its upload.
 - **Android** uploads the selected files one by one when you press Send. If any upload fails, submission stops and the draft stays in the composer.
 
 **Brain** sessions accept the same files. She reads text, PDFs with text and still images, and passes any file on unread, audio and video included. A message typed while she is busy waits its turn with its files. Both clients list it above the composer with a Cancel button. In a T3 session, wait for the running task first. Changing the default operator leaves the current session generation unchanged.
@@ -25,7 +25,7 @@ The daemon accepts PNG, JPEG, GIF, WebP, AVIF, HEIC, PDF, audio (WAV, MP3, Ogg, 
 
 ### Delivery and retention
 
-The authenticated `POST /v1/sessions/{sessionId}/attachments` streams bytes to the daemon's private spool. `TaskSteer` references the files by ID. In one transaction the daemon checks the client, session and connection epoch, binds the ordered files to the command and records their metadata with the submission. Select stale files again.
+The authenticated `POST /v1/sessions/{sessionId}/attachments` streams bytes to the daemon's private spool. `TaskSteer` references the files by ID. In one transaction the daemon checks the client, session and connection epoch, binds the ordered files to the command and records their metadata with the submission. Both clients upload a file again when its message goes over another connection than the one it was uploaded on. If the file is gone meanwhile, the message returns to the composer with the file marked as missing.
 
 The daemon rechecks size and SHA-256 before dispatch. The T3 adapter prepares and uploads each file in order, then calls `t3_thread_send_attachments` with the message and all file references. If delivery is uncertain, the adapter reports an indeterminate result and skips automatic resend because this call has no retry key.
 

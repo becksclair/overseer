@@ -12,6 +12,7 @@ function deviceStore(): UnsentStore {
   return {
     load: async (owner) => (saved?.owner === owner ? Array.from(saved.messages) : []),
     save: async (owner, messages) => void (saved = { owner, messages }),
+    clear: async () => void (saved = undefined),
   };
 }
 
@@ -32,6 +33,13 @@ test("what waits for one Overseer is still there after another one was used", as
   await save(HOME, []);
   expect(await texts(HOME)).toEqual([]);
   expect(await texts(CABIN)).toEqual(["Heat the sauna"]);
+
+  await save(HOME, [message("Feed the cat")]);
+  const cabin = unsentForEach(device);
+  await cabin.load(CABIN);
+  await cabin.clear();
+  expect(await texts(HOME)).toEqual(["Feed the cat"]);
+  expect(await texts(CABIN)).toEqual([]);
 });
 
 test("nothing is written over what could not be read", async () => {
@@ -40,5 +48,6 @@ test("nothing is written over what could not be read", async () => {
   await first.load(HOME);
   await first.save(HOME, [message("Feed the cat")]);
   await expect(unsentForEach(device).save(CABIN, [])).rejects.toThrow("not read");
+  await expect(unsentForEach(device).clear()).rejects.toThrow("not read");
   expect(await unsentForEach(device).load(HOME)).toHaveLength(1);
 });

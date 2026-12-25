@@ -5,7 +5,7 @@ import { sessionModelSchema } from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createDraft } from "@overseer/ui/draft";
-import { createLegConnection } from "@overseer/ui/leg-connection";
+import { createLegConnection, type Route } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
   deviceUnsentStore,
@@ -121,13 +121,7 @@ import {
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import {
-  composerAttachmentIds,
-  type ComposerFenceFile,
-  composerSendBlock,
-  CONNECTION_CHANGED,
-  expireComposerFiles,
-} from "./attachment-policy.ts";
+import { composerSendBlock } from "./attachment-policy.ts";
 import {
   createDesktopPhoneCallLiveApi,
   startPhoneCallLivePolling,
@@ -145,6 +139,7 @@ import {
 } from "@overseer/ui";
 import { createKnownOverseers } from "./known-overseers.ts";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
+import type { PickedFile } from "./picked-files.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
 import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
@@ -543,15 +538,12 @@ let pendingLookupTaskId: string | undefined;
 const activeTaskId = () => ownWork.running ?? pendingLookupTaskId;
 /** The task that Stop cancels. */
 const stopTarget = () => activeTaskId() ?? ownWork.stopTarget();
-type ComposerAttachment = ComposerFenceFile & {
-  uploadId: string;
-  filename: string;
-  attachment?: AttachmentMetadata;
-};
-const composerAttachments = new Map<string, ComposerAttachment>();
-/** Messages on their way with files, which go only over the connection that they were added on. */
+const composerAttachments = new Map<string, PickedFile>();
+/** Messages on their way with files, which do not survive a restart. */
 const sendingFiles = new Set<string>();
-const hasFiles = () => composerAttachments.size > 0 || sendingFiles.size > 0;
+const hasFiles = () =>
+  sendingFiles.size > 0 ||
+  Array.from(composerAttachments.values()).some(({ state }) => state !== "missing");
 /** Stopping a call, or a change of the history, has the connection now. */
 let isConnectionBusy = false;
 const btwDrawerRoot = element<HTMLElement>("#btw-drawer-root");
@@ -1194,7 +1186,7 @@ const voiceDefaults = createVoiceDefaults({
   capabilities: () => settingsCapabilities!,
   onSaved() {
     if (!lastIdentity) showDefaultPersona();
-    void followLeg();
+    void legConnection.check();
   },
 });
 const voiceDefaultsForm = bindVoiceDefaults({
@@ -1555,24 +1547,10 @@ const chatTimeline = mountChatTimeline(timeline, {
 
 /** Answered once the conversation can be read. */
 const firstPage = Promise.withResolvers<ConversationPage>();
-/**
- * Asks the daemon. Messages do not wait for an answer that does not come, since the leg of now takes
- * them, too. After a deletion the conversation is read anew at once, which is worth waiting for.
- */
-const askDaemon: typeof readAnswer = (question, schema) =>
-  readAnswer(question, schema).catch((error: unknown) => {
-    if ((error as { code?: string }).code !== "HTTP_409") {
-      following = undefined;
-      void outbox.flush();
-    }
-    throw error;
-  });
-/** The last event of each leg that the chat has. */
-const inChat = new Map<string, number>();
 const conversation = createConversation({
   timeline: chatTimeline,
   async page(request) {
-    const page = await askDaemon(
+    const page = await readAnswer(
       window.overseer.conversation.page(request),
       conversationPageSchema,
     );
@@ -1580,7 +1558,7 @@ const conversation = createConversation({
     return page;
   },
   async updates(after) {
-    const updates = await askDaemon(
+    const updates = await readAnswer(
       window.overseer.conversation.updates(after),
       conversationUpdatesSchema,
     );
@@ -1605,12 +1583,9 @@ const conversation = createConversation({
     // Of a part that was deleted nothing more may be reported.
     seenReporter.clear();
     updateComposerAvailability();
-    if (before !== undefined && before !== activeTaskId()) void followLeg();
+    if (before !== undefined && before !== activeTaskId()) void legConnection.check();
   },
-  onReceived(sessionId, sequence) {
-    inChat.set(sessionId, sequence);
-    seenReporter.received(sessionId, sequence);
-  },
+  onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
   onMissed: applyToOwnWork,
   onReach(reach) {
     chatReach = reach;
@@ -1627,18 +1602,12 @@ const received = new Map<string, number>();
  * whatever becomes of the connection.
  */
 let callTarget: (OwningClientSession & { desktopAttemptId: string }) | undefined;
-/** The start of a call that waits to hear which leg it belongs to. */
-let connectingCall: number | undefined;
-/**
- * A call and files that were added belong to the connection they began on. A call that starts goes
- * before files that were not sent. They show that they have to be added again.
- */
-const isBound = () =>
-  connectingCall === undefined ? running || hasFiles() : sendingFiles.size > 0;
+/** The leg of the call, from when it is connected until it ends. */
+let callLeg: Pick<ConversationLeg, "sessionId" | "provider"> | undefined;
 const legConnection = createLegConnection({
   async next() {
-    if (callTarget) {
-      const { sessionId, provider } = callTarget;
+    if (callLeg) {
+      const { sessionId, provider } = callLeg;
       return { sessionId, provider, mode: "resume", afterSequence: received.get(sessionId) ?? 0 };
     }
     // The daemon chooses the leg by these.
@@ -1648,21 +1617,12 @@ const legConnection = createLegConnection({
   },
   connect: connectControl,
   current: () => identity?.sessionId,
-  isAllowed: () => !otherComputer.isResting && !isConnectionBusy && !(identity && isBound()),
+  connection: () => identity,
+  named: conversation.named,
+  held: () => callLeg?.sessionId,
+  isAllowed: () =>
+    !otherComputer.isResting && !isConnectionBusy && (!running || (!!callLeg && !identity)),
 });
-/** The last time that `followLeg` asked, until there is an answer. */
-let following: object | undefined;
-/**
- * Goes on in the leg that the daemon names now. Call it whenever that can be another one: with new
- * settings, and once a request, a call or files no longer hold this one. Messages wait for it.
- */
-async function followLeg() {
-  const asked = (following = {});
-  await legConnection.check();
-  if (following === asked) following = undefined;
-  void outbox.flush();
-}
-
 const otherComputer = createOtherComputer({
   storage: localStorage,
   isInUse: document.hasFocus(),
@@ -2629,15 +2589,7 @@ function resizeTaskInput() {
   taskInput.style.height = `${Math.min(taskInput.scrollHeight, lineHeight * 6 + 20)}px`;
 }
 
-/** Fails files whose connection is gone, so they are never sent or deleted through another. */
-function syncComposerFence() {
-  if (!expireComposerFiles(composerAttachments.values(), identity)) return false;
-  renderAttachments();
-  return true;
-}
-
 function updateComposerAvailability() {
-  if (syncComposerFence()) return;
   const uploading = [...composerAttachments.values()].some((item) => item.state === "uploading");
   const readyCount = [...composerAttachments.values()].filter(
     (item) => item.state === "ready",
@@ -2674,6 +2626,13 @@ function updateComposerAvailability() {
   reportDesktopIdleState();
 }
 
+const FILE_NEEDS_OWNER: ReadonlySet<PickedFile["state"]> = new Set(["failed", "missing"]);
+const FILE_STATES = {
+  uploading: "Uploading",
+  ready: "Ready",
+  failed: "Failed",
+  missing: "Missing",
+} as const;
 function renderAttachments() {
   for (const root of attachmentRoots) root.unmount();
   attachmentRoots = [];
@@ -2699,8 +2658,7 @@ function renderAttachments() {
     name.textContent = item.filename;
     const state = document.createElement("span");
     state.className = "attachment-chip__state";
-    state.textContent =
-      item.state === "failed" ? "Failed" : item.state === "uploading" ? "Uploading" : "Ready";
+    state.textContent = FILE_STATES[item.state];
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "attachment-chip__remove";
@@ -2716,42 +2674,29 @@ function renderAttachments() {
     attachmentList.append(chip);
   }
   const sendBlock = composerSendBlock(composerAttachments.values());
-  if (sendBlock && [...composerAttachments.values()].some((item) => item.state === "failed")) {
+  if ([...composerAttachments.values()].some(({ state }) => FILE_NEEDS_OWNER.has(state))) {
     const hint = document.createElement("p");
     hint.className = "attachment-hint";
     const reasons = [...composerAttachments.values()].flatMap(({ state, filename, error }) =>
-      state === "failed" && error && error !== CONNECTION_CHANGED ? [`${filename}: ${error}.`] : [],
+      state === "failed" && error ? [`${filename}: ${error}.`] : [],
     );
     hint.textContent = [...reasons, sendBlock].join(" ");
     attachmentList.append(hint);
   }
   renderedAttachmentIds = new Set(composerAttachments.keys());
   attachmentList.hidden = composerAttachments.size === 0;
+  saveDraft();
   updateComposerAvailability();
 }
 
-async function removeAttachment(item: ComposerAttachment) {
-  syncComposerFence();
-  if (item.attachment) {
-    const result = await window.overseer.attachments.remove(item.attachment.id);
+async function removeAttachment(item: PickedFile) {
+  const attachment = attachmentHere(item);
+  if (attachment) {
+    const result = await window.overseer.attachments.remove(attachment.id);
     if (!result.available) throw new Error(result.reason);
   }
   composerAttachments.delete(item.uploadId);
   renderAttachments();
-  if (!hasFiles()) void followLeg();
-}
-
-async function discardComposerAttachments() {
-  const items = [...composerAttachments.values()];
-  composerAttachments.clear();
-  renderAttachments();
-  await Promise.allSettled(
-    items.map(async (item) => {
-      if (!item.attachment) return;
-      const result = await window.overseer.attachments.remove(item.attachment.id);
-      if (!result.available && !result.reason.includes("bound")) throw new Error(result.reason);
-    }),
-  );
 }
 
 /** Another leg goes on, so nothing of the one before may stay on the screen as if it still ran. */
@@ -2977,7 +2922,7 @@ function clearTaskState(taskId: string | undefined) {
   dropTask(taskId);
   takeBackPrompt(taskId);
   updateComposerAvailability();
-  void followLeg();
+  void legConnection.check();
 }
 /** The question or approval of this task needs no answer any more. */
 function takeBackPrompt(taskId: string | undefined) {
@@ -3015,10 +2960,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   received.set(event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
-  // What is late is already part of the chat and of the work that it was read with.
-  const isLate = event.sequence <= (inChat.get(event.sessionId) ?? 0);
-  conversation.event(event);
-  if (!isLate) {
+  if (conversation.event(event)) {
     for (const row of bubbleProjection.rows(event)) {
       const caption = bubbleCaption(row);
       if (caption) void bubbleClient.setText(caption).catch(reportBubblePresentationError);
@@ -3402,7 +3344,9 @@ function refuseForCall() {
 }
 const CONNECT_MS = 8_000;
 const REACH_MS = 10_000;
-const CALL_LEG_MS = 5_000;
+/** So long a call connects while the daemon does not say where it belongs. */
+const CALL_LEG_MS = 15_000;
+const OUT_OF_REACH = "Overseer is out of reach right now. Try again in a moment.";
 /** The connection that is being made, until the daemon says that it is ready. */
 let connecting:
   | {
@@ -3413,7 +3357,13 @@ let connecting:
   | undefined;
 let connectProblem: unknown;
 
-async function connectControl({ sessionId, provider, mode, afterSequence }: ConversationLeg) {
+let connectTask: Promise<void> = Promise.resolve();
+/** Connects to this leg, once an earlier try is over. */
+function connectControl(leg: ConversationLeg): Promise<void> {
+  connectTask = connectTask.catch(() => {}).then(() => connectOnce(leg));
+  return connectTask;
+}
+async function connectOnce({ sessionId, provider, mode, afterSequence }: ConversationLeg) {
   identity = undefined;
   if (!visiting && workOf !== sessionId) leaveLeg(sessionId);
   syncCamera();
@@ -3468,23 +3418,25 @@ async function ensureControl(): Promise<OwningClientSession> {
   stopWaitingForControl = undefined;
   const connected = identity as OwningClientSession | undefined;
   if (connected) return connected;
-  throw connectProblem instanceof Refused
-    ? connectProblem
-    : new Error("Overseer is out of reach right now. Try again in a moment.");
+  throw connectProblem instanceof Refused ? connectProblem : new Error(OUT_OF_REACH);
 }
 
-/**
- * The connection for a call, in the leg that the daemon names now. A call does not wait for long to
- * hear that, since the leg from before still works.
- */
-async function connectForCall(call: number) {
-  connectingCall = call;
-  await Promise.race([
-    legConnection.check(),
-    new Promise((resolve) => setTimeout(resolve, CALL_LEG_MS)),
-  ]);
-  if (connectingCall === call) connectingCall = undefined;
-  return ensureControl();
+const isOver = (call: number) => !running || call !== callGeneration;
+/** The connection for this call, in the leg that the daemon names now. */
+function connectForCall(call: number) {
+  otherComputer.used();
+  return legConnection.call(CALL_LEG_MS, async (leg) => {
+    // One that began before the call.
+    await connectTask.catch(() => {});
+    if (isOver(call)) throw new Error("The call was ended.");
+    if (identity?.sessionId !== leg.sessionId)
+      await connectControl(leg).catch((error: unknown) => {
+        throw error instanceof Refused ? error : new Error(OUT_OF_REACH, { cause: error });
+      });
+    if (isOver(call) || !identity) throw new Error(OUT_OF_REACH);
+    callLeg = leg;
+    return identity;
+  });
 }
 
 /** For what the owner does besides a call, which goes first when it begins or ends. */
@@ -3500,18 +3452,23 @@ let visiting: string | undefined;
  * Does the work with the connection, which ends afterwards. The chat goes on by itself, in whatever
  * leg is next.
  */
-function whileAway<T>(work: (connected: OwningClientSession) => Promise<T>): Promise<T> {
+function whileAway<T>(work: () => Promise<T>): Promise<T> {
   const operation = lifecycleTask.then(async () => {
-    // The last change ended the connection a moment ago.
-    const connected = await ensureControl();
+    // The last change ended the connection a moment ago, and nothing connects during a visit.
+    await ensureControl();
     isConnectionBusy = true;
     startButton.disabled = true;
     updateComposerAvailability();
     try {
-      return await work(connected);
+      return await legConnection.visit(async () => {
+        try {
+          return await work();
+        } finally {
+          await dropConnection();
+          visiting = undefined;
+        }
+      });
     } finally {
-      await dropConnection();
-      visiting = undefined;
       isConnectionBusy = false;
       startButton.disabled = false;
       updateComposerAvailability();
@@ -3536,8 +3493,8 @@ function visit(
 
 /** Sends Reset or a deletion. */
 const changeHistory = (change: HistoryChange) =>
-  whileAway(async (connected) => {
-    if (change.action === "reset" && change.item.sessionId !== connected.sessionId)
+  whileAway(async () => {
+    if (change.action === "reset" && change.item.sessionId !== identity?.sessionId)
       await visit(change.item, change.item.lastSequence).catch((error: unknown) => {
         if (!(error instanceof Refused) || error instanceof KeptOut) throw error;
         throw new Error("This part belongs to another device. Reset it there.", { cause: error });
@@ -4117,7 +4074,8 @@ async function stopSession() {
     await endCall();
   } finally {
     isConnectionBusy = false;
-    void followLeg();
+    void legConnection.check();
+    void outbox.flush();
   }
 }
 
@@ -4126,6 +4084,7 @@ async function endCall() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  callLeg = undefined;
   callLifetime.abort();
   clearDesktopCallLatencyTimers(activeCallLatency);
   activeCallLatency = undefined;
@@ -4173,7 +4132,6 @@ async function endCall() {
   audioContext = undefined;
   micAnalyser = undefined;
   outputAnalyser = undefined;
-  await discardComposerAttachments();
   const receipt = finishCostReceipt;
   finishCostReceipt = undefined;
   let response: unknown;
@@ -4336,7 +4294,7 @@ async function cancelTask(taskId: string) {
   try {
     if (outbox.has(taskId)) {
       if (!(await outbox.cancel(taskId))) throw new Error("This message is on its way already.");
-      if (sendingFiles.delete(taskId)) void followLeg();
+      sendingFiles.delete(taskId);
       return;
     }
     await ensureComposerControl();
@@ -4501,12 +4459,36 @@ lookConfirm.addEventListener("click", () => {
 
 /** The connection has brought everything that the chat was missing. */
 let isCaughtUp = false;
-const FILES_GONE = "The files you added are gone, so this was not sent. Please add them again.";
 const OTHER_LEG =
   "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
 const lost = () => new Interrupted("The connection was lost. Try again in a moment.");
-/** The uploads behind the files of a message. They belong to one connection and one app start. */
-const uploads = new WeakMap<File, ComposerAttachment>();
+/** All files that were picked in this window, by their ID, with their last upload. */
+const pickedFiles = new Map<string, PickedFile>();
+/** A message has only the names of its files and, as their type, the IDs of the picked ones. */
+const messageFile = ({ uploadId, filename }: PickedFile) =>
+  new File([], filename, { type: uploadId });
+const pickedFile = ({ name, type }: File): PickedFile =>
+  pickedFiles.get(type) ?? { uploadId: type, filename: name, state: "ready" };
+const missingFile = (filename: string): PickedFile => ({
+  uploadId: crypto.randomUUID(),
+  filename,
+  state: "missing",
+});
+/** An upload is good only for the connection that it was made over. */
+const attachmentHere = ({ attachment, sessionId, connectionEpoch }: PickedFile) =>
+  sessionId === identity?.sessionId && connectionEpoch === identity?.connectionEpoch
+    ? attachment
+    : undefined;
+/** A file that was missing is not missed any more once one with its name is there. */
+function addToComposer(file: PickedFile) {
+  if (file.state !== "missing" && !composerAttachments.has(file.uploadId)) {
+    const missed = Array.from(composerAttachments.values()).find(
+      ({ state, filename }) => state === "missing" && filename === file.filename,
+    );
+    if (missed) composerAttachments.delete(missed.uploadId);
+  }
+  composerAttachments.set(file.uploadId, file);
+}
 
 /** What the cards of tables that are on their way wait for. */
 const sentTables = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
@@ -4558,17 +4540,17 @@ const outbox = createOutbox({
   canSend: ({ command }) =>
     !!identity &&
     !isConnectionBusy &&
-    !following &&
     (!command || (isCaughtUp && (command.sessionId === identity.sessionId || canAskElsewhere()))),
   hasArrived: ({ taskId }) => conversation.hasRequest(taskId),
+  leg: legConnection,
   prepare: prepareMessage,
-  send: (command) =>
-    command.sessionId === identity?.sessionId ? deliverHere(command) : askElsewhere(command),
+  deliver: deliverHere,
+  askElsewhere,
   keep: keepDraft,
   warn: (text) => showError(new Error(text)),
   onChange: updateComposerAvailability,
   onSettled(message, error) {
-    if (sendingFiles.delete(message.taskId)) void followLeg();
+    sendingFiles.delete(message.taskId);
     if (settleTable(message.taskId, error) || error === undefined) return;
     putBackIntoComposer(message);
     showError(error);
@@ -4586,6 +4568,7 @@ const draft = createDraft({
   },
   key: "overseer.desktop.unsent",
   text: () => taskInput.value,
+  files: () => Array.from(composerAttachments.values(), ({ filename }) => filename),
 });
 let isDraftKept = true;
 function keepDraft(unstored: Unstored) {
@@ -4606,9 +4589,18 @@ async function restoreUnsent() {
   const left = draft.open(overseer);
   const earlier = localStorage.getItem(EARLIER_DRAFT_KEY);
   setComposerText([earlier, left.text, taskInput.value].filter(Boolean).join("\n\n"));
+  const missing = left.lostFiles.map(missingFile);
+  missing.forEach(addToComposer);
   const restored = outbox.restore(overseer, left);
   if (isDraftKept) localStorage.removeItem(EARLIER_DRAFT_KEY);
-  if (draft.dropSent(await restored)) setDraft("");
+  renderAttachments();
+  const stored = await restored;
+  for (const { taskId, files } of stored)
+    if (files.length && outbox.has(taskId)) sendingFiles.add(taskId);
+  if (!draft.dropSent(stored)) return;
+  setComposerText("");
+  for (const { uploadId } of missing) composerAttachments.delete(uploadId);
+  renderAttachments();
 }
 function setComposerText(text: string) {
   taskInput.value = text;
@@ -4619,33 +4611,50 @@ function setDraft(text: string) {
   saveDraft();
 }
 /** The owner can have begun another message meanwhile. Both stay. */
-function putBackIntoComposer({ text, files }: Pick<UnsentMessage, "text" | "files">) {
-  setDraft([text, taskInput.value.trim()].filter(Boolean).join("\n\n"));
-  for (const file of files) {
-    const upload = uploads.get(file);
-    if (upload) composerAttachments.set(upload.uploadId, upload);
-  }
+function putBackIntoComposer({
+  text,
+  files,
+  lostFiles = [],
+}: Omit<UnsentMessage, "taskId" | "commandId">) {
+  setComposerText([text, taskInput.value.trim()].filter(Boolean).join("\n\n"));
+  for (const file of files) addToComposer(pickedFile(file));
+  lostFiles.map(missingFile).forEach(addToComposer);
   renderAttachments();
 }
 
-async function prepareMessage({ taskId, commandId, text, files, sessionId }: UnsentMessage) {
-  if (!identity) throw lost();
-  if (sessionId !== undefined && sessionId !== identity.sessionId) throw new Error(OTHER_LEG);
-  const attached = files.map((file) => uploads.get(file));
-  if (!attached.every((upload) => upload !== undefined)) throw new Error(FILES_GONE);
-  expireComposerFiles(attached, identity);
-  const attachmentIds = composerAttachmentIds(attached);
-  if (!attachmentIds) throw new Error(CONNECTION_CHANGED);
-  const payload = { instruction: text, attachmentIds };
-  return createDesktopCommand(identity, "TaskSteer", payload, taskId, commandId) as MessageCommand;
+/** The files were uploaded when they were picked, and are again if the connection is another one. */
+async function uploadFiles(files: readonly File[], route: Route) {
+  const attachmentIds: string[] = [];
+  const problems: string[] = [];
+  for (const file of files) {
+    let picked = pickedFile(file);
+    if (!attachmentHere(picked)) {
+      route.check();
+      picked = { ...(await window.overseer.attachments.upload(file.type)), filename: file.name };
+      pickedFiles.set(file.type, picked);
+    }
+    const { state, error } = picked;
+    const attachment = attachmentHere(picked);
+    if (attachment) attachmentIds.push(attachment.id);
+    else if (state === "missing") problems.push(`${file.name} is not there any more.`);
+    else if (state === "failed") problems.push(`${file.name}: ${error}.`);
+    else throw lost();
+  }
+  if (problems.length) throw new Error(["This was not sent.", ...problems].join(" "));
+  return attachmentIds;
+}
+async function prepareMessage(
+  { taskId, commandId, text, files, sessionId }: UnsentMessage,
+  route: Route,
+) {
+  if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
+  const owner = identity!;
+  const payload = { instruction: text, attachmentIds: await uploadFiles(files, route) };
+  return createDesktopCommand(owner, "TaskSteer", payload, taskId, commandId) as MessageCommand;
 }
 
 function submitMessage(text: string) {
-  const files = Array.from(composerAttachments.values(), (upload) => {
-    const file = new File([], upload.filename);
-    uploads.set(file, upload);
-    return file;
-  });
+  const files = Array.from(composerAttachments.values(), messageFile);
   const ids = draft.take(text);
   if (files.length) sendingFiles.add(ids.taskId);
   setComposerText("");
@@ -4753,8 +4762,6 @@ taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
-  // The button may be stale; never send while a shown file would be left out.
-  syncComposerFence();
   const btwQuestion = parseBtwCommand(instruction);
   if (btwQuestion !== null) {
     void submitBtwQuestion(instruction, btwQuestion).catch(showError);
@@ -4807,15 +4814,11 @@ addAttachmentButton.addEventListener("click", async () => {
     showError(error);
     return;
   }
-  const requestId = crypto.randomUUID();
-  const ready = [...composerAttachments.values()].flatMap((item) =>
-    item.state === "ready" && item.attachment ? [item.attachment] : [],
-  );
+  const ready = [...composerAttachments.values()].filter(({ state }) => state === "ready");
   void window.overseer.attachments
     .pick({
-      requestId,
       existingCount: ready.length,
-      existingSizeBytes: ready.reduce((total, item) => total + item.sizeBytes, 0),
+      existingSizeBytes: ready.reduce((total, { sizeBytes = 0 }) => total + sizeBytes, 0),
     })
     .then((result) => {
       if (!result.available) throw new Error(result.reason);
@@ -4823,23 +4826,9 @@ addAttachmentButton.addEventListener("click", async () => {
     .catch(showError);
 });
 
-window.overseer.attachments.onUpdate((update) => {
-  if (
-    !identity ||
-    update.sessionId !== identity.sessionId ||
-    update.connectionEpoch !== identity.connectionEpoch
-  )
-    return;
-  const item: ComposerAttachment = {
-    uploadId: update.uploadId,
-    sessionId: update.sessionId,
-    connectionEpoch: update.connectionEpoch,
-    filename: update.filename,
-    state: update.state,
-    attachment: update.attachment,
-    error: update.error,
-  };
-  composerAttachments.set(update.uploadId, item);
+window.overseer.attachments.onUpdate((file) => {
+  pickedFiles.set(file.uploadId, file);
+  addToComposer(file);
   renderAttachments();
 });
 

@@ -48,53 +48,13 @@ export function uploadedAttachment(body: unknown): AttachmentMetadata {
   return parsed.data;
 }
 
-type ComposerFile = { state: "uploading" | "ready" | "failed"; attachment?: { id: string } };
-
 /** Why the composer can't send yet; a draft never goes out without a file it shows. */
-export function composerSendBlock(items: Iterable<ComposerFile>): string | undefined {
-  let uploading = false;
-  for (const item of items) {
-    if (item.state === "uploading") uploading = true;
-    else if (item.state !== "ready" || !item.attachment)
-      return "Remove failed attachments to send. Add them again if you still need them.";
-  }
-  return uploading ? "Wait for attachments to finish uploading" : undefined;
-}
-
-/** Every shown file's ID in order, or undefined while any of them would be left out. */
-export function composerAttachmentIds(items: Iterable<ComposerFile>): string[] | undefined {
-  const files = [...items];
-  if (composerSendBlock(files)) return undefined;
-  return files.map((item) => item.attachment!.id);
-}
-
-export const CONNECTION_CHANGED =
-  "The connection changed. Remove these files, reattach them, and send again.";
-
-export type ComposerFenceFile = ComposerFile & {
-  sessionId: string;
-  connectionEpoch: number;
-  error?: string;
-};
-
-/**
- * An upload belongs to the connection that made it. Once that connection is gone, its files can
- * be neither sent nor deleted, so they fail with no metadata and Remove only clears them locally.
- */
-export function expireComposerFiles(
-  items: Iterable<ComposerFenceFile>,
-  current: { sessionId: string; connectionEpoch: number } | undefined,
-): boolean {
-  let changed = false;
-  for (const item of items) {
-    if (current?.sessionId === item.sessionId && current.connectionEpoch === item.connectionEpoch)
-      continue;
-    // A file that already failed keeps its own reason.
-    if (item.state === "failed" && !item.attachment) continue;
-    item.state = "failed";
-    item.attachment = undefined;
-    item.error = CONNECTION_CHANGED;
-    changed = true;
-  }
-  return changed;
+export function composerSendBlock(
+  files: Iterable<{ state: "uploading" | "ready" | "failed" | "missing" }>,
+): string | undefined {
+  const states = new Set(Array.from(files, ({ state }) => state));
+  if (states.has("failed"))
+    return "Remove failed attachments to send. Add them again if you still need them.";
+  if (states.has("missing")) return "Add missing files again or remove them, then send.";
+  return states.has("uploading") ? "Wait for attachments to finish uploading" : undefined;
 }
