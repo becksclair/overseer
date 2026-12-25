@@ -293,6 +293,33 @@ function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   return { ...live, speak, pair };
 }
 
+/** A call that lost its network, and the same call connected again. */
+async function reconnecting() {
+  const live = harness({ isMediaReconnect: true });
+  await live.start();
+  const note = (input: { key: string; brief: string; toSay?: () => string | undefined }) =>
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      sources: [],
+      bare: true,
+      ...input,
+    });
+  /** What the connection that replaces this one is sent. */
+  const reconnect = async () => {
+    live.gateway.closeCall("voice-1");
+    const sent = live.sent.length;
+    await live.start();
+    return (kind: string) =>
+      live.sent
+        .slice(sent)
+        .filter((frame) => frame.type === `session.${kind}.append`)
+        .map(({ content }) => content);
+  };
+  return { live, note, reconnect };
+}
+const warning = { key: "card:1", brief: "Not sent.", toSay: () => "Not sent. Tell them." };
+
 test("each caller turn starts with its first words when Live announces no voice", async () => {
   const starts: string[] = [];
   const live = harness({
@@ -1553,6 +1580,115 @@ describe("OpenAiLiveGateway", () => {
     note("card:3", "Nor this.");
     await pastTurnGap();
     expect(said()).toHaveLength(2);
+  });
+
+  test("what she still has to say stays, however many updates come after it", async () => {
+    const live = harness();
+    await live.start();
+    const note = (key: string, brief: string, toSay?: () => string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief,
+        bare: true,
+        ...(toSay && { toSay }),
+      });
+    live.say("I tapped Send.");
+    note("card:1", "Not sent.", () => "Not sent. Tell them.");
+    for (let index = 0; index < 20; index++) note(`watch:${index}`, `News ${index}.`);
+    const said = () => live.appends("commentary").map(({ content }) => content);
+    await until(() => said().length > 0);
+    await pastTurnGap();
+    expect(said()).toEqual(["Not sent. Tell them."]);
+  });
+
+  test("a warning she has yet to say goes over a reconnect, and is said once", async () => {
+    const { live, note, reconnect } = await reconnecting();
+    live.say("I tapped Send.");
+    note(warning);
+    note({ key: "job:1", brief: "The job finished." });
+    expect(live.appends("commentary")).toBeEmpty();
+
+    const after = await reconnect();
+    // The new connection was told none of it.
+    expect(after("thinking")).toEqual(["Not sent.", "The job finished."]);
+    await until(() => after("commentary").length > 0);
+    await pastTurnGap();
+    expect(after("commentary")).toEqual(["Not sent. Tell them."]);
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("a warning she already said is known after a reconnect, and not said again", async () => {
+    const { live, note, reconnect } = await reconnecting();
+    note(warning);
+    await until(() => live.appends("commentary").length > 0);
+
+    const after = await reconnect();
+    expect(after("thinking")).toEqual(["Not sent."]);
+    await pastTurnGap();
+    expect(after("commentary")).toBeEmpty();
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("what is noted while a call has no connection reaches the next one", async () => {
+    const { live, note, reconnect } = await reconnecting();
+    live.gateway.closeCall("voice-1");
+    expect(note(warning)).toBeTrue();
+
+    const after = await reconnect();
+    await until(() => after("commentary").length > 0);
+    expect(after("thinking")).toEqual(["Not sent."]);
+    expect(after("commentary")).toEqual(["Not sent. Tell them."]);
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("an update waiting to be spoken at a quiet moment goes over a reconnect", async () => {
+    const { live, reconnect } = await reconnecting();
+    live.say("One moment.");
+    live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content: "The parcel arrived." });
+
+    const after = await reconnect();
+    await until(() => after("commentary").length > 0);
+    expect(after("commentary")).toEqual([expect.stringContaining("The parcel arrived.")]);
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("a new connection is not given what was about the old one, or what a Reset took", async () => {
+    const { live, note, reconnect } = await reconnecting();
+    live.say("I tapped Send.");
+    note(warning);
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: "plugins",
+      brief: "Fastmail is enabled.",
+      thisConnectionOnly: true,
+    });
+    live.gateway.closeCall("voice-1");
+    live.gateway.forgetConversation("voice-1");
+
+    const after = await reconnect();
+    await pastTurnGap();
+    expect([...after("thinking"), ...after("commentary")]).toEqual([]);
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("another call does not get what the last one had yet to say", async () => {
+    const live = harness({ isMediaReconnect: false });
+    await live.start();
+    live.say("I tapped Send.");
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      ...warning,
+      bare: true,
+    });
+    live.gateway.closeCall("voice-1");
+    await live.start();
+    await pastTurnGap();
+    expect(live.appends("commentary")).toBeEmpty();
+    live.gateway.closeCall("voice-1");
   });
 
   test("a card's state survives a compaction, and the cut is marked", async () => {

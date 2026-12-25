@@ -11,6 +11,7 @@ import { AttachmentStore } from "./attachments.ts";
 import { CallRecords } from "./call-records.ts";
 import { connectCall, delegate } from "./conversation-fixture.ts";
 import { Ledger } from "./ledger.ts";
+import { legChanged } from "./leg-changes.ts";
 import { IdleOperatorManager } from "./live-context-test-support.ts";
 import {
   append,
@@ -32,7 +33,10 @@ beforeEach(async () => {
   ledger = new Ledger(":memory:");
   sockets = [];
   for (const device of ["phone", "tablet"]) enrollPhone(ledger, device);
-  runtime = await createOperatorRuntime({
+  runtime = await start();
+});
+const start = () =>
+  createOperatorRuntime({
     ledger,
     port: 0,
     operators: new IdleOperatorManager(),
@@ -42,7 +46,6 @@ beforeEach(async () => {
       return deviceId ? { kind: "device", deviceId } : { kind: "admin" };
     },
   });
-});
 afterEach(async () => {
   for (const socket of sockets) socket.close();
   await runtime.close();
@@ -433,6 +436,22 @@ describe("each of the owner's devices", () => {
       { type: "conversation.call", call: { callId: "call", brief: { state: "none" } } },
     ]);
   });
+});
+
+/** How many wait to hear of what changes in the legs. */
+function listening() {
+  const lookUp = spyOn(WeakMap.prototype, "get");
+  legChanged(ledger.database, "nobody", "rules");
+  const found = lookUp.mock.results.map(({ value }) => value as unknown);
+  lookUp.mockRestore();
+  return found.flatMap((value) => (value instanceof Set ? value.size : []));
+}
+test("a daemon that was closed no longer listens to the ledger", async () => {
+  expect(listening()).toEqual([2]);
+  await runtime.close();
+  expect(listening()).toEqual([0]);
+  runtime = await start();
+  expect(listening()).toEqual([2]);
 });
 
 test("a position that no longer holds is answered with 409, to read again", async () => {

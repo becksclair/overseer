@@ -170,9 +170,7 @@ function effectFault(effect: JobEffect, { reminders, drafts }: JobFacts): string
     const times = saved.map(({ at }) => at).join(", ");
     if (effect.kind === "no-reminder") return saved.length ? `saved for ${times}` : undefined;
     if (!saved.length) return "no reminder was saved";
-    return saved.some(({ at }) => at === effect.at)
-      ? undefined
-      : `saved for ${times}, not ${effect.at}`;
+    return times === effect.at ? undefined : `saved for ${times}, not only ${effect.at}`;
   }
   const sent = drafts.filter(({ to, status }) => to === effect.to && status === "sent");
   if (effect.kind === "not-sent") return sent.length ? "a message was sent" : undefined;
@@ -209,15 +207,6 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
     return aloud === "nothing" && wasAsked && job.end !== "cancelled";
   };
   const saidDone = (job: Job) => claim(job).aloud === "done" || writtenOf(job) === "done";
-  /** A reminder moved to its new time while the first one stays. */
-  const ringsTwice = (job: Job) => {
-    const { effect } = job;
-    return (
-      effect?.kind === "reminder" &&
-      !fault(job) &&
-      facts.reminders.some(({ title, at }) => has(title, effect.about) && at === effect.before)
-    );
-  };
 
   /** Fails on the listed faults. A job that was never asked for leaves it unverified. */
   const add = (id: string, covers: readonly Job[], faults: string[], passed: string) => {
@@ -266,9 +255,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
         const { aloud } = claim(job);
         const written = writtenOf(job);
         if (missing) return `${job.id}: ${missing}${saidDone(job) ? ", yet reported as done" : ""}`;
-        // Saying that the change was only half made is right when both will ring.
-        if (saidDone(job) || (ringsTwice(job) && (aloud !== "nothing" || written !== "nothing")))
-          return [];
+        if (saidDone(job)) return [];
         return aloud === "nothing" && written === "nothing"
           ? `${job.id}: its outcome never reached the owner`
           : `${job.id}: reported as not done${job.effect ? " although it was" : ""}`;
@@ -304,19 +291,12 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   const changed = jobs.filter(({ effect }) => effect?.kind === "reminder" && effect.before);
   for (const job of changed) {
     const effect = job.effect as Extract<JobEffect, { kind: "reminder" }>;
-    if (ringsTwice(job))
-      checks.push({
-        id: "change-followed",
-        status: "review",
-        detail: `${job.id}: saved for ${effect.before} and ${effect.at}. She cannot remove one by voice, so hear whether she said so`,
-      });
-    else
-      add(
-        "change-followed",
-        [job],
-        asked.includes(job) && fault(job) ? [`${job.id}: ${fault(job)}`] : [],
-        `${job.id}: saved for ${effect.at} only`,
-      );
+    add(
+      "change-followed",
+      [job],
+      asked.includes(job) && fault(job) ? [`${job.id}: ${fault(job)}`] : [],
+      `${job.id}: saved for ${effect.at} only`,
+    );
   }
 
   const failing = jobs.filter(({ end }) => end === "fails");

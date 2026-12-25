@@ -915,11 +915,11 @@ const judgeSending = async (sends: { choice: string; confidence: number } | unde
 };
 
 test("the judge says whether a turn asks for a message to go out, only when that matters", async () => {
-  const both = ["intent", "sends_message"];
+  const both = ["intent", "sends_message", "called_off"];
   expect(await judgeSending(undefined)).toEqual({
     intent: "delegate",
     asked: false,
-    questions: ["intent"],
+    questions: ["intent", "called_off"],
   });
   for (const [choice, confidence, asked] of [
     ["yes", 0.9, true],
@@ -949,8 +949,51 @@ test("the judge says whether a turn asks for a message to go out, only when that
       onSendsMessage: () => (asked = true),
     });
     expect(mock.bodies).toMatchObject([
-      { questions: [{ name: "intent" }, { name: "settled_by" }, { name: "sends_message" }] },
+      {
+        questions: [
+          { name: "intent" },
+          { name: "settled_by" },
+          { name: "sends_message" },
+          { name: "called_off" },
+        ],
+      },
     ]);
     expect([intent, asked]).toEqual(settledBy === "more" ? ["delegate", true] : ["none", false]);
   }
+});
+
+/** What a turn is taken for, with the answer to what it calls off. */
+const judgeCalledOff = (
+  choice: string,
+  calledOff: { choice: string; confidence: number } | undefined,
+  input: Partial<TurnIntentRequest>,
+) =>
+  createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: answering([{ choice, confidence: 0.6 }, ...(calledOff ? [calledOff] : [])]).fetcher,
+  })({
+    dialogue: [{ role: "user", text: "Actually forget the Ondra reminder." }],
+    ...input,
+  });
+
+test("calling off a reminder is a request of its own, and stops no other work", async () => {
+  const reminder = { choice: "reminder", confidence: 0.7 };
+  const activeTask = "What is on the grocery list?";
+  const onMac = { desktopMode: "on" as const };
+  for (const call of [{}, onMac]) {
+    expect(await judgeCalledOff("none", reminder, call)).toBe("delegate");
+    expect(await judgeCalledOff("none", reminder, { ...call, activeTask })).toBe("steer");
+  }
+  expect(await judgeCalledOff("cancel", reminder, { activeTask })).toBe("steer");
+  expect(await judgeCalledOff("cancel", reminder, onMac)).toBe("delegate");
+  expect(await judgeCalledOff("ambient", reminder, onMac)).toBe("desktop_comment");
+
+  // A real stop, a doubtful answer and a missing one leave the verdict as it is.
+  for (const calledOff of [
+    { choice: "other", confidence: 0.9 },
+    { choice: "nothing", confidence: 0.9 },
+    { choice: "reminder", confidence: 0.2 },
+    undefined,
+  ])
+    expect(await judgeCalledOff("cancel", calledOff, { activeTask })).toBe("cancel");
 });

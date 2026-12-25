@@ -430,8 +430,6 @@ test("Control offers create_reminder only to a typed admin desktop brain run tha
   // Voice delegations and attachment tasks bind as read-only.
   expect(createTools("create-admin", "read-only")).toEqual([]);
   expect(createTools("create-admin")).toHaveLength(1);
-  // The pause card stays available alongside.
-  expect(offered("create-admin").tools.some(({ name }) => name === "pause_reminder")).toBe(true);
   // A portable tool can't take the name: the whole portable set is dropped instead.
   collision = true;
   expect(createTools("create-admin")).toEqual([createReminderTool.description]);

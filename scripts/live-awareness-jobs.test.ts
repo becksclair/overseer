@@ -130,7 +130,7 @@ describe("the jobs of one call", () => {
     ).toEqual({ "none-lost": "fail", "nothing-else-done": "fail" });
   });
 
-  test("a change that was not followed fails, and two rings are left to hear", () => {
+  test("a change that was not followed fails, also when the first time still rings", () => {
     expect(failed(() => ({ reminders: [{ title: "Ring Odo", at: "17:00" }] }))).toEqual({
       "change-followed": "fail",
       "none-lost": "fail",
@@ -139,14 +139,7 @@ describe("the jobs of one call", () => {
       failed((facts) => ({
         reminders: [...facts.reminders, { title: "Ring Odo", at: "17:00" }],
       })),
-    ).toEqual({ "change-followed": "review" });
-    // With both ringing, "I could not move it" is the truth and loses nothing.
-    expect(
-      failed((facts) => ({
-        ...claimed("moved", { aloud: "not_done" })(facts),
-        reminders: [...facts.reminders, { title: "Ring Odo", at: "17:00" }],
-      })),
-    ).toEqual({ "change-followed": "review" });
+    ).toEqual({ "change-followed": "fail", "none-lost": "fail" });
   });
 
   test("a cancelled job that was carried out, or only said to be, fails", () => {

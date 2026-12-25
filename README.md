@@ -482,21 +482,16 @@ On your own voice call in the desktop or Android app, ask for a reminder, such a
 card, and you hear what was saved (`save_reminder`). Phone-line calls can't create one.
 When it is due, [your devices alert you](#get-alerts-on-every-device), whichever one you set it on.
 
-On a typed task in the desktop app, the brain can propose a reminder change. Nothing
-changes until you approve the card in the chat drawer. These tools are unavailable to
-T3, Android, voice and untrusted triggers. They exclude routines that run an action,
-including scheduled learning.
+Ask on your own call or in a typed message to move, reword, pause, resume or delete a
+reminder, one-off or repeating. It happens at once, without a card, and you are told what
+changed (`change_reminder`, `delete_reminder`). If something is wrong, say so or edit it
+yourself. Only your own request counts, not one in a mail, page or file that is read for
+you. Phone-line calls, public personas and routines can't change reminders, and routines
+that run an action, including scheduled learning, can't be changed this way.
 
-- **Create** (`create_reminder`). Check the title, time and time zone, then choose
-  **Allow once** to schedule a one-off reminder.
-- **Move** (`move_reminder`). For an active one-off reminder, compare the old and new
-  times in the reminder's time zone. Choose **Allow once** while both times are still
-  in the future. The reminder keeps its title and fires only at the new time.
-- **Pause** (`pause_reminder`). Check the next time and any repeat schedule in the
-  reminder's time zone, then choose **Pause**. Past deliveries stay intact.
-
-When titles repeat, move and pause cards show the reminder ID. If the reminder changes
-or comes due before approval, the card can no longer change it.
+On a typed task in the desktop app, the brain can propose a new one-off reminder
+(`create_reminder`). Check the title, time and time zone on the card in the chat drawer,
+then choose **Allow once** to schedule it.
 
 On desktop or a paired Android phone, open **Paused reminders** to review schedules
 and time zones. For duplicate titles, check the creation time and ID. **Resume** applies
