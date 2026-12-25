@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { codesIn, createCodeEar, misread, writtenCodes, type CodeEar } from "./code-ear.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
+
+ownClock();
 
 const codes = (text: string) => codesIn(text).map(({ signs }) => signs);
 

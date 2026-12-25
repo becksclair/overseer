@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import {
   createBackgroundJudge,
@@ -9,6 +10,8 @@ import {
   type VisualQuestion,
 } from "./index.ts";
 import type { CausalEvent } from "./analysis-causal.ts";
+
+ownClock();
 
 const decisions = (choice: string, confidence: number) => ({
   apiKey: "fixture",

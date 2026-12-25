@@ -1,4 +1,5 @@
-import { afterEach, expect, jest, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   createDecisionsClassifier,
   DEFAULT_TIMING,
@@ -13,6 +14,8 @@ import {
   type TurnIntent,
   type VisualQuestion,
 } from "./index.ts";
+
+ownClock();
 
 const session = { voiceSessionId: "voice", providerSessionId: "live_desktop" };
 const calls: OpenAiLiveGateway[] = [];
@@ -1733,22 +1736,16 @@ async function atRealPace(mode: "read" | "on", moments: Moment[]) {
     judged.push([now, dialogue.at(-1)!.text]);
     return "desktop";
   };
-  jest.useFakeTimers();
-  try {
-    f.gateway.desktopSpeechStarted(session);
-    for (; now < 6_000; now += 10) {
-      for (const [at, what] of moments) {
-        if (at !== now) continue;
-        if (what === "close") f.gateway.desktopSpeechEnded(session);
-        else if (what === "reopen") f.gateway.desktopSpeechStarted(session);
-        else if (what === "handoff") f.delegate("handoff-" + at);
-        else f.speak(what.words);
-      }
-      jest.advanceTimersByTime(10);
-      await Promise.resolve();
+  f.gateway.desktopSpeechStarted(session);
+  for (; now < 6_000; now += 10) {
+    for (const [at, what] of moments) {
+      if (at !== now) continue;
+      if (what === "close") f.gateway.desktopSpeechEnded(session);
+      else if (what === "reopen") f.gateway.desktopSpeechStarted(session);
+      else if (what === "handoff") f.delegate("handoff-" + at);
+      else f.speak(what.words);
     }
-  } finally {
-    jest.useRealTimers();
+    await Bun.sleep(10);
   }
   return judged;
 }

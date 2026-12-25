@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { OpenAiLiveGateway, type LiveTurn, type Register, type TurnIntent } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
 import { openAiPrompts } from "./prompts/index.ts";
@@ -10,6 +11,8 @@ import {
 import { LIVE_INTERRUPT_INSTRUCTION, liveInterruptInstruction } from "./client.ts";
 import { until } from "@overseer/test-support";
 import { budget } from "./gateway-fixture.ts";
+
+ownClock();
 
 test.each(["en", "es-ES"] as const)(
   "%s greetings and conversation cues leave pitch open",
