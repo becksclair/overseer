@@ -423,6 +423,9 @@ type CallSurroundings = {
   motionClearedAtMs?: number;
 };
 
+/** How long a new call waits to learn whether the last one's final words belong in its history. */
+const LAST_WORDS_WAIT_MS = 1_000;
+
 const voiceTurnId = (providerSessionId: string, role: "user" | "assistant", startMs: number) =>
   `voice:${providerSessionId}:${role}:${startMs}`;
 
@@ -685,7 +688,8 @@ export type OperatorRuntimeOptions = Omit<
       createResponse?: boolean;
       responseInstructions?: string;
     }): Promise<void>;
-    closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): void;
+    /** Returns a promise while the last words may still turn out to belong in the conversation. */
+    closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
     requestCallEnd?(
       target: { voiceSessionId: string; providerSessionId?: string },
       options?: {
@@ -2277,6 +2281,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connection.offer = undefined;
     connection.offerRevision = (connection.offerRevision ?? 0) + 1;
   };
+  /** Calls that ended while it was still open whether their last words belong in the conversation. */
+  const lastWords = new Map<string, Promise<void>>();
   const closedOpenAiCalls = new Map<
     string,
     { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
@@ -3714,11 +3720,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (recovering) connection.capture = undefined;
     const hungUp = !recovering && !closing && isPrivateConversation(sessionId);
     if (hungUp) keepHungUpCall(connection);
-    options.openAiRealtime!.closeCall(sessionId, { hungUp });
+    const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     connection.capture = undefined;
-    if (wasOwnerStandardCall) {
-      recordClosedCallEpisode(sessionId, connection, endingRegister);
-    }
+    const record = () => {
+      if (wasOwnerStandardCall) recordClosedCallEpisode(sessionId, connection, endingRegister);
+    };
+    if (settled && !closing) {
+      const recorded = settled
+        .then(record)
+        .catch((error: unknown) => options.onError?.(error))
+        .finally(() => {
+          if (lastWords.get(sessionId) === recorded) lastWords.delete(sessionId);
+        });
+      lastWords.set(sessionId, recorded);
+    } else record();
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
     const endedInboundCallbackSession =
@@ -6230,6 +6245,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 throw new Error("Android voice call is no longer current");
               return intent;
             };
+            // What she said as the last call dropped may be about to join the history this one gets.
+            const words = analysisSwap ? undefined : lastWords.get(sessionId);
+            if (words) await Promise.race([words, Bun.sleep(LAST_WORDS_WAIT_MS)]);
             const previous = creatingOpenAiCalls.get(sessionId);
             if (
               (previous?.owner.voiceCallId &&

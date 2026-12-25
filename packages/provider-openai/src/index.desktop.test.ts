@@ -2122,7 +2122,13 @@ test("terminal status uses only the bounded untrusted final and keeps later call
   await Bun.sleep(45);
   f.gateway.closeCall(session.voiceSessionId);
   expect(f.settled).toEqual([{ providerSessionId: session.providerSessionId, userStartMs: 300 }]);
-  expect(f.turns.map((t) => t.startMs).toSorted((a, b) => a - b)).toEqual([300, 350]);
+  // Her answer is held back until the words it answers are known to be ordinary.
+  expect(new Map(f.turns.map((t) => [t.startMs, !!t.visual]))).toEqual(
+    new Map([
+      [300, false],
+      [350, false],
+    ]),
+  );
   expect(JSON.stringify(f.judged)).not.toContain("Unverified save");
   expect(f.actions).toHaveLength(1);
 });

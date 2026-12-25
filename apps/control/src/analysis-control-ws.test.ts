@@ -1321,9 +1321,7 @@ describe("Control WebSocket analysis-mode.select fencing and disconnect teardown
         },
         async waitUntilConnected() {},
         async sendFunctionOutput() {},
-        closeCall() {
-          return true;
-        },
+        closeCall() {},
         closeAll() {},
         isAnalysisMode() {
           return analysisActive;

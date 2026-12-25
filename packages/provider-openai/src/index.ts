@@ -43,12 +43,14 @@ import {
 } from "@overseer/protocol";
 import {
   createDecisionsClassifier,
+  createScreenJudge,
   type BackgroundJudge,
   type HangupJudge,
   type LastWordsJudge,
   type OwnerBriefingArea,
   type Register,
   type RegisterJudge,
+  type ScreenJudge,
   type TurnAnswer,
   type TurnClassifier,
   type TurnIntent,
@@ -94,6 +96,8 @@ export {
   createHangupJudge,
   type HangupJudge,
   createReplyJudge,
+  createScreenJudge,
+  type ScreenJudge,
   createTandemPicker,
   createToolIntentJudge,
   createWatchTriage,
@@ -479,6 +483,8 @@ export const DEFAULT_TIMING = {
   /** A Stop begun this soon after a Mac request finished was said before she could hear the result. */
   lateStopMs: 5_000,
   assistantTurnGapMs: 1_500,
+  /** Waits between attempts to judge whether an unsettled turn is about the screen. */
+  screenRetryMs: [3_000, 15_000, 60_000] as readonly number[],
   /** How long to wait for a delegation before judging a turn ourselves. */
   missedDelegationMs: 2_500,
   /** How long a delegation waits for speech before checking recent speech. */
@@ -619,6 +625,8 @@ export type LiveGatewayOptions = {
   }) => void | Promise<void>;
   /** Judges user turns. Defaults to the Decisions API. */
   classify?: TurnClassifier;
+  /** Judges whether a turn that `classify` left open is about the screen. Defaults to the Decisions API. */
+  judgeScreen?: ScreenJudge;
   onDecisionUsage?: UsageObserver;
   /**
    * Judges the register of the conversation after each user turn. When it changes, the voice
@@ -761,6 +769,10 @@ type DialogueTurn = {
   visual?: boolean;
   /** True while an unclassified user turn is provisionally excluded on a screen-capable call. */
   provisionalVisual?: boolean;
+  /** Why a provisional turn still needs to be judged for the screen, or stayed out. */
+  unsettled?: "unsure" | "failed" | "aside" | "hang_up" | "screen";
+  /** She said this in answer to a turn that is kept out. Alone it would lack its question. */
+  withheld?: boolean;
   desktopSpeech?: DesktopSpeech;
   lookupMode?: VisualQuestion["lookupMode"];
   /** Today's plans, which the call holds, settle it. */
@@ -787,6 +799,10 @@ type DialogueTurn = {
   analysis?: true;
 };
 type Dialogue = DialogueTurn[];
+/** What the caller said, once finished, and everything she said before the caller spoke again. */
+type Exchange = { question?: DialogueTurn; answers: DialogueTurn[] };
+const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
+  !visual && !withheld;
 type WatchFact = { brief: string; standing?: StandingRule; toldWhenSending?: true };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -845,6 +861,7 @@ type OpenTurn = {
   /** Whether the judge took this turn as asking for the kept findings, or is still judging it. */
   recall?: boolean | "judging";
   reply?: CausalReply;
+  exchange?: Exchange;
   text: string;
   startMs: number;
   endMs: number;
@@ -892,6 +909,10 @@ type PreAnalysisSnapshot = {
 
 type ActiveCall = {
   reply?: CausalReply;
+  exchange?: Exchange;
+  /** Every turn that began provisionally excluded, to count what became of them. */
+  provisional: DialogueTurn[];
+  settling?: Promise<void>;
   voiceSessionId: string;
   providerSessionId: string;
   startedAt: number;
@@ -1131,6 +1152,7 @@ const cloneDialogueTurn = (entry: DialogueTurn): DialogueTurn => {
   if (entry.startMs !== undefined) copy.startMs = entry.startMs;
   if (entry.endMs !== undefined) copy.endMs = entry.endMs;
   if (entry.visual) copy.visual = true;
+  if (entry.withheld) copy.withheld = true;
   return copy;
 };
 
@@ -1148,13 +1170,11 @@ const developerMessage = (text: string) => ({
 });
 
 export function formatLiveDialogueHistory(
-  dialogue: readonly Pick<DialogueTurn, "role" | "text" | "visual" | "analysis">[],
+  dialogue: readonly Pick<DialogueTurn, "role" | "text" | "visual" | "withheld" | "analysis">[],
   locale: VoiceLocale,
 ): string | undefined {
   const turns = dialogue
-    .filter(
-      ({ visual, analysis, text }) => !visual && !analysis && text !== "[REDACTED_PASSPHRASE]",
-    )
+    .filter((turn) => isKept(turn) && !turn.analysis && turn.text !== "[REDACTED_PASSPHRASE]")
     .map(({ role, text }) => ({ role, text }));
   if (!turns.length) return;
   return `${openAiPrompts(locale).dialogueHistory}\n${JSON.stringify(turns)}`;
@@ -1269,6 +1289,19 @@ const newProviderCallId = () => `overseer_${crypto.randomUUID().replaceAll("-", 
 
 function isDesktopAction(intent: TurnIntent): boolean {
   return intent === "desktop" || intent === "desktop_followup" || intent === "desktop_correction";
+}
+
+/** The judge took these words to be about the screen or work on it, even if nothing comes of them. */
+function isAboutScreen(intent: TurnIntent): boolean {
+  return (
+    isDesktopAction(intent) ||
+    intent === "visual" ||
+    intent === "desktop_incomplete" ||
+    intent === "desktop_unclear" ||
+    intent === "desktop_comment" ||
+    intent === "status" ||
+    intent === "resume"
+  );
 }
 
 /** What the host established about a Mac report. */
@@ -1538,6 +1571,8 @@ export class OpenAiLiveGateway {
   private readonly opts: LiveGatewayOptions;
   private readonly timing: typeof DEFAULT_TIMING;
   private readonly classify: TurnClassifier;
+  private readonly judgeScreen: ScreenJudge;
+  private readonly exchanges = new WeakMap<DialogueTurn, Exchange>();
   private readonly calls = new Map<string, ActiveCall>();
   private readonly creating = new Map<string, AbortController>();
   private liveRetryAt = 0;
@@ -1564,14 +1599,14 @@ export class OpenAiLiveGateway {
     if (!options.apiKey) throw new Error("OpenAI API key is required");
     this.opts = options;
     this.timing = { ...DEFAULT_TIMING, ...options.timing };
-    this.classify =
-      options.classify ??
-      createDecisionsClassifier({
-        apiKey: options.apiKey,
-        onUsage: options.onDecisionUsage,
-        ...(options.fetch ? { fetch: options.fetch as typeof fetch } : {}),
-        ...(options.onError ? { onError: options.onError } : {}),
-      });
+    const decisions = {
+      apiKey: options.apiKey,
+      onUsage: options.onDecisionUsage,
+      ...(options.fetch ? { fetch: options.fetch as typeof fetch } : {}),
+      ...(options.onError ? { onError: options.onError } : {}),
+    };
+    this.classify = options.classify ?? createDecisionsClassifier(decisions);
+    this.judgeScreen = options.judgeScreen ?? createScreenJudge(decisions);
   }
 
   get recordCallsEnabled(): boolean {
@@ -2009,6 +2044,7 @@ export class OpenAiLiveGateway {
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
         untold: [],
+        provisional: [],
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
@@ -3411,6 +3447,8 @@ export class OpenAiLiveGateway {
               ? held.reply
               : (call.open.user?.reply ?? call.reply);
       }
+      if (role === "user") turn.exchange = call.exchange = { answers: [] };
+      else turn.exchange = held ? held.exchange : (call.open.user?.exchange ?? call.exchange);
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
       const other = call.open[role === "user" ? "assistant" : "user"];
@@ -3671,6 +3709,16 @@ export class OpenAiLiveGateway {
       ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
       ...(camera && !desktopSpeech ? { camera } : {}),
     };
+    if (provisionalVisual) call.provisional.push(finished);
+    const { exchange } = turn;
+    if (exchange && role === "user") {
+      exchange.question = finished;
+      this.exchanges.set(finished, exchange);
+      if (finished.visual) this.withholdAnswers(call, finished, true);
+    } else if (exchange && !isVisualAssistant && !isAnalysisTurn && !turn.analysisForgotten) {
+      exchange.answers.push(finished);
+      if (exchange.question?.visual) finished.withheld = true;
+    }
     // Bind at transcript onset, not timer expiry: either speaker's turn can settle first.
     const observer = this.observer ?? this.opts.onCausalTurn;
     const reply = turn.reply;
@@ -3713,7 +3761,7 @@ export class OpenAiLiveGateway {
         text,
         startMs: turn.startMs,
         endMs: turn.endMs,
-        ...(finished.visual ? { visual: true } : {}),
+        ...(isKept(finished) ? {} : { visual: true }),
         ...(isAnalysisTurn ? { analysis: true } : {}),
       });
     if (turn.pendingOutput && !isAnalysisTurn && !call.privateExit && !turn.analysisForgotten) {
@@ -4312,7 +4360,16 @@ export class OpenAiLiveGateway {
         onDesktopPhrase: (named: DesktopPhrase) => (phrase = named),
       }),
     };
-    const intent = await this.judgeOnce(call, turn, input);
+    const intent = await this.judgeOnce(call, turn, input).catch((error) => {
+      turn.unsettled = "failed";
+      throw error;
+    });
+    // The classifier reports its own failure as unsure, without an answer. With Computer Use only
+    // able to look, it reports its own "unsure" as a possible screen request.
+    if (intent === "unsure") turn.unsettled = choice === undefined ? "failed" : "unsure";
+    else if (choice === "unsure") turn.unsettled = "unsure";
+    else if (intent === "none") turn.unsettled = "aside";
+    else if (isAboutScreen(intent)) turn.unsettled = "screen";
     if (intent === "desktop_comment" && choice === "acknowledge") turn.acknowledgement = true;
     // Claiming the turn as a simple command retires every other handoff for these words.
     if (intent === "desktop" && phrase) {
@@ -4585,6 +4642,98 @@ export class OpenAiLiveGateway {
     if (!trace || trace.routed) return;
     trace.routed = true;
     trace.sink({ type: "decision", decision: { kind: "route", choice, outcome } });
+  }
+
+  private needsScreenJudge(turn: DialogueTurn): boolean {
+    const { provisionalVisual, unsettled, androidScreen, analysis } = turn;
+    // Offering the phone's screen for a turn already says that it is about the screen.
+    return (
+      !!provisionalVisual && !!unsettled && unsettled !== "screen" && !androidScreen && !analysis
+    );
+  }
+
+  /**
+   * Being unsure what the caller wants does not mean that it was about the screen. Ask only that,
+   * so ordinary speech keeps its place in the conversation. Anything short of a confident answer
+   * leaves the turn out, along with what she said to it.
+   */
+  private async settleScreen(
+    call: ActiveCall,
+    request: Pick<Request, "turn" | "context">,
+    retryMs = this.timing.screenRetryMs,
+  ): Promise<void> {
+    const { turn, context } = request;
+    const { voiceSessionId, providerSessionId } = call;
+    const reason = turn.unsettled;
+    let verdict: Awaited<ReturnType<ScreenJudge>> | "failed" = "failed";
+    try {
+      verdict = await this.judgeScreen(
+        {
+          dialogue: [...context, turn].map(({ role, text }) => ({ role, text })),
+          ...(turn.camera && { cameraOn: true }),
+        },
+        { voiceSessionId, providerSessionId },
+      );
+    } catch (error) {
+      this.opts.onError?.(error);
+    }
+    // A late handoff can settle the turn while it is being judged.
+    if (this.needsScreenJudge(turn)) {
+      if (verdict === "ordinary") this.promoteNonVisualTurn(call, turn);
+      else turn.unsettled = verdict;
+      this.diagnose(call, "turn.screen_judge", { startMs: turn.startMs, reason, verdict });
+    }
+    const [wait, ...later] = retryMs;
+    // Speech with Computer Use on is recorded only once settled, so a late answer would be out of order.
+    if (verdict !== "failed" || wait === undefined || turn.desktopSpeech) return;
+    const timer = setTimeout(() => {
+      if (this.needsScreenJudge(turn)) void this.settleScreen(call, request, later);
+    }, wait);
+    timer.unref?.();
+  }
+
+  /** Judge what a call left unsettled when it ended, then count what became of its turns. */
+  private async settleLastWords(call: ActiveCall, unrouted: readonly UnroutedTurn[]) {
+    await Promise.all(
+      unrouted.map((request) => {
+        const { turn } = request;
+        // Her answer is already on record, so these words would now come after it.
+        const late = turn.desktopSpeech && this.exchanges.get(turn)?.answers.length;
+        if (!late && this.needsScreenJudge(turn)) return this.settleScreen(call, request);
+      }),
+    );
+    await call.settling;
+    if (!call.provisional.length) return;
+    const counts = { ordinary: 0, screen: 0, unsure: 0, failed: 0, unjudged: 0 };
+    for (const { visual, provisionalVisual, unsettled } of call.provisional)
+      if (!visual) counts.ordinary++;
+      else if (!provisionalVisual) counts.screen++;
+      else if (unsettled === "screen" || unsettled === "unsure" || unsettled === "failed")
+        counts[unsettled]++;
+      else counts.unjudged++;
+    this.diagnose(call, "call.screen_turns", { provisional: call.provisional.length, ...counts });
+  }
+
+  /** What she said to a turn follows it out of the conversation, and back into it. */
+  private withholdAnswers(call: ActiveCall, question: DialogueTurn, withheld: boolean): void {
+    for (const answer of this.exchanges.get(question)?.answers ?? []) {
+      if (!!answer.withheld === withheld) continue;
+      answer.withheld = withheld;
+      this.republish(call, answer, withheld);
+    }
+  }
+
+  private republish(call: ActiveCall, turn: DialogueTurn, visual: boolean): void {
+    if (turn.startMs === undefined) return;
+    this.opts.onTurn?.({
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      role: turn.role,
+      text: turn.text,
+      startMs: turn.startMs,
+      endMs: turn.endMs ?? turn.startMs,
+      visual,
+    });
   }
 
   /** Decide what a finished user turn means for the operator, and act on it. */
@@ -4899,17 +5048,22 @@ export class OpenAiLiveGateway {
       this.opts.onError?.(error);
     } finally {
       const { turn } = request;
+      let settling: Promise<void> | undefined;
       call.unrouted?.delete(turn);
       if (eligibility && this.eligibility.get(turn) === eligibility) {
+        const settle = () => {
+          if (this.eligibility.get(turn) === eligibility) this.settleEligibility(turn);
+        };
+        // A call that ended meanwhile judges its unfinished turns itself.
+        if (!call.closed && this.needsScreenJudge(turn))
+          settling = call.settling = this.settleScreen(call, request);
         const late =
           turn.camera && !call.claimed.has(turn)
             ? call.unclaimed?.find((entry) => entry.request === request)
             : undefined;
-        if (late)
-          late.settle = () => {
-            if (this.eligibility.get(turn) === eligibility) this.settleEligibility(turn);
-          };
-        else this.settleEligibility(turn);
+        if (late) late.settle = settle;
+        else if (settling) void settling.then(settle);
+        else settle();
       }
       const ordinaryOnly = turn.desktopSpeech?.ordinaryOnly;
       if (trace && trace.attempt === attempt)
@@ -4940,6 +5094,9 @@ export class OpenAiLiveGateway {
       // This also waits for asynchronous recovery. Retire turns that bypassed it
       // (for example a listening sound after a finished desktop request).
       call.ordinary?.routed(request.turn.startMs, false);
+      // Whoever waits for this routing learns whether the turn stays.
+      await settling;
+      if (call.settling === settling) call.settling = undefined;
     }
   }
 
@@ -5429,17 +5586,9 @@ export class OpenAiLiveGateway {
       turn.androidScreen = undefined;
     }
     turn.visual = false;
-    if (turn.startMs !== undefined) {
-      this.opts.onTurn?.({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        role: turn.role,
-        text: turn.text,
-        startMs: turn.startMs,
-        endMs: turn.endMs ?? turn.startMs,
-        visual: false,
-      });
-    }
+    this.republish(call, turn, false);
+    // Once the call is over, words spoken with Computer Use on can no longer be recorded.
+    if (!call.closed || !turn.desktopSpeech) this.withholdAnswers(call, turn, false);
   }
 
   private claimVisualTurn(
@@ -5469,16 +5618,9 @@ export class OpenAiLiveGateway {
       route === "desktop" ? "desktop" : "visual",
     );
     call.claimed.add(turn);
-    if (!wasVisual && turn.startMs !== undefined) {
-      this.opts.onTurn?.({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        role: turn.role,
-        text: turn.text,
-        startMs: turn.startMs,
-        endMs: turn.endMs ?? turn.startMs,
-        visual: true,
-      });
+    if (!wasVisual) {
+      this.republish(call, turn, true);
+      this.withholdAnswers(call, turn, true);
     }
     const turnId = turn.desktopSpeech?.turnId ?? crypto.randomUUID();
     const desktopMode = turn.desktopSpeech?.mode;
@@ -5713,7 +5855,7 @@ export class OpenAiLiveGateway {
     const recall = this.opts.onMemoryRecall;
     if (!recall || call.closed || call.analysis || this.isExternalPhone(call)) return;
     const conversation = dialogue
-      .filter((entry) => !entry.visual)
+      .filter(isKept)
       .slice(-6)
       .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
       .join("\n");
@@ -5730,7 +5872,7 @@ export class OpenAiLiveGateway {
   /** Ask, in the background, for what is worth knowing about what she just mentioned. */
   private prepare(call: ActiveCall, dialogue: Dialogue): void {
     const conversation = dialogue
-      .filter((entry) => !entry.visual)
+      .filter(isKept)
       .slice(-6)
       .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
       .join("\n");
@@ -8589,9 +8731,13 @@ export class OpenAiLiveGateway {
 
   /**
    * `hungUp`: the owner ended her private call. What she asked for in her last words still counts,
-   * even if the call was over before it was routed.
+   * even if the call was over before it was routed. Returns a promise while her last words may
+   * still turn out to belong in the conversation.
    */
-  closeCall(voiceSessionId: string, { hungUp = false }: { hungUp?: boolean } = {}): void {
+  closeCall(
+    voiceSessionId: string,
+    { hungUp = false }: { hungUp?: boolean } = {},
+  ): Promise<void> | undefined {
     this.creating.get(voiceSessionId)?.abort(new Error("Live call creation was cancelled"));
     this.creating.delete(voiceSessionId);
     this.creatingSwaps.delete(voiceSessionId);
@@ -8614,6 +8760,7 @@ export class OpenAiLiveGateway {
     call.ordinary = undefined;
     call.reflectedAudio.clear();
     call.spokenAudio.clear();
+    let settled: Promise<void> | undefined;
     // Keep what was said up to the hang-up.
     const unrouted = [...(call.unrouted?.values() ?? [])];
     const open = call.open.user;
@@ -8631,8 +8778,12 @@ export class OpenAiLiveGateway {
       !call.privateExit &&
       call.sessionChannel !== "phone_call"
     ) {
-      if (hungUp) void this.routeAfterHangUp(call, unrouted);
-      else if (call.providerEnded) {
+      for (const { turn } of unrouted) turn.unsettled ??= "hang_up";
+      const settle = () => this.settleLastWords(call, unrouted);
+      const pending = !!call.settling || unrouted.some(({ turn }) => this.needsScreenJudge(turn));
+      const settling = hungUp ? this.routeAfterHangUp(call, unrouted).then(settle) : settle();
+      if (pending) settled = settling;
+      if (!hungUp && call.providerEnded) {
         const timer = setTimeout(
           () => this.takeLastWords(voiceSessionId),
           this.timing.lateHangUpMs,
@@ -8640,6 +8791,9 @@ export class OpenAiLiveGateway {
         timer.unref?.();
         this.lastWords.set(voiceSessionId, { call, unrouted, timer });
       }
+    } else {
+      const settling = this.settleLastWords(call, []);
+      if (call.settling) settled = settling;
     }
     call.closed = true;
     call.pendingSwap = undefined;
@@ -8684,6 +8838,7 @@ export class OpenAiLiveGateway {
       }
     }
     if (call.recordCall) void this.fetchRecording(call);
+    return settled;
   }
 
   private takeLastWords(voiceSessionId: string) {
@@ -8740,12 +8895,14 @@ export class OpenAiLiveGateway {
           const providerCallId = newProviderCallId();
           this.opts.onRequestDropped?.({ voiceSessionId, providerSessionId, providerCallId, text });
         } else if (intent === "cancel") {
+          this.promoteNonVisualTurn(call, turn);
           this.recordRoute(turn, "cancel_operator_task", "after_hang_up");
           const retracted = wanted !== undefined;
           wanted = undefined;
           if (running !== undefined || (!retracted && held))
             await send({ name: "cancel_operator_task", instruction: text, ...held });
         } else if (intent === "queue" && offered) {
+          this.promoteNonVisualTurn(call, turn);
           this.recordRoute(turn, "queue_operator_task", "after_hang_up");
           await send({ name: "queue_operator_task", instruction: text, ...held });
         } else if (
@@ -8766,8 +8923,9 @@ export class OpenAiLiveGateway {
         this.opts.onError?.(error);
       }
     }
+    // `send` reports its own failure, and what was said does not depend on the work it starts.
     if (wanted !== undefined)
-      await send({
+      void send({
         name:
           this.opts.activeTask?.(voiceSessionId) === undefined
             ? "delegate_to_operator"

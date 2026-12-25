@@ -25,6 +25,7 @@ async function setupCall(
       dialogue: ReadonlyArray<{ role: "user" | "assistant"; text: string }>,
     ) => Promise<boolean>;
     classify?: LiveGatewayOptions["classify"];
+    judgeScreen?: LiveGatewayOptions["judgeScreen"];
     judgeRegister?: LiveGatewayOptions["judgeRegister"];
     onTurn?: LiveGatewayOptions["onTurn"];
     onDiagnostic?: LiveGatewayOptions["onDiagnostic"];
@@ -47,6 +48,7 @@ async function setupCall(
     onDesktopRequest: options.onDesktopRequest,
     snapshotConnectionEpoch: options.snapshotConnectionEpoch,
     classify: options.classify ?? (async () => "delegate"),
+    judgeScreen: options.judgeScreen ?? (async () => "unsure"),
     judgeRegister: options.judgeRegister,
     judgeBackground: options.judgeBackground ?? (async () => true),
     onFunctionCall: (call) => {
@@ -1615,6 +1617,226 @@ function speakWithDelegation(socket: FakeSocket, text: string, id: string) {
     delegation: { id: "del_" + id, type: "client" },
   });
 }
+
+const say = (socket: FakeSocket, role: "input" | "output", delta: string, start_ms: number): void =>
+  socket.emit({
+    type: `session.${role}_transcript.delta`,
+    event_id: `${role}-${start_ms}`,
+    delta,
+    start_ms,
+    end_ms: start_ms + 50,
+  });
+/** Whether each turn, by its start, ended up kept out of the conversation. */
+const keptOut = (turns: LiveTurn[]) =>
+  Object.fromEntries(turns.map(({ startMs, visual }) => [startMs, !!visual]));
+
+describe("ordinary speech on a call that can see the screen", () => {
+  test.each(["unsure of what she wants", "without an answer"])(
+    "a turn the classifier leaves open %s is kept, and so is the answer to it",
+    async (why) => {
+      const judged: unknown[] = [];
+      const { gateway, socket, turns, functionCalls, visualQuestions } = await setupCall({
+        classify: async ({ onAnswer }) => {
+          if (why !== "without an answer")
+            onAnswer?.({ choice: "hangup", confidence: 0.4, probabilities: {} });
+          return "unsure";
+        },
+        judgeScreen: async (input, owner) => {
+          judged.push({ input, owner });
+          return "ordinary";
+        },
+      });
+      say(socket, "input", "My sister lands on Friday.", 100);
+      await until(() => turns.length === 1);
+      say(socket, "output", "I bet you've missed her.", 200);
+      await until(() => turns.some((turn) => turn.startMs === 100 && turn.visual === false));
+      await until(() => keptOut(turns)[200] === false);
+      // Both start out of the conversation, and her answer never comes back before its question.
+      expect(turns.at(-2)?.startMs).toBe(100);
+      expect(keptOut(turns)).toEqual({ 100: false, 200: false });
+      expect(judged).toEqual([
+        {
+          input: { dialogue: [{ role: "user", text: "My sister lands on Friday." }] },
+          owner: { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" },
+        },
+      ]);
+      // Kept in time to be looked into like any other remark, and never taken for work.
+      expect(functionCalls.map(({ name }) => name)).toEqual(["prepare_context"]);
+      expect(visualQuestions).toHaveLength(0);
+      gateway.closeAll();
+    },
+  );
+
+  test.each(["screen", "unsure"] as const)(
+    "a turn judged %s stays out, with everything she says to it",
+    async (verdict) => {
+      const { gateway, socket, turns } = await setupCall({
+        classify: async () => "unsure",
+        judgeScreen: async () => verdict,
+      });
+      say(socket, "input", "What does that error say?", 100);
+      say(socket, "output", "Which one do you mean?", 200);
+      await Bun.sleep(90);
+      say(socket, "output", "The red one?", 400);
+      await Bun.sleep(40);
+      expect(keptOut(turns)).toEqual({ 100: true, 200: true, 400: true });
+      gateway.closeAll();
+    },
+  );
+
+  test("a confirmed screen question is never judged again, and takes her filler with it", async () => {
+    let judged = 0;
+    const { gateway, socket, turns, visualQuestions } = await setupCall({
+      classify: async ({ dialogue }) =>
+        dialogue.at(-1)?.text === "Thanks." ? "none" : ("visual" as const),
+      judgeScreen: async () => {
+        judged++;
+        return "ordinary";
+      },
+    });
+    say(socket, "input", "Read me that dialog.", 100);
+    say(socket, "output", "Let me look.", 200);
+    await until(() => visualQuestions.length === 1);
+    await Bun.sleep(30);
+    say(socket, "input", "Thanks.", 500);
+    say(socket, "output", "Any time.", 600);
+    await until(() => keptOut(turns)[500] === false && keptOut(turns)[600] === false);
+    expect(keptOut(turns)).toEqual({ 100: true, 200: true, 500: false, 600: false });
+    expect(judged).toBe(0);
+    gateway.closeAll();
+  });
+
+  test("a failing classifier is tried again until it answers, and out of reach nothing leaks", async () => {
+    let attempts = 0;
+    let down = true;
+    const { gateway, socket, turns } = await setupCall({
+      classify: async () => {
+        throw new Error("Decisions is down");
+      },
+      judgeScreen: async () => {
+        attempts++;
+        if (down) throw new Error("Decisions is down");
+        return "ordinary";
+      },
+      timing: { screenRetryMs: [40, 40] },
+    });
+    say(socket, "input", "I slept so well.", 100);
+    say(socket, "output", "You sound like it.", 200);
+    await until(() => attempts === 1);
+    await Bun.sleep(20);
+    expect(keptOut(turns)).toEqual({ 100: true, 200: true });
+    down = false;
+    await until(() => attempts === 2);
+    await until(() => keptOut(turns)[200] === false);
+    expect(keptOut(turns)).toEqual({ 100: false, 200: false });
+
+    down = true;
+    say(socket, "input", "And I had a dream.", 500);
+    say(socket, "output", "Tell me.", 600);
+    await until(() => attempts === 5);
+    await Bun.sleep(60);
+    expect(attempts).toBe(5);
+    expect(keptOut(turns)).toMatchObject({ 500: true, 600: true });
+    gateway.closeAll();
+  });
+
+  test.each([
+    { words: "Tell my sister I", verdict: "ordinary", hungUp: true, kept: true },
+    { words: "Tell my sister I", verdict: "ordinary", hungUp: false, kept: true },
+    { words: "Read the selected", verdict: "screen", hungUp: true, kept: false },
+    { words: "Read the selected", verdict: "screen", hungUp: false, kept: false },
+  ] as const)(
+    "words cut off by the end of the call follow the judge ($verdict, hung up: $hungUp)",
+    async ({ words, verdict, hungUp, kept }) => {
+      const { gateway, socket, turns, visualQuestions } = await setupCall({
+        classify: async () => "unsure",
+        judgeScreen: async () => verdict,
+      });
+      say(socket, "input", words, 100);
+      const settled = gateway.closeCall("sess-vis", { hungUp });
+      expect(keptOut(turns)).toEqual({ 100: true });
+      expect(settled).toBeInstanceOf(Promise);
+      await settled;
+      expect(keptOut(turns)).toEqual({ 100: !kept });
+      expect(visualQuestions).toHaveLength(0);
+    },
+  );
+
+  test("a screen verdict that lands after the call ended keeps the turn out", async () => {
+    const verdict = Promise.withResolvers<"visual">();
+    const screen = Promise.withResolvers<"ordinary">();
+    let started = false;
+    const { gateway, socket, turns } = await setupCall({
+      classify: () => {
+        started = true;
+        return verdict.promise;
+      },
+      judgeScreen: () => screen.promise,
+    });
+    say(socket, "input", "What is this one here?", 100);
+    await until(() => started);
+    const settled = gateway.closeCall("sess-vis");
+    verdict.resolve("visual");
+    await Bun.sleep(0);
+    screen.resolve("ordinary");
+    await settled;
+    expect(keptOut(turns)).toEqual({ 100: true });
+  });
+
+  test("a call reports what became of its turns, without a word of them", async () => {
+    const log: Record<string, unknown>[] = [];
+    const { gateway, socket, turns } = await setupCall({
+      onDiagnostic: (event) => log.push(event),
+      classify: async ({ dialogue, onAnswer }) => {
+        const text = dialogue.at(-1)?.text;
+        if (text === "Low confidence") {
+          onAnswer?.({ choice: "delegate", confidence: 0.3, probabilities: {} });
+          return "unsure";
+        }
+        return text === "Failure" ? "unsure" : text === "Screen" ? "visual" : "none";
+      },
+      judgeScreen: async ({ dialogue }) => {
+        if (dialogue.at(-1)?.text === "Failure") throw new Error("Decisions is down");
+        return "unsure";
+      },
+      timing: { screenRetryMs: [] },
+    });
+    for (const [index, text] of ["Chat", "Low confidence", "Failure", "Screen"].entries()) {
+      say(socket, "input", text, 100 * (index + 1));
+      await until(() => turns.some((turn) => turn.startMs === 100 * (index + 1)));
+      await Bun.sleep(40);
+    }
+    gateway.closeCall("sess-vis");
+    await until(() => log.some(({ type }) => type === "call.screen_turns"));
+    const reported = log.filter(({ type }) => /screen_/u.test(String(type)));
+    expect(reported).toEqual([
+      {
+        type: "turn.screen_judge",
+        voiceSessionId: "sess-vis",
+        startMs: 200,
+        reason: "unsure",
+        verdict: "unsure",
+      },
+      {
+        type: "turn.screen_judge",
+        voiceSessionId: "sess-vis",
+        startMs: 300,
+        reason: "failed",
+        verdict: "failed",
+      },
+      {
+        type: "call.screen_turns",
+        voiceSessionId: "sess-vis",
+        provisional: 4,
+        ordinary: 1,
+        screen: 1,
+        unsure: 1,
+        failed: 1,
+        unjudged: 0,
+      },
+    ]);
+  });
+});
 
 describe("Android assist screen offer", () => {
   test.each(["clear", "reader failure", "replace"] as const)(
