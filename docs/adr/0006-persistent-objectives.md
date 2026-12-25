@@ -28,7 +28,7 @@ One-off jobs and recurring routines are the same thing. Only the wakes differ.
 
 | Objective                          | Wakes                                                    |
 | ---------------------------------- | -------------------------------------------------------- |
-| Buy a gift                         | None. It runs until done.                                |
+| Buy a gift                         | Right away. It runs until done.                          |
 | Find a rental car                  | At times Kate chooses, until settled                     |
 | Follow a return                    | On the next check date, or when a matching email arrives |
 | Check the grocery list             | Every morning, or when the list changes                  |
@@ -50,6 +50,7 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 
 - An objective is a leg of the main conversation, with its own internal session and a pointer kind of its own. Its research stays in the leg. The main conversation gets the pointer and what Kate tells the owner.
 - **Kate stays one person.** Her main thread can read, correct, merge, pause or end any objective. When the owner mentions something that matters to one, she passes it on herself. Only she writes to the owner, with a link to the objective.
+- **If the starting message is deleted,** the objective stops until the owner confirms it.
 - **Noticing does not depend on objectives.** A message and the grocery list in her context are enough for her to see a connection, as ADR 0005 describes. Objectives add to that.
 
 ### Waking
@@ -57,7 +58,7 @@ A small store of its own holds this. Steps reuse the revision check of `session_
 - Wakes use the durable run entry point from ADR 0004: one run per cause, also across restarts. Only one run works on an objective at a time. A cause that arrives meanwhile waits for the next run.
 - A restart continues from the last recorded step.
 - An open objective always has a next wake or a stated reason for waiting. Code enforces this, since otherwise it would silently never continue.
-- Before creating one, Kate sees the open objectives and decides whether the work belongs to one of them. She closes those that are settled or whose date has passed.
+- Before creating one, Kate sees the open objectives and decides whether the work belongs to one of them. She closes those that are settled or whose date has passed. Two objectives with different owner intervals are not merged.
 
 #### Repeated checks
 
@@ -68,7 +69,9 @@ The owner can ask for something like "check this page every two hours and tell m
 - **One message when it is found,** soon after that check, with the link and what she saw. The objective then ends, unless the owner asked her to keep watching.
 - **Whether it is found is her judgment.** A members-only sale or a "coming soon" page is not a public sale. Where code can tell that nothing on the page changed, no model needs to run.
 - **A failed check is not a "no".** A page that does not load, blocks her or no longer shows the item counts as failed. When checks keep failing, she tells the owner that the watch is not working.
+- **A failed one-time check is tried again** after a growing pause.
 - **After downtime there is one check,** not one for each that was missed.
+- **The check on the end date is the last one.** If it does not end the objective, the objective waits for the owner.
 - **Finding it does not authorize buying it.**
 
 ### Authority
@@ -89,7 +92,7 @@ When a fact turns out wrong, Kate corrects everything that was built on it: what
 
 ### The view
 
-The owner opens a list with open and finished objectives, each with its title, latest state and what it waits for. Opening one shows the message that started it, its steps with evidence, and its own conversation, where the owner can write or start a call. Updates in the main chat link to it. The existing checklist and work graph components are reused.
+The owner opens a list with open and finished objectives, each with its title, latest state and what it waits for. Opening one shows the message that started it, its steps with evidence, and its own conversation, where the owner can write or start a call. Updates in the main chat link to it. Steps are read first and edited one at a time. The live work graph has no component in the interface yet, so it needs one.
 
 ## Order of work
 
