@@ -188,6 +188,7 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
   };
 }
 
+const fact = (text: string) => ({ evidence: [{ text, sources: [{ kind: "mail" as const }] }] });
 const hourly = { every: { minutes: 60 }, next: { kind: "wake" as const } };
 
 describe("one run for each cause", () => {
@@ -672,6 +673,42 @@ describe("an interruption", () => {
     await at(1);
     expect(runs).toHaveLength(2);
     expect(runs[1]!.objective.evidence).toEqual([]);
+    expect(JSON.stringify(read(id))).not.toContain("login");
+  });
+
+  test.each<[string, (run: Run) => unknown]>([
+    ["reads", (run) => run.read()],
+    ["gets with a refusal", (run) => run.update({ expectedRevision: 1 }, { sources: [] })],
+  ])("what a run starts with or %s stands behind all that it writes", async (_, look) => {
+    const { create, runs, ledger, asked, update, read, at } = world();
+    const id = await create({ steps: [{ op: "add", id: "look", text: "Look at the page" }] });
+    const drawnOn = { sources: [] };
+    // One fact was there at the start, and the run sees the other one later.
+    const [first, second] = [asked("The page needs a login"), asked("The login is by post")];
+    await runs[0]!.finish(saw("Nothing yet"));
+    await update(id, { ...fact("It needs a login"), next: { kind: "wake" } }, first);
+    await at(1);
+    const run = runs[1]!;
+    const steps = [{ op: "update" as const, id: "look", notes: "Needs a login" }];
+    const latest = { text: "It needs a login" };
+    const { revision: expectedRevision } = read(id);
+    const written = run.update({ expectedRevision, steps, latest }, drawnOn);
+    if (!written.ok) throw new Error(written.reason);
+    expect(written.objective.latest).toMatchObject({
+      from: expect.arrayContaining([first.turn]),
+      sources: [{ kind: "mail" }],
+    });
+    expect(written.objective.latest!.from).not.toContainEqual(second.turn);
+    await update(id, fact("The login comes by post"), second);
+    look(run);
+    await run.finish(saw("The login comes by post"));
+    expect(read(id).lastCheck!.from).toContainEqual(second.turn);
+    excludeTask(ledger, "today", second.turn.id);
+    expect(read(id)).toMatchObject({
+      latest: { text: "It needs a login" },
+      lastCheck: { text: "", isRemoved: true },
+    });
+    excludeTask(ledger, "today", first.turn.id);
     expect(JSON.stringify(read(id))).not.toContain("login");
   });
 

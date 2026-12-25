@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
   isObjectiveOpen,
+  joinSources,
   type Objective,
   type ObjectiveOrigin,
+  type ObjectiveResult,
   type Sources,
   type TurnRef,
 } from "@overseer/protocol";
@@ -12,6 +14,7 @@ import {
   type ObjectiveToolOffer,
   type ObjectiveTools,
 } from "./objective-authority.ts";
+import { objectiveSources, objectiveTurns, type ObjectiveAuthor } from "./objective-changes.ts";
 import {
   isDue,
   setObjectiveAlarm,
@@ -26,7 +29,10 @@ import {
 } from "./routine-runs.ts";
 import { ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
 
-/** What the runner drew on until now. The host tells it, never the model. */
+/**
+ * What the runner drew on until now, besides the objective, which is always counted. The host tells
+ * it, never the model.
+ */
 export type RunSources = { sources: Sources; read?: readonly TurnRef[] };
 type Bound<K extends "update" | "correct" | "end"> = (
   input: Parameters<ObjectiveStore[K]>[1],
@@ -67,11 +73,20 @@ export type ObjectiveRunner = {
 type OpenRun = {
   claim: RoutineClaim;
   abort: AbortController;
+  /** The objective, in each version that the run was given. */
+  seen: Objective[];
   /** It ended the objective itself, and may still have to say so. */
   hasEndedIt?: true;
   isInterrupted?: true;
 };
 type RunTimes = Pick<CheckRecord, "runId" | "dueAt" | "claimedAt">;
+
+/** What a run writes can repeat anything that it was given, so all of that stands behind it. */
+const authorOf = ({ seen }: OpenRun, { sources, read = [] }: RunSources): ObjectiveAuthor => ({
+  by: "kate",
+  sources: joinSources([sources, ...seen.map(objectiveSources)]),
+  read: [...read, ...seen.flatMap(objectiveTurns)],
+});
 
 /** The objective says why. This record outlives what it was about, so it has no words of it. */
 const FAILED: RoutineOutcome = { status: "failed", error: "The check failed or was cut off" };
@@ -260,7 +275,7 @@ export class ObjectiveWakes {
     // The owner paused, moved or ended it after this was claimed. Then nothing is left to do.
     if (!objective || !isDue(objective, dueAt)) return { status: "completed" };
 
-    const run: OpenRun = { claim, abort: new AbortController() };
+    const run: OpenRun = { claim, abort: new AbortController(), seen: [objective] };
     this.#open.set(id, run);
     let result: ObjectiveRunResult;
     try {
@@ -277,12 +292,12 @@ export class ObjectiveWakes {
     run.abort.abort();
     if (run.isInterrupted) this.#saveAgain(runId);
     if (run.isInterrupted || (isUnwanted && result.outcome === "failed")) return FAILED;
-    const { outcome, sources, read } = result;
+    const { outcome } = result;
     this.#record(id, {
       runId,
       dueAt,
       claimedAt,
-      author: { by: "kate", sources, read },
+      author: authorOf(run, result),
       ...(outcome === "completed"
         ? { outcome, text: result.saw, evidence: result.evidence }
         : { outcome, text: result.reason }),
@@ -294,9 +309,14 @@ export class ObjectiveWakes {
     const { id } = objective;
     const { signal } = run.abort;
     const tools = chooseObjectiveTools(this.#runner.offers(objective));
-    const by = ({ sources, read }: RunSources) => {
+    const by = (drawnOn: RunSources) => {
       signal.throwIfAborted();
-      return { by: "kate", sources, read } as const;
+      return authorOf(run, drawnOn);
+    };
+    const answered = <T extends ObjectiveResult>(result: T): T => {
+      if (result.ok) run.seen.push(result.objective);
+      else if ("current" in result) run.seen.push(result.current);
+      return result;
     };
     return {
       runId: run.claim.runId,
@@ -314,11 +334,15 @@ export class ObjectiveWakes {
           });
         },
       },
-      read: () => this.#store.readable(id),
-      update: (input, drawnOn) => this.#store.update(id, input, by(drawnOn)),
-      correct: (input, drawnOn) => this.#store.correct(id, input, by(drawnOn)),
+      read: () => {
+        const current = this.#store.readable(id);
+        if (current) run.seen.push(current);
+        return current;
+      },
+      update: (input, drawnOn) => answered(this.#store.update(id, input, by(drawnOn))),
+      correct: (input, drawnOn) => answered(this.#store.correct(id, input, by(drawnOn))),
       end: (input, drawnOn) => {
-        const result = this.#store.end(id, input, by(drawnOn));
+        const result = answered(this.#store.end(id, input, by(drawnOn)));
         if (result.ok) run.hasEndedIt = true;
         return result;
       },
