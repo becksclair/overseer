@@ -115,11 +115,13 @@ const chosenLeg = () =>
     .map(({ sessionId }) => sessionId)
     .toSorted()[0] ?? "next";
 const calls = new CallRecords(ledger.database);
+const noBriefs = { writing: () => false, canWrite: false };
 const service = createControlService({
   conversation: new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
-    calls: (sessionId) => calls.list(sessionId, { writing: () => false, canWrite: false }),
+    calls: (sessionId) => calls.list(sessionId, noBriefs),
+    call: (sessionId, callId) => calls.get(sessionId, callId, noBriefs),
     unsettledCalls: () => [],
     chooseLeg: () => {
       const sessionId = chosenLeg();

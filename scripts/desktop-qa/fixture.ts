@@ -286,7 +286,9 @@ const profiles = new WorkerProfileSettingsStore(
   () => workerModels,
 );
 const callRecords = new CallRecords(ledger.database);
+const noBriefs = { writing: () => false, canWrite: false };
 let isOnCall = false;
+const hasLiveCall = (sessionId: string) => isOnCall && sessionId === marker;
 process.on("SIGUSR2", () => {
   // Another computer starts or ends a call.
   if (conversation) isOnCall = !isOnCall;
@@ -294,21 +296,21 @@ process.on("SIGUSR2", () => {
   else workerModels.pop();
 });
 const service = createControlService({
-  hasLiveCall: () => isOnCall,
+  hasLiveCall,
   onSeen: (sessionId) => {
     if (conversation) console.log(JSON.stringify({ seen: sessionId }));
   },
   conversation: new ConversationReader({
     database: ledger.database,
     conversationId: () => ledger.conversation.id,
-    calls: (sessionId) => callRecords.list(sessionId, { writing: () => false, canWrite: false }),
+    calls: (sessionId) => callRecords.list(sessionId, noBriefs),
+    call: (sessionId, callId) => callRecords.get(sessionId, callId, noBriefs),
     unsettledCalls: () => [],
     chooseLeg: ({ deviceId }) =>
-      chooseLeg(ledger, deviceId, () => ({
-        instanceId: brain.provider,
-        model: brain.model,
-        options: [],
-      })),
+      chooseLeg(ledger, deviceId, {
+        brainSelection: () => ({ instanceId: brain.provider, model: brain.model, options: [] }),
+        hasLiveCall,
+      }),
     onError: (error) => console.error(error),
   }),
   generateVoicePreview: async () => {
