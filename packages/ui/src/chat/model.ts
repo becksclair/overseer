@@ -18,6 +18,8 @@ export interface ChatTimelineRow {
   role: "user" | "assistant" | "activity" | "error" | "compaction";
   text: string;
   taskId?: string;
+  /** The task completed, failed or was cancelled here. A later one can have the same ID. */
+  endsTask?: true;
   createdAt?: string;
   subagent?: OperatorSubagent;
   parentEnded?: boolean;
@@ -71,10 +73,17 @@ export interface TimeDivider {
   at: number;
   newDay: boolean;
 }
+/** A written answer that a call was given to tell. */
+export interface CallAnswer {
+  id: string;
+  request?: string;
+  rows: IdentifiedRow[];
+}
 export interface CallCard {
   kind: "call";
   id: string;
   call: SessionCall;
+  answers: CallAnswer[];
 }
 export type FeedEntry = IdentifiedRow | TimeDivider | CallCard;
 type AgentGroup = { kind: "agents"; rows: (IdentifiedRow & { subagent: OperatorSubagent })[] };
@@ -97,24 +106,73 @@ const rowTime = (row: IdentifiedRow): number | undefined => {
 };
 
 /**
- * Puts one card where each call began, in place of what was spoken on it. Everything else that
- * happened during the call keeps its own place. Without the call, its turns stay as they were.
+ * The answers of each call, and by row the call that has it instead of the chat. The work lines of
+ * a completed task go where all of its messages went. They stay around any message that the chat
+ * still shows, and a task that runs, failed or was cancelled always keeps them.
+ */
+function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall[]) {
+  const answers = new Map<string, CallAnswer[]>();
+  const taken = new Map<string, string>();
+  const callOf = new Map(
+    calls.flatMap(({ callId, answers: given = [] }) =>
+      given.flatMap(({ eventIds }) => eventIds.map((id) => [id, callId])),
+    ),
+  );
+  if (!callOf.size) return { answers, taken };
+
+  const messages = new Map<string, IdentifiedRow>();
+  const tasks = new Map<string, { lines: string[]; messages: string[] }>();
+  for (const row of rows) {
+    const callId = callOf.get(row.id);
+    if (callId !== undefined && row.role === "assistant") {
+      messages.set(row.id, row);
+      taken.set(row.id, callId);
+    }
+    if (row.taskId === undefined) continue;
+    const task = tasks.get(row.taskId) ?? { lines: [], messages: [] };
+    tasks.set(row.taskId, task);
+    const isRunning = row.subagent && !row.parentEnded && activeSubagent(row.subagent);
+    (row.role === "activity" && !isRunning ? task.lines : task.messages).push(row.id);
+    if (!row.endsTask) continue;
+    tasks.delete(row.taskId);
+    if (callId !== undefined && task.messages.every((id) => taken.get(id) === callId))
+      for (const id of task.lines) taken.set(id, callId);
+  }
+
+  for (const { callId, answers: given = [] } of calls) {
+    const shown = given.flatMap(({ eventIds, request }) => {
+      const found = eventIds.flatMap((id) => messages.get(id) ?? []);
+      const last = found.at(-1);
+      // An ending that is a message of its own repeats everything before it.
+      return last ? [{ id: last.id, request, rows: last.endsTask ? [last] : found }] : [];
+    });
+    answers.set(callId, shown);
+  }
+  return { answers, taken };
+}
+
+/**
+ * Puts one card where each call began, in place of what was spoken on it and of the written answers
+ * it was given to tell. Everything else that happened during the call keeps its own place. Without
+ * the call, all of it stays as it was.
  */
 export function withCallCards(
   rows: readonly IdentifiedRow[],
   calls: readonly SessionCall[],
 ): (IdentifiedRow | CallCard)[] {
   const spoken = new Set(calls.flatMap((call) => call.legs));
+  const { answers, taken } = callAnswers(rows, calls);
   const waiting = calls.toSorted((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
   const result: (IdentifiedRow | CallCard)[] = [];
   const cardsThrough = (time: number) => {
     while (waiting.length && Date.parse(waiting[0]!.startedAt) <= time) {
       const call = waiting.shift()!;
-      result.push({ kind: "call", id: `call:${call.callId}`, call });
+      const { callId } = call;
+      result.push({ kind: "call", id: `call:${callId}`, call, answers: answers.get(callId) ?? [] });
     }
   };
   for (const row of rows) {
-    if (row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) continue;
+    if ((row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) || taken.has(row.id)) continue;
     const at = rowTime(row) ?? row.seenAt;
     if (at !== undefined) cardsThrough(at);
     result.push(row);
@@ -123,14 +181,16 @@ export function withCallCards(
   return result;
 }
 
-/** What was said on a call, with everything that reached the chat while it lasted. */
+/** What was said on a call, with its answers and everything that reached the chat while it lasted. */
 export function callTranscript(
   rows: readonly IdentifiedRow[],
   call: SessionCall,
 ): readonly IdentifiedRow[] {
   const from = Date.parse(call.startedAt);
   const to = call.endedAt === null ? Number.POSITIVE_INFINITY : Date.parse(call.endedAt);
+  const { taken } = callAnswers(rows, [call]);
   return rows.filter((row) => {
+    if (taken.has(row.id)) return true;
     if (row.voiceLeg !== undefined) return call.legs.includes(row.voiceLeg);
     const at = rowTime(row) ?? row.seenAt;
     return at !== undefined && at >= from && at <= to;

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { spokenRichReply } from "@overseer/operator-contract/display";
 import { voiceTurnLeg, type SessionCall } from "@overseer/protocol";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
 
@@ -24,6 +25,16 @@ type TurnRow = {
   text: string;
   policy: string;
 };
+type AnswerRow = {
+  leg: string;
+  request: string | null;
+  /** What was handed over. */
+  summary: string | null;
+  end: number;
+  event_id: string;
+  text: string | null;
+};
+type Answer = NonNullable<SessionCall["answers"]>[number];
 type Call = {
   callId: string;
   legs: string[];
@@ -31,6 +42,7 @@ type Call = {
   episode?: EpisodeRow;
   userTurns: number;
   turns: number;
+  answers: Answer[];
 };
 
 /** Forgets the calls of a deleted session. Safe before the table exists. */
@@ -66,6 +78,8 @@ export const callLegs = (database: Database, sessionId: string, leg: string): st
  */
 export class CallRecords {
   readonly #database: Database;
+  /** Whether each answer is words alone. The calls are listed often, and an event never changes. */
+  readonly #plain = new Map<string, boolean>();
 
   constructor(database: Database) {
     this.#database = database;
@@ -145,6 +159,57 @@ export class CallRecords {
       .run(brief, sessionId, callId);
   }
 
+  /** Whether nothing in the text has to be seen, like a table, code or media. */
+  #isPlain(eventId: string, text: string): boolean {
+    let plain = this.#plain.get(eventId);
+    if (plain === undefined) {
+      try {
+        plain = spokenRichReply(text) === undefined;
+      } catch {
+        // The chat can show what the Markdown parser cannot handle.
+        plain = false;
+      }
+      this.#plain.set(eventId, plain);
+    }
+    return plain;
+  }
+
+  /**
+   * The answers that reached a voice while its leg was up. The ledger marks a result "sent" only
+   * once the provider connection took it. One that came after the hangup, that failed on the way or
+   * whose delivery is uncertain has another state. Neither is a message that is no part of the
+   * result, like a remark along the way.
+   */
+  #answers(sessionId: string): (Answer & { leg: string })[] {
+    const answers = new Map<number, Answer & { leg: string }>();
+    const rows = this.#database
+      .query<AnswerRow, [string]>(`
+        SELECT d.provider_session_id AS leg, task.instruction AS request,
+               ended.sequence AS end, ended.envelope_json ->> '$.payload.summary' AS summary,
+               message.event_id, COALESCE(message.envelope_json ->> '$.payload.text',
+                                          message.envelope_json ->> '$.payload.summary') AS text
+        FROM delegations d
+        JOIN session_events ended ON ended.session_id = d.session_id
+          AND ended.sequence = d.terminal_event_sequence AND ended.event_type = 'TaskCompleted'
+        JOIN session_events message ON message.session_id = d.session_id
+          AND message.event_type IN ('AssistantTurnFinal', 'TaskCompleted')
+          AND json_extract(message.envelope_json, '$.taskId') = d.task_id
+          AND message.sequence <= ended.sequence
+          AND message.envelope_json ->> '$.payload.displayed' IS NULL
+        LEFT JOIN task_dispatches task ON task.command_id = d.command_id
+        WHERE d.session_id = ? AND d.callback_state = 'sent'
+        ORDER BY ended.sequence, message.sequence
+      `)
+      .all(sessionId);
+    for (const { leg, request, summary, end, event_id: eventId, text } of rows) {
+      if (!text || !summary?.includes(text) || !this.#isPlain(eventId, text)) continue;
+      const answer = answers.get(end) ?? { leg, eventIds: [], ...(request && { request }) };
+      answer.eventIds.push(eventId);
+      answers.set(end, answer);
+    }
+    return [...answers.values()];
+  }
+
   /** Every call of the session, oldest first, including those from before this table. */
   list(
     sessionId: string,
@@ -155,7 +220,7 @@ export class CallRecords {
     const addLeg = (leg: string, callId: string) => {
       let call = calls.get(callId);
       if (!call) {
-        call = { callId, legs: [], times: [], userTurns: 0, turns: 0 };
+        call = { callId, legs: [], times: [], userTurns: 0, turns: 0, answers: [] };
         calls.set(callId, call);
       }
       call.legs.push(leg);
@@ -210,6 +275,8 @@ export class CallRecords {
       call.times.push(episode.started_at, episode.ended_at);
     }
 
+    for (const { leg, ...answer } of this.#answers(sessionId)) byLeg.get(leg)?.answers.push(answer);
+
     const records = new Map(
       this.#database
         .query<RecordRow, [string]>(
@@ -229,6 +296,7 @@ export class CallRecords {
         // A daemon that stopped mid-call recorded no end, so the last sign of the call stands in.
         endedAt: live ? null : (record?.ended_at ?? times.at(-1)!),
         brief: briefOf(call, record, now),
+        ...(call.answers.length > 0 && { answers: call.answers }),
       };
     }).toSorted((a, b) => a.startedAt.localeCompare(b.startedAt));
   }

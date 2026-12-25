@@ -64,7 +64,11 @@ Spoken turns no longer fill the chat. Each call is one card, in its place in the
 | Brief failed    | Duration and a way to retry. The transcript still opens.                                          |
 
 - **Opening a card** slides the drawer to a read-only transcript of that call. Going back returns to the same place in the chat.
-- **Things the owner must see or use stay in the chat:** approval cards, files, links, job results and anything typed during the call. The transcript shows them too.
+- **An answer the call was given belongs to its card.** Under the brief it has one row for each: what was asked if that fits on the line, otherwise how the answer begins. Choosing the row opens the whole answer in place, with its links. A closed row shows a sign if there are any. With more than four, the card shows the first four and "Show all 9". How much of an answer she said aloud does not matter, because the card shows that it is there.
+- **An answer the call was not given stays in the chat as a message:** one that came after hangup, one whose handover failed or is uncertain, and a remark that was no part of the result. The daemon reads this from the delivery it records for each delegated task, never from what was said. The same rule holds for calls from before the cards.
+- **Things the owner must see or use stay in the chat whole:** approval cards, files, charts, any answer with a table, code or media, and anything typed during the call. The transcript shows them too.
+- **The work lines go where the whole answer went.** They stay in the chat around anything of that task that is still shown there. A task that is running, waits for approval, failed or was cancelled always shows its state in the chat.
+- **Nothing moves under the reader.** During a call new rows are added below the others. An opened answer stays where it is while the brief is written above it.
 - **A reconnect is not a new call.** All connections of one logical call share one card.
 - **Search** covers transcripts and opens the card's transcript at the matching turn.
 - **Calls with other people** get a card with the outcome and the scrubbed transcript that the phone inbox already offers.
@@ -268,7 +272,8 @@ The judge first assesses the conversation without the trace, then the trace is c
 - A long call takes one card in the chat, and typed messages around it stay easy to reach.
 - The brief is accurate, including what remains open.
 - The transcript is complete, and going back returns to the same place.
-- An approval, file or job result from the call is visible without opening the transcript.
+- An approval, file, table or chart from the call is visible without opening the transcript.
+- Every answer the call was given is one row in the card and opens there, also after a reload, a reconnect or a restart of the daemon. Every other answer is a message in the chat. None is in both, and none is missing.
 - A dropped and recovered call shows one card. A failed brief loses no transcript.
 - It works in light and dark on desktop, Android and iPad.
 

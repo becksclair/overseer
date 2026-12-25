@@ -3271,6 +3271,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed.providerSessionId,
         claimed.providerCallId,
       );
+      publishCall(claimed.sessionId, callIdForUsage(openAi));
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&
