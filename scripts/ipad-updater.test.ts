@@ -482,7 +482,7 @@ function makeDeps(overrides: Partial<SyncDeps> = {}) {
     writeReceipt: async (next) => {
       receipt = next;
     },
-    clearAlert: async () => {
+    settleAlerts: async () => {
       clearedAlert = true;
     },
     fetchStableRelease: async () => makeStable("10.4.0", COMMIT_B),
@@ -779,6 +779,8 @@ async function updater(daysLeft: number, stateFile = "warning") {
     isDaemonDown: false,
     /** The daemon saves a report, and its answer comes too late. */
     isDaemonLate: false,
+    /** Only what takes a report back fails to get through. */
+    isTakeBackLost: false,
     install: undefined as Error | undefined,
     /** Overseer is open on the iPad, in a call. */
     isInUse: false,
@@ -792,6 +794,7 @@ async function updater(daysLeft: number, stateFile = "warning") {
   const expires = NOW + daysLeft * DAY_SEC;
   let app = makeInstalled("10.3.0", OLD_URL);
   let built = app.bundleVersion;
+  let builtVersion = app.version;
   const { deps, logs } = makeDeps({
     nowSec: () => world.now,
     fetchStableRelease: async () => makeStable("10.3.0", COMMIT_A),
@@ -810,6 +813,7 @@ async function updater(daysLeft: number, stateFile = "warning") {
     prepareCandidate: async (plan) => {
       if (world.build) throw world.build;
       built = String(plan.targetBuildNumber);
+      builtVersion = plan.targetVersion;
       return {
         appPath: "/tmp/candidate.app",
         expiresSec: world.now + 7 * DAY_SEC,
@@ -820,7 +824,7 @@ async function updater(daysLeft: number, stateFile = "warning") {
     installApp: async () => {
       if (world.install) throw world.install;
       events.push("installed");
-      app = { ...app, bundleVersion: built, url: NEW_URL };
+      app = { ...app, version: builtVersion, bundleVersion: built, url: NEW_URL };
       return NEW_URL;
     },
   });
@@ -831,14 +835,15 @@ async function updater(daysLeft: number, stateFile = "warning") {
     nowSec: () => world.now,
     log: (message) => logs.push(message),
     report: async (report) => {
-      if (world.isDaemonDown) throw new Error("The daemon did not answer");
+      if (world.isDaemonDown || (world.isTakeBackLost && !report.alert))
+        throw new Error("The daemon did not answer");
       reports.push(report);
       events.push(report.alert ? "reported" : "taken back");
       if (world.isDaemonLate) throw new Error("The operation timed out");
     },
     banner: async (text) => void banners.push(text),
   });
-  deps.clearAlert = alerts.renewed;
+  deps.settleAlerts = alerts.settle;
   /** Every run of the updater, 15 minutes apart. */
   const attempts = async (count = 1) => {
     for (let attempt = 0; attempt < count; attempt++) {
@@ -860,6 +865,8 @@ const inbox = (reports: DeviceHealthReport[]) => {
 };
 const told = (reports: DeviceHealthReport[]) =>
   reports.map(({ key, alert }) => `${alert ? "told" : "taken back"} ${key.split(":")[1]}`);
+
+const expired = () => new Error("xcodebuild failed (65): Your session has expired.");
 
 describe("telling the owner that the app cannot be renewed", () => {
   test("a lost Apple account is told once, with what to do and when the app expires", async () => {
@@ -974,7 +981,7 @@ describe("telling the owner that the app cannot be renewed", () => {
     expect(told(reports).slice(4).toSorted()).toEqual(["taken back busy", "taken back device"]);
   });
 
-  test("another build failure is told only once the app has less than a day left", async () => {
+  test("another build failure that passes is told only once less than a day is left", async () => {
     const { world, reports, attempts } = await updater(1.5);
     world.build = new Error("xcodebuild failed (65): Command CompileSwift failed");
     await attempts(4);
@@ -982,7 +989,7 @@ describe("telling the owner that the app cannot be renewed", () => {
 
     world.now += DAY_SEC;
     await attempts(4);
-    expect(told(reports)).toEqual(["told build"]);
+    expect(told(reports)).toEqual(["told build-last-day"]);
     expect(reports[0]!.alert!.summary).toContain("Command CompileSwift failed");
   });
 
@@ -1025,21 +1032,122 @@ describe("telling the owner that the app cannot be renewed", () => {
     expect(inbox(reports)).toEqual(["account-last-day"]);
   });
 
-  test("a report that could not be taken back does not count as told any more", async () => {
+  test("a problem that returns after a take-back that was lost is news again", async () => {
     const { world, reports, banners, attempts, deps } = await updater(1.9);
     // The build is signed and waits for the iPad, so the signature in force stays the same.
     deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
     world.isInUse = true;
     world.build = noAccount();
     await attempts();
-    world.isDaemonDown = true;
+    world.isTakeBackLost = true;
     world.build = undefined;
     await attempts();
-    world.isDaemonDown = false;
+
+    // Sent over the old item, it would keep what the owner did with that one.
+    world.build = noAccount();
+    await attempts(3);
+    expect(told(reports)).toEqual(["told account"]);
+    expect(banners).toHaveLength(1);
+
+    world.isTakeBackLost = false;
+    await attempts(2);
+    expect(told(reports)).toEqual(["told account", "taken back account", "told account"]);
+  });
+
+  test("a take-back that was lost is tried again at the next run", async () => {
+    const { world, reports, attempts } = await updater(1.9);
     world.build = noAccount();
     await attempts();
-    expect(told(reports)).toEqual(["told account", "told account"]);
+    world.build = undefined;
+    world.isTakeBackLost = true;
+    await attempts();
+    world.isTakeBackLost = false;
+    await attempts();
+    expect(told(reports)).toEqual(["told account", "taken back account"]);
+  });
+
+  test("an upgrade that is signed for less long still takes the alert back", async () => {
+    const { world, reports, attempts, deps } = await updater(6);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.build = noAccount();
+    await attempts();
+    world.build = undefined;
+    deps.verifyCandidate = async () => world.now + 4 * DAY_SEC;
+    await attempts(2);
+    expect(told(reports)).toEqual(["told account", "taken back account"]);
+  });
+
+  test("without word of the latest release an early alert stays", async () => {
+    const { world, reports, attempts, deps } = await updater(6);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.build = noAccount();
+    await attempts();
+    deps.fetchStableRelease = async () => {
+      throw new Error("Vesper did not answer");
+    };
+    await attempts(3);
+    expect(told(reports)).toEqual(["told account"]);
+  });
+
+  test("a build that keeps failing while renewal is due is told before the last day", async () => {
+    const { world, reports, attempts } = await updater(1.9);
+    world.build = expired();
+    await attempts(24);
+    expect(reports).toEqual([]);
+    await attempts();
+    expect(told(reports)).toEqual(["told build"]);
+    expect(reports[0]!.alert!.summary).toContain("the cause is not known");
+    expect(reports[0]!.alert!.summary).toContain("Your session has expired.");
+
+    world.now += DAY_SEC;
+    await attempts(4);
+    expect(told(reports)).toEqual(["told build", "told build-last-day"]);
+    world.build = undefined;
+    await attempts();
+    expect(told(reports).slice(2).toSorted()).toEqual([
+      "taken back build",
+      "taken back build-last-day",
+    ]);
+  });
+
+  test("a build that works in between has to fail for hours again", async () => {
+    const { world, reports, attempts, deps } = await updater(1.9);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.isInUse = true;
+    world.build = expired();
+    await attempts(20);
+    world.build = undefined;
+    await attempts();
+    world.build = expired();
+    await attempts(20);
+    expect(reports).toEqual([]);
+  });
+
+  test("a build alert is over once a build is signed, and the next failure starts over", async () => {
+    const { world, reports, banners, attempts, deps } = await updater(1.9);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.isInUse = true;
+    world.build = expired();
+    await attempts(25);
+    world.isTakeBackLost = true;
+    world.build = undefined;
+    await attempts();
+    // One failure after a build that worked is not yet worth a word.
+    world.build = expired();
+    await attempts();
     expect(banners).toEqual([]);
+
+    world.isTakeBackLost = false;
+    await attempts();
+    expect(told(reports)).toEqual(["told build", "taken back build"]);
+  });
+
+  test("a failing upgrade is not told while there are days left", async () => {
+    const { world, reports, attempts, deps } = await updater(6);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.build = expired();
+    await attempts(40);
+    expect(reports).toEqual([]);
   });
 
   test("an early word on the account is followed by one reminder on the last day", async () => {
@@ -1063,7 +1171,7 @@ describe("telling the owner that the app cannot be renewed", () => {
 
     world.now += DAY_SEC;
     await attempts(2);
-    expect(told(reports)).toEqual(["told build"]);
+    expect(told(reports)).toEqual(["told build-last-day"]);
     expect(reports[0]!.alert!.summary).toContain("the cause is not known");
     expect(reports[0]!.alert!.summary).toContain(said);
   });
