@@ -2,10 +2,12 @@ import { z } from "zod";
 export * from "./standing-instructions.ts";
 export * from "./worker-profiles.ts";
 export * from "./call-card.ts";
+export * from "./source-labels.ts";
 
 /** Said when OpenAI refuses a call because the account has no credits left. */
 export const OPENAI_OUT_OF_CREDITS =
   "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
+import { sourcesSchema } from "./source-labels.ts";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
   apparitionMarker,
@@ -904,6 +906,8 @@ export const taskSteerTranscriptTailSchema = z
     possiblyStale: z.literal(true),
     ingestionPolicy: z.literal("exclude"),
     order: z.literal("chronological"),
+    /** What these turns drew on. */
+    sources: sourcesSchema.default("unknown"),
     items: z
       .array(taskSteerTranscriptTailItemSchema)
       .max(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems),

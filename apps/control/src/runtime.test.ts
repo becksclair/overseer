@@ -1353,7 +1353,7 @@ describe("local context at call startup", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         ownerCard: { refresh: () => delayed.promise, current: () => entries },
       },
     });
@@ -4361,6 +4361,7 @@ describe("operator runtime", () => {
           output: { status: "completed", summary: "Everything is ready" },
           responseInstructions:
             "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
+          sources: "unknown",
         },
       ]);
       expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState).toBe(
@@ -6670,7 +6671,10 @@ test.each([
             async invoke() {
               expect(isCurrent()).toBe(true);
               portableCalls++;
-              return { kind: "result", value: { trust: "untrusted", data } };
+              return {
+                kind: "result",
+                value: { trust: "untrusted", plugin: "fixture", data },
+              };
             },
           };
         },
@@ -6716,7 +6720,12 @@ test.each([
       const call = { toolCallId: "fixture-read-call" };
       const result = await foregroundTools.invoke(name, {}, call);
       if (name === "fixture_read_status") {
-        expect(result).toEqual({ kind: "untrusted", source: "portable-mcp", data });
+        expect(result).toEqual({
+          kind: "untrusted",
+          source: "portable-mcp",
+          sourceLabels: [{ kind: "connector", ref: "fixture" }],
+          data,
+        });
         expect(portableCalls).toBe(1);
       } else {
         expect(portableCalls).toBe(0);
@@ -7271,7 +7280,7 @@ test("thread creation cannot transfer the submitting socket's tool authority", a
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
     manager.gate.resolve();
-    expect(await context.promise).toBeUndefined();
+    expect((await context.promise)?.tools).toBeUndefined();
     await until(() => runtime.ledger.taskDispatchForCommand(command.commandId)?.state === "active");
   } finally {
     manager.gate.resolve();

@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
+import {
+  REDACTED_PASSPHRASE_MARKER,
+  areNamed,
+  sourcesSchema,
+  type Sources,
+  type VoiceLocale,
+} from "@overseer/protocol";
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
@@ -12,6 +18,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
+import { labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -59,6 +66,8 @@ export const CONTEXT_POINTER_MAX_TOPICS = 8;
 export const CONTEXT_POINTER_MAX_TOPIC_CHARS = 48;
 
 export const DEFAULT_LIVE_POINTER_INDEX_BYTES = 2_400;
+/** On top of that, for the words of other sessions. A handle is never left out for them. */
+export const LIVE_POINTER_TITLE_BYTES = 2_400;
 export const DEFAULT_BRAIN_POINTER_TABLE_BYTES = 3_600;
 export const DEFAULT_POINTER_DELTA_BYTES = 1_400;
 
@@ -303,6 +312,8 @@ export const contextPointerSchema = z
     updatedAt: z.string().trim().min(1).max(64),
     lastTouchedAt: z.string().trim().min(1).max(64),
     completedAt: z.string().trim().min(1).max(64).nullable(),
+    /** The outside sources behind it. */
+    sources: sourcesSchema.default("unknown"),
   })
   .strict();
 
@@ -472,6 +483,8 @@ export type RenderedPointerIndex = {
   omittedByBudgetCount: number;
   byteLength: number;
   hasUntrusted: boolean;
+  /** Those of other sessions that it tells the title of. */
+  titled: ReadonlySet<string>;
   snapshot: PointerIndexSnapshot;
 };
 
@@ -509,6 +522,8 @@ type ContextPointerRow = {
   updated_at: string;
   last_touched_at: string;
   completed_at: string | null;
+  /** Not there on a ledger whose move to the main conversation failed. */
+  sources?: string | null;
 };
 
 export function isUntrustedPointerTrust(trust: ContextPointerTrust): boolean {
@@ -1118,6 +1133,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     updatedAt: row.updated_at,
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
+    sources: parseSources(row.sources ?? null),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -1437,6 +1453,39 @@ const lentPointer = (pointer: ContextPointer): ContextPointer => ({
 });
 
 /**
+ * Whether a call may be told what a pointer of another leg is about. That takes a call whose sources
+ * are known, or the owner's own memory, and never what memory must not keep.
+ */
+const isTitled = ({ kind, trust, sources }: ContextPointer) =>
+  sources !== "kept-out" &&
+  trust !== "fenced_phone_caller" &&
+  (trust === "owner_memory" || (areNamed(sources) && (kind === "episode" || kind === "live_fork")));
+
+/** What a pointer draws on. One from before labels keeps the rule of its trust. */
+export const pointerSources = ({
+  sources,
+  trust,
+}: Pick<ContextPointer, "sources" | "trust">): Sources =>
+  sources === "unknown" && !isUntrustedPointerTrust(trust) ? [] : sources;
+
+/** Its lines from the fullest, each with its date and what it drew on. */
+function titledLines(
+  { summary, ...pointer }: ContextPointer,
+  options: Parameters<typeof formatHotPointerLine>[1],
+): string[] {
+  const kinds = [
+    ...new Set(areNamed(pointer.sources) ? pointer.sources.map(({ kind }) => kind) : []),
+  ].join(", ");
+  const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
+  const line = (words: string) =>
+    formatHotPointerLine(
+      { ...pointer, summary: words, openLoops: [], forkable: false },
+      options,
+    ).replace(/ — $/u, "") + note;
+  return [line(summary), line("")];
+}
+
+/**
  * Renders a salience-ranked, UTF-8 byte-bounded Context Pointer Index for either GPT-Live
  * or Brain prompts. Faded pointers consume 0 prompt tokens while staying in SQLite.
  */
@@ -1518,6 +1567,27 @@ export function renderPointerIndex(
   }
 
   const kept = takeEntriesWithinBytes(candidateLines, maxBytes);
+  const titled = new Set<string>();
+  if (surface === "live" && viewerSessionId !== undefined) {
+    const lent = new Map(
+      pointers
+        .filter((pointer) => isLent(pointer) && isTitled(pointer))
+        .map((pointer) => [pointer.pointerId, pointer]),
+    );
+    let room = LIVE_POINTER_TITLE_BYTES;
+    for (const entry of kept) {
+      const pointer = entry.pointer && lent.get(entry.pointer.pointerId);
+      if (!pointer) continue;
+      const added = (line: string) => Buffer.byteLength(line) - Buffer.byteLength(entry.text);
+      const line = titledLines(pointer, { locale, extraSecrets: options.extraSecrets }).find(
+        (candidate) => added(candidate) <= room,
+      );
+      if (!line) continue;
+      room -= added(line);
+      entry.text = line;
+      titled.add(pointer.pointerId);
+    }
+  }
   // Drop trailing orphan section headings if budget cut off right after "Hot:" or "Warm:".
   while (kept.length > 0 && kept.at(-1)?.isChrome && kept.at(-1)?.text.endsWith(":")) {
     kept.pop();
@@ -1530,7 +1600,8 @@ export function renderPointerIndex(
 
   for (const entry of kept) {
     if (!entry.pointer || !entry.tier) continue;
-    if (isUntrustedPointerTrust(entry.pointer.trust) && !isLent(entry.pointer)) hasUntrusted = true;
+    const isTold = !isLent(entry.pointer) || titled.has(entry.pointer.pointerId);
+    if (isUntrustedPointerTrust(entry.pointer.trust) && isTold) hasUntrusted = true;
     if (entry.tier === "hot") keptHot.push(entry.pointer);
     else keptWarm.push(entry.pointer);
     snapshotEntries.set(entry.pointer.pointerId, {
@@ -1558,6 +1629,7 @@ export function renderPointerIndex(
     omittedByBudgetCount: Math.max(0, totalEligible - keptPointersCount),
     byteLength,
     hasUntrusted,
+    titled,
     snapshot: {
       generatedAtMs: nowMs,
       entries: snapshotEntries,
@@ -2001,6 +2073,12 @@ export class ContextPointerStore {
         validated.completedAt,
       );
 
+    labelPointer(
+      this.#database,
+      validated.parentSessionId,
+      validated.kind === "live_fork" ? "episode" : validated.kind,
+      validated.refId,
+    );
     return this.getByRef(validated.parentSessionId, validated.kind, validated.refId) ?? validated;
   }
 

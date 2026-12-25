@@ -1,0 +1,130 @@
+# Source labels
+
+Design for the rest of the Foundation stage of [ADR 0005](adr/0005-one-continuous-conversation.md), section 4.
+
+## The label
+
+`{ kind, ref?, name?, isCarried? }`
+
+- `kind`: `calendar`, `notes`, `whatsapp`, `mail`, `contacts`, `location`, `web`, `files`, `coding`, `memory`, `session` (another session), `phone` (what an errand brought back) or `connector` (any other plugin).
+- `ref`: a stable ID, such as a chat or thread. It never leaves the daemon. `name` says whose chat it is. It is outside text, so it is scrubbed and fenced.
+- `isCarried`: not read for this turn. An earlier one read it, or it came unasked, as in a briefing. Otherwise "so, one o'clock" a turn after a message would pass as the assistant's own knowledge. One turn later the label still has its name, and after that only its kind.
+
+The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. No text is inspected.
+
+**Three states.** What is known of a text is a list of labels, `kept-out` or `unknown`, and the type has no other way to say it. An empty list means that there is no outside source. `kept-out` means that memory must not keep the text. `unknown` means that nobody recorded its sources. Joined with others, `kept-out` wins over `unknown`, and `unknown` over any list. Only a text with a list is kept in memory. `private-memory.ts` holds both decisions: whether a conversation may use memory at all, and whether memory may keep a single turn of it. A conversation that was withheld because a secret was read may still search memory: withholding ends what is saved, and a search saves nothing. A place where labels can be missing, such as an old record, reads them as `unknown`.
+
+**Saved together.** A text and its sources are written in one step, so nobody can read the one without the other. A helper's report is stored with what the helper had read by then and what its instruction drew on. Its status and summary change together with its labels. The line about a helper that filed nothing still repeats the name of its task, so it has the sources of that instruction and of what the helper read. If one of them was not recorded, it is `unknown`. A reply comes back from a restart with the labels it was given with.
+
+**Storage.** `source_labels (session_id, source, labels)` has one row for each task, spoken turn, helper and saved Brain message, and goes with the session. `labels` is JSON: a list or `"kept-out"`. No row means `unknown`. A reply from after the limit of its call is read as `kept-out`, whatever its row says (see below). A pointer keeps the union of what it was written from in a new column, written by `settleWork` like `kept_out`, so listing needs no join.
+
+| Carrier            | How labels reach it                                                                                                                        |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Brain turn         | From tool results and host background, kept in the record, so a restart restores them. A compaction summary keeps those of what it covers. |
+| Voice turn         | The connection collects them when a fact reaches the socket. A sender that names none counts as unknown.                                   |
+| Recap, owner brief | Union of the turns and tasks they were written from, through `work_sources`.                                                               |
+| Hindsight          | Saved with the reply. The record of a stretch of a call has the union of its turns.                                                        |
+
+## Three decisions instead of one
+
+### Memory
+
+A finished reply is saved with its labels, unless its context holds something kept out: secrets, screen or camera, a call with someone else, a public persona, an excluded turn, or an unknown source. A file that the owner attached is not kept out. It has the label `files`. That ends the capture of replies for as long as the context holds it. For a voice call this is the call, so a later call that receives none of it starts clean. For the Brain thread it is until Reset.
+
+**What is said on a call** is saved from the committed turns in the ledger, in stretches. A stretch gives one record with the owner's words and one with the assistant's, each with that speaker's turns in order. So authorship is exact, and a short answer keeps its context. Nothing is left out for its length or because both spoke at once. An interrupted turn is saved with the text that the ledger holds.
+
+- A stretch ends before one speaker's words pass 1,500 bytes, which leaves room in one document for the envelope and the line with the sources. It also ends when the call does, by a hangup, a crash or a lost connection. A single turn that is longer is split like any long reply.
+- `hindsight_speech_positions` says for each session how far each speaker is saved. It moves in the same commit as the receipt. The owner's record goes first, so after a crash between the two, the owner's position still marks where the stretch ends. The next start saves the rest and nothing twice.
+- Each turn is judged by what the ledger says right before its record is sent. A turn is left out if it is excluded, displayed, tied to a task, `kept-out` or `unknown`. The other turns of the stretch are saved.
+- Words that may be about the screen are excluded in the ledger until the judge decides. While a turn is still being judged, no stretch of that call is saved, so that one that turns out to be ordinary is not missed. This also holds for calls that have ended, each until its own last words are judged, whether the app or the provider ended it first. When nothing is open any more, saving starts again without waiting for new words. The request that opens Analysis Mode is excluded once it is recognized, together with what the assistant already answered to it.
+- Only a leg of the main conversation is saved like this. The phone line is none, and a session that a phone call used is none any more. Public personas, a withheld conversation and one that is being deleted are dropped as in Brain chat.
+- **What a call may still give.** Whatever a call gets, or may have got, leaves a row in `hindsight_call_limits` with the last sequence of the session at that moment. The replies after the earliest row of the call stay out, and after the earliest Reset the owner's words do too. Only a verdict that a turn was not about the screen removes a row, and only the one of that turn.
+- So nothing has to be corrected in time, and the order of events cannot matter. A cause never touches the row of another. While a verdict is open, its row counts like any other. If the connection or the daemon goes first, it stays, and the words count as about the screen for whatever takes over.
+- The causes are a source that may not be named, when it reaches the context, a Reset, in the same commit, because the call still knows what was cleared, and each turn that may be about the screen, before it is recorded.
+- The rows of all connections of a call count together, through the ID they share in `voice_call_usage`. A connection that takes over starts as `kept-out` if there is any. The next call has another ID.
+- The label of a reply is not changed either. `recordedSources` reads it as `kept-out` if it comes after the limit of its call, for the history of the next call, for recaps and for the transcript that a task gets. An ordinary verdict also writes again the labels of pointers made from replies since that turn.
+- `call-memory-rule.test.ts` says the rule once more as a small model, and compares it with what is saved of many calls whose events come in a random order.
+
+**A task from a call** can be in memory twice: as said on the call, and as the request and the finished answer that the Brain saves. That is not avoided. A duplicate is better than a loss.
+
+**Taken back late.** The owner can keep a task out of memory while its messages wait to be saved. Each message that memory may keep names the requests it belongs to, and the current policy is read again right before it is sent. A picture or file shown for a task is always marked as excluded, for itself alone, so it does not keep the task out. What was said on a call does not name the task that came of it. Keeping that task out later does not take back the spoken words. Excluding the spoken turn itself does.
+
+**Whose words.** Only what the owner said is saved as theirs. A prompt that the daemon writes itself, such as the one that asks for the rest of an answer, says so, and its answer is saved like any other. What the daemon adds to a request goes in a block of its own. A handed off snapshot shows the owner's screen, so its task is kept out. If the daemon stops before a prompt has reached the thread, the recovery saves the owner's words from its admission, once.
+
+**`node_repl`** stays kept out, because its reach cannot be known. A cell runs in a process of its own. The daemon sends it code and gets text and images back, and never hears of a call that the cell makes. A cell has files, network, child processes and a browser, and what earlier cells left behind is still there. So a result can hold a password or a screenshot without saying so.
+
+**Claims.** Code writes one line in a fixed technical format before the reply. It names the sources and says that what they state is their claim, not a fact about the owner. The author stays the assistant. Recall turns the line back into labels, so a repeated claim stays a claim. It reads only the line that code wrote. Look-alike text in a reply or a message can neither forge nor remove a label. A long text is recalled in parts, and a part could begin with such a text. So one that contains it anywhere gets a line of its own, in every part.
+
+The line keeps what a reply read apart from what the conversation only held:
+
+```text
+OVERSEER SOURCES v1 {"read":[{"kind":"whatsapp","name":"Mira"}],"earlier":[{"kind":"notes"}]} What the text takes from "read" is the claim of its source, …
+```
+
+If nothing was read for a reply, `read` is empty and the line says so. Otherwise one briefing would mark every later reply as someone's claim, and the line would say little. The recalled text makes the same difference.
+
+**Long replies.** The service cuts a document after 3,000 characters, envelope included, and recall returns the pieces on their own. So a reply with a line is split into documents that stay below 2,800, between lines or sentences where possible, and each has the line. If names make the line longer than 1,000 bytes, the names of earlier sources go first, then all names. The kinds always stay.
+
+### Index
+
+Title and summary show on calls for the owner's own calls whose sources are known, and for `owner_memory` pointers. Everything else stays a handle. The titles have their own budget of 2,400 bytes on top of the one for handles, so they displace none. A title from another session lends its kinds to the call, as carried labels without names or IDs.
+
+The Brain keeps today's handles, byte for byte. Its titles move to stage 3. Today it does legwork for the voice and has handles, peek and search. The index matters to it once it is the main thread, which gets its own shape then. Showing titles now would mean blanking inputs and reasoning run by run after a withdrawal, the piecemeal editing that #612 abandoned because it kept leaking. It would also add approval cards and block `node_repl`.
+
+### Authority
+
+Unchanged. The checks still see every outside source in the context, also once its text has become a pointer. No label, title or memory satisfies one.
+
+## Titles against withdrawal
+
+Titles go into the voice context, fenced, and are checked again before every send: on an open call, on reconnect and in the startup snapshot. A title of a withdrawn session is never sent again. A call that was shown another session's titles is not kept as a fork checkpoint, since the provider would store them. Forks are opt-in and off by default.
+
+**Limit.** A call can put a title into a request to the Brain. That request is what was said, so it stays after the withdrawal.
+
+A fork takes the provider some time, and a source can be withdrawn meanwhile. So what the call is told is put together again right before it is sent, and also before the ordinary offer that follows a refused fork. It only gets smaller: what is new waits for its usual way.
+
+## Raw outside text
+
+When a request to the Brain begins, the outside tool results of earlier requests become stubs with source, time and a handle. `peek_context` opens the handle from the thread's own local record, so prompt and tool definitions stay the same. It returns the original label and fence, and still counts as outside text for authority. The record behind the stub goes when the thread is cut or the source is withdrawn. Helper reports and other results of the daemon stay. The prompt changes once, from that result on. Threads without outside results are untouched.
+
+A follow-up then costs an extra model step, which is audible on a call. So the text stays until hangup, and in typed chat until the next request. An addition, a retry and a prompt that is sent again after a restart belong to the request they go on with, so they still have it, also in another call. Each run records its request, its call and that it stubs, so a restart builds the same prompt. A run that was cut off changes nothing: the text goes when the next independent request begins. An existing thread changes at its next request.
+
+**The wording was tested.** Real requests to `gpt-6.1-terra`, `claude-sonnet-5-6` and `claude-opus-5-6` accepted threads with signed reasoning and stubs. With the note inside the fence, both Claude models took it after a few turns for all that the call had ever returned, and withdrew answers that were right. The note now stands before the fence and says that the daemon took the text out later. Test a change of this wording with a conversation of several turns.
+
+**Limits.** Only tool results become stubs. Host background inside a prompt stays. A summary may repeat what was still in full when it was written. After a summary, a handle is known only if the summary names it. A Brain run without `peek_context`, such as a helper or a desktop task, changes nothing.
+
+## The memory service
+
+Its development source defines one record with fixed fields and refuses any other: system, original ID, text, scope, owner, author, observer, observed, recipient, session, kind, event time and time kind. Author, observer, observed and recipient must be known household names, so an outside person cannot be named as the source. That is why the label is a line in the text for now.
+
+The source does not contain the `/ext/overseer/v1` extension that Overseer talks to, nor the code that builds the owner card.
+
+Checked on the development bank with `scripts/check-claim-memory.ts` and invented text:
+
+- The service accepts the line, and recall returns the label with every piece of a claim, also of one with about 8,000 characters. Before replies were split, later pieces came back without it.
+- What the service derived from the claims named their source in words, as in "The WhatsApp source … claims that …". That is the work of a model, so it is no guarantee. The check prints these texts for a person to read.
+- Text in a reply that looks like a label did not become one.
+
+**Open risk:** whether a claim can end up in the owner card. The grant for the development bank may not read the card (403), so nobody has seen that yet.
+
+## Migration
+
+One additive step after the existing backup. Old pointers and recaps stay unknown: `owner_memory` ones behave as today, the rest stay handles. Only old Brain records and helpers whose tool results name their source get labels, read from those records when they are needed. A call does not qualify, because what its voice was told was never recorded. Replies skipped earlier are not saved afterwards.
+
+An answer that was waiting to be saved during the update is saved as a claim of the sources that its thread had read by then. What the old version kept out stays out. Old messages do not name their requests, so those that still wait are dropped if any task of the conversation was excluded since the last Reset. The old version gave every plugin result the same fence name, `portable-mcp`, also that of a camera, so such a result is `unknown`.
+
+Spoken turns are saved from the moment of the update: the position of every session starts at its current end. The queue of the old version is dropped with what still waited in it. The old version did not record what a call had seen. So if one goes on across the update, only the owner's words are saved from it, and nothing if it began before the last Reset. A ledger whose move to the main conversation failed has no positions, and saves no speech until the move succeeds.
+
+## Commits
+
+1. Measure listing, automatic peek and end of turn.
+2. Label type, table and migration. Labels on Brain records, tools, helpers and pointers.
+3. Labels on voice turns, recaps and briefs.
+4. Memory: the rule, the claim line, recall.
+5. Titles on calls.
+6. A check for a development memory bank.
+7. Attached files, and what was read apart from what was only held.
+8. Long replies in parts that keep their line.
+9. Raw outside text.
+10. Calls saved in stretches from the ledger.
+11. Update the README and this document.

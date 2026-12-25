@@ -10,10 +10,10 @@ import {
   type FunctionCall,
   type LiveGatewayOptions,
   type LiveTurn,
-  type OrdinaryDialogue,
   type TurnIntent,
   type VisualQuestion,
 } from "./index.ts";
+import { memorable } from "./gateway-fixture.ts";
 
 ownClock();
 
@@ -62,7 +62,6 @@ async function fixture(
   };
   const statuses: Parameters<NonNullable<LiveGatewayOptions["onDesktopStatus"]>>[0][] = [];
   const turns: LiveTurn[] = [];
-  const settled: OrdinaryDialogue[] = [];
   const routes: DesktopRouteReason[] = [];
   const phases: Parameters<NonNullable<LiveGatewayOptions["onDesktopSpeech"]>>[0][] = [];
   const judging: string[] = [];
@@ -133,7 +132,6 @@ async function fixture(
     sdp: "v=0\r\n",
     callDevice: { kind },
     persona: { effectiveLiveInstructions: "Test", voice: "marin", assistantName: "Kate" },
-    onOrdinaryDialogue: (exchange) => settled.push(exchange),
   });
   const delegate = (id: string) => emit({ type: "session.delegation.created", delegation: { id } });
   const speak = (delta: string, id?: string) => {
@@ -152,7 +150,6 @@ async function fixture(
     disconnect: () => socket.onclose?.(),
     routes,
     statuses,
-    settled,
     state,
     sent,
     turns,
@@ -856,7 +853,6 @@ test("low-scoring routes still require the current grant and an identified held 
     }
     expect(f.work).toEqual([]);
     expect(f.turns).toEqual([]);
-    expect(f.settled).toEqual([]);
   }
 });
 
@@ -2120,7 +2116,7 @@ test("terminal status uses only the bounded untrusted final and keeps later call
   spoken("output", "It really is.", 350);
   await Bun.sleep(45);
   f.gateway.closeCall(session.voiceSessionId);
-  expect(f.settled).toEqual([{ providerSessionId: session.providerSessionId, userStartMs: 300 }]);
+  expect(memorable(f.turns)).toEqual([300]);
   // Her answer is held back until the words it answers are known to be ordinary.
   expect(new Map(f.turns.map((t) => [t.startMs, !!t.visual]))).toEqual(
     new Map([
@@ -2351,7 +2347,7 @@ test("silent Mac progress can retire a fact during speech without speaking or re
   await Bun.sleep(35);
   expect(update("stale")).toBe(false);
   expect(f.sent.filter((m) => m.delegation_id === "editor")).toHaveLength(1);
-  expect(f.settled).toEqual([]);
+  expect(memorable(f.turns)).toEqual([]);
 });
 
 test("silent updates belong exclusively to an active action in its original grant", async () => {
@@ -2763,7 +2759,6 @@ test("the full correction chain reaches Decisions and the action, and an input r
   expect(f.sent.at(-1)?.content).toContain("only the missing detail");
   expect(f.actions).toHaveLength(words.length - 1);
   expect(f.turns).toEqual([]);
-  expect(f.settled).toEqual([]);
   expect(f.work).toEqual([]);
 });
 
@@ -2803,7 +2798,6 @@ test.each(["desktop_followup", "desktop", "cancel"] as const)(
     expect(f.sent.some((m) => m.content.includes("which change"))).toBe(false);
     expect(f.result(f.actions[0]!, "old result")).toBe(false);
     expect(f.turns).toEqual([]);
-    expect(f.settled).toEqual([]);
     if (intent === "cancel") {
       f.state.intent = "desktop_followup";
       f.speak("Use gold.");
@@ -2957,7 +2951,6 @@ test.each(["with", "without"])(
     expect(f.actions).toHaveLength(4);
     expect(f.work).toEqual([]);
     expect(f.turns).toEqual([]);
-    expect(f.settled).toEqual([]);
   },
 );
 
@@ -3163,7 +3156,6 @@ test("owner requests route at finish without either grace timer and deliver boun
   expect(f.judged).toHaveLength(3);
   expect(f.work).toEqual([]);
   expect(f.turns).toEqual([]);
-  expect(f.settled).toEqual([]);
 });
 
 test("IDs cannot change the actual classification question or scope choices", async () => {
@@ -3257,7 +3249,6 @@ test.each(["finished", "overtaken"] as const)(
     expect(JSON.stringify(f.sent)).not.toContain("Private held result");
     expect(f.work).toEqual([]);
     expect(f.turns).toEqual([]);
-    expect(f.settled).toEqual([]);
   },
 );
 
@@ -3305,7 +3296,6 @@ test("an incomplete correction survives as a reference without adopting unrelate
   expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([original, correction, replacement]);
   expect(f.actions[1]?.desktopReferences).toEqual([original, correction]);
   expect(f.turns).toEqual([]);
-  expect(f.settled).toEqual([]);
   expect(f.work).toEqual([]);
 });
 
@@ -3411,14 +3401,9 @@ test.each(["listening sound", "revoked speech"] as const)(
       spoken("output", "Ordinary reply", start + 20);
       await Bun.sleep(40);
     }
-    expect(f.settled.map((e) => e.userStartMs)).toEqual([300, 400]);
     f.gateway.closeCall(session.voiceSessionId);
-    expect(f.settled).toEqual(
-      [300, 400, 500].map((userStartMs) => ({
-        providerSessionId: session.providerSessionId,
-        userStartMs,
-      })),
-    );
+    // What she says can still draw on the window.
+    expect(memorable(f.turns)).toEqual([300, 400, 500]);
     expect(f.turns.some((t) => t.startMs === 200)).toBeFalse();
     expect(f.work).toEqual([]);
   },
@@ -3447,10 +3432,7 @@ test.each(["idle", "onset", "judging", "answered"] as const)(
     spoken("output", "Fresh reply", 220);
     await Bun.sleep(40);
     f.gateway.closeCall(session.voiceSessionId);
-    const starts = when === "idle" ? [100, 200] : [200];
-    expect(f.settled).toEqual(
-      starts.map((userStartMs) => ({ providerSessionId: session.providerSessionId, userStartMs })),
-    );
+    expect(memorable(f.turns)).toEqual([100, 200].flatMap((start) => [start, start + 20]));
     expect(f.work).toEqual([]);
   },
 );
@@ -3473,7 +3455,7 @@ test("after a desktop final, screen comments remain private and unrelated talk c
   spoken("output", "Enjoy the sunshine!", 370);
   await Bun.sleep(25);
   f.gateway.closeCall(session.voiceSessionId);
-  expect(f.settled).toEqual([{ providerSessionId: session.providerSessionId, userStartMs: 300 }]);
+  expect(memorable(f.turns)).toEqual([300]);
   expect(f.turns.map((t) => t.text)).toEqual(["I'm going for a walk.", "Enjoy the sunshine!"]);
 });
 
@@ -3499,7 +3481,7 @@ test("a lost sideband, stale epoch or replay cannot authorize a no-ID action", a
     await Bun.sleep(35);
     expect(f.actions).toEqual([]);
     expect(f.work).toEqual([]);
-    expect(f.settled).toEqual([]);
+    expect(memorable(f.turns)).toEqual([]);
   }
 });
 
@@ -3531,7 +3513,7 @@ test("configured addressee and ambient scope are independent of IDs, names and c
     expect(f.actions).toEqual([]);
     expect(f.reads).toEqual([]);
     expect(f.work).toEqual([]);
-    expect(f.settled).toEqual([]);
+    expect(memorable(f.turns)).toEqual(choice === "none" || choice === "offer" ? [0] : []);
     if (choice === "ambient") expect(f.turns).toEqual([]);
   }
 });
@@ -3704,7 +3686,7 @@ test.each(["same", "other"] as const)(
     expect(f.work.map((c) => c.name)).toEqual(owner === "same" ? ["cancel_operator_task"] : []);
     expect(f.actions).toEqual([]);
     expect(f.reads).toEqual([]);
-    expect(f.settled).toEqual([]);
+    expect(memorable(f.turns)).toEqual(owner === "same" ? [0] : []);
   },
 );
 
@@ -3732,7 +3714,7 @@ test.each(["judging", "mid-speech", "waiting", "no ID"] as const)(
     if (native) expect(f.work[0]?.providerCallId).toBe("calendar");
     expect(f.reads).toEqual([]);
     expect(f.actions).toEqual([]);
-    expect(f.settled).toEqual([]);
+    expect(memorable(f.turns)).toEqual([100]);
     expect(f.phases.at(-1)?.phase).toBe("cancel");
   },
 );
@@ -3755,7 +3737,6 @@ test.each(["visual", "desktop", "desktop_unclear", "desktop_comment", "unsure"] 
       expect(f.actions).toEqual([]);
       expect(f.reads).toEqual([]);
       expect(f.turns).toEqual([]);
-      expect(f.settled).toEqual([]);
     }
   },
 );
@@ -3782,7 +3763,6 @@ test("a dropped ordinary request cannot pass a changed owner or an unfinished VA
     await Bun.sleep(35);
     expect(f.work).toEqual([]);
     expect(f.turns).toEqual([]);
-    expect(f.settled).toEqual([]);
   }
 });
 
@@ -3815,7 +3795,6 @@ test("read mode keeps ordinary steering and ambiguous screen content separate in
   expect(f.turns.map((t) => t.text)).toEqual(["And maybe include tomorrow"]);
   expect(f.actions).toEqual([]);
   expect(f.reads).toEqual([]);
-  expect(f.settled).toEqual([]);
 });
 
 test("an idle read-mode ambiguity stays private and asks a neutral question", async () => {
@@ -3877,7 +3856,7 @@ test.each(["desktop", "desktop_followup", "unsure"] as const)(
     expect(f.work).toEqual([]);
     expect(f.turns).toEqual([]);
     expect(JSON.stringify(f.sent)).not.toContain("private");
-    expect(f.settled).toEqual([]);
+    expect(memorable(f.turns)).toEqual([]);
   },
 );
 
@@ -3983,7 +3962,6 @@ test("a detached read cannot revive on reattachment or after a fresh toggle", as
     expect(f.actions).toEqual([]);
     expect(f.work).toEqual([]);
     expect(f.turns).toEqual([]);
-    expect(f.settled).toEqual([]);
   }
 });
 

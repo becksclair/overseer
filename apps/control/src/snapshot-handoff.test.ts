@@ -157,6 +157,10 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
       expect(sentSteers[0]?.text.match(/--- END UNTRUSTED VISUAL DIAGNOSIS ---/gu)).toHaveLength(1);
       expect(sentSteers[0]?.attachments).toHaveLength(1);
 
+      // Memory keeps nothing that shows the owner's screen, or says what is on it.
+      const { events } = ledger.replay(sessionId, 0);
+      expect(events.find(({ type }) => type === "TaskAccepted")?.ingestionPolicy).toBe("exclude");
+
       // A handoff rejected because the operator is busy does not leave an unbound attachment.
       const attachmentsBefore = ledger.attachmentIds();
       const busyHandoff = await fetch(`${baseUrl}/v1/sessions/${sessionId}/snapshots/handoff`, {

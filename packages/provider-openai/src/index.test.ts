@@ -17,12 +17,11 @@ import {
   type FunctionCall,
   type LiveGatewayOptions,
   type LiveTurn,
-  type OrdinaryDialogue,
   type Register,
   type TurnIntent,
   type WaitingTask,
 } from "./index.ts";
-import { budget } from "./gateway-fixture.ts";
+import { budget, memorable } from "./gateway-fixture.ts";
 
 ownClock();
 
@@ -64,7 +63,6 @@ function harness(
     answers?: () => Promise<Array<{ choice: string; confidence: number }>>;
     /** Register verdicts, one per user turn, in order; an error is thrown by the judge. */
     registers?: Array<{ register: Register; confidence: number } | Error>;
-    onOrdinaryDialogue?: (pair: OrdinaryDialogue) => void;
     desktopMode?: "read" | "on";
     inspection?: boolean;
     /** Whether each user turn is worth a background check. */
@@ -165,7 +163,7 @@ function harness(
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
-    activeStep: () => state.activeStep,
+    activeStep: () => state.activeStep && { ...state.activeStep, sources: [] },
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     onDecisionUsage: options.onDecisionUsage,
@@ -237,7 +235,6 @@ function harness(
           language: options.language,
         },
         ...(options.callDevice && { callDevice: options.callDevice }),
-        ...(options.onOrdinaryDialogue && { onOrdinaryDialogue: options.onOrdinaryDialogue }),
         ...(options.isMediaReconnect !== undefined && {
           isMediaReconnect: options.isMediaReconnect,
         }),
@@ -276,12 +273,7 @@ const earlierSnapshot: ContextSnapshot = {
 };
 
 function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
-  const settled: OrdinaryDialogue[] = [];
-  const live = harness({
-    intent: "none",
-    ...options,
-    onOrdinaryDialogue: (exchange) => settled.push(exchange),
-  });
+  const live = harness({ intent: "none", ...options });
   function speak(role: "user" | "assistant", start: number, end: number, text = "Ordinary speech") {
     live.push({
       type: role === "user" ? "session.input_transcript.delta" : "session.output_transcript.delta",
@@ -294,7 +286,7 @@ function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
     speak("user", start, start + 40);
     speak("assistant", start + 55, start + 85);
   }
-  return { ...live, settled, speak, pair };
+  return { ...live, speak, pair };
 }
 
 test("each caller turn starts with its first words when Live announces no voice", async () => {
@@ -317,357 +309,176 @@ test("each caller turn starts with its first words when Live announces no voice"
   expect(starts.at(-1)).toBe("voice");
 });
 
-describe("ordinary Live dialogue settlement", () => {
-  test.each([
-    "late-tail",
-    "late-question",
-    "co-timed",
-    "partitioned",
-    "zero-length",
-    "quick-response",
-  ] as const)("matches a clean exchange on its session clock (%s)", async (timing) => {
+describe("what memory may keep of a call", () => {
+  test("speech that overlaps, a sound in an answer and a turn cut short are all kept", async () => {
     const r = dialogueHarness();
     await r.start();
-    if (timing !== "late-question") r.speak("user", 100, timing === "zero-length" ? 100 : 140);
-    if (timing === "co-timed") r.speak("user", 100, 140);
-    if (timing === "partitioned") r.speak("user", 125, 162);
-    r.speak("assistant", 200, 250);
-    if (timing === "late-tail") r.speak("user", 140, 180);
-    if (timing === "late-question") r.speak("user", 100, 180);
-    if (timing === "quick-response") {
-      await Bun.sleep(18);
-      r.speak("assistant", 250, 300);
-      await Bun.sleep(20);
-      r.speak("user", 320, 350);
-    }
-    await Bun.sleep(105);
-    r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([
-      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 200 },
-    ]);
-  });
-
-  test.each(["second", "every"] as const)(
-    "matches answers that precede caller transcription across exchanges (%s)",
-    async (late) => {
-      const r = dialogueHarness();
-      await r.start();
-      const starts = [100, 300, 600, 900];
-      for (const start of starts) {
-        if (late === "every" || start === 300) {
-          r.speak("assistant", start + 55, start + 70);
-          r.speak("assistant", start + 70, start + 85);
-          if (late === "every") await Bun.sleep(45);
-          r.speak("user", start, start + 40);
-        } else r.pair(start);
-        await Bun.sleep(100);
-      }
-      expect(r.settled.map((e) => e.userStartMs)).toEqual(starts.slice(0, -1));
-      r.gateway.closeCall("voice-1");
-      expect(r.settled).toEqual(
-        starts.map((userStartMs) => ({
-          providerSessionId: "live_1",
-          userStartMs,
-          assistantStartMs: userStartMs + 55,
-        })),
-      );
-    },
-  );
-
-  test.each(["split", "overlap", "interrupted"] as const)(
-    "an unmatched second reply cannot complete an ambiguous exchange (%s)",
-    async (reason) => {
-      const r = dialogueHarness();
-      await r.start();
-      r.pair();
-      await Bun.sleep(100);
-      r.speak("assistant", 355, 385);
-      if (reason === "overlap") r.speak("user", 300, 360);
-      if (reason === "interrupted") r.speak("user", 170, 205);
-      await Bun.sleep(100);
-      r.pair(600);
-      await Bun.sleep(100);
-      r.gateway.closeCall("voice-1");
-      expect(r.settled).toEqual([
-        { providerSessionId: "live_1", userStartMs: 600, assistantStartMs: 655 },
-      ]);
-    },
-  );
-
-  test.each(["long", "scheduled", "onset", "truncated", "partial"] as const)(
-    "hangup excludes audio that was cut short (%s)",
-    async (reason) => {
-      const r = dialogueHarness();
-      await r.start();
-      r.speak("user", 100, 140);
-      r.push({
-        type: "session.output_transcript.delta",
-        delta: "Synthetic answer",
-        start_ms: reason === "scheduled" ? 29_990 : 155,
-        end_ms: reason === "long" || reason === "scheduled" ? 30_000 : 185,
-        truncated: reason === "truncated",
-        partial: reason === "partial",
-      });
-      if (reason === "onset") r.push({ type: "session.input_audio.speech_started" });
-      await Bun.sleep(100);
-      r.gateway.closeCall("voice-1");
-      expect(r.turns).toHaveLength(2);
-      expect(r.settled).toEqual([]);
-    },
-  );
-
-  test("hangup waits for queued audio even with an old input clock", async () => {
-    const r = dialogueHarness();
-    await r.start();
-    r.speak("user", 100, 140);
-    await Bun.sleep(280);
-    r.speak("assistant", 150, 260);
-    r.speak("assistant", 260, 370);
-    await Bun.sleep(130);
-    r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([]);
-  });
-
-  test("a real interruption drops the exchange without tainting later replies", async () => {
-    const r = dialogueHarness();
-    await r.start();
-    r.pair();
-    r.speak("user", 170, 190);
+    r.speak("user", 100, 160, "So the fair");
+    r.speak("assistant", 140, 200, "It opens at");
+    r.speak("user", 180, 190, "Mm-hm");
+    r.push({ type: "session.output_audio.interrupted" });
     await Bun.sleep(100);
-    r.pair(350);
-    await Bun.sleep(100);
+    r.speak("assistant", 300, 30_000, "Ten, and it lasts");
     r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([
-      { providerSessionId: "live_1", userStartMs: 350, assistantStartMs: 405 },
-    ]);
+    expect(memorable(r.turns).toSorted()).toEqual([100, 140, 300]);
+    expect(r.turns.map(({ text }) => text).join(" ")).toContain("Mm-hm");
   });
 
-  test("a skipped desktop decision cannot strand subsequent ordinary exchanges", async () => {
-    const r = dialogueHarness({ desktopMode: "on", timing: { missedDelegationMs: 100 } });
+  test("words that may be about the screen wait until that is judged", async () => {
+    const r = dialogueHarness({ inspection: true });
     await r.start();
-    r.pair();
-    await Bun.sleep(60);
-    r.pair(300);
-    await Bun.sleep(200);
-    r.gateway.closeCall("voice-1");
-    expect(r.settled.map((e) => e.userStartMs)).toEqual([300]);
-  });
-
-  test("a short desktop redial is fresh when media recovery was not requested", async () => {
-    const r = dialogueHarness({ callDevice: { kind: "desktop" } });
-    await r.start(earlierSnapshot, undefined, 15_000);
-    r.pair();
-    await Bun.sleep(105);
-    r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100 }]);
-  });
-
-  test.each(["own", "other", "unknown", "wrong-kind"] as const)(
-    "acknowledging a background note applies its exclusion exactly once (%s)",
-    async (source) => {
-      const r = dialogueHarness();
-      await r.start();
-      r.pair();
-      await Bun.sleep(100);
-      r.gateway.addBackground({
-        voiceSessionId: "voice-1",
-        providerSessionId: "live_1",
-        brief: "Synthetic private briefing",
-      });
-      const note = r.sent.find((e) => e.type === "session.instructions.append");
-      expect(note).toBeDefined();
-      r.push({
-        type:
-          source === "wrong-kind" ? "session.thinking.appended" : "session.instructions.appended",
-        client_event_id:
-          source === "unknown"
-            ? "overseer_instructions_776"
-            : source === "other"
-              ? "other"
-              : note.event_id,
-      });
-      r.gateway.closeCall("voice-1");
-      expect(r.settled).toEqual(
-        source === "own" ? [{ providerSessionId: "live_1", userStartMs: 100 }] : [],
-      );
-    },
-  );
-
-  test("a question and its answer wait for routing and a boundary, and only times leave the call", async () => {
-    const r = dialogueHarness();
-    await r.start();
+    const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
     const gate = Promise.withResolvers<void>();
     r.state.classifyGate = gate.promise;
-    r.speak("assistant", 0, 60, "Hello");
-    await Bun.sleep(48);
-    r.pair();
-    await Bun.sleep(95);
-    expect(r.turns).toHaveLength(3);
-    r.pair(300);
-    expect(r.settled).toEqual([]);
-    gate.resolve();
-    await Bun.sleep(95);
-    expect(r.settled).toEqual([
-      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 },
-    ]);
-    r.gateway.closeCall("voice-1");
-    r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([
-      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 },
-      { providerSessionId: "live_1", userStartMs: 300, assistantStartMs: 355 },
-    ]);
-    expect(r.calls).toEqual([]);
-  });
-
-  test("non-visual ordinary speech can be settled after provisional screen exclusion", async () => {
-    const r = dialogueHarness({ inspection: true });
-    await r.start();
+    const settled: boolean[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed() {},
+      turnUndecided() {},
+      turnOrdinary() {},
+      lastWords() {},
+      turnsSettled: () => settled.push(!r.gateway.hasUnsettledTurns(ids)),
+    });
     r.pair();
     await Bun.sleep(98);
+    expect(memorable(r.turns)).not.toContain(100);
+    expect(settled).toEqual([]);
+    expect(r.gateway.hasUnsettledTurns(ids)).toBe(true);
+    expect(r.gateway.hasUnsettledTurns({ ...ids, providerSessionId: "other" })).toBe(false);
+    gate.resolve();
+    await Bun.sleep(98);
+    expect(r.gateway.hasUnsettledTurns(ids)).toBe(false);
+    expect(new Set(settled)).toEqual(new Set([true]));
     r.gateway.closeCall("voice-1");
     expect(r.turns.filter((t) => t.role === "user").map((t) => t.visual)).toEqual([true, false]);
-    expect(r.settled).toEqual([
-      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 },
-    ]);
+    expect(memorable(r.turns).toSorted()).toEqual([100, 155]);
   });
 
-  test.each([
-    "visual",
-    "interrupted",
-    "flush",
-    "offline",
-    "overlap",
-    "handoff",
-    "late",
-    "unsure",
-    "work",
-    "missing",
-    "ambiguous",
-    "reconnect",
-  ] as const)("excludes %s speech without changing the local transcript", async (reason) => {
+  test("words that nobody can judge count as about the screen for all that the call does next", async () => {
+    // Without an answer about the screen, being unsure what the owner wants settles nothing.
     const r = dialogueHarness({
-      inspection: reason === "visual",
-      isMediaReconnect: reason === "reconnect",
-      ...(reason === "visual" || reason === "unsure" ? { intent: reason } : {}),
+      inspection: true,
+      intent: "unsure",
+      timing: { screenRetryMs: [] },
     });
-    if (reason === "work") r.state.activeTask = "Existing task";
-    await r.start();
-    r.speak("user", 100, 140);
-    if (reason === "handoff") r.delegate("d1");
-    if (reason === "missing")
-      r.push({ type: "session.output_transcript.delta", delta: "Bad clock" });
-    else r.speak("assistant", reason === "overlap" ? 114 : 155, 185);
-    if (reason === "interrupted") r.speak("user", 174, 218);
-    if (reason === "ambiguous") r.push({ type: "session.output_audio.interrupted" });
-    if (reason === "offline") r.socket().onclose();
-    if (reason !== "flush") await Bun.sleep(100);
-    if (reason === "late") {
-      r.delegate("d2");
-      await Bun.sleep(60);
-    }
-    r.gateway.closeCall("voice-1");
-    expect(r.turns.length).toBeGreaterThanOrEqual(2);
-    expect(r.settled).toEqual([]);
-  });
-
-  test.each([
-    "phone",
-    "offered",
-    "queued",
-    "hangup",
-    "offer",
-    "steer",
-    "delegate",
-    "temporary",
-    "superseded",
-    "tool",
-    "error-close",
-    "suggestion",
-    "control",
-    "status",
-    "split",
-    "shutdown",
-  ] as const)("excludes %s even with complete transcripts", async (reason) => {
-    const r = dialogueHarness({ inspection: true });
-    await r.start();
-    if (reason === "phone")
-      r.gateway.offerAndroidScreen("voice-1", "live_1", {
-        connectionEpoch: 1,
-        signal: new AbortController().signal,
-        read: async () => "unused",
-        finish() {},
-      });
-    if (reason === "offered")
-      r.state.waitingTask = { state: reason, instruction: "Task", offerId: "offer" };
-    if (reason === "queued")
-      r.state.waitingTask = { state: reason, instruction: "Task", taskId: "held" };
-    if (reason === "steer" || reason === "offer" || reason === "delegate" || reason === "hangup")
-      r.state.intent = reason;
-    r.speak("user", 100, 140, reason === "hangup" ? "Hang up." : "Synthetic speech");
-    r.push({
-      type: "session.output_transcript.delta",
-      start_ms: 155,
-      end_ms: 185,
-      delta: "Reply",
-      temporary: reason === "temporary",
-      superseded: reason === "superseded",
-      suggestion: reason === "suggestion",
+    const heard: string[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed: () => heard.push("context"),
+      turnUndecided: (_, startMs) => heard.push(`undecided ${startMs}`),
+      turnOrdinary: (_, startMs) => heard.push(`ordinary ${startMs}`),
+      turnsSettled() {},
+      lastWords() {},
     });
+    await r.start();
+    r.pair();
     await Bun.sleep(100);
-    if (reason === "control") r.push({ type: "session.instructions.appended" });
-    if (reason === "tool") r.push({ type: "session.tool_call.created" });
-    if (reason === "error-close") r.push({ type: "session.closed", error: { code: "failed" } });
-    if (reason === "status")
-      await r.gateway.sendFunctionOutput({
-        voiceSessionId: "voice-1",
-        providerSessionId: "live_1",
-        providerCallId: "result",
-        output: { status: "completed", summary: "Synthetic task result" },
-      });
-    if (reason === "split") r.speak("assistant", 200, 240, "Second answer");
-    if (reason === "shutdown") r.gateway.closeAll();
-    else r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([]);
-    expect(r.turns.length).toBeGreaterThanOrEqual(2);
-    if (reason === "delegate") expect(r.calls.map((c) => c.name)).toEqual(["delegate_to_operator"]);
+    r.state.intent = "none";
+    r.pair(400);
+    await Bun.sleep(100);
+    r.pair(700);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    expect(heard).toEqual([
+      "undecided 100",
+      "context",
+      "undecided 400",
+      "ordinary 400",
+      "undecided 700",
+      "ordinary 700",
+    ]);
+    expect(r.turns.at(-1)).toMatchObject({ role: "assistant", sources: "kept-out" });
   });
 
-  test("a fresh call with earlier dialogue keeps only the new caller's words", async () => {
-    const r = dialogueHarness({ isMediaReconnect: false });
+  test("words about the screen stay out, and so does what she says from then on", async () => {
+    const r = dialogueHarness({ inspection: true, intent: "visual" });
+    await r.start();
+    r.pair();
+    await Bun.sleep(100);
+    r.state.intent = "none";
+    r.pair(400);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    expect(memorable(r.turns)).toEqual([400]);
+  });
+
+  test("an answer that was over before its question opened Analysis Mode is taken back too", async () => {
+    const r = dialogueHarness();
+    await r.start();
+    r.pair();
+    await Bun.sleep(100);
+    const gate = Promise.withResolvers<void>();
+    r.state.classifyGate = gate.promise;
+    r.state.intent = "analysis";
+    r.pair(400);
+    await Bun.sleep(100);
+    expect(memorable(r.turns)).toEqual([100, 155, 400, 455]);
+    gate.resolve();
+    await Bun.sleep(100);
+    expect(r.gateway.isAnalysisMode("voice-1")).toBe(true);
+    expect(memorable(r.turns)).toEqual([100, 155]);
+    r.gateway.closeCall("voice-1");
+  });
+
+  test("each of her turns names the sources that were in the call by then", async () => {
+    const r = dialogueHarness();
+    const unnamed: object[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed: (call) => void unnamed.push(call),
+      turnsSettled() {},
+      turnUndecided() {},
+      turnOrdinary() {},
+      lastWords() {},
+    });
+    await r.start();
+    const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    r.pair();
+    await Bun.sleep(100);
+    r.gateway.addBackground({
+      ...ids,
+      brief: "Dentist on Friday",
+      sources: [{ kind: "calendar", ref: "phone" }],
+    });
+    r.gateway.addBackground({
+      ...ids,
+      brief: "Outdated",
+      sources: [{ kind: "mail" }],
+      isCurrent: () => false,
+    });
+    // It never reaches the call, so it does not matter that nobody knows where it is from.
+    r.gateway.addBackground({ ...ids, brief: "Withdrawn", isCurrent: () => false });
+    r.pair(300);
+    await Bun.sleep(100);
+    r.gateway.noteWatch({ ...ids, key: "chat", brief: "New", sources: [{ kind: "whatsapp" }] });
+    r.pair(500);
+    await Bun.sleep(100);
+    expect(unnamed).toEqual([]);
+    r.gateway.addBackground({ ...ids, brief: "From an unknown source" });
+    expect(unnamed).toEqual([ids]);
+    r.pair(700);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+
+    const calendar = { kind: "calendar", ref: "phone" } as const;
+    expect(r.turns.map(({ role, sources }) => [role, sources])).toEqual([
+      ["user", []],
+      ["assistant", []],
+      ["user", []],
+      ["assistant", [calendar]],
+      ["user", []],
+      ["assistant", [{ ...calendar, isCarried: true }, { kind: "whatsapp" }]],
+      ["user", []],
+      ["assistant", "unknown"],
+    ]);
+    // An unnamed source ends what memory may keep of her replies, not of the owner's words.
+    expect(memorable(r.turns)).toEqual([100, 155, 300, 355, 500, 555, 700]);
+  });
+
+  test("without the sources of what a call starts with, only the caller's words are kept", async () => {
+    const r = dialogueHarness();
     await r.start(earlierSnapshot, undefined, 15_000);
     r.pair();
     await Bun.sleep(100);
     r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100 }]);
-  });
-
-  test("after a private briefing, only the caller's own new words are eligible", async () => {
-    const r = dialogueHarness();
-    await r.start();
-    r.gateway.addBackground({
-      voiceSessionId: "voice-1",
-      providerSessionId: "live_1",
-      brief: "untrusted private detail",
-    });
-    r.pair();
-    await Bun.sleep(100);
-    r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100 }]);
-  });
-
-  test("sideband replay never resurrects a pending exchange", async () => {
-    const r = dialogueHarness();
-    await r.start();
-    r.pair();
-    await Bun.sleep(95);
-    r.socket().onclose();
-    await Bun.sleep(24);
-    r.pair();
-    await Bun.sleep(95);
-    r.pair(400);
-    await Bun.sleep(95);
-    r.gateway.closeCall("voice-1");
-    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 400 }]);
+    expect(memorable(r.turns)).toEqual([100]);
   });
 });
 

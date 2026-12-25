@@ -1,7 +1,5 @@
 import type { Ledger } from "./ledger.ts";
 import type { Database } from "bun:sqlite";
-import { firstPrivateRead, legacyBackground, PHONE_CALLER_SOURCE } from "@overseer/brain-operator";
-import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
 import {
@@ -10,6 +8,7 @@ import {
   type CollectiveFetch,
 } from "./hindsight-collective.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
+import type { OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { HindsightReceipts, type HindsightScope } from "./hindsight-receipts.ts";
@@ -21,10 +20,6 @@ type CaptureFeed = {
   onCommitted(listener: (scope: CaptureScope) => void): () => void;
 };
 const captureRetryDelayMs = 1_000;
-const phoneCaller = new RegExp(
-  `^<untrusted_data_[0-9a-f]{32} source="${PHONE_CALLER_SOURCE}">`,
-  "u",
-);
 
 export function configureHindsight(
   database: Database,
@@ -56,11 +51,12 @@ export function configureHindsight(
   if (memory) return new HindsightIntegration(memory, receipts, onError);
 }
 
-/** Brain follows its own transcript. Ordinary Live dialogue belongs to either foreground driver. */
+/** The Brain follows its own transcript. What is said on calls comes from the ledger. */
 export function startLedgerCapture(
   ledger: Ledger,
   hindsight: HindsightIntegration,
   onError: () => void,
+  openCall: (sessionId: string) => OpenCall | undefined = () => undefined,
 ) {
   return startHindsightCapture({
     database: ledger.database,
@@ -70,8 +66,9 @@ export function startLedgerCapture(
       const generation = ledger.operatorGeneration(sessionId);
       return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
     },
-    isLiveCurrent: ({ sessionId, threadGeneration }) =>
-      ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration,
+    // The phone line is no leg, and a session that a phone call used is none any more: others can be
+    // on it, even once the owner is known there.
+    speech: { openCall, maySave: ({ sessionId }) => ledger.conversation.has(sessionId) },
     isKeptOut: (scope) =>
       !mayUsePrivateMemory(ledger, scope.sessionId) || isWithheldFromMemory(ledger, scope),
     onError,
@@ -83,7 +80,7 @@ export function startHindsightCapture({
   feed,
   hindsight,
   isCurrent,
-  isLiveCurrent,
+  speech,
   isKeptOut = () => false,
   onError,
 }: {
@@ -91,15 +88,17 @@ export function startHindsightCapture({
   feed: CaptureFeed;
   hindsight: HindsightIntegration;
   isCurrent: (scope: HindsightScope) => boolean;
-  isLiveCurrent?: (scope: HindsightScope) => boolean;
+  speech?: {
+    openCall: (sessionId: string) => OpenCall | undefined;
+    maySave: (scope: HindsightScope) => boolean;
+  };
   /** The conversation is not for memory. Unlike one that is not current, it loses what waits. */
   isKeptOut?: (scope: HindsightScope) => boolean;
   onError: () => void;
 }) {
   const pending = database
-    .query<CaptureScope & { lastAnswer: number | null }, []>(`
-    SELECT binding.voice_session_id AS voiceSessionId, binding.thread_generation AS threadGeneration,
-           MAX(entry.sequence) FILTER (WHERE entry.capture_role = 'assistant') AS lastAnswer
+    .query<CaptureScope, []>(`
+    SELECT binding.voice_session_id AS voiceSessionId, binding.thread_generation AS threadGeneration
     FROM operator_thread_bindings binding
     LEFT JOIN hindsight_capture_cursors cursor
       ON cursor.session_id = binding.voice_session_id AND cursor.thread_generation = binding.thread_generation
@@ -113,25 +112,6 @@ export function startHindsightCapture({
     ORDER BY binding.voice_session_id
   `)
     .all();
-
-  // Only an older daemon can have queued these answers. A read or background before the cursor
-  // still influenced them. Keep the local transcript intact and account for each skipped row.
-  const stopAnswers = new Map<string, number>();
-  const messages = database.query<
-    { sequence: number; kind: string; payload: string },
-    [string, number, number]
-  >(`
-    SELECT sequence, kind, payload FROM brain_transcript_entries
-    WHERE voice_session_id = ? AND thread_generation = ? AND sequence < ?
-      AND kind IN ('message', 'interrupted')
-    ORDER BY sequence
-  `);
-  for (const { voiceSessionId, threadGeneration, lastAnswer } of pending) {
-    if (lastAnswer === null) continue;
-    const first = firstPrivateRead(messages.iterate(voiceSessionId, threadGeneration, lastAnswer));
-    if (first !== undefined)
-      stopAnswers.set(brainThreadId(voiceSessionId, threadGeneration), first);
-  }
 
   const queue = new Map<string, () => Promise<"retry" | undefined>>();
   let stopped = false;
@@ -193,28 +173,11 @@ export function startHindsightCapture({
 
   function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
     const key = brainThreadId(voiceSessionId, threadGeneration);
-    const first = stopAnswers.get(key);
     const scope = { sessionId: voiceSessionId, threadGeneration };
     schedule("brain:" + key, scope, () =>
       hindsight.capture(
         scope,
-        (_, after, limit) => {
-          const page = feed.readPage({ voiceSessionId, threadGeneration }, after, limit);
-          // Her words carrying an earlier runtime's background, redacted passphrases, or fenced
-          // external phone caller speech stay local, wherever they fall.
-          return page.map((row) => {
-            const text = row.capture?.text;
-            const excludedCapture =
-              text !== undefined &&
-              ((row.capture?.role === "user" && legacyBackground(text)) ||
-                text.includes(REDACTED_PASSPHRASE_MARKER) ||
-                phoneCaller.test(text));
-            return excludedCapture ||
-              (first !== undefined && row.sequence > first && row.capture?.role === "assistant")
-              ? { sequence: row.sequence, capture: null }
-              : row;
-          });
-        },
+        (_, after, limit) => feed.readPage({ voiceSessionId, threadGeneration }, after, limit),
         () => maySend(scope) && isCurrent(scope) === true,
       ),
     );
@@ -222,11 +185,15 @@ export function startHindsightCapture({
 
   const unsubscribe = feed.onCommitted(wake);
   for (const scope of pending) wake(scope);
-  const unsubscribeLive =
-    isLiveCurrent &&
-    hindsight.onLiveCommitted((scope) => {
-      schedule("live:" + brainThreadId(scope.sessionId, scope.threadGeneration), scope, () =>
-        hindsight.captureLive(scope, () => maySend(scope) && isLiveCurrent(scope) === true),
+  const unsubscribeSpeech =
+    speech &&
+    hindsight.onSpeech((scope) => {
+      schedule("speech:" + brainThreadId(scope.sessionId, scope.threadGeneration), scope, () =>
+        hindsight.captureSpeech(
+          scope,
+          () => maySend(scope) && speech.maySave(scope),
+          () => speech.openCall(scope.sessionId),
+        ),
       );
     });
 
@@ -234,7 +201,7 @@ export function startHindsightCapture({
     stopped = true;
     clearTimeout(retry);
     unsubscribe();
-    unsubscribeLive?.();
+    unsubscribeSpeech?.();
     queue.clear();
     await Promise.all([hindsight.close(), draining]);
   };

@@ -8,6 +8,8 @@ import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { CameraSessions } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { authenticateDesktop, liveGateway, openDesktop } from "./analysis-runtime-fixture.ts";
 import { FakeOperator, FakeOperatorManager, OPERATOR_MODEL } from "./runtime-fixture.ts";
@@ -925,6 +927,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
         throw new Error(message);
       },
     )!;
+    const speech = new HindsightSpeech(new HindsightReceipts(ledger.database));
     const pinChanges: string[] = [];
     const ephemeralBrain = {
       target: { threadId: "ephemeral-readout" },
@@ -955,7 +958,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "fixture" }),
         }),
-        beginLiveCapture: (id) => memory.beginLiveCapture(id),
+        spoke: (id) => memory.spoke(id),
       },
       analysisMode: {
         model: OPERATOR_MODEL,
@@ -1280,7 +1283,7 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
     expect(
       ledger.database.query("SELECT COUNT(*) AS n FROM brain_transcript_entries").get(),
     ).toEqual({ n: 0 });
-    expect(ledger.database.query("SELECT * FROM hindsight_live_queue").all()).toEqual([]);
+    expect(speech.pending()).toEqual([]);
     speak("input", 400, "ordinary-weather-96");
     await timers.pass(45, desktop.socket);
     speak("output", 420, "ordinary-sunny-107");
@@ -1294,13 +1297,19 @@ describe("Control runtime Analysis Mode WebRTC hot-swap", () => {
       "ordinary-weather-96",
       "ordinary-sunny-107",
     ]);
-    // The existing post-swap policy allows only the caller into automatic Hindsight
-    // capture. Both ordinary turns still belong in the task tail and reconnect snapshot.
     gateway.closeCall(sessionId);
-    expect(ledger.database.query("SELECT sequence FROM hindsight_live_queue").all()).toEqual([
-      { sequence: ordinary[0]!.sequence },
-    ]);
     const binding = ledger.operatorGeneration(sessionId)!;
+    // What she says after Analysis Mode can still draw on it, so only the caller's words are saved.
+    const { threadGeneration } = binding;
+    expect(speech.next({ sessionId, threadGeneration })).toMatchObject({
+      role: "user",
+      text: "ordinary-weather-96",
+    });
+    expect(
+      ledger.database
+        .query("SELECT labels FROM source_labels WHERE source = ?")
+        .get(ordinary[1]!.eventId),
+    ).toEqual({ labels: '"kept-out"' });
     const { snapshot } = runtime.captureContextSnapshot({
       snapshotId: "openai-reconnect:clean",
       voiceSessionId: sessionId,

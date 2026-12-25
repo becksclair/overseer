@@ -726,7 +726,12 @@ test("P13 a portable server's own claims grant nothing, and changing them revoke
   expect(await invoke(tools, "lookup", {})).toMatchObject({ kind: "denied" });
   expect(await invoke(tools, "fixture_status", { scope: "all" })).toMatchObject({ kind: "denied" });
   expect(calls).toEqual([]);
-  const allowed = { kind: "untrusted", source: "portable-mcp", data: { status: MARKER } };
+  const allowed = {
+    kind: "untrusted",
+    source: "portable-mcp",
+    sourceLabels: [{ kind: "connector", ref: "fixture" }],
+    data: { status: MARKER },
+  };
   expect(await invoke(tools, "fixture_status", {})).toEqual(allowed);
   expect(calls).toHaveLength(1);
 

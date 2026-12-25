@@ -1,3 +1,4 @@
+import { joinSources, type SourceLabel } from "@overseer/protocol";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
@@ -13,6 +14,8 @@ type Claim = {
   sourceAuthor?: string;
   eventTime?: string;
   timeKind?: string;
+  /** What it drew on outside. What it says of them is their claim. */
+  sources?: readonly SourceLabel[];
 };
 type Snapshot = {
   results: Claim[];
@@ -40,6 +43,10 @@ export type RecallPage = {
     omitted: number;
   };
 };
+
+/** What an answer that uses these memories draws on. */
+export const recalledSources = (results: readonly Pick<Claim, "sources">[]) =>
+  joinSources([[{ kind: "memory" }], ...results.map(({ sources }) => sources ?? [])]);
 
 // The binding has no model token allowance. Bound each serialized page, including
 // Brain's fence and escaping, and keep the remainder in this dispatch only.

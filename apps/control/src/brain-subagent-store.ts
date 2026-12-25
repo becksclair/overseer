@@ -1,11 +1,17 @@
 import type { Database } from "bun:sqlite";
-import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+import {
+  helperSources,
+  type BrainTranscriptRecord,
+  type BrainTranscripts,
+} from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
+import type { Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
+import { helperSource, recordSources } from "./source-labels.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
 export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
@@ -290,18 +296,10 @@ export class BrainSubagentStore {
     load: (threadId) => {
       const agentId = parseSubagentThreadId(threadId);
       return this.#ready()
-        .query<EntryRow, [string]>(
-          `SELECT sequence, kind, payload, capture_role, capture_text, committed_at
-           FROM brain_subagent_entries WHERE agent_id = ? ORDER BY sequence`,
+        .query<BrainTranscriptRecord, [string]>(
+          "SELECT kind, payload FROM brain_subagent_entries WHERE agent_id = ? ORDER BY sequence",
         )
-        .all(agentId)
-        .map((row) => {
-          const record: BrainTranscriptRecord = { kind: row.kind, payload: row.payload };
-          if (row.capture_role !== null && row.capture_text !== null) {
-            record.capture = { role: row.capture_role, text: row.capture_text };
-          }
-          return record;
-        });
+        .all(agentId);
     },
     commit: (threadId, record) => {
       const agentId = parseSubagentThreadId(threadId);
@@ -413,6 +411,15 @@ export class BrainSubagentStore {
     lendLegReads(this.#ready(), { sessionId, threadId }, work);
   }
 
+  /** The outside sources this subagent has read until now, by its own records. */
+  sourcesOf(agentId: string): Sources {
+    try {
+      return helperSources(this.transcripts.load(`subagent:${agentId}`));
+    } catch {
+      return "kept-out";
+    }
+  }
+
   get(agentId: string): BrainSubagentRecord | undefined {
     const row = this.#ready()
       .query<SubagentRow, [string]>(`SELECT * FROM brain_subagents WHERE agent_id = ?`)
@@ -451,26 +458,36 @@ export class BrainSubagentStore {
   ): BrainSubagentRecord | undefined {
     const now = details.now ?? new Date().toISOString();
     const closedAt = status === "closed" ? now : null;
-    this.#ready().run(
-      `UPDATE brain_subagents
-       SET status = ?,
-           summary = CASE WHEN ? THEN ? ELSE summary END,
-           last_error = CASE WHEN ? THEN ? ELSE last_error END,
-           updated_at = ?,
-           closed_at = COALESCE(?, closed_at)
-       WHERE agent_id = ?`,
-      [
-        status,
-        details.summary !== undefined ? 1 : 0,
-        details.summary ?? null,
-        details.lastError !== undefined ? 1 : 0,
-        details.lastError ?? null,
-        now,
-        closedAt,
-        agentId,
-      ],
-    );
-    return this.get(agentId);
+    return inOneTransaction(this.#ready(), () => {
+      this.#ready().run(
+        `UPDATE brain_subagents
+         SET status = ?,
+             summary = CASE WHEN ? THEN ? ELSE summary END,
+             last_error = CASE WHEN ? THEN ? ELSE last_error END,
+             updated_at = ?,
+             closed_at = COALESCE(?, closed_at)
+         WHERE agent_id = ?`,
+        [
+          status,
+          details.summary !== undefined ? 1 : 0,
+          details.summary ?? null,
+          details.lastError !== undefined ? 1 : 0,
+          details.lastError ?? null,
+          now,
+          closedAt,
+          agentId,
+        ],
+      );
+      const record = this.get(agentId);
+      if (record) this.#recordSources(agentId, record.voiceSessionId);
+      return record;
+    });
+  }
+
+  /** What the subagent says of its work and what it has read for it change together. */
+  #recordSources(agentId: string, voiceSessionId: string): void {
+    const source = helperSource(agentId);
+    recordSources(this.#ready(), voiceSessionId, source, this.sourcesOf(agentId));
   }
 
   /**
@@ -496,6 +513,7 @@ export class BrainSubagentStore {
         [now],
       );
       for (const row of swept) {
+        this.#recordSources(row.agent_id, row.voice_session_id);
         this.appendEvent(
           row.agent_id,
           row.voice_session_id,

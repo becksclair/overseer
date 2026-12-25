@@ -1,9 +1,9 @@
 /** A daemon that stops after any single commit of a run with two additions and a withdrawal. */
-import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { areNamed } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
-import { connect, daemonParts, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { captured, connect, daemonParts, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import {
   ADDITION,
@@ -14,69 +14,20 @@ import {
   runningTask,
   SESSION,
   states,
+  SURPRISE,
   taskIdOf,
 } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
 import { reset as resetSource } from "./main-conversation-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import { recordedSources } from "./source-labels.ts";
+import { everyCommit } from "./test-support.ts";
 
 const { additionUnconfirmed, firstPartWithdrawn } = controlPrompts("en");
 const SECOND = "And feed the cat";
 const NEXT = "What is the capital of Peru";
 
 useBrainDaemon();
-
-/** Copies the database after everything that is committed to it, until `stop`. */
-function everyCommit(database: Database) {
-  const copies: Uint8Array[] = [];
-  const { query, prepare, run, transaction } = database;
-  const total = prepare.call(database, "SELECT total_changes() AS n");
-  const { get } = total;
-  const changes = () => (get.call(total) as { n: number }).n;
-  let seen = changes();
-  let isLooking = true;
-  const look = () => {
-    if (!isLooking || database.inTransaction) return;
-    const now = changes();
-    if (now !== seen) copies.push(database.serialize());
-    seen = now;
-  };
-  // Bun binds these methods to each object, so each object is what has to be watched.
-  const watched = new WeakSet<object>();
-  const watch = <T extends object>(target: T, names: readonly string[]): T => {
-    if (watched.has(target)) return target;
-    watched.add(target);
-    for (const name of names) {
-      const method = Reflect.get(target, name) as (...args: unknown[]) => unknown;
-      Reflect.set(target, name, (...args: unknown[]) => {
-        const result = method.apply(target, args);
-        look();
-        return result;
-      });
-    }
-    return target;
-  };
-  const STATEMENT = ["run", "get", "all", "values"];
-  Object.assign(database, {
-    query: (sql: string) => watch(query.call(database, sql), STATEMENT),
-    prepare: (sql: string) => watch(prepare.call(database, sql), STATEMENT),
-    transaction(work: () => unknown) {
-      const inside = transaction.call(database, work);
-      const outside = (...args: []) => {
-        const result = inside(...args);
-        look();
-        return result;
-      };
-      return Object.assign(outside, watch({ immediate: inside.immediate }, ["immediate"]));
-    },
-    run(...args: Parameters<typeof run>) {
-      const result = run.apply(database, args);
-      look();
-      return result;
-    },
-  });
-  return { copies, stop: () => (isLooking = false) };
-}
 
 const count = (text: string, part: string) => text.split(part).length - 1;
 
@@ -85,7 +36,7 @@ const count = (text: string, part: string) => text.split(part).length - 1;
  * what another stop during the recovery would have left, if `isAgain` asks for that.
  */
 async function restart(copy: Uint8Array, isAgain: boolean): Promise<Uint8Array[]> {
-  const { directory, openLedger, start } = await daemonParts();
+  const { directory, fixture, openLedger, start } = await daemonParts();
   const path = join(directory, "copy.sqlite");
   await Bun.write(path, copy);
   const ledger = openLedger("brain", path);
@@ -103,7 +54,10 @@ async function restart(copy: Uint8Array, isAgain: boolean): Promise<Uint8Array[]
       type: "TaskCompleted",
       payload: { summary: `Echo: ${NEXT}` },
     });
-    if (open) check(ledger);
+    if (open) {
+      check(ledger);
+      checkSources(ledger, fixture.requests);
+    }
     return commits?.copies ?? [];
   } finally {
     owner.close();
@@ -176,6 +130,42 @@ function check(ledger: Ledger) {
     else expect(count(text, reply)).toBe(1);
 }
 
+/** What the task read keeps its label, and is in the context in full for as long as the task goes on. */
+function checkSources(
+  ledger: Ledger,
+  requests: readonly { lastUserText?: string; toolOutputs: readonly string[] }[],
+) {
+  const [ended] = endings(ledger);
+  const replies = ledger
+    .replay(SESSION, 0)
+    .events.filter(({ taskId, type }) => taskId === ended!.taskId && type === "AssistantTurnFinal");
+  const records = JSON.stringify(ledger.brainTranscripts.transcripts.load(`${SESSION}/1`));
+  // The label also outlives the text that was withdrawn. A notice of the daemon's own adds none.
+  if (replies.length) {
+    const sources = recordedSources(ledger.database, SESSION, ended!.taskId!);
+    expect(areNamed(sources) ? sources.map(({ kind }) => kind) : sources).toEqual(
+      records.includes("calendar") ? ["calendar", "session"] : [],
+    );
+  }
+  const by = (speaker: string) =>
+    captured(ledger, SESSION).flatMap(({ role, text }) => (role === speaker ? [text] : []));
+  const [kept, said] = [by("assistant"), by("user")];
+  for (const texts of [kept, said]) expect(new Set(texts).size).toBe(texts.length);
+  // Memory has everything the owner said that the Brain took up, and nothing that the daemon wrote.
+  const admitted = [FIRST, ADDITION, SECOND, NEXT].filter((text) => records.includes(text));
+  expect(admitted).toEqual(expect.arrayContaining(said));
+  if (!ledger.taskCancelRequested(SESSION, taskIdOf(ledger)))
+    expect(said.toSorted()).toEqual(admitted.toSorted());
+
+  if (!records.includes(SURPRISE)) return;
+  for (const { lastUserText, toolOutputs } of requests) {
+    if (toolOutputs.length === 0) continue;
+    const isNext = lastUserText === NEXT;
+    expect(toolOutputs.some((output) => output.includes(SURPRISE))).toBe(!isNext);
+    expect(toolOutputs.some((output) => output.includes('"ptr_tool_'))).toBe(isNext);
+  }
+}
+
 test.each([
   ["nothing more", false],
   ["a Cancel", true],
@@ -184,10 +174,12 @@ test.each([
   async (_name, cancels) => {
     const sending = Promise.withResolvers<void>();
     const held = Promise.withResolvers<void>();
+    const continued: (string | undefined)[] = [];
     let commits: ReturnType<typeof everyCommit>;
     const running = await runningTask({
       beforeFirst: (ledger) => (commits = everyCommit(ledger.database)),
-      async sendAddition(text) {
+      async sendAddition(text, context) {
+        continued.push(context?.continues);
         if (text !== SECOND) return;
         sending.resolve();
         await held.promise;
@@ -210,6 +202,11 @@ test.each([
     fixture.resume();
     await until(() => endings(ledger).length === 1 && !ledger.operatorSettling());
     commits!.stop();
+    // Each addition goes on with the first request, so what that one read is still there.
+    const [first] = ledger.database
+      .query<{ command_id: string }, []>("SELECT command_id FROM task_dispatches")
+      .all();
+    expect(continued).toEqual([first!.command_id, first!.command_id]);
     await running.close();
     const later = await restartAll(commits!.copies, true);
     await restartAll(later, false);

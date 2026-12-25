@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { skipSpeech } from "./hindsight-live.ts";
 import { hindsightDocumentId } from "./hindsight-memory.ts";
 
 export type HindsightScope = { sessionId: string; threadGeneration: number };
@@ -104,6 +105,7 @@ export class HindsightReceipts {
     this.database
       .transaction(() => {
         if (this.captureDestination() === destination) return;
+        if (destination !== null) skipSpeech(this.database);
         if (destination !== null)
           this.database.exec(`
           INSERT INTO hindsight_capture_cursors (session_id, thread_generation, sequence)
@@ -135,7 +137,7 @@ export class HindsightReceipts {
     );
   }
 
-  /** Passes everything stored so far without sending it. */
+  /** Passes everything stored so far without sending it. What was said since a Reset stays. */
   skipCapture({ sessionId, threadGeneration }: HindsightScope) {
     this.database
       .query(`
@@ -147,6 +149,13 @@ export class HindsightReceipts {
         SET sequence = MAX(sequence, excluded.sequence)
     `)
       .run(sessionId, threadGeneration);
+    const isActive = this.database
+      .query(`
+        SELECT 1 FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'
+      `)
+      .get(sessionId, threadGeneration);
+    if (isActive) skipSpeech(this.database, sessionId);
   }
 
   captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {

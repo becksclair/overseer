@@ -279,6 +279,7 @@ describe("adaptive quietPrep selection", () => {
     expect(await prep.run()).toEqual({
       completed: true,
       brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+      sources: [],
     });
     expect(prep.owners).toEqual([{ voiceSessionId: "shared", logicalCallId: "a" }]);
     expect(prep.picks).toHaveLength(1);

@@ -194,9 +194,11 @@ import {
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
+import { limitCallsAtReset } from "./call-limits.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
+import { createSourceLabels, eventSources } from "./source-labels.ts";
 
 export { SCHEMA_VERSION };
 
@@ -1289,11 +1291,8 @@ export class Ledger {
         migrateBrainEvidence(this.database);
         this.database.exec("PRAGMA user_version = 55");
       });
-    if (version < 56)
-      this.transaction(() => {
-        migrateHindsightLive(this.database);
-        this.database.exec("PRAGMA user_version = 56");
-      });
+    // Version 56 queued spoken turns. Since version 83 a position in the ledger replaces that.
+    if (version < 56) this.database.exec("PRAGMA user_version = 56");
     if (version < 57)
       this.transaction(() => {
         migrateCameraSettings(this.database);
@@ -1500,6 +1499,16 @@ export class Ledger {
       });
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
+    if (version < 82)
+      this.transaction(() => {
+        createSourceLabels(this.database);
+        this.database.exec("PRAGMA user_version = 82");
+      });
+    if (version < 83)
+      this.transaction(() => {
+        migrateHindsightLive(this.database);
+        this.database.exec("PRAGMA user_version = 83");
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -4140,6 +4149,7 @@ export class Ledger {
         this.session(command.sessionId).last_event_sequence,
         now,
       );
+      limitCallsAtReset(this.database, command.sessionId);
       const outcome: CommandOutcome = {
         status: "succeeded",
         eventRefs: [],
@@ -7647,6 +7657,7 @@ export class Ledger {
       }
     }
     const items = newestFirst.toReversed();
+    const sources = eventSources(this.database, sessionId, candidates.slice(0, items.length));
     return taskSteerTranscriptTailSchema.parse({
       schemaVersion: 1,
       tag: "task_steer_transcript_tail",
@@ -7654,6 +7665,7 @@ export class Ledger {
       possiblyStale: true,
       ingestionPolicy: "exclude",
       order: "chronological",
+      ...(sources && { sources }),
       items,
       metrics: {
         maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,

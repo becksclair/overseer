@@ -346,6 +346,7 @@ describe("the opt-in quietPrep child", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         brief: 'From the conversation: "Inma\'s birthday is on Saturday the 29th." (conversation)',
+        sources: [],
         isCurrent: expect.any(Function),
       });
       const [request] = call.fixture.requests;

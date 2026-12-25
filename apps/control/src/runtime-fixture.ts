@@ -22,6 +22,7 @@ import {
   type ContextSnapshot,
   type OpenAiSpeechEagerness,
   type OperatorModelChoice,
+  type Sources,
   type VoiceLocale,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -80,7 +81,7 @@ export class FakeOperator implements OperatorContract {
     const late = context?.background?.();
     this.actions.push(
       late && action.kind === "prompt"
-        ? { ...action, background: [action.background, late].filter(Boolean).join("\n\n") }
+        ? { ...action, background: [action.background, late.text].filter(Boolean).join("\n\n") }
         : action,
     );
     return { kind: "accepted", commandId: action.commandId };
@@ -435,6 +436,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    startup?: { sources: Sources };
   }> = [];
   readonly outputs: Array<{
     voiceSessionId: string;
@@ -443,6 +445,7 @@ export class FakeOpenAiRealtime {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    sources?: Sources;
   }> = [];
   connected = true;
   closed = false;
@@ -521,6 +524,7 @@ export class FakeOpenAiRealtime {
     voiceSessionId: string;
     providerSessionId: string;
     brief: string;
+    sources?: Sources;
     isCurrent?: () => boolean;
   }> = [];
 

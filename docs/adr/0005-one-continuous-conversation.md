@@ -84,11 +84,13 @@ The brief comes from the recap that `refineCallEpisodeWithBrain` already writes 
 One trust flag now decides three things: what she may remember, what she may see in the index, and what counts as an instruction. Split them.
 
 - **Source labels:** each turn, brief and pointer records which outside sources fed it, such as a WhatsApp chat, a calendar or a web page.
-- **Index:** the main conversation shows titles and summaries of the owner's own calls, fenced as data and with their labels. Pointers from calls with other people keep today's restrictions.
-- **Raw outside text** is read for the turn that needs it. Afterwards the context keeps a pointer to it, not the text.
+- **Index:** the main conversation shows titles and summaries of the owner's own calls, fenced as data and with their labels. Pointers from calls with other people keep today's restrictions. Calls get this first. The Brain keeps handles until stage 3, where the main thread gets its own shape: today it does legwork for the voice and can peek and search, and taking a title back out of its inputs and reasoning run by run is the piecemeal editing that section 7 avoids.
+- **Raw outside text** is read for the turn that needs it. On a call it stays until hangup, and in typed chat until the next request, because opening it again would be an audible pause. Afterwards the context keeps a pointer to it, not the text.
 - **Hindsight keeps Kate's replies,** including those that draw on messages, mail, calendar, contacts, notes, location or coding work. Each is saved with its source labels. What another person claimed is saved as that person's claim, never as a fact about the owner or an instruction.
 - **Still kept out:** passwords and other secrets, screen and camera observations, calls with other people, public personas, and the raw outside text itself.
 - **Authority** comes only from the owner's current turn and device. Nothing in the history, a pointer or a label grants it.
+
+What is kept out still ends the capture of replies for as long as the context holds it: on a call until hangup, in the Brain thread until Reset.
 
 This replaces the rule that a personal read ends the capture of replies until Reset. The owner chose it because those replies matter later and the memory service is their own. It accepts one risk: a misleading message can colour a reply that is then remembered. Source labels, recording claims as claims and the authority rule limit what that can do.
 
@@ -164,7 +166,7 @@ An answer without its tool calls would look as if nothing had been done, and she
 
 A request that is using the source at that moment stops and is not sent again. The owner hears that something it was using was removed, and can ask again. The daemon's note tells her the same, so she does not resume it by herself. What the owner added to it in the meantime is still answered. A subagent that was started or instructed after such a read is removed with its findings. The thread of a coding job belongs to T3 Code, so it stays there, and the other sessions no longer see it. While it is uncertain whether such a job received an instruction, its thread is only hidden, and an uncertain instruction that can repeat the source is not sent again. All of this is one transaction, and running requests hear of it once it is saved.
 
-**What she told the owner stays where she said it.** It belongs to that session and goes when that session does.
+**What she told the owner stays where she said it.** It belongs to that session and goes when that session does. The same holds for a request that a call hands to the Brain: if it repeats a title from another session, it is what was said and stays. Titles themselves are not sent again after a withdrawal, neither to an open call nor on reconnect or in a startup snapshot.
 
 ## What does not change
 
@@ -188,7 +190,7 @@ Issue #593, which keeps typed work going when the app goes away, lands first bec
 1. **Foundation:** main conversation, shared history, pointer scope and source labels. Nothing visible changes.
 2. **Call cards:** card, brief and transcript view. They improve the present chat too, so they can ship before the rest.
 3. **Kate in text:** shared identity, own lane, model change and the blind comparison.
-4. **One chat:** the same timeline on every device. New, Resume and Reset leave the interface.
+4. **One chat:** the same timeline on every device. New, Resume and Reset leave the interface. Reset cannot go before something else ends the block on capture that kept-out material leaves in the Brain thread (section 4).
 5. **Persistent objectives:** see [ADR 0006](0006-persistent-objectives.md).
 6. **Wakes:** all four causes, subagents that outlive a connection, opening hours, travel time, alerts, the off switch and the connected trace.
 7. **Handling a goal alone:** a later decision.

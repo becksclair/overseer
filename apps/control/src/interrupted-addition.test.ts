@@ -4,7 +4,9 @@ import { describe, expect, test } from "bun:test";
 import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { task } from "./brain-driver-fixture.ts";
+import { developmentCollective, task } from "./brain-driver-fixture.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import {
   ADDITION,
   cancel,
@@ -17,10 +19,12 @@ import {
   taskIdOf,
 } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { reset as resetSource } from "./main-conversation-fixture.ts";
+import { excludeTask, reset as resetSource } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { recordedSources } from "./source-labels.ts";
+import { everyCommit } from "./test-support.ts";
 
 const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
 const SECOND = "And feed the cat";
@@ -350,8 +354,19 @@ test.each([false, true])(
   "a restart just before the end keeps every reply (a second addition was on its way: %p)",
   async (isMore) => {
     const sending = gate();
+    const bank = developmentCollective();
+    const errors: unknown[] = [];
+    const openMemory = ({ database }: Ledger) =>
+      configureHindsight(
+        database,
+        bank.environment,
+        (error) => void errors.push(error),
+        "development",
+        bank.transport.bind(bank),
+      )!;
     const running = await runningTask({
       sendAddition: (text) => (text === SECOND ? sending.wait() : undefined),
+      beforeFirst: (ledger) => openMemory(ledger).close(),
     });
     await running.add();
     const more = isMore ? running.add(SECOND) : undefined;
@@ -364,16 +379,144 @@ test.each([false, true])(
     await more;
     await running.close();
 
-    const next = await restarted(running, path);
+    // Memory runs in both daemons that follow, and the second one starts like the first.
+    const copies = [path, `${running.directory}/second.sqlite`];
+    for (const [index, copy] of copies.entries()) {
+      const next = await restarted(running, copy);
+      const { ledger } = next;
+      const memory = openMemory(ledger);
+      const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+      try {
+        const { text } = await next.ending();
+        expect(text).toBe(
+          ["Looked at it.", `Echo: ${ADDITION}`, ...(isMore ? [additionUnconfirmed] : [])].join(
+            "\n\n",
+          ),
+        );
+        // The replies come back with what they drew on, and the daemon's own notice has no label.
+        const sources = recordedSources(ledger.database, SESSION, taskIdOf(ledger));
+        expect(sources).toMatchObject([{ kind: "calendar" }, { kind: "session" }]);
+
+        const last = ledger.brainTranscripts.transcripts.load(`${SESSION}/1`).length;
+        const receipts = new HindsightReceipts(ledger.database);
+        const cursor = () => receipts.cursor({ sessionId: SESSION, threadGeneration: 1 });
+        await until(() => cursor() >= last || errors.length > 0);
+        expect(errors).toEqual([]);
+        const saved = bank.records
+          .map((record) => record.text)
+          .filter((content) => content.startsWith("OVERSEER SOURCES"));
+        expect(saved.map((content) => content.split("\n").slice(1).join("\n"))).toEqual([
+          "Looked at it.",
+          `Echo: ${ADDITION}`,
+        ]);
+        for (const content of saved) expect(content).toContain('{"kind":"calendar"}');
+      } finally {
+        await stop();
+        await memory.close();
+        if (index === 0) ledger.database.run("VACUUM INTO ?", [copies[1]!]);
+        await next.close();
+      }
+    }
+  },
+);
+
+test.each(["in time", "too late for its run"])(
+  "what a task has read is on record once it uses a tool, also for an addition (%s)",
+  async (arrival) => {
+    const sending = gate();
+    // Nothing is said about what was read, so only the tool can tell.
+    const running = await runningTask({ says: "", sendAddition: () => sending.wait() });
+    const { fixture, ledger, owner } = running;
+    /** What the newest task has on record after its next tool. The answer to that waits. */
+    const onRecord = async (send: () => unknown) => {
+      const { length } = fixture.requests;
+      fixture.pause({ after: 1 });
+      await send();
+      await fixture.paused();
+      expect(fixture.requests).toHaveLength(length + 2);
+      const newest = ledger.database
+        .query<{ task_id: string }, []>(
+          "SELECT task_id FROM task_dispatches ORDER BY rowid DESC LIMIT 1",
+        )
+        .get()!;
+      return recordedSources(ledger.database, SESSION, newest.task_id);
+    };
+    const read = [{ kind: "calendar" }, { kind: "session" }];
+    const isRunOver = () =>
+      ledger.brainTranscripts.transcripts
+        .load(`${SESSION}/1`)
+        .some(({ payload }) => payload.includes('"kind":"failed"'));
     try {
-      const { text } = await next.ending();
-      expect(text).toBe(
-        ["Looked at it.", `Echo: ${ADDITION}`, ...(isMore ? [additionUnconfirmed] : [])].join(
-          "\n\n",
-        ),
-      );
+      for (const text of [ADDITION, NEXT]) fixture.callToolFor(text, "list_watch_rules");
+      const added = running.add();
+      const add = async () => {
+        sending.open();
+        await added;
+      };
+      await sending.reached;
+      if (arrival === "in time") await add();
+      fixture.resume();
+      if (arrival !== "in time") await until(isRunOver);
+      expect(await onRecord(add)).toMatchObject(read);
+
+      fixture.answerTools("Done.");
+      fixture.resume();
+      await until(() => endings(ledger).length === 1);
+      // A new request can pass on what an earlier one read.
+      const next = () => owner.send(task(SESSION, owner.epoch, "next", NEXT));
+      expect(await onRecord(next)).toMatchObject(read);
     } finally {
-      await next.close();
+      await running.close();
+    }
+  },
+);
+
+test.each([false, true])(
+  "a restart in the middle of an answer keeps what the owner said, once (excluded: %p)",
+  async (isExcluded) => {
+    const bank = developmentCollective();
+    const errors: unknown[] = [];
+    const openMemory = ({ database }: Ledger) =>
+      configureHindsight(
+        database,
+        bank.environment,
+        (error) => void errors.push(error),
+        "development",
+        bank.transport.bind(bank),
+      )!;
+    const running = await runningTask({ beforeFirst: (ledger) => openMemory(ledger).close() });
+    // The Brain has taken the addition, and the run ends before it reaches the model.
+    await running.add();
+    const path = running.crash();
+    await running.close();
+
+    for (const [index, copy] of [path, `${running.directory}/second.sqlite`].entries()) {
+      const next = await restarted(running, copy);
+      const { ledger } = next;
+      try {
+        expect((await next.ending()).type).toBe("TaskCompleted");
+        if (isExcluded && index === 0) excludeTask(ledger, SESSION, taskIdOf(ledger));
+        const memory = openMemory(ledger);
+        const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+        const last = ledger.brainTranscripts.transcripts.load(`${SESSION}/1`).length;
+        const receipts = new HindsightReceipts(ledger.database);
+        const cursor = () => receipts.cursor({ sessionId: SESSION, threadGeneration: 1 });
+        await until(() => cursor() >= last || errors.length > 0);
+        await stop();
+        expect(errors).toEqual([]);
+
+        const by = (role: string) =>
+          bank.records.flatMap(({ author, text }) => (author === role ? [text] : []));
+        expect(by("bex")).toEqual(isExcluded ? [] : [FIRST, ADDITION]);
+        // The daemon asked for this answer. It is still hers, with what it drew on.
+        const answers = by("kate-dev");
+        expect(answers).toHaveLength(isExcluded ? 0 : 1);
+        for (const answer of answers) expect(answer).toContain('{"kind":"calendar"}');
+      } finally {
+        if (index === 0)
+          ledger.database.run("VACUUM INTO ?", [`${running.directory}/second.sqlite`]);
+        await next.close();
+      }
     }
   },
 );
@@ -673,6 +816,83 @@ test("a task does not get the replies of an earlier one that had the same ID", a
       type: "TaskCompleted",
       payload: { summary: "Echo: A later question" },
     });
+  } finally {
+    await next.close();
+  }
+});
+
+test("she hears once of a refused addition, wherever the daemon stops", async () => {
+  let commits: ReturnType<typeof everyCommit>;
+  const running = await runningTask({
+    refuses: () => true,
+    beforeFirst: (ledger) => (commits = everyCommit(ledger.database)),
+  });
+  const { ledger, fixture, realtime } = running;
+  /** How many copies were made before the call heard of the refusal. */
+  let unheard = Number.POSITIVE_INFINITY;
+  const send = realtime.sendFunctionOutput.bind(realtime);
+  realtime.sendFunctionOutput = async (input) => {
+    await send(input);
+    if ((input.output as { status?: string }).status === "steer_refused")
+      unheard = commits.copies.length;
+  };
+  await running.add();
+  fixture.resume();
+  await until(() => endings(ledger).length === 1);
+  commits!.stop();
+  expect(unheard).toBeLessThan(commits!.copies.length);
+  expect(JSON.stringify(endings(ledger))).not.toContain(additionUnconfirmed);
+  await running.close();
+
+  let stopped = 0;
+  for (const [index, copy] of commits!.copies.entries()) {
+    const path = `${running.directory}/copy-${index}.sqlite`;
+    await Bun.write(path, copy);
+    const next = await restarted(running, path);
+    try {
+      // Nothing was added yet.
+      if (next.additions().length === 0) continue;
+      const { text } = await next.ending();
+      const heard = Number(index >= unheard);
+      const isTaken = next.asked().includes(ADDITION);
+      const told = heard + (text!.split(additionUnconfirmed).length - 1);
+      expect({ index, times: told + Number(isTaken) }).toEqual({ index, times: 1 });
+      stopped += Number(!heard && !isTaken);
+    } finally {
+      await next.close();
+    }
+  }
+  expect(stopped).toBeGreaterThan(0);
+});
+
+test("the Brain's answer to a prompt changes nothing once the daemon has closed", async () => {
+  const answer = gate();
+  const parts = await daemonParts();
+  const ledger = parts.openLedger("brain");
+  const { runtime } = await parts.start(ledger, undefined, true, undefined, (manager) => {
+    const create = manager.create.bind(manager);
+    manager.create = async (...args) => {
+      const operator = await create(...args);
+      operator.dispatch = async ({ commandId }) => {
+        await answer.wait();
+        return { kind: "rejected", commandId, reason: "not now" };
+      };
+      return operator;
+    };
+  });
+  const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
+  owner.send(task(SESSION, owner.epoch, "unanswered", FIRST));
+  await answer.reached;
+  owner.close();
+  await runtime.close();
+  answer.open();
+  await Bun.sleep(0);
+  expect(states(ledger)).toEqual(["dispatching"]);
+  ledger.close();
+
+  const next = await restarted(parts, `${parts.directory}/ledger.sqlite`);
+  try {
+    await next.goesOn();
   } finally {
     await next.close();
   }

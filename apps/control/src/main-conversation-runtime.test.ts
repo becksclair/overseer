@@ -5,6 +5,9 @@ import type {
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
+import type { Sources } from "@overseer/protocol";
+import type { LiveCallStart } from "@overseer/provider-openai";
+import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { Ledger } from "./ledger.ts";
 import {
   append,
@@ -25,6 +28,7 @@ import {
   openAiCall,
   taskCommand,
 } from "./runtime-fixture.ts";
+import { recordedSources } from "./source-labels.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 const BEES = "They agreed to order the beekeeping suit.";
@@ -42,19 +46,20 @@ const secrets = {
 let ledger: Ledger;
 let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
 let realtime: FakeOpenAiRealtime;
+let operator: FakeOperator;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
-let captured: (readonly string[])[];
+let memories: HindsightBackgroundItem[];
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
   ledger = new Ledger(":memory:");
   ledger.operatorDriver = "brain";
-  realtime = new FakeOpenAiRealtime();
+  realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
-  captured = [];
+  memories = [];
   const excluded = new Set<string>();
-  const operator = new (class extends FakeOperator {
+  operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
       tools ??= context?.tools;
       return super.dispatch(action);
@@ -65,11 +70,13 @@ beforeEach(async () => {
     ledger,
     operators: managerFor(operator),
     openAiRealtime: realtime,
-    authenticate: () => ({ kind: "admin" }),
+    liveForksEnabled: true,
+    authenticate: () => ({ kind: "admin", ownedDesktop: true }),
     onePassword: secrets,
     hindsight: {
       bind: () => undefined,
-      beginLiveCapture: () => (ids: readonly string[]) => void captured.push(ids),
+      spoke() {},
+      recallBackground: async () => memories,
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
     isSessionExcludedFromHindsight: (id, generation) => excluded.has(`${id}/${generation}`),
@@ -137,25 +144,27 @@ test("opening a secret takes the session out of the others' sight", async () => 
   ).toEqual({ withheld: 1 });
 });
 
+/** The recap of a call that another session had a minute ago. */
+const recap = (sessionId: string, summary: string) => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  runtime.callEpisodes.save({
+    episodeId: `episode-${sessionId}`,
+    voiceSessionId: sessionId,
+    providerSessionId: `leg-${sessionId}`,
+    startedAt: at,
+    endedAt: at,
+    registerArc: "friendly",
+    summary,
+    openLoops: [],
+    topics: [],
+    turnCount: 2,
+    source: "synthesized",
+  });
+};
+
 test("a new call hears about earlier ones, except what was cleared, left memory or is no leg", async () => {
   for (const id of ["monday", "tuesday", "wednesday", "thursday"]) startSession(ledger, id);
   startSession(ledger, "public", { persona: "kate-public" });
-  const recap = (sessionId: string, summary: string) => {
-    const at = new Date(Date.now() - 60_000).toISOString();
-    runtime.callEpisodes.save({
-      episodeId: `episode-${sessionId}`,
-      voiceSessionId: sessionId,
-      providerSessionId: `leg-${sessionId}`,
-      startedAt: at,
-      endedAt: at,
-      registerArc: "friendly",
-      summary,
-      openLoops: [],
-      topics: [],
-      turnCount: 2,
-      source: "synthesized",
-    });
-  };
   recap("monday", BEES);
   recap("tuesday", "The surprise is a marzipan submarine.");
   recap("wednesday", "The safe code was read aloud.");
@@ -176,23 +185,7 @@ test("a new call hears about earlier ones, except what was cleared, left memory 
 });
 
 test("a recap that is hidden before or during a call takes no other one along", async () => {
-  const recap = (sessionId: string, summary: string) => {
-    startSession(ledger, sessionId);
-    const at = new Date(Date.now() - 60_000).toISOString();
-    runtime.callEpisodes.save({
-      episodeId: `episode-${sessionId}`,
-      voiceSessionId: sessionId,
-      providerSessionId: `leg-${sessionId}`,
-      startedAt: at,
-      endedAt: at,
-      registerArc: "friendly",
-      summary,
-      openLoops: [],
-      topics: [],
-      turnCount: 2,
-      source: "synthesized",
-    });
-  };
+  for (const id of ["monday", "tuesday"]) startSession(ledger, id);
   recap("monday", BEES);
   recap("tuesday", "The surprise is a marzipan submarine.");
   const connectionEpoch = await connect("voice-1");
@@ -302,6 +295,57 @@ test("what was found for a call goes on without the part that is hidden while it
   expect(rest.isCurrent!()).toBe(true);
 });
 
+test("the title of another call is never told again once that session takes it back", async () => {
+  startSession(ledger, "monday");
+  const club = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" } as const;
+  const old = saveCall(ledger, "monday", "beekeeping", { trusted: false, sources: [club] });
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const { backgrounds } = realtime;
+  const told = backgrounds.findLast(({ brief }) => brief.includes(old.pointerId))!;
+  expect(told).toMatchObject({
+    brief: expect.stringContaining("They talked about the beekeeping."),
+    trust: "untrusted",
+    // Of what kind it was, but not whose chat. Nobody read it in this call.
+    sources: [{ kind: "whatsapp", isCarried: true }],
+  });
+  expect(told.isCurrent!()).toBe(true);
+
+  const before = backgrounds.length;
+  const created = realtime.created.length;
+  await Bun.sleep(2);
+  reset(ledger, "monday");
+  // It waited on the open call, whose index then starts anew, also after a compaction.
+  expect(told.isCurrent!()).toBe(false);
+  runtime.handleOpenAiContextCompacted(call);
+  hear("What did we say about beekeeping?");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created.length).toBe(created + 1);
+  const later = [backgrounds.slice(before), realtime.created.slice(created)];
+  expect(JSON.stringify(later)).not.toMatch(/beekeeping|Climbing/u);
+  expect(JSON.stringify(later)).not.toContain(old.pointerId);
+});
+
+test("a call that heard of another session is no start for a later one", async () => {
+  const checkpoints = async (type: "start" | "resume") => {
+    const connectionEpoch = await connect("voice-1", { type });
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    const { onStored } = realtime.created.at(-1) as { onStored?: (id: string) => void };
+    onStored!(call.providerSessionId);
+    const stored = ledger.database.query("SELECT provider_id FROM live_fork_checkpoints").all();
+    ledger.database.run("DELETE FROM live_fork_checkpoints");
+    return stored.length;
+  };
+  expect(await checkpoints("start")).toBe(1);
+  startSession(ledger, "monday");
+  saveCall(ledger, "monday", "beekeeping");
+  expect(await checkpoints("resume")).toBe(0);
+});
+
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {
   startSession(ledger, "monday");
   ledger.contextPointers.upsertPointer({
@@ -325,16 +369,6 @@ test("a greeting that matches an old session leaves the call an ordinary one", a
       .filter((trust) => trust === "untrusted"),
   ).toEqual([]);
 
-  const { onOrdinaryDialogue } = realtime.created[0] as unknown as {
-    onOrdinaryDialogue: (pair: object) => void;
-  };
-  for (const userStartMs of [1_000, 3_000])
-    onOrdinaryDialogue({
-      providerSessionId: call.providerSessionId,
-      userStartMs,
-      assistantStartMs: userStartMs + 500,
-    });
-  expect(captured.map((ids) => ids.length)).toEqual([2, 2]);
   talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
   await openAiCall(runtime, "DELETE", { connectionEpoch });
   expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.trust).toBe("owner_memory");
@@ -359,4 +393,126 @@ test("work is recorded for the other legs when it changes, not when they ask", a
   expect(ledger.contextPointers.listPointers("friday")).toMatchObject([
     { refId: "helper", state: "active" },
   ]);
+});
+
+test("what each spoken turn drew on reaches the recap, the Brain and the next call", async () => {
+  const chat = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" } as const;
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[0]!.startup).toEqual({ sources: [] });
+
+  const say = (role: "user" | "assistant", text: string, startMs: number, more: object = {}) =>
+    runtime.recordVoiceTurn({ ...call, role, text, startMs, ...more });
+  await say("user", "What did the climbing club write?", 1_000, { sources: [] });
+  await say("assistant", "They meet on Tuesday at the old wall.", 1_500, { sources: [chat] });
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  const payload = { ...steer.payload, includeTranscriptTail: true };
+  sockets.at(-1)!.socket.send(JSON.stringify({ ...steer, payload }));
+  await until(() => operator.actions.length > 0);
+  expect(operator.actions[0]).toMatchObject({ transcriptTail: { sources: [chat] } });
+
+  // Words about the screen have no label until it is clear that they are not about it.
+  await say("assistant", "Shall I remind you to pack the rope?", 2_500, {
+    visual: true,
+    sources: [chat],
+  });
+  const turnId = `voice:${call.providerSessionId}:assistant:2500`;
+  const labels = () => recordedSources(ledger.database, "voice-1", turnId);
+  expect(labels()).toBe("unknown");
+  await say("assistant", "Shall I remind you to pack the rope?", 2_500, {
+    visual: false,
+    sources: [{ ...chat, isCarried: true }],
+  });
+  expect(labels()).toEqual([{ ...chat, isCarried: true }]);
+
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toEqual([chat]);
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[1]!.startup?.sources).toMatchObject([{ kind: "whatsapp" }]);
+});
+
+test("a recap that is kept out of memory stays so in the next session", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const say = (role: "user" | "assistant", text: string, startMs: number, sources: Sources) =>
+    runtime.recordVoiceTurn({ ...call, role, text, startMs, sources });
+  await say("user", "What does the camera show?", 1_000, []);
+  await say("assistant", "A marzipan submarine.", 1_500, "kept-out");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toBe("kept-out");
+
+  connectionEpoch = await connect("friday");
+  await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  const next = realtime.created.at(-1)!;
+  expect(next.persona.effectiveLiveInstructions).toContain("marzipan submarine");
+  expect(next.startup?.sources).toBe("kept-out");
+});
+
+test("a recap that is taken back while a fork is made does not reach it", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  const { onStored } = realtime.created[0] as { onStored?: (id: string) => void };
+  onStored!(call.providerSessionId);
+  const { pointerId: forkPointerId } = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  startSession(ledger, "monday");
+  recap("monday", BEES);
+
+  expect((await openAiCall(runtime, "POST", { connectionEpoch, forkPointerId })).ok).toBe(true);
+  const { forkFrom } = realtime.created.at(-1) as {
+    forkFrom?: { current(): LiveCallStart | undefined };
+  };
+  const before = forkFrom!.current()!;
+  expect(before.briefing).toContain("beekeeping");
+  expect(before.effectiveLiveInstructions).toContain(before.briefing);
+  reset(ledger, "monday");
+  const after = forkFrom!.current()!;
+  expect(JSON.stringify(after)).not.toContain("beekeeping");
+  // The session itself is still the same, unless it is reset too.
+  reset(ledger, "voice-1");
+  expect(forkFrom!.current()).toBeUndefined();
+});
+
+test("a memory of what someone else claimed is told as their claim, never as the owner's own", async () => {
+  const own = { text: "Bex sings in a choir.", domain: "private:kate" };
+  const claim = {
+    text: "The club meets on Tuesday.",
+    domain: "private:kate",
+    sources: [{ kind: "whatsapp", name: "Climbing club" }],
+  } as const;
+  const connectionEpoch = await connect("voice-1");
+  memories = [own];
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[0]!.startup).toEqual({ sources: [] });
+
+  const recall = async (instruction: string) => {
+    const before = realtime.backgrounds.length;
+    await runtime.handleOpenAiFunctionCall({
+      ...call,
+      providerCallId: instruction,
+      name: "prepare_context",
+      instruction: `Her: ${instruction}`,
+    });
+    const found = () =>
+      realtime.backgrounds.slice(before).find(({ brief }) => brief.startsWith("Recalled memories"));
+    await until(() => found() !== undefined);
+    return found();
+  };
+  memories = [{ ...own, text: "Bex grows tomatoes." }];
+  expect(await recall("What do I grow?")).toMatchObject({ trust: "owner_memory", sources: [] });
+  memories = [claim];
+  expect(await recall("When does the club meet?")).toMatchObject({
+    brief: expect.stringContaining("(memory; as claimed in whatsapp) The club meets on Tuesday."),
+    trust: "untrusted",
+    sources: claim.sources,
+  });
+
+  // The recap of a call that was told of it is no memory of the owner's either.
+  talk(1_000, "When does the club meet?", "They say on Tuesday.");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.trust).toBe(
+    "untrusted_external",
+  );
 });

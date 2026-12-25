@@ -2452,6 +2452,15 @@ describe("sending work back to the operator", () => {
     },
   );
 
+  class RefusingOperator extends FakeOperator {
+    override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+      if (action.kind !== "prompt" || action.delivery !== "steer") return super.dispatch(action);
+      this.actions.push(action);
+      return { kind: "rejected", commandId: action.commandId, reason: "not now" };
+    }
+  }
+  const { additionUnconfirmed } = controlPrompts("en");
+
   test.each(["rejected", "indeterminate"] as const)(
     "reports the %s steer without acknowledging it or replaying it",
     async (kind) => {
@@ -2486,6 +2495,80 @@ describe("sending work back to the operator", () => {
       }
     },
   );
+
+  test.each(["is slow to reconnect", "cannot take it"])(
+    "a result written before she heard of a refusal says so, when the call %s",
+    async (how) => {
+      const operator = new RefusingOperator();
+      const { runtime, voiceCall, openAiRealtime, close } = await voiceTask(operator);
+      const reconnected = Promise.withResolvers<void>();
+      openAiRealtime.waitUntilConnected = () =>
+        how === "cannot take it"
+          ? Promise.reject(new Error("sideband unavailable"))
+          : reconnected.promise;
+      try {
+        const adding = runtime
+          .handleOpenAiFunctionCall({
+            ...voiceCall,
+            providerCallId: "steer-call",
+            name: "steer_operator",
+            instruction: "And the biggest file",
+          })
+          .catch((error: unknown) => error);
+        await until(() => operator.actions.length === 2);
+        await Bun.sleep(20);
+        operatorReply(operator, "reply", "Two hundred files");
+        operatorFinish(operator, "run-1:completed");
+        // The result does not wait for the call.
+        await until(() =>
+          runtime.ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskCompleted"),
+        );
+        expect(runtime.ledger.replay("voice-1", 0).events.at(-1)).toMatchObject({
+          payload: { summary: `Two hundred files\n\n${additionUnconfirmed}` },
+        });
+        expect(runtime.ledger.delegationSteers()).toMatchObject([{ state: "failed" }]);
+        reconnected.resolve();
+        await adding;
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test("she hears once of a refused addition on T3 when the daemon ends before telling her", async () => {
+    const ledger = t3Ledger(":memory:");
+    const operator = new RefusingOperator();
+    const operators = managerFor(operator);
+    const first = await voiceTask(operator, { ledger, operators });
+    first.openAiRealtime.waitUntilConnected = () => new Promise<void>(() => {});
+    void first.runtime.handleOpenAiFunctionCall({
+      ...first.voiceCall,
+      providerCallId: "steer-call",
+      name: "steer_operator",
+      instruction: "And the biggest file",
+    });
+    await until(() => ledger.delegationSteers().some(({ state }) => state === "indeterminate"));
+    await first.close();
+
+    const runtime = await createT3OperatorRuntime({
+      operators,
+      openAiRealtime: new FakeOpenAiRealtime(),
+      ledger,
+    });
+    try {
+      await until(() => operator.subscriptions > 1);
+      operatorReply(operator, "reply", "Two hundred files");
+      operatorFinish(operator, "run-1:completed");
+      await until(() => ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskCompleted"));
+      expect(ledger.replay("voice-1", 0).events.at(-1)).toMatchObject({
+        payload: { summary: `Two hundred files\n\n${additionUnconfirmed}` },
+      });
+      expect(operator.actions).toHaveLength(2);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
 
   test("a matched answer preserves the caller's full condition in the same dispatch", async () => {
     const operator = new FakeOperator();
@@ -3273,6 +3356,7 @@ describe("sending work back to the operator", () => {
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         brief: "Inma's birthday is Saturday 29 November (calendar)",
+        sources: "unknown",
         isCurrent: expect.any(Function),
       });
       expect(background.actions).toHaveLength(1);
@@ -5554,10 +5638,10 @@ describe("operator thread created on first use", () => {
       await runtime.close();
 
       operator.firstSubscription.resolve();
-      await until(() => ledger.taskDispatchForCommand("c1")?.state !== "dispatching");
       await Bun.sleep(20);
       expect(operator.actions).toEqual([]);
-      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("failed");
+      // The next start settles it.
+      expect(ledger.taskDispatchForCommand("c1")?.state).toBe("dispatching");
     } finally {
       ledger.close();
     }

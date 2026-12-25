@@ -7,10 +7,22 @@ import {
   type OperatorModelChoice,
   type OperatorSettings,
   type OperatorSubagent,
+  type Sources,
   type TaskSteerTranscriptTail,
   type TrustTier,
 } from "@overseer/protocol";
 export { REDACTED_PASSPHRASE_MARKER, type TrustTier };
+export {
+  areNamed,
+  asCarried,
+  ContextSources,
+  joinSources,
+  sourceLabelsSchema,
+  sourcesSchema,
+  type SourceKind,
+  type SourceLabel,
+  type Sources,
+} from "@overseer/protocol";
 
 /** Backends can omit options when a model uses its defaults. */
 export const operatorModelSelectionSchema = z.object({
@@ -67,14 +79,23 @@ export type OperatorAction =
   | {
       kind: "prompt";
       text: string;
+      /**
+       * The host wrote the text itself, as when it asks for the rest of an answer. An operator that
+       * keeps memory never takes it for the owner's words. The answer is kept as any other.
+       */
+      isHostText?: true;
+      /** What the host adds to the request. It is not part of what the owner said. */
+      hostNote?: string;
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
       /**
        * Untrusted facts the host found for this request, set only by Overseer and never part of
        * what the owner said. An operator that keeps memory keeps the owner's words capturable, but
-       * neither this nor any later answer that could draw on it.
+       * never this.
        */
       background?: string;
+      /** What the background drew on. Unknown if left out. */
+      backgroundSources?: Sources;
       commandId: string;
       /** Policy on the task's original receipt, including for steers and retries. */
       ingestionPolicy?: CommandEnvelope["ingestionPolicy"];
@@ -181,6 +202,8 @@ export type OperatorEvent =
       text: string;
       finalized: true;
       displayed?: true;
+      /** What it may draw on, from an operator that knows. */
+      sources?: Sources;
       /** A generic spoken summary depends on at least one of these displays reaching the chat. */
       displayEventIds?: string[];
     };
@@ -373,6 +396,8 @@ export type OperatorToolBinding = {
       readonly calendarStillAuthorized?: () => boolean;
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
+      /** Host-only: what the arguments may draw on, from an operator that knows. */
+      readonly sources?: Sources;
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
       readonly desktopBatch?: {
         readonly index: number;
@@ -397,12 +422,24 @@ export type OperatorDispatchContext = {
   /** Owner rules for this foreground run, read at inference time and never journaled. */
   standingInstructions?: () => string | undefined;
   /**
+   * The owner typed this in the chat, outside a call, so the assistant answers it as herself.
+   * Without it the operator does legwork for the voice, with the prompt its thread began with.
+   */
+  isChat?: true;
+  /**
    * Background read when the prompt is admitted, after the credential check, and added to the
    * action's own. What was withdrawn during that wait stays out.
    */
-  background?: () => string | undefined;
+  background?: () => { text: string; sources: Sources } | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
+  /** The owner's call that is up now. What was read during it stays in the context until it ends. */
+  callId?: string;
+  /**
+   * The command of the request that this prompt goes on with, as an addition or a retry does. What
+   * was read for that request stays in the context.
+   */
+  continues?: string;
   tools?: OperatorToolBinding;
   uploads?: OperatorUploads;
   /** Same-task voice binding, only for a steer that misses the running turn. */
