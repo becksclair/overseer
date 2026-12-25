@@ -94,17 +94,17 @@ export function saveReminder(
       `They could mean ${spokenTime(Math.min(runAt, other), timezone)} or ` +
         `${spokenTime(Math.max(runAt, other), timezone)}. Ask which one.`,
     );
-  const standing = reminders
-    .list()
-    .reminders.find(
-      (one) =>
-        one.title.toLowerCase() === title.toLowerCase() &&
-        one.dueAt &&
-        Date.parse(one.dueAt) !== runAt,
-    );
+  const { reminders: scheduled, pausedReminders } = reminders.list();
+  const standing = [...scheduled, ...pausedReminders].find(
+    (one) =>
+      one.title.toLowerCase() === title.toLowerCase() &&
+      one.dueAt &&
+      ("pausedAt" in one || Date.parse(one.dueAt) !== runAt),
+  );
   if (standing && asksFor === "new")
     return refused(
-      `They have one with this title for ${spokenTime(Date.parse(standing.dueAt!), standing.timezone)}: ` +
+      `They have one with this title for ${spokenTime(Date.parse(standing.dueAt!), standing.timezone)}` +
+        `${"pausedAt" in standing ? ", paused" : ""}: ` +
         `reminderId ${standing.id}, revision ${standing.revision}. If they mean that one, use ` +
         "change_reminder. If both should ring, save it as 'another'.",
     );

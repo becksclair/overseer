@@ -68,6 +68,24 @@ test("one with the title of another is saved only if both should ring", () => {
   expect(clock.list().reminders).toHaveLength(2);
 });
 
+test.each([vet.dueAt, "2030-01-03T19:00:00+01:00"])(
+  "one with the title of a paused one is not saved beside it: %s",
+  (dueAt) => {
+    const { clock, save } = open();
+    save(vet);
+    const [first] = clock.list().reminders;
+    clock.update(first!.id, { revision: first!.revision, enabled: false });
+
+    expect(save({ ...vet, dueAt }, "second")).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining(
+        `at 18:00, paused: reminderId ${first!.id}, revision ${first!.revision + 1}.`,
+      ),
+    });
+    expect(clock.list().reminders).toBeEmpty();
+  },
+);
+
 test("a retry of the same request saves one reminder", () => {
   const { clock, save } = open();
   expect(save(vet)).toMatchObject({ saved: true });
