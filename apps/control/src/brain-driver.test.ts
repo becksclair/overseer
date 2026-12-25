@@ -401,6 +401,68 @@ describe("brain driver", () => {
     }
   });
 
+  test.each(["never", "before memory runs", "while an earlier one is saved"] as const)(
+    "a turn the owner takes out of memory is not sent any more (%s)",
+    async (when) => {
+      const { openLedger, start } = await daemonParts();
+      const ledger = openLedger("brain");
+      const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
+      const takeBack = () => {
+        const { events } = ledger.replay("voice-1", 0);
+        const accepted = events.find(
+          ({ taskId, type }) => taskId === kept && type !== "TaskFailed",
+        );
+        ledger.excludeEvent(accepted!.eventId);
+      };
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        (error: unknown) => void errors.push(error),
+        "development",
+        async (url, init) => {
+          if (
+            when === "while an earlier one is saved" &&
+            url.endsWith("/retain") &&
+            !bank.records[0]
+          )
+            takeBack();
+          return bank.transport(url, init);
+        },
+      )!;
+      let kept = "";
+      // The first task is only there to be saved before the other one.
+      for (const [index, text] of ["Plant the peas", "Paint the shed"].entries()) {
+        const asked = task("voice-1", epoch, `c${index}`, text);
+        kept = asked.taskId;
+        ledger.commitCommand(asked);
+        const { runtime } = await start(ledger);
+        await until(() => outcomes(ledger, "voice-1").length === index + 1);
+        await runtime.close();
+      }
+      const turns = captured(ledger, "voice-1").map(({ text }) => text);
+      expect(turns).toHaveLength(4);
+      if (when === "before memory runs") takeBack();
+
+      const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+      const scope = { sessionId: "voice-1", threadGeneration: 1 };
+      const last = ledger.brainTranscripts.transcripts.load("voice-1/1").length;
+      const { cursor } = { cursor: () => new HindsightReceipts(ledger.database).cursor(scope) };
+      try {
+        await until(() => cursor() === last || errors.length > 0);
+        expect(errors).toEqual([]);
+        expect(bank.records.map(({ text }) => text)).toEqual(
+          when === "never" ? turns : turns.slice(0, 2),
+        );
+      } finally {
+        await stop();
+        await memory.close();
+        ledger.close();
+      }
+    },
+  );
+
   test("a brain task calls a daemon tool through its dispatch's binding", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");

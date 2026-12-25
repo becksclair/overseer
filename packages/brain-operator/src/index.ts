@@ -1379,6 +1379,10 @@ class BrainOperator implements OperatorContract {
   #queued: Batch[] = [];
   /** Steers handed to Pi during the current run. Any that missed its last turn run next. */
   readonly #steered = new Map<AgentMessage, Pick<Batch, "tools" | "reading">>();
+  /** The command of the request that each prompt belongs to. */
+  readonly #requests = new WeakMap<AgentMessage, string>();
+  /** The requests that what the current run says may answer. */
+  readonly #answering = new Set<string>();
   #lastPromptId?: string;
   /** The generation's model, which every run restores after any turn-scoped skill override. */
   readonly #defaultModel: Model<any>;
@@ -2246,6 +2250,7 @@ class BrainOperator implements OperatorContract {
         }
         this.#cancelledByOwner = false;
         this.#commands.set(message, commandId);
+        this.#requests.set(message, request);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
@@ -2271,6 +2276,7 @@ class BrainOperator implements OperatorContract {
           // From here on the run's answers may draw on this prompt.
           if (batch.transcript) this.#transcript = batch.transcript;
           this.#drawnOn.add(this.#sourcesOf(message));
+          this.#answering.add(request);
           this.#agent.steer(message);
           this.#steered.set(message, { tools: runTools, reading });
         } else this.#queued.push(batch);
@@ -2387,6 +2393,8 @@ class BrainOperator implements OperatorContract {
     reading,
   }: Batch) {
     this.#stub(this.#inFull.begin(reading));
+    this.#answering.clear();
+    for (const message of messages) this.#answering.add(this.#requests.get(message)!);
     this.#standingInstructions = standingInstructions;
     this.#transcript = transcript;
     this.#attachments = attachments;
@@ -2750,12 +2758,15 @@ class BrainOperator implements OperatorContract {
             (message.role === "user" || message.role === "assistant")
               ? { role: message.role, text, sources }
               : undefined;
+          const request = this.#requests.get(message);
           this.#record(
             "message",
             {
               message,
               ...(commandId !== undefined && { commandId }),
               ...((isRefused || isLastTurn) && { neverRan: true }),
+              // The owner can still keep one of them out of memory.
+              ...(capture && { requests: request ? [request] : [...this.#answering] }),
             },
             capture,
           );
