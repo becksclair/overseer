@@ -39,7 +39,7 @@ function start() {
       expectedRevision: 1,
       steps: [{ op: "output", id: "ask", kind: "message", text: "Asked", ref: "message-1" }],
     },
-    { by: "kate", turn },
+    { by: "kate", turn, sources: [] },
   );
   if (!output.ok) throw new Error(output.reason);
 

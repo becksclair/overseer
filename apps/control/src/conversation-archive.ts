@@ -208,7 +208,7 @@ export function settleIngestion(
 ): void {
   if (eventId) settleSource(database, sessionId, eventId);
   if (taskId) settleSource(database, sessionId, taskId);
-  forgetInObjectives(database, sessionId);
+  forgetInObjectives(database, sessionId, taskId ?? eventId);
 
   const isArchived = database
     .query(`

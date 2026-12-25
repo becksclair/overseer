@@ -91,6 +91,21 @@ export type ObjectiveLimit = z.infer<typeof objectiveLimitSchema>;
 export const objectiveWaitKindSchema = z.enum(["event", "person", "owner"]);
 const waitingForSchema = learnedSchema.extend({ kind: objectiveWaitKindSchema });
 
+const cronSchema = z.strictObject({ cron: text, timezone: text });
+/** How often the owner asked for a look: every so many minutes from an instant, or by the calendar. */
+export const objectiveIntervalSchema = z.union([
+  z.strictObject({ minutes: z.number().int().positive(), from: z.string() }),
+  cronSchema,
+]);
+export type ObjectiveInterval = z.infer<typeof objectiveIntervalSchema>;
+
+/** The last look: what it saw, or why it failed. A failed one says nothing about what it looked for. */
+export const objectiveCheckSchema = learnedSchema.extend({
+  runId: id,
+  outcome: z.enum(["completed", "failed"]),
+});
+export type ObjectiveCheck = z.infer<typeof objectiveCheckSchema>;
+
 export const objectiveStateSchema = z.enum(["active", "waiting", "done", "stopped"]);
 export type ObjectiveState = z.infer<typeof objectiveStateSchema>;
 export const isObjectiveOpen = ({ state }: { state: ObjectiveState }) =>
@@ -151,6 +166,10 @@ export const objectiveSchema = z
     waitingFor: waitingForSchema.optional(),
     isPaused: z.literal(true).optional(),
     nextWakeAt: z.string().optional(),
+    every: objectiveIntervalSchema.optional(),
+    lastCheck: objectiveCheckSchema.optional(),
+    /** How many looks failed since the last one that worked. */
+    failedChecks: z.number().int().positive().optional(),
     result: learnedSchema.optional(),
     /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),
@@ -196,6 +215,7 @@ export const objectiveSummarySchema = z.strictObject({
   /** Its result rests on a fact that was corrected later. */
   isResultCorrected: z.literal(true).optional(),
   nextWakeAt: z.string().optional(),
+  lastCheck: objectiveCheckSchema.pick({ at: true, outcome: true }).optional(),
   progress: z.strictObject({ done: z.number().int(), total: z.number().int() }),
   updatedAt: z.string(),
   endedAt: z.string().optional(),
@@ -269,6 +289,13 @@ const limitOpSchema = z.discriminatedUnion("op", [
 ]);
 export type ObjectiveLimitOp = z.infer<typeof limitOpSchema>;
 
+/** The first look is the next wake. The others follow from there. */
+const everySchema = z.union([
+  z.strictObject({ minutes: z.number().int().positive().max(525_600) }),
+  cronSchema,
+]);
+export type ObjectiveEvery = z.infer<typeof everySchema>;
+
 const expectedRevision = z.number().int().positive();
 const changes = {
   limits: z.array(limitOpSchema).optional(),
@@ -280,6 +307,7 @@ export const objectiveCreateSchema = z.strictObject({
   title: text.max(200),
   goal: text,
   until: instant.optional(),
+  every: everySchema.optional(),
   next: nextSchema,
   /** The open objectives that were looked at first. Another one may already cover this. */
   seenOpen: z.array(id),
@@ -292,6 +320,7 @@ export const objectiveUpdateSchema = z.strictObject({
   title: text.max(200).optional(),
   goal: text.optional(),
   until: instant.nullable().optional(),
+  every: everySchema.nullable().optional(),
   next: nextSchema.optional(),
   ...changes,
 });
@@ -324,6 +353,7 @@ export type ObjectiveAffected = {
   steps: { id: string; text: string; through: "evidence" | "dependency" }[];
   outputs: (Pick<ObjectiveOutput, "id" | "kind" | "text" | "ref"> & { stepId: string })[];
   latest: boolean;
+  lastCheck: boolean;
   waitingFor: boolean;
   result: boolean;
 };

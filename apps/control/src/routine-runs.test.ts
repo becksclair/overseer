@@ -116,6 +116,47 @@ const routineState = (ledger: Ledger, id: string) =>
     .get(id)!;
 
 describe("routine runs", () => {
+  test("a one-time run that comes due during the last one waits until that is settled", async () => {
+    const ledger = new Ledger(":memory:");
+    cleanups.push(() => ledger.close());
+    const { reminders, database } = ledger;
+    const schedule = (at: number) =>
+      database
+        .query(`
+          INSERT INTO routines (routine_id, kind, title, timezone, run_at, next_due_at, created_at, action)
+          VALUES ('once', 'once', 'Look', 'UTC', ?1, ?1, 0, '{"executor":"fixture","input":null}')
+          ON CONFLICT (routine_id) DO UPDATE SET run_at = ?1, next_due_at = ?1
+        `)
+        .run(at);
+    const executor = new FixtureExecutor();
+    let settled = 0;
+    const routines = reminders.routineRunner(
+      { fixture: executor },
+      { onSettled: () => void settled++ },
+    );
+    cleanups.push(() => routines.stop());
+    const fire = async (now: number) => {
+      reminders.fireDue(now, 0);
+      routines.drain();
+      await settle();
+    };
+
+    schedule(10);
+    await fire(10);
+    schedule(20);
+    await fire(30);
+    expect(executor.starts).toHaveLength(1);
+    expect(reminders.nextDueAt()).toBeUndefined();
+    expect(settled).toBe(0);
+
+    executor.finish(executor.starts[0]!.runId);
+    await settle();
+    expect(settled).toBe(1);
+    expect(reminders.nextDueAt()).toBe(20);
+    await fire(30);
+    expect(executor.starts.map(({ dueAt }) => Date.parse(dueAt))).toEqual([10, 20]);
+  });
+
   test("a scheduled run reaches its executor once, with what to run pinned at claim", async () => {
     const ledger = new Ledger(":memory:");
     cleanups.push(() => ledger.close());

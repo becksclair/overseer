@@ -22,28 +22,36 @@ import { lentSources } from "./source-labels.ts";
 
 /** Who writes, in which turn, and what they had read by then. The host says so, never the model. */
 export type ObjectiveAuthor = {
-  by: "user" | "kate";
   /** The owner's turn that this answers. */
   turn?: TurnRef;
-  sources?: Sources;
-};
+  /** Turns of other sessions that it read. What it writes goes with them. */
+  read?: readonly TurnRef[];
+} & ({ by: "user" | "overseer"; sources?: Sources } | { by: "kate"; sources: Sources });
 
 /** A change that cannot be made, in words for whoever asked for it. */
 export class InvalidObjectiveChange extends Error {}
 
 const newId = (kind: string) => `${kind}_${crypto.randomUUID().slice(0, 8)}`;
 
-const unique = (turns: readonly TurnRef[]): TurnRef[] =>
-  turns.filter(
-    ({ sessionId, id }, index) =>
-      index === turns.findIndex((turn) => turn.sessionId === sessionId && turn.id === id),
-  );
+/** A long objective has thousands of turns, so each one is looked at once. */
+function unique(turns: readonly TurnRef[]): TurnRef[] {
+  const known = new Set<string>();
+  return turns.filter(({ sessionId, id }) => {
+    const before = known.size;
+    return known.add(JSON.stringify([sessionId, id])).size > before;
+  });
+}
 
 /** What nobody can tell now stays out of memory for good, as in `recordSources`. */
 const told = (sources: Sources): ObjectiveStamp["sources"] => {
   const known = joinSources([sources]);
   return known === "unknown" ? "kept-out" : typeof known === "string" ? known : [...known];
 };
+
+export const authorTurns = ({ turn, read = [] }: ObjectiveAuthor): TurnRef[] => [
+  ...(turn ? [turn] : []),
+  ...read,
+];
 
 type Behind = { from: readonly TurnRef[]; sources: Sources };
 const joined = (all: readonly Behind[]) => ({
@@ -54,11 +62,12 @@ const joined = (all: readonly Behind[]) => ({
 /** Makes the stamp for what an author writes now, resting on this evidence. */
 export type Stamper = (cited?: readonly string[]) => ObjectiveStamp;
 export function stamper(
-  { by, turn, sources = [] }: ObjectiveAuthor,
+  author: ObjectiveAuthor,
   now: string,
   evidence: readonly ObjectiveEvidence[] = [],
 ): Stamper {
-  const own = { from: turn ? [turn] : [], sources };
+  const { by, sources = [] } = author;
+  const own = { from: authorTurns(author), sources };
   return (cited = []) => {
     const facts = cited.map((id) => {
       const fact = evidence.find((known) => known.id === id);
@@ -220,6 +229,7 @@ export function affectedBy(objective: Objective, evidenceId: string): ObjectiveA
       })),
     ),
     latest: !!objective.latest && rests(objective.latest),
+    lastCheck: !!objective.lastCheck && rests(objective.lastCheck),
     waitingFor: !!objective.waitingFor && rests(objective.waitingFor),
     result: !!objective.result && rests(objective.result),
   };
@@ -287,6 +297,7 @@ export function absorb(into: Objective, from: Objective): Objective {
       })),
     ],
     ...(until && { until }),
+    ...(from.every && !into.every && { every: from.every }),
     ...(nextWakeAt && { nextWakeAt }),
     ...(first && {
       waitingFor: {
@@ -309,6 +320,7 @@ const stampsOf = ({ plan, limits, evidence, steps, ...objective }: Objective): O
     ...evidence,
     ...steps.flatMap((step) => [step, step.notes, ...step.outputs]),
     objective.latest,
+    objective.lastCheck,
     objective.waitingFor,
     objective.result,
   ].filter((text) => !!text);
@@ -369,7 +381,7 @@ export function withoutTurns(
     };
   };
 
-  const { origin, plan, limits, steps, latest, waitingFor, result } = objective;
+  const { origin, plan, limits, steps, latest, lastCheck, waitingFor, result } = objective;
   const isStartGone = !!origin && isGone(origin);
   const isPlanLost = isStartGone || [plan, ...limits, ...steps].some(isLost);
   const cleaned: Objective = {
@@ -381,6 +393,7 @@ export function withoutTurns(
     evidence: objective.evidence.filter(({ id }) => !gone.has(id)),
     steps: steps.map(withoutLost),
     ...(latest && { latest: cleared(latest) }),
+    ...(lastCheck && { lastCheck: cleared(lastCheck) }),
     ...(result && { result: cleared(result) }),
   };
 
@@ -409,6 +422,13 @@ const kindsOf = (sources: Sources) =>
   areNamed(sources) ? sources.map(({ kind }) => kind).join(", ") : sources;
 const listed = (heading: string, lines: string[]) =>
   lines.length > 0 ? [`${heading}:`, ...lines.map((line) => `- ${line}`)] : [];
+
+/** Undefined while the last check worked. A failed one says nothing about what it looked for. */
+export function failedText({ lastCheck, failedChecks = 1 }: Objective): string | undefined {
+  if (lastCheck?.outcome !== "failed") return undefined;
+  const times = failedChecks > 1 ? `, ${failedChecks} times in a row` : "";
+  return `The last check, ${lastCheck.at}, failed${times}: ${said(lastCheck)}`;
+}
 
 /** Above a result that nobody changes any more. */
 export const RESULT_CORRECTED = "The result rests on a fact that was corrected later.";
@@ -445,12 +465,22 @@ export function seenByOthers(objective: Objective): Objective {
 
 /** All of it in words. */
 export function objectiveText(objective: Objective): string {
-  const { goal, state, until, nextWakeAt, waitingFor, latest, result, limits, mergedInto } =
-    objective;
+  const { goal, state, until, nextWakeAt, every, waitingFor, latest, result, limits } = objective;
+  const { mergedInto, lastCheck } = objective;
+  const failed = failedText(objective);
   return [
     `Goal: ${goal}`,
     `State: ${state}${waitingFor ? `, for ${waitingFor.kind}: ${said(waitingFor)}` : ""}`,
     ...(nextWakeAt ? [`Goes on: ${nextWakeAt}`] : []),
+    ...(every
+      ? [
+          `Every: ${"cron" in every ? `${every.cron} (${every.timezone})` : `${every.minutes} minutes`}`,
+        ]
+      : []),
+    ...(lastCheck?.outcome === "completed"
+      ? [`Last check, ${lastCheck.at}: ${said(lastCheck)}`]
+      : []),
+    ...(failed ? [failed] : []),
     ...(until ? [`Until: ${until}`] : []),
     ...(mergedInto ? [`Goes on in objective ${mergedInto}`] : []),
     ...(result ? [`Result: ${said(result)}`] : []),
@@ -492,9 +522,8 @@ export function objectiveText(objective: Objective): string {
 
 export function summarize(objective: Objective): ObjectiveSummary {
   const { id, state, title, isPaused, nextWakeAt, updatedAt, endedAt, steps } = objective;
-  const { mergedInto } = objective;
   const latest = objective.result?.text || objective.latest?.text;
-  const { waitingFor } = objective;
+  const { waitingFor, lastCheck, mergedInto } = objective;
   return {
     id,
     state,
@@ -505,6 +534,7 @@ export function summarize(objective: Objective): ObjectiveSummary {
     ...(mergedInto && { mergedInto }),
     ...(isObjectiveResultCorrected(objective) && { isResultCorrected: true }),
     ...(nextWakeAt && { nextWakeAt }),
+    ...(lastCheck && { lastCheck: { at: lastCheck.at, outcome: lastCheck.outcome } }),
     progress: { done: steps.filter(({ status }) => status === "done").length, total: steps.length },
     updatedAt,
     ...(endedAt && { endedAt }),

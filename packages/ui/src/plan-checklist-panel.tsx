@@ -2,13 +2,14 @@ import type {
   SessionPlan,
   SessionPlanItem,
   SessionPlanItemPatchRequest,
+  SessionPlanItemStatus,
   SessionPlanMutationResult,
   SessionPlanReplaceRequest,
 } from "@overseer/protocol";
-import { ChevronDown, ListChecks } from "lucide-react";
+import { ChevronDown, ListChecks, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { PlanItems } from "./plan-items.tsx";
+import { SelectField } from "./select-field.tsx";
 
 export type PlanChecklistPanelApi = {
   getPlan(sessionId: string): Promise<SessionPlan>;
@@ -34,6 +35,10 @@ export interface PlanChecklistPanelProps {
 
 export function formatPlanConflictNotice(revision: number): string {
   return `Updated elsewhere — refreshed to rev ${revision}; please reapply if needed`;
+}
+
+export function nextStatusForToggle(status: SessionPlanItemStatus): SessionPlanItemStatus {
+  return status === "done" ? "pending" : "done";
 }
 
 export function planProgress(plan: Pick<SessionPlan, "items">) {
@@ -62,6 +67,13 @@ function newPlanItemId(): string {
   return `item_${Date.now().toString(36)}`;
 }
 
+const STATUS_LABELS: Record<SessionPlanItemStatus, string> = {
+  pending: "Pending",
+  in_progress: "In progress",
+  done: "Done",
+  blocked: "Blocked",
+};
+
 export function PlanChecklistPanel({
   sessionId,
   api,
@@ -79,6 +91,7 @@ export function PlanChecklistPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [newItemText, setNewItemText] = useState("");
   const requestGeneration = useRef(0);
   const inFlightRef = useRef(false);
@@ -98,6 +111,7 @@ export function PlanChecklistPanel({
     const generation = requestGeneration.current;
     inFlightRef.current = false;
     setBusy(false);
+    setDrafts({});
     setError("");
     setNotice("");
     setNewItemText("");
@@ -132,7 +146,7 @@ export function PlanChecklistPanel({
 
   useEffect(() => {
     if (!externalPlan || !sessionId || externalPlan.sessionId !== sessionId) return;
-    applyPlan(externalPlan);
+    if (applyPlan(externalPlan)) setDrafts({});
     setLoading(false);
   }, [externalPlan, sessionId]);
 
@@ -146,17 +160,17 @@ export function PlanChecklistPanel({
       const result = await action();
       if (generation !== requestGeneration.current) return false;
       if (result.ok) {
-        applyPlan(result.plan, true);
+        if (applyPlan(result.plan, true)) setDrafts({});
         setNotice("");
         return true;
       }
       if ("conflict" in result && result.conflict) {
-        applyPlan(result.current, true);
+        if (applyPlan(result.current, true)) setDrafts({});
         setNotice(formatPlanConflictNotice(result.current.revision));
         return false;
       }
       if ("notFound" in result && result.notFound) {
-        applyPlan(result.current, true);
+        if (applyPlan(result.current, true)) setDrafts({});
         setNotice("");
         setError("That plan item is no longer present; refreshed the current plan.");
         return false;
@@ -257,15 +271,114 @@ export function PlanChecklistPanel({
             <p className="plan-checklist__empty">No plan items yet.</p>
           )}
           {plan && plan.items.length > 0 && (
-            <PlanItems
-              items={plan.items}
-              busy={busy}
-              onPatch={(itemId, patch) =>
-                void mutate(() =>
-                  api.patchItem(sessionId, itemId, { expectedRevision: plan.revision, ...patch }),
-                )
-              }
-            />
+            <ul className="plan-checklist__items">
+              {plan.items.map((item) => {
+                const draftText = drafts[item.id] ?? item.text;
+                const done = item.status === "done";
+                return (
+                  <li
+                    key={item.id}
+                    className="plan-checklist__item"
+                    data-status={item.status}
+                    data-done={done || undefined}
+                  >
+                    <label className="plan-checklist__check">
+                      <input
+                        type="checkbox"
+                        checked={done}
+                        disabled={busy}
+                        aria-label={`Mark "${item.text}" as ${done ? "pending" : "done"}`}
+                        onChange={() =>
+                          void mutate(() =>
+                            api.patchItem(sessionId, item.id, {
+                              expectedRevision: plan.revision,
+                              status: nextStatusForToggle(item.status),
+                            }),
+                          )
+                        }
+                      />
+                    </label>
+                    <input
+                      type="text"
+                      className="plan-checklist__text"
+                      value={draftText}
+                      disabled={busy}
+                      aria-label={`Edit plan item ${item.text}`}
+                      onChange={(event) =>
+                        setDrafts((current) => ({ ...current, [item.id]: event.target.value }))
+                      }
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          event.currentTarget.blur();
+                        } else if (event.key === "Escape") {
+                          setDrafts((current) => {
+                            const next = { ...current };
+                            delete next[item.id];
+                            return next;
+                          });
+                        }
+                      }}
+                      onBlur={(event) => {
+                        if (busy) return;
+                        const nextText = event.currentTarget.value.trim();
+                        if (!nextText) {
+                          setDrafts((current) => {
+                            const next = { ...current };
+                            delete next[item.id];
+                            return next;
+                          });
+                          return;
+                        }
+                        if (nextText === item.text) return;
+                        void mutate(() =>
+                          api.patchItem(sessionId, item.id, {
+                            expectedRevision: plan.revision,
+                            text: nextText,
+                          }),
+                        );
+                      }}
+                    />
+                    <SelectField
+                      kind="list"
+                      value={item.status}
+                      disabled={busy}
+                      label={`Status for ${item.text}`}
+                      options={Object.entries(STATUS_LABELS).map(([value, label]) => ({
+                        value,
+                        label,
+                        disabled: false,
+                      }))}
+                      onSelect={(status) =>
+                        void mutate(() =>
+                          api.patchItem(sessionId, item.id, {
+                            expectedRevision: plan.revision,
+                            status: status as SessionPlanItemStatus,
+                          }),
+                        )
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="plan-checklist__delete"
+                      disabled={busy}
+                      aria-label={`Delete plan item ${item.text}`}
+                      title="Delete item"
+                      onClick={() =>
+                        void mutate(() =>
+                          api.patchItem(sessionId, item.id, {
+                            expectedRevision: plan.revision,
+                            delete: true,
+                          }),
+                        )
+                      }
+                    >
+                      <Trash2 aria-hidden="true" size={14} />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
           {plan && (
             <form
