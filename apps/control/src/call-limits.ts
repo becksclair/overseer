@@ -121,6 +121,24 @@ export function callLimit(database: Database, sessionId: string, callId: string)
   };
 }
 
+/** For every limited call of a session at once: up to where her replies may be told later. */
+export function keptOutLimits(database: Database, sessionId: string): Map<string, number> {
+  if (!hasLimits(database)) return new Map();
+  return new Map(
+    database
+      .query<{ callId: string; keptOut: number }, [string]>(`
+        SELECT COALESCE(u.logical_call_id, l.provider_session_id) AS callId,
+          min(l.after_sequence) AS keptOut
+        FROM ${LIMITS} l LEFT JOIN voice_call_usage u
+          ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
+        WHERE l.session_id = ? AND l.cause <> 'unrecorded'
+        GROUP BY 1
+      `)
+      .all(sessionId)
+      .map(({ callId, keptOut }) => [callId, keptOut]),
+  );
+}
+
 /** The same for the call that a connection belongs to. One from before logical calls is its own. */
 export function legLimit(database: Database, sessionId: string, leg: string): CallLimit {
   if (!hasLimits(database)) return UNLIMITED;

@@ -9,7 +9,7 @@ import {
   type Sources,
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
-import { callLimit, liftLimit, replyLimit } from "./call-limits.ts";
+import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
 import { UsageStore } from "./usage-store.ts";
 
 /** What plugins read that have a kind of their own. */
@@ -278,6 +278,57 @@ export function isHiddenReply(
     `)
     .get(eventId)?.taskId;
   return !!taskId && isHiddenTask(database, sessionId, taskId, currentCallId);
+}
+
+/**
+ * `isHiddenReply` for the many events of one session that nobody goes on with. Its labels, limits
+ * and call IDs are read here once, so it is good for one synchronous read.
+ */
+export function hiddenReplies(database: Database, sessionId: string) {
+  const parsed = new Map<string, boolean>();
+  const isKeptOut = (labels: string) => {
+    let known = parsed.get(labels);
+    if (known === undefined) parsed.set(labels, (known = parseSources(labels) === "kept-out"));
+    return known;
+  };
+  const keptOut = new Set(
+    hasSourceLabels(database)
+      ? database
+          .query<{ source: string; labels: string }, [string]>(
+            "SELECT source, labels FROM source_labels WHERE session_id = ? AND labels <> '[]'",
+          )
+          .all(sessionId)
+          .flatMap(({ source, labels }) => (isKeptOut(labels) ? source : []))
+      : [],
+  );
+  const limits = keptOutLimits(database, sessionId);
+  const calls = new Map(
+    limits.size === 0
+      ? []
+      : database
+          .query<{ leg: string; callId: string | null }, [string]>(`
+            SELECT provider_session_id AS leg, logical_call_id AS callId FROM voice_call_usage
+            WHERE voice_session_id = ?
+          `)
+          .all(sessionId)
+          .map(({ leg, callId }) => [leg, callId ?? leg]),
+  );
+
+  return (event: { eventId: string; sequence: number; type: string; taskId: string | null }) => {
+    const leg = voiceTurnLeg(event.eventId);
+    if (leg !== undefined)
+      return (
+        keptOut.has(event.eventId) ||
+        (event.type === "AssistantTurnFinal" &&
+          event.sequence > (limits.get(calls.get(leg) ?? leg) ?? Infinity))
+      );
+    return (
+      event.type !== "UserTurnFinal" &&
+      event.type !== "TaskAccepted" &&
+      !!event.taskId &&
+      keptOut.has(event.taskId)
+    );
+  };
 }
 
 type SaidEvent = { eventId: string; taskId?: string | null };

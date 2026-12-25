@@ -9,7 +9,7 @@ import {
   KEEPS_TASK_OUT_OF_RECAPS,
   KEEPS_TASK_OUT,
 } from "./main-conversation.ts";
-import { isHiddenReply } from "./source-labels.ts";
+import { hiddenReplies } from "./source-labels.ts";
 
 /** Who asks. A client connection is not enough: a phone names itself and is looked up each time. */
 export type HistoryReader = { kind: "admin" } | { kind: "device"; deviceId: string };
@@ -145,8 +145,16 @@ export function readSharedMessages(
   through = Number.MAX_SAFE_INTEGER,
 ): SharedMessage[] {
   const events = database
-    .query<Pick<EventRow, "sequence" | "begun"> & { eventId: string }, [string, number]>(`
-      SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun
+    .query<
+      Pick<EventRow, "sequence" | "begun"> & {
+        eventId: string;
+        type: string;
+        taskId: string | null;
+      },
+      [string, number]
+    >(`
+      SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun, e.event_type AS type,
+        json_extract(e.envelope_json, '$.taskId') AS taskId
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
       WHERE e.session_id = ? AND e.sequence <= ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
         AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
@@ -155,11 +163,10 @@ export function readSharedMessages(
     .all(sessionId, through);
   if (events.length === 0) return [];
   const messages = projectEvents(database, sessionId, events);
-  return events.flatMap(({ sequence, eventId }) => {
-    const message = messages.get(sequence);
+  const isHidden = hiddenReplies(database, sessionId);
+  return events.flatMap((event) => {
+    const message = messages.get(event.sequence);
     if (!message) return [];
-    return isHiddenReply(database, sessionId, eventId)
-      ? Object.assign(message, { isHidden: true as const })
-      : message;
+    return isHidden(event) ? Object.assign(message, { isHidden: true as const }) : message;
   });
 }
