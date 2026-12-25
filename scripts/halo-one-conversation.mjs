@@ -126,6 +126,21 @@ export async function serveConversation(page, daemon) {
   return served;
 }
 
+export async function openHistory(page) {
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const history = page.locator("[data-open-history]");
+  if (await history.isVisible()) await history.click();
+  else {
+    await page.getByRole("button", { name: /^Settings section, / }).click();
+    await page
+      .getByRole("menuitem", { name: "History" })
+      .or(page.getByRole("option", { name: "History" }))
+      .first()
+      .click();
+  }
+  await page.locator(".history-panel").waitFor();
+}
+
 /** One conversation: at its newest message, without a choice, on a good and on a bad connection. */
 export async function proveOneConversation(page, { served, theme, picture, name }) {
   const { daemon } = served;
@@ -409,21 +424,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await says("Part 90.");
 
   // The history section, which has no way back into an old conversation.
-  const openHistory = async () => {
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
-    const history = page.locator("[data-open-history]");
-    if (await history.isVisible()) await history.click();
-    else {
-      await page.getByRole("button", { name: /^Settings section, / }).click();
-      await page
-        .getByRole("menuitem", { name: "History" })
-        .or(page.getByRole("option", { name: "History" }))
-        .first()
-        .click();
-    }
-    await page.locator(".history-panel").waitFor();
-  };
-  await openHistory();
+  await openHistory(page);
   await shot("history");
   await page
     .getByRole("button", { name: /^(?:Back|Call)$/ })
@@ -460,7 +461,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     await input.fill("Private and typed");
   };
   await writePrivately();
-  await openHistory();
+  await openHistory(page);
   await page.evaluate(() => {
     Object.assign(window.qaCall, { offline: false, revoked: true });
     window.qaCall.background();

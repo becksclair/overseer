@@ -651,7 +651,10 @@ button:active:not(:disabled) {
   display: flex;
   align-items: center;
   inset-inline: 1rem;
-  bottom: calc(5.6rem + env(safe-area-inset-bottom));
+  /* Above the composer, also when files or several lines make it higher. */
+  bottom: calc(
+    max(5.6rem, var(--drawer-composer-height, 0px) + 1.6rem) + env(safe-area-inset-bottom)
+  );
   width: fit-content;
   max-width: min(34rem, calc(100% - 2rem));
   margin: 0 auto;
@@ -716,6 +719,10 @@ button:active:not(:disabled) {
   flex-wrap: wrap;
   gap: 0.3rem;
   grid-column: 1 / -1;
+}
+#picked-files .is-lost {
+  border-style: dashed;
+  color: var(--t3-danger-foreground);
 }
 
 .attachment-popup {

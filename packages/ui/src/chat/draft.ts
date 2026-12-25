@@ -10,11 +10,12 @@ type KeptMessage = MessageIds & {
   text: string;
   sessionId?: string;
   command?: MessageCommand;
-  hasFiles: boolean;
+  files: string[];
 };
 type Kept = MessageIds & {
   owner: string;
   text: string;
+  files: string[];
   messages: KeptMessage[];
   dropped: string[];
 };
@@ -24,12 +25,16 @@ type Kept = MessageIds & {
  * it is written at once, so a message is never in both, and it belongs to one enrolment. The text
  * has the IDs of its message already: sent again after the app was closed at a bad moment, it is
  * the same message for the daemon.
+ *
+ * Files do not fit in here. Their names do, so that nothing goes without them unnoticed.
  */
 export function createDraft(options: {
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
   key: string;
   /** What is typed now. */
   text(): string;
+  /** The names of the files that are added now, and of those that were lost and still missed. */
+  files(): string[];
 }) {
   let owner: string | undefined;
   let ids = newMessageIds();
@@ -51,16 +56,20 @@ export function createDraft(options: {
     ids = newMessageIds();
   }
   return {
-    /** Returns what this enrolment left. What another one left never shows. */
-    open(enrolment: string): Unstored & { text: string } {
+    /**
+     * Returns what this enrolment left, with the names of the files that were with the text. What
+     * another one left never shows.
+     */
+    open(enrolment: string): Unstored & { text: string; lostFiles: string[] } {
       const kept = read(enrolment);
       owner = enrolment;
       ids = kept?.text ? { taskId: kept.taskId, commandId: kept.commandId } : newMessageIds();
       restored = kept?.text || undefined;
       return {
         text: kept?.text ?? "",
-        messages: (kept?.messages ?? []).map(({ hasFiles, ...message }): UnsentMessage =>
-          Object.assign(message, { files: [], isWithoutFiles: hasFiles }),
+        lostFiles: kept?.files ?? [],
+        messages: (kept?.messages ?? []).map(({ files, ...message }): UnsentMessage =>
+          Object.assign(message, { files: [], lostFiles: files }),
         ),
         dropped: kept?.dropped ?? [],
       };
@@ -69,16 +78,19 @@ export function createDraft(options: {
     save({ messages, dropped }: Unstored): boolean {
       if (owner === undefined) return false;
       const text = options.text();
+      const names = options.files();
       compare(text);
       try {
-        if (!text && !messages.length && !dropped.length) options.storage.removeItem(options.key);
+        if (!text && !names.length && !messages.length && !dropped.length)
+          options.storage.removeItem(options.key);
         else {
           const kept: Kept = {
             owner,
             ...ids,
             text,
-            messages: messages.map(({ files, isWithoutFiles, ...message }) =>
-              Object.assign(message, { hasFiles: isWithoutFiles || files.length > 0 }),
+            files: names,
+            messages: messages.map(({ files, lostFiles = [], ...message }) =>
+              Object.assign(message, { files: [...lostFiles, ...files.map(({ name }) => name)] }),
             ),
             dropped,
           };

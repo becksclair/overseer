@@ -103,7 +103,7 @@ import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, ThreadRefused, type AndroidThread } from "./thread-connection.ts";
 import { createDraft } from "@overseer/ui/draft";
-import { createLegConnection } from "@overseer/ui/leg-connection";
+import { createLegConnection, type Route } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
   deviceUnsentStore,
@@ -406,6 +406,8 @@ const sendTaskButton = taskForm.querySelector<HTMLButtonElement>('button[type="s
 const pickAttachments = $<HTMLButtonElement>("#pick-attachments");
 const composerAttachments = mountComposerAttachments(taskForm, $("#app"), addSelectedFiles);
 const selectedFiles = new Set<File>();
+/** The names of those that were added before the app was closed. They have to be added again. */
+const lostFiles = new Set<string>();
 const pickedFiles = $("#picked-files");
 const approval = $("#approval");
 const approvalPrompt = $("#approval-prompt");
@@ -1240,6 +1242,9 @@ const legConnection = createLegConnection({
   next: () => chat.next(),
   connect: (leg) => connectThread(leg),
   current: () => (thread.ready || thread.opening ? thread.target?.sessionId : undefined),
+  connection: () => (thread.ready ? thread.identity : undefined),
+  named: chat.named,
+  held: () => (voiceCallMinEpoch === undefined ? undefined : thread.identity?.sessionId),
   isAllowed: () => enrolled && !suspended && !lifecycleBusy && voiceCall.phase === "idle",
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
@@ -1318,6 +1323,7 @@ function forgetChat() {
 function forgetUnsent() {
   taskInput.value = "";
   selectedFiles.clear();
+  lostFiles.clear();
   sentTables.clear();
   unsentOf = undefined;
   draft.forget();
@@ -1619,8 +1625,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     if (acceptanceDurableEvents.length < 128) acceptanceDurableEvents.push(event.type);
   }
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
-  chat.event(event);
-  applyToOwnWork(event);
+  if (chat.event(event)) applyToOwnWork(event);
   switch (event.type) {
     case "VoiceAnalysisModeChanged": {
       if (
@@ -2487,16 +2492,8 @@ async function soon<T>(work: Promise<T>): Promise<T> {
   }
 }
 
-/** A call does not wait for long to hear which leg it belongs to. The last one still works. */
-async function legForCall(): Promise<ConversationLeg> {
-  await voiceDefaults.settled();
-  try {
-    return await soon(chat.next());
-  } catch (error) {
-    if (!thread.target || !thread.confirmedSessionId) throw error;
-    return { ...thread.target, mode: "resume", afterSequence: thread.sequence };
-  }
-}
+/** So long a call connects while the daemon does not say where it belongs. */
+const CALL_LEG_MS = 15_000;
 
 async function requestMicrophone(assistant = false) {
   // The permission sheet can pause the Activity before the call owns a foreground service.
@@ -2526,12 +2523,15 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         const timings: typeof voiceStartupMs = {};
         voiceStartupMs = timings;
         const [current] = await Promise.all([
-          legForCall()
-            .then((leg) => {
-              voiceCall.assertCurrent(generation);
-              callShell.trackCost({ voiceSessionId: leg.sessionId, logicalCallId: id });
-              return connectThread(leg, id, options?.captureId);
-            })
+          voiceDefaults
+            .settled()
+            .then(() =>
+              legConnection.call(CALL_LEG_MS, (leg) => {
+                voiceCall.assertCurrent(generation);
+                callShell.trackCost({ voiceSessionId: leg.sessionId, logicalCallId: id });
+                return connectThread(leg, id, options?.captureId);
+              }),
+            )
             .then((session) => {
               timings.controlReady = Math.round(performance.now() - start);
               return session;
@@ -2709,7 +2709,7 @@ async function whileAway<T>(work: () => Promise<T>): Promise<T> {
   lifecycleBusy = true;
   renderControls();
   try {
-    return await work();
+    return await legConnection.visit(work);
   } finally {
     lifecycleBusy = false;
     renderControls();
@@ -3197,6 +3197,8 @@ async function displayApp(status: EnrollmentStatus) {
   enrolled = status.enrolled;
   if (!status.enrolled) {
     liveCamera.invalidateOwnerProfile();
+    // The app can have been closed before all of it was deleted.
+    forgetUnsent();
   }
   enrollment.hidden = status.enrolled;
   $("#app-chrome-root").hidden = !status.enrolled;
@@ -3370,7 +3372,20 @@ function renderSelectedFiles() {
     });
     pickedFiles.append(remove);
   }
-  pickedFiles.hidden = !selectedFiles.size;
+  for (const name of lostFiles) {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "is-lost";
+    remove.textContent = `${name} is missing ×`;
+    remove.setAttribute("aria-label", `Go on without ${name}`);
+    remove.addEventListener("click", () => {
+      lostFiles.delete(name);
+      renderSelectedFiles();
+    });
+    pickedFiles.append(remove);
+  }
+  pickedFiles.hidden = !selectedFiles.size && !lostFiles.size;
+  saveDraft();
   updateComposer();
 }
 
@@ -3384,17 +3399,21 @@ function addSelectedFiles(added: File[]) {
     setResult("Choose up to five files, 10 MiB each and 20 MiB in total.");
     return;
   }
-  for (const file of added) selectedFiles.add(file);
+  for (const file of added) {
+    selectedFiles.add(file);
+    lostFiles.delete(file.name);
+  }
   renderSelectedFiles();
 }
 
-async function uploadFile(file: File, session: OwningClientSession) {
+async function uploadFile(file: File, session: OwningClientSession, route: Route) {
   const reader = new FileReader();
   const base64 = await new Promise<string>((resolve, reject) => {
     reader.addEventListener("load", () => resolve(String(reader.result).split(",")[1] ?? ""));
     reader.addEventListener("error", () => reject(new Error("Could not read " + file.name)));
     reader.readAsDataURL(file);
   });
+  route.check();
   try {
     const { attachment } = await Native.uploadChatAttachment({
       sessionId: session.sessionId,
@@ -3418,6 +3437,7 @@ const draft = createDraft({
   storage: localStorage,
   key: "overseer:android:draft",
   text: () => taskInput.value,
+  files: () => [...lostFiles, ...Array.from(selectedFiles, ({ name }) => name)],
 });
 /** What is typed but not sent stays, also when the app is closed. */
 const saveDraft = () => draft.save(outbox.unstored());
@@ -3430,20 +3450,20 @@ async function restoreUnsent(enrolment: string) {
   unsentOf = enrolment;
   const kept = draft.open(enrolment);
   if (kept.text) taskInput.value = kept.text;
-  updateComposer();
+  for (const name of kept.lostFiles) lostFiles.add(name);
+  renderSelectedFiles();
   const stored = await outbox.restore(enrolment, kept);
   if (unsentOf !== enrolment || !draft.dropSent(stored)) return;
   taskInput.value = "";
-  saveDraft();
-  updateComposer();
+  lostFiles.clear();
+  renderSelectedFiles();
 }
 /** The owner can have begun another message meanwhile. Both stay. */
-function putBackIntoComposer({ text, files }: Pick<UnsentMessage, "text" | "files">) {
-  taskInput.value = [text, taskInput.value.trim()].filter(Boolean).join("\n\n");
-  for (const file of files) selectedFiles.add(file);
+function putBackIntoComposer(message: Pick<UnsentMessage, "text" | "files" | "lostFiles">) {
+  taskInput.value = [message.text, taskInput.value.trim()].filter(Boolean).join("\n\n");
+  for (const file of message.files) selectedFiles.add(file);
+  for (const name of message.lostFiles ?? []) lostFiles.add(name);
   renderSelectedFiles();
-  saveDraft();
-  updateComposer();
 }
 
 /** What the edited tables that are on their way wait for. */
@@ -3490,12 +3510,11 @@ const outbox = createOutbox({
     !lifecycleBusy &&
     (!command ||
       (isCaughtUp && (command.sessionId === thread.identity?.sessionId || canAskElsewhere()))),
+  leg: legConnection,
   hasArrived: ({ taskId }) => chat.hasRequest(taskId),
   prepare: prepareMessage,
-  async send(command) {
-    if (command.sessionId === thread.identity?.sessionId) return commands.deliver(command);
-    return askElsewhere(command);
-  },
+  deliver: commands.deliver,
+  askElsewhere,
   onChange: updateComposer,
   onSettled(message, error) {
     if (settleTable(message.taskId, error) || error === undefined) return;
@@ -3508,28 +3527,21 @@ const OTHER_LEG =
   "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
 
 /** Files belong to one connection, so each new command brings them again. */
-async function prepareMessage({ taskId, commandId, text, files, sessionId }: UnsentMessage) {
-  // Another device can have changed the persona or the Brain, and then the daemon goes on in another
-  // leg. Nothing tells this device, so it asks now. Without an answer the last one still works.
-  await soon(legConnection.check()).catch(() => {});
-  const session = thread.identity;
-  try {
-    if (!session) throw new Error("Not connected");
-    if (sessionId !== undefined && sessionId !== session.sessionId) throw new Error(OTHER_LEG);
-    const attachmentIds = [];
-    for (const file of files) attachmentIds.push(await uploadFile(file, session));
-    if (thread.identity !== session) throw new Error("The connection changed");
-    return createAndroidCommand(
-      session,
-      "TaskSteer",
-      { instruction: text, ...(attachmentIds.length ? { attachmentIds } : {}) },
-      taskId,
-      commandId,
-    );
-  } catch (error) {
-    if (session && thread.identity === session) throw error;
-    throw new Interrupted("The connection was lost. Try again in a moment.", { cause: error });
-  }
+async function prepareMessage(
+  { taskId, commandId, text, files, sessionId }: UnsentMessage,
+  route: Route,
+) {
+  if (sessionId !== undefined && sessionId !== route.sessionId) throw new Error(OTHER_LEG);
+  const session = thread.identity!;
+  const attachmentIds = [];
+  for (const file of files) attachmentIds.push(await uploadFile(file, session, route));
+  return createAndroidCommand(
+    session,
+    "TaskSteer",
+    { instruction: text, ...(attachmentIds.length ? { attachmentIds } : {}) },
+    taskId,
+    commandId,
+  );
 }
 async function submitTypedTask() {
   const instruction = taskInput.value.trim();
@@ -3543,6 +3555,13 @@ async function submitTypedTask() {
     saveDraft();
     updateComposer();
     return;
+  }
+  if (lostFiles.size) {
+    const names = Array.from(lostFiles).join(", ");
+    const them = lostFiles.size > 1 ? "them" : "it";
+    return setResult(
+      `${names} did not survive closing the app. Add ${them} again or remove ${them}, then send.`,
+    );
   }
   const files = [...selectedFiles];
   const ids = draft.take(instruction);
