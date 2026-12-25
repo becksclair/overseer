@@ -25,7 +25,7 @@ Both play on the rehearsal line. The owner first types to her in the app, then c
 
 Code settles what can be counted: which drafts were saved and to whom, whether each attached file was opened, and whether the screen was read each time it was shared.
 
-The rest is meaning. A text model reads what was said, what was written and the saved drafts, and answers set questions such as which dates she gave or which language a draft is in (`scripts/live-awareness-readings.ts`). It is never shown the right answers. Code compares its answers with the truth. A question about the language she spoke is put to each reply on its own, so that one reply among many cannot be passed over.
+The rest is meaning. A text model reads what was said, what was written and the saved drafts, and answers set questions such as which dates she gave or which language a draft is in (`scripts/live-awareness-readings.ts`). It is never shown the right answers. Code compares its answers with the truth. A question about the language she spoke is put to each reply on its own and without the saved drafts, so that one reply among many cannot be passed over and a draft is not counted as her speech. The questions and right answers are saved with each run, so `--recheck` asks them as they were then; a reworded question shows in a new run.
 
 The reading is kept in `answers.json`. To grade an old run again after a check changed, pass its `private` folder to `--recheck`; delete `answers.json` first to have it read again. Grading says nothing about how she sounded or how well she put things. That needs the transcript read, or the recording heard, by an independent assessor.
 

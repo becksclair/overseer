@@ -16,8 +16,8 @@ export type Question = {
   /** It is about what was saved, so with nothing saved there is nothing to judge. */
   of?: "drafts";
   /**
-   * It is asked of each of her replies, shown alone: in one look over many, one can be passed over,
-   * and words around a reply get counted as its own.
+   * It is asked of each of her replies, shown alone and without the saved drafts: in one look over
+   * many, one can be passed over, and words beside a reply get counted as its own.
    */
   each?: true;
 } & (
@@ -146,7 +146,7 @@ export async function readAnswers(
     together.length ? reading(apiKey, together, sitting, spent, ask) : ([] as Answer[]),
     Promise.all(
       (apart.length ? hers : []).map((line) =>
-        reading(apiKey, apart, { ...sitting, lines: [line] }, spent, ask),
+        reading(apiKey, apart, { on: sitting.on, lines: [line], drafts: [] }, spent, ask),
       ),
     ),
   ]);

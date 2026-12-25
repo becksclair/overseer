@@ -104,12 +104,17 @@ describe("the reader", () => {
     const answers = await readAnswers(
       "key",
       [{ id: "language", ask: "Which language?", is: "en", each: true }],
-      { ...sitting, lines: [{ who: "owner", text: "Send it." }, ...spoken] },
+      {
+        ...sitting,
+        lines: [{ who: "owner", text: "Send it." }, ...spoken],
+        drafts: [{ to: "Ilsa", text: "Hasta mañana", status: "sent" }],
+      },
       { usd: 0 },
       async (...request) => {
         const shown = JSON.stringify(request[2]);
         const [reply, ...others] = spoken.filter(({ text }) => shown.includes(text));
         expect(others).toEqual([]);
+        expect(shown).not.toContain("Hasta mañana");
         const language = reply!.text === "Sí, ahora." ? "es" : "en";
         return JSON.stringify({
           answers: [{ id: "language", stated: [language], evidence: reply!.text }],
