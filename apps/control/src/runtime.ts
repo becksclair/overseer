@@ -5771,7 +5771,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         commandId,
         taskId: handoffTaskId,
         source: "desktop",
-        ingestionPolicy: "eligible",
+        // It shows the owner's screen and says what is on it.
+        ingestionPolicy: "exclude",
         createdAt: new Date().toISOString(),
         type: "TaskSteer",
         payload: {
