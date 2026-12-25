@@ -1,7 +1,8 @@
 import { isPrivatePersona } from "@overseer/personas";
 import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
 import { isEligibleEpisodeText } from "./call-episodes.ts";
-import { hasSecretRequest, isPhoneLineSession } from "./conversation-move.ts";
+import { isPhoneLineSession } from "./conversation-move.ts";
+import { hasSecretRequest } from "./secret-stretches.ts";
 import type { HindsightScope } from "./hindsight-receipts.ts";
 import type { Ledger } from "./ledger.ts";
 
