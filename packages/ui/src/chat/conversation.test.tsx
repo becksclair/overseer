@@ -448,6 +448,44 @@ test("an app that was in the background does not say that it is offline before i
   expect(lines().at(-1)).toBe(offline);
 });
 
+test("a device that rests says why, stays current when asked, and still says when it is offline", async () => {
+  const { daemon, conversation, network } = setup();
+  const why = "In use on your other computer.";
+  daemon.ask("phone", "First", "One");
+  await conversation.open();
+  await conversation.connected("phone");
+  conversation.lost();
+  conversation.rest(why);
+  await Bun.sleep(5_000);
+  expect(lines()).toEqual(["First", "One", why]);
+
+  daemon.ask("phone", "Said there", "Two");
+  await conversation.next();
+  await calm();
+  expect(lines()).toEqual(["First", "One", "Said there", "Two", why]);
+
+  network.isUp = false;
+  await expect(conversation.next()).rejects.toThrow("offline");
+  await calm();
+  expect(lines().at(-1)).toBe("Offline. New messages appear as soon as the connection is back.");
+  network.isUp = true;
+  await conversation.next();
+  await calm();
+  expect(lines().at(-1)).toBe(why);
+
+  conversation.away();
+  await calm();
+  expect(lines().at(-1)).toBe("Two");
+  conversation.back();
+  await calm();
+  expect(lines().at(-1)).toBe(why);
+  await Bun.sleep(5_000);
+  expect(lines().at(-1)).toBe(why);
+  await conversation.connected("phone");
+  await calm();
+  expect(lines().at(-1)).toBe("Two");
+});
+
 test("what a notification is about is found, also far back, and said to be gone", async () => {
   const { daemon, conversation, network } = setup();
   const [asked] = daemon.ask("mac", "Long ago", "One");

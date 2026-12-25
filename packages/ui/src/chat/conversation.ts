@@ -139,6 +139,8 @@ export function createConversation(options: ConversationOptions) {
   let olderFailed = false;
   let again: (() => void) | undefined;
   let notice: string | undefined;
+  /** Why there is no connection on purpose. */
+  let resting: string | undefined;
   let breakTimer: ReturnType<typeof setTimeout> | undefined;
 
   function project(from: Map<string, Projection>, event: EventEnvelope) {
@@ -279,12 +281,18 @@ export function createConversation(options: ConversationOptions) {
   }
   function expectConnection() {
     clearTimeout(breakTimer);
-    breakTimer = setTimeout(outOfReach, BREAK_MS);
+    breakTimer = setTimeout(sayWhy, BREAK_MS);
+  }
+  /** Why nothing arrives. While the chat is read, that says what is happening. */
+  function sayWhy() {
+    if (resting === undefined) outOfReach();
+    else if (!loading) say(resting);
   }
   /** A question was answered. Without a connection new messages still do not arrive. */
   function settled() {
     tryOlderAgain();
     if (connected) return say(undefined);
+    if (resting !== undefined) return say(resting);
     if (notice === OFFLINE) return;
     say(undefined);
     expectConnection();
@@ -469,6 +477,7 @@ export function createConversation(options: ConversationOptions) {
     /** The connection to this leg is ready. */
     connected(sessionId: string) {
       connected = true;
+      resting = undefined;
       isBehind = true;
       setOwn(sessionId);
       again?.();
@@ -497,7 +506,17 @@ export function createConversation(options: ConversationOptions) {
       isAway = false;
       again?.();
       tryOlderAgain();
-      if (!connected) expectConnection();
+      if (connected) return;
+      if (resting === undefined) expectConnection();
+      else sayWhy();
+    },
+    /**
+     * This device stays without a connection until its owner uses it again. The chat says why, in
+     * place of being offline. `next` still brings what is new.
+     */
+    rest(because: string) {
+      resting = because;
+      if (!connected && !loading) settled();
     },
     /** Tries at once what failed, for example when the network is back. */
     retry() {
@@ -559,6 +578,7 @@ export function createConversation(options: ConversationOptions) {
       leg = named = through = own = told = undefined;
       before = null;
       since = Number.NEGATIVE_INFINITY;
+      resting = undefined;
       connected = olderFailed = false;
       isBehind = true;
       waiting = [];
