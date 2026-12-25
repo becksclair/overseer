@@ -126,6 +126,15 @@ test("what it needs from the owner stands before everything else", async () => {
     "Go on",
   ]);
   expect(unconfirmed).not.toContain("Please answer in the chat.");
+  const { objective: removed, origin } = objectiveScenes["removed-question"];
+  const both = { objective: { ...removed, isPaused: true as const }, origin };
+  expectInOrder(plain(mount({}, { initialDetail: both })), [
+    "Paused",
+    "Nothing happens until you let it go on.",
+    "Something behind this plan was removed. Should it go on?",
+    "It still needs your answer: Do you want the voucher",
+    "Go on",
+  ]);
   expect(plain(scene("removed"))).not.toContain("Something behind this plan");
   expectInOrder(plain(scene("paused")), [
     "Paused",

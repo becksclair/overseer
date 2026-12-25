@@ -48,7 +48,6 @@ function NeedsYou({
   onGoOn?: () => void;
 }) {
   const { isPaused, isUnconfirmed, waitingFor } = objective;
-  const waits = waitingFor && <Learned text={waitingFor} />;
   const answer = needsOwnerWords(objective) && "It still needs your answer: ";
   return (
     <section className="objectives__needs-you" data-paused={isPaused}>
@@ -60,27 +59,14 @@ function NeedsYou({
         )}
         {isPaused ? "Paused" : "Needs you"}
       </h3>
-      {isPaused ? (
-        <>
-          <p>Nothing happens until you let it go on.</p>
-          {waitingFor && (
-            <p>
-              {waitingFor.kind !== "owner" && "Before that it was waiting: "}
-              {answer}
-              {waits}
-            </p>
-          )}
-        </>
-      ) : (
-        <>
-          {isUnconfirmed && answer && (
-            <p>Something behind this plan was removed. Should it go on?</p>
-          )}
-          <p>
-            {isUnconfirmed && answer}
-            {waits}
-          </p>
-        </>
+      {isPaused && <p>Nothing happens until you let it go on.</p>}
+      {isUnconfirmed && answer && <p>Something behind this plan was removed. Should it go on?</p>}
+      {waitingFor && (
+        <p>
+          {isPaused && waitingFor.kind !== "owner" && "Before that it was waiting: "}
+          {(isPaused || isUnconfirmed) && answer}
+          <Learned text={waitingFor} />
+        </p>
       )}
       {onGoOn ? (
         <div className="objectives__actions">
