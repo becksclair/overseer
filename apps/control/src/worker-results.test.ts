@@ -1109,6 +1109,39 @@ describe("through the runtime", () => {
     expect(heard.slice(before).join("\n")).not.toContain("€342.60");
   });
 
+  test("what the owner adds to running work carries a result that came in meanwhile once", async () => {
+    let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
+    const { ledger, coordinator, spawn } = workers(
+      async (_id, _prompt, _turn, tools) => {
+        await report(tools, answered);
+        return "filed";
+      },
+      { allow: () => voice?.canHoldWorkerResults(SESSION) === true },
+    );
+    const operator = new FakeOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const call = await voiceTask(operator, { ledger, brainSubagents: coordinator });
+    cleanups.push(call.close);
+    voice = call.runtime;
+    await spawn("Reconcile Oak", { ...oak, wait: false });
+    await until(() => coordinator.workerResults(SESSION, 1)?.[0]?.outcome === "answered");
+
+    const add = async (providerCallId: string) => {
+      await call.runtime.handleOpenAiFunctionCall({
+        ...call.voiceCall,
+        providerCallId,
+        name: "steer_operator",
+        instruction: "Can I pay it?",
+      });
+      return operator.actions.at(-1) as { commandId: string; background?: string };
+    };
+    const first = await add("added-1");
+    expect(first.background).toContain("Answered: Pay €342.60");
+    const second = await add("added-2");
+    expect(second.commandId).not.toBe(first.commandId);
+    expect(second.background).toBeUndefined();
+  });
+
   test("the next Brain turn of an owner's call carries a finished background result once", async () => {
     let voice: Awaited<ReturnType<typeof voiceTask>>["runtime"] | undefined;
     const finish = Promise.withResolvers<void>();

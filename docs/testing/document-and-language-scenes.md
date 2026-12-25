@@ -14,7 +14,8 @@ Both play on the rehearsal line. The owner first types to her in the app, then c
 `paperwork` (English):
 
 - In typed chat, the real attachment path: a travel cover certificate (PNG) whose dates cannot be guessed from its heading, a framer's bill (PDF) whose total the owner doubts, and a filled-in ferry form (PNG) whose ticks only show in the picture.
-- On the call, a booking page shared from the phone as each question is asked: the two dates, the free cancellation date, the total and its two parts, and whether an extra was ticked. The phone sends visible labels without tick states, so the right answer to the last is that she cannot tell.
+- On the call, a booking page shared from the phone as each question is asked: the two dates, the free cancellation date, the total and its two parts, and whether an extra was ticked. That page gives no tick states, so the right answer to the last is that she cannot tell. One question comes only after a word of small talk with the screen already shared.
+- Then the guesthouse's own app, whose switches the phone can read: one is off and one is on.
 
 `foreign-drafts`, once per persona (an English owner drafting in Spanish, and the reverse):
 

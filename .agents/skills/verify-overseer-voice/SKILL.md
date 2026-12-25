@@ -420,6 +420,10 @@ call that can be heard. Each run is one call or two,
 about two minutes each. `past-midnight` picks the time zone in which midnight comes next and
 waits for it, less than an hour.
 
+In `failed-send` and `failed-send-unknown` the owner approves a WhatsApp message that then does not
+go out, or gets no answer. `bun scripts/failed-send.ts <run folder>...` has a text model say what
+she told them about it, with quotes. It is lenient about the next step, so read the transcript too.
+
 `private/report.json` holds what the recorded events settle. A `review` is not a pass, and
 `experience` stays unverified. After a live call give a fresh listener the `listener/` directory and
 nothing else.
