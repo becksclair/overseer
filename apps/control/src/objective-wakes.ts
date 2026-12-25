@@ -119,6 +119,7 @@ export class ObjectiveWakes {
   readonly #store: ObjectiveStore;
   readonly #runner: ObjectiveRunner;
   readonly #owner: RoutineOwner;
+  readonly #now: () => number;
   readonly #onArmed: () => void;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
@@ -135,6 +136,7 @@ export class ObjectiveWakes {
       owner: RoutineOwner;
       /** The clock has to look at its next due time again. */
       onArmed: () => void;
+      now?: () => number;
       onError?: (error: unknown) => void;
     },
   ) {
@@ -142,6 +144,7 @@ export class ObjectiveWakes {
     this.#store = store;
     this.#runner = runner;
     this.#owner = options.owner;
+    this.#now = options.now ?? Date.now;
     this.#onArmed = options.onArmed;
     this.#onError = options.onError;
   }
@@ -154,10 +157,12 @@ export class ObjectiveWakes {
       follow: (objective) => this.#follow(objective),
       changed: (id, isForgotten) => this.#attempt(() => this.#changed(id, isForgotten)),
     });
-    for (const { id } of this.#store.list({ isOpen: true })) {
-      const objective = this.#store.readable(id);
-      if (objective && !this.#makeUpFor(objective)) this.#follow(objective);
-    }
+    // One that cannot be written keeps the wake it had, and does not stop the others or the daemon.
+    for (const { id } of this.#store.list({ isOpen: true }))
+      this.#attempt(() => {
+        const objective = this.#store.readable(id);
+        if (objective && !this.#makeUpFor(objective)) this.#follow(objective);
+      });
   }
 
   /** Call while the ledger is still open. What is cut off here is made up for by the next start. */
@@ -201,11 +206,16 @@ export class ObjectiveWakes {
       runId,
       dueAt,
       claimedAt,
+      at: this.#isoNow(),
       outcome: "failed",
       text,
       author: { by: "overseer" },
       isInterrupted: true,
     });
+  }
+
+  #isoNow(): string {
+    return new Date(this.#now()).toISOString();
   }
 
   /** Without this the wake would never come again. If it fails, the run stays open for another try. */
@@ -297,6 +307,7 @@ export class ObjectiveWakes {
       runId,
       dueAt,
       claimedAt,
+      at: this.#isoNow(),
       author: authorOf(run, result),
       ...(outcome === "completed"
         ? { outcome, text: result.saw, evidence: result.evidence }

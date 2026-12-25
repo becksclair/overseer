@@ -78,6 +78,7 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
     const wakes = new ObjectiveWakes(ledger.database, store, runner, {
       owner: self,
       onArmed: () => clock.changed(),
+      now,
       onError,
     });
     const routines = ledger.reminders.routineRunner(
@@ -432,6 +433,21 @@ describe("the owner's interval", () => {
     expect(read(id).nextWakeAt).toBe(iso(240));
   });
 
+  test("a time that was used does not come again when the clock is set back", async () => {
+    const { create, at, runs, read } = world();
+    const id = await create({ ...hourly, next: { kind: "wake", at: iso(60) } });
+    await at(60);
+    await at(50);
+    const next = { kind: "waiting" as const, for: "owner" as const, text: "Any colour?" };
+    runs[0]!.update({ expectedRevision: 1, next }, { sources: [] });
+    expect(read(id).nextWakeAt).toBe(iso(120));
+    await runs[0]!.finish(saw("Nothing yet"));
+    await at(119);
+    expect(runs).toHaveLength(1);
+    await at(120);
+    expect(runs).toHaveLength(2);
+  });
+
   test("two objectives with their own intervals are not merged", async () => {
     const { create, store } = world();
     const into = await create({ every: { minutes: 60 }, next: { kind: "wake", at: iso(10) } });
@@ -537,6 +553,18 @@ describe("a result that cannot be written", () => {
     expect(runs).toHaveLength(2);
   });
 
+  test("has the time of the look, not that of the late save", async () => {
+    const { create, runs, read, reconcile, refuseWrites, at } = world();
+    const id = await create(hourly);
+    await at(5);
+    const writeAgain = refuseWrites("objectives");
+    await runs[0]!.finish(saw("Members only"));
+    await at(20);
+    writeAgain();
+    await reconcile();
+    expect(read(id)).toMatchObject({ lastCheck: { at: iso(5) }, updatedAt: iso(20) });
+  });
+
   test("is written while the daemon stops", async () => {
     const { create, runs, read, refuseWrites, restart } = world();
     const id = await create(hourly);
@@ -579,6 +607,19 @@ describe("a result that cannot be written", () => {
     await at(1);
     expect(runs).toHaveLength(2);
   });
+});
+
+test("the daemon starts although a wake cannot be written", async () => {
+  const { create, runs, restart, refuseWrites, errors, at } = world();
+  await create({ next: { kind: "wake", at: iso(30) } });
+  await create({ title: "Follow the parcel", next: { kind: "wake", at: iso(30) } });
+  const writeAgain = refuseWrites("routines");
+  await restart(10);
+  expect(errors.map(String)).toHaveLength(2);
+  writeAgain();
+  // The wakes were there from before.
+  await at(30);
+  expect(runs).toHaveLength(2);
 });
 
 describe("an interruption", () => {
@@ -651,7 +692,10 @@ describe("an interruption", () => {
     await settle();
     expect(runs[0]!.signal.aborted).toBe(false);
     await runs[0]!.finish(saw("On sale to everyone"));
-    expect(read(id)).toMatchObject({ state: "done", lastCheck: { outcome: "completed" } });
+    expect(read(id)).toMatchObject({
+      state: "done",
+      lastCheck: { outcome: "completed", text: "On sale to everyone" },
+    });
     await at(600);
     expect(runs).toHaveLength(1);
   });
@@ -782,6 +826,15 @@ describe("how it goes on", () => {
       await at(5000);
       expect(runs).toHaveLength(2);
     }
+  });
+
+  const question = { kind: "waiting" as const, for: "owner" as const, text: "Which size?" };
+  test("a paused question goes on at the time that the owner chose", async () => {
+    const { create, store, update, read } = world();
+    const id = await create({ ...hourly, next: question });
+    store.pause(id, { expectedRevision: 1 }, owner);
+    await update(id, { next: { kind: "wake", at: iso(30) } });
+    expect(read(id)).toMatchObject({ waitingFor: { text: "Which size?" }, nextWakeAt: iso(30) });
   });
 
   test("a paused one gets its interval back when the owner lets it go on", async () => {

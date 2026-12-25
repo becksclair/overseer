@@ -369,7 +369,7 @@ export class ObjectiveStore {
           text: isKept ? check.text : "",
           evidence: check.evidence?.filter((cited) => known.has(cited)),
         },
-        stamper(isKept ? author : DAEMON, now, current.evidence),
+        stamper(isKept ? author : DAEMON, check.at, current.evidence),
       );
       const { failedChecks = 0, ...rest } = current;
       const checked: Objective = {
@@ -487,12 +487,13 @@ export class ObjectiveStore {
 
   /** For a wake that was just decided on. A time that a run was started for never starts another. */
   #wakes(objective: Objective, now: string): Objective {
-    const due = dueBy(objective, now);
-    let { nextWakeAt } = due;
     const alarm = alarms.get(this.#database);
-    while (nextWakeAt && alarm?.isSpent(due.id, nextWakeAt))
-      nextWakeAt = new Date(Date.parse(nextWakeAt) + 1).toISOString();
-    return nextWakeAt === due.nextWakeAt ? due : { ...due, nextWakeAt };
+    const isSpent = (at: string | undefined) => !!at && !!alarm?.isSpent(objective.id, at);
+    let { nextWakeAt } = objective;
+    while (nextWakeAt && isSpent(nextWakeAt)) nextWakeAt = afterSpent(objective.every, nextWakeAt);
+    const moved = { ...objective, ...(nextWakeAt && { nextWakeAt }) };
+    const due = dueBy(moved, now);
+    return isSpent(due.nextWakeAt) ? moved : due;
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
@@ -503,8 +504,8 @@ export class ObjectiveStore {
       this.#needsOwner(author);
       rest.origin ??= author.turn ?? null;
     }
-    const nextCheckAt = rest.every && nextCheck(rest.every, now);
-    const interval = nextCheckAt && { nextWakeAt: nextCheckAt };
+    const wakeAt = next.at ?? (rest.every && nextCheck(rest.every, now));
+    const wake = wakeAt && { nextWakeAt: wakeAt };
     if (next.kind === "wake") {
       // The app only says to go on, which does not answer a question.
       if (needsOwnerWords(current) && author.by === "user" && !author.turn) {
@@ -514,7 +515,7 @@ export class ObjectiveStore {
             reason: "needs_owner",
             message: "It waits for an answer, which belongs in the chat",
           });
-        return { ...rest, ...interval, state: "waiting", waitingFor };
+        return { ...rest, ...wake, state: "waiting", waitingFor };
       }
       return { ...rest, state: "active", nextWakeAt: next.at ?? now };
     }
@@ -525,8 +526,7 @@ export class ObjectiveStore {
         ...addedTo(waitingFor, learned(next, stamper(author, now, current.evidence))),
         kind: next.for,
       },
-      ...interval,
-      ...(next.at && { nextWakeAt: next.at }),
+      ...wake,
     };
   }
 
@@ -559,6 +559,8 @@ export type CheckRecord = {
   /** The wake that it was for. */
   dueAt: string;
   claimedAt: string;
+  /** The time of the look. It can be saved much later. */
+  at: string;
   outcome: ObjectiveCheck["outcome"];
   /** What it saw, or why it failed. */
   text: string;
@@ -631,6 +633,13 @@ function nextCheck(every: ObjectiveInterval, after: string): string | undefined 
   const from = Date.parse(every.from);
   const step = every.minutes * 60_000;
   return new Date(from + Math.max(Math.floor((at - from) / step) + 1, 0) * step).toISOString();
+}
+
+/** The next look instead of one that has begun, or for any other time the first moment after it. */
+function afterSpent(every: ObjectiveInterval | undefined, at: string): string {
+  const moved = (ms: number) => new Date(Date.parse(at) + ms).toISOString();
+  const next = every && nextCheck(every, moved(-1)) === at && nextCheck(every, at);
+  return next || moved(1);
 }
 
 /** What wakes the objectives. Without one, nothing does. */
