@@ -145,7 +145,9 @@ test("what a pointer opens to brings its labels, and another session's only thei
 
   const own = pointerTools(ledger, "earlier");
   expect(await own.peek(labelled.pointerId)).toMatchObject({ sourceLabels: [chat] });
-  expect(await own.peek(keptOut.pointerId)).toMatchObject({ sourceLabels: "kept-out" });
+  // A recap that holds kept-out words is given to no later call, its own session's included.
+  expect(await own.peek(keptOut.pointerId)).not.toHaveProperty("sourceLabels");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("earlier"))).not.toContain("vault");
   expect(await own.peek(old.pointerId)).toMatchObject({ sourceLabels: [] });
 
   // The other session can take its call back. A label of it that stayed must not say whose chat.

@@ -105,7 +105,17 @@ export const isPrivateWork = (
       WHERE hidden.session_id = w.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
         AND ${EVENT_TASK("hidden")} =
           CASE WHEN w.source GLOB '${TITLE_ONLY}*' THEN substr(w.source, ${TITLE_ONLY.length + 1})
-          ELSE w.source END)))`;
+          ELSE w.source END)
+    ${hasSourceLabels(database) ? RECAPPED_WORDS_KEPT_OUT : ""}))`;
+
+/**
+ * A recap holds words of every task and turn that it names as a source. One that turns out to be
+ * kept out after the recap was written takes the recap with it. A title link brought no words, and
+ * has no labels of its own.
+ */
+const RECAPPED_WORDS_KEPT_OUT = `OR (w.kind = 'episode' AND EXISTS (SELECT 1 FROM source_labels label
+      WHERE label.session_id = w.session_id AND label.source = w.source
+        AND label.labels = '"kept-out"'))`;
 
 /** The same for a pointer, given its own columns. */
 export const isPrivatePointer = (

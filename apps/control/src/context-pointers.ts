@@ -18,7 +18,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { labelPointer, parseSources } from "./source-labels.ts";
+import { hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -1856,9 +1856,13 @@ export class ContextPointerStore {
    * a call private, which nobody asked for when the daemon looks by itself.
    */
   #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
+    // A recap that was written before what it holds was found to be kept out is given to nobody.
+    const recapped = hasSourceLabels(this.#database)
+      ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
+      : "";
     const own = {
       join: "",
-      where: "cp.parent_session_id = ? AND cp.kind <> 'archived_session'",
+      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session' ${recapped}`,
       params: [sessionId],
     };
     const conversationId = readableConversation(this.#database, sessionId);

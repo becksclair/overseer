@@ -60,7 +60,7 @@ import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
+import { keepsTaskOutOfRecaps, linkWork, settleSource, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -2373,7 +2373,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
         : undefined,
       sources: [
-        ...[...tasksById.keys()].map((id) => (hiddenTasks.has(id) ? titleOnly(id) : id)),
+        // Without a summary, or with one that is hidden, the recap has only the title of a task.
+        ...[...tasksById].map(([id, task]) =>
+          task.summary === undefined || hiddenTasks.has(id) ? titleOnly(id) : id,
+        ),
         ...turnIds,
       ],
     };
@@ -11701,6 +11704,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const { sources = "unknown" } = turn;
       connection?.spoken.add(sources);
       recordSources(ledger.database, turn.voiceSessionId, turnId, sources);
+      // A recap written before this was known must not go on repeating it.
+      if (ledger.conversation.id && !Array.isArray(sources))
+        settleSource(ledger.database, turn.voiceSessionId, turnId);
     };
     if (ledger.hasEvent(turnId)) {
       if (mustExclude) {

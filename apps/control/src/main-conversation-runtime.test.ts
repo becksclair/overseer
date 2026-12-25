@@ -666,25 +666,65 @@ test.each(["before", "after"])(
     await openAiCall(runtime, "DELETE", { connectionEpoch });
     if (when === "after") recordTaskSources(ledger.database, "voice-1", taskId, "kept-out");
 
-    // A recap holds only the title of a task that was kept out by then, and draws nothing from it.
-    // One that already held its words is labelled with what the task turned out to draw on.
-    const recapped = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
-    expect(recapped.summary.includes("marzipan")).toBe(when === "after");
-    expect(recapped.sources).toEqual(when === "after" ? "kept-out" : []);
-
+    // A recap that already holds the words of such a task goes to nobody. One that was written
+    // once the task was kept out holds only its title, draws nothing from it and is told.
+    const shared = () => JSON.stringify(ledger.contextPointers.listPointers("friday"));
     connectionEpoch = await connect("friday");
     await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
     const next = realtime.created.at(-1)!;
-    expect(next.persona.effectiveLiveInstructions).toContain("order the kayak");
-    expect(next.startup?.sources).toEqual(when === "after" ? "kept-out" : []);
+    const told = next.persona.effectiveLiveInstructions;
+    expect(told).not.toContain("marzipan");
+    expect(told.includes("order the kayak")).toBe(when === "before");
+    expect(shared()).not.toContain("marzipan");
+    expect(shared().includes("order the kayak")).toBe(when === "before");
+    expect(next.startup?.sources).toEqual([]);
+    // The session that made the call cannot open the old recap either.
+    expect(JSON.stringify(ledger.contextPointers.listPointers("voice-1"))).not.toContain(
+      "marzipan",
+    );
 
     // Also a recap that holds no more than the title goes when the task is later kept out.
-    const shared = () => JSON.stringify(ledger.contextPointers.listPointers("friday"));
-    expect(shared()).toContain("order the kayak");
     excludeTask(ledger, "voice-1", taskId);
     expect(shared()).not.toContain("order the kayak");
   },
 );
+
+test("a recap that holds only the title of a task stays when the task is found to be kept out", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "Please order the kayak today.", 1_000, []);
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    payload: { title: "Order the crimson kayak" },
+    taskId: "kayak",
+  });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  recordTaskSources(ledger.database, "voice-1", "kayak", "kept-out");
+
+  connectionEpoch = await connect("friday");
+  await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  expect(realtime.created.at(-1)!.persona.effectiveLiveInstructions).toContain("order the kayak");
+});
+
+test("a reply found to draw on the camera after its call is recapped takes the recap with it", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const reply = {
+    ...call,
+    role: "assistant" as const,
+    text: "A marzipan submarine.",
+    startMs: 1_500,
+  };
+  await say("user", "Please order the kayak today.", 1_000, []);
+  await runtime.recordVoiceTurn({ ...reply, sources: [] });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  connectionEpoch = await connect("friday");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("friday"))).toContain("marzipan");
+
+  await runtime.recordVoiceTurn({ ...reply, visual: false, sources: "kept-out" });
+
+  expect(JSON.stringify(ledger.contextPointers.listPointers("friday"))).not.toContain("marzipan");
+});
 
 test("a task still running from another call brings its title into the next one and no sources", async () => {
   let connectionEpoch = await connect("voice-1");
