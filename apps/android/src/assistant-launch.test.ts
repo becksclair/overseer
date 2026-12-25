@@ -256,10 +256,11 @@ async function runStartupCase(
       events.push("offerLocation");
     },
     readLocation: () => events.push("readLocation"),
-    async loadBackgroundReads(includeCatalog) {
-      events.push(`loadBackgroundReads:${includeCatalog}`);
+    openChat: () => events.push("openChat"),
+    async loadBackgroundReads() {
+      events.push("loadBackgroundReads");
     },
-    startBackgroundReads: (includeCatalog) => events.push(`startBackgroundReads:${includeCatalog}`),
+    startBackgroundReads: () => events.push("startBackgroundReads"),
     async offerNotifications() {
       events.push("offerNotifications");
     },
@@ -284,8 +285,9 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "consume",
     "appReady",
     "enrolledReady",
+    "openChat",
     "readLocation",
-    "startBackgroundReads:true",
+    "startBackgroundReads",
   ]);
 
   // Enrolled eligible assistant launch: voice first, quiet reads, no prompts.
@@ -295,7 +297,7 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "enrolledReady",
     "startAssistantVoice",
     "readLocation",
-    "startBackgroundReads:false",
+    "startBackgroundReads",
   ]);
 
   // Normal launcher open: offers location and notifications only while voice stays idle.
@@ -303,16 +305,18 @@ test("cold startup suppresses prompts on both accepted and rejected assistant in
     "consume",
     "appReady",
     "enrolledReady",
+    "openChat",
     "offerLocation",
-    "loadBackgroundReads:true",
+    "loadBackgroundReads",
     "offerNotifications",
   ]);
   expect(await runStartupCase(true, { invoked: false, launch: false }, "connecting")).toEqual([
     "consume",
     "appReady",
     "enrolledReady",
+    "openChat",
     "offerLocation",
-    "loadBackgroundReads:true",
+    "loadBackgroundReads",
   ]);
 });
 

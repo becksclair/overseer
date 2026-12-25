@@ -19,14 +19,24 @@ import org.junit.Test;
 
 public class SecureCredentialPluginTest {
     @Test
-    public void historyCursorAcceptsBothJsonIntegerWidths() throws Exception {
+    public void conversationPathsKeepPositionsApartFromTheRestOfTheQuery() {
         var data = new JSObject();
-        var call = new PluginCall(null, "test", "1", "getSessionMessages", data);
-        assertNull(SecureCredentialPlugin.historyCursor(call));
-        data.put("beforeSequence", 42);
-        assertEquals(Long.valueOf(42), SecureCredentialPlugin.historyCursor(call));
-        data.put("beforeSequence", 3000000000L);
-        assertEquals(Long.valueOf(3000000000L), SecureCredentialPlugin.historyCursor(call));
+        var call = new PluginCall(null, "test", "1", "getConversationPage", data);
+        assertNull(SecureCredentialPlugin.conversationPagePath(call));
+        data.put("limit", 40);
+        assertEquals("/v1/conversation?limit=40", SecureCredentialPlugin.conversationPagePath(call));
+        data.put("before", "a+b/1&view=all");
+        assertEquals("/v1/conversation?limit=40&before=a%2Bb%2F1%26view%3Dall",
+            SecureCredentialPlugin.conversationPagePath(call));
+        data.put("before", "");
+        assertNull(SecureCredentialPlugin.conversationPagePath(call));
+        data.remove("before");
+        data.put("limit", 101);
+        assertNull(SecureCredentialPlugin.conversationPagePath(call));
+
+        assertNull(SecureCredentialPlugin.conversationUpdatesPath(call));
+        data.put("after", "7:42 ");
+        assertEquals("/v1/conversation/updates?after=7%3A42%20", SecureCredentialPlugin.conversationUpdatesPath(call));
     }
 
     @Test

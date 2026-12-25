@@ -57,7 +57,6 @@ describe("Android T3 Chat theme", () => {
     expect(ambientCss).toContain('.thread-feed[aria-hidden="true"]');
     expect(html).toContain('<div id="chat-drawer-content" class="chat-drawer__content">');
     expect(html).toContain('<div class="thread-feed" aria-hidden="true">');
-    expect(html).toContain('class="resume-chip__title"');
     expect(html).toContain('class="voice-toggle__label"');
   });
 
@@ -84,9 +83,8 @@ describe("Android T3 Chat theme", () => {
     expect(androidCss).not.toContain("appearance: none");
   });
 
-  test("keeps a touch-visible explicit late-result action with durable local deduplication", async () => {
+  test("shows a recovered late result once, also after a restart", async () => {
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(source).toContain('label: "Check results"');
     expect(source).toContain('type: "client.late_outcome.retrieve"');
     expect(source).toContain("overseer.lateOutcomeDelivery:");
     expect(source).toContain(
@@ -145,14 +143,11 @@ test("scanner retries update only the label inside the button", async () => {
   expect(source).not.toContain("scanButton.textContent");
 });
 
-test("keeps a dismissible sessions backdrop and gives Settings a full-height workspace", async () => {
+test("keeps a backdrop that closes the panel and gives Settings a full-height workspace", async () => {
   const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
   const shell = await Bun.file(new URL("./android-shell.tsx", import.meta.url)).text();
 
   expect(ambientCss).toMatch(/\.panel-backdrop\s*\{[^}]*position:\s*fixed;[^}]*z-index:\s*69;/s);
-  expect(ambientCss).toMatch(
-    /:root\[data-panel="sessions"\]\s+#sessions-panel:not\(\[hidden\]\)[\s\S]*?max-width:\s*34rem;[\s\S]*?margin-inline:\s*auto;[\s\S]*?z-index:\s*70;/,
-  );
   const settings = await Bun.file(
     new URL("../../../packages/ui/src/settings-workspace.css", import.meta.url),
   ).text();

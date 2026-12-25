@@ -74,25 +74,6 @@ export function createAndroidCommand(
   });
 }
 
-export function sessionCursorKey(sessionId: string): string {
-  return `overseer:android:cursor:${sessionId}`;
-}
-
-export function readSessionCursor(storage: Storage, sessionId: string): number {
-  const value = Number(storage.getItem(sessionCursorKey(sessionId)) ?? "0");
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-}
-
-export function writeSessionCursor(storage: Storage, sessionId: string, sequence: number): void {
-  const current = readSessionCursor(storage, sessionId);
-  if (Number.isSafeInteger(sequence) && sequence > current)
-    storage.setItem(sessionCursorKey(sessionId), String(sequence));
-}
-
-export function clearSessionCursor(storage: Pick<Storage, "removeItem">, sessionId: string): void {
-  storage.removeItem(sessionCursorKey(sessionId));
-}
-
 export type AndroidCommandReceipt = {
   sent: true;
   duplicate: boolean;

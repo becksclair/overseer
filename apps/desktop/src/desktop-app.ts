@@ -625,7 +625,9 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
   openLink: (url) => void window.overseer.openLink(url),
   onSnapshot: showOutsideCalls(
     // The connection can still be the one of the conversation before.
-    () => [identity?.sessionId, shownSessionId].find((id) => id === sessionSelection.sessionId),
+    (sessionId) =>
+      sessionId === sessionSelection.sessionId &&
+      [identity?.sessionId, shownSessionId].includes(sessionId),
     (calls) => chatTimeline.setOutsideCalls(calls),
   ),
 });

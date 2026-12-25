@@ -564,26 +564,16 @@ button:active:not(:disabled) {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
-#sessions-panel:not([hidden]),
 #settings-panel:not([hidden]),
 .plugins-panel,
 .usage-panel {
   display: none;
 }
-:root[data-panel="sessions"] #sessions-panel:not([hidden]) {
-  position: fixed;
-  z-index: 73;
-  inset: 0;
-  display: block;
-  padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right))
-    max(20px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  overflow: auto;
-  overscroll-behavior: contain;
-}
 :root[data-panel="settings"] #settings-panel:not([hidden]),
 :root[data-panel="plugins"] .plugins-panel,
 :root[data-panel="standing"] .standing-panel,
 :root[data-panel="workers"] .worker-panel,
+:root[data-panel="history"] .history-panel,
 :root[data-panel="usage"] .usage-panel {
   position: fixed;
   top: calc(var(--titlebar-height) + 0.75rem);
@@ -602,11 +592,6 @@ button:active:not(:disabled) {
   margin: 0.25rem 0 0;
   color: var(--t3-foreground-secondary);
   font-size: 0.74rem;
-}
-.session-list {
-  display: grid;
-  gap: 0.25rem;
-  margin-top: 1rem;
 }
 .panel-close {
   color: var(--t3-foreground-secondary);
@@ -931,10 +916,6 @@ button:active:not(:disabled) {
 }
 .call-location-setting input {
   order: 1;
-}
-#sessions-panel #delete-all-sessions {
-  float: right;
-  color: var(--halo-red);
 }
 :root[data-platform="ipad"] .task-form textarea {
   font-size: 1rem;
