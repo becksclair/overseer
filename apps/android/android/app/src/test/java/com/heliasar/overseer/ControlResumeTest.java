@@ -18,6 +18,7 @@ public class ControlResumeTest {
         assertEquals(1, coPresence.getInt("chatApprovalCards"));
         assertEquals(2, coPresence.getInt("approvalFilePreviews"));
         assertEquals(1, coPresence.getInt("draftCards"));
+        assertEquals(1, coPresence.getInt("conversationCards"));
 
         for (String provider : new String[]{"openai", "other"}) {
             var phone = new ControlResume("thread", provider, "new-call", 8).bootstrap("resume", "My Galaxy", wrist);

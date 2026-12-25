@@ -9,7 +9,7 @@ import Foundation
     "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
     "analysis-mode.set", "analysis-mode.select", "analysis-mode.action",
     "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
-    "conversation.seen",
+    "conversation.seen", "conversation.answer", "conversation.attention",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "client.live_video.stats", "phone_inbox.request",
@@ -116,6 +116,7 @@ import Foundation
             "afterSequence": cursor,
             "actionApprovalCards": 1, "pluginApprovalCards": 1, "messageApprovalCards": 1,
             "chatApprovalCards": 1, "approvalFilePreviews": 2, "draftCards": 1,
+            "conversationCards": 1,
             "callDevice": ["kind": "ipad", "name": name, "timeZone": TimeZone.current.identifier],
           ]
           if isVisit { first["visit"] = true }

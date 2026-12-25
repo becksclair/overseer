@@ -25,6 +25,7 @@ import {
   sampleConversation,
   serveConversation,
 } from "./halo-one-conversation.mjs";
+import { proveCardsAnywhere } from "./halo-owner-cards.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -279,7 +280,7 @@ try {
     await place.close();
   };
   await Promise.all(
-    [proveOneConversation, proveNothingIsLost].flatMap((prove) => [
+    [proveOneConversation, proveNothingIsLost, proveCardsAnywhere].flatMap((prove) => [
       provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
       provePlace(prove, "ipad", { width: 1194, height: 834 }),
     ]),

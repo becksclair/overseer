@@ -28,6 +28,8 @@ export const CONTROL_MESSAGES = [
   "approval.file.request",
   "session.call.brief",
   "conversation.seen",
+  "conversation.answer",
+  "conversation.attention",
   "client.delivery.read",
   "client.delivery.ack",
   "client.late_outcome.retrieve",

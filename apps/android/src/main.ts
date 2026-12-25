@@ -67,6 +67,7 @@ import {
 import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
 import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
+import { createAttentionReporter } from "@overseer/ui/attention";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
@@ -148,6 +149,7 @@ import {
   mountBtwDrawer,
   mountDraftCard,
   mountHistoryPanel,
+  mountOwnerCards,
   mountPhoneCallPanel,
   mountPhoneInbox,
   showOutsideCalls,
@@ -161,6 +163,7 @@ import {
   parseBtwCommand,
   type HistoryChange,
   type HistoryScope,
+  type OwnCard,
   type PlanChecklistPanelApi,
   type VoiceOrbActivity,
 } from "@overseer/ui";
@@ -417,6 +420,8 @@ const thread = new AndroidThreadConnection({
   onLost() {
     isCaughtUp = false;
     chat.lost();
+    ownerCards.disconnected();
+    attention.disconnected();
   },
 });
 function sendControl<T extends ControlMessage>(message: T) {
@@ -613,7 +618,10 @@ function syncHealthPolling() {
   }
 }
 document.addEventListener("visibilitychange", syncHealthPolling);
-document.addEventListener("visibilitychange", () => seenReporter.check());
+document.addEventListener("visibilitychange", () => {
+  seenReporter.check();
+  attention.check();
+});
 
 function setSessionConnection(label?: string) {
   sessionConnectionLabel = label;
@@ -1161,6 +1169,12 @@ const seenReporter = createSeenReporter({
     return (await sendControl(seen)).sent;
   },
 });
+const attention = createAttentionReporter({
+  isHere: () => document.visibilityState === "visible",
+  cards: () =>
+    chatDrawer.dataset.open === "true" ? [...ownCards(), ...ownerCards.shown().cards] : [],
+  send: sendControl,
+});
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,
@@ -1293,6 +1307,8 @@ function forgetChat() {
   thread.forget();
   ownWork.clear();
   seenReporter.clear();
+  ownerCards.reset();
+  draftCard.forget();
   leaveLeg();
   lastIdentity = undefined;
   publishSettingsScope();
@@ -1344,6 +1360,7 @@ const chatDrawerController = mountChatDrawer(
     if (!open) composerAttachments.close();
     void phoneInboxHost?.onDrawerOpenChange(open);
     if (open) seenReporter.check();
+    attention.check();
   },
   {
     label: $("#chat-drawer-label"),
@@ -1368,6 +1385,7 @@ callShell = mountCallShell({
     { element: approval, kind: "review" },
     { element: $("#action-approval-root"), kind: "review" },
     { element: $("#draft-card-root"), kind: "review" },
+    { element: $("#owner-cards-root"), kind: "review" },
   ],
   drawer: chatDrawerController,
   onFieldChange: syncSystemBars,
@@ -1503,6 +1521,11 @@ function clearTask(taskId?: string) {
 function renderQuestion(event: Extract<EventEnvelope, { type: "TaskQuestion" }>) {
   chatDrawerController.reveal();
   pendingQuestion = event;
+  ownerCards.own({
+    cardId: event.payload.questionId,
+    kind: "question",
+    card: event.payload,
+  });
   question.hidden = false;
   questionPrompt.textContent = event.payload.prompt;
   questionForm.replaceChildren();
@@ -1567,6 +1590,7 @@ function showPendingPrompt(
   if (event?.type === "TaskQuestion") renderQuestion(event);
   else if (event?.type === "TaskApprovalRequired" && event.taskId) {
     pendingApproval = { approvalId: event.payload.approvalId, taskId: event.taskId };
+    ownerCards.own({ cardId: event.payload.approvalId, kind: "approval", card: event.payload });
     approvalPrompt.textContent = event.payload.prompt;
     approval.hidden = false;
     chatDrawerController.reveal();
@@ -1688,8 +1712,12 @@ function receiveActionApproval(raw: unknown) {
     thread.identity.connectionEpoch !== connectionEpoch
   )
     return;
-  actionApprovalCard.show(card);
-  if (card) chatDrawerController.reveal();
+  if (card?.state === "pending") showsOwn({ cardId: card.approvalId, kind: "action", card });
+  // It is told with the device it was decided on.
+  const isTold = card?.state === "resolved" && ownerCards.tells(card.approvalId);
+  actionApprovalCard.show(isTold ? null : card);
+  attention.check();
+  if (card && !isTold) chatDrawerController.reveal();
 }
 
 const draftCard = mountDraftCard($("#draft-card-root"), {
@@ -1738,9 +1766,44 @@ function receiveDraftCard(raw: unknown) {
     thread.identity.connectionEpoch !== connectionEpoch
   )
     return;
-  draftCard.show(draft);
-  if (draft) chatDrawerController.reveal();
+  if (draft?.state === "pending") showsOwn({ cardId: draft.draftId, kind: "draft", card: draft });
+  const isTold = draft?.state === "resolved" && ownerCards.tells(draft.draftId);
+  draftCard.show(isTold ? null : draft);
+  attention.check();
+  if (draft && !isTold) chatDrawerController.reveal();
 }
+
+/** The last card of this device's own leg in each place. */
+const ownWaiting: { action?: string; draft?: string } = {};
+const ownCards = () =>
+  [
+    $("#action-approval-root").hidden ? undefined : ownWaiting.action,
+    $("#draft-card-root").hidden ? undefined : ownWaiting.draft,
+    pendingQuestion?.payload.questionId,
+    pendingApproval?.approvalId,
+  ].filter((cardId) => cardId !== undefined);
+function showsOwn(card: OwnCard & { kind: keyof typeof ownWaiting }) {
+  ownWaiting[card.kind] = card.cardId;
+  ownerCards.own(card);
+}
+/** The cards of the owner's other devices, and what they decided there about one of this one. */
+const ownerCards = mountOwnerCards($("#owner-cards-root"), {
+  source: "android",
+  files: approvalFiles,
+  send: sendControl,
+  onNew: () => chatDrawerController.reveal(),
+  onDecidedElsewhere(cardId) {
+    if (ownWaiting.action === cardId) actionApprovalCard.show(null);
+    if (ownWaiting.draft === cardId) draftCard.show(null);
+    if ([pendingQuestion?.payload.questionId, pendingApproval?.approvalId].includes(cardId))
+      showPendingPrompt(null);
+  },
+  onLateAnswer: (commandId) => void commands.accept(commandId, false, undefined),
+  onChange() {
+    chat.cards(ownerCards.shown());
+    attention.check();
+  },
+});
 
 async function onControlMessage(raw: string) {
   const message = JSON.parse(raw) as Record<string, unknown>;
@@ -1764,6 +1827,7 @@ async function onControlMessage(raw: string) {
   }
   if (phoneInboxClient.handleMessage(message)) return;
   if (btwClient.handleMessage(message) || approvalFiles.handleMessage(message)) return;
+  if (ownerCards.handleMessage(message)) return;
   if (
     message.type === "analysis-mode.select.result" ||
     message.type === "analysis-mode.action.result"
@@ -2364,6 +2428,8 @@ function onConnected(session: OwningClientSession) {
   if (visiting) return;
   void outbox.flush();
   seenReporter.check();
+  ownerCards.connected(session.sessionId);
+  attention.connected();
   void chat.connected(session.sessionId).then(() => {
     if (!thread.ready || thread.identity !== session) return;
     isCaughtUp = true;
@@ -3345,6 +3411,7 @@ async function uploadFile(file: File, session: OwningClientSession) {
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   chatDrawerController.open();
+  ownerCards.settle();
   void submitTypedTask().catch(showError);
 });
 const draft = createDraft({

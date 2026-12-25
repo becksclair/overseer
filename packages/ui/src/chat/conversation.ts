@@ -85,7 +85,7 @@ const KINDS: Record<NonNullable<ConversationDevice["kind"]>, string> = {
   ipad: "on your iPad",
   watch: "on your watch",
 };
-const placeOf = (device: Omit<ConversationDevice, "sessionId"> | undefined) =>
+export const placeOf = (device: Omit<ConversationDevice, "sessionId"> | undefined) =>
   device?.name ? `on ${device.name}` : device?.kind ? KINDS[device.kind] : "on another device";
 
 type OpenTask = Omit<WorkElsewhere, "place"> & { sessionId: string; request?: string };
@@ -151,6 +151,8 @@ export function createConversation(options: ConversationOptions) {
   /** The last event of each leg that the chat has. */
   let known = new Map<string, number>();
   let tasks = new Map<string, OpenTask>();
+  /** What waits for the owner on another device and says so itself, with its card. */
+  let carded = { tasks: new Set<string>(), legs: new Set<string>() };
   /** Every request that the chat has something of. */
   const requests = new Set<string>();
   const devices = new Map<string, ConversationDevice>();
@@ -243,10 +245,13 @@ export function createConversation(options: ConversationOptions) {
     if (sessionId === undefined || own === undefined || isHere(sessionId)) return;
     return placeOf(devices.get(sessionId));
   }
+  const hasCard = ({ taskId, state, sessionId }: OpenTask) =>
+    (state === "question" || state === "approval") &&
+    (carded.tasks.has(taskId) || carded.legs.has(sessionId));
   function showElsewhere() {
     timeline.setElsewhere(
       Array.from(tasks.values())
-        .filter(({ sessionId }) => own !== undefined && sessionId !== own)
+        .filter((task) => own !== undefined && task.sessionId !== own && !hasCard(task))
         .map(({ taskId, state, text, sessionId }) => ({
           taskId,
           state,
@@ -731,6 +736,11 @@ export function createConversation(options: ConversationOptions) {
       if (message.type === "conversation.call") newestOf(message);
       if (isBehind) return void waiting.push(message);
       receive(message);
+      showElsewhere();
+    },
+    /** The app shows cards for these tasks, and one that cannot be answered here for these legs. */
+    cards(shown: { tasks: readonly string[]; withheldLegs: readonly string[] }) {
+      carded = { tasks: new Set(shown.tasks), legs: new Set(shown.withheldLegs) };
       showElsewhere();
     },
     /** Whether the chat has something of this request, so that it arrived. */

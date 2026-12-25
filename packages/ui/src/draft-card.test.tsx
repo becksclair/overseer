@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DraftCard, parseDraftEdit } from "./draft-card.tsx";
+import { elementTree, recordRoots } from "./component-fixture.ts";
+
+const roots = recordRoots();
+const { DraftCard, mountDraftCard, parseDraftEdit } = await import("./draft-card.tsx");
 
 const pending = {
   state: "pending" as const,
@@ -54,4 +57,32 @@ test("the revised subject and whole multiline body appear as text alongside fres
   );
   expect(html).toContain(`<p class="draft-card__body" dir="auto">${draft.body}</p>`);
   for (const action of ["Send", "Edit", "Cancel"]) expect(html).toContain(`>${action}</button>`);
+});
+
+/** The cards that the mounted host shows, whose node is a list. */
+const shown = () =>
+  (roots.last().nodes.at(-1) as unknown as unknown[])
+    .flatMap((node) => Array.from(elementTree(node)))
+    .map(({ props }) => props);
+
+test("typed text outlasts the draft on this screen, and nothing outlasts signing out", () => {
+  const host = { hidden: true } as HTMLElement;
+  const card = mountDraftCard(host, actions);
+  card.show(pending);
+  shown()[0]!.onEdit(pending.draftId, true);
+  card.show(null);
+  expect(host.hidden).toBe(false);
+  expect(shown()).toMatchObject([{ draft: pending, decided: expect.any(String) }]);
+
+  // Another draft comes next to it.
+  const next = { ...pending, draftId: "daemon:draft:next" };
+  card.show(next);
+  expect(shown().map(({ draft }) => draft.draftId)).toEqual([pending.draftId, next.draftId]);
+  shown()[0]!.onEdit(pending.draftId, false);
+  expect(shown().map(({ draft }) => draft.draftId)).toEqual([next.draftId]);
+
+  shown()[0]!.onEdit(next.draftId, true);
+  card.forget();
+  expect(host.hidden).toBe(true);
+  expect(shown()).toEqual([]);
 });

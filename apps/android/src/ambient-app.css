@@ -446,11 +446,12 @@ button:active:not(:disabled) {
   visibility: hidden;
   pointer-events: none;
 }
-.chat-drawer[data-open="false"] :is(#action-approval-root, #draft-card-root) {
+.chat-drawer[data-open="false"] :is(#action-approval-root, #draft-card-root, #owner-cards-root) {
   display: none;
 }
 #action-approval-root,
-#draft-card-root {
+#draft-card-root,
+#owner-cards-root {
   grid-column: 1 / -1;
   margin: 0.25rem;
 }
@@ -480,7 +481,7 @@ button:active:not(:disabled) {
 .task-form:focus-within {
   border-color: var(--t3-focus);
 }
-.task-form textarea {
+.task-form > textarea {
   field-sizing: content;
   box-sizing: border-box;
   resize: none;
@@ -498,10 +499,10 @@ button:active:not(:disabled) {
   font-size: 0.9375rem;
   line-height: 1.35;
 }
-.task-form textarea:focus {
+.task-form > textarea:focus {
   outline: none;
 }
-.task-form textarea::placeholder {
+.task-form > textarea::placeholder {
   color: var(--t3-placeholder);
   font-size: 0.875rem;
 }
@@ -917,6 +918,6 @@ button:active:not(:disabled) {
 .call-location-setting input {
   order: 1;
 }
-:root[data-platform="ipad"] .task-form textarea {
+:root[data-platform="ipad"] .task-form :is(textarea, .question-card input[type="text"]) {
   font-size: 1rem;
 }

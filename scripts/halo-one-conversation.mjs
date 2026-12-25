@@ -2,6 +2,7 @@
 // this process serves as the contract says.
 import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
+import { cardLine, purchase } from "./halo-owner-cards.mjs";
 
 export const OWN = "sample";
 const MAC = "mac";
@@ -206,7 +207,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   assert.equal(await live.count(), 0);
   assert(!(await page.locator("#cancel").isVisible()), "Nothing is left to stop");
 
-  // What the computer adds comes in, and what waits there has no buttons here.
+  // What the computer adds comes in, and what waits there can be answered here.
   daemon.ask(MAC, "Book the car on the nine o'clock", undefined);
   daemon.add(
     MAC,
@@ -220,8 +221,13 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   );
   await says("Pay 38 pounds for the car");
   await page.getByText("on Studio Mac").first().waitFor();
-  assert(!(await page.locator("#approve").isVisible()), "The other device has the buttons");
   await shot("elsewhere");
+  const cards = cardLine(page);
+  await cards.show([{ ...purchase(), taskId: "Book the car on the nine o'clock" }]);
+  await page.getByRole("button", { name: "Allow once" }).waitFor();
+  await page.getByText("Waiting for your approval on Studio Mac").waitFor({ state: "detached" });
+  await cards.show([]);
+  await page.getByText("Waiting for your approval on Studio Mac").waitFor();
 
   // Reading further back.
   await page.waitForFunction(() => {
@@ -433,7 +439,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
       await hidden.waitFor({ state: "hidden" });
     assert.equal(await input.inputValue(), "");
     for (const gone of ["Private and", "The road follows"])
-      assert.equal(await page.getByText(gone).count(), 0);
+      await page.getByText(gone).first().waitFor({ state: "detached" });
     const stored = await page.evaluate(async () => {
       const databases = await new Promise((resolve) => {
         const open = indexedDB.open("overseer-unsent", 1);

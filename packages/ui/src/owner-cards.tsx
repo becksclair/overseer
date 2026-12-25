@@ -1,0 +1,401 @@
+import {
+  conversationCardsMessageSchema,
+  parseCommandEnvelope,
+  type CardDecision,
+  type CommandEnvelope,
+  type ConversationAnswer,
+  type ConversationCard,
+  type ConversationCardsMessage,
+  type WithheldCard,
+} from "@overseer/protocol";
+import { createRoot } from "react-dom/client";
+import { ActionApprovalCard } from "./action-approval-card.tsx";
+import type { ApprovalFiles } from "./approval-files.ts";
+import { Button } from "./button.tsx";
+import { placeOf } from "./chat/conversation.ts";
+import { DraftCard } from "./draft-card.tsx";
+import { PromptApprovalCard, QuestionCard } from "./prompt-cards.tsx";
+import { ReminderCreateCard } from "./reminder-create-card.tsx";
+
+type AnswerType = "ApprovalRespond" | "DraftRespond" | "DraftEdit" | "QuestionRespond";
+type AnswerCard = (card: ConversationCard, type: AnswerType, payload: object) => Promise<void>;
+type Snapshot = Extract<ConversationCardsMessage, { type: "conversation.cards" }>;
+/** A card of this device's own leg, which the app shows itself while it waits. */
+export type OwnCard = { cardId: string } & (ConversationCard extends infer C
+  ? C extends { kind: infer K; card: infer V }
+    ? { kind: K; card: V }
+    : never
+  : never);
+
+const AWAY = "Not connected right now. You can answer as soon as the connection is back.";
+const GONE = "This is not open any more.";
+const NOT_ARRIVED = "Your answer did not arrive. Please answer again.";
+
+/** What the owner decided and, if it was not here, where. */
+function decisionText({ outcome, device }: CardDecision, isHere: boolean): string {
+  const at = isHere ? "" : ` ${placeOf(device)}`;
+  switch (outcome) {
+    case "approved":
+      return `Approved${at}.`;
+    case "declined":
+      return `Declined${at}.`;
+    case "answered":
+      return `Answered${at}.`;
+    case "sending":
+      return `Approved${at}. It is being sent.`;
+    case "sent":
+      return `Approved${at} and sent.`;
+    case "cancelled":
+      return `Cancelled${at}. Nothing was sent.`;
+    case "failed":
+      return `Approved${at}, but it did not work.`;
+    case "uncertain":
+      return `Approved${at}. Nobody knows whether it worked, so check before you ask again.`;
+    case "closed":
+      return "This ended without your answer. Nothing was done.";
+  }
+}
+
+function CardBody({
+  card,
+  decided,
+  answer,
+  files,
+  onEdit,
+}: {
+  card: ConversationCard;
+  decided?: string;
+  answer: AnswerCard;
+  files: ApprovalFiles;
+  onEdit: (draftId: string, isUnsaved: boolean) => void;
+}) {
+  const decide = (decision: "approve" | "deny") =>
+    answer(card, "ApprovalRespond", { approvalId: card.cardId, decision });
+  const respond = (_: unknown, decision: "approve" | "deny") => decide(decision);
+  switch (card.kind) {
+    case "action":
+      return (
+        <ActionApprovalCard
+          approval={card.card}
+          respond={respond}
+          files={{ load: (approvalId, index) => files.load(approvalId, index, card.sessionId) }}
+          decided={decided}
+        />
+      );
+    case "draft":
+      return (
+        <DraftCard
+          draft={card.card}
+          decided={decided}
+          onEdit={onEdit}
+          actions={{
+            // The revision that is on this screen, and no later one.
+            respond: ({ draftId, revision, revisionHash }, action) =>
+              answer(card, "DraftRespond", { draftId, revision, revisionHash, action }),
+            edit: ({ draftId, revision, revisionHash }, change) =>
+              answer(card, "DraftEdit", {
+                draftId,
+                baseRevision: revision,
+                revisionHash,
+                ...change,
+              }),
+          }}
+        />
+      );
+    case "reminder.create":
+      return <ReminderCreateCard create={card.card} respond={respond} decided={decided} />;
+    case "approval":
+      return <PromptApprovalCard approval={card.card} respond={decide} decided={decided} />;
+    case "question":
+      return (
+        <QuestionCard
+          question={card.card}
+          decided={decided}
+          answer={(answers) =>
+            answer(card, "QuestionRespond", { questionId: card.cardId, answers })
+          }
+        />
+      );
+  }
+}
+
+/**
+ * The cards of the owner's other devices. The owner answers them here as they would there, and a
+ * card that was on the screen says what was decided until they close it.
+ */
+export function mountOwnerCards(
+  host: HTMLElement,
+  options: {
+    source: Extract<CommandEnvelope["source"], "android" | "desktop">;
+    files: ApprovalFiles;
+    /** An answer that was not sent for certain says so with `uncertain`. */
+    send(
+      message: ConversationAnswer,
+    ): Promise<{ sent: boolean; reason?: string; uncertain?: boolean }>;
+    /** Another card waits for the owner. */
+    onNew?: () => void;
+    /** A card of this device's own leg was answered on another one, and this says so. */
+    onDecidedElsewhere?: (cardId: string) => void;
+    /** The answer to a card of its own leg came too late. This says what was decided before. */
+    onLateAnswer?: (commandId: string) => void;
+    onChange?: () => void;
+  },
+) {
+  const root = createRoot(host);
+  let own: string | undefined;
+  let isAway = false;
+  let parts: Snapshot[] = [];
+  let open: ConversationCard[] = [];
+  let withheld: WithheldCard[] = [];
+  /** Cards that were on the screen and closed, with what is said instead of the buttons. */
+  let closed = new Map<string, { card: ConversationCard; decision?: CardDecision }>();
+  /** What the app itself shows. */
+  let ownCards = new Map<string, OwnCard>();
+  /** Drafts with text of the owner that is nowhere else. */
+  let unsaved = new Set<string>();
+  /** Cards that were answered here. */
+  let answered = new Set<string>();
+  /** Counts how often a card was opened again, so that its buttons work again. */
+  let openings = new Map<string, number>();
+  const awaited = new Map<
+    string,
+    { message: ConversationAnswer; isLookup: boolean; settle(error?: Error): void }
+  >();
+
+  const isHere = ({ cardId, device }: CardDecision) =>
+    answered.has(cardId) || (device !== undefined && device.sessionId === own);
+
+  const answer: AnswerCard = async (card, type, payload) => {
+    if (isAway) throw new Error(AWAY);
+    const commandId = crypto.randomUUID();
+    const command = parseCommandEnvelope({
+      protocolVersion: 1,
+      sessionId: card.sessionId,
+      provider: "openai",
+      connectionEpoch: card.connectionEpoch,
+      eventId: `${options.source}:${commandId}`,
+      commandId,
+      source: options.source,
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type,
+      taskId: card.taskId,
+      payload,
+    });
+    const message: ConversationAnswer = { type: "conversation.answer", command };
+    const reply = Promise.withResolvers<void>();
+    awaited.set(commandId, {
+      message,
+      isLookup: false,
+      settle(error) {
+        awaited.delete(commandId);
+        if (error) reply.reject(error);
+        else reply.resolve();
+      },
+    });
+    void options.send(message).then(
+      ({ sent, reason, uncertain }) => {
+        // It can have arrived. The next connection asks what became of it.
+        if (sent || uncertain) return;
+        awaited.get(commandId)?.settle(new Error(reason ?? AWAY));
+      },
+      (error: unknown) =>
+        awaited.get(commandId)?.settle(error instanceof Error ? error : new Error(AWAY)),
+    );
+    await reply.promise;
+    if (type !== "DraftEdit") answered.add(card.cardId);
+  };
+
+  function onEdit(draftId: string, isUnsaved: boolean) {
+    if (isUnsaved) return void unsaved.add(draftId);
+    if (!unsaved.delete(draftId)) return;
+    const last = closed.get(draftId);
+    // It was only kept for the text.
+    if (last && !last.decision) closed.delete(draftId);
+    if (last) render();
+  }
+  function dismiss(cardId: string) {
+    closed.delete(cardId);
+    render();
+  }
+  function render() {
+    // What still waits comes first.
+    const shown = [
+      ...open.map((card) => ({ card, decided: undefined, isClosed: false })),
+      ...Array.from(closed.values(), ({ card, decision }) => ({
+        card,
+        decided: decision ? decisionText(decision, isHere(decision)) : GONE,
+        isClosed: true,
+      })),
+    ];
+    host.hidden = !shown.length && !withheld.length;
+    // What is decided asks for nothing. The call and its analysis look at this.
+    host.dataset.visible = String(open.length + withheld.length > 0);
+    root.render(
+      <>
+        {shown.map(({ card, decided, isClosed }) => (
+          <div key={`${card.cardId} ${openings.get(card.cardId) ?? 0}`} className="owner-card">
+            {card.sessionId !== own && (
+              <p className="owner-card__place">Asked {placeOf(card.device)}</p>
+            )}
+            {isAway && !isClosed && (
+              <p className="owner-card__place" role="status">
+                {AWAY}
+              </p>
+            )}
+            <CardBody
+              card={card}
+              decided={decided}
+              answer={answer}
+              files={options.files}
+              onEdit={onEdit}
+            />
+            {isClosed && !unsaved.has(card.cardId) && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="owner-card__close"
+                onClick={() => dismiss(card.cardId)}
+              >
+                Close
+              </Button>
+            )}
+          </div>
+        ))}
+        {withheld.map(({ cardId, device, isConnected }) => (
+          <section key={cardId} className="action-approval-card" aria-label="Waits elsewhere">
+            <h2>Waiting for your answer {placeOf(device)}</h2>
+            <p>
+              You opened something secret there, and this can repeat it. That is why you can read
+              and answer it only {placeOf(device)}.
+            </p>
+            {!isConnected && <p role="status">Overseer is not open there now.</p>}
+          </section>
+        ))}
+      </>,
+    );
+    options.onChange?.();
+  }
+
+  /** Says what was decided, if the card was on this screen. */
+  function decide(decision: CardDecision) {
+    const { cardId, sessionId } = decision;
+    const last = closed.get(cardId);
+    if (last) return void closed.set(cardId, { ...last, decision });
+    const card = open.find((other) => other.cardId === cardId);
+    if (card) return void closed.set(cardId, { card, decision });
+    const mine = ownCards.get(cardId);
+    // The app says itself what became of its own cards that were answered here or ran out.
+    if (!mine || !decision.device || isHere(decision)) return;
+    ownCards.delete(cardId);
+    closed.set(cardId, {
+      card: { ...mine, sessionId, taskId: "own", connectionEpoch: 1 } as ConversationCard,
+      decision,
+    });
+    options.onDecidedElsewhere?.(cardId);
+  }
+  function show(frames: readonly Snapshot[]) {
+    const next = frames.flatMap((frame) => frame.open);
+    const isOpen = new Set(next.map(({ cardId }) => cardId));
+    const wasOpen = new Set(open.map(({ cardId }) => cardId));
+    for (const { decided } of frames) decided.forEach(decide);
+    for (const card of open)
+      if (!isOpen.has(card.cardId) && !closed.has(card.cardId) && unsaved.has(card.cardId))
+        closed.set(card.cardId, { card });
+    // Its answer was not taken after all.
+    for (const cardId of isOpen)
+      if (closed.delete(cardId)) {
+        answered.delete(cardId);
+        openings.set(cardId, (openings.get(cardId) ?? 0) + 1);
+      }
+    open = next;
+    withheld = frames.flatMap((frame) => frame.withheld);
+    render();
+    if (next.some(({ cardId }) => !wasOpen.has(cardId))) options.onNew?.();
+  }
+
+  return {
+    /** Returns whether nobody else has to look at this message. */
+    handleMessage(raw: Record<string, unknown>): boolean {
+      if (raw.type === "conversation.cards") {
+        const frame = conversationCardsMessageSchema.parse(raw) as Snapshot;
+        parts.push(frame);
+        if (frame.more) return true;
+        const frames = parts;
+        parts = [];
+        show(frames);
+        return true;
+      }
+      if (raw.type === "conversation.decided") {
+        const { commandId, decision } = conversationCardsMessageSchema.parse(raw) as Extract<
+          ConversationCardsMessage,
+          { type: "conversation.decided" }
+        >;
+        decide(decision);
+        open = open.filter(({ cardId }) => cardId !== decision.cardId);
+        render();
+        const waiting = awaited.get(commandId);
+        if (waiting) waiting.settle();
+        else options.onLateAnswer?.(commandId);
+        return true;
+      }
+      const waiting = typeof raw.commandId === "string" && awaited.get(raw.commandId);
+      if (!waiting || (raw.type !== "command" && raw.type !== "error")) return false;
+      if (raw.type === "command") waiting.settle();
+      else {
+        const { message } = (raw.error ?? {}) as { message?: string };
+        waiting.settle(new Error(waiting.isLookup ? NOT_ARRIVED : (message ?? NOT_ARRIVED)));
+      }
+      return true;
+    },
+    /** There is a connection to this leg. It also asks what became of answers from before it. */
+    connected(sessionId: string) {
+      own = sessionId;
+      isAway = false;
+      render();
+      for (const [commandId, waiting] of awaited) {
+        waiting.isLookup = true;
+        void options.send({ ...waiting.message, lookup: true }).then(
+          ({ sent, uncertain }) => {
+            if (!sent && !uncertain) awaited.get(commandId)?.settle(new Error(NOT_ARRIVED));
+          },
+          () => undefined,
+        );
+      }
+    },
+    disconnected() {
+      isAway = true;
+      parts = [];
+      render();
+    },
+    /** The app shows this card of its own leg now. */
+    own(card: OwnCard) {
+      ownCards.set(card.cardId, card);
+    },
+    /** Whether this says what was decided about a card of its own leg. */
+    tells: (cardId: string) => closed.has(cardId),
+    /** The owner goes on, so what was decided needs no more room. */
+    settle() {
+      for (const cardId of closed.keys()) if (!unsaved.has(cardId)) closed.delete(cardId);
+      render();
+    },
+    /** The cards of the owner's other devices that are on the screen. */
+    shown: () => ({
+      cards: [...open, ...withheld].map(({ cardId }) => cardId),
+      tasks: open.map(({ taskId }) => taskId),
+      withheldLegs: withheld.map(({ sessionId }) => sessionId),
+    }),
+    /** This app belongs to nobody or to another Overseer now. */
+    reset() {
+      for (const { settle } of awaited.values()) settle(new Error(AWAY));
+      ({ open, withheld, parts } = { open: [], withheld: [], parts: [] });
+      closed = new Map();
+      ownCards = new Map();
+      unsaved = new Set();
+      answered = new Set();
+      openings = new Map();
+      render();
+    },
+  };
+}
