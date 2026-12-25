@@ -33,6 +33,9 @@ import {
   type ShowFilesResult,
 } from "./show-files.ts";
 import { handFiles } from "./worker-files.ts";
+import { chooseLeg } from "./conversation-leg.ts";
+import { ConversationReader } from "./conversation-reader.ts";
+import type { UnsettledCall } from "./conversation-snapshot.ts";
 import { SQLiteError } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
@@ -1931,6 +1934,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : undefined;
   };
   ledger.liveCallId = liveCallId;
+  /** A hang-up that the provider has yet to confirm is no call that anyone is in. */
+  const hasLiveCall = (sessionId: string) => {
+    const creating = creatingOpenAiCalls.get(sessionId);
+    return (
+      liveCallId(sessionId) !== undefined ||
+      (creating !== undefined && !creating.ended && !creating.retryHangup)
+    );
+  };
   /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
@@ -2188,6 +2199,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? options.hindsight?.ownerCard
       : undefined;
   const recallGrant = () => options.hindsight?.recallGrant ?? 0;
+  const listCalls = (sessionId: string) => {
+    try {
+      return callRecords.list(sessionId, callState(sessionId));
+    } catch (error) {
+      // Cards are worth less than the connection that would show them.
+      options.onError?.(error);
+      return [];
+    }
+  };
+  const conversationReader = new ConversationReader({
+    database: ledger.database,
+    conversationId: () => ledger.conversation.id,
+    calls: listCalls,
+    unsettledCalls: () => [
+      ...[...openAiConnections.keys()].flatMap((sessionId): UnsettledCall[] => {
+        const callId = liveCallId(sessionId);
+        return callId ? [[sessionId, callId]] : [];
+      }),
+      ...[...briefsDue].map((key) => JSON.parse(key) as UnsettledCall),
+      ...[...pendingEpisodeRefines.values()].map((call): UnsettledCall => [
+        call.voiceSessionId,
+        call.logicalCallId,
+      ]),
+    ],
+    chooseLeg: ({ deviceId }) =>
+      chooseLeg(ledger, deviceId, (settings) => {
+        const model = operatorModel(settings);
+        return options.operators.brainSelection?.(model) ?? model;
+      }),
+    onError: options.onError,
+  });
+  conversationReader.prepare();
   const ownerBriefingBuilder = new LiveContextBriefingBuilder({
     ownerCard,
     listRecentEpisodes: ({ sessionId, ...opts } = {}) =>
@@ -6243,15 +6286,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   try {
     service = createControlService({
       ...options,
-      sessionCalls: (sessionId) => {
-        try {
-          return callRecords.list(sessionId, callState(sessionId));
-        } catch (error) {
-          // Cards are worth less than the connection that would show them.
-          options.onError?.(error);
-          return [];
-        }
-      },
+      hasLiveCall,
+      sessionCalls: listCalls,
+      conversation: conversationReader,
       retryCallBrief,
       excludeSessionFromHindsight:
         options.excludeSessionFromHindsight &&

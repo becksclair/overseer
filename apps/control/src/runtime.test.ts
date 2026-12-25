@@ -6938,14 +6938,15 @@ test("the first operator tool call waits for its own foreground admission", asyn
       () => runtime.ledger.taskDispatchForCommand(first.commandId)?.state === "completed",
     );
 
+    // Another connection holds the session, and this one is not closed yet.
+    const takenEpoch = runtime.ledger.resumeSessionConnection(sessionId, "openai", "desktop");
+    original.socket.send(JSON.stringify(taskCommand(sessionId, takenEpoch, "forged-task")));
+    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
+    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
+
     replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    original.socket.send(
-      JSON.stringify(taskCommand(sessionId, resumed.connectionEpoch, "forged-task")),
-    );
-    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
-    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
 
     const next = {
       ...taskCommand(sessionId, resumed.connectionEpoch, "next-tool-task"),
