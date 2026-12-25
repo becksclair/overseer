@@ -625,8 +625,6 @@ export function mountActionApprovalCard(
   }
   return {
     show,
-    /** The task whose card still waits for an answer. */
-    waitingTaskId: () => (approval?.state === "pending" ? approval.taskId : undefined),
     clearPending(taskId: string | undefined) {
       if (approval?.state !== "pending") return;
       // A message waits for its answer after the task that wrote it has ended. The daemon says when.

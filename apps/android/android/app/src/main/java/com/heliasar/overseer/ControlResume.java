@@ -96,11 +96,6 @@ final class ControlResume {
         return established && (foreground || (voiceCallId != null && ownsService));
     }
 
-    /** A voice call has its own foreground service, so only a live text connection can stay. */
-    boolean canStayAway() {
-        return ready && voiceCallId == null;
-    }
-
     boolean ownsMedia(String id, int frameEpoch, String serviceId, boolean ownsService) {
         return ready && frameEpoch == epoch && ownsEstablishedMedia(id, serviceId, ownsService);
     }

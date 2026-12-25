@@ -47,20 +47,6 @@ public class ControlResumeTest {
         assertTrue(silent.canResume(true, false));
     }
 
-    @Test public void onlyALiveTextConnectionStaysWhileAnotherAppIsInFront() {
-        ControlResume typed = new ControlResume("thread", "openai", null, 0);
-        assertFalse(typed.canStayAway());
-        typed.session("thread", "android", "openai", 1);
-        typed.ready("thread", 1, false);
-        assertTrue(typed.canStayAway());
-        typed.beginAttempt();
-        assertFalse(typed.canStayAway());
-
-        call.session("thread", "android", "openai", 1);
-        call.ready("thread", 1, false);
-        assertFalse(call.canStayAway());
-    }
-
     @Test public void resumeUsesOnlyTheAppliedCursorAndCurrentServiceForMedia() {
         call.session("thread", "android", "openai", 1);
         call.ready("thread", 1, false);
