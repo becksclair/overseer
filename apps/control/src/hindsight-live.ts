@@ -299,6 +299,12 @@ export class HindsightLiveQueue {
     return false;
   }
 
+  discardAll({ sessionId, threadGeneration }: HindsightScope) {
+    this.receipts.database
+      .query("DELETE FROM hindsight_live_queue WHERE session_id = ? AND thread_generation = ?")
+      .run(sessionId, threadGeneration);
+  }
+
   private discard(sessionId: string, threadGeneration: number, exchange: number) {
     this.receipts.database
       .query(`

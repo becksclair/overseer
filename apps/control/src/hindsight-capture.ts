@@ -121,6 +121,12 @@ export class HindsightIntegration {
     };
   }
 
+  /** Drops what waits for a conversation that is kept out of memory. It is never sent later. */
+  discardCapture(scope: HindsightScope) {
+    this.receipts.skipCapture(scope);
+    this.#live.discardAll(scope);
+  }
+
   async captureLive(scope: HindsightScope, isCurrent: () => boolean) {
     const current = () => !this.#closing && isCurrent() === true;
     while (current()) {

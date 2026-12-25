@@ -240,6 +240,7 @@ import type { WrittenFiles } from "./written-files.ts";
 import { JobAlerts } from "./job-alerts.ts";
 import { workerResultState } from "./worker-results.ts";
 import { PlaceBookmarkStore } from "./place-bookmarks.ts";
+import { mayUsePrivateMemory } from "./private-memory.ts";
 import type { createVisionLane } from "./vision-lane.ts";
 import { OperatorSlot } from "./operator-slot.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
@@ -2897,7 +2898,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const isPrivateConversation = (sessionId: string) =>
     !isPhoneCallSessionId(sessionId) &&
     sessionTrustTier(sessionId) === "owner" &&
-    !isPublicPersona(ledger.personaSnapshot(sessionId));
+    mayUsePrivateMemory(ledger, sessionId, false);
   const canPeekContext = (sessionId: string) => {
     if (
       options.liveContextEnabled === false ||
@@ -6882,7 +6883,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               // Never start owner Hindsight live capture for an external_phone session.
               const capture = existingConnection
                 ? existingConnection.capture
-                : toolContext && isOwnerSession && !intent?.recovering && !recoveringMediaConnection
+                : toolContext &&
+                    isOwnerSession &&
+                    mayUsePrivateMemory(
+                      ledger,
+                      sessionId,
+                      resolvedSessionChannel === "phone_call",
+                    ) &&
+                    !intent?.recovering &&
+                    !recoveringMediaConnection
                   ? options.hindsight?.beginLiveCapture(sessionId)
                   : undefined;
               const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
@@ -9716,7 +9725,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     device?: CallDevice,
     recovering?: OpenAiConnection,
   ): CallAmbient | undefined {
-    if (isPublicPersona(persona)) return;
+    if (!mayUsePrivateMemory(ledger, sessionId, false)) return;
     const { ambient, ownerEventId } = recovering ?? {};
     if (ambient && ownsSessionSince(ledger.database, sessionId, ownerEventId ?? null))
       return ambient;

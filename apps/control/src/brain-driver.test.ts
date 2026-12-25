@@ -2722,7 +2722,69 @@ describe("brain driver", () => {
     },
   );
 
-  test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset"] as const)(
+  test.each(["sky", "marta", "kate-public", "marta-public"])(
+    "only a private persona recalls memories, and is remembered (%s)",
+    async (persona_id) => {
+      const isPrivate = persona_id === "sky" || persona_id === "marta";
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      const ledger = openLedger("brain");
+      ledger.startSessionConnection("typed", "openai", "desktop", { ...SETTINGS, persona_id });
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => errors.push(e);
+      const recalled = {
+        bank_id: bank.environment.OVERSEER_HINDSIGHT_DEV_BANK_ID,
+        viewer: "kate-dev",
+        domains: ["private:kate-dev"],
+        items: [
+          { domain: "private:kate-dev", owner: "kate-dev", text: "The invented iguana is green." },
+        ],
+      };
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        error,
+        "development",
+        async (url, init) =>
+          url.endsWith("/recall") ? Response.json(recalled) : bank.transport(url, init),
+      )!;
+      const stop = startLedgerCapture(ledger, memory, error);
+      fixture.answerTools("It is green.");
+      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+        hindsight: memory,
+      });
+      const owner = await connect(runtime.port!, "typed");
+      try {
+        owner.send(task("typed", owner.epoch, "read", 'call:memory_recall {"query":"iguana"}'));
+        await until(() => outcomes(ledger, "typed").length === 1);
+        const scope = { sessionId: "typed", threadGeneration: 1 };
+        const waiting = () =>
+          ledger.brainTranscripts
+            .readPage(
+              { voiceSessionId: "typed", threadGeneration: 1 },
+              new HindsightReceipts(ledger.database).cursor(scope),
+              100,
+            )
+            .filter((row) => row.capture);
+        await until(() => waiting().length === 0);
+        await memory.close();
+
+        expect(fixture.requests[0]!.tools.includes("memory_recall")).toBe(isPrivate);
+        const outputs = JSON.stringify(fixture.requests.at(-1)!.toolOutputs);
+        expect(outputs.includes("invented iguana")).toBe(isPrivate);
+        expect(captured(ledger, "typed").length).toBeGreaterThan(0);
+        expect(bank.records.length).toBe(isPrivate ? captured(ledger, "typed").length : 0);
+        expect(errors).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(
     "ordinary Live capture through a loopback call and durable receipts (%s)",
     async (scenario) => {
       using timers = stoppedClock();
@@ -2803,8 +2865,13 @@ describe("brain driver", () => {
         },
       );
       runtime = started;
+      if (scenario === "public")
+        ledger.startSessionConnection(sessionId, "openai", "desktop", {
+          ...SETTINGS,
+          persona_id: "kate-public",
+        });
       const owner = await connect(runtime.port!, sessionId, {
-        type: "start",
+        type: scenario === "public" ? "resume" : "start",
         owner: "desktop",
         ...(scenario === "named" && { callDevice: { kind: "desktop", name: "Synthetic host" } }),
       });
@@ -2905,6 +2972,7 @@ describe("brain driver", () => {
           expect(queued()).toHaveLength(0);
         } else {
           expect(queued()).toHaveLength(scenario === "t3" ? 2 : 0);
+          expect(receipts.find(liveId("user:100"))).toBeNull();
           expect(texts()).toEqual([]);
         }
         expect(errors).toEqual([]);

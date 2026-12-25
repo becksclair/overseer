@@ -135,6 +135,20 @@ export class HindsightReceipts {
     );
   }
 
+  /** Passes everything stored so far without sending it. */
+  skipCapture({ sessionId, threadGeneration }: HindsightScope) {
+    this.database
+      .query(`
+      INSERT INTO hindsight_capture_cursors (session_id, thread_generation, sequence)
+      SELECT voice_session_id, thread_generation, MAX(sequence) FROM brain_transcript_entries
+      WHERE voice_session_id = ? AND thread_generation = ?
+      GROUP BY voice_session_id, thread_generation
+      ON CONFLICT (session_id, thread_generation) DO UPDATE
+        SET sequence = MAX(sequence, excluded.sequence)
+    `)
+      .run(sessionId, threadGeneration);
+  }
+
   captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {
     return this.database
       .query<{ committed_at: string }, [string, number, number]>(`

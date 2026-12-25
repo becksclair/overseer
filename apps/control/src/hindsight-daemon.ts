@@ -13,6 +13,7 @@ import type { HindsightProfile } from "./hindsight-profile.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { HindsightReceipts, type HindsightScope } from "./hindsight-receipts.ts";
+import { isWithheldFromMemory, mayUsePrivateMemory } from "./private-memory.ts";
 
 type CaptureScope = { voiceSessionId: string; threadGeneration: number };
 type CaptureFeed = {
@@ -60,20 +61,19 @@ export function startLedgerCapture(
   ledger: Ledger,
   hindsight: HindsightIntegration,
   onError: () => void,
-  isExcluded?: (scope: HindsightScope) => boolean,
 ) {
   return startHindsightCapture({
     database: ledger.database,
     feed: ledger.brainTranscripts,
     hindsight,
     isCurrent: ({ sessionId, threadGeneration }) => {
-      if (isExcluded?.({ sessionId, threadGeneration })) return false;
       const generation = ledger.operatorGeneration(sessionId);
       return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
     },
     isLiveCurrent: ({ sessionId, threadGeneration }) =>
-      !isExcluded?.({ sessionId, threadGeneration }) &&
       ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration,
+    isKeptOut: (scope) =>
+      !mayUsePrivateMemory(ledger, scope.sessionId) || isWithheldFromMemory(ledger, scope),
     onError,
   });
 }
@@ -84,6 +84,7 @@ export function startHindsightCapture({
   hindsight,
   isCurrent,
   isLiveCurrent,
+  isKeptOut = () => false,
   onError,
 }: {
   database: Database;
@@ -91,6 +92,8 @@ export function startHindsightCapture({
   hindsight: HindsightIntegration;
   isCurrent: (scope: HindsightScope) => boolean;
   isLiveCurrent?: (scope: HindsightScope) => boolean;
+  /** The conversation is not for memory. Unlike one that is not current, it loses what waits. */
+  isKeptOut?: (scope: HindsightScope) => boolean;
   onError: () => void;
 }) {
   const pending = database
@@ -167,13 +170,24 @@ export function startHindsightCapture({
       });
   }
 
-  function schedule(key: string, capture: () => Promise<"retry" | undefined>) {
+  /** Asked before each write: a conversation can leave memory while its turns are being sent. */
+  const maySend = (scope: HindsightScope) => !stopped && !isKeptOut(scope);
+
+  function schedule(
+    key: string,
+    scope: HindsightScope,
+    capture: () => Promise<"retry" | undefined>,
+  ) {
     if (stopped) return;
     // A new eligible turn can retry a pre-write outage immediately. A reserved write is never replayed.
     clearTimeout(retry);
     retry = undefined;
     delayMs = captureRetryDelayMs;
-    queue.set(key, capture);
+    queue.set(key, async () => {
+      const result = await capture();
+      if (stopped || !isKeptOut(scope)) return result;
+      hindsight.discardCapture(scope);
+    });
     startDrain();
   }
 
@@ -181,7 +195,7 @@ export function startHindsightCapture({
     const key = brainThreadId(voiceSessionId, threadGeneration);
     const first = stopAnswers.get(key);
     const scope = { sessionId: voiceSessionId, threadGeneration };
-    schedule("brain:" + key, () =>
+    schedule("brain:" + key, scope, () =>
       hindsight.capture(
         scope,
         (_, after, limit) => {
@@ -201,7 +215,7 @@ export function startHindsightCapture({
               : row;
           });
         },
-        () => !stopped && isCurrent(scope) === true,
+        () => maySend(scope) && isCurrent(scope) === true,
       ),
     );
   }
@@ -211,8 +225,8 @@ export function startHindsightCapture({
   const unsubscribeLive =
     isLiveCurrent &&
     hindsight.onLiveCommitted((scope) => {
-      schedule("live:" + brainThreadId(scope.sessionId, scope.threadGeneration), () =>
-        hindsight.captureLive(scope, () => !stopped && isLiveCurrent(scope) === true),
+      schedule("live:" + brainThreadId(scope.sessionId, scope.threadGeneration), scope, () =>
+        hindsight.captureLive(scope, () => maySend(scope) && isLiveCurrent(scope) === true),
       );
     });
 
