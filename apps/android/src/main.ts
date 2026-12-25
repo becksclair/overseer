@@ -1862,6 +1862,10 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       if (!event.payload.queued) acceptedTaskId = activeTaskId = event.taskId;
       updateComposer();
       break;
+    case "TaskDisplay":
+      // Something she was asked to show, so a call does not leave it behind the closed drawer.
+      if (!replay && event.payload.assets.length) chatDrawerController.open();
+      break;
     case "TaskQuestion":
     case "TaskApprovalRequired":
       if (!replay) showPendingPrompt(event);

@@ -114,7 +114,8 @@ export async function importDisplayAsset(
   input: { sessionId: string; threadId: string; source: OperatorAssetSource },
 ): Promise<DisplayAsset> {
   const { sessionId, threadId, source } = input;
-  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_:-]{0,255}$/.test(threadId))
+  // It names a folder or a file prefix below, except for bytes. The Brain's threads have a "/".
+  if (source.type !== "bytes" && !/^[a-zA-Z0-9_][a-zA-Z0-9_:-]{0,255}$/.test(threadId))
     throw new Error("Invalid operator thread identity");
   const title = source.title.trim().slice(0, 200) || "Attachment";
   let bytes: Buffer;

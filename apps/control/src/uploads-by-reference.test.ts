@@ -116,7 +116,7 @@ async function startUploads() {
     onCleanup(() => socket.close());
     return {
       socket,
-      async upload(filename: string, body: string) {
+      async upload(filename: string, body: string | Uint8Array<ArrayBuffer>) {
         const response = await fetch(
           `http://127.0.0.1:${port}/v1/sessions/${sessionId}/attachments`,
           {
@@ -177,6 +177,8 @@ async function startUploads() {
     stored,
   };
 }
+
+const show = (id: string): Call => ["show_in_conversation", { files: [`overseer-file:${id}`] }];
 
 const send = (to: string, reference: string): Call => [
   "spawn_agent",
@@ -268,4 +270,37 @@ test("a reference works only for a file the owner sent in this conversation", as
   owner.approve(await owner.card());
   await turn;
   expect(uploads.received).toEqual([Buffer.from("Not sent yet").toString("base64")]);
+}, 20_000);
+
+test("a picture she shows reaches the conversation, and she learns whether it is on screen", async () => {
+  const uploads = await startUploads();
+  const owner = await uploads.owner("show");
+  const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+  const picture = await owner.upload("lighthouse.png", png);
+  const letter = await owner.upload("letter.txt", HOSTILE);
+  type Shown = { type: string; sequence: number; payload: { assets: { title: string }[] } };
+  const displays = () =>
+    owner.socket.messages
+      .filter(({ type }) => type === "event")
+      .map(({ event }) => event as Shown)
+      .filter(({ type }) => type === "TaskDisplay");
+
+  const turn = owner.say("shown", "Show me this", [picture], [show(picture)]);
+  await until(() => displays().length === 1);
+  const [display] = displays();
+  expect(display?.payload.assets).toMatchObject([{ title: "lighthouse.png", kind: "image" }]);
+  // What the app sends for an event it only received does not count as shown.
+  for (const seen of [false, true])
+    owner.socket.send({
+      ...command("show", owner.socket.epoch, `ack-${seen}`),
+      type: "ClientAck",
+      payload: { throughSequence: display!.sequence, ...(seen && { seen }) },
+    });
+  const answer = (await turn).at(-1)!.text;
+  expect(answer).toContain("lighthouse.png");
+  expect(answer).toContain(String.raw`\"onScreen\":true`);
+
+  const refused = await owner.say("text", "Show me the letter", [letter], [show(letter)]);
+  expect(refused.at(-1)?.text).toContain("is not a picture, video or sound");
+  expect(displays()).toHaveLength(1);
 }, 20_000);
