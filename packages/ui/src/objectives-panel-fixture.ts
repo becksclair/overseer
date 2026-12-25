@@ -265,6 +265,17 @@ export const objectiveScenes = {
     },
     origin: null,
   },
+  "removed-question": {
+    objective: {
+      ...lampReturn,
+      isUnconfirmed: true,
+      nextWakeAt: undefined,
+      lastCheck: undefined,
+      failedChecks: undefined,
+      waitingFor: { ...learned("Do you want the voucher or the money?"), kind: "owner" },
+    },
+    origin: lampDetail.origin,
+  },
   paused: {
     objective: {
       ...lampReturn,

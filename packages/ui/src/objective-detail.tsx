@@ -47,8 +47,9 @@ function NeedsYou({
   /** Without it, going on is no answer. */
   onGoOn?: () => void;
 }) {
-  const { isPaused, waitingFor } = objective;
+  const { isPaused, isUnconfirmed, waitingFor } = objective;
   const waits = waitingFor && <Learned text={waitingFor} />;
+  const answer = needsOwnerWords(objective) && "It still needs your answer: ";
   return (
     <section className="objectives__needs-you" data-paused={isPaused}>
       <h3>
@@ -65,13 +66,21 @@ function NeedsYou({
           {waitingFor && (
             <p>
               {waitingFor.kind !== "owner" && "Before that it was waiting: "}
-              {needsOwnerWords(objective) && "It still needs your answer: "}
+              {answer}
               {waits}
             </p>
           )}
         </>
       ) : (
-        <p>{waits}</p>
+        <>
+          {isUnconfirmed && answer && (
+            <p>Something behind this plan was removed. Should it go on?</p>
+          )}
+          <p>
+            {isUnconfirmed && answer}
+            {waits}
+          </p>
+        </>
       )}
       {onGoOn ? (
         <div className="objectives__actions">
@@ -250,8 +259,9 @@ export function ObjectiveView({
   const { latest, result, endedAt } = objective;
   const isOpen = isObjectiveOpen(objective);
   const needsOwner = isOpen && (objective.isPaused || waitingFor?.kind === "owner");
-  /** A question waits for the owner's words. A pause on top of it does not. */
-  const canGoOn = needsOwner && (objective.isPaused || !needsOwnerWords(objective));
+  /** A question waits for the owner's words. A pause or a plan to confirm on top of it does not. */
+  const isHeld = objective.isPaused || objective.isUnconfirmed;
+  const canGoOn = needsOwner && (isHeld || !needsOwnerWords(objective));
   const isLong = steps.length + evidence.length >= LONG_PAGE;
   const done = steps.filter(({ status }) => status === "done").length;
   const update = (changes: Omit<ObjectiveUpdate, "expectedRevision">) =>

@@ -118,6 +118,15 @@ test("what it needs from the owner stands before everything else", async () => {
   );
   expectInOrder(paused, ["Paused", "It still needs your answer: The shop offers", "Go on"]);
   expect(paused).not.toContain("Please answer in the chat.");
+  const unconfirmed = plain(scene("removed-question"));
+  expectInOrder(unconfirmed, [
+    "Needs you",
+    "Something behind this plan was removed. Should it go on?",
+    "It still needs your answer: Do you want the voucher",
+    "Go on",
+  ]);
+  expect(unconfirmed).not.toContain("Please answer in the chat.");
+  expect(plain(scene("removed"))).not.toContain("Something behind this plan");
   expectInOrder(plain(scene("paused")), [
     "Paused",
     "Nothing happens until you let it go on.",
