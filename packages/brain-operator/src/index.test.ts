@@ -4157,6 +4157,7 @@ describe("Fireworks foreground Brain", () => {
       ...["Rich Text Document", "Web Page (.html)"].map((label, i) => ({
         id: 60 + i,
         role: "menu_item",
+        layer: "menu",
         states: [],
         label,
         box: [10, 20 * i, 100, 18],
@@ -4217,6 +4218,75 @@ describe("Fireworks foreground Brain", () => {
     expect(note(2)).toContain("No menu command matched");
     expect(note(3)).toContain("A listed menu command can be pressed now");
     expect(note(3)).not.toContain("Answer now");
+  });
+
+  /** The system note after these results of one reply. */
+  async function noteAfter(...results: object[]) {
+    const { fixture, tools, run } = await desktopSetup();
+    const names = ["desktop_list_menu_commands", "desktop_click"];
+    tools.tools = names.map((name) => ({ ...tools.tools[0]!, name }));
+    const left = [...results];
+    tools.invoke = async () => desktopObservation({ isCurrent: () => true, data: left.shift() });
+    let content = "";
+    fixture.inspect((messages) => {
+      if (fixture.requests.length === 1)
+        return desktopProposal(
+          ...results.map((result, at): [string, string, string] => [
+            "call-" + at,
+            names["commands" in result ? 0 : 1]!,
+            "{}",
+          ]),
+        );
+      const last = messages.at(-1);
+      if (last?.role === "system") content = String(last.content);
+      fixture.answer(() => "Done.");
+    });
+    await run();
+    expect(left).toEqual([]);
+    return content;
+  }
+
+  test("desktop says only what holds for the menu lists of one reply", async () => {
+    const menu = { kind: "menu", observationId: "o1", commands: [] as object[], remaining: 0 };
+    const pdf = { ...menu, commands: [{ id: 31, command: "File > Export as PDF…" }] };
+    const off = { ...menu, commands: [{ id: 5, command: "Edit > Paste", disabled: true }] };
+    expect(await noteAfter(off)).toContain("Every listed menu command is disabled");
+    const mixed = await noteAfter(pdf, menu);
+    expect(mixed).toContain("can be pressed now");
+    expect(mixed).not.toContain("No menu command matched");
+    const clicked = {
+      kind: "action",
+      completed: true,
+      effect: "changed",
+      ...observedView("Draft"),
+    };
+    expect(await noteAfter(pdf, clicked)).not.toContain("can be pressed now");
+  });
+
+  test("desktop keeps a search for typed text and a window's own menu bar out of the history", async () => {
+    const page = observedView("Letter");
+    page.observation.elements.push(
+      ...["File", "Edit"].map((label, i) => ({
+        id: 60 + i,
+        role: "menu_item",
+        states: [],
+        label,
+        box: [10, 20 * i, 100, 18],
+      })),
+    );
+    const { history, wire } = await actionSequence([
+      ["observe", {}, page],
+      ["inspect_elements", { observation: "o1", find: "came" }, { kind: "elements", elements: [] }],
+      ["type", { text: "Dear Mum the results came back" }, page],
+      [
+        "inspect_elements",
+        { observation: "o1", find: "results came back" },
+        { kind: "elements", elements: [] },
+      ],
+      ["observe", {}, page],
+    ]);
+    expect(JSON.stringify(history.at(-1))).not.toMatch(/came|searchedFor|offeredChoices/u);
+    expect(wire.join()).not.toContain("An open list shows");
   });
 
   test("desktop remembers the title of a command pressed from another look", async () => {
@@ -4703,7 +4773,13 @@ describe("Fireworks foreground Brain", () => {
   test("desktop remembers earlier choices and readbacks only on this dispatch's wire", async () => {
     const source = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
-    const menu = { id: 88, role: "menu_item", label: "Open Folder", box: [25, 30, 70, 25] };
+    const menu = {
+      id: 88,
+      role: "menu_item",
+      layer: "menu",
+      label: "Open Folder",
+      box: [25, 30, 70, 25],
+    };
     const { wire, history, events, transcripts, manager, operator, tools, open } =
       await actionSequence([
         ["observe", {}, source],

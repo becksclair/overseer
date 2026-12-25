@@ -122,7 +122,41 @@ test("another look shows no commands when none were listed or none are left", as
   observation = (await observe()).id;
   await invoke(LIST, { observation, find: "PDF" });
   service.menus.commands = [command("File/Save…")];
-  expect(await invoke("desktop_observe", {})).not.toHaveProperty("menuCommands");
+  const gone = await invoke("desktop_observe", {});
+  expect(gone).not.toHaveProperty("menuCommands");
+  expect(gone).toMatchObject({ menuNote: expect.stringMatching(/^1 menu commands .* gone/u) });
+});
+
+test("repeated commands keep their warnings and fit on a page", async () => {
+  service.menus.commands = Array.from({ length: 900 }, (_, at) =>
+    command(`Bookmarks/${"Folder ".repeat(4)}/Page ${at}`),
+  );
+  for (let skip: number | undefined = 0; skip !== undefined;) {
+    const page = await invoke(LIST, { observation, skip });
+    skip = page.kind === "menu" ? page.next : undefined;
+  }
+  Object.assign(service.menus, { focused: false, complete: false });
+  const again = await invoke("desktop_observe", {});
+  if (again.kind !== "observation") throw new Error(again.kind);
+  const shown = again.menuCommands!.length;
+  expect(shown).toBeLessThan(900);
+  expect(again.menuNote).toContain(`${900 - shown} more commands`);
+  expect(again.menuNote).toMatch(/does not have the keyboard.*can be missing/u);
+  const { id } = again.observation;
+  expect(await invoke(PRESS, { observation: id, command: shown })).toMatchObject({
+    code: "UnknownCommand",
+  });
+});
+
+test("a look still works, and says so, when the menus cannot be read again", async () => {
+  await invoke(LIST, { observation });
+  service.menu = () => refusal("InvalidRequest", "no menu");
+  const again = await invoke("desktop_observe", {});
+  expect(again).toMatchObject({
+    kind: "observation",
+    menuNote: expect.stringContaining("could not be read again"),
+  });
+  expect(again).not.toHaveProperty("menuCommands");
 });
 
 test("a press sends the listed command and spends the observation", async () => {
@@ -211,6 +245,6 @@ test("a TextEdit window says that its formats are in the menu bar", async () => 
   expect((await observe()).note ?? "").not.toContain("Make Plain Text");
   service.windows[0]!.app_id = "com.apple.TextEdit";
   expect((await observe({ pid: 42, window_id: 7 })).note).toContain(
-    "Make Plain Text in the Format menu",
+    "Format menu has Make Plain Text",
   );
 });

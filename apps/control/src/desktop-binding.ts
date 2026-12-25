@@ -1459,9 +1459,9 @@ export function bindDesktop(
       if (name === PRESS_MENU && group.menuListed)
         return skipped(
           "UnknownCommand",
-          "You had not read the menu list from this same turn yet, so nothing was pressed. Choose from it now.",
+          "You had not read the menu commands from this same turn yet, so nothing was pressed. Choose from them now.",
         );
-      if (name === MENU) group.menuListed = true;
+      if (name === MENU || name === OBSERVE) group.menuListed = true;
     }
     if (oneLook && observed && name !== INSPECT)
       return skipped(

@@ -1845,8 +1845,21 @@ function quietMenu() {
         commands: [{ id: 3, command: "File > Export" }],
         remaining: 0,
       };
-    pressed.push((args as { command: number }).command);
     const id = (fixture.state.latest = "o" + ++views);
+    if (name === "desktop_observe")
+      return {
+        kind: "observation",
+        observation: {
+          id,
+          width: 1,
+          height: 1,
+          window: draft,
+          elements: [],
+          png: Uint8Array.of(1),
+        },
+        menuCommands: [{ id: 3, command: "File > Revert" }],
+      } as unknown as SkyDesktopResult;
+    pressed.push((args as { command: number }).command);
     return {
       kind: "action",
       action: name,
@@ -1885,6 +1898,18 @@ test("a command cannot be chosen from a list that was asked for in the same turn
   const { batch, list, press, pressed } = quietMenu();
   const [listed, guessed] = batch([list(), press()]);
   expect(await stepData(listed!)).toMatchObject({ kind: "menu" });
+  expect(await stepData(guessed!)).toMatchObject({ kind: "refused", code: "UnknownCommand" });
+  expect(pressed).toEqual([]);
+  expect(await stepData(batch([press()])[0]!)).toMatchObject({ kind: "action" });
+});
+
+test("nor from one that comes with a look in the same turn, even under a guessed id", async () => {
+  const { batch, press, pressed } = quietMenu();
+  const guess = { observation: "o1", command: 3 };
+  const [, guessed] = batch([
+    ["desktop_observe", {}],
+    ["desktop_press_menu_command", guess],
+  ]);
   expect(await stepData(guessed!)).toMatchObject({ kind: "refused", code: "UnknownCommand" });
   expect(pressed).toEqual([]);
   expect(await stepData(batch([press()])[0]!)).toMatchObject({ kind: "action" });

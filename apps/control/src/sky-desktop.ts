@@ -159,6 +159,7 @@ export type SkyDesktopResult =
       behind?: SkyDesktopWindow[];
       /** Commands listed for the previous look at this window that its app still has. */
       menuCommands?: SkyDesktopMenuCommand[];
+      menuNote?: string;
     }
   | { kind: "screen"; screen: SkyDesktopScreen; omitted: number }
   | {
@@ -307,6 +308,8 @@ const SETTLE_AGAIN_MS = 250;
 const MAX_WINDOWS = 100;
 /** Bounds the text of one list or page. The number of elements is not bounded. */
 const MAX_ELEMENT_CHARS = 16_000;
+/** For repeating a menu list with a finished look. A menu is usually read in under 100 ms. */
+const MENU_AGAIN_MS = 2_000;
 const MAX_LABEL_CHARS = 200;
 const MAX_TERMINAL_CHARS = 800;
 
@@ -534,7 +537,7 @@ export function skyDesktop(
     if ("code" in found) return refused(found.code, attached(found.windows));
     const earlier = latest;
     const { observed, png } = await see(found.window, live);
-    const menuCommands = await listAgain(observed, earlier, live);
+    const menu = await listAgain(observed, earlier, live);
     if (!isLive(live)) {
       png.fill(0);
       return cancelled(false);
@@ -543,7 +546,7 @@ export function skyDesktop(
       kind: "observation" as const,
       observation: view(observed, png, args.find),
       ...around(windows, found.window),
-      ...(menuCommands?.length && { menuCommands }),
+      ...menu,
     };
   }
 
@@ -554,12 +557,29 @@ export function skyDesktop(
     if (!shot.capabilities.has("mac.menu.v1")) return;
     const { commands, shown } = earlier.menu;
     const listed = new Set([...shown].map((id) => commands[id]!.path.join(" > ")));
-    // The look itself succeeded. Without a menu she can still list the commands herself.
-    const menu = await native.menu(window, shot, live).catch(() => undefined);
-    if (!menu) return;
+    // The look itself succeeded, so a slow or refused menu must not hold it up.
+    const signal = AbortSignal.any([live.signal, AbortSignal.timeout(MENU_AGAIN_MS)]);
+    const menu = await native.menu(window, shot, { ...live, signal }).catch(() => undefined);
+    if (!menu)
+      return {
+        menuNote: "The menu commands listed before could not be read again. List them again.",
+      };
     const rows = menuRows(menu).filter(({ command }) => listed.has(command));
-    observed.menu = { ...menu, shown: new Set(rows.map(({ id }) => id)) };
-    return rows;
+    const page = pageRows(rows, menu);
+    observed.menu = { ...menu, shown: new Set(page.commands.map(({ id }) => id)) };
+    const gone = listed.size - new Set(rows.map(({ command }) => command)).size;
+    const menuNote = [
+      gone > 0 && `${gone} menu commands listed before are gone or have another title now.`,
+      page.remaining > 0 &&
+        `${page.remaining} more commands listed before are not repeated here. List them again to use one.`,
+      page.commands.length > 0 && page.note,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return {
+      ...(page.commands.length && { menuCommands: page.commands }),
+      ...(menuNote && { menuNote }),
+    };
   }
 
   /** A picture of everything, which no input can be aimed at. */
@@ -2649,7 +2669,7 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
 const appNotes = new Map([
   [
     "com.apple.textedit",
-    "TextEdit saves a document only in formats of its current kind. Make Plain Text in the Format menu is there while the document is rich text, and Make Rich Text while it is plain.",
+    "TextEdit saves a document only in formats of its current kind. Its Format menu has Make Plain Text while the document is rich text, and Make Rich Text while it is plain.",
   ],
 ]);
 
@@ -2773,6 +2793,12 @@ function pageMenu(menu: SkyMenu, find: string | undefined, skip: number) {
         !wanted || plainly(`${command}\n${shortcut ?? ""}`).includes(wanted),
     )
     .slice(skip);
+  const page = pageRows(rows, menu);
+  return { ...page, ...(page.remaining && { next: skip + page.commands.length }) };
+}
+
+/** As many commands as fit, and what to know about the menus they came from. */
+function pageRows(rows: SkyDesktopMenuCommand[], menu: SkyMenu) {
   let left = MAX_ELEMENT_CHARS;
   const end = rows.findIndex((row, index) => {
     left -= JSON.stringify(row).length + 1;
@@ -2788,7 +2814,6 @@ function pageMenu(menu: SkyMenu, find: string | undefined, skip: number) {
   return {
     commands,
     remaining,
-    ...(remaining && { next: skip + commands.length }),
     ...(notes.length && { note: notes.join(" ") }),
   };
 }

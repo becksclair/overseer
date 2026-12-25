@@ -510,6 +510,7 @@ function readEvidence({ original, data }: Frame) {
     inFront: undefined,
     behind: undefined,
     menuCommands: undefined,
+    menuNote: undefined,
     activeWindow:
       active && typeof active === "object" ? { ...active, observedAtMs: undefined } : undefined,
     repeatedRoute: undefined,
@@ -953,16 +954,21 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
 function openChoices(data: unknown): unknown[] {
   const { observation } = (data ?? {}) as { observation?: { elements?: unknown } };
   if (!Array.isArray(observation?.elements)) return [];
-  return observation.elements.filter((row) => row?.role === "menu_item");
+  return observation.elements.filter((row) => row?.role === "menu_item" && row.layer === "menu");
 }
 
 const openListNote =
-  "An open list shows every choice its control has now, and a click outside it only closes the list. If what you need is missing, the app's menu bar may change it (desktop_list_menu_commands). Close an open dialog first.";
+  "An open list shows every choice its control has now, and a click outside it only closes the list.";
+const menuBarNote =
+  " If what you need is missing, the app's menu bar may change it (desktop_list_menu_commands). Close an open dialog first.";
 
 /** What a search or an open menu offered. The next step no longer sees it, and without this
  * she looks for the same missing choice again. The count covers names that are left out. */
 function choicesSeen({ original, data }: Frame, name: (label: string) => string | undefined) {
-  const { kind, commands, elements, remaining, next } = (data ?? {}) as Record<string, unknown>;
+  const { kind, commands, elements, remaining, next, observation } = (data ?? {}) as Record<
+    string,
+    unknown
+  >;
   const labels = (rows: unknown[], key: "command" | "label") =>
     rows.slice(0, 12).flatMap((row) => {
       const label = (row as Record<string, unknown> | null)?.[key];
@@ -973,7 +979,7 @@ function choicesSeen({ original, data }: Frame, name: (label: string) => string 
         .replaceAll(/…$|\s*\(\.\w+\)/gu, "");
       return name(title) ?? [];
     });
-  const { find, skip } = original.arguments;
+  const { find, skip, cursor } = original.arguments;
   const searchedFor = typeof find === "string" ? name(find) : undefined;
   if (kind === "menu" && Array.isArray(commands)) {
     const [on, off] = [false, true].map((disabled) =>
@@ -986,11 +992,16 @@ function choicesSeen({ original, data }: Frame, name: (label: string) => string 
       unavailableMenuCommands: labels(off!, "command"),
     };
   }
-  if (kind === "elements" && searchedFor && Array.isArray(elements) && !next)
+  if (kind === "elements" && searchedFor && Array.isArray(elements) && !next && !cursor)
     return { searchedFor, matches: elements.length };
   const offered = openChoices(data);
+  // A search or a crowded window lists only some of the choices.
+  const whole = !find && !(observation as { omitted?: unknown } | undefined)?.omitted;
   if (offered.length)
-    return { choiceCount: offered.length, offeredChoices: labels(offered, "label") };
+    return {
+      choiceCount: whole ? offered.length : undefined,
+      offeredChoices: labels(offered, "label"),
+    };
 }
 
 function pixel(value: unknown) {
@@ -1778,7 +1789,10 @@ type EnteredName = { full: string; stem?: string };
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
 class StepHistory {
-  constructor(readonly canPair: boolean) {}
+  constructor(
+    readonly canPair: boolean,
+    readonly menus: boolean,
+  ) {}
 
   readonly #steps: PriorStep[] = [];
   // All edits remain masked in UI labels. A native name readback establishes
@@ -2190,7 +2204,7 @@ class StepHistory {
       refusedDrag = false,
       repeatedRoute = false,
       offers = false,
-      menu: "listed" | "empty" | undefined;
+      menu: "listed" | "disabled" | "empty" | undefined;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       const step = frame.fileStep;
@@ -2204,8 +2218,11 @@ class StepHistory {
       reads.add(kind);
       listedWindow ||= kind === "windows" && Array.isArray(row?.windows) && row.windows.length > 0;
       offers ||= openChoices(row).length > 0;
-      if (row?.kind === "menu")
-        menu = Array.isArray(row.commands) && row.commands.length > 0 ? "listed" : "empty";
+      if (row?.kind === "menu" && Array.isArray(row.commands) && menu !== "listed") {
+        if (row.commands.some((command) => command?.disabled !== true)) menu = "listed";
+        else if (row.commands.length > 0) menu = "disabled";
+        else menu ??= "empty";
+      }
       checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
       repeatedPage ||= step?.repeatedPage === true;
       // An empty search, a later page and a hidden or skipped entry say
@@ -2255,11 +2272,19 @@ class StepHistory {
         ));
     // Only the app name survives a read without pixels. A refresh still goes
     // through the host's current window selection and normal target checks.
-    const refresh = menu
-      ? (menu === "listed"
-          ? " A listed menu command can be pressed now, with this list's observationId."
-          : " No menu command matched.") +
-        " desktop_observe({}) shows the same window again, and the listed commands with it."
+    // An input uses up the observation a menu list belongs to.
+    const menuNote =
+      menu &&
+      frames.every((frame) => desktopRead(frame.original.name)) &&
+      {
+        listed: " A listed menu command can be pressed now, with this list's observationId.",
+        disabled: " Every listed menu command is disabled at the moment.",
+        empty: " No menu command matched.",
+      }[menu];
+    const refresh = menuNote
+      ? menuNote +
+        " desktop_observe({}) shows the same window again" +
+        (menu === "empty" ? "." : ", and the listed commands with it.")
       : previousApp &&
           !frames.some((frame) => frame.image) &&
           !verified &&
@@ -2268,6 +2293,7 @@ class StepHistory {
           frames.every((frame) => desktopRead(frame.original.name))
         ? " If you need the same window again, use desktop_observe({}) for a fresh view and check its identity. A document title is not an app name."
         : "";
+    const listNote = openListNote + (this.menus ? menuBarNote : "");
     const notice = (text: string) => ({
       role: "system",
       content:
@@ -2469,7 +2495,7 @@ class StepHistory {
     if (repeatedRoute)
       return (
         change +
-        (offers ? "\n" + openListNote : "") +
+        (offers ? "\n" + listNote : "") +
         "\nThese controls look familiar. Compare the current result with the request. If exporting a whole document and the preview shows only a selection, change the export setting or clear the selection. If an open dialog can still complete the step, use its controls directly instead of dismissing and reopening the same menu or dialog. Otherwise try a different step, or if blocked, report verified progress and the specific obstacle."
       );
     if (emptyListing || repeatedPage) {
@@ -2483,9 +2509,9 @@ class StepHistory {
     }
     if (refresh)
       return notice(
-        menu ? "Use the checked facts." : "Use the checked facts. Answer now if complete.",
+        menuNote ? "Use the checked facts." : "Use the checked facts. Answer now if complete.",
       );
-    return offers && !onlyReads ? notice(openListNote) : change;
+    return offers && !onlyReads ? notice(listNote) : change;
   }
 
   add(step: PriorStep, single: boolean, capturedApp?: string) {
@@ -2572,7 +2598,9 @@ class StepHistory {
         proofKind?: string;
         folderName?: string;
         sourceFolderName?: string;
+        input?: string;
         searchedFor?: string;
+        matches?: number;
         menuCommands?: string[];
         unavailableMenuCommands?: string[];
         offeredChoices?: string[];
@@ -2618,6 +2646,11 @@ class StepHistory {
       if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
+      // A check for typed text can search for a part of it, which no mask can recognise.
+      if (step.input === "inspect_elements" && edits.size) {
+        delete clean.searchedFor;
+        delete clean.matches;
+      }
       if (!allowed(clean.searchedFor)) delete clean.searchedFor;
       for (const key of ["menuCommands", "unavailableMenuCommands", "offeredChoices"] as const) {
         const names = step[key]?.filter(allowed);
@@ -2878,6 +2911,7 @@ export class ObservationRun {
     )
       this.#steps = new StepHistory(
         this.#names.includes("desktop_list_folder") && this.#names.includes("desktop_observe"),
+        this.#names.includes(MENU_COMMANDS),
       );
   }
 
@@ -3816,7 +3850,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|searchedFor|(?:unavailableM|m)enuCommands|offeredChoices|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|filesWritten|inputsSince|quietSeconds|alertShown|searchedFor|(?:unavailableM|m)enuCommands|menuNote|choiceCount|offeredChoices|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
