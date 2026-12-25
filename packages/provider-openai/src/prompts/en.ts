@@ -136,6 +136,8 @@ export type OpenAiLivePrompts = {
   readonly visualClearedNote: string;
   readonly visualFailedNote: string;
   readonly visualAlreadyAnswered: string;
+  /** `asked` is what the caller said that led to the look. */
+  readonly lookFailed: (asked: string, reason: string) => string;
   readonly desktopRetired: string;
   readonly desktopExpired: string;
   readonly desktopPending: string;
@@ -314,6 +316,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   visualFailedNote: "Visual inspection failed and is no longer active.",
   visualAlreadyAnswered:
     "That visual question was already handled by the screen inspection lane. Do not repeat it.",
+  lookFailed: (asked, reason) =>
+    `You tried to look at her screen when she said ${quoted(asked, 300)}, and saw nothing. The reason: ${quoted(reason, 300)} Tell her in your own words that you couldn't see it, so that she knows which request you mean.`,
   // Releasing a native delegation requires audible commentary. Never give Live a
   // bookkeeping instruction that it could paraphrase to the caller.
   desktopRetired: "Mm.",

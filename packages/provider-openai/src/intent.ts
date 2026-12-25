@@ -1116,6 +1116,52 @@ export function createScreenJudge(options: DecisionsOptions): ScreenJudge {
   };
 }
 
+/** Whether what the assistant said to a turn leaves it open. Throws when there is no answer. */
+export type OpenTurnJudge = (
+  input: { said: string; reply: string },
+  owner?: UsageOwner,
+) => Promise<boolean>;
+
+/**
+ * Tells whether a look that failed is still worth a word. Her finished reply shows better than the
+ * words that led to the look whether they needed it, because an answer from the conversation is one.
+ */
+export function createOpenTurnJudge(options: DecisionsOptions): OpenTurnJudge {
+  return async ({ said, reply }, owner) => {
+    const [answer] = await decideWithConfidence(
+      { ...options, owner },
+      [
+        {
+          role: "developer",
+          text: "A voice call between a user and her assistant. The user's last turn follows, and what the assistant said to it.",
+        },
+        { role: "user", text: said },
+        { role: "assistant", text: reply },
+      ],
+      [
+        {
+          name: "reply",
+          instructions: "What does the assistant's reply to the user's last turn do?",
+          choices: [
+            {
+              value: "open",
+              description:
+                "Leaves it open. The assistant is still looking, cannot see what the user means, or has to ask what it is",
+            },
+            {
+              value: "answered",
+              description:
+                "Answers it, does it or takes it up, from what was said in the call or what the assistant knows",
+            },
+          ],
+        },
+      ],
+    );
+    if (!answer) throw new Error("The open turn judge gave no answer");
+    return answer.choice === "open";
+  };
+}
+
 /** Whether a reply covers what was asked. */
 export type ReplyJudge = (
   input: {
