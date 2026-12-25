@@ -350,6 +350,60 @@ test.each<[string, Sources]>([
   given(second);
 });
 
+test.each(
+  (["unfiled", "failed", "interrupted"] as const).flatMap((ending) =>
+    (["mail", "kept out", "unknown", "nothing"] as const).map((read) => [ending, read] as const),
+  ),
+)(
+  "the line of a worker that filed nothing has the sources of its task (%s, %s)",
+  async (ending, read) => {
+    const path = ledgerPath();
+    const end = Promise.withResolvers<string>();
+    cleanups.push(() => end.resolve("One match"));
+    const first = session(
+      () => {
+        if (ending === "failed") throw new Error("The provider stopped");
+        // An interrupted one still runs when the daemon stops.
+        return ending === "interrupted" ? end.promise : "One match";
+      },
+      { path },
+    );
+    append(first.ledger, SESSION, {
+      type: "TaskAccepted",
+      payload: { title: "Oak" },
+      taskId: "oak",
+    });
+    const recorded: Sources =
+      read === "mail" ? [{ kind: "mail" }] : read === "kept out" ? "kept-out" : [];
+    // A task from before labels has none on record.
+    if (read !== "unknown") recordSources(first.ledger.database, SESSION, "oak", recorded);
+    const task_name = "Find a match for the marzipan submarine";
+    await first.call("spawn_agent", { task_name, message: "Find it", wait: false }, 1, "oak");
+    if (ending !== "interrupted") await until(() => !!first.results()?.length);
+
+    const second = workers(() => "", { path });
+    second.ledger.subagents.abandonUnsettled();
+    const { items } = workerResultState(second.results());
+    expect(items).toMatchObject([{ text: expect.stringContaining(task_name) }]);
+    const sources = read === "unknown" ? "unknown" : recorded;
+    expect(ambientSources(second.ledger.database, SESSION, "results", items)).toEqual(sources);
+    expect(second.coordinator.nextResults(SESSION, 1)).toMatchObject({ sources });
+  },
+);
+
+test("the line of a worker that filed nothing has what the worker read itself", async () => {
+  const made = session(() => "One match");
+  const { ledger } = made;
+  const read: Sources = [{ kind: "mail", ref: "fastmail" }];
+  ledger.subagents.sourcesOf = () => read;
+  append(ledger, SESSION, { type: "TaskAccepted", payload: { title: "Oak" }, taskId: "oak" });
+  recordSources(ledger.database, SESSION, "oak", [{ kind: "calendar" }]);
+  await made.call("spawn_agent", { task_name: "Oak hire", message: "Look" }, 1, "oak");
+  expect(made.results()).toMatchObject([
+    { outcome: "unfiled", sources: [{ kind: "calendar" }, ...read] },
+  ]);
+});
+
 /** Starts a background worker for one job. */
 const hand = (made: ReturnType<typeof background>, taskId: string, message: string) =>
   made.call("spawn_agent", { task_name: message, message, wait: false }, 1, taskId);

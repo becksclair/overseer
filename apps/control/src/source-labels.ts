@@ -239,6 +239,18 @@ export function contributedSources(
 }
 
 /**
+ * What anything said of a helper's work draws on, its name included: the tasks that instructed it,
+ * and what it read itself. Unknown if nobody recorded one of them.
+ */
+export function helperWorkSources(database: Database, sessionId: string, agentId: string): Sources {
+  const instructed = contributedSources(database, sessionId, "subagent", agentId);
+  return joinSources([
+    ...(instructed.length ? instructed : ["unknown" as const]),
+    recordedSources(database, sessionId, helperSource(agentId)),
+  ]);
+}
+
+/**
  * Writes to the pointer of a piece of work what that work drew on. That stays unknown while a task
  * or turn behind it is from before labels.
  */
@@ -250,9 +262,10 @@ export function labelPointer(
 ): void {
   // A routine reads for itself, which nothing recorded.
   if (kind === "routine_run" || !hasSourceLabels(database)) return;
-  const known = contributedSources(database, sessionId, kind, refId);
-  // The report of a helper draws on what the helper read, besides the task that asked for it.
-  if (kind === "subagent") known.push(recordedSources(database, sessionId, helperSource(refId)));
+  const known =
+    kind === "subagent"
+      ? [helperWorkSources(database, sessionId, refId)]
+      : contributedSources(database, sessionId, kind, refId);
   if (!known.length) known.push("unknown");
   if (kind === "t3_thread") known.push([{ kind: "coding", ref: refId }]);
   database

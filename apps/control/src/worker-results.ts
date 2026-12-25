@@ -10,7 +10,7 @@ import {
 } from "./ambient-context.ts";
 import type { BrainSubagentRecord, BrainSubagentStatus } from "./brain-subagent-store.ts";
 import { scrubOwnerPointerText } from "./context-pointers.ts";
-import { parseSources } from "./source-labels.ts";
+import { helperWorkSources, parseSources } from "./source-labels.ts";
 
 export const REPORT_RESULT_TOOL_NAME = "report_result" as const;
 
@@ -81,7 +81,7 @@ export type WorkerResult = {
   uncertain?: string;
   error?: string;
   source?: WorkerSource;
-  /** What the worker had read when it filed this. The daemon writes everything else here itself. */
+  /** What the worker drew on when it filed this, or until now if it filed nothing. */
   sources: Sources;
   /** The profile Kate chose, which says how far to trust it. */
   profile?: string;
@@ -441,7 +441,9 @@ export class WorkerResultStore {
         plugins: JSON.parse(run.plugins_json) as string[],
         number: results.length,
         outcome,
-        sources: filed(outcome) ? parseSources(run.sources) : [],
+        sources: filed(outcome)
+          ? parseSources(run.sources)
+          : helperWorkSources(this.#db(), voiceSessionId, run.agent_id),
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
