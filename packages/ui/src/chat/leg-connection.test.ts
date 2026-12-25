@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { ConversationLeg } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { createLegConnection } from "./leg-connection.ts";
+import { Interrupted } from "./outbox.ts";
 
 ownClock();
 
@@ -11,6 +12,7 @@ function setup() {
     isReachable: true,
     isAllowed: true,
     current: undefined as string | undefined,
+    connection: undefined as object | undefined,
     connected: [] as string[],
     asked: 0,
     onAsked: () => {},
@@ -26,8 +28,12 @@ function setup() {
     async connect({ sessionId }) {
       phone.connected.push(sessionId);
       phone.current = sessionId;
+      phone.connection = {};
     },
     current: () => phone.current,
+    connection: () => phone.connection,
+    named: () => phone.named,
+    held: () => undefined,
     isAllowed: () => phone.isAllowed,
   });
   return { phone, connection };
@@ -97,4 +103,42 @@ test("nothing connects during a call or in the background", async () => {
   connection.wake();
   await connecting;
   expect(phone.connected).toEqual([]);
+});
+
+test("a visit waits for the message that is on its way, and new ones wait for the visit", async () => {
+  const { connection } = setup();
+  const story: string[] = [];
+  const step = (name: string) => async () => {
+    story.push(`${name} begins`);
+    await Bun.sleep(100);
+    story.push(`${name} ends`);
+  };
+  const message = connection.send(step("message"));
+  await Bun.sleep(10);
+  const visit = connection.visit(step("visit"));
+  await expect(connection.send(step("new message"))).rejects.toThrow(Interrupted);
+  const again = connection.resend("one", step("message from before"));
+  await Promise.all([message, visit, again]);
+  expect(story).toEqual([
+    "message begins",
+    "message ends",
+    "visit begins",
+    "visit ends",
+    "message from before begins",
+    "message from before ends",
+  ]);
+});
+
+test("a call gives up when nobody says where it belongs, and no visit begins meanwhile", async () => {
+  const { phone, connection } = setup();
+  phone.isReachable = false;
+  const connected: string[] = [];
+  const call = connection.call(15_000, async ({ sessionId }) => void connected.push(sessionId));
+  await expect(connection.visit(async () => {})).rejects.toThrow("End the call first.");
+  await expect(call).rejects.toThrow("out of reach");
+  phone.isReachable = true;
+  await Bun.sleep(60_000);
+  expect(connected).toEqual([]);
+  await connection.call(15_000, async ({ sessionId }) => void connected.push(sessionId));
+  expect(connected).toEqual(["one"]);
 });

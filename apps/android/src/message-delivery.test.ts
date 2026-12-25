@@ -6,6 +6,7 @@ import {
   type UnsentMessage,
   type UnsentStore,
 } from "@overseer/ui/outbox";
+import { createLegConnection } from "@overseer/ui/leg-connection";
 import { CommandRefused, createAndroidCommand, createCommandSender } from "./control.ts";
 
 ownClock();
@@ -58,6 +59,9 @@ function memory() {
       if (store.isBroken) throw new Error("Aborted");
       saved = messages.map((message) => Object.assign({}, message));
     },
+    async clear() {
+      saved = [];
+    },
   };
   return store satisfies UnsentStore;
 }
@@ -98,12 +102,28 @@ function startApp(daemon: ReturnType<typeof createDaemon>, store: UnsentStore, l
     warn() {},
     canSend: () => isAlive && connection !== undefined,
     hasArrived: () => false,
+    leg: createLegConnection({
+      next: async () => ({
+        sessionId: leg,
+        provider: "openai",
+        mode: "resume",
+        afterSequence: 0,
+      }),
+      async connect() {},
+      current: () => connection?.sessionId,
+      connection: () => connection,
+      named: () => leg,
+      held: () => undefined,
+      isAllowed: () => isAlive && connection !== undefined,
+    }),
     async prepare({ taskId, commandId, text }) {
-      if (!connection) throw new Interrupted("gone");
       const payload = { instruction: text };
-      return createAndroidCommand(connection, "TaskSteer", payload, taskId, commandId);
+      return createAndroidCommand(connection!, "TaskSteer", payload, taskId, commandId);
     },
-    send: (command) => sender.deliver(command),
+    deliver: sender.deliver,
+    async askElsewhere() {
+      throw new Interrupted("This device has only one leg here");
+    },
     onSettled: ({ text }, error) => settled.push(error ? `${text}: ${error}` : text),
     onChange() {},
   });

@@ -1,7 +1,7 @@
 // Opens the built phone and iPad client while its storage fails, its enrolment ends or its part of the
 // conversation is deleted. What the owner wrote is never lost, sent twice or given to anybody else.
 import assert from "node:assert/strict";
-import { OWN } from "./halo-one-conversation.mjs";
+import { openHistory, OWN } from "./halo-one-conversation.mjs";
 
 const TABLE = ["```editable-table", "| Day | Plan |", "|---|---|", "| Mon | Ferry |", "```"].join(
   "\n",
@@ -170,9 +170,9 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   const cell = chat.getByLabel("Row 1, Column 2");
   await cell.fill("Bus");
   const pages = () => daemon.requests.filter((request) => request.startsWith("page")).length;
-  const before = pages();
+  const earlier = pages();
   daemon.delete("nobody");
-  await until(() => pages() > before, "It is read again");
+  await until(() => pages() > earlier, "It is read again");
   await page.waitForTimeout(400);
   assert.equal(await cell.inputValue(), "Bus");
   assert(await cell.evaluate((element) => element === document.activeElement));
@@ -208,17 +208,99 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
 
   // Another device chose another persona, so the next message goes to another leg, with its file.
   daemon.leg = { sessionId: "other-persona" };
-  const picking = page.waitForEvent("filechooser");
-  await page.locator("#open-files").evaluate((button) => button.click());
-  await (
-    await picking
-  ).setFiles({ name: "map.txt", mimeType: "text/plain", buffer: Buffer.from("Pier 2") });
-  await page.getByText("map.txt").first().waitFor();
+  const pick = async () => {
+    const picking = page.waitForEvent("filechooser");
+    await page.locator("#open-files").evaluate((button) => button.click());
+    const file = { name: "map.txt", mimeType: "text/plain", buffer: Buffer.from("Pier 2") };
+    await (await picking).setFiles(file);
+    await page.locator("#picked-files").getByText("map.txt ×").waitFor();
+  };
+  await pick();
   await send("Who are you now?");
   await until(() => worked("Who are you now?").length === 1, "It goes");
   const [asked] = worked("Who are you now?");
   assert.equal(asked.sessionId, "other-persona");
   assert.deepEqual(asked.payload.attachmentIds, ["upload-map.txt"]);
+
+  /** Answers of this kind take until `release` is called. */
+  const holdRead = (wanted) =>
+    page.evaluate((what) => {
+      const qa = window.qaCall;
+      const held = [];
+      qa.slowRead = (kind, { limit } = {}) =>
+        (kind === "page" ? `page ${limit}` : kind) === what &&
+        new Promise((resolve) => held.push(resolve));
+      qa.isReading = () => held.length > 0;
+      qa.release = () => {
+        qa.slowRead = undefined;
+        for (const go of held) go();
+      };
+    }, wanted);
+  const isReading = () => page.waitForFunction(() => window.qaCall.isReading());
+  const uploads = () => page.evaluate(() => window.qaCall.uploads);
+
+  // What the chat missed takes long to come. The message goes to the right leg all the same.
+  daemon.leg = { sessionId: "third-persona" };
+  await holdRead("updates");
+  await pick();
+  await send("Do you know the pier?");
+  await until(() => worked("Do you know the pier?").length === 1, "It goes");
+  assert.equal(worked("Do you know the pier?")[0].sessionId, "third-persona");
+  assert.equal((await uploads()).at(-1).sessionId, "third-persona");
+  await call("release");
+
+  // An earlier part is reset while a message still waits to hear where it belongs.
+  const before = (await uploads()).length;
+  await holdRead("page 1");
+  await pick();
+  await send("And the tickets?");
+  await isReading();
+  await openHistory(page);
+  await page.evaluate(() => {
+    window.qaCall.goneLeg = undefined;
+    window.qaCall.holdReset = new Promise((resolve) => (window.qaCall.finishReset = resolve));
+  });
+  await page.locator('[data-opens^="reset-"]').first().click();
+  await page.getByRole("button", { name: "Reset", exact: true }).last().click();
+  await page.waitForFunction(() => window.qaCall.connects.at(-1).visit);
+  await call("release");
+  await page.waitForTimeout(700);
+  assert.equal((await uploads()).length, before);
+  assert.equal(worked("And the tickets?").length, 0);
+  await call("finishReset");
+  await until(() => worked("And the tickets?").length === 1, "It goes after the visit");
+  assert.equal(worked("And the tickets?")[0].sessionId, "third-persona");
+  assert.equal((await uploads()).at(-1).sessionId, "third-persona");
+  await page
+    .getByRole("button", { name: /^(?:Back|Call)$/ })
+    .first()
+    .click();
+  if (!(await input.isVisible())) await page.locator("#chat-drawer-toggle").click();
+
+  // Files that were not sent do not survive closing the app, and nothing goes without them unnoticed.
+  await call("drop");
+  await pick();
+  await input.fill("Is this the right pier?");
+  await restart({ offline: true });
+  await typed("Is this the right pier?");
+  const missing = page.locator("#picked-files").getByText("map.txt is missing");
+  await missing.waitFor();
+  await online();
+  const submit = page.locator('#task-form button[type="submit"]');
+  await submit.click();
+  await page.getByText("map.txt did not survive closing the app.").waitFor();
+  for (const mode of ["light", "dark"]) {
+    await theme(mode);
+    await page.waitForTimeout(500);
+    await picture(`${name}-missing-file-${mode}`);
+  }
+  assert.equal(worked("Is this the right pier?").length, 0);
+  await page.locator("#dismiss-result").click();
+  await pick();
+  await missing.waitFor({ state: "detached" });
+  await submit.click();
+  await until(() => worked("Is this the right pier?").length === 1, "It goes with its file");
+  assert.deepEqual(worked("Is this the right pier?")[0].payload.attachmentIds, ["upload-map.txt"]);
 
   // The connection breaks for a moment during a call. The chat is back while the call goes on.
   const toggle = page.locator("#voice-toggle");

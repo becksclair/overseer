@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import { commandEnvelopeSchema } from "@overseer/protocol";
 import { createDraft } from "./draft.ts";
+import { createLegConnection } from "./leg-connection.ts";
 import {
   createOutbox,
   Interrupted,
@@ -20,6 +21,8 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
   const phone = {
     /** What is in the composer. */
     typed: "",
+    /** The names of the files that are in it, or were. */
+    files: [] as string[],
     isConnected: true,
     /** Sent, but the daemon's answer to it is lost with the connection. */
     losesAnswer: false,
@@ -36,13 +39,36 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
     /** What the app does with a change. */
     onChange() {},
   };
-  const draft = createDraft({ storage: texts, key: "draft", text: () => phone.typed });
+  const draft = createDraft({
+    storage: texts,
+    key: "draft",
+    text: () => phone.typed,
+    files: () => phone.files,
+  });
+  const connection = {};
   const taken = new Set<string>();
   const files = new Map<string, string[]>();
   const outbox = createOutbox({
     store,
     keep: draft.save,
     canSend: () => phone.isConnected,
+    leg: createLegConnection({
+      next: async () => ({
+        sessionId: "phone",
+        provider: "openai",
+        mode: "resume",
+        afterSequence: 0,
+      }),
+      async connect() {},
+      current: () => "phone",
+      connection: () => (phone.isConnected ? connection : undefined),
+      named: () => "phone",
+      held: () => undefined,
+      isAllowed: () => phone.isConnected,
+    }),
+    async askElsewhere() {
+      throw new Interrupted("This device has only one leg here");
+    },
     hasArrived: ({ taskId }) => phone.heard.has(taskId),
     async prepare(message) {
       files.set(
@@ -51,7 +77,7 @@ function setup(store: UnsentStore = memory(), texts = new Texts()) {
       );
       return commandOf(message);
     },
-    async send(command) {
+    async deliver(command) {
       const { commandId, taskId, payload } = command;
       phone.sent.push(command);
       await Bun.sleep(100);
@@ -142,6 +168,13 @@ function memory() {
       saved.clear();
       saved.set(owner, copy);
     },
+    async clear() {
+      if (store.failingSaves-- > 0) throw new Error("Aborted");
+      store.failingSaves = 0;
+      saved.clear();
+    },
+    /** Everything that somebody could read there. */
+    left: () => Array.from(saved.values()).flatMap((all) => all.map(({ text }) => text)),
   };
   return store;
 }
@@ -183,6 +216,7 @@ test("a message goes at once, and what is written without a connection goes in o
   expect(await outbox.cancel(taken.taskId)).toBe(true);
   phone.isConnected = true;
   void outbox.flush();
+  await Bun.sleep(10);
   // It keeps its row until it arrived, and cannot be taken back any more.
   expect(waiting()).toEqual(["One", "Two"]);
   expect(await outbox.cancel(one.taskId)).toBe(false);
@@ -383,7 +417,7 @@ test("a message that lost its files is handed back instead of going without them
   await Bun.sleep(300);
   expect(after.phone.sent).toEqual([]);
   expect(after.phone.settled).toEqual([
-    "Look at this: The files of this message were lost. Add them again before you send it.",
+    "Look at this: The files of this message were lost. Add them again or remove them, then send it.",
   ]);
 });
 
@@ -523,4 +557,38 @@ test("a message that was on its way at sign-out does not hold up those of the ne
   outbox.add("New", []);
   await Bun.sleep(120);
   expect(phone.settled).toEqual(["New"]);
+});
+
+test("what is left of an enrolment is deleted once the storage works, also at the next start", async () => {
+  const store = memory();
+  const before = await started(store);
+  before.phone.isConnected = false;
+  before.outbox.add("Private", []);
+  await Bun.sleep(50);
+  expect(store.left()).toEqual(["Private"]);
+  store.failingSaves = 3;
+  before.signOut();
+  await Bun.sleep(100);
+  expect(store.left()).toEqual(["Private"]);
+  await Bun.sleep(5_000);
+  expect(store.left()).toEqual([]);
+
+  // Closed before that worked, the app starts without an enrolment.
+  const again = await started(store);
+  again.phone.isConnected = false;
+  again.outbox.add("Private too", []);
+  await Bun.sleep(50);
+  setup(store).outbox.clear();
+  await Bun.sleep(50);
+  expect(store.left()).toEqual([]);
+});
+
+test("the names of files that were with a text are known after a restart", async () => {
+  const texts = new Texts();
+  const before = await started(memory(), texts);
+  before.phone.files = ["map.txt"];
+  before.type("Is this the pier?");
+  const draft = createDraft({ storage: texts, key: "draft", text: () => "", files: () => [] });
+  expect(draft.open(OWNER)).toMatchObject({ text: "Is this the pier?", lostFiles: ["map.txt"] });
+  expect(draft.open("enrolment-2")).toMatchObject({ text: "", lostFiles: [] });
 });

@@ -460,6 +460,7 @@ test("another leg with history brings its open work, a new one has none", async 
 
   daemon.leg = { sessionId: "phone-2" };
   expect(await conversation.next()).toMatchObject({ sessionId: "phone-2", afterSequence: 1 });
+  await calm();
   expect(newest).toHaveLength(2);
   expect(newest[1]![1].map(({ taskId }) => taskId)).toEqual(["Still going"]);
 
@@ -672,9 +673,9 @@ test("the app hears of its own work that ended while it was away", async () => {
   conversation.lost();
   daemon.add("phone", "TaskCompleted", {}, { taskId: "Job" });
   daemon.ask("mac", "Elsewhere", "Done");
-  const { afterSequence } = await conversation.next();
-  // The connection will not send it again.
-  expect(afterSequence).toBe(2);
+  // Going on did not wait for it. The connection sends it again, which changes nothing.
+  expect(await conversation.next()).toMatchObject({ afterSequence: 1 });
+  await calm();
   expect(missed).toEqual(["TaskCompleted"]);
   await conversation.connected("phone");
   for (const event of daemon.ask("phone", "On the connection")) conversation.event(event);
@@ -984,4 +985,40 @@ test("a message that was reported late is found by its place in its leg", async 
   expect(await conversation.find({ sessionId: "deleted", at: daemon.clock, sequence })).toBe(
     "gone",
   );
+});
+
+test("what arrived during a failed reading does not come back as open work", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  daemon.ask("phone", "First", "One");
+  let answer: (() => Promise<void>) | undefined;
+  const { conversation, newest } = setup({
+    daemon,
+    async page(request) {
+      await answer?.();
+      return daemon.page(request);
+    },
+  });
+  await conversation.open();
+  await conversation.connected("phone");
+  answer = async () => {
+    answer = undefined;
+    conversation.event(daemon.ask("phone", "Job")[0]!);
+    conversation.lost();
+    daemon.add("phone", "TaskCompleted", {}, { taskId: "Job" });
+    for (let day = 1; day <= 41; day++) daemon.ask("mac", `Ask ${day}`, `Say ${day}`);
+    throw refusal(503);
+  };
+  conversation.message({ type: "conversation.reload" });
+  await Bun.sleep(3_000);
+  expect(newest).toHaveLength(2);
+  expect(newest[1]![1]).toEqual([]);
+});
+
+test("the app is told which events the chat has already", async () => {
+  const { daemon, conversation } = setup();
+  const [asked] = daemon.ask("phone", "First", "One");
+  await conversation.open();
+  await conversation.connected("phone");
+  expect(conversation.event(asked!)).toBe(false);
+  expect(conversation.event(daemon.ask("phone", "Second")[0]!)).toBe(true);
 });

@@ -1,5 +1,6 @@
 import type { CommandEnvelope } from "@overseer/protocol";
 import type { HeldTask } from "../chat-events.ts";
+import type { LegConnection, Route } from "./leg-connection.ts";
 
 /** The command that brings a message. */
 export type MessageCommand = Extract<CommandEnvelope, { type: "TaskSteer" }>;
@@ -14,8 +15,8 @@ export const newMessageIds = (): MessageIds => ({
 export type UnsentMessage = MessageIds & {
   text: string;
   files: File[];
-  /** It comes from the draft, which cannot hold its files. */
-  isWithoutFiles?: boolean;
+  /** It comes from the draft, which can hold only the names of its files. */
+  lostFiles?: string[];
   /** The only leg that may get it, because it changes something that came from there. */
   sessionId?: string;
   /**
@@ -29,6 +30,8 @@ export type UnsentMessage = MessageIds & {
 export type UnsentStore = {
   load(owner: string): Promise<UnsentMessage[]>;
   save(owner: string, messages: readonly UnsentMessage[]): Promise<unknown>;
+  /** Removes those of all enrolments. */
+  clear(): Promise<unknown>;
 };
 /** What the storage does not have yet, so the draft of the owner has to keep it. */
 export type Unstored = {
@@ -50,7 +53,8 @@ const UNREAD =
   "Messages from before could not be read yet. New ones go first, and the older ones follow.";
 const UNKEPT =
   "This device cannot store your message right now. Keep the app open until it was sent.";
-const NO_FILES = "The files of this message were lost. Add them again before you send it.";
+const NO_FILES =
+  "The files of this message were lost. Add them again or remove them, then send it.";
 
 /** Nobody knows whether the command arrived. Exactly the same one is sent again. */
 export class Interrupted extends Error {}
@@ -89,15 +93,23 @@ export function createOutbox(options: {
   keep(unstored: Unstored): boolean;
   /** Whether this message can go now. */
   canSend(message: UnsentMessage): boolean;
+  /** The way out for messages, which decides to which leg they go. */
+  leg: Pick<LegConnection, "send" | "resend" | "isOn" | "forget">;
   /** Whether the chat already shows a message that was on its way before. */
   hasArrived(message: UnsentMessage): boolean;
-  /** Makes the command that sends this message and its files over the connection of now. */
-  prepare(message: UnsentMessage): Promise<MessageCommand>;
   /**
-   * Sends a command, for the first time or again, and resolves once the daemon has it. Rejects
-   * with `Interrupted`, with `NeverArrived`, or with the reason why the daemon refused it.
+   * Makes the command that sends this message over the connection of now, and uploads its files.
+   * Calls `route.check()` right before each upload.
    */
-  send(command: MessageCommand): Promise<unknown>;
+  prepare(message: UnsentMessage, route: Route): Promise<MessageCommand>;
+  /**
+   * Sends a command over the connection of now, for the first time or again, and resolves once the
+   * daemon has it. Rejects with `Interrupted`, with `NeverArrived`, or with the reason why the
+   * daemon refused it.
+   */
+  deliver(command: MessageCommand): Promise<unknown>;
+  /** The same for a command that another leg can have already, in a visit to that leg. */
+  askElsewhere(command: MessageCommand): Promise<unknown>;
   /** It arrived, or the daemon refused it with this error. */
   onSettled(message: UnsentMessage, error?: unknown): void;
   onChange(): void;
@@ -108,6 +120,9 @@ export function createOutbox(options: {
   let life = {};
   let owner: string | undefined;
   let messages: UnsentMessage[] = [];
+  /** Its turn has come. It can still wait for its leg. */
+  let going: UnsentMessage | undefined;
+  /** It is on its way, so it cannot be taken back. */
   let sending: UnsentMessage | undefined;
   let isFlushing = false;
   let isRead = false;
@@ -131,7 +146,7 @@ export function createOutbox(options: {
   const due = () => messages.filter((message) => !cancelled.has(message));
   /** Its files can still be read. */
   const isComplete = (message: UnsentMessage) =>
-    isRead || !message.isWithoutFiles || message.command !== undefined;
+    isRead || !message.lostFiles?.length || message.command !== undefined;
   const isStored = ({ taskId, command }: UnsentMessage) =>
     stored.has(taskId) && stored.get(taskId) === command;
   const unstored = (): Unstored => ({
@@ -164,7 +179,7 @@ export function createOutbox(options: {
     return isKept;
   }
   function changed() {
-    for (const message of messages) if (message !== sending) waited.add(message);
+    for (const message of messages) if (message !== going) waited.add(message);
     refresh();
   }
   /** Resolves with whether storage has all of it now. If not, it tries again by itself. */
@@ -201,47 +216,76 @@ export function createOutbox(options: {
     void save();
   }
 
-  async function transmit(message: UnsentMessage) {
-    if (!message.command) {
-      if (message.isWithoutFiles) throw new Error(NO_FILES);
-      const command = await options.prepare(message);
+  /** Sends a message for the first time. Until its leg is certain, it can be taken back. */
+  const sendNew = (message: UnsentMessage, begin: () => boolean) =>
+    options.leg.send(async (route, confirm) => {
+      if (!begin()) return;
+      let command: MessageCommand;
+      try {
+        command = await options.prepare(message, route);
+      } catch (error) {
+        // Without the connection it did not get far, whatever the error says.
+        route.check();
+        throw error;
+      }
       // Cleared meanwhile.
       if (!messages.includes(message)) return;
       message.command = command;
-      // The app can be closed before the answer. The message goes also if nothing can keep it: with
-      // its ID the daemon still takes it only once.
-      keep();
-      await Promise.race([save(), sleep(STORING_MS)]);
-      if (!messages.includes(message)) return;
+      try {
+        // The app can be closed before the answer. The message goes also if nothing can keep it:
+        // with its ID the daemon still takes it only once.
+        keep();
+        await Promise.race([save(), sleep(STORING_MS)]);
+        // The files can have taken long.
+        if (message.files.length) await confirm();
+        route.check();
+      } catch (error) {
+        // It never went out, so it can go to another leg.
+        message.command = undefined;
+        void save();
+        throw error;
+      }
+      if (messages.includes(message)) await options.deliver(command);
+    });
+  async function transmit(message: UnsentMessage, begin: () => boolean) {
+    const { command, lostFiles } = message;
+    if (!command) {
+      if (lostFiles?.length) throw new Error(NO_FILES);
+      return sendNew(message, begin);
     }
-    try {
-      await options.send(message.command);
-    } catch (error) {
-      if (!(error instanceof NeverArrived)) throw error;
-      message.command = undefined;
-      throw new Interrupted(error.message, { cause: error });
-    }
+    if (!begin()) return;
+    const { sessionId } = command;
+    if (!options.leg.isOn(sessionId)) return options.askElsewhere(command);
+    return options.leg.resend(sessionId, () => options.deliver(command));
   }
   /** Resolves with whether the message is settled. Otherwise it stays, to be tried again. */
   async function deliver(message: UnsentMessage) {
     const began = life;
     let error: unknown;
     if (!arrived(message)) {
-      sending = message;
-      refresh();
+      going = message;
       const late = setTimeout(() => {
         waited.add(message);
         refresh();
       }, UNNOTICED_MS);
+      const begin = () => {
+        if (began !== life || !due().includes(message)) return false;
+        sending = message;
+        refresh();
+        return true;
+      };
       try {
-        await transmit(message);
+        await transmit(message, begin);
       } catch (failure) {
+        if (failure instanceof NeverArrived) message.command = undefined;
         if (!arrived(message)) error = failure;
       }
       clearTimeout(late);
       if (began !== life) return true;
-      sending = undefined;
-      if (error instanceof Interrupted) return false;
+      going = sending = undefined;
+      // Taken back before it went.
+      if (!due().includes(message)) return true;
+      if (error instanceof Interrupted || error instanceof NeverArrived) return false;
     }
     quietly(() => options.onSettled(message, error), undefined);
     drop(message);
@@ -280,9 +324,9 @@ export function createOutbox(options: {
       .map((found) => {
         const message = known.get(found.taskId);
         if (!message) return found;
-        if (message.isWithoutFiles) {
+        if (message.lostFiles?.length) {
           message.files = found.files;
-          message.isWithoutFiles = false;
+          message.lostFiles = undefined;
         }
         message.command ??= found.command;
         return message;
@@ -291,6 +335,7 @@ export function createOutbox(options: {
   }
   function end() {
     life = {};
+    options.leg.forget();
     clearTimeout(again);
     clearTimeout(goOn);
     for (const { resolve } of cancelled.values()) resolve(true);
@@ -300,9 +345,23 @@ export function createOutbox(options: {
     stored = new Map();
     dropped = new Set();
     noted = new Set();
-    sending = owner = undefined;
+    going = sending = owner = undefined;
     failures = 0;
     isFlushing = isRead = mayGo = hasWarned = false;
+  }
+
+  /** The next enrolment that stores something removes it, too. */
+  async function wipe() {
+    const began = life;
+    for (let tries = 1; ; tries++) {
+      const isGone = await options.store.clear().then(
+        () => true,
+        () => false,
+      );
+      if (isGone) return;
+      await sleep(retryAfter(tries));
+      if (began !== life) return;
+    }
   }
 
   return {
@@ -315,7 +374,8 @@ export function createOutbox(options: {
       draft: Unstored = { messages: [], dropped: [] },
     ): Promise<readonly UnsentMessage[]> {
       if (enrolment === owner) return [];
-      if (owner !== undefined) end();
+      if (owner === undefined) life = {};
+      else end();
       const began = life;
       owner = enrolment;
       messages = [...draft.messages, ...messages];
@@ -365,17 +425,20 @@ export function createOutbox(options: {
       if (!ending) {
         ending = createEnding();
         cancelled.set(message, ending);
+        waited.add(message);
         dropped.add(taskId);
         refresh();
         void save();
       }
       return ending.promise;
     },
-    /** Forgets all of it. What cannot be deleted belongs to no enrolment that comes later. */
+    /**
+     * Forgets all of it, trying until nothing is stored any more. Call it at sign-out, and when the
+     * app starts without an enrolment, because it can have been closed before that worked.
+     */
     clear() {
-      const last = owner;
       end();
-      if (last !== undefined) void options.store.save(last, []).catch(() => {});
+      void wipe();
       quietly(options.onChange, undefined);
     },
     has: (taskId: string) => messages.some((message) => message.taskId === taskId),
@@ -417,20 +480,21 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
 /** Keeps the messages with their files in this app's own storage. */
 export function deviceUnsentStore(): UnsentStore {
   let saved: Promise<unknown> = Promise.resolve();
+  // In order, so that an earlier state never replaces a later one.
+  function write<T>(work: (store: IDBObjectStore) => IDBRequest<T>) {
+    const result = saved.then(() => run("readwrite", work));
+    saved = result.catch(() => {});
+    return result;
+  }
   return {
     load: async (owner) => (await run("readonly", (store) => store.get(owner))) ?? [],
     save(owner, messages) {
       const copy = messages.map((message) => ({ ...message }));
-      // In order, so that an earlier state never replaces a later one.
-      saved = saved
-        .catch(() => {})
-        .then(() =>
-          run("readwrite", (store) => {
-            store.clear();
-            return store.put(copy, owner);
-          }),
-        );
-      return saved;
+      return write((store) => {
+        store.clear();
+        return store.put(copy, owner);
+      });
     },
+    clear: () => write((store) => store.clear()),
   };
 }
