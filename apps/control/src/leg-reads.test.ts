@@ -1012,7 +1012,7 @@ describe("a helper", () => {
     }
   });
 
-  test("passes its sources on to a later generation of its own session", async () => {
+  test("is closed to a later generation of its own session", async () => {
     withHelpers();
     fixture.answerTools("Started.");
     await peek(share());
@@ -1022,7 +1022,7 @@ describe("a helper", () => {
     await coordinator!.closeForSession("reader");
     operator = await brain.create("reader", 2, MODEL, "full-access");
     await peek({ pointer });
-    expect(lastRequest().unspoken).toContain(SECRET);
+    expect(lastRequest().unspoken).not.toContain(SECRET);
 
     reset(ledger, "source");
     expect(helpers()).toEqual([]);

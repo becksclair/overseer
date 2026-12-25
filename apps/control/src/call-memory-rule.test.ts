@@ -9,9 +9,9 @@ import { conversation } from "./spoken-conversation-fixture.ts";
  */
 const SEEDS = (
   process.env.CALL_SEEDS ??
-  // The last two are orders that once failed: a provider that hung up before the last words were
-  // judged, and a screen request while others still were.
-  "1-20,138,480"
+  // The last three are orders that once failed: a call after one that had a Reset, a provider that
+  // hung up before the last words were judged, and a screen request while others still were.
+  "1-20,72,138,480"
 )
   .split(",")
   .flatMap((range) => {
@@ -77,6 +77,14 @@ class Model {
     for (const turn of this.turns) turn.isCleared = true;
   }
 
+  /** What the owner cleared, and all of a call that had a Reset, once another call asks. */
+  isClosed({ call, isCleared }: Spoken): boolean {
+    return (
+      isCleared === true ||
+      (call !== this.call && call.limits.some(({ cause }) => cause === "reset"))
+    );
+  }
+
   /** Another connection goes on with the call. It counts what is still open as a limit. */
   takeOver() {
     this.#asked = undefined;
@@ -86,18 +94,20 @@ class Model {
     if (isLimited) this.limit("source");
   }
 
-  /**
-   * A new call gets the last turns, without the replies of earlier calls that memory would not keep,
-   * so nothing in them limits it.
-   */
+  /** A new call gets the last turns, without what was cleared or is kept out. */
   startCall() {
     this.#asked = undefined;
     this.call = { limits: [] };
   }
 
-  /** The replies that a new call must not be given. No recaps here. */
-  get hiddenReplies() {
-    return this.turns.filter((turn, at) => !turn.isOwner && !this.isKept(turn, at));
+  /**
+   * What the call that is up must not be given: what the owner cleared, all of a call that had a
+   * Reset, and the replies of other calls that memory would not keep. No recaps here.
+   */
+  isWithheld(turn: Spoken, at: number): boolean {
+    return (
+      this.isClosed(turn) || (turn.call !== this.call && !turn.isOwner && !this.isKept(turn, at))
+    );
   }
 }
 
@@ -157,18 +167,24 @@ async function run(seed: number) {
     judged.settle();
     await timers.pass(80);
   };
+  /** Looks for what is withheld from it in all that a connection was started with. */
+  const checkGiven = () => {
+    const told = host.created.at(-1)!;
+    model.turns.forEach((turn, at) => {
+      if (
+        model.isWithheld(turn, at) &&
+        new RegExp(`${turn.text.replace(MORE_WORDS, "")}(?!\\d)`, "u").test(told)
+      )
+        failures.push(`given to a later connection: ${turn.text}`);
+    });
+  };
   const undecided = () => [...open].filter(([, { verdict }]) => verdict === "open");
   const startCall = async () => {
     attempt = { desktopAttemptId: crypto.randomUUID() };
-    // Judged now, as a verdict that comes later does not change what this call was given.
-    const hidden = model.hiddenReplies;
     model.startCall();
     await call("POST");
-    const given = host.created.at(-1)!;
-    for (const { text } of hidden) {
-      if (new RegExp(`${text.replace(MORE_WORDS, "")}(?!\\d)`, "u").test(given))
-        failures.push(`given to a new call: ${text}`);
-    }
+    // Checked now, as a verdict that comes later does not change what this call was given.
+    checkGiven();
   };
 
   /** Some turns are long, so that a stretch also ends where the next one would not fit. */
@@ -233,6 +249,7 @@ async function run(seed: number) {
       await call("DELETE", { ...attempt, reason: "media-recovery" });
       model.takeOver();
       await call("POST");
+      checkGiven();
     },
     async restart() {
       isUp = false;
@@ -245,6 +262,7 @@ async function run(seed: number) {
       save();
       model.takeOver();
       await call("POST");
+      checkGiven();
     },
     async hangUp() {
       cutShort();

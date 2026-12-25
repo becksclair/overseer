@@ -69,6 +69,7 @@ import {
   createT3OperatorRuntime,
   Inbox,
   FakeOpenAiRealtime,
+  resetCommand,
   taskCommand,
   startSession,
   openAiCall,
@@ -138,6 +139,9 @@ async function quietPrepCall(
      * Decisions fetch when the file is adaptive.
      */
     decisions?: { config: string; fetch: typeof fetch; pickTimeoutMs?: number };
+    whatsappRead?: Parameters<typeof createOperatorRuntime>[0]["whatsappRead"];
+    /** What memory answers to a question for the call. */
+    recall?: (query: string) => Promise<string[]>;
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -265,6 +269,15 @@ async function quietPrepCall(
     operators: manager,
     openAiRealtime,
     quietPrep,
+    whatsappRead: options.whatsappRead,
+    ...(options.recall && {
+      hindsight: {
+        bind: () => ({ tools: [], invoke: async () => ({ kind: "unavailable", reason: "test" }) }),
+        spoke() {},
+        recallBackground: async (query) =>
+          (await options.recall!(query)).map((text) => ({ text, domain: "relationship:kate" })),
+      },
+    }),
     ...(options.backgroundChecksEnabled !== undefined && {
       backgroundChecksEnabled: options.backgroundChecksEnabled,
     }),
@@ -281,6 +294,10 @@ async function quietPrepCall(
       name: "prepare_context",
       instruction,
     });
+  const reset = async () => {
+    inbox.socket.send(JSON.stringify(resetCommand("voice-1", session.connectionEpoch)));
+    await until(() => runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+  };
   const release = () =>
     inbox.socket.send(
       JSON.stringify({
@@ -322,6 +339,7 @@ async function quietPrepCall(
     socket: inbox.socket,
     prepare,
     renewCall,
+    reset,
     release,
     close,
   };
@@ -619,6 +637,132 @@ describe("the opt-in quietPrep child", () => {
       expect(call.fixture.requests).toEqual([]);
       expect(call.manager.created).toEqual([]);
       expect(call.openAiRealtime.backgrounds).toEqual([]);
+    } finally {
+      await call.close();
+    }
+  });
+});
+
+const quoted = (call: Awaited<ReturnType<typeof quietPrepCall>>) =>
+  call.fixture.answer((text) =>
+    text.includes("kayak") ? '"The surprise is a kayak."' : '"Order the tulips."',
+  );
+
+describe("background notes and a Reset", () => {
+  test("the new thread gets what was found since, and what still waits outside the conversation", async () => {
+    const call = await quietPrepCall({
+      whatsappRead: async (tool) =>
+        tool === "search_messages"
+          ? {
+              chats: [{ id: "dm", kind: "direct", name: "Nora" }],
+              messages: [
+                {
+                  id: "in",
+                  chat_id: "dm",
+                  time: new Date().toISOString(),
+                  kind: "text",
+                  text: "See you on Thursday",
+                  from_me: false,
+                },
+              ],
+            }
+          : { chats: [] },
+    });
+    quoted(call);
+    const forgotten: string[] = [];
+    Object.assign(call.openAiRealtime, {
+      forgetConversation: (sessionId: string) => forgotten.push(sessionId),
+    });
+    const heard = (words: string) =>
+      until(() => call.openAiRealtime.backgrounds.some(({ brief }) => brief.includes(words)));
+    try {
+      const now = new Date().toISOString();
+      await call.runtime.whatsappActivity(
+        { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+        now,
+      );
+      await call.runtime.whatsappActivity(
+        { proposal_id: "proposal" },
+        now,
+        "auto",
+        undefined,
+        undefined,
+        "whatsapp.send_failed",
+      );
+      await call.prepare("Her: The surprise is a kayak.");
+      await heard("kayak");
+      await call.reset();
+      await until(() => forgotten.length === 1);
+      expect(forgotten).toEqual(["voice-1"]);
+      await call.prepare("Her: Order the tulips.");
+      await heard("tulips");
+      expect(call.fixture.requests.at(-1)!.userTexts.join("\n")).not.toContain("kayak");
+
+      call.manager.online = true;
+      await call.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegation",
+        name: "delegate_to_operator",
+        instruction: "Order them",
+      });
+      const prompt = () =>
+        [...call.manager.operators.values()]
+          .flatMap(({ actions }) => actions)
+          .find(({ kind }) => kind === "prompt") as { text: string } | undefined;
+      await until(prompt);
+      expect(prompt()!.text).toContain("Order the tulips.");
+      expect(prompt()!.text).toContain("See you on Thursday");
+      expect(prompt()!.text).toContain("A message could not be sent.");
+      expect(prompt()!.text).not.toContain("kayak");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("what memory answers to a question from before the Reset reaches no one", async () => {
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<string[]>();
+    const call = await quietPrepCall({
+      recall: async (query) => {
+        if (!query.includes("kayak")) return query.includes("tulips") ? ["Tulips need sun."] : [];
+        asked.resolve();
+        return answer.promise;
+      },
+    });
+    try {
+      await call.prepare("Her: The surprise is a kayak.");
+      await asked.promise;
+      await call.reset();
+      answer.resolve(["The kayak is behind the boathouse."]);
+      await call.prepare("Her: Order the tulips.");
+      const briefs = () => call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n");
+      await until(() => briefs().includes("Tulips need sun."));
+      expect(briefs()).not.toContain("kayak");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("a lookup that is under way stops, and one that waits never starts", async () => {
+    const call = await quietPrepCall();
+    quoted(call);
+    call.fixture.pause();
+    try {
+      const started = call.fixture.nextRequest();
+      await call.prepare("Her: The surprise is a kayak.");
+      await started;
+      await call.prepare("Her: Hide the kayak behind the boathouse.");
+      await call.reset();
+      await until(() => call.fixture.cancelled === 1);
+      call.fixture.resume();
+      await call.prepare("Her: Order the tulips.");
+      await until(() => call.openAiRealtime.backgrounds.length > 0);
+      expect(call.openAiRealtime.backgrounds.map(({ brief }) => brief).join("\n")).not.toContain(
+        "kayak",
+      );
+      expect(call.fixture.requests).toHaveLength(2);
+      expect(call.fixture.requests[1]!.userTexts.join("\n")).not.toContain("kayak");
     } finally {
       await call.close();
     }

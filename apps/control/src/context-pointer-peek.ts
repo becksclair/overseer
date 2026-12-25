@@ -5,6 +5,7 @@ import { ContextSources, joinSources, type Objective, type Sources } from "@over
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
+import { readCleared } from "./call-limits.ts";
 import {
   buildPointerRelationshipContext,
   computePointerSalience,
@@ -706,7 +707,8 @@ export function recallVoiceTurns(
     pointer.trust !== "owner_memory" ||
     !leg ||
     leg.includes(":") ||
-    leg === current?.providerSessionId
+    leg === current?.providerSessionId ||
+    readCleared(database, sessionId).legs.has(leg)
   )
     return [];
   const known = new Set(
@@ -1226,8 +1228,10 @@ export function createSqliteContextPointerResolvers(options: {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
     omitted: boolean;
+    note?: string;
     sources: Sources;
   } => {
+    const cleared = readCleared(options.database, sessionId);
     /** The task that each turn and outcome belongs to, for what it drew on. */
     const taskOf = new Map<object, string>();
     const ofTask = <T extends object>(item: T, taskId?: string): T => {
@@ -1260,6 +1264,14 @@ export function createSqliteContextPointerResolvers(options: {
           excludedTaskIds.add(row.task_id);
         }
       }
+      // A task from before a Reset can still end after it.
+      for (const { taskId } of options.database
+        .query<{ taskId: string }, [string, number]>(
+          `SELECT json_extract(envelope_json, '$.taskId') AS taskId FROM session_events
+           WHERE session_id = ? AND event_type = 'TaskAccepted' AND sequence <= ?`,
+        )
+        .iterate(sessionId, cleared.through))
+        excludedTaskIds.add(taskId);
 
       // Isolate episode/live_fork turns by `voice:${providerSessionId}:` prefix when events exist for it.
       const voicePrefixPattern = providerSessionId
@@ -1306,10 +1318,16 @@ export function createSqliteContextPointerResolvers(options: {
 
       const turnRows = options.database
         .query<
-          { event_id: string; event_type: string; envelope_json: string; created_at: string },
+          {
+            sequence: number;
+            event_id: string;
+            event_type: string;
+            envelope_json: string;
+            created_at: string;
+          },
           string[]
         >(
-          `SELECT event_id, event_type, envelope_json, created_at
+          `SELECT sequence, event_id, event_type, envelope_json, created_at
            FROM session_events
            WHERE ${turnClauses.join(" AND ")}
            ORDER BY sequence DESC`,
@@ -1325,6 +1343,7 @@ export function createSqliteContextPointerResolvers(options: {
             payload?: Record<string, unknown>;
           };
           if (envelope.ingestionPolicy === "exclude") return;
+          if (cleared.hides({ eventId: row.event_id, sequence: row.sequence })) return;
           if (readOptions?.shared && envelope.taskId && excludedTaskIds.has(envelope.taskId))
             return;
           const text = envelope.payload?.text;
@@ -1423,7 +1442,14 @@ export function createSqliteContextPointerResolvers(options: {
 
     // 3. Brain transcript fallback: strictly read rows with non-null capture_role & capture_text;
     // NEVER reconstruct excluded/private messages from raw `payload`!
-    if (turns.length === 0 && !hasProviderScopedEvents && tableExists("brain_transcript_entries")) {
+    // Whoever cleared the call gets none of it from here either.
+    const isPartial = providerSessionId !== undefined && cleared.legs.has(providerSessionId);
+    if (
+      turns.length === 0 &&
+      !hasProviderScopedEvents &&
+      !isPartial &&
+      tableExists("brain_transcript_entries")
+    ) {
       const clauses = [
         "voice_session_id = ?",
         "kind = 'message'",
@@ -1468,7 +1494,13 @@ export function createSqliteContextPointerResolvers(options: {
         .map((taskId) => recordedSources(options.database, sessionId, taskId))
         .filter((recorded) => recorded !== "unknown"),
     );
-    return { turns, taskOutcomes, omitted, sources };
+    return {
+      turns,
+      taskOutcomes,
+      omitted,
+      sources,
+      ...(isPartial && { note: "Part of this call is not shown here." }),
+    };
   };
 
   const resolveEpisodeWindow = (

@@ -1988,6 +1988,123 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("a result from before a Reset, and the note for the voice with it, reach no later call", () => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "result-with-note",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: {
+        summary: "The kayak is ordered.",
+        forVoice: "Tell them that the kayak comes on Friday.",
+      },
+    });
+    const reset = () =>
+      resetBoundSession(
+        ledger,
+        resetCommand(epoch),
+        operatorBinding("session-1", "opencode-after-reset", 2, 2),
+      );
+    // A Reset has to wait while a call can still be handed the result.
+    expect(reset).toThrow("outstanding delegation callback");
+    expect(ledger.recoverEligibleDelegations()).toHaveLength(1);
+
+    const { information } = ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence),
+    ).candidate;
+    expect(information).toBe("The kayak is ordered.\n\nTell them that the kayak comes on Friday.");
+    expect(ledger.hiddenLateOutcomeReentries("session-1")).toHaveLength(1);
+    // The owner may read the note instead. It belongs to no task.
+    ledger.appendEvent("session-1", epoch, {
+      eventId: "voice-note:result-with-note",
+      source: "system",
+      ingestionPolicy: "exclude",
+      type: "AssistantTurnFinal",
+      payload: {
+        turnId: "voice-note:result-with-note",
+        text: "Tell them that the kayak comes on Friday.",
+      },
+    });
+
+    reset();
+    expect(ledger.recoverEligibleDelegations()).toEqual([]);
+    expect(ledger.hiddenLateOutcomeReentries("session-1")).toEqual([]);
+    const fence = clientDeliveryFence(epoch, {
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 2,
+    });
+    const requestId = "00000000-0000-4000-8000-000000000001";
+    expect(ledger.claimLatestLateOutcomeRecovery({ ...fence, requestId })).toBeNull();
+    expect(
+      ledger.claimLatestLateOutcomeReentry({
+        ...fence,
+        requestId,
+        candidateId: "candidate-1",
+        delegationId: "delegation-1",
+        taskId: "task-1",
+        terminalEventSequence: terminal.sequence,
+      }),
+    ).toBeNull();
+    const { snapshot } = ledger.captureContextSnapshot({
+      snapshotId: "next-call",
+      voiceSessionId: "session-1",
+      connectionEpoch: epoch,
+      expectedThreadGeneration: 2,
+      expectedContextEpoch: 2,
+    });
+    expect(snapshot).toMatchObject({ dialogue: [], tasks: [] });
+    ledger.close();
+  });
+
+  test("what was handed out before a Reset is not told after it, and limits no call", () => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const originEventSequence = ledger.sessionEventSequence("session-1");
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "The kayak is ordered." },
+    });
+    ledger.recoverEligibleDelegations();
+    ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { originEventSequence }),
+    );
+    const request = {
+      ...clientDeliveryFence(epoch),
+      requestId: "00000000-0000-4000-8000-000000000001",
+      candidateId: "candidate-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      terminalEventSequence: terminal.sequence,
+    };
+    const limiting = () => ledger.lateResultTasks("session-1", "The kayak is ordered.");
+    const { delivery } = ledger.claimLatestLateOutcomeReentry(request, "command-1")!;
+    expect(limiting()).toEqual(["task-1"]);
+    ledger.acknowledgeClientDelivery({
+      ...clientDeliveryFence(epoch),
+      throughCursor: delivery.cursor,
+      receipt: "local_client",
+    });
+
+    resetBoundSession(
+      ledger,
+      resetCommand(epoch),
+      operatorBinding("session-1", "opencode-after-reset", 2, 2),
+    );
+    expect(limiting()).toEqual([]);
+    expect(
+      ledger.claimLatestLateOutcomeReentry({
+        ...request,
+        ...clientDeliveryFence(epoch, { expectedThreadGeneration: 2, expectedContextEpoch: 2 }),
+      }),
+    ).toBeNull();
+    ledger.close();
+  });
+
   test("claims automatic re-entry once when the operator answers after media closes", () => {
     const ledger = new Ledger(":memory:");
     const epoch = startCoordinatorParent(ledger);

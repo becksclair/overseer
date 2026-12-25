@@ -552,6 +552,8 @@ export type ProblemReportLaunch = {
   message: string;
   choice?: OperatorModelChoice;
   images: Array<{ name: string; mime: string; dataBase64: string }>;
+  /** Throws if the message may not leave any more. Ask right before anything of it does. */
+  assertCurrent?: () => void;
 };
 
 export interface OperatorManagerContract {

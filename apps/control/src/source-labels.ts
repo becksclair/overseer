@@ -185,6 +185,20 @@ export const TITLE_ONLY = "title:";
  */
 export const titleOnly = (taskId: string) => `${TITLE_ONLY}${taskId}`;
 
+/**
+ * What to link a recap to, given all that it was written from. One that was written from no words,
+ * as when a Reset cleared them all, draws on nothing, which a recap without a source cannot say.
+ */
+export function recapLinks(
+  database: Database,
+  sessionId: string,
+  sources: readonly string[],
+): readonly string[] {
+  if (sources.some((source) => !source.startsWith(TITLE_ONLY))) return sources;
+  recordSources(database, sessionId, "nothing", []);
+  return [...sources, "nothing"];
+}
+
 /** What a later reader finds in the place of words that it does not get. */
 export const REPLY_NOT_SHOWN = "(This reply is not shown here.)";
 

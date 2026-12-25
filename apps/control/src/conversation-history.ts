@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { SessionChatMessage } from "@overseer/protocol";
 import { z } from "zod";
+import { readCleared } from "./call-limits.ts";
 import { projectSessionChatMessages } from "./ledger-projections.ts";
 import {
   EVENT_TASK,
@@ -138,12 +139,14 @@ export function readConversationHistory(
 /** `isHidden`: a reply whose words a model may not be shown. */
 export type SharedMessage = SessionChatMessage & { isHidden?: true };
 
-/** What one leg shares with the others up to an event, oldest first. A model reads it. */
+/** What one leg shares with the others up to an event, oldest first. A model reads it, so what a
+ * Reset cleared is not there. The owner finds it in `readConversationHistory` or the session. */
 export function readSharedMessages(
   database: Database,
   sessionId: string,
   through = Number.MAX_SAFE_INTEGER,
 ): SharedMessage[] {
+  const cleared = readCleared(database, sessionId);
   const events = database
     .query<
       Pick<EventRow, "sequence" | "begun"> & {
@@ -160,7 +163,8 @@ export function readSharedMessages(
         AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
       ORDER BY e.sequence
     `)
-    .all(sessionId, through);
+    .all(sessionId, through)
+    .filter((event) => !cleared.hides(event));
   if (events.length === 0) return [];
   const messages = projectEvents(database, sessionId, events);
   const isHidden = hiddenReplies(database, sessionId);

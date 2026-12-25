@@ -312,6 +312,53 @@ test.each([
   },
 );
 
+test("a late result that no call was up for limits none after a Reset", async () => {
+  const operator = new FakeOperator();
+  const gateway = new FakeOpenAiRealtime();
+  const job = await voiceTask(operator, { openAiRealtime: gateway });
+  const { runtime, inbox, session, types } = job;
+  const { ledger } = runtime;
+  const { connectionEpoch } = session;
+  try {
+    const { taskId } = ledger.replay("voice-1", 0).events.find((e) => e.type === "TaskAccepted")!;
+    recordTaskSources(ledger.database, "voice-1", taskId!, "kept-out");
+    operatorReply(operator, "reply", "The shed holds a marzipan submarine.");
+    await until(() => types().includes("AssistantTurnFinal"));
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    operatorFinish(operator, "done");
+    const delivered = () =>
+      ledger.database
+        .query<{ recipientId: string; owner: string; cursor: number }, []>(
+          `SELECT recipient_id AS recipientId, owner, cursor FROM client_deliveries
+           WHERE delivery_id LIKE 'late-outcome-%'`,
+        )
+        .get();
+    await until(() => Boolean(delivered()));
+    const { recipientId, owner, cursor } = delivered()!;
+    ledger.acknowledgeClientDelivery({
+      voiceSessionId: "voice-1",
+      recipientId,
+      owner,
+      connectionEpoch,
+      expectedThreadGeneration: 1,
+      expectedContextEpoch: 1,
+      throughCursor: cursor,
+      receipt: "local_client",
+    });
+    inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+    await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+    gateway.providerSessionId = "rtc_next";
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    expect(
+      ledger.database
+        .query("SELECT cause FROM hindsight_call_limits WHERE provider_session_id = 'rtc_next'")
+        .all(),
+    ).toEqual([]);
+  } finally {
+    await job.close();
+  }
+});
+
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
     const operator = new FakeOperator();

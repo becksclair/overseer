@@ -81,6 +81,7 @@ import {
   startSession,
   openAiCall,
 } from "./runtime-fixture.ts";
+import { reset } from "./main-conversation-fixture.ts";
 
 cleanUpRuntimeDatabases();
 
@@ -968,6 +969,55 @@ describe("local context at call startup", () => {
     }
   });
 
+  test("after a Reset the judge of the next message reads nothing said before it", async () => {
+    const read: string[][] = [];
+    const fixture = await localCallFixture({
+      whatsappRead: async (tool) => {
+        const time = new Date().toISOString();
+        const base = { chat_id: "dm", time, kind: "text", from_me: false };
+        return tool === "search_messages"
+          ? {
+              chats: [{ id: "dm", kind: "direct", name: "Nora" }],
+              messages: [
+                { ...base, id: "first", text: "Thursday" },
+                { ...base, id: "second", text: "Or Friday" },
+                {
+                  ...base,
+                  id: "out",
+                  text: "When?",
+                  from_me: true,
+                  origin: "connector",
+                  send_outcome: "accepted",
+                },
+              ],
+            }
+          : { chats: [] };
+      },
+      judgeWhatsAppReply: async ({ ownerTurns }) => {
+        if (read.push([...ownerTurns]) === 1) reset(fixture.ledger, "voice-1");
+        return true;
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      fixture.runtime.recordVoiceTurn({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "user",
+        text: "Ask Nora about the kayak",
+        startMs: 10,
+      });
+      await fixture.runtime.whatsappActivity(
+        { chat_id: "dm", chat_kind: "direct", kinds: ["message"] },
+        new Date().toISOString(),
+      );
+      expect(read).toEqual([["Ask Nora about the kayak"], []]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("an aborted WhatsApp judgment can retry and nudge once", async () => {
     const abort = new AbortController();
     const fixture = await localCallFixture({
@@ -1127,6 +1177,9 @@ describe("local context at call startup", () => {
         text: "Read this private screen",
         visual: true,
       });
+      // A Reset clears what the owner said before it on the same call.
+      runtime.recordVoiceTurn({ ...turn, startMs: 60, text: "Meet at the old mill?" });
+      reset(ledger, "voice-1");
       runtime.recordVoiceTurn({ ...turn, visual: true });
       gateway.waitForTurnEligibility = async () => {
         runtime.recordVoiceTurn({ ...turn, visual: false });

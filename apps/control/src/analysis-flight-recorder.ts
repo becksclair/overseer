@@ -112,6 +112,8 @@ export class SessionFlightRecorder {
   readonly #secrets: Set<string>;
   readonly #tasks = new Map<string, { session: string }>();
   readonly #sessions = new Map<string, SessionRing>();
+  /** When each session was last cleared. */
+  readonly #clearedAt = new Map<string, number>();
   readonly #detach: () => void;
   #seq = 0;
   #closed = false;
@@ -158,6 +160,12 @@ export class SessionFlightRecorder {
     if (sessionId === undefined) return;
 
     const now = this.#now();
+    // A judge can answer after the clearing with what it was asked before.
+    if (
+      typeof rest.latencyMs === "number" &&
+      now - rest.latencyMs <= (this.#clearedAt.get(sessionId) ?? -Infinity)
+    )
+      return;
     let ring = this.#sessions.get(sessionId);
     if (ring) {
       this.#sessions.delete(sessionId);
@@ -229,6 +237,10 @@ export class SessionFlightRecorder {
 
   clearSession(sessionId: string): void {
     this.#sessions.delete(sessionId);
+    this.#clearedAt.delete(sessionId);
+    this.#clearedAt.set(sessionId, this.#now());
+    if (this.#clearedAt.size > this.#maxSessions)
+      this.#clearedAt.delete(this.#clearedAt.keys().next().value!);
     for (const [task, mapping] of this.#tasks)
       if (mapping.session === sessionId) this.#tasks.delete(task);
   }
@@ -243,6 +255,7 @@ export class SessionFlightRecorder {
     this.#closed = true;
     this.#detach();
     this.#sessions.clear();
+    this.#clearedAt.clear();
     this.#tasks.clear();
     this.#secrets.clear();
   }

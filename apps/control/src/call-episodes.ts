@@ -53,7 +53,7 @@ export type CallEpisodeTurnInput = {
   role: "user" | "assistant";
   text: string;
   createdAt?: string;
-  /** A reply that the recap does not get to see. Its text only says so. */
+  /** Something was said that the recap does not get to see. A reply hidden from it says so in its text. */
   isHidden?: boolean;
 };
 
@@ -209,7 +209,8 @@ function taskOpenLoops(
 /**
  * Builds a baseline call episode digest from finalized turns and task outcomes. It quotes and
  * reports task state, and leaves judgments about the conversation to the Brain refiner.
- * Returns `undefined` for empty or trivial calls with no meaningful user utterance.
+ * Returns `undefined` for empty or trivial calls with no meaningful user utterance. If the owner said
+ * something that is hidden, it still tells what was done.
  */
 export function buildDeterministicCallEpisode(input: {
   episodeId?: string;
@@ -237,14 +238,14 @@ export function buildDeterministicCallEpisode(input: {
   const heard = cleanTurns.filter((turn) => !turn.isHidden);
   const userTurns = heard.filter((turn) => turn.role === "user");
   const tasks = sanitizeEpisodeTasks(input.tasks);
-  if (userTurns.length === 0) return undefined;
-  if (cleanTurns.length < 2 && tasks.length === 0) return undefined;
+  const isCleared = input.turns.some((turn) => turn.isHidden && turn.role === "user");
+  if (userTurns.length === 0 && !isCleared) return undefined;
+  if (cleanTurns.length < 2 && tasks.length === 0 && !isCleared) return undefined;
 
   const isSubstantial = (turn: CallEpisodeTurnInput) => turn.text.split(/\s+/u).length >= 4;
-  const opener = userTurns.find(isSubstantial) ?? userTurns[0]!;
-  const firstUser = opener.text;
+  const opener = userTurns.find(isSubstantial) ?? userTurns[0];
   const firstAnswer = heard
-    .slice(heard.indexOf(opener))
+    .slice(opener && heard.indexOf(opener))
     .find((turn) => turn.role === "assistant" && isSubstantial(turn))?.text;
   const lastUser = userTurns.length > 1 ? userTurns[userTurns.length - 1]!.text : undefined;
   const lastAssistant =
@@ -254,13 +255,14 @@ export function buildDeterministicCallEpisode(input: {
     `${assistantName} ${locale === "es-ES" ? "respondió" : "replied"}: "${text}".`;
 
   const parts: string[] = [];
-  parts.push(
-    locale === "es-ES"
-      ? `Bex comentó: "${cleanLine(firstUser, 130)}".`
-      : `Bex brought up: "${cleanLine(firstUser, 130)}".`,
-  );
+  if (opener)
+    parts.push(
+      locale === "es-ES"
+        ? `Bex comentó: "${cleanLine(opener.text, 130)}".`
+        : `Bex brought up: "${cleanLine(opener.text, 130)}".`,
+    );
   if (firstAnswer) parts.push(replied(cleanLine(firstAnswer, MAX_ADVICE_CHARS)));
-  if (lastUser && lastUser.toLowerCase() !== firstUser.toLowerCase()) {
+  if (lastUser && lastUser.toLowerCase() !== opener?.text.toLowerCase()) {
     parts.push(
       locale === "es-ES"
         ? `Luego: "${cleanLine(lastUser, 120)}".`
@@ -599,6 +601,8 @@ export type RefinedCallEpisode = { episode?: CallEpisodeSummary; ownerBrief?: st
  */
 export async function refineCallEpisodeWithBrain(input: {
   usageCall?: OperatorDispatchContext["usageCall"];
+  /** Whether the call may still be read when the request is about to go out. */
+  mayAsk?: () => boolean;
   brain: EpisodeRefinerBrain;
   model: OperatorModelSelection;
   baseline: CallEpisodeSummary;
@@ -640,6 +644,7 @@ export async function refineCallEpisodeWithBrain(input: {
       systemPrompt: episodeSynthesisSystemPrompt(assistantName, locale),
       prompt,
       signal,
+      mayAsk: input.mayAsk,
       usageCall: input.usageCall,
     });
     if (!reply) return undefined;

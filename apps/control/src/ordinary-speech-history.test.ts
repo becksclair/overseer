@@ -170,6 +170,8 @@ describe("a call that goes on", () => {
       expect(heard.toSorted()).toEqual(saved.toSorted());
       // A later call is not given the replies that memory does not keep, so it draws on none.
       await call("POST", { desktopAttemptId: crypto.randomUUID() });
+      if (what.endsWith("reset"))
+        for (const text of [...before, ...after]) expect(host.created.at(-1)).not.toContain(text);
       for (const [, reply] of [look, after])
         if (!saved.includes(reply)) expect(host.created.at(-1)).not.toContain(reply);
       await speak(next);

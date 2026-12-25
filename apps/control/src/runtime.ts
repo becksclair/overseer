@@ -94,7 +94,8 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { callLimit, limitCall } from "./call-limits.ts";
+import { callLimit, limitCall, readCleared } from "./call-limits.ts";
+import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
@@ -266,6 +267,7 @@ import {
   hiddenReplies,
   isHiddenTask,
   askedSources,
+  recapLinks,
   REPLY_NOT_SHOWN,
   titleOnly,
   type LaterCall,
@@ -766,8 +768,8 @@ export type OperatorRuntimeOptions = Omit<
       forkFrom?: {
         providerSessionId: string;
         required: boolean;
-        current?: () => LiveCallStart | undefined;
       };
+      current?: () => LiveCallStart | undefined;
       onStored?: (providerSessionId: string) => void;
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -846,6 +848,8 @@ export type OperatorRuntimeOptions = Omit<
       scrubbedText: string,
       role?: "user" | "assistant",
     ): boolean;
+    /** After a Reset, what was said on the call until then goes to no other model. */
+    forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
     /** Silent background for the voice model; see `prepare_context`. */
@@ -1442,6 +1446,35 @@ const localDay = (ms: number, timeZone?: string) =>
   new Date(ms).toLocaleDateString("en", { timeZone });
 const deviceOf = (device?: CallDevice) => JSON.stringify([device?.kind, device?.name]);
 
+type PendingQuietContext = {
+  call: FunctionCall;
+  connectionEpoch: number;
+  conversation: string;
+  contextKey: string;
+  callId?: string;
+  current: () => boolean;
+};
+/** What was looked up for the conversation of a call. */
+type QuietTalk = {
+  briefs: LabelledText[];
+  /** Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
+  memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
+  /** Normalized conversation fingerprints already completed on this call. */
+  completedContextKeys: Set<string>;
+  /** Provider call IDs already completed on this call, catching redeliveries. */
+  completedCallIds: Set<string>;
+  /** Latest distinct caller context request waiting while another context check runs. */
+  pendingContext?: PendingQuietContext;
+  /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
+  lastMemoryRecallKey?: string;
+};
+const newTalk = (): QuietTalk => ({
+  briefs: [],
+  memoryBriefs: [],
+  completedContextKeys: new Set(),
+  completedCallIds: new Set(),
+});
+
 export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const ownsLedger = options.ledger === undefined;
   const ledger = options.ledger ?? new Ledger(options.ledgerPath ?? ":memory:");
@@ -2008,6 +2041,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         new Date(connection.closedAtMs ?? Date.now()).toISOString(),
         !mayBriefSession(sessionId),
       );
+      // The call can go on once the daemon is back.
+      if (!closing) forgetCallReads(ledger.database, sessionId, callId);
     } catch (error) {
       options.onError?.(error);
     }
@@ -2035,6 +2070,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const companionTeardown = analysisCompanion.exit(sessionId);
     if (companionTeardown) service?.broadcastAnalysisCompanion(sessionId, companionTeardown);
     void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+  };
+  /** Keeps subagents from before a Reset out of Analysis Mode. */
+  const currentGeneration = (sessionId: string) => {
+    const threadGeneration = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    return threadGeneration === undefined ? {} : { threadGeneration };
+  };
+  /** What Analysis Mode can look up about the conversation. */
+  const clearDiagnostics = (sessionId: string) => {
+    options.analysisMode?.spatialTrace?.clearSession(sessionId);
+    options.analysisMode?.flightRecorder?.clearSession(sessionId);
+    turnLedger?.clearSession(sessionId);
+    contextLedger?.clearSession(sessionId);
+    analysisSelfDiagnostics?.clearSession(sessionId);
   };
   options.openAiRealtime?.setCallClosedObserver?.((sessionId, providerSessionId) => {
     const connection = openAiConnections.get(sessionId);
@@ -2234,7 +2282,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } as const;
       callEpisodes.save(episode);
       unlinkWork(ledger.database, recap);
-      linkWork(ledger.database, recap, sources);
+      linkWork(ledger.database, recap, recapLinks(ledger.database, recap.sessionId, sources));
       // An indexing failure must not discard the episode or block hangup. Fork eligibility
       // needs separate provider storage/finalization evidence, not just a provider ID.
       try {
@@ -2257,7 +2305,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.onError?.(error);
       }
     });
-  /** What was said and worked on in one call. Work that began in it is followed past its end. */
+  /**
+   * What was said and worked on in one call. Work that began in it is followed past its end. After a
+   * Reset, only what was done since is told, and that something was said.
+   */
   const callConversation = (
     sessionId: string,
     legs: ReadonlySet<string>,
@@ -2280,7 +2331,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       return asked;
     };
-    for (const event of ledger.replay(sessionId, 0).events) {
+    const cleared = readCleared(ledger.database, sessionId);
+    for (const event of ledger.replay(sessionId, cleared.through).events) {
       if (throughSequence !== undefined && event.sequence > throughSequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
         if (keepsTaskOutOfRecaps(ledger.database, event)) {
@@ -2299,9 +2351,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         legs.has(leg) &&
         event.ingestionPolicy !== "exclude"
       ) {
+        const role = event.type === "UserTurnFinal" ? "user" : "assistant";
+        // What was cleared is left out: no words and no source, only that something was said.
+        if (cleared.hides(event)) {
+          turns.push({ role, text: "", createdAt: event.createdAt, isHidden: true });
+          continue;
+        }
         const isHidden = isHiddenTurn({ ...event, taskId: event.taskId ?? null });
         turns.push({
-          role: event.type === "UserTurnFinal" ? "user" : "assistant",
+          role,
           text: event.payload.text,
           createdAt: event.createdAt,
           ...(isHidden && { isHidden }),
@@ -2311,6 +2369,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else if (
         event.taskId &&
         !excludedTaskIds.has(event.taskId) &&
+        // One from before a Reset can still end after it.
+        (cleared.through === 0 || taskTitles.has(event.taskId)) &&
         (tasksById.has(event.taskId) ||
           (event.createdAt >= startedAt && event.createdAt <= endedAt) ||
           wasAskedInCall(event.taskId))
@@ -2437,6 +2497,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const call = sessionCall(sessionId, callId);
     const startedAt = call?.startedAt ?? connection.startedAtIso;
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
+    const cleared = readCleared(ledger.database, sessionId);
+    if (endedAt <= cleared.at) return;
     const { conversation, whole, sources } = callConversation(
       sessionId,
       new Set([
@@ -2445,10 +2507,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ]),
       { startedAt: startedAt ?? "", endedAt, throughSequence: connection.closedThroughSequence },
     );
+    const toldFrom = startedAt ?? conversation.turns[0]?.createdAt ?? endedAt;
     const baseline = buildDeterministicCallEpisode({
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
-      startedAt: startedAt ?? conversation.turns[0]?.createdAt ?? endedAt,
+      // A recap that covers what was cleared is told to nobody. This one begins after the Reset.
+      startedAt:
+        toldFrom > cleared.at ? toldFrom : new Date(Date.parse(cleared.at) + 1).toISOString(),
       endedAt,
       deviceKind: connection.callDevice?.kind,
       registerArc: endingRegister ?? "friendly",
@@ -2462,15 +2527,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
       return;
     }
+    if (cleared.legs.has(connection.providerSessionId)) {
+      // No model may read the call, so the owner gets what the recap says.
+      if (call) saveCallBrief(sessionId, call, baseline.summary);
+      return;
+    }
     const refiner = options.episodeRefiner;
     if (!refiner || closing) return;
     const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
+    const isCurrent = () => readCleared(ledger.database, sessionId).at < baseline.startedAt;
     const input = {
       usageCall,
       brain: refiner.brain,
       model: refiner.model,
       baseline,
       ...conversation,
+      mayAsk: isCurrent,
       signal: episodeRefinerAbort.signal,
     };
     const job = refineCall(input, whole)
@@ -2487,7 +2559,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
           return;
-        if (refined.episode) saveIndexedEpisode(refined.episode, connection, sources);
+        // What was asked before a Reset still becomes the brief, which only the owner reads.
+        if (refined.episode && isCurrent())
+          saveIndexedEpisode(refined.episode, connection, sources);
         if (refined.ownerBrief && call) saveCallBrief(sessionId, call, refined.ownerBrief);
       })
       .catch(() => undefined);
@@ -2530,6 +2604,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       model: refiner.model,
       baseline,
       ...whole,
+      mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
       signal: episodeRefinerAbort.signal,
     })
       .then((refined) => {
@@ -3191,6 +3266,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.privateStartup ||
       connection.heardOthers ||
       connection.providerSessionId !== id ||
+      readCleared(ledger.database, sessionId).legs.has(id) ||
       !canPeekContext(sessionId)
     )
       return;
@@ -3201,6 +3277,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     forkRegistry?.stored(sessionId, id, revision, depth, connection.closedAtMs);
   };
   const weatherByLocality = new Map<string, WeatherBrief>();
+  /**
+   * Its call counts as one that had the Reset once one of these sessions has one. Ask it right before
+   * telling, since a part of a text can arrive without the rest. If it returns false, tell nothing.
+   */
+  const noteTold = (
+    { voiceSessionId: sessionId, providerSessionId }: CallIdentity,
+    sources: Iterable<string>,
+    readAt?: string,
+  ): boolean => {
+    try {
+      recordCallReads(ledger.database, { sessionId, providerSessionId }, sources, readAt);
+      return true;
+    } catch (error) {
+      options.onError?.(error);
+      return false;
+    }
+  };
+  const recapsOf = (items: readonly AmbientItem[] = []) =>
+    recapSessions(
+      ledger.database,
+      items.map(({ key }) => key),
+    );
   const recentWeather = (fix: CallLocality) => {
     const key = weatherKey(fix);
     const cached = weatherByLocality.get(key);
@@ -3331,10 +3429,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   /** Private calls that just ended, by provider session, while their last words can still arrive. */
-  const hungUpCalls = new Map<string, OpenAiConnection>();
-  const keepHungUpCall = (connection: OpenAiConnection) => {
+  const hungUpCalls = new Map<string, { sessionId: string; connection: OpenAiConnection }>();
+  const keepHungUpCall = (sessionId: string, connection: OpenAiConnection) => {
     const { providerSessionId } = connection;
-    hungUpCalls.set(providerSessionId, connection);
+    hungUpCalls.set(providerSessionId, { sessionId, connection });
     setTimeout(() => hungUpCalls.delete(providerSessionId), 120_000).unref();
   };
   /** The call she hung up, if she still owns the conversation. She may have called again since. */
@@ -3342,7 +3440,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     voiceSessionId,
     providerSessionId,
   }: Pick<FunctionCall, "voiceSessionId" | "providerSessionId">) => {
-    const connection = hungUpCalls.get(providerSessionId);
+    const connection = hungUpCalls.get(providerSessionId)?.connection;
     const current = ledger.currentSessionConnection(voiceSessionId);
     if (
       closing ||
@@ -3763,14 +3861,37 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const connection = openAiConnections.get(sessionId);
     connection?.screen?.finish();
     if (connection) {
-      delete connection.pointerBinding;
+      // What was looked up until now was bound to the old one, and is not told any more.
+      connection.pointerBinding = ledger.operatorGeneration(sessionId);
       delete connection.pointerSnapshot;
       connection.deliveredPeeks?.clear();
     }
+    // A result from before it limits no call that comes now.
+    lateResults.delete(sessionId);
+    // What was asked for at the end of a call can still wait for earlier work.
+    for (const [leg, ended] of hungUpCalls)
+      if (ended.sessionId === sessionId) hungUpCalls.delete(leg);
     // An offer belongs to the conversation Reset left behind.
     if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
     btwCoordinator?.cancelSession(sessionId);
+    // What waits in WhatsApp, and a send that failed, are no part of the conversation.
+    const lane = quietLanes.get(sessionId);
+    if (lane) {
+      lane.talk = newTalk();
+      if (lane.work?.kind === "context") lane.abort?.abort();
+    }
+    options.openAiRealtime?.forgetConversation?.(sessionId);
+    clearDiagnostics(sessionId);
+    // A call that is in Analysis Mode stays in it, with a Brain that was asked nothing yet.
+    if (connection && options.analysisMode && analysisCoordinator?.isActive(sessionId)) {
+      const epoch = analysisEpochBySession.get(sessionId);
+      analysisCoordinator.enter(sessionId, options.analysisMode.model, sessionLocale(sessionId), {
+        reset: true,
+      });
+      if (epoch !== undefined)
+        activateAnalysisCompanion(sessionId, connection.connectionEpoch, epoch);
+    }
   };
 
   function startEventLoop(
@@ -4290,11 +4411,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       finishPhoneObservation(connection, "disconnected");
       activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
-      options.analysisMode?.spatialTrace?.clearSession(sessionId);
-      options.analysisMode?.flightRecorder?.clearSession(sessionId);
-      turnLedger?.clearSession(sessionId);
-      contextLedger?.clearSession(sessionId);
-      analysisSelfDiagnostics?.clearSession(sessionId);
+      clearDiagnostics(sessionId);
     } else {
       options.camera?.pauseProviderLeg?.(sessionId);
     }
@@ -4344,7 +4461,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Keep the original epoch for result delivery, and flush speech on the current control epoch.
     connection.connectionEpoch = transcriptEpoch;
     const hungUp = !recovering && !closing && isPrivateConversation(sessionId);
-    if (hungUp) keepHungUpCall(connection);
+    if (hungUp) keepHungUpCall(sessionId, connection);
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
@@ -4411,7 +4528,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (recovering) {
       const lane = quietLanes.get(sessionId);
       if (lane) {
-        delete lane.pendingContext;
+        delete lane.talk.pendingContext;
         if (lane.work && !lane.abort) delete lane.work;
         lane.abort?.abort();
       }
@@ -7290,6 +7407,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : undefined;
               creation.ambient = ambient;
               let ownerBriefing: OwnerBriefing | undefined;
+              const briefedAt = new Date().toISOString();
               // Analysis can last a while, so the session after it also confirms what it is told.
               if (ambient && analysisSwap !== "enter") {
                 noteDeviceCalendar(ambient);
@@ -7414,36 +7532,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ownerBriefingCovers: ownerBriefing?.coveredAreas,
                 startup: { sources: startSources() },
               });
+              /** Asked right before each offer. After a Reset the call may not start with what was read. */
+              const current = (): LiveCallStart | undefined => {
+                const active = ledger.operatorGeneration(sessionId);
+                const isCurrent =
+                  !closing &&
+                  !creation.ended &&
+                  sessionTrustTier(sessionId) === "owner" &&
+                  active?.threadGeneration === binding.threadGeneration &&
+                  active.contextEpoch === binding.contextEpoch &&
+                  latestSessionOwnerEventId(ledger.database, sessionId) === effectiveOwnerEventId &&
+                  (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext));
+                if (!isCurrent) return;
+                if (ownerBriefing && ambient)
+                  ownerBriefing = ownerBriefingBuilder.refresh(
+                    ambient,
+                    ownerBriefing,
+                    ambient.slots.states(),
+                  );
+                return {
+                  effectiveLiveInstructions: ownerInstructions(),
+                  briefing: ownerBriefing?.instructionsBlock ?? "",
+                  ...startContext(),
+                };
+              };
               const call = await gateway.createCall({
-                ...(forkFrom && {
-                  forkFrom: {
-                    ...forkFrom,
-                    current: () => {
-                      const active = ledger.operatorGeneration(sessionId);
-                      const isCurrent =
-                        !closing &&
-                        !creation.ended &&
-                        sessionTrustTier(sessionId) === "owner" &&
-                        active?.threadGeneration === binding.threadGeneration &&
-                        active.contextEpoch === binding.contextEpoch &&
-                        latestSessionOwnerEventId(ledger.database, sessionId) ===
-                          effectiveOwnerEventId &&
-                        (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext));
-                      if (!isCurrent) return;
-                      if (ownerBriefing && ambient)
-                        ownerBriefing = ownerBriefingBuilder.refresh(
-                          ambient,
-                          ownerBriefing,
-                          ambient.slots.states(),
-                        );
-                      return {
-                        effectiveLiveInstructions: ownerInstructions(),
-                        briefing: ownerBriefing?.instructionsBlock ?? "",
-                        ...startContext(),
-                      };
-                    },
-                  },
-                }),
+                forkFrom,
+                ...(isOwnerSession && { current }),
                 ...(forkRevision &&
                   forkRegistry && {
                     onStored: (id: string) =>
@@ -7657,6 +7772,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw new Error("Voice call ended during signaling");
                 if (!analysisSwap)
                   ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
+                const told = {
+                  voiceSessionId: sessionId,
+                  providerSessionId: call.providerSessionId,
+                };
+                if (!noteTold(told, recapsOf(ownerBriefing?.included.get("episodes")), briefedAt))
+                  throw new Error("What the call was told could not be recorded");
                 connection = nextConnection;
                 if (!analysisSwap && settings.state !== "applied")
                   ledger.completeSessionSettingsApply(sessionId, settings.desiredRevision);
@@ -8248,6 +8369,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             })),
             activeSubagents: options.brainSubagents
               .listSubagents(sessionId, {
+                ...currentGeneration(sessionId),
                 includeClosed: false,
                 isPhoneCallSession: isPhoneCallSessionId(sessionId),
               })
@@ -9720,14 +9842,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * and what it finds reaches the voice model only as silent background.
    */
   type QuietWorkKind = "weather" | "unread" | "context";
-  type PendingQuietContext = {
-    call: FunctionCall;
-    connectionEpoch: number;
-    conversation: string;
-    contextKey: string;
-    callId?: string;
-    current: () => boolean;
-  };
   type QuietLane = {
     work?: {
       kind: QuietWorkKind;
@@ -9739,15 +9853,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       waitingCallId?: string;
     };
     abort?: AbortController;
-    briefs: LabelledText[];
-    /** Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
-    memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
-    /** Normalized conversation fingerprints already completed on this call. */
-    completedContextKeys: Set<string>;
-    /** Provider call IDs already completed on this call, catching redeliveries. */
-    completedCallIds: Set<string>;
-    /** Latest distinct caller context request waiting while another context check runs. */
-    pendingContext?: PendingQuietContext;
+    /** What was looked up for the conversation. A Reset replaces it, and keeps the rest. */
+    talk: QuietTalk;
+    /** Sends that failed, in words of the daemon alone. */
+    failures: LabelledText[];
     /** The provider session a WhatsApp read is running for. */
     asking?: string;
     /** What waits in WhatsApp. It outlives media recovery. */
@@ -9757,8 +9866,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       messages: Map<string, { item: AmbientItem; observedAtMs: number }>;
       heading?: string;
     };
-    /** Last conversation key passed to `recallMidCallMemory` so immediate + delayed passes do not duplicate work. */
-    lastMemoryRecallKey?: string;
   };
   const quietLanes = new Map<string, QuietLane>();
   const whatsappSends = new Map<string, { id: string; time: number; text: string }>();
@@ -9766,12 +9873,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const quietLaneFor = (sessionId: string): QuietLane => {
     let lane = quietLanes.get(sessionId);
     if (!lane) {
-      lane = {
-        briefs: [],
-        memoryBriefs: [],
-        completedContextKeys: new Set(),
-        completedCallIds: new Set(),
-      };
+      lane = { talk: newTalk(), failures: [] };
       quietLanes.set(sessionId, lane);
     }
     return lane;
@@ -9816,9 +9918,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ownsSessionSince(ledger.database, call.voiceSessionId, connection.ownerEventId);
   };
 
-  const isCompletedQuietContext = (lane: QuietLane, contextKey: string, callId?: string): boolean =>
-    lane.completedContextKeys.has(contextKey) ||
-    (callId !== undefined && lane.completedCallIds.has(callId));
+  /** The same for what is looked up for the conversation: a Reset leaves it behind. */
+  const quietTalkCurrent = (call: CallIdentity, lane: QuietLane): (() => boolean) => {
+    const { talk } = lane;
+    const isCurrent = quietCallCurrent(call, lane);
+    return () => lane.talk === talk && isCurrent();
+  };
+
+  const isCompletedQuietContext = (
+    { talk }: QuietLane,
+    contextKey: string,
+    callId?: string,
+  ): boolean =>
+    talk.completedContextKeys.has(contextKey) ||
+    (callId !== undefined && talk.completedCallIds.has(callId));
 
   const matchesInFlightQuietContext = (
     lane: QuietLane,
@@ -9839,7 +9952,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       )
         return true;
     }
-    const pending = lane.pendingContext;
+    const pending = lane.talk.pendingContext;
     if (
       pending &&
       (pending.contextKey === contextKey || (callId !== undefined && pending.callId === callId))
@@ -9849,8 +9962,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const takePendingQuietContext = (lane: QuietLane): PendingQuietContext | undefined => {
-    const pending = lane.pendingContext;
-    delete lane.pendingContext;
+    const pending = lane.talk.pendingContext;
+    delete lane.talk.pendingContext;
     return pending;
   };
 
@@ -9884,7 +9997,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
     if (kept.length === 0) return;
     const filteredBrief = kept.join("\n");
-    lane.briefs.push({ text: filteredBrief, sources });
+    lane.talk.briefs.push({ text: filteredBrief, sources });
     console.log(`Quiet background lookup injected ${kept.length} line(s)`);
     options.openAiRealtime?.addBackground?.({
       voiceSessionId: call.voiceSessionId,
@@ -9921,7 +10034,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const reserved = () => Boolean(running.waiting?.());
       if (kind === "context") {
         // Caller-triggered checks preempt startup enrichment (or an aborted recovery check),
-        // while overlapping caller checks coalesce onto `lane.pendingContext` in `prepareContext`.
+        // while overlapping caller checks coalesce onto `lane.talk.pendingContext` in `prepareContext`.
         if ((running.kind === "context" && !lane.abort?.signal.aborted) || reserved())
           return { completed: false };
         running.waiting = current;
@@ -9937,12 +10050,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else if (
         ((running.kind !== "context" && running.kind !== kind) || lane.abort?.signal.aborted) &&
         !reserved() &&
-        !lane.pendingContext
+        !lane.talk.pendingContext
       ) {
         // Startup checks (WhatsApp unread and weather rewrite) take turns without preempting
         // each other, and step aside if a caller check claims the lane while they wait.
         await running.done;
-        if (reserved() || lane.work || lane.pendingContext || !current())
+        if (reserved() || lane.work || lane.talk.pendingContext || !current())
           return { completed: false };
       } else {
         return { completed: false };
@@ -9971,8 +10084,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // A late or repeated completion after the call, its owner or this lane changed adds nothing.
         if (abort.signal.aborted || !current()) return { completed: false };
         if (result.completed && !result.unsent && context) {
-          lane.completedContextKeys.add(context.contextKey);
-          if (context.callId) lane.completedCallIds.add(context.callId);
+          lane.talk.completedContextKeys.add(context.contextKey);
+          if (context.callId) lane.talk.completedCallIds.add(context.callId);
         }
         return result;
       }
@@ -10014,8 +10127,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!completed || abort.signal.aborted || !current() || read.hasEvidence?.() === false)
         return { completed: false };
       if (context) {
-        lane.completedContextKeys.add(context.contextKey);
-        if (context.callId) lane.completedCallIds.add(context.callId);
+        lane.talk.completedContextKeys.add(context.contextKey);
+        if (context.callId) lane.talk.completedCallIds.add(context.callId);
       }
       const trimmed = brief?.trim();
       if (!trimmed || trimmed.split(/\r?\n/u).every((line) => isQuietNothingRelevant(line)))
@@ -10054,8 +10167,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     )
       return;
     const recallKey = quietContextKey(conversation);
-    if (recallKey && lane.lastMemoryRecallKey === recallKey) return;
-    if (recallKey) lane.lastMemoryRecallKey = recallKey;
+    if (recallKey && lane.talk.lastMemoryRecallKey === recallKey) return;
+    if (recallKey) lane.talk.lastMemoryRecallKey = recallKey;
     const callerLines = conversation
       .split("\n")
       .map((line) => line.trim())
@@ -10122,7 +10235,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // What someone else claimed is no memory of the owner's.
     const isClaimed = !areNamed(sources) || sources.length > 0;
     if (isClaimed && connection) connection.privateStartup = true;
-    lane.memoryBriefs.push({ brief, sources, isAllowed });
+    lane.talk.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
     options.openAiRealtime.addBackground({
       voiceSessionId: call.voiceSessionId,
@@ -10183,11 +10296,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (index.hasUntrusted) connection.privateStartup = true;
         if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
+        const { pointerBinding } = connection;
         options.openAiRealtime.addBackground({
           isCurrent() {
-            if (closing || pointerConnection(call) !== connection) return false;
+            if (
+              closing ||
+              pointerConnection(call) !== connection ||
+              connection.pointerBinding !== pointerBinding
+            )
+              return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
-            if (tellable.size === named.length) return true;
+            if (tellable.size === named.length)
+              return noteTold(
+                call,
+                named.flatMap(({ pointerId, parentSessionId }) =>
+                  index.titled.has(pointerId) ? parentSessionId : [],
+                ),
+              );
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
               delete connection.pointerSnapshot;
@@ -10283,7 +10408,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               sessionTrustTier(sessionId) === "owner" &&
               ownsSessionSince(ledger.database, sessionId, active.ownerEventId) &&
               (!restores || canPeekContext(sessionId));
-            if (!mayTell || isCurrent()) return mayTell;
+            if (!mayTell) return false;
+            if (isCurrent())
+              return (
+                source !== "episodes" ||
+                withdraws === true ||
+                noteTold({ voiceSessionId: sessionId, providerSessionId }, recapsOf(items))
+              );
             // What it was made from is outdated, perhaps only in part.
             queueMicrotask(() => pruneAmbient(ambient));
             return false;
@@ -10613,11 +10744,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (hits.some(({ pointer }) => pointer.parentSessionId !== call.voiceSessionId))
       connection.heardOthers = true;
     const found = hits.map(({ pointer }) => pointer);
+    const { pointerBinding } = connection;
     options.openAiRealtime?.addBackground?.({
       isCurrent() {
-        if (closing || pointerConnection(call) !== connection) return false;
+        if (
+          closing ||
+          pointerConnection(call) !== connection ||
+          connection.pointerBinding !== pointerBinding
+        )
+          return false;
         const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
-        if (tellable.size === found.length) return true;
+        if (tellable.size === found.length)
+          return noteTold(
+            call,
+            found.map(({ parentSessionId }) => parentSessionId),
+          );
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
           queueMicrotask(() =>
@@ -10667,7 +10808,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       name: "prepare_context",
       instruction: conversation,
     };
-    const current = quietCallCurrent(call, lane);
+    const current = quietTalkCurrent(call, lane);
     if (!current()) return;
     peekOwnerContext(call, conversation);
     void recallMidCallMemory(call, conversation, lane, current).catch((error: unknown) =>
@@ -10681,7 +10822,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!initialConversation) return;
     if (!options.openAiRealtime?.addBackground || options.backgroundChecksEnabled === false) return;
     const lane = quietLaneFor(call.voiceSessionId);
-    const initialCurrent = quietCallCurrent(call, lane);
+    const initialCurrent = quietTalkCurrent(call, lane);
     if (!initialCurrent()) return;
     peekOwnerContext(call, initialConversation);
     const hasMemoryRecall =
@@ -10724,14 +10865,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // Coalesce overlapping demand onto one latest-pending slot: identical repeats are
           // dropped, while a newer distinct request supersedes an unstarted stale one.
           if (!matchesInFlightQuietContext(lane, request.contextKey, request.callId)) {
-            lane.pendingContext = request;
+            lane.talk.pendingContext = request;
           }
           return;
         }
       }
       // Dispatching directly (free lane, or preempting startup/aborted work) supersedes any older
       // unstarted pending request so an obsolete check cannot run after a newer one.
-      delete lane.pendingContext;
+      delete lane.talk.pendingContext;
       const quietPrep = options.quietPrep;
       const result = await runQuietLookup(
         request.call,
@@ -10757,8 +10898,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }),
               conversation: request.conversation,
               earlierBriefs: [
-                ...lane.briefs.map(({ text }) => text),
-                ...lane.memoryBriefs.flatMap(({ brief, isAllowed }) => (isAllowed() ? brief : [])),
+                ...lane.talk.briefs.map(({ text }) => text),
+                ...lane.talk.memoryBriefs.flatMap(({ brief, isAllowed }) =>
+                  isAllowed() ? brief : [],
+                ),
               ],
               signal,
               current,
@@ -10779,7 +10922,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           sources: joinSources([
             result.sources ?? "unknown",
             asCarried(spoken ?? "unknown"),
-            ...[...lane.briefs, ...lane.memoryBriefs].map(({ sources }) => asCarried(sources)),
+            ...[...lane.talk.briefs, ...lane.talk.memoryBriefs].map(({ sources }) =>
+              asCarried(sources),
+            ),
           ]),
         });
       } else if (request.current()) {
@@ -10926,17 +11071,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             await options.openAiRealtime?.waitForTurnEligibility?.(call, signal);
             if (!stillHere() || signal.aborted || !current() || !whatsappAvailable()) return;
           }
-          const ownerTurns = needsContext
-            ? ledger
-                .replay(voiceSessionId, 0)
-                .events.flatMap((event) =>
-                  event.type === "UserTurnFinal" &&
-                  event.ingestionPolicy !== "exclude" &&
-                  Date.parse(event.createdAt) >= started
-                    ? [event.payload.text]
-                    : [],
-                )
-            : [];
+          // Read for each one: a Reset can come while an earlier one is judged.
+          const ownerTurns = () =>
+            ledger
+              .replay(voiceSessionId, readCleared(ledger.database, voiceSessionId).through)
+              .events.flatMap((event) =>
+                event.type === "UserTurnFinal" &&
+                event.ingestionPolicy !== "exclude" &&
+                Date.parse(event.createdAt) >= started
+                  ? [event.payload.text]
+                  : [],
+              );
           for (const candidate of candidates) {
             if (!stillHere() || signal.aborted || !current()) return;
             if (candidate.failed) {
@@ -10946,7 +11091,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const answer = await options
               .judgeWhatsAppReply?.(
                 {
-                  ownerTurns,
+                  ownerTurns: ownerTurns(),
                   chat: candidate.title,
                   outgoing: candidate.sentText ?? "",
                   incoming: candidate.summary,
@@ -10985,7 +11130,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!plan || !plan.stillHere() || sessionTrustTier(plan.call.voiceSessionId) !== "owner")
         continue;
       if (failed) {
-        plan.lane.briefs.push({ text: failed, sources: from("whatsapp") });
+        plan.lane.failures.push({ text: failed, sources: from("whatsapp") });
         options.openAiRealtime?.addBackground?.({
           ...plan.call,
           brief: failed,
@@ -11208,7 +11353,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       waiting.length && whatsappAvailable()
         ? [heading, ...waiting.map(({ item }) => item.text)].filter(Boolean).join("\n")
         : undefined;
-    const briefs = lane?.briefs ?? [];
+    const briefs = lane ? [...lane.failures, ...lane.talk.briefs] : [];
     if (!unread && briefs.length === 0) return undefined;
     const parts: LabelledText[] = [
       ...(unread ? [{ text: unread, sources: from("whatsapp") }] : []),
@@ -11228,7 +11373,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const lane = quietLanes.get(sessionId);
     quietLanes.delete(sessionId);
     if (!quietLanes.size) whatsappSends.clear();
-    if (lane) delete lane.pendingContext;
+    if (lane) delete lane.talk.pendingContext;
     lane?.abort?.abort();
   };
 
@@ -12237,11 +12382,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 list: (sid, opts) =>
                   options.brainSubagents!.listSubagents(sid, {
                     ...opts,
+                    ...currentGeneration(sid),
                     isPhoneCallSession: isPhoneCallSessionId(sid),
                   }),
                 inspect: (sid, aid, opts) =>
                   options.brainSubagents!.inspectSubagent(sid, aid, {
                     ...opts,
+                    ...currentGeneration(sid),
                     isPhoneCallSession: isPhoneCallSessionId(sid),
                   }),
               }

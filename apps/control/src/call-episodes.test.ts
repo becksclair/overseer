@@ -52,6 +52,33 @@ describe("call episode summaries", () => {
     expect(episode!.source).toBe("deterministic");
   });
 
+  test.each([
+    ["en", "Completed: Tulips ordered. Part of this call is not shown here."],
+    ["es-ES", "Completado: Tulips ordered. Parte de esta llamada no se muestra aquí."],
+  ] as const)("tells what was done when the words are hidden (%s)", (locale, summary) => {
+    const call = {
+      voiceSessionId: "sess-1",
+      providerSessionId: "live-1",
+      startedAt: "2026-12-18T22:10:00.000Z",
+      endedAt: "2026-12-18T22:25:00.000Z",
+      locale,
+      turns: [{ role: "user", text: "", isHidden: true }] as const,
+    };
+    const tasks = [{ status: "completed", title: "Order tulips", summary: "Tulips ordered" }];
+    expect(buildDeterministicCallEpisode({ ...call, tasks })).toMatchObject({
+      summary,
+      turnCount: 0,
+    });
+    // However much was done, there is room for the note.
+    const long = Array.from({ length: 2 }, () => ({
+      status: "completed",
+      summary: "tulip ".repeat(200),
+    }));
+    expect(buildDeterministicCallEpisode({ ...call, tasks: long })!.summary).toEndWith(
+      summary.slice(summary.indexOf(". Part") + 2),
+    );
+  });
+
   test("persists cross-session episodes, filters by age, formats concisely, and purges on session delete", () => {
     const db = new Database(":memory:");
     try {

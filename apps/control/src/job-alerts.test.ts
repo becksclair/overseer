@@ -9,6 +9,7 @@ import {
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
+import { reset } from "./main-conversation-fixture.ts";
 import {
   cancelTask,
   cleanUpRuntimeDatabases,
@@ -20,6 +21,7 @@ import {
   operatorFail,
   operatorFinish,
   operatorReply,
+  resetCommand,
   runtimeDatabasePath,
   taskCommand,
   voiceTask,
@@ -44,8 +46,10 @@ const open = (ledger: Ledger) =>
 /** A job delegated on a live call. */
 async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({})) {
   const operator = new FakeOperator();
+  const operators = managerFor(operator);
   const judged: Judged[] = [];
   const job = await voiceTask(operator, {
+    operators,
     judgeJob: async (input) => {
       judged.push(input);
       return { told: false, stands: "done", ...verdict(input) };
@@ -60,6 +64,7 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
   return {
     ...job,
     operator,
+    operators,
     judged,
     taskId,
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch }),
@@ -149,6 +154,52 @@ describe("a delegated job", () => {
     await job.hangUp();
     await job.settled();
     expect(job.judged).toMatchObject([{ said: ["(This reply is not shown here.)"] }]);
+  });
+
+  test("asks no judge after a Reset, who would read what was cleared", async () => {
+    using timers = stoppedClock();
+    const job = await delegated(() => ({ told: true }));
+    await job.finish();
+    await until(() => job.openAiRealtime.outputs.length > 0);
+    job.says("Take Hotel Sol, it costs 90 euros.");
+    await timers.pass(1);
+    reset(job.runtime.ledger, "voice-1");
+    await job.hangUp();
+    await timers.until(() => open(job.runtime.ledger) === 0);
+    expect(job.judged).toEqual([]);
+    expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: RESULT }]);
+  });
+
+  test("the judge of a later job gets no words of a call that had a Reset", async () => {
+    using timers = stoppedClock();
+    const job = await delegated();
+    await job.finish();
+    await until(() => job.openAiRealtime.outputs.length > 0);
+    await timers.pass(1);
+    job.inbox.socket.send(JSON.stringify(resetCommand("voice-1", job.session.connectionEpoch)));
+    await until(() => job.runtime.ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+    await timers.pass(1);
+    await job.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "after-the-reset",
+      name: "delegate_to_operator",
+      instruction: "Order tulips",
+    });
+    // A Reset gives the session a new thread.
+    const thread = () => [...job.operators.operators.values()].at(-1)!;
+    await until(() => thread() !== job.operator && thread().actions.length === 1);
+    // The call still knows what was cleared, and repeats it.
+    job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
+    // A look in that call leaves no placeholder either: all of the call is left out first.
+    job.says("On your screen it says 90.", 2_000, "assistant", { sources: "kept-out" });
+    job.says("Hotel Sol it is.", 3_000, "user");
+    operatorReply(thread(), "tulips", "The tulips are ordered.");
+    operatorFinish(thread(), "tulips-done");
+    await until(() => job.types().filter((type) => type === "TaskCompleted").length === 2);
+    await job.hangUp();
+    await timers.until(() => open(job.runtime.ledger) === 0);
+    expect(job.judged).toMatchObject([{ request: "Order tulips", said: [], asked: [] }]);
   });
 
   test("alerts if the call ended before she got to the result", async () => {

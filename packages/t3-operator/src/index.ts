@@ -349,19 +349,24 @@ export class T3OperatorManager {
       message =
         "Read overseer-report.txt in full. It contains the report, requested workflow and session evidence.";
     }
+    input.assertCurrent?.();
     const attachments = await uploadAttachments(this.#client, files);
-    const result = await retryAmbiguous(() =>
-      this.#client.call<{ projectId: string; threadId: string; link: string }>("t3_thread_launch", {
-        clientRequestId: `overseer-report:${input.requestId}`,
-        projectId: project.id,
-        title: input.title,
-        interactionMode: "default",
-        message,
-        workspaceStrategy,
-        ...(modelSelection ? { modelSelection } : {}),
-        ...(attachments.length ? { attachments } : {}),
-      }),
-    );
+    const result = await retryAmbiguous(async () => {
+      input.assertCurrent?.();
+      return this.#client.call<{ projectId: string; threadId: string; link: string }>(
+        "t3_thread_launch",
+        {
+          clientRequestId: `overseer-report:${input.requestId}`,
+          projectId: project.id,
+          title: input.title,
+          interactionMode: "default",
+          message,
+          workspaceStrategy,
+          ...(modelSelection ? { modelSelection } : {}),
+          ...(attachments.length ? { attachments } : {}),
+        },
+      );
+    });
     if (result.projectId !== project.id || !result.threadId || !result.link)
       throw new Error("T3 did not return the report thread in the Overseer source project");
     return { threadId: result.threadId, link: result.link };
