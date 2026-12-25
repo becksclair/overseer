@@ -312,8 +312,12 @@ async function mailbox(
       )) as { data: { ok: boolean; error?: { kind: string; message: string } } };
       return reply.data;
     },
-    /** Drops the plugin's connection, as when its session ended. */
-    disconnect: () => pool.evict(id),
+    /** The plugin forgets its sessions, and a call finds out. */
+    async disconnect() {
+      sessions.clear();
+      await pool.callTool(id, "show_draft", { draftId: "D1" }).catch(() => {});
+    },
+    connections: () => sessions.size,
     card: () => until(() => approvals.currentCard(scope), "an approval card"),
     file: (approvalId: string, index: number) => approvals.file(scope, approvalId, index),
     answer(approvalId: string, decision: "approve" | "deny") {
@@ -571,7 +575,15 @@ test("a search that is cancelled takes nothing from an email the owner is readin
   expect(mail.state.sent).toEqual(["v1"]);
 });
 
-test("an approved email goes out once although the connection was replaced", async () => {
+test("a script that ran out of time on a plugin's answer has the connection replaced", async () => {
+  await using mail = await mailbox({ scriptMs: 300 });
+  expect((await mail.run("return await tools.mail.search({});")).error?.kind).toBe("timeout");
+  expect(mail.connections()).toBe(1);
+  await mail.run(`return await tools.mail.show_draft({ draftId: "D1" });`);
+  expect(mail.connections()).toBe(2);
+});
+
+test("an approved email goes out once although the connection was lost", async () => {
   await using mail = await mailbox();
   const sending = mail.run(send);
   const card = await mail.card();

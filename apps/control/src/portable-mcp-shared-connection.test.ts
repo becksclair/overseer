@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { Ledger } from "./ledger.ts";
+import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
@@ -31,16 +32,23 @@ function pluginServer() {
     cancelled: [] as string[],
     sent: 0,
     connections: 0,
+    pid: process.pid,
     draft: "Thursday works.",
   };
+  let hangs = false;
   const annotations = { readOnlyHint: true };
   const inputSchema = { type: "object" };
   const tools = [
-    ...["look_up", "answer", "state", "show", "stop", "refuse"].map((name) => ({
+    ...["look_up", "answer", "state", "show", "stop", "refuse", "hang"].map((name) => ({
       name,
       inputSchema,
       annotations,
     })),
+    {
+      name: "wipe",
+      inputSchema,
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
     {
       name: "send",
       inputSchema,
@@ -56,11 +64,17 @@ function pluginServer() {
     if (tool === "answer")
       for (const one of waiting.values()) if (one.name === name) one.answer(`Found ${name}`);
     if (tool === "stop") process.exit();
-    if (tool === "send") state.sent += 1;
+    if (tool === "hang") {
+      hangs = true;
+      // It does not end by itself either.
+      setInterval(() => {}, 1_000);
+    }
+    if (tool === "send" || tool === "wipe") state.sent += 1;
     return JSON.stringify(state);
   };
   return {
     state,
+    answer: (name: string) => run(0, "answer", { name }),
     async handle({ id, method, params }: Message): Promise<object | undefined> {
       if (method === "notifications/cancelled") {
         const call = waiting.get(params.requestId);
@@ -76,6 +90,8 @@ function pluginServer() {
           capabilities: { tools: {} },
         });
       }
+      if (hangs) return new Promise(() => {});
+      if (method === "ping") return reply({});
       if (method === "tools/list") return reply({ tools });
       if (method === "events/unsubscribe" && params.name === "accepted") return reply({});
       if (params.name === "refuse")
@@ -108,6 +124,10 @@ for await (const line of createInterface({ input: process.stdin }))
 
 type Transport = "http" | "stdio";
 
+/** An answer that ends too early, and asks for another request for the rest. */
+const brokenOff = () =>
+  new Response("id: 1\nretry: 50\ndata:\n\n", { headers: { "content-type": "text/event-stream" } });
+
 const declaredSignIn = { "com.openai": { auth: { type: "oauth", client: { mode: "dcr" } } } };
 
 async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs = 60_000 } = {}) {
@@ -117,6 +137,8 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
     /** The only access token the plugin takes, when it needs a sign-in. */
     accepted: "access-0",
     renewals: 0,
+    /** The sign-in that each message went out under. */
+    sentAs: [] as (string | null)[],
     renewing: async () => {},
     /** Answers a request in place of the plugin. */
     instead: (_message: Message): Response | Promise<Response> | undefined => undefined,
@@ -137,9 +159,18 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
           issuer: origin,
           authorization_endpoint: `${origin}/authorize`,
           token_endpoint: `${origin}/token`,
+          registration_endpoint: `${origin}/register`,
           response_types_supported: ["code"],
+          code_challenge_methods_supported: ["S256"],
         });
+      if (pathname === "/register")
+        return Response.json({ client_id: "client", ...((await req.json()) as object) });
       if (pathname === "/token") {
+        const form = new URLSearchParams(await req.text());
+        if (form.get("grant_type") === "authorization_code") {
+          web.accepted = `account-${form.get("code")}`;
+          return Response.json({ access_token: web.accepted, token_type: "Bearer" });
+        }
         web.renewals += 1;
         await web.renewing();
         web.accepted = `access-${web.renewals}`;
@@ -150,13 +181,17 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
         });
       }
       if (req.method === "DELETE") await web.closing();
-      if (req.headers.has("last-event-id")) web.resumed += 1;
+      if (req.headers.has("last-event-id")) {
+        web.resumed += 1;
+        return brokenOff();
+      }
       if (req.method !== "POST") return new Response(null, { status: 405 });
       const message = (await req.json()) as Message;
       if (signIn && req.headers.get("authorization") !== `Bearer ${web.accepted}`)
         return new Response(null, { status: 401 });
       const instead = await web.instead(message);
       if (instead) return instead;
+      if (message.params?.name === "send") web.sentAs.push(req.headers.get("authorization"));
       const reply = await server.handle(message);
       const headers = { "mcp-session-id": "session" };
       return reply ? Response.json(reply, { headers }) : new Response(null, { status: 202 });
@@ -188,20 +223,19 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
 
   const id = { plugin: "notes", server: "notes" };
   const stateDirectory = join(root, "state");
-  if (signIn) {
-    const provider = new OverseerMcpOAuthProvider({
-      stateDirectory,
-      id,
-      serverUrl: url,
-      interactive: false,
-    });
+  /** Saves what a finished sign-in of the owner does. */
+  const signInAs = async (access_token: string) => {
+    const options = { stateDirectory, id, serverUrl: url, interactive: true };
+    const provider = new OverseerMcpOAuthProvider(options);
     await provider.saveClientInformation({ client_id: "client" });
     await provider.saveTokens({
-      access_token: "access-0",
+      access_token,
       token_type: "Bearer",
       refresh_token: "refresh-0",
     });
-  }
+    web.accepted = access_token;
+  };
+  if (signIn) await signInAs("access-0");
   const ledger = new Ledger(join(root, "ledger.sqlite"));
   const grants = new PortableMcpGrants(ledger.database);
   grants.enable(id, (await resolvePortableMcpTarget(id, stateDirectory, [pluginsRoot])).revision);
@@ -241,15 +275,54 @@ async function connectedPlugin(transport: Transport, { signIn = false, idleTtlMs
         name,
         delivery: { mode: "webhook", url: "https://overseer.example.test/hook" },
       }),
-    /** Starts a send, and answers once its card is up. */
-    async send(signal?: AbortSignal) {
+    /**
+     * From now on this connection gets no answers, but a new one would. Answers how often it was
+     * asked whether it still works.
+     */
+    stick() {
+      const { connections } = server.state;
+      let pings = 0;
+      web.instead = ({ id: request, method }) => {
+        if (
+          request === undefined ||
+          method === "initialize" ||
+          server.state.connections > connections
+        )
+          return undefined;
+        if (method === "ping") pings += 1;
+        return new Promise<Response>(() => {});
+      };
+      return () => pings;
+    },
+    /** Loses the connection by accident: its process ends, or its session is forgotten. */
+    async lose() {
+      if (transport === "stdio") return void (await call("stop").catch(() => {}));
+      const { instead } = web;
+      web.instead = () => new Response("Session not found", { status: 404 });
+      await call("state").catch(() => {});
+      web.instead = instead;
+    },
+    signInAs,
+    stored: () =>
+      new OverseerMcpOAuthProvider({
+        stateDirectory,
+        id,
+        serverUrl: url,
+        interactive: true,
+      }).tokens(),
+    /** Overseer's own handling of the plugins, as the owner's settings use it. */
+    manager: () =>
+      new PluginManager({ stateStore: ledger.plugins, grants, pool, stateDirectory, pluginsRoot }),
+    pool,
+    /** Starts a call that needs approval, and answers once its card is up. */
+    async send(signal?: AbortSignal, tool = "send") {
       const card = Promise.withResolvers<string>();
       const answer = Promise.withResolvers<boolean>();
       const authorize: PortableMcpCallAuthorization = ({ message }) => {
         card.resolve(message?.text ?? "");
         return answer.promise;
       };
-      const result = pool.callTool(id, "send", { name: "v1" }, { authorize, signal });
+      const result = pool.callTool(id, tool, { name: "v1" }, { authorize, signal });
       result.catch(card.reject);
       return { shown: await card.promise, approve: () => answer.resolve(true), result };
     },
@@ -399,28 +472,21 @@ describe("while a sign-in is renewed", () => {
   });
 });
 
-test("an answer that broke off is not asked for again once its call was cancelled", async () => {
+test("an answer that keeps breaking off is not asked for again once its call was cancelled", async () => {
   await using plugin = await connectedPlugin("http");
   await plugin.state();
   using timers = stoppedClock();
-  plugin.web.instead = ({ params }) =>
-    params?.name === "look_up"
-      ? new Response("id: 1\nretry: 50\ndata:\n\n", {
-          headers: { "content-type": "text/event-stream" },
-        })
-      : undefined;
+  plugin.web.instead = ({ params }) => (params?.name === "look_up" ? brokenOff() : undefined);
   const cancelled = new AbortController();
   const slow = plugin.call("look_up", "slow", { signal: cancelled.signal });
   slow.catch(() => {});
-  await timers.until(() => plugin.web.resumed === 1, "the client to ask for the rest");
-  const again = plugin.call("look_up", "again", { signal: cancelled.signal });
-  again.catch(() => {});
-  // The answer has to break off before the call is cancelled.
-  await plugin.state();
+  // Left alone, the client asks for the rest again and again. No time passes after this.
+  await timers.until(() => plugin.web.resumed >= 3, "the client to ask for the rest");
+  const { resumed } = plugin.web;
   cancelled.abort(new Error("No longer needed"));
-  await expect(again).rejects.toThrow("No longer needed");
+  await expect(slow).rejects.toThrow("No longer needed");
   await timers.pass(5_000);
-  expect(plugin.web.resumed).toBe(1);
+  expect(plugin.web.resumed).toBe(resumed);
 });
 
 describe("a connection that no longer works", () => {
@@ -472,61 +538,343 @@ describe("a connection that no longer works", () => {
   });
 });
 
-describe("a card whose connection was replaced before the owner approved", () => {
+/** How a call failed. */
+const failure = (call: Promise<unknown>) => call.then(() => "It did not fail", String);
+
+/** A held-back approval says that nothing was sent, and that it cannot be used again. */
+const nothingSent = /did not run.*Nothing was sent.*approval is used up/u;
+
+describe.each<Transport>(["http", "stdio"])("a card whose %s connection was lost", (transport) => {
   test("still sends exactly what it showed, once", async () => {
-    await using plugin = await connectedPlugin("http");
+    await using plugin = await connectedPlugin(transport);
     const sending = await plugin.send();
     expect(sending.shown).toBe("Thursday works.");
-    await plugin.evict();
+    await plugin.lose();
     sending.approve();
     await sending.result;
-    expect(await plugin.state()).toMatchObject({ sent: 1, connections: 2 });
+    expect(await plugin.state()).toMatchObject({
+      sent: 1,
+      connections: transport === "http" ? 2 : 1,
+    });
   });
 
-  test("sends nothing when the message is another one now, and says so", async () => {
+  test("does nothing when only its arguments were shown", async () => {
+    await using plugin = await connectedPlugin(transport);
+    const wiping = await plugin.send(undefined, "wipe");
+    await plugin.lose();
+    wiping.approve();
+    await expect(wiping.result).rejects.toThrow(nothingSent);
+    expect((await plugin.state()).sent).toBe(0);
+  });
+});
+
+describe("a card", () => {
+  test("sends nothing when its connection was lost and the message is another one now", async () => {
     await using plugin = await connectedPlugin("http");
     const sending = await plugin.send();
-    await plugin.evict();
+    await plugin.lose();
     plugin.server.state.draft = "Friday works.";
     sending.approve();
-    await expect(sending.result).rejects.toThrow(
-      /did not run.*not what the owner was shown.*Nothing was sent.*approval is used up/u,
-    );
+    await expect(sending.result).rejects.toThrow("not what the owner was shown");
+    await expect(sending.result).rejects.toThrow(nothingSent);
     expect((await plugin.state()).sent).toBe(0);
   });
 
-  test("sends nothing when the call is cancelled meanwhile", async () => {
+  test("sends nothing when the call is cancelled during a new connection", async () => {
     await using plugin = await connectedPlugin("http");
     const cancelled = new AbortController();
     const sending = await plugin.send(cancelled.signal);
-    await plugin.evict();
+    await plugin.lose();
     plugin.web.instead = ({ method }) => {
       if (method === "tools/list") cancelled.abort(new Error("No longer needed"));
       return undefined;
     };
     sending.approve();
-    await expect(sending.result).rejects.toThrow(/did not run.*Nothing was sent/u);
+    await expect(sending.result).rejects.toThrow(nothingSent);
     expect((await plugin.state()).sent).toBe(0);
+  });
+
+  test("sends nothing after settings of the plugin changed", async () => {
+    for (const change of ["evict", "evictAll"] as const) {
+      await using plugin = await connectedPlugin("http");
+      const sending = await plugin.send();
+      // Also when the connection was lost before.
+      if (change === "evictAll") await plugin.lose();
+      await (change === "evict" ? plugin.evict() : plugin.pool.evictAll());
+      sending.approve();
+      await expect(sending.result).rejects.toThrow("sign-in or settings changed");
+      expect((await plugin.state()).sent).toBe(0);
+    }
   });
 
   test("sends nothing without a sign-in, and asks for one", async () => {
     await using plugin = await connectedPlugin("http", { signIn: true });
     const sending = await plugin.send();
-    await plugin.evict();
     await plugin.signOut();
     sending.approve();
     const refused = await sending.result.catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(PortableMcpAuthRequiredError);
-    expect(String(refused)).toMatch(/requires OAuth sign-in.*Nothing was sent/u);
+    expect(String(refused)).toMatch(nothingSent);
     expect(plugin.server.state.sent).toBe(0);
   });
 
-  test("sends when the plugin's process ended while the card was up", async () => {
-    await using plugin = await connectedPlugin("stdio");
+  test("still sends after its sign-in was renewed", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
     const sending = await plugin.send();
-    await expect(plugin.call("stop")).rejects.toThrow("Connection closed");
+    plugin.web.accepted = "expired";
     sending.approve();
     await sending.result;
-    expect((await plugin.state()).sent).toBe(1);
+    expect(plugin.web.sentAs).toEqual(["Bearer access-1"]);
+  });
+});
+
+describe("a card shown under one account does not send from another", () => {
+  test("after the owner signed in again in the settings", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const manager = plugin.manager();
+    try {
+      const sending = await plugin.send();
+      const { authorizationUrl } = await manager.startOAuth({
+        plugin: "notes",
+        server: "notes",
+        force: true,
+      });
+      const wanted = new URL(authorizationUrl!).searchParams;
+      const callback = new URL(wanted.get("redirect_uri")!);
+      callback.searchParams.set("code", "B");
+      callback.searchParams.set("state", wanted.get("state")!);
+      const before = plugin.server.state.connections;
+      expect((await fetch(callback)).status).toBe(200);
+      await until(() => plugin.server.state.connections > before, "the new sign-in to be used");
+      sending.approve();
+      await expect(sending.result).rejects.toThrow(nothingSent);
+      await plugin.state();
+      expect(plugin.web).toMatchObject({ accepted: "account-B", sentAs: [] });
+    } finally {
+      manager.close();
+    }
+  });
+
+  test("before the old connection was closed", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const sending = await plugin.send();
+    await plugin.signInAs("account-B");
+    sending.approve();
+    await expect(sending.result).rejects.toThrow(/sign-in.*changed.*Nothing was sent/u);
+    expect(plugin.web.sentAs).toEqual([]);
+    // The next call uses the new sign-in.
+    await plugin.state();
+  });
+
+  test("when the old sign-in had expired", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const sending = await plugin.send();
+    plugin.web.accepted = "expired";
+    plugin.web.renewing = () => plugin.signInAs("account-B");
+    sending.approve();
+    await expect(sending.result).rejects.toThrow(/sign-in.*changed.*Nothing was sent/u);
+    expect(plugin.web.sentAs).toEqual([]);
+    expect(await plugin.stored()).toMatchObject({ access_token: "account-B" });
+  });
+
+  test("when its connection was lost as well", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const sending = await plugin.send();
+    await plugin.lose();
+    await plugin.signInAs("account-B");
+    sending.approve();
+    await expect(sending.result).rejects.toThrow(/sign-in.*changed.*Nothing was sent/u);
+    expect(plugin.web.sentAs).toEqual([]);
+  });
+});
+
+describe("a server that stopped answering", () => {
+  type Plugin = Awaited<ReturnType<typeof connectedPlugin>>;
+  type Clock = ReturnType<typeof stoppedClock>;
+  /** From now on it answers nothing, and one call has already waited for it in vain. */
+  const stuck = async (plugin: Plugin, timers: Clock) => {
+    const failed = failure(plugin.call("look_up", "lost", { timeoutMs: 1_000 }));
+    // The call's own time only runs once it is on its way.
+    await plugin.looked("lost");
+    const pings = plugin.stick();
+    await timers.pass(1_000);
+    expect(await failed).toContain("timed out");
+    return pings;
+  };
+  /** Lets the time go by in which it could have said that it still works. */
+  const askInVain = async (pings: () => number, timers: Clock) => {
+    await until(() => pings() > 0, "the server to be asked");
+    await timers.pass(5_000);
+  };
+
+  test("is replaced although a card is up, which then sends once over the new connection", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    const sending = await plugin.send();
+    const wiping = await plugin.send(undefined, "wipe");
+    const pings = await stuck(plugin, timers);
+    const next = plugin.state();
+    await askInVain(pings, timers);
+    await next;
+    sending.approve();
+    await sending.result;
+    wiping.approve();
+    await expect(wiping.result).rejects.toThrow(nothingSent);
+    expect(await plugin.state()).toMatchObject({ sent: 1, connections: 2 });
+  });
+
+  test("does not get an approved message, which goes over a new connection", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    const sending = await plugin.send();
+    const pings = await stuck(plugin, timers);
+    sending.approve();
+    await askInVain(pings, timers);
+    await sending.result;
+    expect(await plugin.state()).toMatchObject({ sent: 1, connections: 2 });
+  });
+
+  test("does not get an approved message while another call still waits for it", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    const sending = await plugin.send();
+    const other = plugin.call("look_up", "other");
+    await plugin.looked("other");
+    const pings = await stuck(plugin, timers);
+    sending.approve();
+    await askInVain(pings, timers);
+    await expect(sending.result).rejects.toThrow(nothingSent);
+    expect(plugin.server.state.sent).toBe(0);
+    // That call may be the one thing it still answers.
+    await plugin.server.answer("other");
+    expect(await other).toBe("Found other");
+  });
+
+  test("keeps its connection and the card if it was only slow", async () => {
+    for (const transport of ["http", "stdio"] as const) {
+      await using plugin = await connectedPlugin(transport);
+      using timers = stoppedClock();
+      const wiping = await plugin.send(undefined, "wipe");
+      const slow = failure(plugin.call("look_up", "slow", { timeoutMs: 1_000 }));
+      await plugin.looked("slow");
+      await timers.pass(1_000);
+      expect(await slow).toContain("timed out");
+      wiping.approve();
+      await wiping.result;
+      expect(await plugin.state()).toMatchObject({ looked: ["slow"], sent: 1, connections: 1 });
+    }
+  });
+
+  test("is replaced after a caller's own deadline, but not after a cancelled call", async () => {
+    await using plugin = await connectedPlugin("http");
+    using timers = stoppedClock();
+    await plugin.state();
+    plugin.stick();
+    const stop = new AbortController();
+    const stopped = plugin.call("state", "", { signal: stop.signal });
+    stopped.catch(() => {});
+    await timers.pass(10);
+    stop.abort(new Error("No longer needed"));
+    await expect(stopped).rejects.toThrow("No longer needed");
+    const deadline = () => plugin.call("state", "", { signal: AbortSignal.timeout(300) });
+    const failed = failure(deadline());
+    await timers.pass(300);
+    expect(await failed).toContain("timed out");
+    expect(plugin.server.state.connections).toBe(1);
+    await deadline();
+    expect(plugin.server.state.connections).toBe(2);
+  });
+
+  test("does not hold up the next call while it ends, but the end of the pool waits for it", async () => {
+    await using plugin = await connectedPlugin("stdio");
+    using timers = stoppedClock();
+    const { pid } = await plugin.state();
+    const failed = failure(plugin.call("look_up", "lost", { timeoutMs: 1_000 }));
+    await plugin.looked("lost");
+    await plugin.call("hang");
+    await timers.pass(1_000);
+    expect(await failed).toContain("timed out");
+    // No time passes here, and the old process gets two seconds to end by itself.
+    expect((await plugin.state()).pid).not.toBe(pid);
+    const runs = () => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    let ended = false;
+    const end = plugin.pool.close().then(() => (ended = true));
+    await timers.pass(1_000);
+    expect([runs(), ended]).toEqual([true, false]);
+    await timers.pass(1_000);
+    await end;
+    expect(runs()).toBe(false);
+  });
+
+  test("is replaced when it answers every call with an error", async () => {
+    await using plugin = await connectedPlugin("http");
+    await plugin.state();
+    // As a bridge does that has lost the server behind it.
+    const answerWithErrors = () => {
+      const { connections } = plugin.server.state;
+      plugin.web.instead = ({ id, method }) =>
+        id !== undefined &&
+        method !== "initialize" &&
+        plugin.server.state.connections === connections
+          ? Response.json({ jsonrpc: "2.0", id, error: { code: -32000, message: "Lost" } })
+          : undefined;
+    };
+    answerWithErrors();
+    await expect(plugin.state()).rejects.toThrow("Lost");
+    expect((await plugin.state()).connections).toBe(2);
+
+    const sending = await plugin.send();
+    answerWithErrors();
+    await expect(plugin.state()).rejects.toThrow("Lost");
+    sending.approve();
+    await sending.result;
+    expect(await plugin.state()).toMatchObject({ sent: 1, connections: 3 });
+  });
+});
+
+const refusal = () =>
+  new Response(null, {
+    status: 403,
+    headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="more"' },
+  });
+
+describe("a call that needs a wider permission than the sign-in gives", () => {
+  test("asks the owner to sign in again, and leaves the others alone", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const other = plugin.call("look_up", "other");
+    await plugin.looked("other");
+    plugin.web.instead = ({ params }) => (params?.name === "refuse" ? refusal() : undefined);
+    const refused = await plugin.call("refuse").catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(PortableMcpAuthRequiredError);
+    expect(String(refused)).toContain("wider permission");
+    expect(plugin.web.renewals).toBe(0);
+    await plugin.call("answer", "other");
+    expect(await other).toBe("Found other");
+  });
+
+  test.each(["out", "in again"])("changes nothing after the owner signed %s", async (then) => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const asked = Promise.withResolvers<void>();
+    const refused = Promise.withResolvers<Response>();
+    plugin.web.instead = ({ params }) => {
+      if (params?.name !== "refuse") return undefined;
+      asked.resolve();
+      return refused.promise;
+    };
+    const call = plugin.call("refuse");
+    call.catch(() => {});
+    await asked.promise;
+    await (then === "out" ? plugin.signOut() : plugin.signInAs("account-B"));
+    const stored = await plugin.stored();
+    refused.resolve(refusal());
+    await expect(call).rejects.toBeInstanceOf(PortableMcpAuthRequiredError);
+    expect(await plugin.stored()).toEqual(stored);
+    expect(plugin.web.renewals).toBe(0);
   });
 });
