@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { createPickedFiles, type UploadConnection } from "./picked-files.ts";
 
 const WINDOW = 1;
@@ -12,7 +12,10 @@ beforeEach(async () => {
   path = join(folder, "chart.pdf");
   await writeFile(path, "Four pages");
 });
-afterEach(() => rm(folder, { recursive: true }));
+afterEach(async () => {
+  setSystemTime();
+  await rm(folder, { recursive: true });
+});
 
 function start() {
   const app = {
@@ -87,6 +90,7 @@ test("a file waits for as long as nobody answers", async () => {
     expect(await files.upload(WINDOW, uploadId)).toEqual(kept);
 });
 
+const at = (seconds: number) => setSystemTime(new Date(Date.UTC(2030, 0, 1, 9, 0, seconds)));
 test.each([403, 503])(
   "a file waits after %p, but not for ever on one connection",
   async (status) => {
@@ -98,13 +102,22 @@ test.each([403, 503])(
       return found;
     };
     app.refusal = { reason: "Not now", status };
-    expect(await states(2)).toEqual(["ready", "ready"]);
+    at(0);
+    expect(await states(5)).toEqual(Array(5).fill("ready"));
     app.connection = { sessionId: "monday", connectionEpoch: 2 };
-    expect(await states(3)).toEqual(["ready", "ready", "failed"]);
+    at(40);
+    expect(await states(1)).toEqual(["ready"]);
+    // Both a few answers and some time have to pass.
+    at(80);
+    expect(await states(2)).toEqual(["ready", "failed"]);
     expect(await files.upload(WINDOW, uploadId)).toMatchObject({ error: "Not now" });
 
     app.refusal = undefined;
     expect((await files.upload(WINDOW, uploadId)).attachment).toBeDefined();
+    // It worked meanwhile, so the next time counts from its own beginning.
+    app.refusal = { reason: "Not now", status };
+    at(200);
+    expect(await states(5)).toEqual(Array(5).fill("ready"));
   },
 );
 

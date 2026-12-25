@@ -23,9 +23,10 @@ type Answer =
 const isRefusal = (status = 0) => status >= 400 && status < 500 && status !== 403;
 /**
  * It can also answer that the connection is over, or that it is busy. That passes, or this
- * connection ends. If neither happens, the file must not hold up its message for ever.
+ * connection ends. If neither happens, the file must not hold up its message for ever. A short
+ * overload is no reason to ask the owner for the file again.
  */
-const MAX_UNSETTLED = 3;
+const MAX_UNSETTLED = { times: 3, ms: 30_000 };
 const reasonOf = (error: unknown) =>
   error instanceof Error ? error.message : "This file cannot be used";
 
@@ -42,7 +43,7 @@ export function createPickedFiles(options: {
     windowId: number;
     path: string;
     /** How often the daemon left it open over this connection. */
-    unsettled?: { connection: UploadConnection; times: number };
+    unsettled?: { connection: UploadConnection; times: number; since: number };
   };
   const picked = new Map<string, Picked>();
 
@@ -83,11 +84,15 @@ export function createPickedFiles(options: {
       if (!answer.available) {
         const { status, reason } = answer;
         if (options.connection(windowId) !== connection || status === undefined) return waiting;
-        const { unsettled } = file;
-        const times = unsettled?.connection === connection ? unsettled.times + 1 : 1;
-        file.unsettled = { connection, times };
-        return isRefusal(status) || times >= MAX_UNSETTLED ? failed(reason) : waiting;
+        if (isRefusal(status)) return failed(reason);
+        if (file.unsettled?.connection !== connection)
+          file.unsettled = { connection, times: 0, since: Date.now() };
+        const times = ++file.unsettled.times;
+        const isOver =
+          times >= MAX_UNSETTLED.times && Date.now() - file.unsettled.since >= MAX_UNSETTLED.ms;
+        return isOver ? failed(reason) : waiting;
       }
+      file.unsettled = undefined;
       try {
         const { sessionId, connectionEpoch } = connection;
         const attachment = uploadedAttachment(answer.body);
