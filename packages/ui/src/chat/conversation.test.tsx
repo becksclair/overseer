@@ -1022,3 +1022,23 @@ test("the app is told which events the chat has already", async () => {
   expect(conversation.event(asked!)).toBe(false);
   expect(conversation.event(daemon.ask("phone", "Second")[0]!)).toBe(true);
 });
+
+test("a leg is not asked for any more once nobody waits for it", async () => {
+  let asked = 0;
+  const { conversation } = setup({
+    page: async ({ limit }) => {
+      if (limit === 1) asked += 1;
+      throw refusal(503);
+    },
+  });
+  void conversation.open();
+  const waiting = new AbortController();
+  const next = conversation.next(waiting.signal);
+  await Bun.sleep(10_000);
+  expect(asked).toBeGreaterThan(2);
+  waiting.abort(new Error("Too late"));
+  const before = asked;
+  await expect(next).rejects.toThrow("Too late");
+  await Bun.sleep(100_000);
+  expect(asked).toBe(before);
+});

@@ -106,8 +106,12 @@ export function createOutbox(options: {
    * Sends a command over the connection of now, for the first time or again, and resolves once the
    * daemon has it. Rejects with `Interrupted`, with `NeverArrived`, or with the reason why the
    * daemon refused it.
+   *
+   * Other commands can go first, so it has to call `begin` in its turn, with nothing between that
+   * and the sending. If `begin` throws, the command must not go. Without the call a message that
+   * went out counts as one that did not, and can go twice.
    */
-  deliver(command: MessageCommand): Promise<unknown>;
+  deliver(command: MessageCommand, begin: () => void): Promise<unknown>;
   /** The same for a command that another leg can have already, in a visit to that leg. */
   askElsewhere(command: MessageCommand): Promise<unknown>;
   /** It arrived, or the daemon refused it with this error. */
@@ -231,6 +235,7 @@ export function createOutbox(options: {
       // Cleared meanwhile.
       if (!messages.includes(message)) return;
       message.command = command;
+      let isOut = false;
       try {
         // The app can be closed before the answer. The message goes also if nothing can keep it:
         // with its ID the daemon still takes it only once.
@@ -238,14 +243,18 @@ export function createOutbox(options: {
         await Promise.race([save(), sleep(STORING_MS)]);
         // The files can have taken long.
         if (message.files.length) await confirm();
-        route.check();
+        if (!messages.includes(message)) return;
+        await options.deliver(command, () => {
+          route.check();
+          isOut = true;
+        });
       } catch (error) {
-        // It never went out, so it can go to another leg.
+        if (isOut) throw error;
+        // It certainly never went out, so it is prepared again and can go to another leg.
         message.command = undefined;
         void save();
-        throw error;
+        throw new Interrupted("The message could not go yet", { cause: error });
       }
-      if (messages.includes(message)) await options.deliver(command);
     });
   async function transmit(message: UnsentMessage, begin: () => boolean) {
     const { command, lostFiles } = message;
@@ -256,7 +265,7 @@ export function createOutbox(options: {
     if (!begin()) return;
     const { sessionId } = command;
     if (!options.leg.isOn(sessionId)) return options.askElsewhere(command);
-    return options.leg.resend(sessionId, () => options.deliver(command));
+    return options.leg.resend(sessionId, () => options.deliver(command, () => {}));
   }
   /** Resolves with whether the message is settled. Otherwise it stays, to be tried again. */
   async function deliver(message: UnsentMessage) {
