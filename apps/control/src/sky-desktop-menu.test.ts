@@ -1,0 +1,170 @@
+import { beforeEach, expect, test } from "bun:test";
+import {
+  type Json,
+  desktop,
+  invoke,
+  observe,
+  service,
+  useSkyDesktop,
+} from "./sky-desktop-fixture.ts";
+import { skyDesktop } from "./sky-desktop.ts";
+import type { SkyNative } from "./sky-desktop-native.ts";
+
+useSkyDesktop();
+
+let observation: string;
+const LIST = "desktop_list_menu_commands";
+const PRESS = "desktop_press_menu_command";
+const command = (path: string, extra: Json = {}) => ({
+  path: path.split("/"),
+  enabled: true,
+  mark: null,
+  shortcut: null,
+  ...extra,
+});
+const refusal = (code: string, message: string) => ({ type: "error", code, message });
+const changed = refusal("SnapshotStale", "macOS menu changed; list its commands again");
+const found = async (find: string) => {
+  const result = await invoke(LIST, { observation, find });
+  return result.kind === "menu" && result.commands.map(({ id }) => id);
+};
+const names = ({ tools }: Pick<typeof desktop, "tools">) => tools.map(({ name }) => name);
+const listings = () => service.requests.filter(({ type }) => type === "mac_menu");
+
+beforeEach(async () => {
+  service.capabilities.push("mac.menu.v1");
+  service.menus.commands = [
+    command("File/Save…", { shortcut: "Cmd+S" }),
+    command("File/Export as PDF…"),
+    command("Format/Make Rich Text", { shortcut: "Cmd+Shift+T" }),
+    command("Format/Font/Bold", { mark: "✓" }),
+    command("Edit/Paste", { enabled: false }),
+  ];
+  observation = (await observe()).id;
+});
+
+test("commands are listed with their menus, shortcuts and states, for the observed window only", async () => {
+  expect(await invoke(LIST, { observation })).toEqual({
+    kind: "menu",
+    observationId: observation,
+    commands: [
+      { id: 0, command: "File > Save…", shortcut: "Cmd+S" },
+      { id: 1, command: "File > Export as PDF…" },
+      { id: 2, command: "Format > Make Rich Text", shortcut: "Cmd+Shift+T" },
+      { id: 3, command: "Format > Font > Bold", mark: "✓" },
+      { id: 4, command: "Edit > Paste", disabled: true },
+    ],
+    remaining: 0,
+  });
+  expect(listings()[0]).toMatchObject({
+    window: { window_id: "7", pid: 42 },
+    snapshot_id: service.newest,
+  });
+  expect(service.actions()).toEqual([]);
+});
+
+test("find keeps each command's id, takes either ellipsis, and reads the menus once", async () => {
+  expect(await found("export as pdf...")).toEqual([1]);
+  expect(await found("format >")).toEqual([2, 3]);
+  expect(await found("cmd+shift+t")).toEqual([2]);
+  expect(await found("Print")).toEqual([]);
+  expect(listings()).toHaveLength(1);
+});
+
+test("a long menu continues where the page ended", async () => {
+  service.menus.commands = Array.from({ length: 900 }, (_, at) =>
+    command(`Bookmarks/${"Folder ".repeat(4)}/Page ${at}`),
+  );
+  const seen: number[] = [];
+  let skip: number | undefined = 0;
+  let pages = 0;
+  while (skip !== undefined) {
+    const page = await invoke(LIST, { observation, skip });
+    if (page.kind !== "menu") throw new Error(page.kind);
+    seen.push(...page.commands.map(({ id }) => id));
+    expect(seen.length + page.remaining).toBe(900);
+    skip = page.next;
+    pages++;
+  }
+  expect(seen).toEqual(service.menus.commands.map((_, at) => at));
+  expect(pages).toBeGreaterThan(1);
+});
+
+test("an incomplete or background list says so", async () => {
+  Object.assign(service.menus, { focused: false, complete: false });
+  const result = await invoke(LIST, { observation });
+  expect(result.kind === "menu" && result.note).toMatch(
+    /does not have the keyboard.*can be missing/u,
+  );
+});
+
+test("a press sends the listed command and spends the observation", async () => {
+  await invoke(LIST, { observation, find: "PDF" });
+  const pressed = await invoke(PRESS, { observation, command: 1 });
+  expect(pressed).toMatchObject({ kind: "action", action: PRESS, completed: true });
+  expect(service.actions()).toEqual([{ kind: "press_menu", menu_id: "menu-1", command: 1 }]);
+  expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject({ kind: "refused" });
+  expect(service.actions()).toHaveLength(1);
+});
+
+test("a command that was never listed for this observation is not sent", async () => {
+  const unknown = { kind: "refused", code: "UnknownCommand" };
+  expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject(unknown);
+  await invoke(LIST, { observation });
+  expect(await invoke(PRESS, { observation, command: 5 })).toMatchObject(unknown);
+  const { id } = await observe();
+  expect(await invoke(PRESS, { observation: id, command: 1 })).toMatchObject(unknown);
+  expect(service.actions()).toEqual([]);
+});
+
+test("changed menus are refused and can be listed again for the same observation", async () => {
+  await invoke(LIST, { observation });
+  service.act = () => changed;
+  expect(await invoke(PRESS, { observation, command: 2 })).toMatchObject({
+    kind: "refused",
+    reason: expect.stringContaining("List them again"),
+  });
+  expect(service.actions()).toHaveLength(1);
+  service.act = () => undefined;
+  service.menus = { ...service.menus, menu_id: "menu-2" };
+  expect(await invoke(PRESS, { observation, command: 2 })).toMatchObject({
+    code: "UnknownCommand",
+  });
+  await invoke(LIST, { observation });
+  expect(await invoke(PRESS, { observation, command: 2 })).toMatchObject({ completed: true });
+  expect(service.actions().at(-1)).toMatchObject({ menu_id: "menu-2" });
+});
+
+test("a command that went out of reach is explained, and another can follow", async () => {
+  await invoke(LIST, { observation });
+  service.act = () =>
+    refusal(
+      "ActionUnsupportedForEnvironment",
+      "The menu command is not enabled. Nothing was pressed.",
+    );
+  expect(await invoke(PRESS, { observation, command: 4 })).toMatchObject({
+    kind: "refused",
+    reason: expect.stringContaining("does not offer this command at the moment"),
+  });
+  service.act = () => undefined;
+  expect(await invoke(PRESS, { observation, command: 1 })).toMatchObject({ completed: true });
+});
+
+test("an older service or an app without menus is named as the limit", async () => {
+  const limit = { kind: "refused", code: "ActionUnsupportedForEnvironment" };
+  service.menu = () => refusal("ActionUnsupportedForEnvironment", "The app has no menu bar.");
+  expect(await invoke(LIST, { observation })).toMatchObject(limit);
+  service.capabilities = ["appshot_capture.v1"];
+  const { id } = await observe();
+  const asked = listings().length;
+  expect(await invoke(LIST, { observation: id })).toMatchObject(limit);
+  expect(listings()).toHaveLength(asked);
+});
+
+test("only a Mac offers the menu tools", () => {
+  expect(names(desktop)).toEqual(expect.arrayContaining([LIST, PRESS]));
+  const elsewhere = skyDesktop({} as SkyNative, { menus: false });
+  expect(names(elsewhere)).not.toContain(LIST);
+  expect(names(elsewhere)).not.toContain(PRESS);
+  elsewhere.dispose();
+});

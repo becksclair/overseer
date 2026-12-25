@@ -23,6 +23,7 @@
     "quickjs-wasi": "3.6.2"
   },
   "devDependencies": {
-    "@overseer/test-support": "workspace:*"
+    "@overseer/test-support": "workspace:*",
+    "zod": "4.6.7"
   }
 }

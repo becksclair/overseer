@@ -73,6 +73,7 @@ test.each([
   ["report.withheld", "brain"],
   ["report.allowed", "brain"],
   ["proposal.rejected", "brain"],
+  ["proposal.corrected", "brain"],
   ["told", "gateway"],
   ["register", "gateway"],
   ["turn", "gateway"],
@@ -142,6 +143,7 @@ test("records judge, brain, tool and desktop events with structured payloads", a
   };
   const tools = withToolDiagnostics(binding, task);
   tools.desktop!.canReport!("observed");
+  tools.desktop!.onCorrected!("raw_arguments", [{ tool: "desktop_click", arguments: ["x"] }]);
   tools.desktop!.onRejected!("authority");
   await tools.invoke("desktop_read", { observation: "o" }, { toolCallId: "step" });
   note("desktop.click", { session: "voice", target: "button" });
@@ -189,6 +191,10 @@ test("records judge, brain, tool and desktop events with structured payloads", a
   expect(byType("report.withheld")[0]).toMatchObject({
     category: "brain",
     fields: { claim: "observed" },
+  });
+  expect(byType("proposal.corrected")[0]).toMatchObject({
+    category: "brain",
+    fields: { stage: "raw_arguments", wrong: [{ tool: "desktop_click", arguments: ["x"] }] },
   });
   expect(byType("proposal.rejected")[0]).toMatchObject({
     category: "brain",

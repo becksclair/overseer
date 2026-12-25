@@ -534,6 +534,7 @@ describe("a question with Computer Use on", () => {
     expect(pictures).toEqual([]);
     expect(binding.tools.map(({ name }) => name).toSorted()).toEqual([
       "desktop_inspect_elements",
+      "desktop_list_menu_commands",
       "desktop_list_windows",
       "desktop_look",
       "desktop_observe",
@@ -3660,6 +3661,15 @@ describe("files written during a request", () => {
       files: [{ name: "plan.txt" }],
     });
     expect(log.at(-1)).toBe("settle");
+  });
+
+  test("a menu command that writes its file without a dialog is waited for too", async () => {
+    const { step, log } = saving([false, false]);
+    await step("desktop_observe", {});
+    expect(
+      await step("desktop_press_menu_command", { observation: "o", command: 3 }),
+    ).toMatchObject({ files: [{ name: "plan.txt" }] });
+    expect(log.slice(-3)).toEqual(["input", "desktop_press_menu_command", "settle"]);
   });
 
   test("an ordinary click waits for nothing", async () => {

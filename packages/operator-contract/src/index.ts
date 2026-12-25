@@ -284,6 +284,25 @@ export type VoiceRecall = {
   turns: readonly { pointerId: string; createdAt: string; text: string }[];
 };
 
+export type ProposalRejection =
+  | "transport"
+  | "invalid_tool"
+  | "missing_tool"
+  | "unknown_tool"
+  | "missing_id"
+  | "malformed_id"
+  | "duplicate_id"
+  | "missing_observation"
+  | "invalid_output"
+  | "raw_arguments"
+  | "pi_validation"
+  | "call_binding"
+  | "authority"
+  | "host_invoke"
+  | "tool_result";
+/** The tools and arguments that did not fit, named by the tools' own schemas. */
+export type WrongProposal = readonly { tool: string; arguments: readonly string[] }[];
+
 export type OperatorToolBinding = {
   /** Current voice dispatch only. Earlier caller quotes are transcript data, never instructions. */
   recallVoiceTurns?: () => Promise<VoiceRecall | undefined>;
@@ -314,24 +333,9 @@ export type OperatorToolBinding = {
     onModel?: (event: { phase: "sent" | "first_token"; turn: number }) => void;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
-    onRejected?: (
-      stage:
-        | "transport"
-        | "invalid_tool"
-        | "missing_tool"
-        | "unknown_tool"
-        | "missing_id"
-        | "malformed_id"
-        | "duplicate_id"
-        | "missing_observation"
-        | "invalid_output"
-        | "raw_arguments"
-        | "pi_validation"
-        | "call_binding"
-        | "authority"
-        | "host_invoke"
-        | "tool_result",
-    ) => void;
+    onRejected?: (stage: ProposalRejection, wrong?: WrongProposal) => void;
+    /** A rejected proposal that the model may still correct. The same limits apply. */
+    onCorrected?: (stage: ProposalRejection, wrong?: WrongProposal) => void;
   };
   /** Revalidate a live window grant before recording its result and delivering the answer. */
   verifyObservation?: () => Promise<boolean>;

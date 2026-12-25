@@ -14,12 +14,15 @@ import {
   consumeComputerObservation,
   skyCuaObserveTool,
   type OperatorToolBinding,
+  type ProposalRejection as Rejection,
+  type WrongProposal,
 } from "@overseer/operator-contract";
 import { completionsAmbientSettings } from "./chat-completions.ts";
 import { DEFAULT_COMPACTION_CONFIG } from "./compaction.ts";
 import { fileSuffix } from "./dictated-names.ts";
 import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
+import { wrongArguments, type WrongArguments } from "./wrong-arguments.ts";
 
 export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
@@ -60,14 +63,16 @@ type Fragment = { id?: string; index?: number; name?: string };
 type Prefix = { digest: string; length: number };
 type Grant = { current: () => boolean; signal: AbortSignal; release: () => void };
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
-type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
-type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
 type InvalidCursor = {
   invalidCursor: "desktop_list_folder" | "desktop_find_entries";
   // Digest only. A malformed call never becomes eligible for execution.
   lookup?: string;
 };
-type ProposalIssue = Rejection | InvalidCursor | { childAndHandle: true };
+type ProposalIssue =
+  | Rejection
+  | InvalidCursor
+  | { childAndHandle: true }
+  | { wrong: WrongArguments[]; stage: "raw_arguments" | "pi_validation" };
 type Correction = ProposalIssue | "report" | "stalled" | "limit" | "complete" | "unfinished";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
@@ -133,7 +138,7 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
       prose +
       visual
     );
-  const reason = typeof correction === "string" ? correction : "raw_arguments";
+  const reason = rejectionOf(correction);
   if (typeof correction === "object" && "childAndHandle" in correction)
     return (
       "Adapter proposalCorrection (raw_arguments). None of the rejected proposal ran. Never combine child with a folder handle. Use child alone for a direct subfolder of the original Finder folder or folder alone for a returned handle. If the evidence already answers the request, answer now. Never repeat an earlier effect." +
@@ -142,8 +147,27 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
   const hint =
     typeof correction === "string"
       ? ""
-      : ` ${correction.invalidCursor} had an invalid cursor. Omit cursor for the first page. For a continuation use only the cursor returned by that same truncated listing or search.`;
+      : "wrong" in correction
+        ? ` These arguments did not fit. ${correction.wrong.map(({ expected }) => expected).join(" ")}`
+        : ` ${correction.invalidCursor} had an invalid cursor. Omit cursor for the first page. For a continuation use only the cursor returned by that same truncated listing or search.`;
   return `Adapter proposalCorrection (${reason}). None of the rejected proposal ran.${hint} Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.`;
+}
+
+function rejectionOf(issue: ProposalIssue): Rejection {
+  if (typeof issue === "string") return issue;
+  return "stage" in issue ? issue.stage : "raw_arguments";
+}
+
+/** The tools and arguments to blame, by the names their schemas give them. */
+function blamed(issue: ProposalIssue): WrongProposal | undefined {
+  if (typeof issue === "string") return;
+  if ("wrong" in issue)
+    return issue.wrong.map(({ tool, arguments: names }) => ({ tool, arguments: names }));
+  return [
+    "childAndHandle" in issue
+      ? { tool: "desktop_list_folder", arguments: ["child", "folder"] }
+      : { tool: issue.invalidCursor, arguments: ["cursor"] },
+  ];
 }
 
 // The reply protocol asks for a bare marker. Accept it without brackets, or an
@@ -173,6 +197,8 @@ function withoutLinks(text: string) {
     .replaceAll(/\bmailto:/giu, "");
 }
 
+const MENU_COMMANDS = "desktop_list_menu_commands";
+const PRESS_MENU_COMMAND = "desktop_press_menu_command";
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 
@@ -190,6 +216,7 @@ function desktopRead(name: string) {
     name === "desktop_look" ||
     name === "desktop_observe" ||
     name === "desktop_inspect_elements" ||
+    name === MENU_COMMANDS ||
     name === "desktop_list_folder" ||
     name === "desktop_find_entries" ||
     name === "desktop_entry_metadata" ||
@@ -405,6 +432,7 @@ function maySubmit({ name, arguments: args }: ToolCall) {
   return (
     name === "desktop_click" ||
     name === "desktop_element" ||
+    name === PRESS_MENU_COMMAND ||
     (name === "desktop_press_key" &&
       /(?:return|enter|(?:^|\+)\s*space(?:bar)?)\s*$/iu.test(String(args.key))) ||
     (name === "desktop_type_text" && /[\r\n]/u.test(String(args.text)))
@@ -466,6 +494,10 @@ function readEvidence({ original, data }: Frame) {
   if (original.name === "desktop_inspect_elements") {
     if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "elements") return;
     return digest({ ...data, observationId: undefined, next: undefined });
+  }
+  if (original.name === MENU_COMMANDS) {
+    if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "menu") return;
+    return digest({ ...data, observationId: undefined });
   }
   if (!["desktop_list_windows", "desktop_look", "desktop_observe"].includes(original.name)) return;
   if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
@@ -993,8 +1025,11 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
     case "look":
     case "observe":
     case "inspect_elements":
+    case "list_menu_commands":
     case "list_windows":
       return { input, effect: step.effect === "refused" ? step.effect : undefined };
+    case "press_menu_command":
+      return { ...step, target: "menu" };
     case "type_text":
     case "set_value":
     case "draw":
@@ -2744,6 +2779,8 @@ export class ObservationRun {
   #unfinished = false;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
+  /** What the last rejected proposal got wrong. */
+  #blamed?: WrongProposal;
   /** Host diagnostics only: the error behind a rejection, which nothing else reports. */
   onError?: (stage: string, error: unknown) => void;
   onUsage?: (answer: AssistantMessage) => void;
@@ -2766,7 +2803,8 @@ export class ObservationRun {
           name !== "desktop_list_windows" &&
           name !== "desktop_look" &&
           name !== "desktop_observe" &&
-          name !== "desktop_inspect_elements",
+          name !== "desktop_inspect_elements" &&
+          name !== MENU_COMMANDS,
       )
     )
       this.#steps = new StepHistory(
@@ -2792,7 +2830,9 @@ export class ObservationRun {
     if (this.#rejected) return;
     this.#rejected = true;
     try {
-      this.#desktop?.onRejected?.(stage);
+      const wrong =
+        stage === "raw_arguments" || stage === "pi_validation" ? this.#blamed : undefined;
+      this.#desktop?.onRejected?.(stage, ...(wrong ? [wrong] : []));
     } catch {
       // A diagnostic must never affect the outcome.
     }
@@ -2946,6 +2986,7 @@ export class ObservationRun {
       this.#steps.add(frame.fileStep, this.#batch.length === 1);
       return;
     }
+    this.#nameMenuCommands(frame, next);
     const attempt = actionAttempt(frame.original, frame.data);
     if (!attempt) return;
     const { windowApp, ...view } = readback(frame, next, this.#ids, this.#edits) ?? {};
@@ -2963,6 +3004,20 @@ export class ObservationRun {
       this.#batch.length === 1,
       this.#batch.filter((slot) => slot.frame?.image).length === 1 ? windowApp : undefined,
     );
+  }
+
+  /** A command's id means nothing once its list is gone, so keep its title with the press. */
+  #nameMenuCommands({ data }: Frame, next: Slot[]) {
+    const { kind, observationId, commands } = (data ?? {}) as Record<string, unknown>;
+    if (kind !== "menu" || !Array.isArray(commands)) return;
+    for (const { call } of next) {
+      const { name, arguments: args } = call.original;
+      if (name !== PRESS_MENU_COMMAND || args.observation !== observationId) continue;
+      const path = commands.find((item) => item?.id === args.command)?.command;
+      if (typeof path !== "string") continue;
+      const title = path.split(" > ").at(-1)!.replace(/…$/u, "");
+      call.control = displayName(title, this.#ids, this.#edits);
+    }
   }
 
   #known(frame: Frame) {
@@ -3400,13 +3455,19 @@ export class ObservationRun {
       if (desktop && answer.stopReason === "toolUse") {
         const issue = conflict ?? this.#preflight(calls, ctx);
         if (issue) {
-          const reason = typeof issue === "string" ? issue : "raw_arguments";
+          const reason = rejectionOf(issue);
           this.#stage = reason;
+          this.#blamed = blamed(issue);
           const proposal = proposalDigest(reason, calls);
           if (!this.#corrected && !this.#invalid.has(proposal)) {
             this.#corrected = true;
             this.#invalid.add(proposal);
             attemptRecord?.({ rejection: reason });
+            try {
+              desktop.onCorrected?.(reason, this.#blamed);
+            } catch {
+              // A diagnostic must never affect the outcome.
+            }
             return this.stream(ctx, options, issue);
           }
           // A failed cursor repair can describe the earlier complete check,
@@ -3564,7 +3625,7 @@ export class ObservationRun {
         return "malformed_id";
       if (ids.has(call.id)) return "duplicate_id";
       ids.add(call.id);
-      if (call.argumentsError) return "raw_arguments";
+      if (call.argumentsError) return this.#wrongArguments(calls);
       const parsed = tool.inputSchema.safeParse(call.arguments);
       if (!parsed.success) {
         if (
@@ -3607,16 +3668,26 @@ export class ObservationRun {
           }
           return issue;
         }
-        return "raw_arguments";
+        return this.#wrongArguments(calls);
       }
       const declaration = declarations.find((t) => t.name === call.name);
       if (!declaration) throw unavailable();
       try {
         validateToolArguments(declaration, call);
       } catch {
-        return "pi_validation";
+        const wrong = [{ tool: call.name, arguments: [], expected: `${call.name}.` }];
+        return { wrong, stage: "pi_validation" };
       }
     }
+  }
+
+  /** Every call that does not fit, because one correction has to repair them all. */
+  #wrongArguments(calls: ToolCall[]): ProposalIssue {
+    const wrong = calls.flatMap((call) => {
+      const tool = this.binding.tools.find(({ name }) => name === call.name);
+      return (tool && wrongArguments(tool.name, tool.inputSchema, call)) ?? [];
+    });
+    return { wrong, stage: "raw_arguments" };
   }
 
   #content(

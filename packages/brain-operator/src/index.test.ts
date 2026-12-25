@@ -4130,6 +4130,27 @@ describe("Fireworks foreground Brain", () => {
     expect(wire[2]).not.toMatch(/7318204|9450117/u);
   });
 
+  test("desktop remembers a pressed menu command by its title", async () => {
+    const menu = {
+      kind: "menu",
+      observationId: "private-token",
+      commands: [{ id: 31, command: "File > Export as PDF…" }],
+      remaining: 0,
+    };
+    const { history } = await actionSequence([
+      ["observe", {}, observedView("Draft")],
+      ["list_menu_commands", { observation: "private-token", find: "private-find" }, menu],
+      ["press_menu_command", { observation: "private-token", command: 31 }],
+      ["observe", {}, observedView("Draft")],
+    ]);
+    expect(history.at(-1)).toMatchObject([
+      { input: "observe" },
+      { input: "list_menu_commands" },
+      { input: "press_menu_command", effect: "changed", target: "menu", control: "Export as PDF" },
+    ]);
+    expect(JSON.stringify(history)).not.toContain("private-find");
+  });
+
   test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {
     const selected = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
@@ -6166,6 +6187,43 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
       /private-|proposalCorrection/u,
     );
+  });
+
+  test("desktop names every argument that did not fit, and never the value sent", async () => {
+    const { fixture, run, calls, desktop, rejections } = await desktopSetup();
+    const corrected: unknown[][] = [];
+    desktop.onCorrected = (...args) => {
+      corrected.push(args);
+      throw new Error("private-diagnostic");
+    };
+    const wire: string[] = [];
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      if (wire.length === 1)
+        return desktopProposal(
+          ["private-a", "desktop_list_windows", '{"app":4711}'],
+          ["private-b", "desktop_list_windows", '{"private-field":"private-value"}'],
+        );
+      if (wire.length === 2)
+        return desktopProposal(["private-fixed", "desktop_list_windows", '{"app":"Selected"}']);
+      fixture.answer(() => "Done.");
+    });
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    expect(calls).toHaveLength(1);
+    const note = JSON.parse(wire[1]!).at(-1).content;
+    expect(note).toContain("desktop_list_windows: app: Invalid input: expected string");
+    expect(note).toContain("desktop_list_windows: takes only app");
+    expect(note).not.toMatch(/4711|private-/u);
+    expect(corrected).toEqual([
+      [
+        "raw_arguments",
+        [
+          { tool: "desktop_list_windows", arguments: ["app"] },
+          { tool: "desktop_list_windows", arguments: [] },
+        ],
+      ],
+    ]);
+    expect(rejections).toEqual([]);
   });
 
   test("desktop gives the host ordered action siblings, carries partial proof once and never repeats a refused effect during correction", async () => {
@@ -11453,6 +11511,7 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  const wrongCursor = [{ tool: "desktop_list_folder", arguments: ["cursor"] }];
   const invalidList: Proposal = ["private-bad-list", fileList[1], '{"cursor":"null"}'];
   const badAgain: Proposal = ["private-last-list", fileList[1], '{"cursor":"private-bad-cursor"}'];
 
@@ -11618,7 +11677,7 @@ describe("Fireworks foreground Brain", () => {
         { tools: h.tools },
       );
       expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
-      expect(h.rejections).toEqual([["raw_arguments"]]);
+      expect(h.rejections).toEqual([["raw_arguments", wrongCursor]]);
       expect(h.fixture.requests.every((r) => r.tools > 0)).toBe(true);
     }
   });
@@ -11633,7 +11692,7 @@ describe("Fireworks foreground Brain", () => {
       ],
     );
     expect((await h.run()).at(-1)?.kind).toBe("failed");
-    expect(h.rejections).toEqual([["raw_arguments"]]);
+    expect(h.rejections).toEqual([["raw_arguments", wrongCursor]]);
     expect(h.decisions).not.toContain(true);
   });
 
@@ -12455,7 +12514,8 @@ describe("Fireworks foreground Brain", () => {
     );
     expect(fixture.requests).toHaveLength(2);
     expect(usage).toHaveLength(2);
-    expect(rejections).toEqual(valid ? [] : [["raw_arguments"]]);
+    const wrong = [{ tool: "desktop_list_windows", arguments: ["app"] }];
+    expect(rejections).toEqual(valid ? [] : [["raw_arguments", wrong]]);
     if (valid)
       expect(calls).toEqual([
         {
@@ -12511,7 +12571,8 @@ describe("Fireworks foreground Brain", () => {
       };
       const events = await run();
       expect(events.at(-1)?.kind).toBe("failed");
-      expect(rejections).toEqual([[stage]]);
+      const wrong = [{ tool: "desktop_list_windows", arguments: [] }];
+      expect(rejections).toEqual([stage === "pi_validation" ? [stage, wrong] : [stage]]);
       expect(fixture.requests).toHaveLength(stage === "pi_validation" ? 2 : 1);
       expect(calls).toHaveLength(0);
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");

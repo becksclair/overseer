@@ -165,11 +165,13 @@ const LIST = "desktop_list_windows";
 const LOOK = "desktop_look";
 const OBSERVE = "desktop_observe";
 const INSPECT = "desktop_inspect_elements";
+const MENU = "desktop_list_menu_commands";
+const PRESS_MENU = "desktop_press_menu_command";
 /** Lookups after which a question is probably about something that is not there. */
 const MANY_LOOKS = 5;
 const SAVE_SETTLE_MS = 1000;
 const isRead = (name: string) =>
-  name === LIST || name === LOOK || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
+  [LIST, LOOK, OBSERVE, INSPECT, MENU].includes(name) || isDesktopFileRead(name);
 
 /**
  * What this readback proves about the task so far, if anything. The caller hears it, so it is
@@ -324,6 +326,7 @@ const observedInputs = new Set([
   "desktop_scroll",
   "desktop_element",
   "desktop_press_plan",
+  PRESS_MENU,
 ]);
 const physicalCauses = new Set<SkyCause | undefined>(["front", "dialog"]);
 
@@ -701,8 +704,13 @@ function desktopEvidence(
     /** Returns whether an input had an effect that its own readback shows. */
     record(name: string, args: unknown, result: SkyDesktopResult): boolean {
       const call = parseSkyDesktopCall(name, args);
-      // Reading a page of the held frame changes neither the proof nor the grant.
-      if (result.kind === "cancelled" || result.kind === "elements" || name === INSPECT)
+      // Reading more about the held frame changes neither the proof nor the grant.
+      if (
+        result.kind === "cancelled" ||
+        result.kind === "elements" ||
+        result.kind === "menu" ||
+        name === INSPECT
+      )
         return false;
       if (result.kind === "windows") {
         const app = call?.name === LIST ? call.args.app : undefined;
@@ -891,7 +899,9 @@ export function bindDesktop(
   let dialogOpen = false;
   const correcting = !!run.fileScope?.correcting;
   const tools = reading
-    ? native.tools.filter(({ name }) => isRead(name) && !(oneLook && name === LOOK))
+    ? native.tools.filter(
+        ({ name }) => isRead(name) && !(oneLook && (name === LOOK || name === MENU)),
+      )
     : correcting
       ? (files?.tools ?? []).filter(({ name }) => name !== "desktop_claim_revealed_file")
       : files
@@ -1107,7 +1117,8 @@ export function bindDesktop(
     const png = windowPng ?? screenPng;
     // Older frames from this one response remain evidence, never authority for a new input.
     // The entire group expires when the host advances beyond its last actual snapshot.
-    const snapshot = result.kind === "elements" ? result.observationId : view?.id;
+    const snapshot =
+      result.kind === "elements" || result.kind === "menu" ? result.observationId : view?.id;
     if (group && snapshot) group.latest = snapshot;
     // A launch may consume the last snapshot without producing another. The older
     // picture is historical evidence only. A replacement from outside still revokes it.
@@ -1116,6 +1127,7 @@ export function bindDesktop(
       operation !== "list_windows" &&
       operation !== "observe" &&
       operation !== "inspect_elements" &&
+      operation !== "list_menu_commands" &&
       native.isLatest(undefined)
     )
       group.latest = undefined;
@@ -1462,7 +1474,8 @@ export function bindDesktop(
       desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
     desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
     desktopTelemetry({ kind, id, stepId, operation, attempt: ++count, status: "start" });
-    if (!group || (name !== LIST && name !== INSPECT && !progress?.file)) progress = undefined;
+    if (!group || (name !== LIST && name !== INSPECT && name !== MENU && !progress?.file))
+      progress = undefined;
     const start = performance.now();
     if (name === OBSERVE) observed = true;
     if (kind === "action" && typeof handle === "string") group?.spent.add(handle);
@@ -1580,7 +1593,7 @@ export function bindDesktop(
       // An app closes its save sheet, or the whole window, or answers the shortcut, a moment
       // before the file is there.
       const closed = !shown || !dialogOpen;
-      if (maySave && closed && (hadDialog || name === "desktop_press_key"))
+      if (maySave && closed && (hadDialog || name === "desktop_press_key" || name === PRESS_MENU))
         await written?.settle(SAVE_SETTLE_MS, signal);
       fileReport = undefined;
       // Activation, text edits and scrolling can leave the chosen folder
@@ -1622,6 +1635,7 @@ function canSave(name: string, args: unknown) {
   const { key, operation } = args as { key?: unknown; operation?: unknown };
   return (
     name === "desktop_click" ||
+    name === PRESS_MENU ||
     (name === "desktop_element" && (operation === "activate" || operation === "perform")) ||
     (name === "desktop_press_key" &&
       typeof key === "string" &&
