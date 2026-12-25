@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { BRAIN_PROVIDER } from "@overseer/brain-operator";
 import { task } from "../brain-driver-fixture.ts";
 import { Ledger } from "../ledger.ts";
@@ -116,16 +118,15 @@ async function seedConfirmedBrainTask(ledger: Ledger, instruction: string, tools
   return { dispatchId, sessionId, ownerId, threadGeneration: 1 };
 }
 
-async function waitForSettled(ledger: Ledger, runId: string) {
-  for (const deadline = Date.now() + 5_000; Date.now() < deadline; await Bun.sleep(10)) {
+function waitForSettled(ledger: Ledger, runId: string) {
+  return until(() => {
     const row = ledger.database
       .query<{ state: string; error: string | null }, [string]>(
         "SELECT state, error FROM routine_executions WHERE run_id = ?",
       )
       .get(runId);
-    if (row && (row.state === "completed" || row.state === "failed")) return row;
-  }
-  throw new Error(`Routine run ${runId} did not settle`);
+    return row && (row.state === "completed" || row.state === "failed") && row;
+  }, `routine run ${runId} to settle`);
 }
 
 test("productionOwner: true wires production paths identically across discovery, nativeLearning, and executor", () => {
@@ -350,6 +351,8 @@ test("invalid config or symlink escape fails closed with safe messages that expo
 });
 
 test("scheduled executor creates an absent isolated workspace on demand and honors daemon shutdown abort", async () => {
+  // However long the machine takes, the review is no closer to its time limit.
+  using _ = stoppedClock();
   const home = tempDir("overseer-home-");
   const devRoot = tempDir("overseer-dev-");
   const devLedgerPath = join(devRoot, "dev.sqlite");

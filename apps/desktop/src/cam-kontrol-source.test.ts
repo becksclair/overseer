@@ -1,5 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { camKontrolSource } from "./cam-kontrol-source.ts";
+
+ownClock();
 
 const real = {
   document: globalThis.document,
@@ -29,23 +32,28 @@ test("held pictures are checked here and never go out", async () => {
   });
   let sequence = 0;
   let held = false;
+  const heldPictures = new Set<number>();
   const sentFrom = new Set<unknown>();
   const checkedOn = new Set<unknown>();
   const counts = { checked: 0, uploaded: 0, alive: 0 };
   const source = camKontrolSource(
     { play: async () => {} } as unknown as HTMLVideoElement,
-    async () => ({
-      jpeg: new Uint8Array(3),
-      sequence: ++sequence,
-      capturedAtMs: sequence,
-      moving: false,
-      moveId: 1,
-      held,
-    }),
-    (canvas, _sequence, _capturedAtMs, isHeld) => {
+    async () => {
+      if (held) heldPictures.add(++sequence);
+      else sequence++;
+      return {
+        jpeg: new Uint8Array(3),
+        sequence,
+        capturedAtMs: sequence,
+        moving: false,
+        moveId: 1,
+        held,
+      };
+    },
+    (canvas, decoded, _capturedAtMs, isHeld) => {
       counts.checked++;
-      expect(isHeld).toBe(held);
-      if (held) checkedOn.add(canvas);
+      expect(isHeld).toBe(heldPictures.has(decoded));
+      if (isHeld) checkedOn.add(canvas);
       else sentFrom.add(canvas);
     },
   );

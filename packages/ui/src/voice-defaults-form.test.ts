@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   DEFAULT_VOICE_SETTINGS,
   type DefaultSettingsRecord,
@@ -6,6 +7,8 @@ import {
 } from "@overseer/protocol";
 import { bindVoiceDefaults } from "./voice-defaults-form.ts";
 import { createVoiceDefaults, type DefaultsWriteResult } from "./voice-defaults.ts";
+
+ownClock();
 
 class ElementStub extends EventTarget {
   id = "";

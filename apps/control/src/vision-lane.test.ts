@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { createVisionLane, DEFAULT_VISION_MODEL } from "./vision-lane.ts";
 import { VALID_PNG } from "./test-support.ts";
+
+ownClock();
 
 describe("VisionLane", () => {
   test("sends store:false, tools:[], fenced AX text, and returns grounded summary", async () => {

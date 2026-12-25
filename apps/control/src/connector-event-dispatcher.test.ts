@@ -12,6 +12,8 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { onOwnClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import {
   ConnectorEventDispatcher,
   connectorWatchEventId,
@@ -1238,7 +1240,7 @@ describe("ConnectorEventDispatcher", () => {
           data: { chat_id: "bob@s", chat_kind: "direct", kinds: ["missed_call"] },
         },
       });
-      await dispatcherTimeout.dispatchReceipt(timeoutReceipt, timeoutSub);
+      await onOwnClock(() => dispatcherTimeout.dispatchReceipt(timeoutReceipt, timeoutSub));
 
       expect(timeoutErrors).toHaveLength(1);
       expect(hangingBrain.aborted).toEqual(hangingBrain.created);
@@ -1651,13 +1653,10 @@ describe("ConnectorEventDispatcher", () => {
       expect(reportedErrors.length).toBeGreaterThanOrEqual(1);
 
       // Wait for exponential backoff retries (20ms + 40ms) to succeed on attempt 3.
-      const deadline = Date.now() + 2_000;
-      while (
-        Date.now() < deadline &&
-        fixture.store.listReceiptsForSubscription(sub.id)[0]!.dispatchState !== "dispatched"
-      ) {
-        await Bun.sleep(15);
-      }
+      await until(
+        () => fixture.store.listReceiptsForSubscription(sub.id)[0]!.dispatchState === "dispatched",
+        "the third attempt",
+      );
 
       expect(attempts).toBe(3);
       expect(fixture.store.listReceiptsForSubscription(sub.id)[0]!.dispatchState).toBe(

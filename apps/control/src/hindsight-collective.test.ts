@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
@@ -236,17 +238,16 @@ test("a page of excluded entries advances the cursor once without contacting Col
 });
 
 test("an offline Collective backs off, then a fresh turn wakes the pending capture", async () => {
+  using timers = stoppedClock();
   using source = setup();
-  const times: number[] = [];
-  const again = Promise.withResolvers<void>();
+  let attempts = 0;
   const memory = configureHindsight(
     source.ledger.database,
     development,
     fail,
     "development",
     async () => {
-      times.push(performance.now());
-      if (times.length === 3) again.resolve();
+      attempts++;
       return new Response(null, { status: 503 });
     },
   )!;
@@ -259,18 +260,21 @@ test("an offline Collective backs off, then a fresh turn wakes the pending captu
   });
   try {
     source.commit("Synthetic turn");
-    await again.promise;
-    expect(times[1]! - times[0]!).toBeGreaterThan(900);
-    expect(times[2]! - times[1]!).toBeGreaterThan(1800);
-    await Bun.sleep(10);
+    await until(() => attempts === 1);
+    await timers.pass(900);
+    expect(attempts).toBe(1);
+    await timers.until(() => attempts === 2);
+    await timers.pass(1_800);
+    expect(attempts).toBe(2);
+    await timers.until(() => attempts === 3);
+    await timers.pass(10);
     source.commit("New synthetic turn");
-    await Bun.sleep(100);
-    expect(times).toHaveLength(4);
+    await until(() => attempts === 4);
     expect(source.receipts.cursor(scope)).toBe(0);
   } finally {
     await stop();
   }
-}, 8000);
+});
 
 test("invalid Collective queries are denied before grant checks, not reported as outages", async () => {
   using source = setup();

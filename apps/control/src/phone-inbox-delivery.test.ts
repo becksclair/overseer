@@ -2,6 +2,8 @@ import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import type { PhoneInboxItem } from "@overseer/protocol";
 import { GoogleAuth } from "google-auth-library";
 import { fcmPhoneInboxPush } from "./handoff-push.ts";
@@ -422,6 +424,8 @@ describe("phone inbox delivery to a closed app", () => {
   });
 });
 
+const TAKEN_DOWN_AFTER_MS = 50;
+
 function start() {
   const ledger = openLedger();
   const device = phone(ledger, "Phone");
@@ -430,7 +434,7 @@ function start() {
   const service = createControlService({
     ledger,
     phoneInboxPush: async (token) => void pushes.push(token),
-    phoneInboxTakeDownDelayMs: 50,
+    phoneInboxTakeDownDelayMs: TAKEN_DOWN_AFTER_MS,
     prepareSession: async () => ({ commit() {}, rollback() {} }),
     authenticate(request) {
       const identity = request.headers.get("authorization");
@@ -686,8 +690,7 @@ describe("a question from a call in progress", () => {
 
 /** Taking a notification down waits a moment for others. */
 async function waitForPushes(pushes: readonly unknown[], count: number) {
-  const deadline = Date.now() + 2_000;
-  while (pushes.length < count && Date.now() < deadline) await Bun.sleep(20);
+  await until(() => pushes.length >= count, `push ${count}`);
   expect(pushes).toHaveLength(count);
 }
 
@@ -699,6 +702,7 @@ describe("alerts on the iPad and the desktop app", () => {
   const acknowledge = (path: string) => path.replace(ALERTS, `${ALERTS}/ack`);
 
   test("a due reminder reaches both once, and done on one takes it down on the other", async () => {
+    using timers = stoppedClock();
     const { ledger, other: iPad, pushes, call } = start();
     const dueAt = new Date(Date.now() + 300).toISOString();
     const { reminder } = await json(
@@ -711,8 +715,8 @@ describe("alerts on the iPad and the desktop app", () => {
     );
     const scheduled = [{ reminderId: reminder.id, title: "Call the vet", dueAt }];
     expect(await json(call(iPad, ALERTS))).toMatchObject({ due: [], reminders: [], scheduled });
-    for (let tries = 0; !ledger.reminders.unacknowledged().length && tries < 100; tries++)
-      await Bun.sleep(10);
+    await timers.pass(300);
+    await until(() => ledger.reminders.unacknowledged().length, "the reminder to be due");
     const [{ id }] = ledger.reminders.unacknowledged() as unknown as [{ id: string }];
     for (const [identity, path] of [
       [iPad, ALERTS],
@@ -801,6 +805,7 @@ describe("phone inbox notification requests", () => {
   });
 
   test("a reminder wakes the companion phone when it is due and again once it is done", async () => {
+    using timers = stoppedClock();
     const { ledger, device, pushes, call, setCompanion } = start();
     await call(device, TOKEN, "PUT", { token: "token-1" });
     await setCompanion(device);
@@ -812,7 +817,8 @@ describe("phone inbox notification requests", () => {
     });
     expect(created.status).toBe(201);
     expect(pushes).toEqual([]);
-    for (let tries = 0; !pushes.length && tries < 100; tries++) await Bun.sleep(10);
+    await timers.pass(400);
+    await until(() => pushes.length, "the first push");
     expect(pushes).toEqual(["token-1"]);
     const { reminders } = await (await call(device, NOTIFICATIONS)).json();
     expect(reminders).toEqual([{ id: expect.any(String), title: "Call the vet" }]);
@@ -821,12 +827,14 @@ describe("phone inbox notification requests", () => {
     expect((await (await call(device, NOTIFICATIONS)).json()).reminders).toEqual([]);
 
     expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
+    await timers.pass(TAKEN_DOWN_AFTER_MS);
     await waitForPushes(pushes, 2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     expect(ledger.reminders.unacknowledged()).toEqual([]);
   });
 
   test("takes down a reminder that was marked done while the phone was posting it", async () => {
+    using timers = stoppedClock();
     const { device, pushes, call, setCompanion } = start();
     await call(device, TOKEN, "PUT", { token: "token-1" });
     await setCompanion(device);
@@ -836,11 +844,13 @@ describe("phone inbox notification requests", () => {
       timezone: "Europe/Madrid",
       clientRequestId: "vet",
     });
-    for (let tries = 0; !pushes.length && tries < 100; tries++) await Bun.sleep(10);
+    await timers.pass(100);
+    await until(() => pushes.length, "the first push");
     const [{ id }] = (await (await call(device, NOTIFICATIONS)).json()).reminders;
     expect((await call("admin", `/v1/reminder-items/${id}/ack`, "POST")).status).toBe(204);
     expect(pushes).toHaveLength(1);
     await call(device, `${NOTIFICATIONS}/ack`, "POST", { keys: [`reminder:${id}`] });
+    await timers.pass(TAKEN_DOWN_AFTER_MS);
     await waitForPushes(pushes, 2);
     expect((await (await call(device, NOTIFICATIONS)).json()).current).toEqual([]);
     // Nothing is left to take down.

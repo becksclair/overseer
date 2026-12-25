@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import type { OwnerEmbedding } from "@overseer/camera-vision";
 import {
   createCameraIdentityRuntime,
@@ -6,6 +7,8 @@ import {
 } from "./camera-identity-runtime.ts";
 import { consumeOwnerFrames } from "./owner-track-source.ts";
 import { createFaceDetector, type FaceLandmark } from "./face-detection.ts";
+
+ownClock();
 
 function makeFaceLandmarks(centerX: number, halfWidth = 0.12): FaceLandmark[] {
   const landmarks: FaceLandmark[] = Array.from({ length: 478 }, () => ({

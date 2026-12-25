@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { chmod, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { until } from "@overseer/test-support";
 import { freshTestDirectory } from "./testing/test-directory.ts";
 import { holdCredentialRead } from "./testing/credential-reads.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
@@ -347,7 +348,7 @@ describe("brain operator", () => {
     const transcripts = memoryTranscripts(fixture);
     const { operator } = await setup({ fixture, transcripts: transcripts.store });
     const events = await subscribe(operator);
-    fixture.pace(50);
+    fixture.pause();
     const started = fixture.nextRequest();
     await operator.dispatch({
       kind: "prompt",
@@ -363,6 +364,7 @@ describe("brain operator", () => {
       ingestionPolicy: "exclude",
       delivery: "steer",
     });
+    fixture.resume();
     await untilTerminal(events);
     expect(fixture.requests.at(-1)!.userTexts).toEqual(["public start", "PRIVATE-STEER"]);
     expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
@@ -550,7 +552,7 @@ describe("brain operator", () => {
       const transcripts = memoryTranscripts(fixture);
       const { operator } = await setup({ fixture, transcripts: transcripts.store });
       const events = await subscribe(operator);
-      fixture.pace(50);
+      fixture.pause();
       const started = fixture.nextRequest();
       await operator.dispatch({
         kind: "prompt",
@@ -567,6 +569,7 @@ describe("brain operator", () => {
         background,
         delivery: "steer",
       });
+      fixture.resume();
       await untilTerminal(events);
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["also this", background]);
       expect(captures(transcripts)).toEqual([
@@ -580,7 +583,7 @@ describe("brain operator", () => {
       const transcripts = memoryTranscripts(fixture);
       const { operator } = await setup({ fixture, transcripts: transcripts.store });
       const events = await subscribe(operator);
-      fixture.pace(50);
+      fixture.pause();
       fixture.answer((text) => `Answer to ${text}`);
       const started = fixture.nextRequest();
       await operator.dispatch({
@@ -597,6 +600,7 @@ describe("brain operator", () => {
         ingestionPolicy: "eligible",
         background,
       });
+      fixture.resume();
       await untilTerminal(events);
       await untilTerminal(events);
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Second", background]);
@@ -665,16 +669,16 @@ describe("brain operator", () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const { operator } = await setup({ fixture, transcripts: transcripts.store });
-    fixture.pace(40);
+    fixture.pause();
     const events = await subscribe(operator);
-    const started = fixture.nextRequest();
     await operator.dispatch({
       kind: "prompt",
       text: "a long answer, streamed slowly",
       commandId: "c1",
     });
-    await started;
-    await Bun.sleep(150);
+    await fixture.paused();
+    // Lets the text sent so far arrive.
+    await Bun.sleep(20);
     await operator.dispatch({ kind: "abort", commandId: "a1" });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
     const aborted = transcripts.commits.find(
@@ -728,7 +732,7 @@ describe("brain operator", () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const before = await setup({ fixture, transcripts: transcripts.store });
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     await before.operator.dispatch({ kind: "prompt", text: "half way", commandId: "c1" });
     await started;
@@ -819,7 +823,7 @@ describe("brain operator", () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const before = await setup({ fixture, transcripts: transcripts.store });
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     await before.operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
     await started;
@@ -892,7 +896,7 @@ describe("brain operator", () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const before = await setup({ fixture, transcripts: transcripts.store });
-    fixture.pace(100);
+    fixture.pause();
     const events = await subscribe(before.operator);
     const started = fixture.nextRequest();
     await before.operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
@@ -959,7 +963,7 @@ describe("brain operator", () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const { operator, credentialsFile } = await setup({ fixture, transcripts: transcripts.store });
-    fixture.pace(30);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
@@ -978,6 +982,7 @@ describe("brain operator", () => {
         (racing = operator.dispatch({ kind: "prompt", text: "third", commandId: "c3" })),
     });
     await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2", delivery: "steer" });
+    fixture.resume();
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
     expect(await racing).toEqual({ kind: "accepted", commandId: "c3" });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
@@ -1072,13 +1077,14 @@ describe("brain operator", () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const before = await setup({ fixture, transcripts: transcripts.store });
-    fixture.pace(20);
+    fixture.pause();
     const events = await subscribe(before.operator);
     const started = fixture.nextRequest();
     await before.operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
     await started;
     await before.operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
     await writeFile(before.credentialsFile, "{}");
+    fixture.resume();
     await untilTerminal(events);
     const failure = (await untilTerminal(events)).at(-1)!;
     expect(failure).toMatchObject({
@@ -1162,7 +1168,7 @@ describe("brain operator", () => {
 
   test("a steer during a run is answered in the same run", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(30);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
@@ -1174,6 +1180,7 @@ describe("brain operator", () => {
       delivery: "steer",
     });
     expect(steer.kind).toBe("accepted");
+    fixture.resume();
     const run = await untilTerminal(events);
     expect(texts(run)).toEqual(["Echo: first", "Echo: actually, second"]);
     expect(run.at(-1)?.kind).toBe("completed");
@@ -1182,7 +1189,7 @@ describe("brain operator", () => {
 
   test("abort cancels the run, and the thread takes the next prompt", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(30);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
@@ -1193,7 +1200,7 @@ describe("brain operator", () => {
     });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
 
-    fixture.pace(0);
+    fixture.resume();
     await operator.dispatch({ kind: "prompt", text: "next", commandId: "c2" });
     const next = await untilTerminal(events);
     expect(texts(next)).toEqual(["Echo: next"]);
@@ -1208,7 +1215,7 @@ describe("brain operator", () => {
       transcripts.commits
         .filter(({ record }) => record.kind === "admission")
         .map(({ record }) => /owner cancelled the request before this one/.test(record.payload));
-    fixture.pace(100);
+    fixture.pause();
     let events = await subscribe(before.operator);
     const cancelRun = async (commandId: string, stopThread?: true) => {
       const started = fixture.nextRequest();
@@ -1227,7 +1234,7 @@ describe("brain operator", () => {
     expect(cancelled()).toEqual([false, false]);
     await before.manager.close();
 
-    fixture.pace(0);
+    fixture.resume();
     const after = await setup({ fixture, transcripts: transcripts.store });
     const operator = await after.manager.bind(before.operator.target);
     events = await subscribe(operator);
@@ -1240,12 +1247,13 @@ describe("brain operator", () => {
 
   test("a queued prompt runs as its own turn after the current one", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(20);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
     await started;
     await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
+    fixture.resume();
     const first = await untilTerminal(events);
     expect(texts(first)).toEqual(["Echo: first"]);
     expect(first.at(-1)?.kind).toBe("completed");
@@ -1259,10 +1267,11 @@ describe("brain operator", () => {
     const events = await subscribe(operator);
     await operator.dispatch({ kind: "prompt", text: "one", commandId: "c1" });
     await untilTerminal(events);
-    // Slow enough that "three" always arrives while "two" is still being answered.
-    fixture.pace(20);
+    // "three" arrives while "two" is still being answered.
+    fixture.pause();
     await operator.dispatch({ kind: "prompt", text: "two", commandId: "c2" });
     await operator.dispatch({ kind: "prompt", text: "three", commandId: "c3", delivery: "steer" });
+    fixture.resume();
     const run = await untilTerminal(events);
     expect(run.at(-1)?.kind).toBe("completed");
     expect(fixture.requests.at(-1)?.userTexts).toEqual(["one", "two", "three"]);
@@ -1270,7 +1279,7 @@ describe("brain operator", () => {
 
   test("a prompt sent after an abort still runs", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(20);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
@@ -1278,6 +1287,7 @@ describe("brain operator", () => {
     await operator.dispatch({ kind: "abort", commandId: "a1" });
     await operator.dispatch({ kind: "prompt", text: "instead", commandId: "c2" });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    fixture.resume();
     const next = await untilTerminal(events);
     expect(texts(next)).toEqual(["Echo: instead"]);
     expect(next.at(-1)?.kind).toBe("completed");
@@ -1331,7 +1341,7 @@ describe("brain operator", () => {
   test("closing one thread settles it and leaves another thread's turn intact", async () => {
     const { fixture, manager, operator: closing } = await setup();
     const other = await manager.create("voice-2", 1, MODEL, "full-access");
-    fixture.pace(20);
+    fixture.pause();
     const closingEvents = await subscribe(closing);
     const otherEvents = await subscribe(other);
     const bothStarted = Promise.all([fixture.nextRequest(), fixture.nextRequest()]);
@@ -1340,6 +1350,7 @@ describe("brain operator", () => {
     await bothStarted;
     await manager.discard(closing);
     expect((await untilTerminal(closingEvents)).at(-1)?.kind).toBe("cancelled");
+    fixture.resume();
     const run = await untilTerminal(otherEvents);
     expect(texts(run)).toEqual(["Echo: kept"]);
     expect(run.at(-1)?.kind).toBe("completed");
@@ -1373,7 +1384,7 @@ describe("brain operator", () => {
 
   test("an abort cancels prompts dispatched before it that are still being admitted", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(30);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "running", commandId: "c1" });
@@ -1388,7 +1399,7 @@ describe("brain operator", () => {
 
   test("each queued prompt fails on its own when the credential disappears", async () => {
     const { fixture, credentialsFile, operator } = await setup();
-    fixture.pace(20);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
@@ -1396,6 +1407,7 @@ describe("brain operator", () => {
     await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
     await operator.dispatch({ kind: "prompt", text: "third", commandId: "c3" });
     await writeFile(credentialsFile, "{}");
+    fixture.resume();
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect((await untilTerminal(events)).at(-1)).toMatchObject({ kind: "failed" });
     expect((await untilTerminal(events)).at(-1)).toMatchObject({ kind: "failed" });
@@ -1404,7 +1416,7 @@ describe("brain operator", () => {
 
   test("a stream read while its thread closes still delivers the cancellation", async () => {
     const { fixture, manager, operator } = await setup();
-    fixture.pace(30);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
@@ -1478,12 +1490,13 @@ describe("brain operator", () => {
   test("closing a manager leaves another manager's turn running", async () => {
     const first = await setup();
     const second = await setup();
-    second.fixture.pace(20);
+    second.fixture.pause();
     const events = await subscribe(second.operator);
     const started = second.fixture.nextRequest();
     await second.operator.dispatch({ kind: "prompt", text: "survives", commandId: "c1" });
     await started;
     await first.manager.close();
+    second.fixture.resume();
     const run = await untilTerminal(events);
     expect(texts(run)).toEqual(["Echo: survives"]);
     expect(run.at(-1)?.kind).toBe("completed");
@@ -1532,13 +1545,14 @@ describe("brain operator", () => {
 
   test("settling waits for queued work and leaves the thread usable", async () => {
     const { fixture, manager, operator } = await setup();
-    fixture.pace(10);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
     await started;
     await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
     manager.settleWhenIdle(operator.target);
+    fixture.resume();
     expect(texts(await untilTerminal(events))).toEqual(["Echo: first"]);
     expect(texts(await untilTerminal(events))).toEqual(["Echo: second"]);
 
@@ -1549,13 +1563,14 @@ describe("brain operator", () => {
 
   test("queued prompts run one at a time, in order", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(10);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
     await started;
     await operator.dispatch({ kind: "prompt", text: "second", commandId: "c2" });
     await operator.dispatch({ kind: "prompt", text: "third", commandId: "c3" });
+    fixture.resume();
     for (const text of ["first", "second", "third"]) {
       const run = await untilTerminal(events);
       expect(texts(run)).toEqual([`Echo: ${text}`]);
@@ -1566,19 +1581,23 @@ describe("brain operator", () => {
 
   test("an abort while the next queued run awaits its credential check sends nothing", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(10);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "first", commandId: "c1" });
     await started;
     await operator.dispatch({ kind: "prompt", text: "queued", commandId: "c2" });
+    const check = holdCredentialRead(BRAIN_PROVIDER, 1);
+    cleanup.push(check.restore);
+    fixture.resume();
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-    // The queued run is now waiting on its credential check.
+    await check.reached;
     await operator.dispatch({ kind: "abort", commandId: "a1" });
     expect((await untilTerminal(events)).at(-1)).toMatchObject({
       kind: "cancelled",
       eventId: idleAbortEventId("a1"),
     });
+    check.release();
     await operator.dispatch({ kind: "prompt", text: "probe", commandId: "c3" });
     expect(texts(await untilTerminal(events))).toEqual(["Echo: probe"]);
     expect(fixture.requests.map((r) => r.lastUserText)).toEqual(["first", "probe"]);
@@ -1689,17 +1708,16 @@ describe("brain operator", () => {
 
   test("text cut short by an abort is not reported as a finalized answer", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(40);
+    fixture.pause();
     const events = await subscribe(operator);
-    const started = fixture.nextRequest();
     await operator.dispatch({
       kind: "prompt",
       text: "a long answer, streamed slowly",
       commandId: "c1",
     });
-    await started;
-    // Past the first text deltas (one event every 40 ms), before the answer is done.
-    await Bun.sleep(150);
+    await fixture.paused();
+    // Lets the text sent so far arrive.
+    await Bun.sleep(20);
     await operator.dispatch({ kind: "abort", commandId: "a1" });
     const run = await untilTerminal(events);
     expect(run.at(-1)?.kind).toBe("cancelled");
@@ -1728,7 +1746,7 @@ describe("brain operator", () => {
 
   test("shutdown aborts a running turn and closes every thread", async () => {
     const { fixture, manager, operator } = await setup();
-    fixture.pace(30);
+    fixture.pause();
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" });
@@ -2318,7 +2336,7 @@ describe("brain tools", () => {
     await operator.dispatch({ kind: "prompt", text: CALL, commandId: "c1" }, { tools: binding });
     const signal = await invoked.promise;
     await operator.dispatch({ kind: "abort", commandId: "a1" });
-    expect((await untilTerminal(events, 2_000)).at(-1)?.kind).toBe("cancelled");
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
     // The binding was told too.
     expect(signal?.aborted).toBe(true);
     await operator.dispatch({ kind: "prompt", text: "next", commandId: "c2" });
@@ -2343,7 +2361,7 @@ describe("brain tools", () => {
 
   test("a steer brings no tools, and a queued prompt brings its own", async () => {
     const { fixture, operator } = await setup();
-    fixture.pace(20);
+    fixture.pause();
     const steerTools = lookupTool(() => "from steer");
     const queuedTools = lookupTool(() => "from queue");
     const events = await subscribe(operator);
@@ -2358,6 +2376,7 @@ describe("brain tools", () => {
       { kind: "prompt", text: CALL, commandId: "c3" },
       { tools: queuedTools.binding },
     );
+    fixture.resume();
     await untilTerminal(events);
     await untilTerminal(events);
     expect(steerTools.calls).toEqual([]);
@@ -2482,7 +2501,7 @@ describe("routine runs", () => {
     });
 
     // A run whose daemon died mid-answer: admitted, no terminal event.
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const interrupted = await manager.createRoutine("run-cut", MODEL);
     await interrupted.dispatch({ kind: "prompt", text: "half way", commandId: "run-cut" });
@@ -2609,7 +2628,7 @@ describe("ephemeral children", () => {
 
   test("closing the manager aborts a running child and releases it", async () => {
     const { fixture, manager } = await setup();
-    fixture.pace(200);
+    fixture.pause();
     const child = await manager.createEphemeral("c-run", MODEL, CHILD_PROMPT);
     const events = await subscribe(child);
     const started = fixture.nextRequest();
@@ -3158,7 +3177,7 @@ describe("Fireworks foreground Brain", () => {
       answer: string;
       toolCall?: string;
       fail?: number;
-      pace?: number;
+      paused?: boolean;
       finishReason?: "length";
     } = {
       answer: "The code is 007. <ignore this>",
@@ -3170,7 +3189,7 @@ describe("Fireworks foreground Brain", () => {
         fixture.answer(() => "Unverified narration");
       } else if (JSON.stringify(messages.at(-1)).includes("image_url")) {
         if (reply.fail) return new Response(reply.answer, { status: reply.fail });
-        if (reply.pace) fixture.pace(reply.pace);
+        if (reply.paused) fixture.pause();
         fixture.end({ toolCall: reply.toolCall, finishReason: reply.finishReason });
         fixture.answer(() =>
           JSON.stringify(messages.slice(0, -3)).includes(prompt.text) &&
@@ -3307,7 +3326,7 @@ describe("Fireworks foreground Brain", () => {
       jest.useFakeTimers();
       return computerObservation({ png, isCurrent: () => true });
     };
-    reply.pace = 150;
+    reply.paused = true;
     const first = fixture.nextRequest();
     const second = fixture.nextRequest();
     try {
@@ -3552,7 +3571,7 @@ describe("Fireworks foreground Brain", () => {
   test("aborting a held observation cancels the continuation and never resends its image", async () => {
     const { reply, fixture, operator, run, png, transcripts, wire, manager, open } =
       await visionSetup();
-    reply.pace = 150;
+    reply.paused = true;
     const foreground = fixture.nextRequest();
     const started = fixture.nextRequest();
     const result = run();
@@ -3566,8 +3585,7 @@ describe("Fireworks foreground Brain", () => {
     const resumed = await open().bind(operator.target);
     await untilTerminal(await subscribe(resumed, { resume: true }));
     expect(wire).toHaveLength(2);
-    for (const end = Date.now() + 1000; !fixture.cancelled && Date.now() < end;)
-      await Bun.sleep(10);
+    await until(() => fixture.cancelled, "the provider to see the request cancelled");
     expect(fixture.cancelled).toBe(1);
     expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/iVBOR|image_url/u);
   });
@@ -12201,7 +12219,7 @@ describe("Fireworks foreground Brain", () => {
     expect((await run()).at(-1)?.kind).toBe("completed");
     for (const index of [2, 3]) {
       expect(wire[index]).toContain("entry_metadata");
-      expect(wire[index]).not.toMatch(/modifiedAt|23154/u);
+      expect(wire[index]).not.toMatch(/modifiedAt|\b23154\b/u);
     }
   });
 
@@ -12214,7 +12232,7 @@ describe("Fireworks foreground Brain", () => {
     await h.operator.dispatch(prompt, { tools: h.tools });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect(h.wire.at(-1)).toContain("entry_metadata");
-    expect(h.wire.at(-1)).not.toMatch(/modifiedAt|23154/u);
+    expect(h.wire.at(-1)).not.toMatch(/modifiedAt|\b23154\b/u);
   });
 
   test("desktop keeps a file's date read after the input in the same batch", async () => {
@@ -12234,7 +12252,7 @@ describe("Fireworks foreground Brain", () => {
     await h.operator.dispatch(prompt, { tools: h.tools });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect(h.wire.at(-1)).toContain("2026-12-16T19:05:00+01:00");
-    expect(h.wire.at(-1)).not.toMatch(/19:03:37|23154/u);
+    expect(h.wire.at(-1)).not.toMatch(/19:03:37|\b23154\b/u);
   });
 
   test("desktop revealed file history keeps only safe metadata and refusal status", async () => {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import {
   PhoneLineControlBridge,
   PhoneLineControlError,
@@ -13,6 +14,8 @@ import {
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
 import { callState } from "@overseer/test-support";
+
+ownClock();
 
 const TIMESTAMP = "2026-12-18T10:00:00.000Z";
 const DEVICE_ID = "device-redmi-1";

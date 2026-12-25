@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { createBtwControlClient, type BtwControlTransport } from "./btw-client.ts";
+
+ownClock();
 
 function harness(options: { timeoutMs?: number } = {}) {
   const sent: unknown[] = [];

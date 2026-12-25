@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "../packages/test-support/src/clock.ts";
 import { crc32, inflateSync } from "node:zlib";
 import { FIREWORKS_BRAIN_MODEL } from "../packages/brain-operator/src/index.ts";
 import { fireworksServedModel } from "../packages/operator-contract/src/index.ts";
@@ -9,6 +10,8 @@ import {
   visionChallenge,
   visionTrial,
 } from "./trial-brain-vision.ts";
+
+ownClock();
 
 function decodePng(png: Buffer) {
   expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");

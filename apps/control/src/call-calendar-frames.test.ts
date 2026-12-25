@@ -1,11 +1,18 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { roundTrip } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import type { SharedCalendar } from "./call-calendar-inbox.ts";
 import { createControlService } from "./service.ts";
 
 const SESSION = "calendar-call";
 const closers: Array<() => Promise<void>> = [];
-afterAll(async () => {
-  for (const close of closers) await close();
+let timers: ReturnType<typeof stoppedClock>;
+beforeEach(() => {
+  timers = stoppedClock();
+});
+afterEach(async () => {
+  timers[Symbol.dispose]();
+  for (const close of closers.splice(0)) await close();
 });
 
 type Received = SharedCalendar & { epoch: number; at: number };
@@ -73,28 +80,29 @@ async function setup(options: { throws?: boolean } = {}) {
   }
   const titles = () =>
     received.map(({ snapshot }) => snapshot && snapshot.events.map((event) => event.title).join());
-  const until = async (count: number) => {
-    const deadline = Date.now() + 4_000;
-    while (received.length < count && Date.now() < deadline) await Bun.sleep(10);
+  /** What `phone` sent has been delivered, the last of it by the end of the pause between changes. */
+  const until = async (count: number, phone: { socket: WebSocket }) => {
+    await roundTrip(phone.socket);
+    if (received.length < count) await timers.pass(1_000);
     expect(received).toHaveLength(count);
   };
   return { connect, received, titles, until, errors, session };
 }
 
-test.concurrent("one connection delivers each change, an empty calendar and the end of sharing", async () => {
+test("one connection delivers each change, an empty calendar and the end of sharing", async () => {
   const { connect, received, titles, until } = await setup();
   const phone = await connect();
   expect(phone.callCalendar).toBe(1);
   phone.send(["Lunch"], { timeZone: "Europe/Madrid" });
-  await until(1);
+  await until(1, phone);
   phone.send(["Dinner"], { timeZone: "Not/AZone" });
-  await until(2);
+  await until(2, phone);
   phone.send([]);
-  await until(3);
+  await until(3, phone);
   phone.end();
-  await until(4);
+  await until(4, phone);
   phone.send(["Lunch"]);
-  await until(5);
+  await until(5, phone);
   expect(titles()).toEqual(["Lunch", "Dinner", "", null, "Lunch"]);
   expect(received.map(({ timeZone }) => timeZone)).toEqual([
     "Europe/Madrid",
@@ -105,70 +113,70 @@ test.concurrent("one connection delivers each change, an empty calendar and the 
   ]);
 });
 
-test.concurrent("a flood keeps the newest valid state and limits deliveries", async () => {
+test("a flood keeps the newest valid state and limits deliveries", async () => {
   const { connect, received, titles, until } = await setup();
   const phone = await connect();
   for (let i = 0; i < 300; i++) phone.send([`Lunch ${i}`]);
   phone.send(["Ignored"], { events: [{ title: "No dates" }] });
-  await until(2);
+  await until(2, phone);
   expect(titles()).toEqual(["Lunch 0", "Lunch 299"]);
   expect(received[1]!.at - received[0]!.at).toBeGreaterThan(900);
-  await Bun.sleep(1_100);
+  await timers.pass(1_100, phone.socket);
   expect(received).toHaveLength(2);
 });
 
-test.concurrent("the end of sharing drops a waiting change and is delivered at once", async () => {
+test("the end of sharing drops a waiting change and is delivered at once", async () => {
   const { connect, received, titles, until } = await setup();
   const phone = await connect();
   phone.send(["Lunch"]);
   phone.send(["Dinner"]);
   phone.end();
   phone.end();
-  await until(2);
+  await until(2, phone);
   expect(received[1]!.at - received[0]!.at).toBeLessThan(900);
-  await Bun.sleep(1_100);
+  await timers.pass(1_100, phone.socket);
   expect(titles()).toEqual(["Lunch", null]);
 });
 
-test.concurrent("a call that starts without sharing says so once", async () => {
+test("a call that starts without sharing says so once", async () => {
   const { connect, titles, until } = await setup();
   const phone = await connect();
   phone.end();
   phone.end();
-  await until(1);
+  await until(1, phone);
   expect(titles()).toEqual([null]);
 });
 
-test.concurrent("only the current epoch of the session is accepted", async () => {
+test("only the current epoch of the session is accepted", async () => {
   const { connect, received, titles, until } = await setup();
   const first = await connect();
   first.send(["Wrong epoch"], { connectionEpoch: first.epoch + 1 });
   first.send(["Wrong session"], { sessionId: "other" });
   first.send(["Lunch"]);
   first.send(["Waiting when the connection was replaced"]);
-  await until(1);
+  await until(1, first);
   const second = await connect("resume");
   first.send(["Stale connection"]);
   second.send(["Stale epoch"], { connectionEpoch: first.epoch });
   second.send(["Lunch"]);
-  await until(2);
-  await Bun.sleep(1_100);
+  await until(2, second);
+  await timers.pass(1_100, second.socket);
   expect(titles()).toEqual(["Lunch", "Lunch"]);
   expect(received.map(({ epoch }) => epoch)).toEqual([first.epoch, second.epoch]);
 });
 
-test.concurrent("a closed connection delivers nothing it was still holding", async () => {
+test("a closed connection delivers nothing it was still holding", async () => {
   const { connect, titles, until } = await setup();
   const phone = await connect();
   phone.send(["Lunch"]);
   phone.send(["Dinner"]);
-  await until(1);
+  await until(1, phone);
   phone.socket.close();
-  await Bun.sleep(1_100);
+  await timers.pass(1_100);
   expect(titles()).toEqual(["Lunch"]);
 });
 
-test.concurrent.each([
+test.each([
   ["a phone call", { phoneCall: true }],
   ["someone other than the owner", { tier: "external_phone" as const }],
 ])("a session that becomes %s stops accepting changes, including a waiting one", async (_, to) => {
@@ -176,17 +184,17 @@ test.concurrent.each([
   const phone = await connect();
   phone.send(["Lunch"]);
   phone.send(["Waiting"]);
-  await until(1);
+  await until(1, phone);
   Object.assign(session, to);
   phone.send(["Dinner"]);
   phone.end();
-  await Bun.sleep(1_100);
+  await timers.pass(1_100, phone.socket);
   expect(titles()).toEqual(["Lunch"]);
   const next = await connect("resume");
   expect(next.callCalendar).toBeUndefined();
 });
 
-test.concurrent.each([
+test.each([
   ["without a voice call", { voiceCallId: undefined }],
   ["without asking for the calendar", { callCalendar: undefined }],
 ])("a connection %s cannot share", async (_, bootstrap) => {
@@ -195,41 +203,41 @@ test.concurrent.each([
   expect(phone.callCalendar).toBeUndefined();
   phone.send(["Lunch"]);
   phone.end();
-  await Bun.sleep(100);
+  await timers.pass(100, phone.socket);
   expect(received).toHaveLength(0);
 });
 
-test.concurrent("a failed delivery is reported and later changes still arrive", async () => {
+test("a failed delivery is reported and later changes still arrive", async () => {
   const { connect, titles, until, errors } = await setup({ throws: true });
   const phone = await connect();
   phone.send(["Lunch"]);
   phone.send(["Dinner"]);
-  await until(2);
+  await until(2, phone);
   expect(titles()).toEqual(["Lunch", "Dinner"]);
   expect(errors).toHaveLength(2);
 });
 
-test.concurrent("hiding a calendar changes the scope, cancelling an event keeps it", async () => {
+test("hiding a calendar changes the scope, cancelling an event keeps it", async () => {
   const { connect, received, titles, until } = await setup();
   const both = "aaaaaaaaaaaaaaaa";
   const home = "bbbbbbbbbbbbbbbb";
   const phone = await connect();
   phone.send(["Lunch", "Review"], { scope: both });
-  await until(1);
+  await until(1, phone);
   phone.send(["Lunch"], { scope: both });
-  await until(2);
+  await until(2, phone);
   phone.send(["Lunch"], { scope: home });
-  await until(3);
+  await until(3, phone);
   phone.end();
-  await until(4);
+  await until(4, phone);
   const next = await connect("resume");
   next.send(["Lunch"], { scope: home });
-  await until(5);
+  await until(5, next);
   expect(titles()).toEqual(["Lunch,Review", "Lunch", "Lunch", null, "Lunch"]);
   expect(received.map(({ scope }) => scope)).toEqual([both, both, home, undefined, home]);
 });
 
-test.concurrent("a waiting change keeps its own scope and a bad scope rejects the frame", async () => {
+test("a waiting change keeps its own scope and a bad scope rejects the frame", async () => {
   const { connect, received, titles, until } = await setup();
   const phone = await connect();
   phone.send(["No scope"]);
@@ -237,7 +245,7 @@ test.concurrent("a waiting change keeps its own scope and a bad scope rejects th
     phone.send(["Dinner"], { scope: "ab12" });
     phone.send(["Rejected"], { scope });
   }
-  await until(2);
+  await until(2, phone);
   expect(titles()).toEqual(["No scope", "Dinner"]);
   expect(received.map(({ scope }) => scope)).toEqual([undefined, "ab12"]);
 });

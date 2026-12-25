@@ -5,6 +5,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { stoppedClock } from "@overseer/test-support/clock";
+import { until } from "@overseer/test-support";
 import { FIREWORKS_1017_MODEL, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 import { desktopFileTools } from "./desktop-files.ts";
@@ -56,7 +58,6 @@ import {
   reset,
   setSnapshotVoices,
   tandem,
-  until,
   useBrainDaemon,
 } from "./brain-driver-daemon.ts";
 
@@ -411,7 +412,7 @@ describe("brain driver", () => {
           owner: "desktop",
         }),
       );
-      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      await until(() => messages.some((m) => m.type === "session"));
       const { connectionEpoch } = messages.find((m) => m.type === "session")!;
       socket.send(
         JSON.stringify(task("voice-1", connectionEpoch, "c1", "call:list_watch_rules {}")),
@@ -1632,7 +1633,7 @@ describe("brain driver", () => {
           owner: "desktop",
         }),
       );
-      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      await until(() => messages.some((m) => m.type === "session"));
       const { connectionEpoch } = messages.find((m) => m.type === "session")!;
       socket.send(
         JSON.stringify(
@@ -1934,6 +1935,7 @@ describe("brain driver", () => {
   ] as const)(
     "Mac voice through GPT-Live, the owner socket and foreground Pi (%s)",
     async (scenario) => {
+      using timers = stoppedClock();
       const {
         directory,
         fixture: codex,
@@ -2256,7 +2258,8 @@ describe("brain driver", () => {
                     omitted: 0,
                   };
                 }
-                calls.push(name);
+                // Which call this is, however long it is held.
+                const call = calls.push(name);
                 if (name === "desktop_inspect_elements")
                   return {
                     kind: "elements",
@@ -2267,7 +2270,7 @@ describe("brain driver", () => {
                 if (
                   scenario === "revoke" ||
                   scenario.startsWith("stop") ||
-                  (isReplacement && calls.length === 1)
+                  (isReplacement && call === 1)
                 )
                   await release.promise;
                 if (scenario === "no-window")
@@ -2307,14 +2310,14 @@ describe("brain driver", () => {
                     id: "fixture-417",
                     png:
                       (isReplacement || scenario === "cycle" || scenario === "fresh-status") &&
-                      calls.length > 1
+                      call > 1
                         ? Buffer.from(encoded, "base64")
                         : png,
                     width: 1,
                     height: 1,
                     elements:
-                      scenario === "fresh-status" && calls.length !== 2
-                        ? [{ id: calls.length, role: "dialog" }]
+                      scenario === "fresh-status" && call !== 2
+                        ? [{ id: call, role: "dialog" }]
                         : [],
                     omitted: 0,
                     accessibility: "complete",
@@ -2351,7 +2354,7 @@ describe("brain driver", () => {
       try {
         if (scenario !== "read") {
           toggle(true);
-          await until(() => active);
+          await timers.until(() => active);
         }
         const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
           method: "POST",
@@ -2359,7 +2362,7 @@ describe("brain driver", () => {
           body: JSON.stringify({ ...identity, sdp: "v=0\r\n" }),
         });
         expect(offer.status).toBe(200);
-        await until(() => !!push);
+        await timers.until(() => !!push);
         expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
         if (capture) {
           push!({
@@ -2374,7 +2377,7 @@ describe("brain driver", () => {
             start_ms: 55,
             end_ms: 85,
           });
-          await until(() => ledger.hasEvent("voice:mac-live:user:10"));
+          await timers.until(() => ledger.hasEvent("voice:mac-live:user:10"));
           expect(bank.records).toHaveLength(0);
         }
         const question =
@@ -2391,7 +2394,7 @@ describe("brain driver", () => {
           type: "session.delegation.created",
           delegation: { id: "visual-1", type: "delegation", target: "client" },
         });
-        await until(() => calls.length > 0, 3500);
+        await timers.until(() => calls.length > 0);
         if (isReplacement) {
           const correction =
             scenario !== "independent"
@@ -2399,17 +2402,16 @@ describe("brain driver", () => {
               : "Create a diagram with an arrow in the drawing window.";
           if (delivered) {
             if (resumed) {
-              await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+              await timers.until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial));
               expect(sent.join("")).not.toContain("The move to Archive finished.");
               push!({ type: "session.resumed" });
             }
-            await until(
+            await timers.until(
               () => disposed && sent.some((e) => e.includes("The move to Archive finished.")),
-              3500,
             );
             gateway.desktopSpeechStarted(liveCall);
           } else if (heldFinal) {
-            await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+            await timers.until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial));
             expect(sent.join("")).not.toContain("The move to Archive finished.");
             if (pendingWarning) {
               expect(
@@ -2432,21 +2434,20 @@ describe("brain driver", () => {
             type: "session.delegation.created",
             delegation: { id: "visual-2", type: "delegation", target: "client" },
           });
-          await until(() => disposed, 2000);
+          await timers.until(() => disposed);
           release.resolve();
           if (pendingWarning) {
-            await until(
+            await timers.until(
               () =>
                 wire.length > 1 ||
                 sent.some((e) => e.includes("couldn't verify the earlier file change")),
-              5000,
             );
             expect(wire).toHaveLength(1);
             expect(fileScopes).toHaveLength(1);
             expect(sent.join("")).toContain("couldn't verify the earlier file change");
             expect(sent.join("")).not.toContain(file.source);
           } else {
-            await until(() => sent.some((e) => e.includes(answer)), 5000);
+            await timers.until(() => sent.some((e) => e.includes(answer)));
             expect(fileScopes).toHaveLength(2);
             expect(fileScopes[0]).toBeDefined();
             expect(fileScopes[0] === fileScopes[1]).toBe(!delivered && scenario !== "independent");
@@ -2488,7 +2489,7 @@ describe("brain driver", () => {
             }
           }
         } else if (scenario === "move-then-uncertain") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           const uncertain = "One input could not be confirmed.";
           const update = deliveries.mock.calls
             .map(([delivery]) => delivery)
@@ -2498,7 +2499,7 @@ describe("brain driver", () => {
           expect(speech).toContain("1 file move performed by this request");
           expect(speech).toContain("Other outcomes remain unconfirmed");
         } else if (scenario === "move-receipt") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           expect(calls).toEqual(["desktop_move_file"]);
           expect(deliveries.mock.calls[0]?.[0]).toMatchObject({
             partial: true,
@@ -2514,7 +2515,7 @@ describe("brain driver", () => {
           expect(report).toContain("1 file move performed by this request");
           expect(report!.indexOf("1 file move")).toBeLessThan(report!.indexOf(answer));
         } else if (scenario === "fresh-status") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           const progress = deliveries.mock.calls
             .map(([delivery]) => delivery)
             .filter((d) => d.partial);
@@ -2525,7 +2526,7 @@ describe("brain driver", () => {
           ]);
           expect(sent.filter((m) => m.includes("A dialog is open."))).toEqual([]);
         } else if (scenario === "cycle") {
-          await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
+          await timers.until(() => disposed && sent.some((e) => e.includes("I stopped repeating")));
           expect(wire).toHaveLength(5);
           expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
           expect(wire[2]).toContain("repetition");
@@ -2541,7 +2542,7 @@ describe("brain driver", () => {
             },
           });
         } else if (scenario === "blocked-drag") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           const progress = deliveries.mock.calls.map(([d]) => d).find((d) => d.silent && d.partial);
           const final = deliveries.mock.calls.map(([d]) => d).find((d) => !d.partial);
           const receipt = { scope: "partial", moves: 0, renames: 0, blockedInput: "drag" } as const;
@@ -2555,7 +2556,7 @@ describe("brain driver", () => {
             spoken!.indexOf("I couldn't see the editor."),
           );
         } else if (scenario === "no-window") {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
           expect(sent.join("")).not.toContain("Untrusted service detail");
           expect(sent.join("")).not.toContain(answer);
@@ -2566,7 +2567,7 @@ describe("brain driver", () => {
             payload: { message: "I couldn't find that window on your Mac." },
           });
         } else if (cannotConfirm) {
-          await until(() => disposed, 3500);
+          await timers.until(() => disposed);
           expect(wire.length).toBe(scenario === "unseen" || scenario === "refused" ? 3 : 2);
           if (scenario === "unseen") {
             expect(calls).toEqual(["desktop_observe"]);
@@ -2592,9 +2593,9 @@ describe("brain driver", () => {
             delegation: { id: "visual-2", type: "delegation", target: "client" },
           });
           const stopped = () => sent.filter((e) => e.includes("I stopped further Mac work."));
-          await until(() => disposed && stopped().length > 0, 3500);
+          await timers.until(() => disposed && stopped().length > 0);
           release.resolve();
-          await until(() => png.every((b) => b === 0));
+          await timers.until(() => png.every((b) => b === 0));
           expect(stopped()).toHaveLength(1);
           expect(stopped()[0]!.includes("before sending any input")).toBe(
             scenario === "stop-checks",
@@ -2606,23 +2607,25 @@ describe("brain driver", () => {
           expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "revoke") {
           toggle(false);
-          await until(() => !active && disposed);
+          await timers.until(() => !active && disposed);
           release.resolve();
-          await until(() => png.every((b) => b === 0));
+          await timers.until(() => png.every((b) => b === 0));
           expect(wire.length).toBe(1);
           expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "stop") {
           // A wordless speech edge holds briefly then resumes instead of hard-aborting the run.
           owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
           owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
-          await Bun.sleep(100);
+          await timers.pass(100);
           expect(disposed).toBe(false);
           release.resolve();
-          await until(() => sent.some((e) => e.includes(answer)));
+          // The hold ends.
+          await timers.pass(3_000);
+          await timers.until(() => sent.some((e) => e.includes(answer)));
           expect(disposed).toBe(true);
           expect(png.every((b) => b === 0)).toBe(true);
         } else {
-          await until(() => sent.some((e) => e.includes(answer)), 3000);
+          await timers.until(() => sent.some((e) => e.includes(answer)));
           expect(wire).toHaveLength(scenario === "read" ? 3 : 2);
           if (scenario === "read") {
             expect(wire[2]).toContain("private-page-label-425");
@@ -2686,7 +2689,7 @@ describe("brain driver", () => {
                         ],
         );
         if (capture) {
-          await until(() => bank.records.length >= 2, 3500);
+          await timers.until(() => bank.records.length >= 2);
           expect(bank.records.map((r) => r.text)).toEqual([
             "My favourite fruit is a peach.",
             "Synthetic private reply",
@@ -2717,12 +2720,12 @@ describe("brain driver", () => {
         ledger.close();
       }
     },
-    10_000,
   );
 
   test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset"] as const)(
     "ordinary Live capture through a loopback call and durable receipts (%s)",
     async (scenario) => {
+      using timers = stoppedClock();
       const sessionId = "synthetic-voice";
       const providerSessionId = "synthetic-provider";
       const scope = { sessionId, threadGeneration: 1 };
@@ -2826,7 +2829,7 @@ describe("brain driver", () => {
         await signal("POST");
         say("input", 100, "Synthetic question");
         say("output", 160, "Synthetic answer");
-        await until(() => classified === 1);
+        await timers.until(() => classified === 1);
         const turns = ledger
           .replay(sessionId, 0)
           .events.filter((e) => e.eventId.startsWith("voice:"));
@@ -2844,7 +2847,7 @@ describe("brain driver", () => {
           if (scenario === "named") {
             say("input", 200, "Inspect the fixture");
             say("output", 250, "Synthetic visual detail");
-            await until(() => inspected === 1);
+            await timers.until(() => inspected === 1);
             expect(
               ledger
                 .replay(sessionId, 0)
@@ -2855,13 +2858,13 @@ describe("brain driver", () => {
           fixture.answer(() => "Synthetic work result");
           say("input", 300, "Run the fixture");
           push({ type: "session.delegation.created", delegation: { id: "work" } });
-          await until(
+          await timers.until(
             () =>
               ledger.delegationForProviderCall(sessionId, providerSessionId, "work")
                 ?.callbackState === "sent",
           );
           say("output", 360, "Spoken work result");
-          await until(() => ledger.hasEvent("voice:synthetic-provider:assistant:360"));
+          await timers.until(() => ledger.hasEvent("voice:synthetic-provider:assistant:360"));
           expect(fixture.requests).toHaveLength(1);
           expect(fixture.requests[0]!.tools).not.toContain("memory_retain");
           gateway.addBackground({
@@ -2871,7 +2874,7 @@ describe("brain driver", () => {
           });
           say("input", 500, "More caller speech");
           say("output", 560, "Private answer");
-          await until(() => classified === 3 + inspected);
+          await timers.until(() => classified === 3 + inspected);
         } else if (scenario === "t3") bank.offline = true;
         else if (scenario === "owner") {
           const replacement = await connect(runtime.port!, sessionId);
@@ -2880,13 +2883,13 @@ describe("brain driver", () => {
         } else if (scenario === "disabled") receipts.disableCapture(receipts.captureDestination()!);
         else if (scenario === "reset") {
           owner.send(reset(sessionId, epoch, "reset", 1));
-          await until(() => ledger.operatorGeneration(sessionId)?.threadGeneration === 2);
+          await timers.until(() => ledger.operatorGeneration(sessionId)?.threadGeneration === 2);
         }
         await signal("DELETE");
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
         if (scenario === "brain" || scenario === "named") {
-          await until(() => receipts.find(liveId("user:500"))?.status === "completed");
+          await timers.until(() => receipts.find(liveId("user:500"))?.status === "completed");
           expect(texts()).toEqual([
             "Synthetic question",
             "Synthetic answer",
@@ -2920,7 +2923,7 @@ describe("brain driver", () => {
           .all();
       const stopAgain = startLedgerCapture(restarted, configure(restarted), error);
       try {
-        await until(() => completed().length >= 2);
+        await timers.until(() => completed().length >= 2);
         if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
         expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
         expect(bank.records[1]).toMatchObject({
@@ -2935,7 +2938,6 @@ describe("brain driver", () => {
         restarted.close();
       }
     },
-    10_000,
   );
 
   test.each(["owner", "external_phone", "cancel", "mid-run", "missed", "rest", "retry"] as const)(
@@ -3256,7 +3258,7 @@ describe("brain driver", () => {
           draftCards: 1,
         }),
       );
-      await until(() => messages.some((m) => m.type === "session"), 2_000);
+      await until(() => messages.some((m) => m.type === "session"));
       const { connectionEpoch: epoch } = messages.find((m) => m.type === "session")!;
       const nonce = () =>
         /untrusted_data_([0-9a-f]{32})/.exec(fixture.requests[0]!.instructions.join("\n"))?.[1];
@@ -3379,7 +3381,7 @@ describe("brain driver", () => {
       await runtime.close();
       ledger.close();
     }
-  }, 20_000);
+  });
 
   test("retiring a legacy generation preserves history and resumes on Brain exactly once", async () => {
     const { openLedger, start, fixture } = await daemonParts();
@@ -4363,7 +4365,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const { runtime } = await start(ledger);
     await started;
@@ -4372,7 +4374,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
 
     const recovered = openLedger("t3", crashed);
     const { runtime: next, t3 } = await start(recovered);
@@ -4401,7 +4403,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const { runtime } = await start(ledger);
     await started;
@@ -4409,7 +4411,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
     // The crash fell after the brain admitted the prompt and before the daemon recorded its
     // answer, so the claim is still dispatching.
     const image = new Ledger(crashed, SETTINGS);
@@ -4439,7 +4441,8 @@ describe("brain driver", () => {
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     // The first attempt ends without a reply, so the runtime sends it back once.
     ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
-    fixture.pace(200);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const first = fixture.nextRequest();
     const retried = fixture.nextRequest();
     const { runtime } = await start(ledger);
@@ -4449,7 +4452,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
     // The crash fell after the brain accepted the retry and before the daemon wrote the
     // progress event that records it: the image ends just before that event.
     const image = new Ledger(crashed, SETTINGS);
@@ -4480,7 +4483,8 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Two things"));
-    fixture.pace(200);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const first = fixture.nextRequest();
     const rest = fixture.nextRequest();
     const { runtime } = await start(ledger, new RecordingT3(), true, partial);
@@ -4490,7 +4494,7 @@ describe("brain driver", () => {
     ledger.database.exec(`VACUUM INTO '${crashed}'`);
     await runtime.close();
     ledger.close();
-    fixture.pace(0);
+    fixture.resume();
     // The crash fell after the brain accepted the request for the rest and before the daemon
     // wrote the progress event that records it.
     const image = new Ledger(crashed, SETTINGS);
@@ -4592,11 +4596,13 @@ describe("brain driver", () => {
       clearFollowupSend(id);
     };
     ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
-    fixture.pace(120);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const { runtime } = await start(ledger);
     await snapshot.promise;
     await runtime.close();
     ledger.close();
+    fixture.resume();
 
     const recovered = openLedger("brain", crashed);
     expect(recovered.followupSends("c1")).toEqual(["c1:retry"]);
@@ -4650,7 +4656,8 @@ describe("brain driver", () => {
     // The earlier task is cancelled while its retry runs, so the brain holds a receipt for
     // "c1:retry".
     ledger.commitCommand(task("voice-1", epoch, "c1", "(no reply)"));
-    fixture.pace(300);
+    // The first answer ends, and the one after it is still coming.
+    fixture.pause({ after: 1 });
     const retried = Promise.withResolvers<void>();
     const clearFollowupSend = ledger.clearFollowupSend.bind(ledger);
     ledger.clearFollowupSend = (id) => {
@@ -4779,7 +4786,7 @@ describe("brain driver", () => {
     const ledger = openLedger("brain");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop", SETTINGS);
     ledger.commitCommand(task("voice-1", epoch, "c1", "Half way"));
-    fixture.pace(200);
+    fixture.pause();
     const started = fixture.nextRequest();
     const { runtime } = await start(ledger);
     await started;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fastestOf } from "./fastest-of.ts";
+import { growth } from "@overseer/test-support";
 import {
   DEFAULT_FORBIDDEN_MARKDOWN_SECTIONS,
   REDACTED_PLACEHOLDER,
@@ -359,6 +359,8 @@ test("supports extraSecrets, extraScrubber and recursive value scrubbing", () =>
   expect(scrubPersonalDataValue(undefined)).toBeUndefined();
 });
 
+const longHeading = (spaces: number) => `## x${" ".repeat(spaces)}!\n## Banking\nsecret`;
+
 test("hardens section stripping against BOM, unclosed/inline fences, fake closers, tabs, Setext and Obsidian heading decorations", async () => {
   // 1. UTF-8 BOM + Setext heading
   expect(
@@ -422,10 +424,10 @@ test("hardens section stripping against BOM, unclosed/inline fences, fake closer
   expect(decStripped).toContain("Calle Mayor 10");
 
   // 5. Linear performance (no cubic ReDoS on long headings with trailing spaces)
-  const longHeading = `## x${" ".repeat(3000)}!\n## Banking\nsecret`;
-  const strip = () => stripForbiddenMarkdownSections(longHeading);
-  expect(await fastestOf(strip)).toBeLessThan(100);
-  expect(strip().text).not.toContain("secret");
+  expect(stripForbiddenMarkdownSections(longHeading(3000)).text).not.toContain("secret");
+  expect(
+    await growth((spaces) => stripForbiddenMarkdownSections(longHeading(spaces)), 3000),
+  ).toBeLessThan(8);
 });
 
 test("catches 1-char trailing IBAN groups, lowercase IBANs, Markdown/table/JSON secrets, sensitive object keys, OTP/2FA, slash NSS and dotted DNI without corrupting benign prose", () => {
@@ -522,18 +524,18 @@ test("blocks Setext breakout inside forbidden sections, colon-inside-bold secret
     nextPageToken: "page-2",
   });
 
-  // 64KB adversarial inputs must complete in linear time (<200ms total across all bombs)
-  const fastest = await fastestOf(() => {
-    stripForbiddenMarkdownSections(`## ${"[".repeat(64_000)}`);
-    stripForbiddenMarkdownSections(`## ${"[[".repeat(32_000)}`);
-    stripForbiddenMarkdownSections(`## x${" ".repeat(64_000)}!`);
-    stripForbiddenMarkdownSections(`## ${":".repeat(64_000)}!`);
-    stripForbiddenMarkdownSections(`## ${"<".repeat(64_000)}`);
-    stripForbiddenMarkdownSections("```a\n".repeat(12_800));
-    scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(1_250));
-    scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(1_390));
-  });
-  expect(fastest).toBeLessThan(250);
+  // 64KB adversarial inputs must complete in linear time
+  const bombs: Array<(size: number) => unknown> = [
+    (size) => stripForbiddenMarkdownSections(`## ${"[".repeat(size)}`),
+    (size) => stripForbiddenMarkdownSections(`## ${"[[".repeat(size / 2)}`),
+    (size) => stripForbiddenMarkdownSections(`## x${" ".repeat(size)}!`),
+    (size) => stripForbiddenMarkdownSections(`## ${":".repeat(size)}!`),
+    (size) => stripForbiddenMarkdownSections(`## ${"<".repeat(size)}`),
+    (size) => stripForbiddenMarkdownSections("```a\n".repeat(size / 5)),
+    (size) => scrubPersonalData(`IBAN AA00${"a".repeat(41)} `.repeat(size / 51)),
+    (size) => scrubPersonalData(`AA00${"a".repeat(41)} `.repeat(size / 46)),
+  ];
+  for (const bomb of bombs) expect(await growth(bomb, 16_000)).toBeLessThan(8);
 });
 
 test("records canonical section names only, redacts NBSP/Unicode-space IBANs and cards, and safely defines __proto__ without prototype mutation", () => {

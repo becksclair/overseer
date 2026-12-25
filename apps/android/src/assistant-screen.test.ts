@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { ownClock } from "@overseer/test-support/clock";
 import { AssistantScreenShare, type ScreenCall, type ScreenControl } from "./assistant-screen.ts";
+
+ownClock();
 
 const call = { sessionId: "session", connectionEpoch: 3, voiceCallId: "voice" };
 const ready = (id: string) => ({
