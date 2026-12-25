@@ -9647,7 +9647,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const abort = new AbortController();
     lane.abort = abort;
     const timer = setTimeout(
-      () => abort.abort(),
+      () => abort.abort(new DOMException("The preparation ran out of time.", "TimeoutError")),
       options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS,
     );
     timer.unref?.();

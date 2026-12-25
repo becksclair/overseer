@@ -1240,8 +1240,12 @@ describe("ConnectorEventDispatcher", () => {
           data: { chat_id: "bob@s", chat_kind: "direct", kinds: ["missed_call"] },
         },
       });
+      const listed = spyOn(fixture.pool, "listTools");
       await onOwnClock(() => dispatcherTimeout.dispatchReceipt(timeoutReceipt, timeoutSub));
 
+      // The plugin's connection has to see that this was a deadline.
+      expect(listed.mock.lastCall?.[1]?.signal?.reason).toMatchObject({ name: "TimeoutError" });
+      listed.mockRestore();
       expect(timeoutErrors).toHaveLength(1);
       expect(hangingBrain.aborted).toEqual(hangingBrain.created);
       expect(hangingBrain.discarded).toEqual(hangingBrain.created);
