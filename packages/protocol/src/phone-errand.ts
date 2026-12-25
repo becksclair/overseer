@@ -187,6 +187,8 @@ export const phoneErrandMandateSchema = z.strictObject({
     )
     .optional(),
   partySize: z.number().int().positive().safe().optional(),
+  /** Codes to spell out, as they stand in the goal or the details. */
+  codes: z.array(boundedSafeString(100)).max(100).optional(),
   officialBusiness: z.boolean().optional(),
   preferenceScope: z
     .enum([

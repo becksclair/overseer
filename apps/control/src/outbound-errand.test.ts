@@ -18,6 +18,7 @@ import {
   type PhoneLineCallStateEvent,
   type PhoneLineControlSnapshot,
   type TrustTier,
+  phoneErrandMandateSchema,
 } from "@overseer/protocol";
 import type {
   OperatorAvailability,
@@ -5538,5 +5539,71 @@ test.each([false, true])(
     });
     expect(result?.outcome.classification).toBe("confirmed");
     expect(current().items[0]?.status).toBe(edit ? "pending" : "done");
+  },
+);
+
+test("spells out the codes the owner's side marked", async () => {
+  const orchestrator = createOrchestrator({
+    getPhoneLineSettings: () => makeSettings(),
+    phoneLineControl: new FakePhoneLineControl(),
+  });
+  const dialed = await orchestrator.executeOutboundErrand("origin", {
+    goal: "Ask whether the flight with booking HBNVDT is on time",
+    mandate: { action: "status", codes: ["HBNVDT", "CEMENT"] },
+    contextNotes: "The return is CEMENT. ACME paid for both.",
+    venueName: "Meridian Air",
+    phoneNumber: KEBAB_NUMBER,
+    targetLanguage: "en",
+  });
+  if (dialed.status !== "dialing") throw Error(dialed.status);
+  const { renderedPrompt, goal, mandate } = dialed.brief;
+  expect(renderedPrompt).toContain("HBNVDT (say it as: H, B for Bravo, N for November,");
+  expect(renderedPrompt).toContain("CEMENT (say it as: C for Charlie,");
+  expect(renderedPrompt).toContain("ACME paid for both.");
+  expect(goal).toEndWith("booking HBNVDT is on time");
+  expect(phoneErrandMandateSchema.parse(mandate).codes).toEqual(["HBNVDT", "CEMENT"]);
+});
+
+test("keeps no secret that was marked as a code", async () => {
+  const { brief } = await executeDialing(
+    createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+    }),
+    "origin",
+    {
+      goal: "Check booking HBNVDT, card 4111111111111111",
+      mandate: { action: "status", codes: ["HBNVDT", "4111111111111111"] },
+      venueName: "Meridian Air",
+      phoneNumber: KEBAB_NUMBER,
+      targetLanguage: "en",
+    },
+  );
+  expect(brief.mandate?.codes).toEqual(["HBNVDT"]);
+  expect(JSON.stringify(brief)).not.toContain("4111111111111111");
+});
+
+test.each(["en", "es-ES"] as const)(
+  "the words for codes push nothing out of a long %s brief",
+  async (targetLanguage) => {
+    const codes = ["HBNVDT", "MZPFCE", "SGTBWN", "BDFMNP", "TVDCEG", "PZBNSM"];
+    const { brief } = await executeDialing(
+      createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+      }),
+      "origin",
+      {
+        goal: `Move the bookings ${codes.join(", ")}`,
+        mandate: { action: "transaction", codes },
+        contextNotes: `${codes.join(", ")}. ${"They travel together. ".repeat(38)}`,
+        preferredTime: "after 18:00, never before",
+        venueName: "Meridian Air",
+        phoneNumber: KEBAB_NUMBER,
+        targetLanguage,
+      },
+    );
+    expect(brief.renderedPrompt).toContain("after 18:00, never before");
+    expect(brief.renderedPrompt.length).toBeGreaterThan(3_600);
   },
 );

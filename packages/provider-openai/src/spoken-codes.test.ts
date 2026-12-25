@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { withSpokenCodes } from "./spoken-codes.ts";
+import { withMarkedCodes, withSpokenCodes } from "./spoken-codes.ts";
 
 test("puts the exact words beside each code, with every repeated digit", () => {
   expect(withSpokenCodes("Referencia 00745218, original.", "es-ES")).toBe(
@@ -69,4 +69,46 @@ test("reads a long unbroken string quickly", () => {
   const started = performance.now();
   expect(withSpokenCodes(text)).toBe(text);
   expect(performance.now() - started).toBeLessThan(500);
+});
+
+test("spells a code of letters only where it is marked as one", () => {
+  const brief = "Rebecca's bookings: HBNVDT and CEMENT. ACME sent the cement for MARTA.";
+  expect(withSpokenCodes(brief)).toBe(brief);
+  expect(withMarkedCodes(brief, ["HBNVDT", "CEMENT"])).toBe(
+    "Rebecca's bookings: HBNVDT (say it as: H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango) and CEMENT (say it as: C for Charlie, E for Echo, M for Mike, E for Echo, N for November, T for Tango). ACME sent the cement for MARTA.",
+  );
+  expect(withMarkedCodes("Localizador X7KPTM.", ["X7KPTM"], "es-ES")).toBe(
+    "Localizador X7KPTM (se dice así: equis siete, ka, pe de París, te de Toledo, eme de Madrid).",
+  );
+});
+
+const spelt = (code: string, codes = [code]) =>
+  withMarkedCodes(`Give them ${code}.`, codes).slice("Give them ".length, -1);
+
+test("spells a marked code however it is written", () => {
+  expect(spelt("hbn vdt")).toBe(
+    "hbn vdt (say it as: H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango)",
+  );
+  expect(spelt("#AB/1234")).toBe(
+    "#AB/1234 (say it as: A, B for Bravo, slash, one two, three four)",
+  );
+  expect(spelt("HB/VD", ["HB", "VD"])).toBe(
+    "HB (say it as: H, B for Bravo)/VD (say it as: V for Victor, D for Delta)",
+  );
+  expect(spelt("Iberia/HBK", ["HBK"])).toBe("Iberia/HBK (say it as: H, B for Bravo, K)");
+  expect(spelt("ES0021000000000001AA0F")).toContain("(say it as: E for Echo, S for Sierra,");
+  expect(spelt("RES-408")).toBe(withSpokenCodes("RES-408"));
+  expect(spelt("+44 20 7946 0001")).toContain("(say it as: plus four four,");
+  for (const code of ["123456 HBN", "0075 1234", "AB1234 567890"])
+    expect(withSpokenCodes(spelt(code))).toBe(spelt(code));
+  for (const code of ["PEÑA", "(+*", "AB_12", "AB.123", "A+", "https://example.com/HBK"])
+    expect(spelt(code, [code, "HBK"])).toBe(code);
+  for (const other of ["HBKS", "HBK@example.com", "HBK-123456", "€4567.50"])
+    expect(spelt(other, ["HBK", "4567"])).toBe(other);
+});
+
+test("puts the words beside a code once", () => {
+  const marked = withMarkedCodes("Order 5WB2203K7, booking B4DV2N.", ["5WB2203K7", "B4DV2N"]);
+  expect(marked.match(/say it as/g)).toHaveLength(2);
+  expect(withSpokenCodes(marked)).toBe(marked);
 });

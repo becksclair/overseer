@@ -24,6 +24,7 @@ const SPOKEN: Record<
       "9": "nine",
       "-": "dash",
       "+": "plus",
+      "/": "slash",
     },
   },
   // A label that is itself a number, such as "uno a uno", gets read out as part of the code.
@@ -43,6 +44,7 @@ const SPOKEN: Record<
       "9": "nueve",
       "-": "guion",
       "+": "más",
+      "/": "barra",
       // Left as letters, "RES" is said as a word and heard as "tres".
       ...Object.fromEntries(
         "A a,B be,C ce,D de,E e,F efe,G ge,H hache,I i,J jota,K ka,L ele,M eme,N ene,O o,P pe,Q cu,R erre,S ese,T te,U u,V uve,W uve doble,X equis,Y i griega,Z zeta"
@@ -76,12 +78,15 @@ const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
 
 /** Web and email addresses, and paths. Codes inside them are not read out on their own. */
 const ADDRESS = String.raw`(?<!\S)\S*(?:://|@|/)\S*`;
-/** A phone number, or a run of capitals, digits and hyphens. Not an amount, or part of a longer word. */
-const CODE = String.raw`(?<![\p{L}\p{N}_.,+-]|[€$£] ?)(?:\+?\d{2,4}(?: \d{2,4}){2,4}|\+\d{1,3} ?\d{6,12}|[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![\p{L}\p{N}_%€$£]|[.,:-]\d| ?(?:€|%|EUR\b|euros?\b))`;
+/** Not an amount, or part of a longer word or code. */
+const STARTS = String.raw`(?<![\p{L}\p{N}_.,+-]|[€$£] ?)`;
+const ENDS = String.raw`(?![\p{L}\p{N}_%€$£]|[.,:]\d|-[\p{L}\d]| ?(?:€|%|EUR\b|euros?\b))`;
+/** A phone number, or a run of capitals, digits and hyphens. */
+const CODE = String.raw`${STARTS}(?:\+?\d{2,4}(?: \d{2,4}){2,4}|\+\d{1,3} ?\d{6,12}|[A-Z0-9]+(?:-[A-Z0-9]+)*)${ENDS}`;
 const TOKENS = new RegExp(`${ADDRESS}|(${CODE})`, "gu");
 const DATE = /^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{2,4})$/u;
 const MAX_CODE_CHARS = 20;
-const PARTS = /-?\d?[A-Z]+(?:\d(?!\d))?|[-+]?\d+/gu;
+const PARTS = /-?\d?[A-Z]+(?:\d(?!\d))?|[-+]?\d+|\//gu;
 /** Four or more of the same digit, or the digits before them. */
 const RUNS = /(\d)\1{3,}|(?:(\d)(?!\2{3}))+/gu;
 /** A digit with its repeats, in twos and threes. */
@@ -157,10 +162,52 @@ function aloud(group: string, locale: VoiceLocale): string {
 /** `text` with the exact words for each code beside it. Prices, sizes, dates and links are left alone. */
 export function withSpokenCodes(text: string, language?: VoiceLocale): string {
   const locale = resolveVoiceLocale(language);
+  return text.replaceAll(TOKENS, (match, code: string | undefined, at: number) =>
+    code && isCode(code) ? withWords(text, at, code, code, locale) : match,
+  );
+}
+
+/**
+ * The same for `codes` only, however they are written. A booking reference can be nothing but
+ * letters, or read like a word, so whoever wrote the text has to say which ones are codes.
+ */
+export function withMarkedCodes(
+  text: string,
+  codes: readonly string[],
+  language?: VoiceLocale,
+): string {
+  // A sign without a name would be left out, and the words would then be another code.
+  const signs = new Map(
+    codes.flatMap((code): [string, string][] => {
+      const plain = /^#?(\+?[A-Z0-9]+(?:[ /-][A-Z0-9]+)*)$/u.exec(code.toUpperCase())?.[1];
+      return plain ? [[code, plain.replaceAll("/", " / ")]] : [];
+    }),
+  );
+  if (!signs.size) return text;
+  const locale = resolveVoiceLocale(language);
+  // The longest first, so that a code inside another one does not cut it in two.
+  const written = [...signs.keys()]
+    .toSorted((a, b) => b.length - a.length)
+    .map((code) => code.replace("+", String.raw`\+`))
+    .join("|");
+  const marked = new RegExp(String.raw`(?<!\S)\S*(?:://|@)\S*|${STARTS}(${written})${ENDS}`, "gu");
+  return text.replaceAll(marked, (match, code: string | undefined, at: number) =>
+    code ? withWords(text, at, code, signs.get(code)!, locale) : match,
+  );
+}
+
+/** `code`, found in `text` at `at`, and how to say its `signs`, unless that already follows it. */
+function withWords(
+  text: string,
+  at: number,
+  code: string,
+  signs: string,
+  locale: VoiceLocale,
+): string {
   const { label } = SPOKEN[locale];
-  return text.replaceAll(TOKENS, (match, code: string | undefined) => {
-    if (!code || !isCode(code)) return match;
-    const said = groups(code).map((group) => aloud(group, locale));
-    return `${code} (${label}: ${said.join(", ")})`;
-  });
+  // A marked code can go on after a space, with its words at the end.
+  const [rest] = /^(?: [A-Z0-9-]+)*/u.exec(text.slice(at + code.length))!;
+  if (text.startsWith(` (${label}: `, at + code.length + rest.length)) return code;
+  const said = groups(signs).map((group) => aloud(group, locale));
+  return `${code} (${label}: ${said.join(", ")})`;
 }

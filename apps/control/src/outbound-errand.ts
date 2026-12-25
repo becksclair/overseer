@@ -8,6 +8,7 @@ import {
 import type { BusinessCallChoice } from "./worker-profiles.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { DEFAULT_PUBLIC_SURNAMES } from "@overseer/personas";
+import { withMarkedCodes } from "@overseer/provider-openai";
 import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/operator-contract";
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
@@ -1212,7 +1213,13 @@ function renderOutboundBriefPrompt(
     MAX_BRIEF_RENDER_CHARS - headerText.length - footerText.length - 2,
   );
   const boundedResearchBody = truncateChars(researchLines.join("\n"), researchBodyBudget);
-  return `${headerText}\n${boundedResearchBody}\n${footerText}`;
+  // After the cut, so that the words for a code never cost the brief a fact.
+  const spelledBody = withMarkedCodes(
+    boundedResearchBody,
+    brief.mandate?.codes ?? [],
+    brief.targetLanguage,
+  );
+  return `${headerText}\n${spelledBody}\n${footerText}`;
 }
 
 function buildFallbackConstraints(
@@ -4213,10 +4220,15 @@ export class OutboundErrandOrchestrator {
       ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
       : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME;
 
+    // The mandate is saved. A secret marked as a code must not come back through it.
+    const kept = `${scrubbedGoal} ${orderOrDetails}`;
+    const codes = rawInput.mandate?.codes?.filter((code) => kept.includes(code));
+    const mandate = rawInput.mandate && { ...rawInput.mandate, ...(codes && { codes }) };
+
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
       errandId,
       originatingGeneration,
-      mandate: rawInput.mandate,
+      mandate,
       planDigest: scope.digest,
       ...(options?.rehearsal && { rehearsal: true }),
       goal: sanitizeClientNameForExternalParty(scrubbedGoal, officialBusiness),
@@ -4239,7 +4251,7 @@ export class OutboundErrandOrchestrator {
         ? []
         : buildFallbackConstraints(target.targetLanguage, officialBusiness, {
             goal: scrubbedGoal,
-            mandate: rawInput.mandate,
+            mandate,
             policy: rawInput.policy,
           }),
       sourcesConsulted,
@@ -6097,7 +6109,7 @@ export class OutboundErrandOrchestrator {
         {
           name: placeOutboundPhoneErrandToolName,
           description:
-            "Interpret the owner’s actual instruction, limits, corrections and decisions. Set mandate.action to information for enquiries, status for checking an existing matter, transaction only for an authorized action. A spending cap never grants permission. Include the requested structured facts when applicable, partySize only for an actual group, preferenceScope for the applicable private preference category, useUsual for an explicitly requested usual, searchReceipts for relevant receipts, officialBusiness for formal identity. Link an open shared objective by planItemId and prerequisite item IDs in dependsOn. Use each call as evidence. Reassess the shared objective, alternatives and dependencies after every update before completing it or taking a dependent action. Keep unrelated plan content private. " +
+            "Interpret the owner’s actual instruction, limits, corrections and decisions. Set mandate.action to information for enquiries, status for checking an existing matter, transaction only for an authorized action. A spending cap never grants permission. Include the requested structured facts when applicable, partySize only for an actual group, codes for every booking reference, order number or other code the caller may have to give, exactly as you write it in goal or contextNotes, so that it gets spelled out, preferenceScope for the applicable private preference category, useUsual for an explicitly requested usual, searchReceipts for relevant receipts, officialBusiness for formal identity. Link an open shared objective by planItemId and prerequisite item IDs in dependsOn. Use each call as evidence. Reassess the shared objective, alternatives and dependencies after every update before completing it or taking a dependent action. Keep unrelated plan content private. " +
             "If this belongs to a shared plan, use the relevant open objective. Give goal as the desired outcome and limits in your own words, including what the owner authorizes. Leave wording and tactics to the caller. Use policy for concrete constraints. " +
             "Autonomously research and place an outbound phone errand on Bex's behalf (restaurants, " +
             "bookings, shops, appointments). Works from either English Kate or Spanish Marta and " +
