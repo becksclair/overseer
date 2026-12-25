@@ -813,6 +813,34 @@ test("a call that replaces the media of another does not get what that one saw",
   expect(JSON.stringify(realtime.created.at(-1)!.contextSnapshot)).not.toContain("marzipan");
 });
 
+test("a task asked for as a call ends reads that call, also when the next one is up", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  realtime.providerSessionId = "rtc_next";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await runtime.recordVoiceTurn({
+    ...call,
+    providerSessionId: "rtc_next",
+    role: "assistant",
+    text: "A pistachio airship.",
+    startMs: 3_300,
+    sources: "kept-out",
+  });
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    afterHangUp: true,
+    providerCallId: "end-call",
+    name: "delegate_to_operator",
+    instruction: "Log the last result.",
+  });
+  await until(() => operator.actions.length > 0);
+  const tail = JSON.stringify(
+    operator.actions[0]!.kind === "prompt" && operator.actions[0]!.transcriptTail?.items,
+  );
+  expect(tail).toContain("marzipan");
+  expect(tail).not.toContain("pistachio");
+});
+
 test("a verdict that comes while a call is prepared changes its words and their labels alike", async () => {
   const connectionEpoch = await connect("voice-1");
   append(ledger, "voice-1", {

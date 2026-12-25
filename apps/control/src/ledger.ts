@@ -4556,6 +4556,7 @@ export class Ledger {
           ? this.buildTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
+              this.askingCallId(command.sessionId, finalDelegation),
             )
           : undefined);
 
@@ -7641,9 +7642,24 @@ export class Ledger {
   /** The call that is up in a session, if any. The runtime says which. */
   liveCallId: (sessionId: string) => string | undefined = () => undefined;
 
+  /**
+   * The call that a spoken request was made on. A request can be finished after the hang-up, when no
+   * call is up or already the next one, so its own connection comes first.
+   */
+  private askingCallId(
+    sessionId: string,
+    delegation?: Pick<DelegationInput, "providerSessionId">,
+  ): string | undefined {
+    if (!delegation) return this.liveCallId(sessionId);
+    const { providerSessionId } = delegation;
+    return this.usage.logicalCallForLeg(sessionId, providerSessionId) ?? providerSessionId;
+  }
+
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
+    /** The call that asks, which keeps what it said itself. */
+    callId?: string,
   ): TaskSteerTranscriptTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7691,7 +7707,6 @@ export class Ledger {
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
 
-    const callId = this.liveCallId(sessionId);
     const hidden = new Set(
       candidates.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
