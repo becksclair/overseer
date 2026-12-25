@@ -4750,8 +4750,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
-      accepted() {
-        cards?.accepted();
+      /** `by` is the command of the prompt that carried it. */
+      accepted(by: string) {
+        cards?.accepted(by);
         results?.accepted();
       },
     };
@@ -5099,7 +5100,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
                 }),
               });
-              if (result.kind === "accepted") news?.accepted();
+              if (result.kind === "accepted") news?.accepted(cued.commandId);
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
@@ -5553,7 +5554,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
-          news?.accepted();
+          news?.accepted(action.commandId);
           (task.acceptedFollowups ??= []).push(action.commandId);
           if (voiceSteerTools) task.foregroundToolsClosed = false;
         }

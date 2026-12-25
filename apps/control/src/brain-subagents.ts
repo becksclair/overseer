@@ -720,9 +720,15 @@ export class BrainSubagentCoordinator {
 
   /**
    * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
-   * reply never reaches her thread: an Analysis replay asked, or the call was aborted.
+   * reply never reaches her thread: an Analysis replay asked, or the call was aborted. `callId` is
+   * the tool call that returns it.
    */
-  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext, unheard = false) {
+  #summary(
+    record: BrainSubagentRecord,
+    sessionContext: SessionChannelContext,
+    callId: string,
+    unheard = false,
+  ) {
     const withheld = this.#withheld(record, sessionContext);
     if (withheld) {
       const { agentId, taskName, status } = record;
@@ -734,7 +740,7 @@ export class BrainSubagentCoordinator {
     const news = unheard
       ? undefined
       : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
-    news?.accepted();
+    news?.accepted(callId);
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
@@ -1276,7 +1282,12 @@ export class BrainSubagentCoordinator {
             sourceLabels: this.#labels(records),
             data: {
               agents: records.map((record) =>
-                this.#summary(record, sessionContext, ephemeralReplay || call.signal?.aborted),
+                this.#summary(
+                  record,
+                  sessionContext,
+                  call.toolCallId,
+                  ephemeralReplay || call.signal?.aborted,
+                ),
               ),
             },
           };
@@ -1364,6 +1375,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
+            call.toolCallId,
             params.authorizePluginCall,
             call.signal,
             sessionContext,
@@ -1388,6 +1400,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
+            call.toolCallId,
             params.authorizePluginCall,
             call.signal,
             sessionContext,
@@ -1403,6 +1416,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
+            call.toolCallId,
             call.signal,
             sessionContext,
             call.ownerAdded,
@@ -1428,6 +1442,7 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof spawnAgentArgsSchema>,
+    callId: string,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
@@ -1689,7 +1704,10 @@ export class BrainSubagentCoordinator {
           kind: "untrusted" as const,
           source: "portable-mcp",
           sourceLabels: this.#labels([record]),
-          data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
+          data: {
+            ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+            ...madeCopies,
+          },
         };
       }
 
@@ -1702,7 +1720,10 @@ export class BrainSubagentCoordinator {
         kind: "untrusted" as const,
         source: "portable-mcp",
         sourceLabels: this.#labels([record]),
-        data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
+        data: {
+          ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+          ...madeCopies,
+        },
       };
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);
@@ -1734,6 +1755,7 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof sendInputArgsSchema>,
+    callId: string,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
@@ -1859,7 +1881,7 @@ export class BrainSubagentCoordinator {
         kind: "untrusted" as const,
         source: "portable-mcp",
         sourceLabels: this.#labels([record]),
-        data: this.#summary(record, sessionContext, parentSignal?.aborted),
+        data: this.#summary(record, sessionContext, callId, parentSignal?.aborted),
       };
     }
 
@@ -1872,7 +1894,7 @@ export class BrainSubagentCoordinator {
       kind: "untrusted" as const,
       source: "portable-mcp",
       sourceLabels: this.#labels([record]),
-      data: this.#summary(record, sessionContext, parentSignal?.aborted),
+      data: this.#summary(record, sessionContext, callId, parentSignal?.aborted),
     };
   }
 
@@ -2093,6 +2115,7 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof waitAgentArgsSchema>,
+    callId: string,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     ownerAdded?: () => boolean,
@@ -2156,7 +2179,7 @@ export class BrainSubagentCoordinator {
       sourceLabels: this.#labels(records),
       data: {
         agents: records.map((record) =>
-          this.#summary(record, sessionContext, parentSignal?.aborted),
+          this.#summary(record, sessionContext, callId, parentSignal?.aborted),
         ),
       },
     };
