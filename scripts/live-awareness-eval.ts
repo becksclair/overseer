@@ -344,7 +344,7 @@ async function assessJobs(
     const apiKey = projectOpenAiKey();
     if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read the call");
     const requests = [...record.tasks!, ...record.additions!]
-      .sort((a, b) => a.at - b.at)
+      .toSorted((a, b) => a.at - b.at)
       .map(({ instruction }) => instruction);
     claims = await readClaims(apiKey, jobs, spoken, chat, requests, spent);
     await writeFile(saved, JSON.stringify(claims, null, 2) + "\n");

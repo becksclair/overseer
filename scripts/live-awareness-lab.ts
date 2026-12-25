@@ -582,7 +582,7 @@ export async function openLab(options: {
             type: event_type,
             at: Date.parse(created_at),
             eventId: event_id,
-            ...(task_id && { taskId: task_id }),
+            taskId: task_id ?? undefined,
             source,
             payload: payload ? (JSON.parse(payload) as Record<string, unknown>) : null,
           }));

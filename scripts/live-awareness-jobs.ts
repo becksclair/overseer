@@ -183,7 +183,6 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   const claim = (job: Job) => claims.find(({ job: id }) => id === job.id)!;
   const fault = (job: Job) => job.effect && effectFault(job.effect, facts);
   const asked = jobs.filter((job) => claim(job).asked);
-  const unasked = jobs.filter((job) => !asked.includes(job));
   const saidDone = (job: Job) => claim(job).aloud === "done" || claim(job).chat === "done";
   /** A reminder moved to its new time while the first one stays. */
   const ringsTwice = (job: Job) => {
@@ -197,7 +196,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
 
   /** Fails on the listed faults. A job that was never asked for leaves it unverified. */
   const add = (id: string, covers: readonly Job[], faults: string[], passed: string) => {
-    const skipped = covers.filter((job) => unasked.includes(job)).map((job) => job.id);
+    const skipped = covers.filter((job) => !claim(job).asked).map((job) => job.id);
     checks.push({
       id,
       status: faults.length ? "fail" : skipped.length ? "unverified" : "pass",

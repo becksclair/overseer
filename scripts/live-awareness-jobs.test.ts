@@ -266,8 +266,8 @@ test("the chat keeps a finished job's reply outside the card and spoken turns in
 });
 
 test("a reading that leaves a job out is refused", async () => {
-  const ask = async () => JSON.stringify({ jobs: [claim("write", "done")] });
-  await expect(readClaims("key", jobs.slice(0, 2), [], [], [], { usd: 0 }, ask)).rejects.toThrow(
-    "moved",
-  );
+  const answer = JSON.stringify({ jobs: [claim("write", "done")] });
+  await expect(
+    readClaims("key", jobs.slice(0, 2), [], [], [], { usd: 0 }, async () => answer),
+  ).rejects.toThrow("moved");
 });
