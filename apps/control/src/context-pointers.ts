@@ -556,7 +556,8 @@ function extractPointerIdMentions(texts: readonly string[]): string[] {
   return out;
 }
 
-function extractFtsTerms(
+/** The words a search looks for. An indexed word matches if it begins with one of them. */
+export function extractFtsTerms(
   text: string,
   options: { keepStopWordsIfEmpty?: boolean; maxTerms?: number } = {},
 ): string[] {

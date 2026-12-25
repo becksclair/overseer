@@ -308,6 +308,64 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     }
   });
 
+  test("everything a search finds in an archive can be opened and read to the end", async () => {
+    const { path } = oldLedger();
+    const ledger = new Ledger(path);
+    try {
+      startSession(ledger, "today");
+      const { peek, search } = pointerTools(ledger, "today");
+      type Opened = {
+        data: {
+          excerpt: string;
+          truncated: boolean;
+          range: { from: number; to: number; total: number };
+        };
+      };
+      const open = async (query: string, session: string, from?: number) => {
+        const { data } = (await search(query)) as { data: { matches: Record<string, string>[] } };
+        const { pointerId } = data.matches.find((match) => match.refId === session)!;
+        const result = (await peek(
+          pointerId!,
+          from === undefined ? query : undefined,
+          from,
+        )) as Opened;
+        return {
+          ...result.data,
+          text: result.data.excerpt.split("\n").slice(1, -1).join("\n"),
+        };
+      };
+
+      // The word is only in an open loop of a recap.
+      const loop = await open("spare key", "kate-desktop");
+      expect(loop.text).toContain("give Odette the spare key");
+      expect(loop.truncated).toBe(false);
+
+      // The words are at the end of a message of ten thousand characters.
+      const zeppelin = await open("rarest zeppelin", "kate-long");
+      expect(zeppelin.text).toContain("The rarest one shows a zeppelin.");
+      expect(zeppelin.truncated).toBe(true);
+      const { from, to, total } = zeppelin.range;
+      const at = zeppelin.text.indexOf("zeppelin") / zeppelin.text.length;
+      expect(from).toBeGreaterThan(0);
+      expect(to).toBeLessThan(total);
+      expect(at).toBeGreaterThan(0.3);
+      expect(at).toBeLessThan(0.7);
+
+      let text = "";
+      for (let next = 0; next < total;) {
+        const page = await open("stamps", "kate-long", next);
+        expect(page.range.from).toBe(next);
+        expect(page.truncated).toBe(true);
+        text += page.text.replaceAll("…", "");
+        next = page.range.to;
+      }
+      for (let turn = 0; turn < 24; turn += 1) expect(text).toContain(`Question ${turn} about`);
+      expect(text).toContain("The rarest one shows a zeppelin.");
+    } finally {
+      ledger.close();
+    }
+  });
+
   test("a lost search table is repaired without going back to an earlier version", () => {
     const { path } = oldLedger();
     const first = outcome(path);
