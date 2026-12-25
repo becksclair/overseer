@@ -432,6 +432,14 @@ export class CallEpisodeStore {
     return validated;
   }
 
+  has(episodeId: string): boolean {
+    return (
+      this.#database
+        .query("SELECT 1 FROM call_episode_summaries WHERE episode_id = ?")
+        .get(episodeId) !== null
+    );
+  }
+
   listRecent(
     options: {
       nowMs?: number;

@@ -100,7 +100,7 @@ test("a call goes no further if what it was told at its start cannot be recorded
     source: "deterministic",
   });
   ledger.database.exec(`
-    CREATE TRIGGER full BEFORE INSERT ON call_reads BEGIN SELECT RAISE(ABORT, 'full'); END
+    CREATE TRIGGER full BEFORE INSERT ON call_told BEGIN SELECT RAISE(ABORT, 'full'); END
   `);
   const errors: string[] = [];
   const daemon = await liveCalls(ledger, HOME, { onError: (error) => errors.push(String(error)) });

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
-import { limitCall, limitCallAtReset } from "./call-limits.ts";
+import { limitCall } from "./call-limits.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
-import { forgetCallReads, recordCallReads } from "./call-reads.ts";
+import { forgetCallTold, recordCallTold } from "./call-reads.ts";
 import { CallRecords } from "./call-records.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
@@ -434,7 +434,8 @@ describe("taking back", () => {
     threadOf(MAC).ask();
     expect(reads()).toHaveLength(1);
     startSession(ledger, "garden");
-    recordCallReads(ledger.database, { sessionId: PHONE, providerSessionId: "first" }, ["garden"]);
+    exchange("garden", "The key is under the blue pot", "Noted.");
+    recordCallTold(ledger.database, { sessionId: PHONE, callId: "call-first" }, readTyped()!.given);
     tick();
     reset(ledger, "garden");
     expect(reads()).toEqual([]);
@@ -573,7 +574,7 @@ describe("size", () => {
     const from = Date.now();
     connect(PHONE, "limited");
     for (let index = 0; index < count; index += 1) note(index);
-    limitCallAtReset(ledger.database, PHONE, "limited");
+    limitCall(ledger.database, PHONE, "limited", "reset");
     const shown = count === 1_200 ? 600 : count;
     const found = (await openAll(span(from))).match(/Note \d+!/g)!;
     expect(found).toHaveLength(shown);
@@ -670,7 +671,7 @@ describe("a call that starts", () => {
     say(MAC, "earlier", "user", "The piano goes to the attic.");
     expect(readTyped()).toBeUndefined();
     exchange(MAC, "The dentist moved to Friday", "Noted.");
-    const { text, sources, sessions } = readTyped()!;
+    const { text, sources, given } = readTyped()!;
     expect(text.split("\n").slice(1)).toEqual([
       "<<<typed",
       "[Typed on the computer, Fri, 20 Nov 2026]",
@@ -678,7 +679,7 @@ describe("a call that starts", () => {
       "15:00 You: Noted.",
       "typed>>>",
     ]);
-    expect([sources, sessions]).toEqual([[], [MAC]]);
+    expect([sources, given.map((piece) => piece.parentSessionId)]).toEqual([[], [MAC]]);
     expect(readTyped(true, "es-ES")!.text).toContain("Es la misma conversación que esta llamada.");
   });
 
@@ -729,11 +730,8 @@ describe("a call that starts", () => {
 describe("a call that repeats what it was given", () => {
   const FACT = "The key is under the blue pot";
   let task: string;
-  const call = { sessionId: PHONE, providerSessionId: "first" };
-  const given = (readAt?: string) => {
-    const { sessions, given: pieces } = readTyped()!;
-    recordCallReads(ledger.database, call, sessions, readAt, pieces);
-  };
+  const call = { sessionId: PHONE, callId: "call-first" };
+  const given = () => recordCallTold(ledger.database, call, readTyped()!.given);
   beforeEach(() => {
     // The runtime makes its table as it starts.
     expect(new CallRecords(ledger.database)).toBeDefined();
@@ -765,7 +763,7 @@ describe("a call that repeats what it was given", () => {
 
   test("goes on as it was if something else is kept out", () => {
     const other = exchange(MAC, "Buy candles", "Added.");
-    recordCallReads(ledger.database, call, [MAC], undefined, readTyped()!.given);
+    given();
     repeat();
     const later = exchange(MAC, "Buy matches", "Added.");
     excludeTask(ledger, MAC, later);
@@ -774,19 +772,10 @@ describe("a call that repeats what it was given", () => {
     expect(threadOf("garden").ask()?.text ?? "").not.toContain("You wrote");
   });
 
-  test("counts what was kept out between reading and telling", () => {
-    const { sessions, given: pieces } = readTyped()!;
-    const readAt = new Date().toISOString();
-    excludeTask(ledger, MAC, task);
-    recordCallReads(ledger.database, call, sessions, readAt, pieces);
-    repeat();
-    expect(threadOf("garden").ask()?.text ?? "").not.toContain("blue pot");
-  });
-
   test("is no longer looked at once it has hung up", () => {
     given();
     repeat();
-    forgetCallReads(ledger.database, PHONE, "call-first");
+    forgetCallTold(ledger.database, call);
     excludeTask(ledger, MAC, task);
     expect(threadOf("garden").ask()!.text).toContain(`You wrote: ${FACT}.`);
   });

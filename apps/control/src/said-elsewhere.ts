@@ -14,7 +14,7 @@ import {
   readableConversation,
   tableExists,
 } from "./main-conversation.ts";
-import { saidPointer } from "./said-reads.ts";
+import { saidPiece } from "./said-reads.ts";
 import { eventSources, hiddenReplies, lentSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 /*
@@ -392,13 +392,7 @@ function givenIn(entries: readonly Entry[]) {
   const given = new Map<string, number[]>();
   for (const { sessionId, sequence, isGiven } of entries)
     if (isGiven) given.set(sessionId, [...(given.get(sessionId) ?? []), sequence]);
-  return [...given].map(([sessionId, sequences]) => {
-    const pointerId = saidPointer(
-      sessionId,
-      sequences.toSorted((a, b) => a - b),
-    );
-    return { pointerId, parentSessionId: sessionId, kind: "said", refId: pointerId };
-  });
+  return [...given].map(([sessionId, sequences]) => saidPiece(sessionId, sequences));
 }
 
 /** When the first and the last message was said that a leg shares in one part of it. */
@@ -720,10 +714,8 @@ const newestAt = (database: Database) =>
 export type TypedElsewhere = {
   text: string;
   sources: Sources;
-  /** The words in it, by session. Once some are taken back, the call counts as one that had a Reset. */
+  /** The words in it, by session. */
   given: ReturnType<typeof givenIn>;
-  /** All the sessions that it is from. */
-  sessions: string[];
 };
 
 /**
@@ -779,7 +771,6 @@ export function readTypedElsewhere(
     text: [texts.header, "<<<typed", ...lines, "typed>>>"].join("\n"),
     sources: asCarried(joinSources(entries.map(({ sources }) => sources))),
     given: givenIn(entries),
-    sessions: [...new Set(entries.map(({ sessionId }) => sessionId))],
   };
 }
 

@@ -8,8 +8,7 @@ import { cutRecords } from "@overseer/brain-operator";
 const TABLE = `
   CREATE TABLE IF NOT EXISTS leg_reads (
     session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-    -- A Brain thread, or 'subagent:<id>' or 't3_thread:<id>' for what it gave to such work, or
-    -- 'call:<connection>' for what a call was told.
+    -- A Brain thread, or 'subagent:<id>' or 't3_thread:<id>' for what it gave to such work.
     thread_id TEXT NOT NULL,
     -- The last record of the thread before it first opened this. Work counts from its beginning.
     after_sequence INTEGER NOT NULL,
@@ -24,6 +23,9 @@ const TABLE = `
   CREATE INDEX IF NOT EXISTS leg_reads_session ON leg_reads (session_id);
 `;
 
+const hasTable = (database: Database, name: string) =>
+  database.query("SELECT 1 FROM sqlite_master WHERE name = ?").get(name) !== null;
+
 /** Databases known to have the table, which is never removed. */
 const ready = new WeakSet<Database>();
 
@@ -32,8 +34,7 @@ export const createLegReads = (database: Database) => void database.exec(TABLE);
 /** Without the main conversation there is no table, and nothing of another leg to be read. */
 export function hasLegReads(database: Database): boolean {
   if (ready.has(database)) return true;
-  const isThere =
-    database.query("SELECT 1 FROM sqlite_master WHERE name = 'leg_reads'").get() !== null;
+  const isThere = hasTable(database, "leg_reads");
   if (isThere) ready.add(database);
   return isThere;
 }
@@ -44,11 +45,11 @@ export type Opened = { pointerId: string; parentSessionId: string; kind: string;
 export type InstructedWork = { kind: "subagent" | "t3_thread"; refId: string };
 export type WithdrawnRead = Thread & { helper?: string };
 
-const workThread = ({ kind, refId }: { kind: string; refId: string }) => `${kind}:${refId}`;
-const isWorkThread = /^(subagent|t3_thread|call):(.+)$/s;
-/** The name under which it is recorded what a call was told on one of its connections. */
-export const callThread = (providerSessionId: string) => `call:${providerSessionId}`;
-const IS_WORK = "(thread_id GLOB 'subagent:*' OR thread_id GLOB 't3_thread:*')";
+export const workThread = ({ kind, refId }: { kind: string; refId: string }) => `${kind}:${refId}`;
+/** The work that a thread ID names. That of a Brain thread begins with its session, whatever its name. */
+const workOf = (sessionId: string, threadId: string) =>
+  threadId.startsWith(`${sessionId}/`) ? null : /^(subagent|t3_thread):(.+)$/s.exec(threadId);
+const IS_WORK = "substr(thread_id, 1, length(session_id) + 1) <> session_id || '/'";
 
 const listeners = new WeakMap<Database, Set<(withdrawn: WithdrawnRead) => void>>();
 /** What the open transaction withdrew, by thread. */
@@ -64,21 +65,21 @@ export function onLegReadsWithdrawn(
   return () => void all.delete(listener);
 }
 
-const takers = new WeakMap<Database, (sessionId: string) => void>();
-/** Called in the transaction that takes a leg back, for what else holds something of it. */
-export const onLegWithdrawn = (database: Database, take: (sessionId: string) => void): void =>
-  void takers.set(database, take);
-
-type Knowers = {
-  /** A call was told it, on this connection. */
-  call: (call: { sessionId: string; providerSessionId: string }) => void;
-  /** A Brain thread had read it. */
-  thread: (threadId: string) => void;
+/**
+ * Why something is taken back. `cleared`: its session was Reset, withheld or deleted, so nobody may
+ * have anything of it. `kept-out`: it may not be told on, but the owner's own words stay.
+ */
+export type Withdrawal = "cleared" | "kept-out";
+type Takers = {
+  /** What else holds something of a leg that is taken back. */
+  leg: (sessionId: string) => void;
+  /** The calls that were told something, by a condition that holds for `leg_reads` too. */
+  calls: (where: string, param: string, why: Withdrawal) => void;
 };
-const knowers = new WeakMap<Database, Knowers>();
-/** Called in the transaction that takes something back, for the calls that may go on knowing it. */
-export const onReadsWithdrawn = (database: Database, take: Knowers): void =>
-  void knowers.set(database, take);
+const takers = new WeakMap<Database, Takers>();
+/** Called in the transaction that takes something back. */
+export const onWithdrawn = (database: Database, take: Takers): void =>
+  void takers.set(database, take);
 
 /** One commit for everything a withdrawal changes. Running threads hear of it only afterwards. */
 export function inOneTransaction<T>(database: Database, work: () => T): T {
@@ -171,21 +172,26 @@ export function settleLentReads(database: Database, work: InstructedWork, arrive
       "SELECT pointer_id FROM leg_reads WHERE thread_id = ? AND uncertain = 1",
     )
     .all(threadId);
+  if (unsure.length === 0) return;
+  const change = (table: string) =>
+    arrived ? `UPDATE ${table} SET uncertain = 0` : `DELETE FROM ${table}`;
   // A reader may have it of other work too, whose own instruction is still uncertain.
-  const settle = database.query(
-    arrived
-      ? `UPDATE leg_reads SET uncertain = 0 WHERE pointer_id = ?1 AND uncertain = 1
-           AND (thread_id = ?2 OR NOT ${IS_WORK})`
-      : `DELETE FROM leg_reads WHERE pointer_id = ?1 AND uncertain = 1
-           AND (thread_id = ?2 OR NOT ${IS_WORK} AND NOT EXISTS (
-             SELECT 1 FROM leg_reads
-             WHERE pointer_id = ?1 AND uncertain = 1 AND thread_id <> ?2 AND ${IS_WORK}))`,
-  );
-  for (const { pointer_id } of unsure) settle.run(pointer_id, threadId);
+  const isReader = `(${Number(arrived)} OR NOT EXISTS (SELECT 1 FROM leg_reads
+    WHERE pointer_id = ?1 AND uncertain = 1 AND thread_id <> ?2 AND ${IS_WORK}))`;
+  const settle = [
+    // A call is told what its Brain had of the work.
+    ...(hasTable(database, "call_told")
+      ? [`${change("call_told")} WHERE pointer_id = ?1 AND uncertain = 1 AND ${isReader}`]
+      : []),
+    `${change("leg_reads")} WHERE pointer_id = ?1 AND uncertain = 1
+      AND (thread_id = ?2 OR NOT ${IS_WORK} AND ${isReader})`,
+  ].map((sql) => database.query(sql));
+  for (const { pointer_id } of unsure)
+    for (const statement of settle) statement.run(pointer_id, threadId);
 }
 
 /** What a thread opened or was given names every source, so nothing has to be followed further. */
-function withdraw(database: Database, where: string, param: string): void {
+function withdraw(database: Database, where: string, param: string, why: Withdrawal): void {
   if (!hasLegReads(database)) return;
   inOneTransaction(database, () => {
     const threads = database
@@ -195,13 +201,11 @@ function withdraw(database: Database, where: string, param: string): void {
           thread_id: string;
           after_sequence: number;
           uncertain: number;
-          /** Whether it is more than the words of calls of the session itself. */
-          isNews: number;
         },
         [string]
       >(`
         SELECT session_id, thread_id, min(after_sequence) AS after_sequence,
-          min(uncertain) AS uncertain, max(source_session_id <> session_id OR pointer_id NOT GLOB 'said:*') AS isNews
+          min(uncertain) AS uncertain
         FROM leg_reads WHERE ${where} GROUP BY thread_id
       `)
       .all(param);
@@ -213,15 +217,8 @@ function withdraw(database: Database, where: string, param: string): void {
       thread_id: threadId,
       after_sequence,
       uncertain,
-      isNews,
     } of threads) {
-      const [, kind, refId = ""] = isWorkThread.exec(threadId) ?? [];
-      if (kind === "call") {
-        // It cannot lose what it heard, so its own words are not told on.
-        database.query("DELETE FROM leg_reads WHERE thread_id = ?").run(threadId);
-        knowers.get(database)?.call({ sessionId, providerSessionId: refId });
-        continue;
-      }
+      const [, kind, refId = ""] = workOf(sessionId, threadId) ?? [];
       if (kind === "subagent") removeHelper(database, sessionId, refId);
       else if (kind === "t3_thread") {
         hideJob(database, sessionId, refId, uncertain);
@@ -234,12 +231,10 @@ function withdraw(database: Database, where: string, param: string): void {
         database
           .query(`DELETE FROM leg_reads WHERE ${where} AND thread_id = ?`)
           .run(param, threadId);
-      } else {
-        cutThread(database, threadId, after_sequence);
-        if (isNews) knowers.get(database)?.thread(threadId);
-      }
+      } else cutThread(database, threadId, after_sequence);
       told.set(threadId, { sessionId, threadId, ...(kind === "subagent" && { helper: refId }) });
     }
+    takers.get(database)?.calls(where, param, why);
   });
 }
 
@@ -298,8 +293,13 @@ function cutThread(database: Database, threadId: string, after: number): void {
 /** A leg was cleared, withheld or removed, so nothing that was read of it before may stay. */
 export function withdrawLeg(database: Database, sessionId: string): void {
   // What the session's own threads read of it stays: a Reset gives them up, and nothing else closes it.
-  withdraw(database, "source_session_id = ? AND session_id <> source_session_id", sessionId);
-  takers.get(database)?.(sessionId);
+  withdraw(
+    database,
+    "source_session_id = ? AND session_id <> source_session_id",
+    sessionId,
+    "cleared",
+  );
+  takers.get(database)?.leg(sessionId);
 }
 
 /** Deletion begins. These sessions go together, so what they read of each other is not looked at. */
@@ -309,17 +309,22 @@ export function withdrawDeletedLegs(database: Database, sessionIds: readonly str
   database
     .query("DELETE FROM leg_reads WHERE session_id IN (SELECT value FROM json_each(?))")
     .run(deleted);
-  withdraw(database, "source_session_id IN (SELECT value FROM json_each(?))", deleted);
-  for (const sessionId of sessionIds) takers.get(database)?.(sessionId);
+  withdraw(database, "source_session_id IN (SELECT value FROM json_each(?))", deleted, "cleared");
+  for (const sessionId of sessionIds) takers.get(database)?.leg(sessionId);
 }
 
 /**
  * What a pointer opens to is kept out now, or was written again without a part of it. With
  * `keepsOwn`, the pointer stays open to its own session, so what that one read of it stays too.
  */
-export const withdrawPointer = (database: Database, pointerId: string, keepsOwn = false): void =>
+export const withdrawPointer = (
+  database: Database,
+  pointerId: string,
+  { keepsOwn = false, why = "kept-out" }: { keepsOwn?: boolean; why?: Withdrawal } = {},
+): void =>
   withdraw(
     database,
     keepsOwn ? "pointer_id = ? AND session_id <> source_session_id" : "pointer_id = ?",
     pointerId,
+    why,
   );

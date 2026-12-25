@@ -1,14 +1,21 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { Sources } from "@overseer/protocol";
 import { growth, until } from "@overseer/test-support";
-import { readCleared } from "./call-limits.ts";
-import { forgetCallReads, recapPieces, recapSessions, recordCallReads } from "./call-reads.ts";
+import { legLimit, readCleared } from "./call-limits.ts";
+import {
+  CallOffer,
+  forgetCallTold,
+  recapPieces,
+  recordCallTold,
+  recordWorkTold,
+} from "./call-reads.ts";
 import { CallEpisodeStore } from "./call-episodes.ts";
 import { CallRecords } from "./call-records.ts";
 import { Ledger } from "./ledger.ts";
-import { recordLegReads, withdrawPointer } from "./leg-reads.ts";
+import { onLegReadsWithdrawn, type Opened, recordLegReads, withdrawPointer } from "./leg-reads.ts";
 import { liveCalls, type LiveCallOptions } from "./live-context-test-support.ts";
 import {
+  append,
   exchange,
   pointerTools,
   reset,
@@ -17,6 +24,7 @@ import {
   tick,
 } from "./main-conversation-fixture.ts";
 import { ObjectiveStore } from "./objective-store.ts";
+import { saidPiece } from "./said-reads.ts";
 
 const SOURCE = "workshop";
 const CALLER = "kitchen";
@@ -43,14 +51,14 @@ const connect = (leg: string, callId: string) => {
     seconds: 1,
   });
 };
-const told = (leg: string, source: string, readAt?: string) =>
-  recordCallReads(
-    ledger.database,
-    { sessionId: CALLER, providerSessionId: leg },
-    [source, CALLER],
-    readAt,
-  );
-/** Work that the call handed to the Brain. */
+const callOn = (leg: string) => ({
+  sessionId: CALLER,
+  callId: ledger.usage.logicalCallForLeg(CALLER, leg)!,
+});
+const told = (leg: string, pieces: readonly Opened[]) =>
+  recordCallTold(ledger.database, callOn(leg), pieces);
+const recapOf = (sessionId: string) => saveCall(ledger, sessionId, "kayak");
+/** Work that the call hands to the Brain, which is done with it once `complete` is called. */
 const delegate = (leg: string) => {
   ledger.database.exec("PRAGMA foreign_keys = OFF");
   ledger.database
@@ -58,12 +66,9 @@ const delegate = (leg: string) => {
     .run(`work-${leg}`, CALLER, leg, new Date().toISOString());
   ledger.database.exec("PRAGMA foreign_keys = ON");
 };
-const opened = (source: string) => {
-  const { pointerId } = saveCall(ledger, source, "kayak");
-  recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/1` }, [
-    { pointerId, parentSessionId: source, kind: "episode", refId: "recap" },
-  ]);
-};
+const complete = (leg: string) => recordWorkTold(ledger.database, CALLER, `work-${leg}`);
+const opened = (piece: Opened) =>
+  recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/1` }, [piece]);
 const objective = (sessionId: string, title: string) => {
   const turn = { sessionId, id: exchange(ledger, sessionId, title, "I will.") };
   const store = new ObjectiveStore(ledger.database);
@@ -77,29 +82,39 @@ const objective = (sessionId: string, title: string) => {
     { by: "kate", turn, sources: [] },
   );
   if (!("objective" in made)) throw new Error(JSON.stringify(made));
-  return made.objective.id;
+  const { id } = made.objective;
+  return ledger.contextPointers.getByRef(id, "objective", id)!;
 };
+/** The connections of the calls that count as ones that had a Reset. */
 const limited = () => [...readCleared(ledger.database, CALLER).legs].toSorted();
+/** From where on her replies on a call are not told on, if the owner's words still are. */
+const heldBackAfter = (leg: string) => {
+  const { user, keptOut } = legLimit(ledger.database, CALLER, leg);
+  return user === Infinity && keptOut < Infinity ? keptOut : undefined;
+};
 
 test.each<[string, () => void]>([
-  ["was told of it at once", () => told("first", SOURCE)],
+  ["was told of it at once", () => told("first", [recapOf(SOURCE)])],
   [
     "was told of an objective made from it",
-    () => told("first", objective(SOURCE, "Hide the kayak")),
+    () => told("first", [objective(SOURCE, "Hide the kayak")]),
   ],
   [
     "was told of it, and waits for a daemon that ended",
     () => {
-      told("first", SOURCE);
+      told("first", [recapOf(SOURCE)]);
       // The daemon ends the cards of its calls as it stops.
       calls.end(CALLER, "call", new Date().toISOString(), true);
     },
   ],
   [
-    "handed over work, for which the Brain opened something of it",
+    "was answered by the Brain, which had opened something of it",
     () => {
-      opened(SOURCE);
       delegate("first");
+      opened(recapOf(SOURCE));
+      complete("first");
+      // Nothing that the Brain loses or reads from here on changes what the call heard.
+      ledger.database.query("DELETE FROM leg_reads").run();
     },
   ],
 ])("a Reset reaches the whole of an open call that %s", (_how, hear) => {
@@ -115,36 +130,46 @@ test.each<[string, () => void]>([
 
 test.each<[string, () => void]>([
   ["heard nothing", () => {}],
-  ["was told of another session", () => told("first", "garden")],
-  ["was told of its own session alone", () => told("first", CALLER)],
+  ["was told of another session", () => told("first", [recapOf("garden")])],
+  ["was told of its own session alone", () => told("first", [recapOf(CALLER)])],
+  [
+    "was answered before the Brain opened something",
+    () => {
+      delegate("first");
+      complete("first");
+      opened(recapOf(SOURCE));
+    },
+  ],
   [
     "asked for nothing, while the Brain opened something for an earlier one",
     () => {
-      opened(SOURCE);
       connect("earlier", "earlier-call");
       delegate("earlier");
+      opened(recapOf(SOURCE));
       calls.end(CALLER, "earlier-call", new Date().toISOString(), true);
+      complete("earlier");
     },
   ],
   [
     "hung up",
     () => {
-      told("first", SOURCE);
+      told("first", [recapOf(SOURCE)]);
       calls.end(CALLER, "call", new Date().toISOString(), true);
-      forgetCallReads(ledger.database, CALLER, "call");
+      forgetCallTold(ledger.database, callOn("first"));
     },
   ],
   [
     "asked the Brain only after a Reset of its own session, which the Brain had read something before",
     () => {
       calls.end(CALLER, "call", new Date().toISOString(), true);
-      opened(SOURCE);
+      opened(recapOf(SOURCE));
       tick();
       reset(ledger, CALLER);
       ledger.database.query("DELETE FROM hindsight_call_limits").run();
       tick();
       connect("fresh", "fresh-call");
       delegate("fresh");
+      complete("fresh");
     },
   ],
 ])("it leaves alone a call that %s", (_why, hear) => {
@@ -155,100 +180,173 @@ test.each<[string, () => void]>([
   expect(limited()).toEqual([]);
 });
 
-test("work counts for the thread that did it, also once there is a later one", () => {
-  connect("first", "call");
-  delegate("first");
-  opened(SOURCE);
-  tick();
-  reset(ledger, CALLER);
-  ledger.database.query("DELETE FROM hindsight_call_limits").run();
-  reset(ledger, SOURCE);
-  expect(limited()).toEqual(["first"]);
+test("a call and a thread are told apart, whatever their sessions are named", () => {
+  for (const sessionId of ["call:study", "subagent:study", "t3_thread:study"]) {
+    startSession(ledger, sessionId);
+    const threadId = `${sessionId}/1`;
+    const recap = recapOf(SOURCE);
+    recordLegReads(ledger.database, { sessionId, threadId }, [recap]);
+    const lost: string[] = [];
+    const stop = onLegReadsWithdrawn(ledger.database, (read) => {
+      expect(read.helper).toBeUndefined();
+      lost.push(read.threadId);
+    });
+    withdrawPointer(ledger.database, recap.pointerId);
+    stop();
+    expect(lost).toEqual([threadId]);
+    expect(ledger.database.query("SELECT 1 FROM leg_reads").all()).toEqual([]);
+  }
 });
 
-test("a Reset between reading and telling counts, and one from before the reading does not", () => {
-  connect("first", "call");
-  reset(ledger, SOURCE);
-  tick();
-  const readAt = new Date().toISOString();
-  told("first", SOURCE, readAt);
-  expect(limited()).toEqual([]);
+/** What waits for the gateway, for a call that has no ID yet. */
+const offer = (recap: Opened) => {
+  const made = new CallOffer(ledger.database, CALLER, undefined);
+  made.record([recap]);
+  return made;
+};
 
-  connect("second", "later-call");
-  reset(ledger, SOURCE);
-  told("second", SOURCE, readAt);
-  expect(limited()).toContain("second");
+describe("what a call is offered", () => {
+  test("counts for it if it is taken back before it is accepted", () => {
+    const [cleared, keptOut] = [recapOf(SOURCE), recapOf(SOURCE)];
+    const first = offer(keptOut);
+    withdrawPointer(ledger.database, keptOut.pointerId);
+    connect("first", "call");
+    first.accept("call");
+    expect(heldBackAfter("first")).toBeDefined();
+
+    const second = offer(cleared);
+    reset(ledger, SOURCE);
+    connect("second", "later-call");
+    second.accept("later-call");
+    expect(limited()).toEqual(["second"]);
+  });
+
+  test("does not count if another offer takes its place, or none is accepted", () => {
+    const [stale, fresh] = [recapOf(SOURCE), recapOf(CALLER)];
+    const dropped = offer(stale);
+    const replaced = offer(stale);
+    reset(ledger, SOURCE);
+    dropped.drop();
+    replaced.record([fresh]);
+    connect("first", "call");
+    replaced.accept("call");
+    expect([limited(), heldBackAfter("first")]).toEqual([[], undefined]);
+    expect(ledger.database.query("SELECT 1 FROM hindsight_call_limits").all()).toEqual([]);
+    withdrawPointer(ledger.database, fresh.pointerId);
+    expect(heldBackAfter("first")).toBeDefined();
+  });
+
+  test("ends what the call before it in the session was told", () => {
+    connect("first", "call");
+    told("first", [recapOf(SOURCE)]);
+    const next = offer(recapOf(CALLER));
+    connect("second", "later-call");
+    next.accept("later-call");
+    reset(ledger, SOURCE);
+    expect(limited()).toEqual([]);
+  });
 });
 
-test.each<[string, (pieces: ReturnType<typeof saveCall>) => void]>([
+test.each<[string, (recap: Opened) => void]>([
+  ["was told of it", (recap) => told("first", [recap])],
   [
-    "was told of it",
-    (recap) =>
-      recordCallReads(
-        ledger.database,
-        { sessionId: CALLER, providerSessionId: "first" },
-        [SOURCE],
-        undefined,
-        recapPieces(ledger.database, [recap.refId]),
-      ),
-  ],
-  [
-    "handed over work, for which the Brain had opened it",
+    "was answered by the Brain, which had opened it",
     (recap) => {
-      recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/1` }, [recap]);
+      opened(recap);
       delegate("first");
+      complete("first");
     },
   ],
 ])("a recap that is taken back on its own reaches an open call that %s", (_how, hear) => {
   connect("first", "call");
-  const [recap, other] = [saveCall(ledger, SOURCE, "kayak"), saveCall(ledger, SOURCE, "lantern")];
+  const [recap, other] = [recapOf(SOURCE), recapOf(SOURCE)];
+  exchange(ledger, CALLER, "Buy candles", "Added.");
+  const before = ledger.sessionEventSequence(CALLER);
   hear(recap);
+  exchange(ledger, CALLER, "Buy matches", "Added.");
   connect("second", "call");
   withdrawPointer(ledger.database, other.pointerId);
-  expect(limited()).toEqual([]);
+  expect(heldBackAfter("first")).toBeUndefined();
   withdrawPointer(ledger.database, recap.pointerId);
+  // The owner's words stay, and so do her replies from before.
+  expect([limited(), heldBackAfter("first"), heldBackAfter("second")]).toEqual([
+    [],
+    before,
+    before,
+  ]);
+  // A Reset can still follow.
+  told("first", [recapOf(SOURCE)]);
+  reset(ledger, SOURCE);
   expect(limited()).toEqual(["first", "second"]);
 });
 
-test("the recap of a dropped connection goes, since it was written from the whole call", () => {
+const saveEpisode = (recap: ReturnType<typeof saveCall>, providerSessionId: string) =>
+  new CallEpisodeStore(ledger.database).save({
+    episodeId: recap.refId,
+    voiceSessionId: recap.parentSessionId,
+    providerSessionId,
+    startedAt: recap.createdAt,
+    endedAt: recap.createdAt,
+    registerArc: "friendly",
+    summary: "They hid the kayak.",
+    openLoops: [],
+    topics: ["kayak"],
+    turnCount: 2,
+    source: "deterministic",
+  });
+
+test("after a Reset the recap of a dropped connection goes, since it was written from the whole call", () => {
   connect("first", "call");
-  const { refId } = saveCall(ledger, CALLER, "kayak");
-  ledger.database
-    .query(`
-      INSERT INTO call_episode_summaries (episode_id, voice_session_id, provider_session_id,
-        started_at, ended_at, updated_at, summary)
-      VALUES (?1, ?2, 'first', ?3, ?3, ?3, 'They hid the kayak.')
-    `)
-    .run(refId, CALLER, new Date().toISOString());
-  expect(recapSessions(ledger.database, [refId, "unknown"])).toEqual([CALLER]);
-  told("first", SOURCE);
+  const recap = recapOf(CALLER);
+  saveEpisode(recap, "first");
+  expect(recapPieces(ledger.database, [recap.refId, "unknown"])).toMatchObject([
+    { pointerId: recap.pointerId, parentSessionId: CALLER },
+  ]);
+  told("first", [recapOf(SOURCE)]);
   reset(ledger, SOURCE);
-  expect(recapSessions(ledger.database, [refId])).toEqual([]);
+  expect(recapPieces(ledger.database, [recap.refId])).toEqual([]);
   expect(ledger.contextPointers.listPointers(CALLER)).toEqual([]);
 });
 
-test("a recap of its own session reaches it too, and later words of that session do not", () => {
+test("a recap without a pointer is taken back with its session", () => {
   connect("first", "call");
-  const recap = saveCall(ledger, CALLER, "kayak");
-  const words = { pointerId: `said:${CALLER}:1`, kind: "said", refId: `said:${CALLER}:1` };
-  recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/1` }, [
-    { ...words, parentSessionId: CALLER },
-  ]);
-  delegate("first");
-  recordCallReads(
-    ledger.database,
-    { sessionId: CALLER, providerSessionId: "first" },
-    [],
-    undefined,
-    recapPieces(ledger.database, [recap.refId]),
-  );
-  // A thread that loses words of a call takes nothing from the call that said them.
-  withdrawPointer(ledger.database, words.pointerId);
-  // The recap stays open to its own session.
-  withdrawPointer(ledger.database, recap.pointerId, true);
-  expect(limited()).toEqual([]);
-  withdrawPointer(ledger.database, recap.pointerId);
+  const recap = recapOf(SOURCE);
+  saveEpisode(recap, "workshop-leg");
+  ledger.contextPointers.deletePointer(recap.pointerId);
+  told("first", recapPieces(ledger.database, [recap.refId]));
+  reset(ledger, SOURCE);
   expect(limited()).toEqual(["first"]);
+});
+
+test("of its own session a call is told recaps and other calls, not what it said itself", () => {
+  connect("first", "call");
+  connect("earlier", "earlier-call");
+  const say = (leg: string, at: number) => {
+    const turnId = `voice:${leg}:user:${at}`;
+    append(ledger, CALLER, {
+      eventId: turnId,
+      source: "openai",
+      type: "UserTurnFinal",
+      payload: { turnId, text: "Hide the kayak." },
+    });
+    return ledger.sessionEventSequence(CALLER);
+  };
+  const [ofEarlier, ofItself] = [say("earlier", 1), say("first", 2)];
+  const [recap, itsRecap] = [recapOf(CALLER), recapOf(CALLER)];
+  saveEpisode(itsRecap, "first");
+  opened(saidPiece(CALLER, [ofEarlier, ofItself]));
+  opened(itsRecap);
+  delegate("first");
+  complete("first");
+  told("first", [recap, itsRecap]);
+  const rows = ledger.database.query("SELECT pointer_id AS id FROM call_told ORDER BY id").all();
+  expect(rows).toEqual([{ id: recap.pointerId }, { id: `said:${CALLER}:${ofEarlier}` }]);
+
+  // The recap stays open to its own session.
+  withdrawPointer(ledger.database, recap.pointerId, { keepsOwn: true });
+  expect(heldBackAfter("first")).toBeUndefined();
+  ledger.excludeEvent(`voice:earlier:user:1`);
+  expect(heldBackAfter("first")).toBeDefined();
 });
 
 /** A daemon over the ledger, with a call that is up in the other session. */
@@ -285,19 +383,7 @@ test.each(
       },
     });
     try {
-      new CallEpisodeStore(ledger.database).save({
-        episodeId: recap.refId,
-        voiceSessionId: SOURCE,
-        providerSessionId: "workshop-leg",
-        startedAt: recap.createdAt,
-        endedAt: recap.createdAt,
-        registerArc: "friendly",
-        summary: "They hid the kayak.",
-        openLoops: [],
-        topics: ["kayak"],
-        turnCount: 2,
-        source: "deterministic",
-      });
+      saveEpisode(recap, "workshop-leg");
       const call = { voiceSessionId: CALLER, providerSessionId };
       runtime.handleOpenAiContextCompacted(call);
       runtime.handleOpenAiMemoryRecall({ ...call, conversation: "Her: What about the kayak?" });
@@ -305,10 +391,11 @@ test.each(
       if (how === "reset") reset(ledger, SOURCE);
       else {
         withdrawPointer(ledger.database, saveCall(ledger, SOURCE, "lantern").pointerId);
-        expect(limited()).toEqual([]);
+        expect(heldBackAfter(providerSessionId)).toBeUndefined();
         withdrawPointer(ledger.database, recap.pointerId);
       }
-      expect(limited()).toEqual(isTold ? [providerSessionId] : []);
+      expect(limited()).toEqual(isTold && how === "reset" ? [providerSessionId] : []);
+      expect(heldBackAfter(providerSessionId) !== undefined).toBe(isTold && how !== "reset");
     } finally {
       await close();
     }
@@ -339,19 +426,7 @@ test.each<[string, boolean, Sources]>([
   });
   try {
     // A recap that came while the call was up.
-    new CallEpisodeStore(ledger.database).save({
-      episodeId: recap.refId,
-      voiceSessionId: CALLER,
-      providerSessionId: "earlier-leg",
-      startedAt: recap.createdAt,
-      endedAt: recap.createdAt,
-      registerArc: "friendly",
-      summary: "They talked about the kayak.",
-      openLoops: [],
-      topics: ["kayak"],
-      turnCount: 2,
-      source: "deterministic",
-    });
+    saveEpisode(recap, "earlier-leg");
     runtime.handleOpenAiContextCompacted({
       voiceSessionId: CALLER,
       providerSessionId: "live-leg",
@@ -398,7 +473,7 @@ test("a recap that says it is unknown limits nothing if its session is Reset bef
 test("a call is told nothing if that cannot be recorded", async () => {
   saveCall(ledger, SOURCE, "kayak");
   ledger.database.exec(`
-    CREATE TRIGGER full BEFORE INSERT ON call_reads BEGIN SELECT RAISE(ABORT, 'full'); END
+    CREATE TRIGGER full BEFORE INSERT ON call_told BEGIN SELECT RAISE(ABORT, 'full'); END
   `);
   const asked: boolean[] = [];
   const errors: string[] = [];
@@ -416,27 +491,22 @@ test("a call is told nothing if that cannot be recorded", async () => {
   expect(errors.join()).toContain("full");
 });
 
-const rows = () => ledger.database.query("SELECT 1 FROM call_reads").all().length;
+const rows = () => ledger.database.query("SELECT 1 FROM call_told").all().length;
 test("what a call was told is kept while it can go on, and goes once it hangs up", async () => {
   const first = await withCall();
-  told("live-leg", SOURCE);
+  told("live-leg", [recapOf(SOURCE)]);
   expect((await first.end("media-recovery")).status).toBe(200);
   expect(rows()).toBe(1);
   await first.close();
+  // The daemon stopped, and the call can go on.
+  expect(rows()).toBe(1);
 
   const next = await withCall();
-  told("live-leg", SOURCE);
-  await next.close();
-  // The daemon stopped in the middle of the call.
+  told("live-leg", [recapOf(SOURCE)]);
   expect(rows()).toBeGreaterThan(0);
-
-  const last = await withCall();
-  connect("other", "other-call");
-  told("other", SOURCE);
-  expect((await last.end()).status).toBe(200);
-  // That of the other call stays.
-  expect(rows()).toBe(1);
-  await last.close();
+  expect((await next.end()).status).toBe(200);
+  expect(rows()).toBe(0);
+  await next.close();
 });
 
 test("reading what a Reset cleared costs no more than the calls there were", async () => {
