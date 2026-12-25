@@ -460,6 +460,16 @@ async function startDaemon(
   });
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  if (ledger.conversationMove.error)
+    console.error(
+      "Sessions were not joined into the main conversation. Overseer works as before, each session on its own, and tries again at the next start:",
+      errorMessage(ledger.conversationMove.error),
+    );
+  if (ledger.conversationMove.unreadableSessions)
+    console.error(
+      "These sessions joined the main conversation, but their events cannot be read there:",
+      ledger.conversationMove.unreadableSessions,
+    );
   for (const { sessionId, reason } of ledger.retireLegacyOperators())
     console.warn(
       "Legacy T3 session quarantined. Start a new session. Migration is blocked",

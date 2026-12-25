@@ -9427,7 +9427,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ledger.operatorGeneration(call.voiceSessionId)!.threadGeneration,
       );
       const recent = ledger.contextPointers.listPointers(call.voiceSessionId);
-      const index = renderLivePointerIndex(recent, { locale: sessionLocale(call.voiceSessionId) });
+      const index = renderLivePointerIndex(recent, {
+        locale: sessionLocale(call.voiceSessionId),
+        viewerSessionId: call.voiceSessionId,
+      });
       const delta =
         full || !connection.pointerSnapshot
           ? undefined
