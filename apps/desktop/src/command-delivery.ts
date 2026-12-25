@@ -23,8 +23,11 @@ export function createCommandDelivery(options: {
   send(message: unknown): Promise<SendResult>;
   /** A new connection to the leg that a command was sent to. */
   reconnect(command: CommandEnvelope): Promise<ControlIdentity>;
-  /** A message got no answer, so the connection may be dead without anybody having heard of it. */
-  unanswered(): void;
+  /**
+   * A message got no answer over the connection of this epoch, which may be dead without anybody
+   * having heard of it.
+   */
+  unanswered(epoch: number): void;
 }) {
   const { send } = options;
 
@@ -72,7 +75,7 @@ export function createCommandDelivery(options: {
       const result = await send(isEarlier ? { type: "client.command.lookup", command } : command);
       if (result.sent) return;
       const reason = result.reason ?? "Your message could not be sent.";
-      if (result.uncertain) options.unanswered();
+      if (result.uncertain) options.unanswered(epoch);
       if (isUndecided(result)) throw new Interrupted(reason);
       throw isEarlier ? new NeverArrived(reason) : new Error(reason);
     },

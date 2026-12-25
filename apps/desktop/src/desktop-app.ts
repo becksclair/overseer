@@ -2817,8 +2817,9 @@ async function dropConnection() {
 let receiptLeg: ConversationLeg | undefined;
 const { deliver, deliverOnce, deliverMessage } = createCommandDelivery({
   send: (message) => window.overseer.control.send(message),
-  unanswered() {
-    if (!identity || controlLost || running) return;
+  unanswered(epoch) {
+    // A later connection is not to blame, and a call keeps its own.
+    if (identity?.connectionEpoch !== epoch || controlLost || running) return;
     void dropConnection();
     void legConnection.check();
   },
@@ -4499,8 +4500,13 @@ function saveDraft() {
   const draft = [...outbox.unstored().map(({ text }) => text), taskInput.value]
     .filter(Boolean)
     .join("\n\n");
-  if (draft) localStorage.setItem(DRAFT_KEY, draft);
-  else localStorage.removeItem(DRAFT_KEY);
+  try {
+    if (draft) localStorage.setItem(DRAFT_KEY, draft);
+    else localStorage.removeItem(DRAFT_KEY);
+  } catch (error) {
+    // The storage is full. What is typed can still be sent.
+    console.error("The draft could not be stored", error);
+  }
 }
 function setDraft(text: string) {
   taskInput.value = text;

@@ -20,8 +20,8 @@ function setup() {
     owner,
     ran: [] as CommandEnvelope[],
     reconnected: [] as string[],
-    /** How often a message got no answer. */
-    unanswered: 0,
+    /** The connections over which a message got no answer. */
+    unanswered: [] as number[],
     /** What happens to the next commands. */
     losing: [] as ("command" | "answer" | "busy")[],
     /** Runs a command that was still on its way. */
@@ -56,7 +56,7 @@ function setup() {
       owner.connectionEpoch += 1;
       return owner;
     },
-    unanswered: () => void daemon.unanswered++,
+    unanswered: (epoch) => void daemon.unanswered.push(epoch),
   });
   const command = createDesktopCommand(
     { ...owner },
@@ -163,7 +163,7 @@ test.each(["answer", "command", "busy"] as const)(
     await Bun.sleep(5_000);
     expect(settled).toEqual(["Book the ferry"]);
     expect(place.daemon.ran.map((command) => command.taskId)).toEqual([taskId]);
-    expect(place.daemon.unanswered).toBe(lost === "busy" ? 0 : 1);
+    expect(place.daemon.unanswered).toEqual(lost === "busy" ? [] : [1]);
   },
 );
 
