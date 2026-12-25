@@ -1248,8 +1248,29 @@ try {
     await closeApp();
   } else if (whatsapp) {
     await mkdir("test-results", { recursive: true });
-    // The preview of the message lies over the grip.
-    await page.locator("#chat-drawer-toggle").press("Enter");
+    const chat = page.locator("#chat-drawer");
+    await chat.locator(".phone-inbox-preview").waitFor({ timeout: 6000 });
+    for (const [width, height] of [
+      [1194, 834],
+      [900, 700],
+      [420, 640],
+      [520, 720],
+    ]) {
+      await resize(width, height);
+      const covered = await chat.evaluate((drawer) => {
+        const cover = drawer.querySelector(".phone-inbox-preview").getBoundingClientRect();
+        const isCovered = (element) => {
+          const box = element.getBoundingClientRect();
+          return box.height > 0 && box.bottom > cover.top && box.top < cover.bottom;
+        };
+        const under =
+          ".chat-drawer__grip, .halo-conversation-heading, .plan-checklist, #search-chat";
+        return Array.from(drawer.querySelectorAll(under)).filter(isCovered).length;
+      });
+      assert.equal(covered, 0, `The preview covers the head of the chat at ${width}`);
+      await page.screenshot({ path: `test-results/whatsapp-preview-${width}.png` });
+    }
+    await page.locator("#chat-drawer-toggle").click();
     const arrival = page.locator(".phone-inbox-arrival");
     await arrival.waitFor({ timeout: 6000 });
     await arrival.click();
