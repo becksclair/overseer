@@ -6,6 +6,8 @@ import type { CommandOutcome, Ledger } from "./ledger.ts";
 import type { WatchRule, WatchRulesBroker } from "./watch-rules.ts";
 
 const APPROVAL_LIFETIME_MS = 2 * 60 * 1_000;
+/** A card for typed phone or tablet work also waits for an owner who left the app to come back. */
+export const RETURN_APPROVAL_LIFETIME_MS = 60 * 60 * 1_000;
 
 export type DaemonApprovalCommand = Extract<CommandEnvelope, { type: "ApprovalRespond" }>;
 
@@ -20,6 +22,11 @@ export interface DaemonToolScope extends DaemonToolOwner {
   dispatchId: string;
   threadGeneration: number;
   contextEpoch: number;
+  /**
+   * The connection a request typed on an enrolled phone or tablet came in on. It identifies that
+   * request across reconnects, for as long as the same owner has the conversation.
+   */
+  requestEpoch?: number;
 }
 
 export interface WatchRemovalApproval {
@@ -67,7 +74,7 @@ export function daemonToolScopeKey(scope: DaemonToolScope): string {
     scope.dispatchId,
     scope.threadGeneration,
     scope.contextEpoch,
-    scope.connectionEpoch,
+    scope.requestEpoch ?? scope.connectionEpoch,
     scope.ownerId,
   ]);
 }
@@ -184,7 +191,9 @@ export class DaemonToolApprovals {
         if (!rule || !ruleHash) return "missing";
 
         const approvalId = `daemon:watch:${randomUUID()}`;
-        const expiresAt = now + APPROVAL_LIFETIME_MS;
+        const expiresAt =
+          now +
+          (scope.requestEpoch === undefined ? APPROVAL_LIFETIME_MS : RETURN_APPROVAL_LIFETIME_MS);
         this.database
           .query(`
             INSERT INTO daemon_tool_approvals

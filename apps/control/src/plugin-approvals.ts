@@ -3,10 +3,11 @@ import {
   type OutgoingMessage,
   type PluginMcpApproval,
 } from "@overseer/protocol";
-import type {
-  DaemonApprovalCommand,
-  DaemonToolOwner,
-  DaemonToolScope,
+import {
+  RETURN_APPROVAL_LIFETIME_MS,
+  type DaemonApprovalCommand,
+  type DaemonToolOwner,
+  type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
@@ -26,6 +27,7 @@ export type PluginApprovalOutcome =
   | "approved"
   | "declined"
   | "unanswered"
+  | "away"
   | "withdrawn"
   | "over"
   | "screen_lost"
@@ -37,6 +39,7 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
   declined:
     "The owner saw the approval card and chose not to go ahead. That is their decision: nothing failed. It stands until they ask for this again.",
   unanswered: "The owner was shown an approval card and it closed with no answer.",
+  away: "The owner was away from the app. An approval card waited for them and expired with no answer, and they may never have seen it. Nothing was done.",
   withdrawn:
     "The approval card was withdrawn before the owner answered: the request it belonged to ended or changed, or another card replaced it.",
   over: "The request this call belonged to is over.",
@@ -138,8 +141,8 @@ export class PluginApprovals {
   #current(owner: DaemonToolOwner): Pending | undefined {
     const pending = this.#pending.get(owner.sessionId);
     if (
+      // The card itself knows whether its request survived a reconnect.
       pending?.owner.ownerId === owner.ownerId &&
-      pending.owner.connectionEpoch === owner.connectionEpoch &&
       pending.current()
     )
       return pending;
@@ -168,6 +171,11 @@ export class PluginApprovals {
        * what came of it.
        */
       ownerStays?: () => boolean;
+      /**
+       * Whether an owner who leaves the app can come back to this request. Its card then waits
+       * for them, until it is answered, cancelled or expires.
+       */
+      ownerReturns?: () => boolean;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -218,7 +226,11 @@ export class PluginApprovals {
         return approved;
       };
       if (decision === "allow") return settle(valid() ? "approved" : "over");
-      const ready = this.#pending.has(session) ? "busy" : screen(message);
+      const look = (): PluginApprovalScreen => {
+        const now = screen(message);
+        return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
+      };
+      const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);
       if (!valid()) return settle("over");
@@ -231,7 +243,13 @@ export class PluginApprovals {
         state: "pending",
         taskId: scope.taskId,
         approvalId: pluginApprovalPrefix + crypto.randomUUID(),
-        expiresAt: Date.now() + (message ? MESSAGE_APPROVAL_TTL_MS : APPROVAL_TTL_MS),
+        expiresAt:
+          Date.now() +
+          (options.ownerReturns?.()
+            ? RETURN_APPROVAL_LIFETIME_MS
+            : message
+              ? MESSAGE_APPROVAL_TTL_MS
+              : APPROVAL_TTL_MS),
         tool: "plugin_mcp_call",
         args: {
           plugin: safePlugin,
@@ -277,9 +295,13 @@ export class PluginApprovals {
         let settled = false;
         const lost = (): PluginApprovalOutcome | undefined => {
           if (!valid()) return "withdrawn";
-          if (Date.now() >= card.expiresAt) return "unanswered";
-          const now = screen(message);
+          if (Date.now() >= card.expiresAt)
+            return screen(message) === "no_screen" && options.ownerReturns?.()
+              ? "away"
+              : "unanswered";
+          const now = look();
           if (now === "ready") return undefined;
+          if (now === "outdated_app" && options.ownerReturns?.()) return now;
           return now === "busy" ? "withdrawn" : "screen_lost";
         };
         const finish = (result: PluginApprovalOutcome) => {

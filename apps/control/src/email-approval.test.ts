@@ -583,7 +583,7 @@ test("the Brain waits for the owner's answer, but hears at once what the owner a
     const waiting = await spawning;
     expect(waiting).toMatchObject({
       status: "running",
-      approvalCard: expect.stringContaining("waiting for their answer"),
+      approvalCard: expect.stringContaining("waiting for the owner's answer"),
     });
     // Something said between two waits is still unheard when the second one starts.
     await call("wait_agent", { targets: [waiting.agentId] });

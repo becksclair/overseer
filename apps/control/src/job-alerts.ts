@@ -13,7 +13,7 @@ const SEEN_WAIT_MS = 3_000;
 /** After a restart a phone that was on a call reconnects first, and hears the result there. */
 const START_DELAY_MS = 10_000;
 
-/** One row for each delegated job whose outcome the owner may not have been given yet. */
+/** One row for each delegated or typed job whose outcome the owner may not have been given yet. */
 export function migrateJobAlerts(database: Database): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS job_alerts (
@@ -55,21 +55,29 @@ type JobAlertsOptions = {
   /** Whether an app has this conversation open now. */
   appConnected: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
+  /** The card of a typed request that waits for the owner's answer now. */
+  approval?: (
+    sessionId: string,
+    taskId: string,
+    commandId: string,
+  ) => { approvalId: string; reason: string } | undefined;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
   startDelayMs?: number;
 };
 
 /**
- * Puts the outcome of a job that the owner delegated by voice into the phone inbox, from where it
- * alerts a locked phone, unless they were given it on the call or on a screen. What the job asks
- * them goes the same way. A job is checked only once no call is up, because until then it can still
+ * Puts the outcome of a job that the owner delegated by voice, or typed on their phone or tablet,
+ * into the phone inbox, from where it alerts a locked phone, unless they were given it on the call
+ * or on a screen. What the job asks them goes the same way. A job is checked only once no call is up, because until then it can still
  * be told there.
  */
 export class JobAlerts {
   readonly #database: Database;
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
+  /** Approvals live no longer than the daemon, so neither does the note that one was announced. */
+  readonly #announced = new Set<string>();
   #start: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
@@ -88,7 +96,7 @@ export class JobAlerts {
     }, this.options.startDelayMs ?? START_DELAY_MS);
   }
 
-  /** The owner delegated a job on their own voice call. */
+  /** The owner delegated a job on their own voice call, or typed it on their phone or tablet. */
   track(sessionId: string, taskId: string): void {
     this.#database.run(
       "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
@@ -161,16 +169,40 @@ export class JobAlerts {
     if (!row) return;
     const { session_id: sessionId, created_at: since } = row;
 
-    const delegation = ledger.delegationForTask(sessionId, taskId);
-    if (!delegation) return;
-    const { terminalEventSequence: terminalSequence } = delegation;
+    const job =
+      ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
+    if (!job) return;
+    const { terminalEventSequence: terminalSequence, commandId } = job;
+    const waitingCard = () => this.options.approval?.(sessionId, taskId, commandId);
+    const card = waitingCard();
     const request = terminalSequence ? null : ledger.projectedTaskRequest(sessionId, taskId);
     // A question that was answered, or that the job went past, is no longer open.
     const asked = request?.event.sequence;
-    for (const item of this.#unread(sessionId))
-      if (item.dedupeKey.startsWith(`job:${taskId}:`) && item.job?.eventSequence !== asked)
-        ledger.phoneErrands.markInboxItemReviewed(item.itemId, "acted");
+    for (const item of this.#unread(sessionId)) {
+      if (!item.dedupeKey.startsWith(`job:${taskId}:`)) continue;
+      const open = item.dedupeKey.startsWith(`job:${taskId}:card:`)
+        ? item.dedupeKey === `job:${taskId}:card:${card?.approvalId}`
+        : item.job?.eventSequence === asked;
+      if (!open) ledger.phoneErrands.markInboxItemReviewed(item.itemId, "acted");
+    }
     if (callActive(sessionId)) return;
+
+    if (card) {
+      if (this.#announced.has(card.approvalId) || this.options.appConnected(sessionId)) return;
+      // A connection that drops for a moment comes back by itself.
+      await this.#pause(this.options.seenWaitMs ?? SEEN_WAIT_MS);
+      if (this.#closed || callActive(sessionId) || this.options.appConnected(sessionId)) return;
+      if (waitingCard()?.approvalId !== card.approvalId) return;
+      this.#announced.add(card.approvalId);
+      this.#save(
+        this.#subject(row),
+        "needs_decision",
+        `${card.reason}\n\nOpen the conversation to approve or deny it. Nothing is done until you answer.`,
+        undefined,
+        `card:${card.approvalId}`,
+      );
+      return;
+    }
 
     if (!terminalSequence) {
       if (!request || request.event.sequence <= row.asked_sequence) return;
@@ -223,7 +255,7 @@ export class JobAlerts {
           .listErrands({ sessionId })
           .some(({ createdAt }) => createdAt >= since),
       },
-      delegation.commandId,
+      commandId,
     );
     // A new call can tell them, so the job is checked again when that one ends.
     if (this.#closed || callActive(sessionId)) return;
@@ -256,6 +288,7 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
+    about = String(eventSequence ?? "workers"),
   ) {
     const itemId = crypto.randomUUID();
     const now = Date.now();
@@ -284,7 +317,7 @@ export class JobAlerts {
       createdAt: at,
       updatedAt: at,
       expiresAt: new Date(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
-      dedupeKey: `job:${key}:${eventSequence ?? "workers"}`,
+      dedupeKey: `job:${key}:${about}`,
     });
   }
 
@@ -303,8 +336,9 @@ export class JobAlerts {
   /** The job in the owner's own words. */
   #request({ session_id, task_id }: JobRow): string {
     const { ledger } = this.options;
-    const delegation = ledger.delegationForTask(session_id, task_id);
-    const dispatch = delegation && ledger.taskDispatchForCommand(delegation.commandId);
+    const job =
+      ledger.delegationForTask(session_id, task_id) ?? ledger.taskOutcome(session_id, task_id);
+    const dispatch = job && ledger.taskDispatchForCommand(job.commandId);
     return dispatch?.instruction.trim() || "Your request";
   }
 
@@ -342,14 +376,19 @@ export class JobAlerts {
     while (!seen() && !this.#closed && this.options.appConnected(session_id)) {
       const left = deadline - Date.now();
       if (left <= 0) break;
-      const { promise, resolve } = Promise.withResolvers<void>();
-      const timer = setTimeout(resolve, left);
-      this.#seenWaiters.add(resolve);
-      await promise;
-      clearTimeout(timer);
-      this.#seenWaiters.delete(resolve);
+      await this.#pause(left);
     }
     return seen();
+  }
+
+  /** Ends early when the owner sees something or this closes. */
+  async #pause(ms: number): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(resolve, ms);
+    this.#seenWaiters.add(resolve);
+    await promise;
+    clearTimeout(timer);
+    this.#seenWaiters.delete(resolve);
   }
 }
 

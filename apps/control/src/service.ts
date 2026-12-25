@@ -628,6 +628,8 @@ export type ControlServiceOptions = {
   onPluginApproval?: (change: PluginApprovalChange) => void;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
   onApprovalScreen?: (sessionId: string) => void;
+  /** An action of the daemon itself may now wait for the owner's approval. */
+  onApprovalWaiting?: (sessionId: string) => void;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
@@ -1757,8 +1759,58 @@ export function createControlService(options: ControlServiceOptions = {}) {
     task: Pick<DaemonToolScope, "taskId" | "dispatchId">,
     confirmingSocket?: ServerWebSocket<SocketData>,
   ): DaemonToolScope | undefined {
-    const context = daemonToolContext(sessionId, confirmingSocket);
-    return context && { ...context, taskId: task.taskId, dispatchId: task.dispatchId };
+    const requestEpoch = keptRequestEpoch(sessionId, task.dispatchId);
+    const context =
+      daemonToolContext(sessionId, confirmingSocket) ??
+      (requestEpoch !== undefined && !confirmingSocket ? awayContext(sessionId) : undefined);
+    return (
+      context && {
+        ...context,
+        taskId: task.taskId,
+        dispatchId: task.dispatchId,
+        ...(requestEpoch !== undefined && { requestEpoch }),
+      }
+    );
+  }
+  /**
+   * Work that the owner typed on their phone or tablet belongs to that device and conversation,
+   * not to the connection it came in on. Leaving the app, locking the screen or losing the network
+   * does not end it. A phone call in the same conversation is not its owner.
+   */
+  function keptRequestEpoch(sessionId: string, dispatchId: string): number | undefined {
+    if (
+      options.isPhoneCallSession?.(sessionId) === true ||
+      (options.sessionTrustTier?.(sessionId) ?? "owner") !== "owner" ||
+      !ledger.actionSession(sessionId)?.deviceId
+    )
+      return;
+    return ledger.typedDeviceRequestEpoch(sessionId, dispatchId);
+  }
+  /** The enrolled device that owns the conversation, while it is not connected. */
+  function awayContext(sessionId: string): OpenAiCallRequest["toolContext"] {
+    const session = ledger.actionSession(sessionId);
+    const generation = ledger.operatorGeneration(sessionId);
+    if (!session?.deviceId || !generation || targetFor(session, false)?.socket) return;
+    return {
+      sessionId,
+      connectionEpoch: session.epoch,
+      ownerId: `android:${session.deviceId}`,
+      threadGeneration: generation.threadGeneration,
+      contextEpoch: generation.contextEpoch,
+    };
+  }
+  /** Whether the owner of this typed request can be away now and still come back to it. */
+  function ownerReturns(expected: DaemonToolScope): boolean {
+    return (
+      sameDispatchOwner(expected) &&
+      keptRequestEpoch(expected.sessionId, expected.dispatchId) !== undefined
+    );
+  }
+  function ownerAway(sessionId: string, dispatchId: string): boolean {
+    return (
+      !targetFor(ledger.actionSession(sessionId), false)?.socket &&
+      keptRequestEpoch(sessionId, dispatchId) !== undefined
+    );
   }
   function daemonToolScope(
     sessionId: string,
@@ -1893,12 +1945,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     active: DaemonToolScope | undefined,
     message: OutgoingMessage | undefined,
   ): PluginApprovalScreen {
-    if (!socket?.data.pluginApprovalCards) return "no_screen";
-    if (!showsMessage(socket.data, message)) return "outdated_app";
+    if (socket && !socket.data.pluginApprovalCards) return "no_screen";
+    if (socket && !showsMessage(socket.data, message)) return "outdated_app";
     const taken =
       (active && codingApprovals.currentCard(active)) ||
       daemonTools.currentCard(owner, active)?.state === "pending";
-    return taken ? "busy" : "ready";
+    if (taken) return "busy";
+    return socket ? "ready" : "no_screen";
   }
 
   function messageApprovalScreen(sessionId: string): MessageApprovalScreen {
@@ -2003,7 +2056,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const effectiveTrustTier: TrustTier =
       trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
     const ownerShowsActions = () =>
-      targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards === true;
+      targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards ===
+        true || ownerAway(sessionId, dispatchId);
     const binding = daemonTools.bind(
       trigger,
       resolveCurrentScope ??
@@ -2026,6 +2080,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
           if (socket) sendApprovalCards(socket);
           options.workGraph?.markDirty(sessionId);
+          options.onApprovalWaiting?.(sessionId);
         }
         return result;
       },
@@ -6810,21 +6865,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerToolsAllowed && ledger.operatorGeneration(sessionId)?.driver === "brain"
           ? targetFor(ledger.actionSession(sessionId))
           : undefined;
+      // What the phone supports is not known while it is away. It is checked when a tool is used.
+      const deviceAway = !!device?.session && ownerAway(sessionId, dispatchId);
       const actions: OperatorToolBinding = {
-        tools: device?.socket
-          ? deviceTools(device.session.owner, !!device.socket.data.intentActions)
-          : [],
+        tools:
+          device?.session && (device.socket || deviceAway)
+            ? deviceTools(device.session.owner, deviceAway || !!device.socket?.data.intentActions)
+            : [],
         async invoke(name, args, call) {
-          if (!device?.socket || !(await admissionAccepted)) return denied;
+          if (!device?.session || !(device.socket || deviceAway) || !(await admissionAccepted))
+            return denied;
+          // Typed work outlives a connection. An action without one then says that it had none.
           const active = () =>
             isOwnerCurrent() &&
             !call.signal?.aborted &&
-            targetFor(ledger.actionSession(sessionId))?.socket === device.socket;
+            (ownerReturns(expected) ||
+              targetFor(ledger.actionSession(sessionId))?.socket === device.socket);
           if (!active()) return denied;
           const result = await deviceAction(
             sessionId,
             device.session.owner,
-            !!device.socket.data.intentActions,
+            deviceAway || !!device.socket?.data.intentActions,
             name,
             args,
             call.signal,
@@ -7120,6 +7181,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sameOwner() &&
                 ownerTrusted() &&
                 (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
+              ownerReturns: () => ownerTrusted() && ownerReturns(expected),
             },
           )
         : undefined;
@@ -7856,6 +7918,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }
       }
+    },
+    daemonToolScopeForDispatch,
+    /** The card of this typed request that waits for its owner, whether or not they are there. */
+    waitingApproval(sessionId: string, taskId: string, dispatchId: string) {
+      const scope = daemonToolScopeForDispatch(sessionId, { taskId, dispatchId });
+      if (scope?.requestEpoch === undefined) return;
+      const plugin = pluginApprovals.currentCard(scope);
+      if (plugin?.taskId === taskId) return plugin;
+      const active = daemonToolScope(sessionId);
+      const card = active?.dispatchId === dispatchId && daemonTools.currentCard(scope, active);
+      return card && card.state === "pending" ? card : undefined;
     },
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {

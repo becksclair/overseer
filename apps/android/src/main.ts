@@ -298,8 +298,6 @@ type NativeBridge = {
   sendScreenControl(options: ScreenControl): Promise<{ sent: boolean }>;
   sendControl(options: { message: string }): Promise<{ sent: boolean }>;
   disconnectControl(options?: { afterVoice: boolean }): Promise<{ closed: boolean }>;
-  /** Android only. While work runs or waits, a short trip out of the app keeps the connection. */
-  keepControl(options: { working: boolean }): Promise<void>;
   /** iPad only. */
   setAppearance(options: { appearance: string }): Promise<void>;
   createOpenAiCall(options: {
@@ -494,8 +492,6 @@ let suspended = false;
 let enrolled = false;
 let appReady = false;
 let foregroundEpoch = new AbortController();
-let keepingControl = false;
-const typedTaskIds = new Set<string>();
 let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
@@ -1129,17 +1125,6 @@ function updateComposer() {
   sendTaskButton.disabled =
     taskInput.disabled || !instruction || (!!submittingTaskId && btwQuestion === null);
   renderWaitingMessages(heldTasks.list());
-  // A job handed over on a call goes on without the connection, and alerts the phone for its card.
-  const unfinished = [
-    activeTaskId,
-    actionApprovalCard.waitingTaskId(),
-    ...heldTasks.list().map(({ taskId }) => taskId),
-  ];
-  const working = !!submittingTaskId || unfinished.some((id) => !!id && typedTaskIds.has(id));
-  if (!isIPad && working !== keepingControl) {
-    keepingControl = working;
-    void Native.keepControl({ working }).catch(showError);
-  }
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   const thinking =
@@ -1887,7 +1872,6 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       updateComposer();
       return;
     case "TaskAccepted":
-      if (event.taskId && event.payload.submission) typedTaskIds.add(event.taskId);
       if (!event.payload.queued) acceptedTaskId = activeTaskId = event.taskId;
       else if (activeTaskId === event.taskId) activeTaskId = undefined;
       updateComposer();
@@ -1947,7 +1931,6 @@ function receiveActionApproval(raw: unknown) {
   )
     return;
   actionApprovalCard.show(card);
-  updateComposer();
   if (card) chatDrawerController.reveal();
 }
 

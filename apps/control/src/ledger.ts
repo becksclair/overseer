@@ -4775,6 +4775,48 @@ export class Ledger {
     return this.taskDispatch(commandId);
   }
 
+  /**
+   * The connection that a request typed on an enrolled phone or tablet came in on, while the same
+   * owner still has the conversation. A release or a handoff since then ends it for good.
+   */
+  typedDeviceRequestEpoch(sessionId: string, commandId: string): number | undefined {
+    return this.database
+      .query<{ epoch: number }, [string, string]>(`
+        SELECT dispatch.connection_epoch AS epoch
+        FROM task_dispatches dispatch
+        JOIN command_receipts receipt ON receipt.command_id = dispatch.command_id
+        JOIN session_events accepted ON accepted.event_id = 'accepted:' || dispatch.command_id
+        WHERE dispatch.command_id = ?2 AND dispatch.session_id = ?1
+          AND receipt.envelope_json ->> '$.source' = 'android'
+          AND NOT EXISTS (
+            SELECT 1 FROM session_events INDEXED BY session_events_type
+            WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
+              AND sequence > accepted.sequence
+              AND envelope_json ->> '$.payload.owner' IS NOT 'android'
+          )
+      `)
+      .get(sessionId, commandId)?.epoch;
+  }
+
+  /** The latest request that a task ID was used for, and the event that ended it. */
+  taskOutcome(
+    sessionId: string,
+    taskId: string,
+  ): { commandId: string; terminalEventSequence: number | null } | null {
+    return this.database
+      .query<{ commandId: string; terminalEventSequence: number | null }, [string, string]>(`
+        SELECT command_id AS commandId, (
+          SELECT max(sequence) FROM session_events INDEXED BY session_events_task_projection
+          WHERE session_id = ?1 AND event_type IN ('TaskCompleted', 'TaskFailed', 'TaskCancelled')
+            AND json_extract(envelope_json, '$.taskId') = ?2
+            AND command_id = task_dispatches.command_id
+        ) AS terminalEventSequence
+        FROM task_dispatches WHERE session_id = ?1 AND task_id = ?2
+        ORDER BY created_at DESC LIMIT 1
+      `)
+      .get(sessionId, taskId);
+  }
+
   /** A pending task, or a queued one while no other task holds the slot, becomes dispatching. */
   claimTaskDispatch(commandId: string): TaskDispatch | null {
     const now = new Date().toISOString();

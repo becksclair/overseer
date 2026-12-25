@@ -3476,14 +3476,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   /**
-   * What a held request's turn starts with, or undefined while its owner is not connected. A phone
-   * call in the same conversation is not its owner.
+   * What a held request's turn starts with, or undefined while its owner is not there for it. One
+   * typed on a phone or tablet runs while they are away. A phone call in the same conversation is
+   * not its owner.
    */
   const heldRequest = (task: TaskDispatch) => {
     if (!task.needsOwner) return {};
-    const context = service.currentDaemonToolContext(task.sessionId);
-    if (!context || sessionTrustTier(task.sessionId) !== "owner") return;
-    const scope = { ...context, taskId: task.taskId, dispatchId: task.commandId };
+    const scope = service.daemonToolScopeForDispatch(task.sessionId, {
+      taskId: task.taskId,
+      dispatchId: task.commandId,
+    });
+    if (!scope || sessionTrustTier(task.sessionId) !== "owner") return;
     return { foregroundTools: { scope, trigger: "user" as const } };
   };
 
@@ -3684,6 +3687,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
+    approval: (sessionId, task, dispatch) => service.waitingApproval(sessionId, task, dispatch),
     onError: options.onError,
     ...options.jobAlertTiming,
   });
@@ -5760,7 +5764,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
+      onApprovalWaiting: (sessionId) => jobAlerts.changed(sessionId),
       onPluginApproval: (change) => {
+        jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
         options.openAiRealtime?.noteWatch?.({
@@ -5771,6 +5777,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onApprovalScreen: (sessionId) => {
+        jobAlerts.changed(sessionId);
         const connection = openAiConnections.get(sessionId);
         if (connection)
           noteSendApproval(sessionId, connection).catch((error: unknown) =>
@@ -7450,6 +7457,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // TaskSteer contains private owner instructions, not a decision-card response.
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
+          // The owner can leave the app at any time, and the work goes on without them.
+          if (command.source === "android" && isPrivateConversation(command.sessionId))
+            jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") return drainSoon();
           await dispatchPending(pending, {
             foregroundTools: foregroundToolScope && {
