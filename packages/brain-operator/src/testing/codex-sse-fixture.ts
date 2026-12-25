@@ -52,7 +52,9 @@ export function startCodexSseFixture() {
   let cancelled = 0;
   let completed = 0;
   let redirectTo: string | undefined;
-  let failure: { status: number; body: string } | undefined;
+  let failure:
+    | { status: number; body: string; when?: (lastUserText: string) => boolean }
+    | undefined;
   let held: string | undefined;
   let signed = false;
   let reported: Item | undefined;
@@ -142,7 +144,8 @@ export function startCodexSseFixture() {
         unspoken: JSON.stringify(input.filter((i) => i.role !== "assistant")),
       });
       // Recorded first, so a request the provider refuses still shows what it asked for.
-      if (failure) return new Response(failure.body, { status: failure.status });
+      if (failure && (failure.when?.(lastUserText) ?? true))
+        return new Response(failure.body, { status: failure.status });
       started.shift()?.();
       const id = `${++responses}`;
       // Pi ends the input with its reasoning settings; the turn is the item before them.
@@ -241,9 +244,9 @@ export function startCodexSseFixture() {
         calls.map(({ name, args }) => ({ name, args: JSON.stringify(args) })),
       );
     },
-    /** Answers every request with `status` and `body`, as a provider error would. */
-    fail(status: number, body: string) {
-      failure = { status, body };
+    /** Answers requests with `status` and `body`, as a provider error would: all, or those `when` picks. */
+    fail(status: number, body: string, when?: (lastUserText: string) => boolean) {
+      failure = { status, body, ...(when && { when }) };
     },
     /**
      * Streams the first event of the answer to `text`, then holds the rest until the client
