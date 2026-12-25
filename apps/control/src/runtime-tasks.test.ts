@@ -17,7 +17,7 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
-import type { OperatorModelChoice } from "@overseer/protocol";
+import type { OperatorModelChoice, Sources } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
 import type { PluginManager } from "./plugin-manager.ts";
@@ -26,6 +26,8 @@ import { PortableMcpPool, type PortableMcpCallAuthorization } from "./portable-m
 import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { recordedSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -268,6 +270,94 @@ const resetIsRefused = async ({
   const second = await inbox.type("error");
   expect([first.commandId, second.commandId]).toEqual(["meanwhile", "reset"]);
 };
+
+test.each([
+  { drewOn: "a camera", sources: "kept-out", isUp: true, causes: ["context"] },
+  { drewOn: "a camera", sources: "kept-out", isUp: false, causes: ["context"] },
+  { drewOn: "nothing outside", sources: [], isUp: true, causes: [] },
+] as const)(
+  "a late result that drew on $drewOn limits the call that hears it (up as it comes: $isUp)",
+  async ({ sources, isUp, causes }) => {
+    const operator = new FakeOperator();
+    const gateway = new FakeOpenAiRealtime();
+    const job = await voiceTask(operator, { openAiRealtime: gateway });
+    const { runtime, session, types } = job;
+    const { ledger } = runtime;
+    const { connectionEpoch } = session;
+    try {
+      const { taskId } = ledger.replay("voice-1", 0).events.find((e) => e.type === "TaskAccepted")!;
+      recordTaskSources(ledger.database, "voice-1", taskId!, sources);
+      operatorReply(operator, "reply", "The shed holds a marzipan submarine.");
+      await until(() => types().includes("AssistantTurnFinal"));
+      await openAiCall(runtime, "DELETE", { connectionEpoch });
+      gateway.providerSessionId = "rtc_next";
+      if (isUp) await openAiCall(runtime, "POST", { connectionEpoch });
+      operatorFinish(operator, "done");
+      await until(() =>
+        Boolean(
+          ledger.database
+            .query("SELECT 1 FROM client_deliveries WHERE delivery_id LIKE 'late-outcome-%'")
+            .get(),
+        ),
+      );
+      if (!isUp) await openAiCall(runtime, "POST", { connectionEpoch });
+      expect(
+        ledger.database
+          .query("SELECT cause FROM hindsight_call_limits WHERE provider_session_id = 'rtc_next'")
+          .all(),
+      ).toEqual(causes.map((cause) => ({ cause })));
+    } finally {
+      await job.close();
+    }
+  },
+);
+
+test("a late result that no call was up for limits none after a Reset", async () => {
+  const operator = new FakeOperator();
+  const gateway = new FakeOpenAiRealtime();
+  const job = await voiceTask(operator, { openAiRealtime: gateway });
+  const { runtime, inbox, session, types } = job;
+  const { ledger } = runtime;
+  const { connectionEpoch } = session;
+  try {
+    const { taskId } = ledger.replay("voice-1", 0).events.find((e) => e.type === "TaskAccepted")!;
+    recordTaskSources(ledger.database, "voice-1", taskId!, "kept-out");
+    operatorReply(operator, "reply", "The shed holds a marzipan submarine.");
+    await until(() => types().includes("AssistantTurnFinal"));
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    operatorFinish(operator, "done");
+    const delivered = () =>
+      ledger.database
+        .query<{ recipientId: string; owner: string; cursor: number }, []>(
+          `SELECT recipient_id AS recipientId, owner, cursor FROM client_deliveries
+           WHERE delivery_id LIKE 'late-outcome-%'`,
+        )
+        .get();
+    await until(() => Boolean(delivered()));
+    const { recipientId, owner, cursor } = delivered()!;
+    ledger.acknowledgeClientDelivery({
+      voiceSessionId: "voice-1",
+      recipientId,
+      owner,
+      connectionEpoch,
+      expectedThreadGeneration: 1,
+      expectedContextEpoch: 1,
+      throughCursor: cursor,
+      receipt: "local_client",
+    });
+    inbox.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+    await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+    gateway.providerSessionId = "rtc_next";
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    expect(
+      ledger.database
+        .query("SELECT cause FROM hindsight_call_limits WHERE provider_session_id = 'rtc_next'")
+        .all(),
+    ).toEqual([]);
+  } finally {
+    await job.close();
+  }
+});
 
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
@@ -3523,6 +3613,76 @@ describe("sending work back to the operator", () => {
       expect(openAiRealtime.backgrounds[1]!.brief).toBe("Alpha facts");
     } finally {
       await close();
+    }
+  });
+
+  test("a T3 task has the sources of the background and the location that go with its prompt", async () => {
+    const fixture = await localCallFixture(
+      { liveContextEnabled: true, startupReads: true, fetchLocalWeather: async () => undefined },
+      "t3",
+    );
+    const { gateway, runtime, manager, operator, ledger } = fixture;
+    // What is recorded by the time the worker is sent the prompt.
+    let atSend: Sources | undefined;
+    const dispatch = operator.dispatch.bind(operator);
+    operator.dispatch = async (action) => {
+      const { taskId } = ledger.taskDispatchForCommand(action.commandId)!;
+      atSend = recordedSources(ledger.database, "voice-1", taskId);
+      return dispatch(action);
+    };
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const lane = () => [...manager.operators.values()].find((worker) => worker !== operator);
+      await until(() => lane()?.actions.length === 1);
+      operatorReply(lane()!, "unread", "Inma asked whether dinner is still at 8pm");
+      operatorFinish(lane()!, "unread-done");
+      await until(() => gateway.backgrounds.length === 1);
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "reply",
+        name: "delegate_to_operator",
+        instruction: "Draft a reply to Inma",
+      });
+      await until(() => operator.actions.length > 0);
+      expect(JSON.stringify(operator.actions[0])).toContain("dinner is still at 8pm");
+      expect(atSend).toContainEqual(expect.objectContaining({ kind: "whatsapp" }));
+      expect(atSend).toContainEqual(expect.objectContaining({ kind: "location" }));
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("an addition sent from a place adds it to the sources of a T3 task", async () => {
+    const fixture = await localCallFixture({ fetchLocalWeather: async () => undefined }, "t3");
+    const { runtime, operator, ledger } = fixture;
+    const ask = (providerCallId: string, name: "delegate_to_operator" | "steer_operator") =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId,
+        name,
+        instruction: "Water the plants",
+      });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await ask("water", "delegate_to_operator");
+      await until(() => operator.actions.length === 1);
+      const { commandId } = operator.actions[0]!;
+      const { taskId } = ledger.taskDispatchForCommand(commandId)!;
+      expect(recordedSources(ledger.database, "voice-1", taskId)).toEqual([]);
+
+      await call.located();
+      await ask("and-ferns", "steer_operator");
+      await until(() => operator.actions.length === 2);
+      expect(recordedSources(ledger.database, "voice-1", taskId)).toContainEqual(
+        expect.objectContaining({ kind: "location" }),
+      );
+    } finally {
+      await fixture.close();
     }
   });
 

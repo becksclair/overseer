@@ -386,6 +386,7 @@ describe("pointers across legs", () => {
   test("opening tells when turns are left out, however many tool calls lie between them", async () => {
     startSession(ledger, "monday");
     startSession(ledger, "friday");
+    ledger.subagents.sourcesOf = () => [];
     helper("monday", "helper");
     const say = (role: "user" | "assistant" | "toolResult", content: object[]) =>
       ledger.subagents.transcripts.commit("subagent:helper", {

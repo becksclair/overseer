@@ -60,7 +60,7 @@ import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
+import { keepsTaskOutOfRecaps, linkWork, settleSource, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -229,7 +229,12 @@ import {
   localMediaLinks,
   spokenRichReply,
 } from "@overseer/operator-contract/display";
-import { brainCapabilitiesFor, brainEffortOverride, driverOf } from "./operator-drivers.ts";
+import {
+  brainCapabilitiesFor,
+  brainEffortOverride,
+  driverOf,
+  type OperatorDriver,
+} from "./operator-drivers.ts";
 import { isForegroundSelection } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
@@ -259,6 +264,12 @@ import {
   recordedSources,
   recordSources,
   snapshotSources,
+  hiddenReplies,
+  isHiddenTask,
+  askedSources,
+  recapLinks,
+  REPLY_NOT_SHOWN,
+  titleOnly,
   type LaterCall,
 } from "./source-labels.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
@@ -1220,6 +1231,12 @@ const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ k
 /** The same for what a call is told without a turn having asked for it. */
 const given = (...kinds: SourceKind[]) => asCarried(from(...kinds));
 
+const surroundingSources = (surroundings: CallSurroundings | undefined): Sources[] => [
+  surroundings?.location ? from("location") : [],
+  surroundings?.weather ? from("location", "web") : [],
+  surroundings?.motion ? from("location") : [],
+];
+
 const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
   from(source === "connector" ? "connector" : "coding");
 
@@ -1930,7 +1947,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? callIdForUsage(connection)
       : undefined;
   };
+  // A task that asks for the transcript gets what the call that is up said, and no other one's.
   ledger.liveCallId = liveCallId;
+  /**
+   * A client speaks a late result into the call that is up, or else may into the next one. That
+   * call is limited by what the result drew on.
+   */
+  const lateResults = new Map<string, Set<"context" | "unrecorded">>();
+  const limitByLateResults = (sessionId: string, providerSessionId: string) => {
+    for (const cause of lateResults.get(sessionId) ?? [])
+      setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, cause));
+    lateResults.delete(sessionId);
+  };
+  ledger.onLateResult = (sessionId, information) => {
+    const sources = joinSources(
+      ledger
+        .lateResultTasks(sessionId, information)
+        .map((id) => recordedSources(ledger.database, sessionId, id)),
+    );
+    if (areNamed(sources)) return;
+    const waiting = lateResults.get(sessionId) ?? new Set();
+    // "unknown" is from before sources were recorded, which only memory has to leave out.
+    lateResults.set(sessionId, waiting.add(sources === "kept-out" ? "context" : "unrecorded"));
+    const connection = openAiConnections.get(sessionId);
+    if (connection && (connection.state !== "closed" || connection.pendingMediaReplacement))
+      limitByLateResults(sessionId, connection.providerSessionId);
+  };
   /**
    * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
    * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
@@ -2241,7 +2283,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } as const;
       callEpisodes.save(episode);
       unlinkWork(ledger.database, recap);
-      linkWork(ledger.database, recap, sources);
+      linkWork(ledger.database, recap, recapLinks(ledger.database, recap.sessionId, sources));
       // An indexing failure must not discard the episode or block hangup. Fork eligibility
       // needs separate provider storage/finalization evidence, not just a provider ID.
       try {
@@ -2279,6 +2321,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const turnIds: string[] = [];
     const excludedTaskIds = new Set<string>();
     const askedInCall = new Map<string, boolean>();
+    const isHiddenTurn = hiddenReplies(ledger.database, sessionId);
     /** Last words can ask for work after the call closed, so what was asked aloud goes by its leg. */
     const wasAskedInCall = (id: string) => {
       let asked = askedInCall.get(id);
@@ -2310,12 +2353,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         event.ingestionPolicy !== "exclude"
       ) {
         const role = event.type === "UserTurnFinal" ? "user" : "assistant";
+        // What was cleared is left out: no words and no source, only that something was said.
         if (cleared.hides(event)) {
           turns.push({ role, text: "", createdAt: event.createdAt, isHidden: true });
           continue;
         }
-        turns.push({ role, text: event.payload.text, createdAt: event.createdAt });
-        turnIds.push(event.eventId);
+        const isHidden = isHiddenTurn({ ...event, taskId: event.taskId ?? null });
+        turns.push({
+          role,
+          text: event.payload.text,
+          createdAt: event.createdAt,
+          ...(isHidden && { isHidden }),
+        });
+        // What the recap does not see does not count as its source.
+        if (!isHidden) turnIds.push(event.eventId);
       } else if (
         event.taskId &&
         !excludedTaskIds.has(event.taskId) &&
@@ -2356,15 +2407,56 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return undefined;
       }
     })();
-    return {
-      conversation: {
-        turns,
-        tasks: [...tasksById.values()],
-        locale: sessionLocale(sessionId),
-        ...(assistantName ? { assistantName } : {}),
-      },
-      sources: [...tasksById.keys(), ...turnIds],
+    const all = {
+      turns,
+      tasks: [...tasksById.values()],
+      locale: sessionLocale(sessionId),
+      ...(assistantName ? { assistantName } : {}),
     };
+    const hiddenTasks = new Set(
+      [...tasksById.keys()].filter((id) => isHiddenTask(ledger.database, sessionId, id)),
+    );
+    const tasks = [...tasksById].map(([id, task]) =>
+      hiddenTasks.has(id) && task.summary !== undefined
+        ? { status: task.status, title: task.title, isHidden: true }
+        : task,
+    );
+    const isPartial = [...turns, ...tasks].some((said) => "isHidden" in said && said.isHidden);
+    return {
+      /** For what a model reads later: her recap. */
+      conversation: isPartial
+        ? {
+            ...all,
+            turns: turns.map((turn) => (turn.isHidden ? { ...turn, text: REPLY_NOT_SHOWN } : turn)),
+            tasks,
+          }
+        : all,
+      /** For what only the owner reads, the brief on the card, where that differs. */
+      whole: isPartial
+        ? {
+            ...all,
+            turns: turns.map(({ role, text, createdAt }) => ({ role, text, createdAt })),
+          }
+        : undefined,
+      sources: [
+        // Without a summary, or with one that is hidden, the recap has only the title of a task.
+        ...[...tasksById].map(([id, task]) =>
+          task.summary === undefined || hiddenTasks.has(id) ? titleOnly(id) : id,
+        ),
+        ...turnIds,
+      ],
+    };
+  };
+  /** Her recap is written from what may be read later, and the owner's brief from the whole call. */
+  const refineCall = async (
+    input: Parameters<typeof refineCallEpisodeWithBrain>[0],
+    whole: ReturnType<typeof callConversation>["whole"],
+  ) => {
+    const [recap, own] = await Promise.all([
+      refineCallEpisodeWithBrain(input),
+      whole && refineCallEpisodeWithBrain({ ...input, ...whole }),
+    ]);
+    return { episode: recap?.episode, ownerBrief: (whole ? own : recap)?.ownerBrief };
   };
   const trackRefine = (
     job: Promise<void>,
@@ -2408,7 +2500,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const cleared = readCleared(ledger.database, sessionId);
     if (endedAt <= cleared.at) return;
-    const { conversation, sources } = callConversation(
+    const { conversation, whole, sources } = callConversation(
       sessionId,
       new Set([
         ...(connection.providerSessionIds ?? []),
@@ -2445,7 +2537,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!refiner || closing) return;
     const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
     const isCurrent = () => readCleared(ledger.database, sessionId).at < baseline.startedAt;
-    const job = refineCallEpisodeWithBrain({
+    const input = {
       usageCall,
       brain: refiner.brain,
       model: refiner.model,
@@ -2453,9 +2545,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...conversation,
       mayAsk: isCurrent,
       signal: episodeRefinerAbort.signal,
-    })
+    };
+    const job = refineCall(input, whole)
       .then((refined) => {
-        if (!refined || closing) return;
+        if (closing) return;
         // Never recreate a deleted episode, even if a session ID was reused during refinement.
         if (
           !ledger.database
@@ -2488,7 +2581,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       publishCall(sessionId, callId);
       return;
     }
-    const { conversation } = callConversation(sessionId, new Set(call.legs), {
+    // Only the owner's brief is written here, so it is written from the whole call.
+    const { conversation, whole = conversation } = callConversation(sessionId, new Set(call.legs), {
       startedAt: call.startedAt,
       endedAt: call.endedAt,
     });
@@ -2497,7 +2591,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: call.legs.at(-1)!,
       startedAt: call.startedAt,
       endedAt: call.endedAt,
-      ...conversation,
+      ...whole,
     });
     if (!baseline) {
       publishCall(sessionId, callId);
@@ -2510,7 +2604,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       brain: refiner.brain,
       model: refiner.model,
       baseline,
-      ...conversation,
+      ...whole,
       mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
       signal: episodeRefinerAbort.signal,
     })
@@ -3773,6 +3867,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       delete connection.pointerSnapshot;
       connection.deliveredPeeks?.clear();
     }
+    // A result from before it limits no call that comes now.
+    lateResults.delete(sessionId);
     // What was asked for at the end of a call can still wait for earlier work.
     for (const [leg, ended] of hungUpCalls)
       if (ended.sessionId === sessionId) hungUpCalls.delete(leg);
@@ -4847,6 +4943,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 foregroundTools?.isCurrent
               )
                 claimed.voiceTools = binding;
+              const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+              const sent = cued.kind === "prompt" ? cued : undefined;
+              recordTold(claimed, driverOf(operator.target), [
+                asked
+                  ? askedSources(ledger.database, claimed.sessionId, asked.providerSessionId)
+                  : [],
+                sent?.transcriptTail?.sources ?? [],
+                currentTrustTier === "owner" ? (background?.sources ?? []) : [],
+                sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
+              ]);
               result = await operator.dispatch(cued, {
                 ...taskContext(claimed, operator, currentTrustTier),
                 ...(readResults && { background: readResults }),
@@ -4906,6 +5012,31 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return binding.invoke(name, args, call);
     },
   });
+
+  /**
+   * A T3 worker sees no camera or screen, so it can only repeat what it was told. That is recorded
+   * before it is told, since the answer to a send may never come. A Brain task is recorded by what
+   * it reads.
+   */
+  const recordTold = (
+    task: { sessionId: string; taskId: string },
+    driver: OperatorDriver | undefined,
+    told: readonly Sources[],
+  ) => {
+    if (driver === "brain") return;
+    const sources = joinSources(told);
+    // Unknown here means that a part of it is from before sources were recorded.
+    recordTaskSources(
+      ledger.database,
+      task.sessionId,
+      task.taskId,
+      sources === "unknown" ? "unrecorded" : sources,
+    );
+  };
+
+  /** What the device context of a prompt draws on: what this call knows of its surroundings. */
+  const deviceSources = (sessionId: string): Sources =>
+    joinSources(surroundingSources(currentVoice(sessionId)?.surroundings));
 
   /** Records the operator's answer to the task's prompt. */
   const recordDispatch = (
@@ -5247,6 +5378,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             followupTrustTier === "external_phone"
               ? { ...action, deviceContext: undefined, background: undefined }
               : action;
+          if (safeAction.deviceContext)
+            recordTold(task, driverOf(operator.target), [deviceSources(task.sessionId)]);
           result = await operator.dispatch(safeAction, {
             ...taskContext(task, operator, followupTrustTier),
             ...(voiceSteerTools && { voiceSteerTools }),
@@ -5375,6 +5508,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
           answered = slot.beginSend(currentTask);
+          recordTold(currentTask, driverOf(operator.target), [
+            askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
+          ]);
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
             text: claimed.instruction,
@@ -7029,27 +7165,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
-            // A call that goes on after a Reset keeps what was said in it since. A new one does not
-            // hear it. The phone line is not part of the owner's conversation.
+            // A call that goes on keeps what it said from a camera or screen. A new one does not get
+            // it from earlier calls. A connection that replaces the media of a call goes on with it
+            // only if nothing names another call.
             const continued = openAiConnections.get(sessionId);
-            const later: LaterCall | undefined =
-              resolvedSessionChannel === "phone_call"
-                ? undefined
-                : {
-                    callId:
-                      continued && (analysisSwap || continued.pendingMediaReplacement)
-                        ? knownCallId(continued)
-                        : (voiceCallId ?? desktopAttemptId),
-                  };
-            const { snapshot: initialContext, allTasksTerminal } = ledger.captureContextSnapshot(
-              snapshotRequest,
-              later,
-            );
-            // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
-            const newestTurn = initialContext.dialogue[0];
-            const newestAt = newestTurn
-              ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
-              : Number.NaN;
+            const later: LaterCall = {
+              callId:
+                continued && analysisSwap
+                  ? knownCallId(continued)
+                  : knownCallId({
+                      voiceCallId,
+                      desktopAttemptId,
+                      providerSessionIds: continued?.pendingMediaReplacement
+                        ? continued.providerSessionIds
+                        : undefined,
+                    }),
+            };
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
             const drained = Promise.withResolvers<void>();
@@ -7295,6 +7426,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (ownerBriefing?.diagnosticSummary) {
                 console.log(`Owner briefing attached: ${ownerBriefing.diagnosticSummary}`);
               }
+              // Nothing below waits before the call is sent this, so its words and what is recorded
+              // for them are read at the same moment.
+              const { snapshot: initialContext, allTasksTerminal } = ledger.captureContextSnapshot(
+                snapshotRequest,
+                later,
+              );
+              // The snapshot lists dialogue newest first; its age tells a reconnect from a new call.
+              const newestTurn = initialContext.dialogue[0];
+              const newestAt = newestTurn
+                ? Date.parse(ledger.eventCreatedAt(sessionId, newestTurn.sequence) ?? "")
+                : Number.NaN;
               // What such a call says is not the owner's own word alone, so its recap is outside
               // text for the calls after it, and no other call forks from it.
               const privateStartup = Boolean(
@@ -7363,35 +7505,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const briefing = ownerBriefing?.instructionsBlock;
                 return briefing ? `${base}\n\n${briefing}` : base;
               };
-              const callId = knownCallId({
-                voiceCallId,
-                desktopAttemptId,
-                providerSessionIds: recoveringMediaConnection?.providerSessionIds,
-              });
               /** An earlier connection of this call held what may not be named, or was Reset. */
               const isLimited = () =>
-                callId !== undefined &&
-                callLimit(ledger.database, sessionId, callId).assistant < Infinity;
+                later.callId !== undefined &&
+                callLimit(ledger.database, sessionId, later.callId).keptOut < Infinity;
+              /** The call is given something from before sources were recorded. */
+              let isUnrecorded = false;
+              /**
+               * What is from before sources were recorded is told as before and names nothing. It
+               * only keeps the replies of the call out of memory, by a limit set below.
+               */
+              const startSources = (): Sources => {
+                if (!isOwnerSession || analysisSwap) return "unknown";
+                const parts: Sources[] = [
+                  isLimited() ? "kept-out" : [],
+                  ...snapshotSources(ledger.database, sessionId, initialContext, later),
+                  ...surroundingSources(surroundings),
+                  ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
+                    ambientSources(ledger.database, sessionId, about, items),
+                  ),
+                ];
+                isUnrecorded ||= parts.includes("unknown");
+                return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
+              };
               const startContext = () => ({
                 greetingHint: analysisSwap ? undefined : ownerBriefing?.greetingHint,
                 ownerBriefingCovers: ownerBriefing?.coveredAreas,
-                startup: {
-                  sources:
-                    isOwnerSession && !analysisSwap
-                      ? asCarried(
-                          joinSources([
-                            isLimited() ? "kept-out" : [],
-                            snapshotSources(ledger.database, sessionId, initialContext),
-                            surroundings.location ? from("location") : [],
-                            surroundings.weather ? from("location", "web") : [],
-                            surroundings.motion ? from("location") : [],
-                            ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
-                              ambientSources(ledger.database, sessionId, about, items),
-                            ),
-                          ]),
-                        )
-                      : ("unknown" as const),
-                },
+                startup: { sources: startSources() },
               });
               /** Asked right before each offer. After a Reset the call may not start with what was read. */
               const current = (): LiveCallStart | undefined => {
@@ -7549,6 +7689,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                   : {}),
               });
+              // Before any reply: what it was given from before labels stays out of memory.
+              if (isUnrecorded)
+                setLimit(() =>
+                  limitCall(ledger.database, sessionId, call.providerSessionId, "unrecorded"),
+                );
               try {
                 const priorProviderSessionIds =
                   existingConnection?.providerSessionIds ??
@@ -7646,6 +7791,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
+              limitByLateResults(sessionId, connection.providerSessionId);
               if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
               if (
                 rules &&
@@ -10449,7 +10595,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const workers = options.brainSubagents;
     const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
     if (!workers || !generation) return;
-    const results = workers.workerResults(sessionId, generation);
+    // A call that is still being set up has asked for nothing.
+    const connection = openAiConnections.get(sessionId);
+    const results = workers.workerResults(sessionId, generation, {
+      callId: connection?.ambient?.slots === slots ? callIdForUsage(connection) : undefined,
+    });
     slots.update(
       workerResultState(results, {
         locale,
@@ -11447,6 +11597,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const [first] = answers;
         if (first && !answers.some(([answer]) => answer === said))
           first[0] = `${first[0]}\n${said}`;
+        // Her answer to the worker's question is told to it like an addition.
+        recordTold(task, ledger.operatorGeneration(call.voiceSessionId)?.driver, [
+          askedSources(ledger.database, call.voiceSessionId, call.providerSessionId),
+        ]);
         const answered = await commitVoiceControl(call, connection.connectionEpoch, task, {
           type: "QuestionRespond",
           payload: {
@@ -11721,6 +11875,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const { sources = "unknown" } = turn;
       connection?.spoken.add(sources);
       recordSources(ledger.database, turn.voiceSessionId, turnId, sources);
+      // A recap written before this was known must not go on repeating it.
+      if (ledger.conversation.id && !Array.isArray(sources))
+        settleSource(ledger.database, turn.voiceSessionId, turnId);
     };
     if (ledger.hasEvent(turnId)) {
       if (mustExclude) {

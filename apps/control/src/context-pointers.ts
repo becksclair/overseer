@@ -19,7 +19,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { labelPointer, parseSources } from "./source-labels.ts";
+import { hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -1857,10 +1857,15 @@ export class ContextPointerStore {
    * a call private, which nobody asked for when the daemon looks by itself.
    */
   #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
-    // What the owner cleared is closed to their own session too.
+    // What the owner cleared is closed to their own session too. And a recap that was written
+    // before what it holds was found to be kept out is given to nobody, which its labels also say
+    // of the recaps that were stored before that rule.
+    const recapped = hasSourceLabels(this.#database)
+      ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
+      : "";
     const own = {
       join: "",
-      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session'${
+      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session' ${recapped}${
         hasLegs(this.#database)
           ? ` AND cp.created_at > COALESCE(
               (SELECT cleared_at FROM conversation_legs WHERE session_id = cp.parent_session_id), '')`
@@ -1874,7 +1879,7 @@ export class ContextPointerStore {
     const shared = {
       join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
       where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
-        ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
+        ${recapped} ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
       params: [conversationId, sessionId],
     };
     return [own, shared];

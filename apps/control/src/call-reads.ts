@@ -78,15 +78,23 @@ export function forgetCallReads(database: Database, sessionId: string, callId: s
     .run(sessionId, callId);
 }
 
-/** The sessions that these recaps are from. */
+/**
+ * The sessions that these recaps are from. One that was written from nothing, as when a Reset
+ * cleared all of its call, says only that there was a call, and so tells of no session.
+ */
 export const recapSessions = (database: Database, episodeIds: readonly string[]): string[] =>
-  database
-    .query<{ id: string }, [string]>(`
-      SELECT DISTINCT voice_session_id AS id FROM call_episode_summaries
-      WHERE episode_id IN (SELECT value FROM json_each(?))
-    `)
-    .all(JSON.stringify(episodeIds))
-    .map(({ id }) => id);
+  hasCallReads(database)
+    ? database
+        .query<{ id: string }, [string]>(`
+          SELECT DISTINCT voice_session_id AS id FROM call_episode_summaries e
+          WHERE episode_id IN (SELECT value FROM json_each(?)) AND NOT coalesce((
+            SELECT min(w.source = 'nothing') FROM work_sources w
+            WHERE w.session_id = e.voice_session_id AND w.kind = 'episode' AND w.ref_id = e.episode_id
+          ), 0)
+        `)
+        .all(JSON.stringify(episodeIds))
+        .map(({ id }) => id)
+    : [];
 
 /**
  * A Reset of one session reaches the calls that are up in others and were told of it, directly or by

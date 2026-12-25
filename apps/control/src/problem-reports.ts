@@ -10,6 +10,7 @@ import type { OperatorManagerContract } from "@overseer/operator-contract";
 import { readCleared } from "./call-limits.ts";
 import { mediaMime, safeFilename } from "./display-assets.ts";
 import type { Ledger } from "./ledger.ts";
+import { hiddenReplies, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 export type LaunchReport = NonNullable<OperatorManagerContract["launchProblemReport"]>;
 type Boundary = {
@@ -114,7 +115,8 @@ export class ProblemReports {
       return problemReportResultSchema.parse(JSON.parse(boundary.receipt_json));
     const pending = this.pending.get(key);
     if (pending) return pending;
-    // A coding thread reads them, so what a Reset cleared stays out, also from a retry after it.
+    // A coding thread reads them, so what a Reset cleared stays out, also from a retry after it. Of
+    // what is left, the words that are kept out are not shown to it either.
     const cleared = report.sessionId ? readCleared(db, report.sessionId) : undefined;
     const recorded = report.sessionId
       ? this.ledger
@@ -122,14 +124,28 @@ export class ProblemReports {
           .events.filter((event) => event.sequence <= boundary.through_sequence)
       : [];
     const kept = recorded.filter((event) => !cleared?.hides(event));
-    const events = kept.map(({ sequence, createdAt, type, source, taskId, payload }) => ({
-      sequence,
-      createdAt,
-      type,
-      source,
-      taskId,
-      payload,
-    }));
+    const hiddenNow = () => {
+      if (!report.sessionId) return () => false;
+      const isHidden = hiddenReplies(db, report.sessionId);
+      return (event: (typeof kept)[number]) => isHidden({ ...event, taskId: event.taskId ?? null });
+    };
+    const isHidden = hiddenNow();
+    const shown = new Set<(typeof kept)[number]>();
+    const events = kept.map((event) => {
+      const { sequence, createdAt, type, source, taskId, payload } = event;
+      const hidden = isHidden(event);
+      if (!hidden) shown.add(event);
+      return {
+        sequence,
+        createdAt,
+        type,
+        source,
+        taskId,
+        payload: hidden
+          ? { text: REPLY_NOT_SHOWN, ...("code" in payload && { code: payload.code }) }
+          : payload,
+      };
+    });
     const leftOutAfterReset = recorded.length - events.length;
     const evidence = {
       platform: report.platform,
@@ -159,6 +175,11 @@ export class ProblemReports {
         if (report.sessionId && kept.some(readCleared(db, report.sessionId).hides))
           throw new ReportRequestError(
             "The conversation was reset while the report was being sent. Send it again to report without what was cleared.",
+            409,
+          );
+        if (report.sessionId && [...shown].some(hiddenNow()))
+          throw new ReportRequestError(
+            "Part of the conversation turned out to be private while the report was being sent. Send it again to report without it.",
             409,
           );
       },

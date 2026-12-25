@@ -13,6 +13,7 @@ import {
   append,
   excludeTask,
   exchange,
+  pointerTools,
   reset,
   saveCall,
   startSession,
@@ -26,10 +27,17 @@ import {
   Inbox,
   managerFor,
   openAiCall,
+  operatorFinish,
+  operatorReply,
+  resetCommand,
   taskCommand,
 } from "./runtime-fixture.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { linkWork } from "./main-conversation.ts";
+import { readBtwContextSnapshot } from "./btw-mode.ts";
+import { readSharedMessages } from "./conversation-history.ts";
 import { recordedSources, recordSources } from "./source-labels.ts";
+import { readArchivedText, writeArchive } from "./conversation-archive.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 const BEES = "They agreed to order the beekeeping suit.";
@@ -51,6 +59,8 @@ let operator: FakeOperator;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let memories: HindsightBackgroundItem[];
+/** Runs while the briefing of a call waits for what she recalls. */
+let onRecall: () => void;
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
@@ -59,6 +69,7 @@ beforeEach(async () => {
   realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
   memories = [];
+  onRecall = () => {};
   const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -77,7 +88,10 @@ beforeEach(async () => {
     hindsight: {
       bind: () => undefined,
       spoke() {},
-      recallBackground: async () => memories,
+      recallBackground: async () => {
+        onRecall();
+        return memories;
+      },
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
     isSessionExcludedFromHindsight: (id, generation) => excluded.has(`${id}/${generation}`),
@@ -250,9 +264,11 @@ test("a recap that is hidden before or during a call takes no other one along", 
 });
 
 const call = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
+/** As the provider records them: each turn says what it drew on, here nothing. */
 const talk = (startMs: number, user: string, reply: string) => {
-  runtime.recordVoiceTurn({ ...call, role: "user", text: user, startMs });
-  runtime.recordVoiceTurn({ ...call, role: "assistant", text: reply, startMs: startMs + 500 });
+  runtime.recordVoiceTurn({ ...call, role: "user", text: user, startMs, sources: [] });
+  const after = startMs + 500;
+  runtime.recordVoiceTurn({ ...call, role: "assistant", text: reply, startMs: after, sources: [] });
 };
 const hear = (conversation: string) =>
   runtime.handleOpenAiMemoryRecall({ ...call, conversation: `Her: ${conversation}` });
@@ -509,21 +525,536 @@ test("what each spoken turn drew on reaches the recap, the Brain and the next ca
   expect(realtime.created[1]!.startup?.sources).toMatchObject([{ kind: "whatsapp" }]);
 });
 
-test("a recap that is kept out of memory stays so in the next session", async () => {
-  let connectionEpoch = await connect("voice-1");
+const NOT_SHOWN = "(This reply is not shown here.)";
+const PARTIAL = "Part of this call is not shown here.";
+
+const say = (role: "user" | "assistant", text: string, startMs: number, sources: Sources) =>
+  runtime.recordVoiceTurn({ ...call, role, text, startMs, sources });
+
+/** A call in which she looked, so that everything she says from then on may repeat what she saw. */
+async function lookAtTheCamera() {
+  const connectionEpoch = await connect("voice-1");
   await openAiCall(runtime, "POST", { connectionEpoch });
-  const say = (role: "user" | "assistant", text: string, startMs: number, sources: Sources) =>
-    runtime.recordVoiceTurn({ ...call, role, text, startMs, sources });
   await say("user", "What does the camera show?", 1_000, []);
   await say("assistant", "A marzipan submarine.", 1_500, "kept-out");
+  await say("user", "Please remember the kayak for tomorrow.", 2_000, []);
+  await say("assistant", "Noted, the submarine and the kayak.", 2_500, "kept-out");
+  return connectionEpoch;
+}
+
+/** She hands a job over by voice, with the last words of the call. */
+const handOver = (providerCallId: string, providerSessionId = call.providerSessionId) =>
+  runtime.handleOpenAiFunctionCall({
+    ...call,
+    providerSessionId,
+    providerCallId,
+    name: "delegate_to_operator",
+    instruction: "Report readiness",
+  });
+
+/** The owner types a request that takes the words of the call along. */
+const typeRequest = (connectionEpoch: number) => {
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  const payload = { ...steer.payload, includeTranscriptTail: true };
+  sockets.at(-1)!.socket.send(JSON.stringify({ ...steer, payload }));
+};
+
+const completed = () =>
+  ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskCompleted").length;
+
+/** The words of the call that a request is given. The work is then finished. */
+const tailOf = async (turn: string, ask: () => unknown) => {
+  const before = operator.actions.length;
+  await ask();
+  await until(() => operator.actions.length > before);
+  const sent = operator.actions.at(-1)!;
+  const finished = completed();
+  operatorReply(operator, `${turn}-reply`, "Ready, submarine and all.");
+  operatorFinish(operator, turn);
+  await until(() => completed() > finished);
+  return JSON.stringify(sent.kind === "prompt" && sent.transcriptTail?.items);
+};
+const handedTail = (providerCallId: string, leg?: string) =>
+  tailOf(providerCallId, () => handOver(providerCallId, leg));
+
+const dialogueOf = (index: number) =>
+  realtime.created[index]!.contextSnapshot.dialogue.map(({ text }) => text).toReversed();
+
+test("what she said from a camera stays in the owner's history and reaches no later model", async () => {
+  let connectionEpoch = await lookAtTheCamera();
   await openAiCall(runtime, "DELETE", { connectionEpoch });
-  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toBe("kept-out");
+
+  const episode = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  expect(episode.summary).toContain("What does the camera show?");
+  expect(episode.summary).toContain("Please remember the kayak");
+  expect(episode.summary).toContain(PARTIAL);
+  expect(episode.summary).not.toContain("submarine");
+  expect(episode.sources).toEqual([]);
+  expect(JSON.stringify(ledger.conversationHistory({ kind: "admin" }))).toContain(
+    "A marzipan submarine.",
+  );
+
+  startSession(ledger, "friday");
+  const looked = await pointerTools(ledger, "friday").peek(episode.pointerId);
+  expect(looked).toMatchObject({ excerpt: expect.stringContaining(NOT_SHOWN) });
+  expect(JSON.stringify(looked)).not.toContain("submarine");
+  // The archive stores every word, and marks what a model may not be shown.
+  const unmarked = readSharedMessages(ledger.database, "voice-1").filter((said) => !said.isHidden);
+  expect(JSON.stringify(unmarked)).not.toContain("submarine");
+  expect(JSON.stringify(readBtwContextSnapshot(ledger.database, "voice-1", 12))).not.toContain(
+    "submarine",
+  );
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const next = realtime.created[1]!;
+  expect(next.persona.effectiveLiveInstructions).not.toContain("submarine");
+  expect(dialogueOf(1)).toEqual([
+    "What does the camera show?",
+    NOT_SHOWN,
+    "Please remember the kayak for tomorrow.",
+    NOT_SHOWN,
+  ]);
+  // Nothing of what was seen reached this call, so it is not limited by it.
+  expect(next.startup?.sources).toEqual([]);
+
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  const newLeg = { ...call, providerSessionId: realtime.providerSessionId };
+  runtime.recordVoiceTurn({
+    ...newLeg,
+    role: "user",
+    text: "Order a paddle.",
+    startMs: 3_000,
+    sources: [],
+  });
+  sockets
+    .at(-1)!
+    .socket.send(
+      JSON.stringify({ ...steer, payload: { ...steer.payload, includeTranscriptTail: true } }),
+    );
+  await until(() => operator.actions.length > 0);
+  const [action] = operator.actions;
+  expect(action).toMatchObject({ transcriptTail: { sources: [] } });
+  expect(JSON.stringify(action)).toContain(NOT_SHOWN);
+  expect(JSON.stringify(action)).not.toContain("submarine");
+});
+
+/** Hangs up after the look, and connects the next call. */
+async function callAgain(start: Record<string, unknown> = {}) {
+  await openAiCall(runtime, "DELETE", { connectionEpoch: await lookAtTheCamera() });
+  const connectionEpoch = await connect("voice-1", { type: "resume", ...start });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch, ...start });
+  return connectionEpoch;
+}
+
+test("a task asked for before the new call has a saved turn gets nothing of the last one's look", async () => {
+  const connectionEpoch = await callAgain();
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  sockets
+    .at(-1)!
+    .socket.send(
+      JSON.stringify({ ...steer, payload: { ...steer.payload, includeTranscriptTail: true } }),
+    );
+  await until(() => operator.actions.length > 0);
+  expect(JSON.stringify(operator.actions[0])).toContain(NOT_SHOWN);
+  expect(JSON.stringify(operator.actions[0])).not.toContain("submarine");
+});
+
+test("a call on the phone line gets nothing of what an earlier call saw", async () => {
+  await callAgain({ sessionChannel: "phone_call" });
+  expect(dialogueOf(1)).toContain(NOT_SHOWN);
+  expect(JSON.stringify(realtime.created[1])).not.toContain("submarine");
+});
+
+test("a call that drops and comes back keeps what she saw in it", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  typeRequest(connectionEpoch);
+  await until(() => operator.actions.length > 0);
+  expect(JSON.stringify(operator.actions[0])).toContain("A marzipan submarine.");
+
+  await openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(dialogueOf(1)).toContain("A marzipan submarine.");
+  expect(realtime.created[1]!.startup?.sources).toBe("kept-out");
+});
+
+test.each(["before", "after"])(
+  "a task found to be kept out %s its call is recapped reaches the next session accordingly",
+  async (when) => {
+    let connectionEpoch = await connect("voice-1");
+    await openAiCall(runtime, "POST", { connectionEpoch });
+    await say("user", "Please order the kayak today.", 1_000, []);
+    await say("assistant", "I will take care of it right away.", 1_500, []);
+    const taskId = "kayak";
+    append(ledger, "voice-1", {
+      type: "TaskAccepted",
+      payload: { title: "Order the crimson kayak" },
+      taskId,
+    });
+    append(ledger, "voice-1", {
+      type: "TaskCompleted",
+      payload: { summary: "Ordered, and a marzipan submarine came free." },
+      taskId,
+    });
+    recordSources(ledger.database, "voice-1", taskId, when === "before" ? "kept-out" : []);
+    await openAiCall(runtime, "DELETE", { connectionEpoch });
+    if (when === "after") recordTaskSources(ledger.database, "voice-1", taskId, "kept-out");
+
+    // A recap that already holds the words of such a task goes to nobody. One that was written
+    // once the task was kept out holds only its title, draws nothing from it and is told.
+    const shared = () => JSON.stringify(ledger.contextPointers.listPointers("friday"));
+    connectionEpoch = await connect("friday");
+    await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+    const next = realtime.created.at(-1)!;
+    const told = next.persona.effectiveLiveInstructions;
+    expect(told).not.toContain("marzipan");
+    expect(told.includes("order the kayak")).toBe(when === "before");
+    expect(shared()).not.toContain("marzipan");
+    expect(shared().includes("order the kayak")).toBe(when === "before");
+    expect(next.startup?.sources).toEqual([]);
+    // Nor do the labels let one through that was stored before recaps were settled again.
+    ledger.database.run("UPDATE context_pointers SET kept_out = 0");
+    expect(shared()).not.toContain("marzipan");
+    // The session that made the call cannot open the old recap either.
+    expect(JSON.stringify(ledger.contextPointers.listPointers("voice-1"))).not.toContain(
+      "marzipan",
+    );
+
+    // Also a recap that holds no more than the title goes when the task is later kept out.
+    excludeTask(ledger, "voice-1", taskId);
+    expect(shared()).not.toContain("order the kayak");
+  },
+);
+
+test("a recap that holds only the title of a task stays when the task is found to be kept out", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "Please order the kayak today.", 1_000, []);
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    payload: { title: "Order the crimson kayak" },
+    taskId: "kayak",
+  });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  recordTaskSources(ledger.database, "voice-1", "kayak", "kept-out");
 
   connectionEpoch = await connect("friday");
   await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  expect(realtime.created.at(-1)!.persona.effectiveLiveInstructions).toContain("order the kayak");
+});
+
+test("a reply found to draw on the camera after its call is recapped takes the recap with it", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const reply = {
+    ...call,
+    role: "assistant" as const,
+    text: "A marzipan submarine.",
+    startMs: 1_500,
+  };
+  await say("user", "Please order the kayak today.", 1_000, []);
+  await runtime.recordVoiceTurn({ ...reply, sources: [] });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  connectionEpoch = await connect("friday");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("friday"))).toContain("marzipan");
+
+  await runtime.recordVoiceTurn({ ...reply, visual: false, sources: "kept-out" });
+
+  expect(JSON.stringify(ledger.contextPointers.listPointers("friday"))).not.toContain("marzipan");
+});
+
+test("a task still running from another call brings its title into the next one and no sources", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "Have a look at the shelf.", 1_000, []);
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    payload: { title: "Look at the shelf" },
+    taskId: "look",
+  });
+  recordSources(ledger.database, "voice-1", "look", "kept-out");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
   const next = realtime.created.at(-1)!;
-  expect(next.persona.effectiveLiveInstructions).toContain("marzipan submarine");
-  expect(next.startup?.sources).toBe("kept-out");
+  expect(JSON.stringify(next.contextSnapshot.tasks)).toContain("Look at the shelf");
+  expect(next.startup?.sources).toEqual([]);
+});
+
+test("work from before labels is told as before, and keeps her replies out of memory only", async () => {
+  let connectionEpoch = await connect("voice-1");
+  const jars = "There are two walrus jars.";
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    payload: { title: "Count the jars" },
+    taskId: "jars",
+  });
+  append(ledger, "voice-1", { type: "TaskCompleted", payload: { summary: jars }, taskId: "jars" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(JSON.stringify(realtime.created[0]!.contextSnapshot)).toContain(jars);
+  expect(realtime.created[0]!.startup?.sources).toEqual([]);
+  await say("user", "Shall we plan the garden?", 1_000, []);
+  await say("assistant", "Let us start with the shelves.", 1_500, []);
+  const reply = `voice:${call.providerSessionId}:assistant:1500`;
+  expect(recordedSources(ledger.database, "voice-1", reply)).toBe("unknown");
+
+  // A connection that takes over is not limited for later models either.
+  await openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[1]!.startup?.sources).toEqual([]);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  const recapped = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  expect(recapped.summary).toContain("start with the shelves");
+  expect(recapped.sources).toBe("unknown");
+
+  connectionEpoch = await connect("voice-1", { type: "resume" });
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(dialogueOf(2)).toContain("Let us start with the shelves.");
+});
+
+test("a recap of unrecorded material keeps the replies of a call that hears it out of memory", async () => {
+  const connectionEpoch = await connect("voice-1");
+  const jars = "There are two walrus jars.";
+  append(ledger, "voice-1", { type: "AssistantTurnFinal", payload: { turnId: "old", text: jars } });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "How many jars were there?", 1_000, []);
+  await say("assistant", "You had two walrus jars.", 1_500, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")!.sources).toBe("unknown");
+
+  startSession(ledger, "friday");
+  realtime.providerSessionId = "rtc_friday";
+  await openAiCall(runtime, "POST", {
+    sessionId: "friday",
+    connectionEpoch: await connect("friday", { type: "resume" }),
+  });
+  expect(JSON.stringify(realtime.created.at(-1))).toContain("two walrus jars");
+  expect(
+    ledger.database
+      .query("SELECT cause FROM hindsight_call_limits WHERE session_id = 'friday'")
+      .all(),
+  ).toEqual([{ cause: "unrecorded" }]);
+});
+
+test.each(["spoken", "typed"])(
+  "a request %s during a call takes its words to a T3 worker, with their sources",
+  async (how) => {
+    ledger.operatorDriver = "t3";
+    operator.target.projectId = "/project";
+    const connectionEpoch = await lookAtTheCamera();
+    if (how === "typed") typeRequest(connectionEpoch);
+    else await handOver("report");
+    await until(() => operator.actions.length > 0);
+    expect(JSON.stringify(operator.actions[0])).toContain("A marzipan submarine.");
+    const [{ task_id: taskId }] = ledger.database
+      .query<{ task_id: string }, []>("SELECT task_id FROM task_dispatches")
+      .all() as [{ task_id: string }];
+    expect(recordedSources(ledger.database, "voice-1", taskId)).toBe("kept-out");
+  },
+);
+
+test.each([
+  { said: "only what has sources", old: false, expected: [] },
+  { said: "a reply from before labels in its transcript", old: true, expected: "unknown" },
+])("a T3 worker that was told $said takes sources that say so", async ({ old, expected }) => {
+  ledger.operatorDriver = "t3";
+  operator.target.projectId = "/project";
+  const connectionEpoch = await connect("voice-1");
+  if (old)
+    append(ledger, "voice-1", {
+      type: "AssistantTurnFinal",
+      payload: { turnId: "old", text: "There are two walrus jars." },
+    });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "Shall we plan the garden?", 1_000, []);
+  await say("assistant", "Let us start with the shelves.", 1_500, []);
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  sockets
+    .at(-1)!
+    .socket.send(
+      JSON.stringify({ ...steer, payload: { ...steer.payload, includeTranscriptTail: true } }),
+    );
+  await until(() => operator.actions.length > 0);
+  expect(recordedSources(ledger.database, "voice-1", steer.taskId!)).toEqual(expected);
+});
+
+test("a call that replaces the media of another does not get what that one saw", async () => {
+  const connectionEpoch = await connect("voice-1");
+  const attempt = () => ({ connectionEpoch, desktopAttemptId: crypto.randomUUID() });
+  const first = attempt();
+  await openAiCall(runtime, "POST", first);
+  await say("user", "Look in the shed, please.", 1_000, []);
+  await say("assistant", "There is a marzipan submarine in it.", 1_500, "kept-out");
+  await openAiCall(runtime, "DELETE", { ...first, reason: "media-recovery" });
+  realtime.providerSessionId = "rtc_other";
+  expect((await openAiCall(runtime, "POST", attempt())).ok).toBe(true);
+  expect(JSON.stringify(realtime.created.at(-1)!.contextSnapshot)).not.toContain("marzipan");
+});
+
+test("a task asked for as a call ends reads that call, also when the next one is up", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  realtime.providerSessionId = "rtc_next";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await runtime.recordVoiceTurn({
+    ...call,
+    providerSessionId: "rtc_next",
+    role: "assistant",
+    text: "A pistachio airship.",
+    startMs: 3_300,
+    sources: "kept-out",
+  });
+  await runtime.handleOpenAiFunctionCall({
+    ...call,
+    afterHangUp: true,
+    providerCallId: "end-call",
+    name: "delegate_to_operator",
+    instruction: "Log the last result.",
+  });
+  await until(() => operator.actions.length > 0);
+  const tail = JSON.stringify(
+    operator.actions[0]!.kind === "prompt" && operator.actions[0]!.transcriptTail?.items,
+  );
+  expect(tail).toContain("marzipan");
+  expect(tail).not.toContain("pistachio");
+});
+
+test("a verdict that comes while a call is prepared changes its words and their labels alike", async () => {
+  const connectionEpoch = await connect("voice-1");
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    taskId: "shelf",
+    payload: { title: "Inventory the shelf" },
+  });
+  append(ledger, "voice-1", {
+    type: "AssistantTurnFinal",
+    taskId: "shelf",
+    payload: { turnId: "part", text: "A marzipan submarine." },
+  });
+  recordSources(ledger.database, "voice-1", "shelf", []);
+  onRecall = () => recordTaskSources(ledger.database, "voice-1", "shelf", "kept-out");
+  expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
+  expect(recordedSources(ledger.database, "voice-1", "shelf")).toBe("kept-out");
+  expect(JSON.stringify(realtime.created.at(-1)!.contextSnapshot)).not.toContain("marzipan");
+});
+
+test("the listed archive takes nothing that a model may not be shown, and search still has it", async () => {
+  await lookAtTheCamera();
+  ledger.database
+    .query(`
+      UPDATE conversation_legs SET joined_at = ?, archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'voice-1')
+      WHERE session_id = 'voice-1'
+    `)
+    .run(new Date(Date.now() + 1_000).toISOString());
+  expect(writeArchive(ledger.database, "voice-1")).toBe(true);
+  startSession(ledger, "friday");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("friday"))).not.toContain("submarine");
+  expect(readArchivedText(ledger.database, "voice-1")).not.toContain("submarine");
+  const found = await pointerTools(ledger, "friday").search("submarine");
+  expect(JSON.stringify(found)).toContain("voice-1");
+});
+
+test("a call with a look and a Reset gives neither to anything that comes later", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  sockets.at(-1)!.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+  await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+  // The call still knows what was cleared, and repeats it. Then she looks again.
+  await say("user", "Order the tulips now.", 5_000, []);
+  await say("assistant", "Tulips, to go with the submarine.", 5_500, []);
+  await say("user", "What is on the screen?", 6_000, []);
+  await say("assistant", "A pistachio airship.", 6_500, "kept-out");
+  const words = /marzipan|submarine|kayak|tulips|pistachio|airship/u;
+  const gone = new RegExp(`${words.source}|not shown here\\.\\)`, "u");
+  const side = (callId?: string) =>
+    JSON.stringify(readBtwContextSnapshot(ledger.database, "voice-1", 12, callId));
+  // The call that goes on keeps what it said since, and no other reader gets any of the call.
+  const up = ledger.liveCallId("voice-1");
+  expect(side(up)).toContain("A pistachio airship.");
+  expect(side(up)).not.toContain("marzipan");
+  expect(side()).not.toMatch(gone);
+  // So does work that it hands over, and no work of another call.
+  const own = await handedTail("report");
+  expect(own).toContain("A pistachio airship.");
+  expect(own).not.toContain("marzipan");
+  // What is typed is not said on the call, so of one that had a Reset it gets only what work answered.
+  expect(await tailOf("typed", () => typeRequest(connectionEpoch))).toBe(
+    JSON.stringify([{ role: "assistant", text: "Ready, submarine and all." }]),
+  );
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  const episode = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  // Work asked for since the Reset keeps its title, and no result.
+  expect(episode.summary).toBe(`Completed: Report readiness; Report readiness. ${PARTIAL}`);
+  // No word of it was read, so it draws on nothing, which is not the same as unknown.
+  expect(episode.sources).toEqual([]);
+
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", {
+    connectionEpoch: await connect("voice-1", { type: "resume" }),
+  });
+  // What the work since the Reset answered is not cleared, and is kept out like a look.
+  expect(JSON.stringify(realtime.created.at(-1))).not.toMatch(words);
+  expect(
+    ledger.database
+      .query("SELECT cause FROM hindsight_call_limits WHERE provider_session_id = 'rtc_voice_2'")
+      .all(),
+  ).toEqual([]);
+  expect(await handedTail("later", "rtc_voice_2")).not.toMatch(words);
+  const shared = readSharedMessages(ledger.database, "voice-1").filter(({ isHidden }) => !isHidden);
+  expect(JSON.stringify(shared)).not.toMatch(words);
+
+  startSession(ledger, "monday");
+  const { peek, search } = pointerTools(ledger, "monday");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("monday"))).not.toMatch(gone);
+  expect(JSON.stringify(await peek(episode.pointerId))).not.toMatch(gone);
+  expect(await search("submarine tulips airship")).toMatchObject({ matches: [] });
+  ledger.database
+    .query(`
+      UPDATE conversation_legs SET joined_at = ?, archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = 'voice-1')
+      WHERE session_id = 'voice-1'
+    `)
+    .run(new Date(Date.now() + 1_000).toISOString());
+  writeArchive(ledger.database, "voice-1");
+  expect(readArchivedText(ledger.database, "voice-1") ?? "").not.toMatch(words);
+
+  // A call that hears the title has heard of that session.
+  await callFriday();
+  expect(toldOf("friday")).toEqual(["voice-1"]);
+});
+
+/** A call in another session, which is told the recaps of the others. */
+async function callFriday() {
+  startSession(ledger, "friday");
+  realtime.providerSessionId = "rtc_friday";
+  await openAiCall(runtime, "POST", {
+    sessionId: "friday",
+    connectionEpoch: await connect("friday", { type: "resume" }),
+  });
+}
+const toldOf = (sessionId: string) =>
+  ledger.database
+    .query<{ source: string }, [string]>(
+      "SELECT source_session_id AS source FROM call_reads WHERE session_id = ?",
+    )
+    .all(sessionId)
+    .map(({ source }) => source);
+
+test("a recap with no word of its call tells a later call of no session", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  sockets.at(-1)!.socket.send(JSON.stringify(resetCommand("voice-1", connectionEpoch)));
+  await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+  await say("user", "Order the tulips now.", 5_000, []);
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")!.summary).toBe(PARTIAL);
+  await callFriday();
+  expect(realtime.created.at(-1)!.persona.effectiveLiveInstructions).toContain(PARTIAL);
+  expect(toldOf("friday")).toEqual([]);
 });
 
 test("a recap that is taken back while a fork is made does not reach it", async () => {
