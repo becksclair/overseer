@@ -120,15 +120,18 @@ function partsOf(messages: readonly AnswerRow[], result: string): AnswerRow[] {
 
   const all = exactly(messages.length, result.length);
   if (all) return all;
+  // A longer message first, because a short remark may repeat a paragraph of it.
   let rest = GAP + result + GAP;
-  return messages
-    .toReversed()
-    .filter(({ text }) => {
-      const at = rest.lastIndexOf(GAP + text + GAP);
-      if (at >= 0) rest = rest.slice(0, at + GAP.length);
-      return at >= 0;
-    })
-    .toReversed();
+  const found = new Set<AnswerRow>();
+  for (const message of messages.toReversed().toSorted((a, b) => b.text!.length - a.text!.length)) {
+    const paragraphs = GAP + message.text + GAP;
+    const at = rest.lastIndexOf(paragraphs);
+    if (at < 0) continue;
+    found.add(message);
+    // Nothing else matches across the place that this one takes.
+    rest = `${rest.slice(0, at)}${GAP}\0${GAP}${rest.slice(at + paragraphs.length)}`;
+  }
+  return messages.filter((message) => found.has(message));
 }
 
 /**

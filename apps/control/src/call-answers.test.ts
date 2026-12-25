@@ -269,6 +269,29 @@ test("every part of a result goes into the card when the daemon added a sentence
 
 const ROOMS = "Two rooms are free, take room A.";
 const TABLE = "| Room | Opens |\n| --- | --- |\n| A | 9 |";
+test("a remark that repeats a paragraph stays in the chat when the daemon added a sentence", async () => {
+  const given = "The site is slow.\n\nIt opens at nine.\n\nTickets are free.";
+  const live = await call({ judgeNarration: async (text) => text !== given });
+  try {
+    operatorReply(live.operator, "result", given);
+    operatorReply(live.operator, "remark", "It opens at nine.");
+    operatorFinish(live.operator, "run-1:completed");
+    await until(() => live.outputs.length === 1);
+    live.ledger.database.exec(`
+      UPDATE session_events SET envelope_json = json_set(envelope_json, '$.payload.summary',
+        envelope_json ->> '$.payload.summary' || char(10, 10) || 'The addition may be lost.')
+      WHERE event_type = 'TaskCompleted'
+    `);
+    const [card] = new CallRecords(live.ledger.database).list("voice-1", {
+      writing: () => false,
+      canWrite: true,
+    });
+    expect(live.inCard(card)).toEqual([[ASKED, given, "TaskCompleted"]]);
+  } finally {
+    await live.stop();
+  }
+});
+
 /** The whole answer would resolve both links with the first definition, and find no recording. */
 const PLAN = "Here is [the plan][1].\n\n[1]: https://example.org/plan";
 const CHIME = "Here is [the chime][1].\n\n[1]: chime.wav";
