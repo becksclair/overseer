@@ -185,7 +185,12 @@ test("hears a booking reference with few digits or none", () => {
   ])
     expect(misread(kate, heard)).toHaveLength(1);
   expect(misread(marta, "X8KPTM")).toHaveLength(1);
-  expect(codes("A for Anna and B for Ben. Two of them. ACME and NATO too.")).toEqual([]);
+  for (const ordinary of [
+    "A for Anna and B for Ben. Two of them. ACME and NATO too.",
+    "I like Madrid and I like Paris and I like Rome.",
+    "Ese de Madrid, ese de Toledo y ese de Sevilla.",
+  ])
+    expect(codes(ordinary)).toEqual([]);
 });
 
 const yes = () => true;

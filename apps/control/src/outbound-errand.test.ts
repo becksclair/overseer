@@ -5563,3 +5563,47 @@ test("spells out the codes the owner's side marked", async () => {
   expect(goal).toEndWith("booking HBNVDT is on time");
   expect(phoneErrandMandateSchema.parse(mandate).codes).toEqual(["HBNVDT", "CEMENT"]);
 });
+
+test("keeps no secret that was marked as a code", async () => {
+  const { brief } = await executeDialing(
+    createOrchestrator({
+      getPhoneLineSettings: () => makeSettings(),
+      phoneLineControl: new FakePhoneLineControl(),
+    }),
+    "origin",
+    {
+      goal: "Check booking HBNVDT, card 4111111111111111",
+      mandate: { action: "status", codes: ["HBNVDT", "4111111111111111"] },
+      venueName: "Meridian Air",
+      phoneNumber: KEBAB_NUMBER,
+      targetLanguage: "en",
+    },
+  );
+  expect(brief.mandate?.codes).toEqual(["HBNVDT"]);
+  expect(JSON.stringify(brief)).not.toContain("4111");
+});
+
+test.each(["en", "es-ES"] as const)(
+  "the words for codes push nothing out of a long %s brief",
+  async (targetLanguage) => {
+    const codes = ["HBNVDT", "MZPFCE", "SGTBWN", "BDFMNP", "TVDCEG", "PZBNSM"];
+    const { brief } = await executeDialing(
+      createOrchestrator({
+        getPhoneLineSettings: () => makeSettings(),
+        phoneLineControl: new FakePhoneLineControl(),
+      }),
+      "origin",
+      {
+        goal: `Move the bookings ${codes.join(", ")}`,
+        mandate: { action: "transaction", codes },
+        contextNotes: `${codes.join(", ")}. ${"They travel together. ".repeat(38)}`,
+        preferredTime: "after 18:00, never before",
+        venueName: "Meridian Air",
+        phoneNumber: KEBAB_NUMBER,
+        targetLanguage,
+      },
+    );
+    expect(brief.renderedPrompt).toContain("after 18:00, never before");
+    expect(brief.renderedPrompt.length).toBeGreaterThan(3_600);
+  },
+);

@@ -1110,14 +1110,8 @@ function renderOutboundBriefPrompt(
 ): string {
   const isSpanish = brief.targetLanguage === "es-ES";
   const fence = (value: string) =>
-    withMarkedCodes(
-      escapePromptData(
-        kind === "errand"
-          ? sanitizeClientNameForExternalParty(value, brief.officialBusiness)
-          : value,
-      ),
-      brief.mandate?.codes ?? [],
-      brief.targetLanguage,
+    escapePromptData(
+      kind === "errand" ? sanitizeClientNameForExternalParty(value, brief.officialBusiness) : value,
     );
 
   const objective = fence(brief.goal);
@@ -1219,7 +1213,13 @@ function renderOutboundBriefPrompt(
     MAX_BRIEF_RENDER_CHARS - headerText.length - footerText.length - 2,
   );
   const boundedResearchBody = truncateChars(researchLines.join("\n"), researchBodyBudget);
-  return `${headerText}\n${boundedResearchBody}\n${footerText}`;
+  // After the cut, so that the words for a code never cost the brief a fact.
+  const spelledBody = withMarkedCodes(
+    boundedResearchBody,
+    brief.mandate?.codes ?? [],
+    brief.targetLanguage,
+  );
+  return `${headerText}\n${spelledBody}\n${footerText}`;
 }
 
 function buildFallbackConstraints(
@@ -4220,10 +4220,15 @@ export class OutboundErrandOrchestrator {
       ? EXTERNAL_OFFICIAL_CLIENT_FULL_NAME
       : EXTERNAL_EVERYDAY_CLIENT_FULL_NAME;
 
+    // The mandate is saved. A secret marked as a code must not come back through it.
+    const kept = `${scrubbedGoal} ${orderOrDetails}`;
+    const codes = rawInput.mandate?.codes?.filter((code) => kept.includes(code));
+    const mandate = rawInput.mandate && { ...rawInput.mandate, ...(codes && { codes }) };
+
     const briefBase: Omit<OutboundCallBrief, "renderedPrompt"> = {
       errandId,
       originatingGeneration,
-      mandate: rawInput.mandate,
+      mandate,
       planDigest: scope.digest,
       ...(options?.rehearsal && { rehearsal: true }),
       goal: sanitizeClientNameForExternalParty(scrubbedGoal, officialBusiness),
@@ -4246,7 +4251,7 @@ export class OutboundErrandOrchestrator {
         ? []
         : buildFallbackConstraints(target.targetLanguage, officialBusiness, {
             goal: scrubbedGoal,
-            mandate: rawInput.mandate,
+            mandate,
             policy: rawInput.policy,
           }),
       sourcesConsulted,

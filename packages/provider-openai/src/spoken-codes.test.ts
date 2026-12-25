@@ -82,6 +82,26 @@ test("spells a code of letters only where it is marked as one", () => {
   );
 });
 
+const spelt = (code: string, codes = [code]) =>
+  withMarkedCodes(`Give them ${code}.`, codes).slice("Give them ".length, -1);
+
+test("spells a marked code however it is written", () => {
+  expect(spelt("hbn vdt")).toBe(
+    "hbn vdt (say it as: H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango)",
+  );
+  expect(spelt("#AB/1234")).toBe(
+    "#AB/1234 (say it as: A, B for Bravo, slash, one two, three four)",
+  );
+  expect(spelt("HB/VD", ["HB", "VD"])).toBe(
+    "HB (say it as: H, B for Bravo)/VD (say it as: V for Victor, D for Delta)",
+  );
+  expect(spelt("Iberia/HBK", ["HBK"])).toBe("Iberia/HBK (say it as: H, B for Bravo, K)");
+  expect(spelt("ES0021000000000001AA0F")).toContain("(say it as: E for Echo, S for Sierra,");
+  for (const code of ["PEÑA", "(+*", "https://example.com/HBK"])
+    expect(spelt(code, [code, "HBK"])).toBe(code);
+  expect(spelt("HBKS", ["HBK"])).toBe("HBKS");
+});
+
 test("puts the words beside a code once", () => {
   const marked = withMarkedCodes("Order 5WB2203K7, booking B4DV2N.", ["5WB2203K7", "B4DV2N"]);
   expect(marked.match(/say it as/g)).toHaveLength(2);
