@@ -357,6 +357,8 @@ export type PortableMcpCallAuthorization = (invocation: {
   details?: ActionDetails;
   /** Says why the answer is no, so the model can report it instead of guessing. */
   refuse?: (reason: string) => void;
+  /** Says what the owner was shown and approved. A call that needed no answer has nothing to say. */
+  approve?: (what: string) => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
   signal?: AbortSignal;

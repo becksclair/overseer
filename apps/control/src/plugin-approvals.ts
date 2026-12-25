@@ -323,6 +323,7 @@ export class PluginApprovals {
       files,
       details,
       refuse,
+      approve,
       outcome: callOutcome,
       signal: callSignal,
     }) => {
@@ -492,6 +493,12 @@ export class PluginApprovals {
         refresh();
         report("waiting");
       });
+      if (outcome === "approved")
+        approve?.(
+          withMessage
+            ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
+            : "The owner was shown a card for this call and approved it there.",
+        );
       return settle(outcome);
     };
   }

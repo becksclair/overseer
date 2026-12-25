@@ -315,7 +315,13 @@ async function mailbox(
         "codemode",
         { code },
         { toolCallId: crypto.randomUUID(), ...(signal && { signal }) },
-      )) as { data: { ok: boolean; error?: { kind: string; message: string } } };
+      )) as {
+        data: {
+          ok: boolean;
+          error?: { kind: string; message: string };
+          ownerApprovals?: { tool: string; at: string; answer: string }[];
+        };
+      };
       return reply.data;
     },
     /** The plugin forgets its sessions, and a call finds out. */
@@ -435,6 +441,55 @@ test("a refusal sends nothing and says it was the owner's", async () => {
   expect(mail.state.sent).toEqual([]);
 });
 
+test("the worker reads what the owner was shown and answered, whatever its script returns", async () => {
+  await using mail = await mailbox();
+  const quiet = send.replace("return await", "await");
+  const sending = mail.run(quiet);
+  const before = Date.now();
+  mail.answer((await mail.card()).approvalId, "approve");
+  const [approval, ...others] = (await sending).ownerApprovals!;
+  expect(others).toEqual([]);
+  expect(approval).toMatchObject({
+    tool: "send_draft",
+    answer: 'The owner was shown a card with this exact message to "Mara" and approved it there.',
+  });
+  expect(Date.parse(approval!.at)).toBeGreaterThanOrEqual(before);
+
+  const swallowed = mail.run(`try { ${quiet} } catch {}`);
+  mail.answer((await mail.card()).approvalId, "deny");
+  expect((await swallowed).ownerApprovals).toMatchObject([
+    { tool: "send_draft", answer: expect.stringContaining("chose not to go ahead") },
+  ]);
+
+  const closed = mail.run(`try { ${quiet} } catch {}`);
+  await mail.card();
+  mail.state.screen = "no_screen";
+  expect((await closed).ownerApprovals).toMatchObject([
+    { answer: expect.stringContaining("went away before the owner answered") },
+  ]);
+  mail.state.screen = "ready";
+
+  const deleting = mail.run('await tools.mail.delete_email({ id: "D-1" });');
+  mail.answer((await mail.card()).approvalId, "approve");
+  expect((await deleting).ownerApprovals).toMatchObject([
+    {
+      tool: "delete_email",
+      answer: "The owner was shown a card for this call and approved it there.",
+    },
+  ]);
+
+  // Nobody was asked about a draft, and nothing here says that they were.
+  expect(await mail.run('await tools.mail.save_draft({ text: "Hi" });')).not.toHaveProperty(
+    "ownerApprovals",
+  );
+});
+
+test("a send that needs no answer claims no approval", async () => {
+  await using mail = await mailbox({ tier: "full_access" });
+  expect(await mail.run(send)).not.toHaveProperty("ownerApprovals");
+  expect(mail.state.sent).toEqual(["v1"]);
+});
+
 test("a card for a deletion says which email it is about, and a refusal stands", async () => {
   await using mail = await mailbox();
   const refused = mail.run(
@@ -470,7 +525,9 @@ test("a draft that changes after approval is not sent", async () => {
   const card = await mail.card();
   mail.state.draft = { ...syntheticDraft(), digest: "v2", text: "Something else" };
   mail.answer(card.approvalId, "approve");
-  expect((await sending).error?.message).toContain("changed since it was reviewed");
+  const { error, ownerApprovals } = await sending;
+  expect(error?.message).toContain("changed since it was reviewed");
+  expect(ownerApprovals).toMatchObject([{ answer: expect.stringContaining("approved it there") }]);
   expect(mail.state.sent).toEqual([]);
 });
 

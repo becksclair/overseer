@@ -730,6 +730,8 @@ export async function createPluginSubagentRuntime(
 
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
         const called = new Set<string>();
+        /** A plugin's answer says nothing of the card, and a script can drop what an error says. */
+        const ownerApprovals: { tool: string; at: string; answer: string }[] = [];
         const started = performance.now();
 
         const clock = scriptClock(runTimeoutMs);
@@ -794,6 +796,7 @@ export async function createPluginSubagentRuntime(
                   const asks = invocation.decision === "require_approval";
                   if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
+                  let approval: string | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
                     ...(asks && {
@@ -806,7 +809,17 @@ export async function createPluginSubagentRuntime(
                       refusal = reason;
                       invocation.refuse?.(reason);
                     },
+                    approve(what) {
+                      approval = what;
+                    },
                   });
+                  const answer = approval ?? refusal;
+                  if (asks && answer)
+                    ownerApprovals.push({
+                      tool: invocation.tool.name,
+                      at: new Date().toISOString(),
+                      answer,
+                    });
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -959,6 +972,7 @@ export async function createPluginSubagentRuntime(
             ...(result.ok ? { value: result.value } : { error: result.error }),
             output: result.output,
             calls: result.calls,
+            ...(ownerApprovals.length > 0 && { ownerApprovals }),
             ...(autoLoadedThisRun.length > 0 && { autoLoadedSkills: autoLoadedThisRun }),
             ...(storeWarning && { storeWarning }),
           },
