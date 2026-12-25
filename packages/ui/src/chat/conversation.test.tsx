@@ -171,6 +171,29 @@ test("what was deleted goes, and the reader stays where they were", async () => 
   expect(newest).toHaveLength(2);
 });
 
+test("what arrived right before its part was deleted does not come back", async () => {
+  const { daemon, conversation, received } = setup();
+  daemon.listen(conversation.message);
+  daemon.ask("phone", "First", "One");
+  daemon.ask("phone-2", "Second", "Two");
+  await conversation.open();
+  // Both messages arrive before the chat has caught up, so they wait.
+  const connecting = conversation.connected("phone");
+  daemon.ask("watch", "From the watch");
+  daemon.delete("watch");
+  for (const event of daemon.ask("phone", "From here")) conversation.event(event);
+  await connecting;
+  daemon.leg = { sessionId: "phone-2" };
+  daemon.delete("phone");
+  conversation.lost();
+  received.clear();
+  await conversation.next();
+  await conversation.connected("phone-2");
+  await calm();
+  expect(lines()).toEqual(["Second", "Two"]);
+  expect(Array.from(received.keys())).toEqual(["phone-2"]);
+});
+
 test("a message that arrives while the chat is read anew is not lost", async () => {
   const { daemon, conversation } = setup();
   daemon.listen(conversation.message);
