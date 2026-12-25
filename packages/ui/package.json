@@ -25,6 +25,7 @@
     "./voice-defaults-form": "./src/voice-defaults-form.ts",
     "./call-cost": "./src/call-cost.ts",
     "./chat": "./src/chat/timeline.tsx",
+    "./conversation": "./src/chat/conversation.ts",
     "./seen-reporter": "./src/chat/seen-reporter.ts",
     "./web-link": "./src/chat/web-link.ts",
     "./waiting-messages": "./src/waiting-messages.ts",

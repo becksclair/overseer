@@ -1,5 +1,6 @@
+import { memo } from "react";
 import { renderWorkLabel } from "../chat-events.ts";
-import type { TimeDivider } from "./model.ts";
+import type { TimeDivider, WorkElsewhere } from "./model.ts";
 
 export function formatDividerLabel(
   divider: Pick<TimeDivider, "at" | "newDay">,
@@ -18,7 +19,7 @@ export function formatDividerLabel(
   return [day, time].filter(Boolean).join(" · ");
 }
 
-export function TimeDividerRow({
+export const TimeDividerRow = memo(function TimeDividerRow({
   divider,
   entering,
 }: {
@@ -39,7 +40,7 @@ export function TimeDividerRow({
       </time>
     </div>
   );
-}
+});
 
 /** Work the call stage does not already show. `animate` adds motion and never hides the words. */
 export function WorkStatus({
@@ -59,5 +60,28 @@ export function WorkStatus({
         if (element) renderWorkLabel(element, label, animate);
       }}
     />
+  );
+}
+
+const ELSEWHERE: Record<WorkElsewhere["state"], string> = {
+  working: "Working",
+  queued: "Waiting its turn",
+  question: "Waiting for your answer",
+  approval: "Waiting for your approval",
+};
+
+/** What runs or waits on another device. It is only told here, and answered there. */
+export function OpenElsewhere({ work }: { work: readonly WorkElsewhere[] }) {
+  return (
+    <ul className="chat-elsewhere" aria-label="On your other devices">
+      {work.map(({ taskId, state, place, text }) => (
+        <li key={taskId} data-state={state}>
+          <strong>
+            {ELSEWHERE[state]} {place}
+          </strong>
+          {text && <span dir="auto">{text}</span>}
+        </li>
+      ))}
+    </ul>
   );
 }

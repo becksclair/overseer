@@ -120,7 +120,15 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
   return <PreviewableImage url={image.url} title="Mermaid diagram" />;
 }
 
-function Fence({ node, options }: { node: Element | undefined; options: ChatTimelineOptions }) {
+function Fence({
+  node,
+  options,
+  sessionId,
+}: {
+  node: Element | undefined;
+  options: ChatTimelineOptions;
+  sessionId?: string;
+}) {
   const codeElement = node?.children.find(
     (child) => child.type === "element" && child.tagName === "code",
   );
@@ -146,10 +154,18 @@ function Fence({ node, options }: { node: Element | undefined; options: ChatTime
   if (["math", "latex", "tex"].includes(language)) return <MathExpression value={code} block />;
   if (language === EDITABLE_TABLE_FENCE) {
     const table = parseEditableMarkdownTable(code);
-    if (table && options.readOnly)
+    const elsewhere = options.elsewhere?.(sessionId);
+    if (table && (options.readOnly || elsewhere))
       return (
         <MarkdownTable>
-          {table.title && <caption>{table.title}</caption>}
+          {(table.title || elsewhere) && (
+            <caption>
+              {table.title}
+              {elsewhere && (
+                <span className="chat-table-place">You can edit this table {elsewhere}.</span>
+              )}
+            </caption>
+          )}
           <thead>
             <tr>
               {table.headers.map((header, column) => (
@@ -257,6 +273,7 @@ export function ChatMarkdown({
           kind={kind}
           title={asset?.title || label || source.split("/").at(-1) || "Attachment"}
           options={options}
+          sessionId={row.sessionId}
         />
       );
     };
@@ -267,7 +284,7 @@ export function ChatMarkdown({
           <p className={className}>{embedApparitionScenes(children, request)}</p>
         ),
       }),
-      pre: ({ node }) => <Fence node={node} options={options} />,
+      pre: ({ node }) => <Fence node={node} options={options} sessionId={row.sessionId} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
           <MathExpression value={String(children)} block={false} />
@@ -292,7 +309,7 @@ export function ChatMarkdown({
         )),
       table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
     };
-  }, [options, row.assets, row.role]);
+  }, [options, row.assets, row.role, row.sessionId]);
 
   // Append unmentioned attachments after parsing, so code examples and escaped Markdown
   // never hide a real attachment and reference-style links resolve like inline links.

@@ -1,7 +1,17 @@
 import { expect, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { IdentifiedRow } from "./model.ts";
-import { excerpt, find, findables, isRead, newestFirst, readUntil, termsOf } from "./search.tsx";
+import {
+  ChatSearch,
+  excerpt,
+  find,
+  findables,
+  isRead,
+  newestFirst,
+  readUntil,
+  termsOf,
+} from "./search.tsx";
 
 const at = (minute: number) => new Date(Date.UTC(2026, 10, 28, 9, minute)).toISOString();
 const row = (id: string, minute: number, text: string, more: Partial<IdentifiedRow> = {}) =>
@@ -133,4 +143,37 @@ test("an excerpt shows the words where they are, and says that more is around th
   const joined = show(`${"a".repeat(3_000)}gate${"b".repeat(3_000)}`, "gate");
   expect(joined).toContain("<gate>");
   expect(joined.length).toBeLessThan(260);
+});
+
+test("a search says that older messages are still read, or could not be, with what it found", () => {
+  const rows = [row("a", 1, "The ferry leaves at nine."), row("b", 2, "Another ferry.")];
+  readUntil(findables(rows, []), Number.POSITIVE_INFINITY);
+  const search = (query: string, earlier?: "reading" | "failed") =>
+    renderToStaticMarkup(
+      <ChatSearch
+        rows={rows}
+        calls={[]}
+        outsideCalls={[]}
+        earlier={earlier}
+        assistantName="Kate"
+        lastQuery={query}
+        onQuery={() => {}}
+        onChoose={() => {}}
+        onClose={() => {}}
+      />,
+    );
+  expect(search("ferry")).toContain("2 results, newest first");
+  expect(search("nine", "reading")).toContain("1 result so far. Still reading earlier messages…");
+  expect(search("train", "reading")).toContain(">Still reading earlier messages…");
+  expect(search("train", "reading")).not.toContain("Nothing found");
+  const failed = search("ferry", "failed");
+  expect(failed).toContain("2 results so far. Earlier messages could not be read.");
+  expect(failed).toContain("Try again");
+  expect(search("", "reading")).not.toContain("reading");
+});
+
+test("what is not loaded up to its beginning yet is not found", () => {
+  const rows = [row("early", 1, "The ferry."), row("late", 9, "The ferry again.")];
+  const found = findables(rows, [], [], Date.parse(at(1)));
+  expect(found.map(({ id }) => id)).toEqual(["late"]);
 });

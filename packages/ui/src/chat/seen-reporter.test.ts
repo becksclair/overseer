@@ -48,11 +48,21 @@ test("an event that arrives before the paint waits for its own", () => {
   expect(reports).toEqual([["a", 4]]);
 });
 
-test("a conversation that was left is not reported", () => {
-  const { seen, reports, paint } = setup();
+test("each leg is reported once, and nothing that the chat does not show any more", () => {
+  const { seen, view, reports, paint } = setup();
   seen.received("a", 9);
   seen.received("b", 2);
   paint();
   paint();
-  expect(reports).toEqual([["b", 2]]);
+  expect(reports).toEqual([
+    ["a", 9],
+    ["b", 2],
+  ]);
+  view.showing = false;
+  seen.received("a", 10);
+  seen.clear();
+  view.showing = true;
+  seen.check();
+  paint();
+  expect(reports).toHaveLength(2);
 });

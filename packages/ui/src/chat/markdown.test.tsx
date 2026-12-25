@@ -224,3 +224,20 @@ test("only live assistant prose embeds an Apparition UUID, leaving code and link
   expect(render(text)).toContain("<code>" + marker + "</code>");
   expect(show("user")).toContain(marker);
 });
+
+test("a table of another leg can only be read, and says where it can be edited", () => {
+  const text = "```editable-table\n| Day | Plan |\n|---|---|\n| Mon | Ferry |\n```";
+  const table = (sessionId: string) =>
+    renderToStaticMarkup(
+      <ChatMarkdown
+        row={{ role: "assistant", text, sessionId }}
+        options={{
+          onSubmitEditableTable() {},
+          elsewhere: (leg) => (leg === "mac" ? "on Studio" : undefined),
+        }}
+      />,
+    );
+  expect(table("mac")).toContain("You can edit this table on Studio.");
+  expect(table("mac")).not.toContain("<input");
+  expect(table("phone")).toContain("<input");
+});

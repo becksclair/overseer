@@ -126,6 +126,8 @@ test("mountChatTimeline updates the assistant author label live without remounti
     classList: { add() {}, remove() {} },
     addEventListener() {},
     removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
     clientHeight: 0,
     scrollHeight: 0,
     scrollTop: 0,
@@ -235,6 +237,9 @@ test("a call is one card in place of its spoken turns, and everything else stays
   ]);
   const live = callTranscript(rows, { ...reconnected, endedAt: null });
   expect(live.at(-1)?.id).toBe("after");
+  // What reached the chat from another device at that time was not part of the call.
+  const other = rows.with(3, { ...rows[3]!, sessionId: "mac" });
+  expect(callTranscript(other, reconnected, "phone").map(({ id }) => id)).not.toContain("result");
 });
 
 type StoredEvent = readonly [id: string, type: EventEnvelope["type"], payload: unknown];
@@ -603,6 +608,8 @@ test("opening an answer keeps it in place, and closing it follows the chat again
     classList: { add() {}, remove() {} },
     addEventListener() {},
     removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
     clientHeight: 400,
     scrollHeight: 1_000,
     scrollTop: 600,
@@ -744,6 +751,8 @@ test("the timeline keeps one card per call, forgets it on clear and yields to th
     classList: { add() {}, remove() {} },
     addEventListener() {},
     removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
     clientHeight: 0,
     scrollHeight: 0,
     scrollTop: 0,
