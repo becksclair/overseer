@@ -155,6 +155,7 @@ import {
 } from "@overseer/provider-openai";
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { openPrompt, type OpenPrompt } from "./open-prompt.ts";
+import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
 import { createAnalysisModeController, requireAnalysisState } from "./analysis-mode-ui.ts";
 import { createAnalysisModeAudioGate } from "@overseer/ui/analysis-mode-audio-gate";
@@ -1431,7 +1432,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) desktopOrbStandbyPaused = false;
   syncDesktopOrb();
   seenReporter.check();
-  if (isResting) keepRestingChatCurrent();
+  otherComputer.read();
 });
 window.addEventListener("blur", () => {
   desktopWindowFocused = false;
@@ -1442,7 +1443,7 @@ window.addEventListener("focus", () => {
   desktopOrbStandbyPaused = false;
   syncDesktopOrb();
   seenReporter.check();
-  if (isResting) stopResting();
+  if (otherComputer.isResting) otherComputer.used();
   else void legConnection.check();
 });
 for (const eventName of ["pointerdown", "keydown"] as const) {
@@ -1450,7 +1451,7 @@ for (const eventName of ["pointerdown", "keydown"] as const) {
     eventName,
     () => {
       wakeDesktopOrbStandby();
-      if (isResting) stopResting();
+      otherComputer.used();
     },
     { passive: true },
   );
@@ -1586,7 +1587,7 @@ const legConnection = createLegConnection({
   connect: connectControl,
   current: () => identity?.sessionId,
   isAllowed: () =>
-    !isResting &&
+    !otherComputer.isResting &&
     !isConnectionBusy &&
     // A call and files that were added belong to the connection they began on.
     !(identity && (running || composerAttachments.size > 0)),
@@ -1601,32 +1602,14 @@ function followSettings() {
   void legConnection.check();
 }
 
-const RESTING_KEY = "overseer.desktop.resting";
-const RESTING_NOTICE = "Your other computer has the conversation now. Click or type here to go on.";
-const CALL_ELSEWHERE_NOTICE =
-  "Your other computer is in a call. What you write here is sent as soon as it ends.";
-const RESTING_READ_MS = 10_000;
-/**
- * Another computer took the conversation over, and keeps it until this one is used again. An app
- * that starts by itself, for example after an update, does not take it back either.
- */
-let isResting = localStorage.getItem(RESTING_KEY) !== null && !document.hasFocus();
-function rest() {
-  isResting = true;
-  localStorage.setItem(RESTING_KEY, "1");
-  conversation.rest(RESTING_NOTICE);
-}
-function stopResting() {
-  isResting = false;
-  localStorage.removeItem(RESTING_KEY);
-  void legConnection.check();
-}
-/** The last try to connect was refused, because another computer has a call. */
-let isCallElsewhere = false;
-function keepRestingChatCurrent() {
-  if ((isResting || isCallElsewhere) && !document.hidden) void conversation.next().catch(() => {});
-}
-setInterval(keepRestingChatCurrent, RESTING_READ_MS);
+const otherComputer = createOtherComputer({
+  storage: localStorage,
+  isInUse: document.hasFocus(),
+  isHidden: () => document.hidden,
+  say: (notice) => conversation.rest(notice),
+  read: () => conversation.next(),
+  connect: () => legConnection.check(),
+});
 
 function parseDesktopPlanResult(
   result:
@@ -3100,7 +3083,6 @@ window.overseer.control.onMessage((raw) => {
       controlLost = false;
       if (visiting) return connecting.resolve(connected);
       lastIdentity = connected;
-      localStorage.removeItem(RESTING_KEY);
       void conversation
         .connected(connected.sessionId)
         .then(() => {
@@ -3287,7 +3269,7 @@ window.overseer.control.onStatus((raw) => {
   isCaughtUp = false;
   if (!visiting) conversation.lost();
   if (code === CONTROL_TAKEN_OVER.code) {
-    rest();
+    otherComputer.tookOver();
     if (running) {
       // The daemon takes no hang-up from here any more, and nobody may stay on an open microphone.
       openAiHangup = undefined;
@@ -3356,9 +3338,8 @@ function interruptSpeech() {
 class Refused extends Error {}
 /** Another computer is in a call. The app tries again by itself, now and then and once it ends. */
 function refuseForCall() {
-  isCallElsewhere = true;
-  conversation.rest(CALL_ELSEWHERE_NOTICE);
-  const refusal = new Refused(CALL_ELSEWHERE_NOTICE);
+  otherComputer.keptOut();
+  const refusal = new Refused(IS_IN_CALL);
   connectProblem = refusal;
   connecting?.reject(refusal);
   stopWaitingForControl?.();
@@ -3400,7 +3381,7 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
       }),
     ]);
     connectProblem = undefined;
-    isCallElsewhere = false;
+    otherComputer.connected();
   } catch (error) {
     connectProblem = error;
     await dropConnection();
@@ -3416,7 +3397,7 @@ let stopWaitingForControl: (() => void) | undefined;
 /** Connects if there is no connection, and says why when that takes too long. */
 async function ensureControl(): Promise<OwningClientSession> {
   if (identity) return identity;
-  if (isResting) stopResting();
+  otherComputer.used();
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     legConnection.check(),
@@ -4132,7 +4113,7 @@ async function endCall() {
   // The brief is written after the call, and arrives on the next connection.
   const briefDue = hungUp && chatTimeline.awaitingCall();
   chatTimeline.endLiveCalls({ briefDue });
-  if (briefDue && !isResting)
+  if (briefDue && !otherComputer.isResting)
     void ensureControl().catch(() => {
       if (!identity) chatTimeline.stopAwaitingBriefs();
     });
@@ -4881,7 +4862,7 @@ window.setInterval(() => {
 }, 2_000);
 
 void outbox.restore();
-if (isResting) {
+if (otherComputer.isResting) {
   void conversation.open();
-  conversation.rest(RESTING_NOTICE);
+  conversation.rest(HAS_CONVERSATION);
 } else void legConnection.check();
