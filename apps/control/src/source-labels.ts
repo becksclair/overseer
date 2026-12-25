@@ -10,6 +10,7 @@ import {
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
+import { withdrawPointer } from "./leg-reads.ts";
 import { UsageStore } from "./usage-store.ts";
 
 /** What plugins read that have a kind of their own. */
@@ -470,12 +471,17 @@ export function labelPointer(
       : contributedSources(database, sessionId, kind, refId);
   if (!known.length) known.push("unknown");
   if (kind === "t3_thread") known.push([{ kind: "coding", ref: refId }]);
-  database
-    .query(`
+  const sources = joinSources(known);
+  const labelled = database
+    .query<{ id: string }, [string, string, string, string]>(`
       UPDATE context_pointers SET sources = ?4 WHERE parent_session_id = ?1 AND ref_id = ?3
         AND CASE kind WHEN 'live_fork' THEN 'episode' ELSE kind END = ?2
+      RETURNING pointer_id AS id
     `)
-    .run(sessionId, kind, refId, JSON.stringify(joinSources(known)));
+    .all(sessionId, kind, refId, JSON.stringify(sources));
+  // A recap that is kept out is closed to its own session too, so what any thread has of it goes.
+  if (kind === "episode" && sources === "kept-out")
+    for (const { id } of labelled) withdrawPointer(database, id);
 }
 
 /**

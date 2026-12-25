@@ -1655,6 +1655,7 @@ export class Ledger {
     if (version < 88)
       this.transaction(() => {
         rewriteKeptOutArchives(this.database);
+        withdrawKeptOutRecaps(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
   }

@@ -303,7 +303,8 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
       `)
       .all(sessionId, kind, refId);
     for (const { pointer_id, reached } of pointers)
-      if (reached) withdrawPointer(database, pointer_id);
+      // Its own session can still open it. A recap that closes to that one too says so by its label.
+      if (reached) withdrawPointer(database, pointer_id, true);
     labelPointer(database, sessionId, kind, refId);
   });
 }
