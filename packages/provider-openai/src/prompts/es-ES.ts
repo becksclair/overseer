@@ -450,6 +450,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   steerFailed:
     "Eso no ha llegado al trabajo en curso y no se ha iniciado nada nuevo. Díselo en pocas palabras y que puede volver a pedirlo cuando acabe.",
   delegateFailed: "Esa petición no se ha podido iniciar.",
+  delegateHeldByApproval:
+    "Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en el móvil o la tableta. Díselo en pocas palabras y que puede volver a pedirlo cuando haya respondido allí.",
   workStarted:
     "El trabajo de su última petición ya ha empezado. No digas su resultado hasta que se informe.",
 };

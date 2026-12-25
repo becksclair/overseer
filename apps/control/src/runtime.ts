@@ -130,6 +130,7 @@ import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
+  HeldByApproval,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
 } from "@overseer/provider-openai";
@@ -1252,6 +1253,10 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
     commandId: action.commandId,
   };
 }
+
+/** Work that ended as cancelled although its owner did not cancel it. */
+const STOPPED_BY_ITSELF =
+  "This stopped before it was finished, for example because Overseer restarted. Part of it may already be done, so check before you ask again.";
 
 /** What was asked for did not happen, or may not have. */
 const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
@@ -3470,20 +3475,35 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ingestionPolicy: command.ingestionPolicy,
         taskId: taskId(command),
         type: "TaskProgress",
-        payload: { message: "Waiting for its turn" },
+        payload: {
+          message: heldByApproval()
+            ? "Waiting for its turn. Earlier work needs your approval on your phone or tablet."
+            : "Waiting for its turn",
+        },
       },
     ];
   };
 
+  /** The task that holds the operator while its card waits for the owner's phone or tablet. */
+  const heldByApproval = () => {
+    const holder = slot.task;
+    if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
+      return;
+    return holder.taskId;
+  };
+
   /**
-   * What a held request's turn starts with, or undefined while its owner is not connected. A phone
-   * call in the same conversation is not its owner.
+   * What a held request's turn starts with, or undefined while its owner is not there for it. One
+   * typed on a phone or tablet runs while they are away. A phone call in the same conversation is
+   * not its owner.
    */
   const heldRequest = (task: TaskDispatch) => {
     if (!task.needsOwner) return {};
-    const context = service.currentDaemonToolContext(task.sessionId);
-    if (!context || sessionTrustTier(task.sessionId) !== "owner") return;
-    const scope = { ...context, taskId: task.taskId, dispatchId: task.commandId };
+    const scope = service.daemonToolScopeForDispatch(task.sessionId, {
+      taskId: task.taskId,
+      dispatchId: task.commandId,
+    });
+    if (!scope || sessionTrustTier(task.sessionId) !== "owner") return;
     return { foregroundTools: { scope, trigger: "user" as const } };
   };
 
@@ -3684,6 +3704,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
+    approval: (sessionId, task, dispatch) => service.waitingApproval(sessionId, task, dispatch),
     onError: options.onError,
     ...options.jobAlertTiming,
   });
@@ -5216,7 +5237,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
       if (!slot.free) {
-        answer("The previous task is still settling. I haven't started a new desktop action.");
+        answer(
+          heldByApproval()
+            ? "Earlier work is waiting for your approval on your phone or tablet. I haven't started a new desktop action."
+            : "The previous task is still settling. I haven't started a new desktop action.",
+        );
         run.finish();
         return;
       }
@@ -5760,7 +5785,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
+      onApprovalWaiting: (sessionId) => jobAlerts.changed(sessionId),
       onPluginApproval: (change) => {
+        jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
         options.openAiRealtime?.noteWatch?.({
@@ -5771,6 +5798,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onApprovalScreen: (sessionId) => {
+        jobAlerts.changed(sessionId);
         const connection = openAiConnections.get(sessionId);
         if (connection)
           noteSendApproval(sessionId, connection).catch((error: unknown) =>
@@ -7450,6 +7478,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // TaskSteer contains private owner instructions, not a decision-card response.
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
+          // The owner can leave the app at any time, and the work goes on without them.
+          if (command.source === "android" && isPrivateConversation(command.sessionId))
+            jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") return drainSoon();
           await dispatchPending(pending, {
             foregroundTools: foregroundToolScope && {
@@ -8470,7 +8501,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       case "cancelled":
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
-        append(task, { ...base, type: "TaskCancelled", payload: {} }, "cancelled");
+        append(
+          task,
+          {
+            ...base,
+            type: "TaskCancelled",
+            payload: ledger.taskCancelRequested(task.sessionId, task.taskId)
+              ? {}
+              : { reason: STOPPED_BY_ITSELF },
+          },
+          "cancelled",
+        );
         slot.endTask(task);
         deferredCoordinatorCompletion = undefined;
         slot.settled();
@@ -10538,6 +10579,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         includeTranscriptTail: !externalPhoneSession,
       },
     };
+    const holder = externalPhoneSession ? undefined : heldByApproval();
+    if (holder) throw new HeldByApproval(holder);
     ledger.commitCommand(command, decide, service.publish, {
       delegationId,
       sessionId: call.voiceSessionId,

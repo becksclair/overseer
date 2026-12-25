@@ -222,6 +222,13 @@ export class AcknowledgementFailed extends Error {
   }
 }
 
+/** The operator is held by other work, which waits for the owner to answer a card on their device. */
+export class HeldByApproval extends Error {
+  constructor(taskId: string) {
+    super(`Operator is waiting for an approval of task ${taskId} on the owner's phone or tablet`);
+  }
+}
+
 export type FunctionCall = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -6875,7 +6882,9 @@ export class OpenAiLiveGateway {
       const failure =
         name === "steer_operator"
           ? openAiPrompts(call.locale).steerFailed
-          : openAiPrompts(call.locale).delegateFailed;
+          : error instanceof HeldByApproval
+            ? openAiPrompts(call.locale).delegateHeldByApproval
+            : openAiPrompts(call.locale).delegateFailed;
       if (delegationId) this.tell(call, delegationId, failure);
       else this.append(call, "commentary", undefined, failure);
     }
@@ -8463,7 +8472,10 @@ export class OpenAiLiveGateway {
       told(failure);
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
-      deliver("conclude", outputPrompts.cancelled);
+      // Only work that its owner did not cancel gives a reason.
+      const reason = trimmed(output.reason);
+      if (reason) deliverResult(spoken(outputPrompts.failedWithReason(reason)));
+      else deliver("conclude", outputPrompts.cancelled);
     } else if (output.status === "unavailable") {
       this.endWork(call, id);
       deliver("commentary", outputPrompts.unavailable);

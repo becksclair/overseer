@@ -209,6 +209,7 @@ export type OpenAiLivePrompts = {
   readonly acknowledgeUnknown: string;
   readonly steerFailed: string;
   readonly delegateFailed: string;
+  readonly delegateHeldByApproval: string;
   readonly workStarted: string;
 };
 
@@ -674,6 +675,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   steerFailed:
     "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
   delegateFailed: "That request could not be started.",
+  delegateHeldByApproval:
+    "That request could not be started, because earlier work is waiting for her approval on her phone or tablet. Tell her so in a few words, and that she can ask again once she has answered it there.",
   workStarted:
     "Work on her last request has now started. Do not state its result until it is reported.",
 };
