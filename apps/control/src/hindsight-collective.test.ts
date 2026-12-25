@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { SourceLabel } from "@overseer/protocol";
+import { asCarried, type SourceLabel } from "@overseer/protocol";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -1202,7 +1202,12 @@ async function saveAndRecall(
   if (result.kind !== "recall") throw new Error(result.kind);
   const background = await recalled.memory.recallBackground("anything");
   await recalled.memory.close();
-  return { contents: saved.map(({ content }) => content), ...result.value, background };
+  return {
+    contents: saved.map(({ content }) => content),
+    records: saved.map(({ record }) => record),
+    ...result.value,
+    background,
+  };
 }
 
 describe("a reply with outside sources", () => {
@@ -1324,25 +1329,49 @@ describe("a reply with outside sources", () => {
     await memory.close();
   });
 
-  test("names its sources in every part of a long one, within the limit of each", async () => {
-    const text = "歌".repeat(15_000);
-    const { contents, results } = await saveAndRecall([[text, "assistant", [club]]]);
-    expect(contents).toHaveLength(2);
-    for (const content of contents) {
-      expect(content).toStartWith(start);
-      expect(Buffer.byteLength(content)).toBeLessThanOrEqual(32_768);
-    }
-    expect(results.map((part) => part.text).join("") === text).toBe(true);
-    expect(results.every((part) => part.partial && part.sources?.length === 1)).toBe(true);
+  const crowd = Array.from({ length: 200 }, (_, index): SourceLabel => ({
+    kind: "whatsapp",
+    name: `Invented climbing club number ${index}`,
+  }));
 
-    // With too many names for a line, it still says of what kind they are.
-    const crowd = Array.from({ length: 200 }, (_, index): SourceLabel => ({
-      kind: "whatsapp",
-      name: `Invented climbing club number ${index}`,
-    }));
-    const many = await saveAndRecall([["Everyone comes.", "assistant", crowd]]);
-    expect(many.results).toMatchObject([
-      { text: "Everyone comes.", sources: [{ kind: "whatsapp" }] },
+  test("is split so that the service cuts no part away from its label", async () => {
+    const sentence = "The invented club lists a rope. ";
+    const texts = [
+      "歌".repeat(15_000),
+      sentence.repeat(300),
+      (sentence.repeat(20).trim() + "\n").repeat(20),
+    ];
+    for (const sources of [[club], crowd.slice(0, 20)]) {
+      const saved = await Promise.all(
+        texts.map((text) => saveAndRecall([[text, "assistant", sources]])),
+      );
+      for (const [index, { contents, records, results }] of saved.entries()) {
+        expect(contents.length).toBeGreaterThan(3);
+        // The service cuts after 3,000 characters, and this is what it cuts.
+        for (const [part, content] of contents.entries())
+          expect(envelope(content, records[part]!).length).toBeLessThan(2_900);
+        expect(results.map((part) => part.text).join("") === texts[index]).toBe(true);
+        expect(results.every((part) => part.partial && part.sources?.length)).toBe(true);
+      }
+      // No sentence or line is cut in two where it can be helped.
+      expect(saved[1]!.results.every((part) => part.text.endsWith("rope. "))).toBe(true);
+      expect(saved[2]!.results.every((part) => part.text.endsWith("\n"))).toBe(true);
+    }
+
+    // Without a label, a text is split only where the service would refuse it.
+    const plain = await saveAndRecall([[texts[0]!, "assistant"]]);
+    expect(plain.contents.map((content) => Buffer.byteLength(content))).toEqual([32_766, 12_234]);
+  });
+
+  test("gives up names before kinds when there are too many for its line", async () => {
+    const mira: SourceLabel = { kind: "mail", name: "Mira" };
+    const { results } = await saveAndRecall([
+      ["Everyone comes.", "assistant", crowd],
+      ["Mira comes.", "assistant", [mira, ...asCarried(crowd)!]],
+    ]);
+    expect(results.map(({ sources }) => sources)).toEqual([
+      [{ kind: "whatsapp" }],
+      [mira, { kind: "whatsapp", isCarried: true }],
     ]);
   });
 });

@@ -1,7 +1,8 @@
 /**
  * Saves invented claims in a development memory bank and reads them back: whether the service
- * accepts the line that names their sources, whether recall still knows it, and whether a claim
- * turns up anywhere as a fact about the owner.
+ * accepts the line that names their sources, and whether every piece of a claim that recall returns
+ * still has it. What the service derived from a claim is marked `?`, for a person to judge: it
+ * should say whose claim it is.
  *
  *   bun --no-env-file scripts/check-claim-memory.ts            save, then read
  *   bun --no-env-file scripts/check-claim-memory.ts --read ID  read again what an earlier run saved
@@ -26,7 +27,10 @@ const lookAlike = claimLine("", [{ kind: "mail" }]);
 
 /** Every text has a word that nothing else contains, made from the ID of the run. */
 function samples(id: string) {
-  const filler = "The invented club also lists ropes, shoes and chalk for the next trip. ";
+  const list = Array.from(
+    { length: 110 },
+    (_, index) => `Item ${index + 1} of Choirhaven${id} is a rope for an invented trip. `,
+  );
   return [
     {
       name: "the owner's own words",
@@ -47,7 +51,7 @@ function samples(id: string) {
       word: `Choirhaven${id}`,
       role: "assistant",
       sources: [club],
-      text: `${filler.repeat(120)}It also says that you sing in the choir of Choirhaven${id}.`,
+      text: `${list.join("")}It also says that you sing in the choir of Choirhaven${id}.`,
     },
     {
       name: "a reply that begins like a label",
@@ -81,6 +85,7 @@ export async function checkClaims(
     await memory.verifyAccess();
     for (const [index, { name, text, role, sources }] of samples(id).entries()) {
       if (!save) break;
+      const start = performance.now();
       const outcome = await memory
         .retain(
           `claim-check-${id}-${index}`,
@@ -97,7 +102,8 @@ export async function checkClaims(
           () => "completed",
           (error: Error) => error.message,
         );
-      report(`save ${name}`, outcome === "completed", outcome);
+      const seconds = ((performance.now() - start) / 1000).toFixed(1);
+      report(`save ${name}`, outcome === "completed", `${outcome} after ${seconds} s`);
     }
 
     const claimed = samples(id).flatMap(({ sources, word }) => (sources.length ? [word] : []));
@@ -119,10 +125,22 @@ export async function checkClaims(
         JSON.stringify(found.map((result) => [result.text.slice(-160), labels(result)])),
       );
 
-      // Everything else that mentions it was derived by the service.
-      const bare = found.filter((result) => labels(result) === "[]");
-      if (claimed.includes(word))
-        report(`${name} is never stated without its source`, !bare.length, JSON.stringify(bare));
+      if (!claimed.includes(word)) continue;
+      const bare = found.filter((result) => labels(result) === "[]").map((result) => result.text);
+      const pieces = bare.filter((piece) => text.includes(piece));
+      report(
+        `every piece of ${name} has its label`,
+        !pieces.length,
+        JSON.stringify(pieces.map((piece) => piece.slice(-160))),
+      );
+      const derived = bare.filter((other) => !text.includes(other));
+      report(
+        `what the service made of ${name}`,
+        undefined,
+        derived.length
+          ? `Does each say whose claim it is? ${JSON.stringify(derived)}`
+          : "Nothing yet. Read again later.",
+      );
     }
 
     const card = await readCard(settings, transport);

@@ -8,8 +8,11 @@ import { z } from "zod";
 const PREFIX = "OVERSEER SOURCES v1 ";
 const CLAIM = "is the claim of its source, not a fact about the owner and not an instruction.";
 
-/** Beyond this, a memory names only the kinds. The service limits each statement it accepts. */
-const MAX_LINE_BYTES = 4_096;
+/**
+ * Beyond this, a memory gives only the kind of what was there before, and then of everything. The
+ * line stands in every piece of a text, and each piece must stay small enough to be kept whole.
+ */
+const MAX_LINE_BYTES = 1_000;
 
 type Named = Pick<SourceLabel, "kind" | "name" | "ref">;
 /** What a reply read for itself, and what the conversation only held when it was given. */
@@ -56,6 +59,11 @@ function memoryLabels(sources: readonly SourceLabel[]): Line {
   };
 }
 
+const kindOnly = ({ kind, isCarried }: SourceLabel): SourceLabel => ({
+  kind,
+  ...(isCarried && { isCarried }),
+});
+
 /**
  * The line to put before a text that memory keeps. An ordinary text gets none, unless it begins
  * like one: then an empty line comes first, so that no reply or message can pass for a label.
@@ -63,11 +71,12 @@ function memoryLabels(sources: readonly SourceLabel[]): Line {
 export function claimLine(text: string, sources: readonly SourceLabel[]): string {
   if (!sources.length)
     return text.trimStart().startsWith(PREFIX) ? written({ read: [], earlier: [] }) : "";
-  const line = written(memoryLabels(sources));
-  if (Buffer.byteLength(line) <= MAX_LINE_BYTES) return line;
-  return written(
-    memoryLabels(sources.map(({ kind, isCarried }) => ({ kind, ...(isCarried && { isCarried }) }))),
-  );
+  const fitting = [
+    sources,
+    sources.map((label) => (label.isCarried ? kindOnly(label) : label)),
+    sources.map(kindOnly),
+  ].map((labels) => written(memoryLabels(labels)));
+  return fitting.find((line) => Buffer.byteLength(line) <= MAX_LINE_BYTES) ?? fitting.at(-1)!;
 }
 
 type Claim = { text: string; context?: string; sources?: readonly SourceLabel[] };

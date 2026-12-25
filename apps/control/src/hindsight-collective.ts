@@ -114,6 +114,12 @@ type Settings = NonNullable<ReturnType<typeof collectiveSettings>>;
 // The extension limits each statement, not the turn. Keep a single ordered
 // retain operation so a partial acknowledgement cannot advance a second write.
 const captureBytes = 32_768;
+// The service cuts a statement after 3,000 characters, with its envelope counted, and recall returns
+// the pieces on their own. A text whose first line names its sources has to stay in one piece.
+// Bytes are never fewer than characters. This leaves 300, of which its byline takes about 100.
+const uncutBytes = 2_700;
+// So that splitting always gets on, however long the ID of a session is.
+const minPartBytes = 500;
 const recallLimit = 40; // Collective RecallBody.MAX_LIMIT. There is no upstream cursor.
 const recallBytes = 2 * 1024 * 1024;
 // JSON can expand a byte to a six-byte escape before evidence is added.
@@ -164,7 +170,7 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
   };
 }
 
-function statements(content: string, maxBytes: number) {
+function statements(content: string, maxBytes: number, readably: boolean) {
   if (Buffer.byteLength(content) <= maxBytes) return [{ text: content, offset: 0 }];
   const bytes = Buffer.from(content);
   const parts: { text: string; offset: number }[] = [];
@@ -172,6 +178,15 @@ function statements(content: string, maxBytes: number) {
     let end = Math.min(offset + maxBytes, bytes.length);
     // Back up over UTF-8 continuation bytes before slicing.
     while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+    if (readably && end < bytes.length) {
+      // After a line, a sentence or a word, if one ends in the second half.
+      const half = offset + maxBytes / 2;
+      const cuts = ["\n", ". ", " "].map((mark) => {
+        const last = bytes.lastIndexOf(mark, end - mark.length);
+        return last < 0 ? last : last + mark.length;
+      });
+      end = cuts.find((cut) => cut > half) ?? end;
+    }
     const text = bytes.toString("utf8", offset, end);
     // A blank statement would invalidate the entire batch. Preserve its gap in the offsets.
     if (text.trim()) parts.push({ text, offset });
@@ -432,22 +447,11 @@ export class CollectiveMemory {
     const turnBytes = Buffer.byteLength(content);
     // Each part can be recalled without the others, so each says what it draws on.
     const line = claimLine(content, options.sources ?? []);
-    const partBytes = captureBytes - Buffer.byteLength(line);
-    const parts = statements(content, partBytes);
-    const items = parts.map(({ text: part, offset }, index) => {
-      const text = line + part;
-      // The first document keeps the ID in the durable turn receipt.
-      const originalId = index === 0 ? id : `${id}.${index + 1}`;
-      const record = JSON.stringify({
+    const describe = (originalId: string, text: string, place?: Record<string, string>) =>
+      JSON.stringify({
         system: "overseer",
         original_id: originalId,
-        ...(turnBytes > partBytes && {
-          turn_bytes: String(turnBytes),
-          turn_id: id,
-          part: String(index + 1),
-          parts: String(parts.length),
-          byte_offset: String(offset),
-        }),
+        ...place,
         text,
         scope: "agent_private",
         owner: peer,
@@ -460,6 +464,29 @@ export class CollectiveMemory {
         event_time: options.occurredAt,
         time_kind: "source",
       });
+    const place = (index: number, count: number, offset: number) => ({
+      turn_bytes: String(turnBytes),
+      turn_id: id,
+      part: String(index + 1),
+      parts: String(count),
+      byte_offset: String(offset),
+    });
+    // No number that a part needs is longer than that of the bytes.
+    const widest = describe(`${id}.${turnBytes}`, line, place(turnBytes - 1, turnBytes, turnBytes));
+    const partBytes = line
+      ? Math.max(uncutBytes - Buffer.byteLength(widest), minPartBytes)
+      : captureBytes;
+    const parts = statements(content, partBytes, line !== "");
+    const items = parts.map(({ text: part, offset }, index) => {
+      const text = line + part;
+      // The first document keeps the ID in the durable turn receipt.
+      const originalId = index === 0 ? id : `${id}.${index + 1}`;
+      const isWhole = turnBytes <= partBytes;
+      const record = describe(
+        originalId,
+        text,
+        isWhole ? undefined : place(index, parts.length, offset),
+      );
       return {
         content: text,
         document_id: this.documentId(originalId),

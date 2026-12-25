@@ -74,18 +74,29 @@ test("a service that keeps the line passes, and a later run only reads", async (
   expect(memories).toHaveLength(saved);
 });
 
-test("a claim that is derived as a fact, or is on the card, is reported", async () => {
+test("a piece of a claim without its label, or a claim on the card, is reported", async () => {
   const findings = await service(
-    ({ text }) => (text.includes("Clubhaven") ? ["Bex lives in Clubhavenrun1"] : []),
+    ({ text }) => (text.includes("Clubhaven") ? [text.slice(-40)] : []),
     '{"text":"Sings in Choirhavenrun1"}',
   ).check(true);
   expect(failed(findings)).toEqual([
-    "a short claim is never stated without its source",
+    "every piece of a short claim has its label",
     "the owner card has no claim",
   ]);
   // A development grant may not read the card. That is no success.
   const unread = (await service().check(true)).at(-1)!;
   expect([unread.ok, unread.detail]).toEqual([undefined, expect.stringContaining("403")]);
+});
+
+test("what the service made of a claim is left to a person", async () => {
+  const derived = ["Bex lives in Clubhavenrun1", "The club claims that bex lives in Clubhavenrun1"];
+  const findings = await service(({ text }) => (text.includes("Clubhaven") ? derived : [])).check(
+    true,
+  );
+  expect(failed(findings)).toEqual([]);
+  const { ok, detail } = findings.find(({ check }) => check.endsWith("made of a short claim"))!;
+  expect(ok).toBeUndefined();
+  for (const text of derived) expect(detail).toContain(text);
 });
 
 test("it does nothing without a bank", async () => {
