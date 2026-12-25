@@ -43,6 +43,9 @@ A finished reply is saved with its labels, unless its context holds something ke
 - The causes are a source that may not be named, when it reaches the context, a Reset, in the same commit, because the call still knows what was cleared, and each turn that may be about the screen, before it is recorded.
 - The rows of all connections of a call count together, through the ID they share in `voice_call_usage`. A connection that takes over starts as `kept-out` if there is any. The next call has another ID.
 - The label of a reply is not changed either. `recordedSources` reads it as `kept-out` if it comes after the limit of its call, for the history of the next call, for recaps and for the transcript that a task gets. An ordinary verdict also writes again the labels of pointers made from replies since that turn.
+- **After a Reset**, a later model gets nothing that was cleared. That is everything up to the Reset, and every word of a call that had one, because what was said after it can repeat what was said before. `readCleared` gives both from the same rows. It holds for recaps, start context, pointers, side questions, the transcript that a task gets and the judges of job results and WhatsApp replies. The call that goes on keeps what was said in it since the Reset, also after a reconnect or a restart.
+- The recap of such a call tells only the work asked for since the Reset, and that part of the call is not shown. No model writes it, so the owner's brief says the same. If the call had ended before the Reset, no recap or brief is begun. A brief that was written or already asked for stays, and only the owner reads it. The session itself keeps every word for the owner.
+- A job from before the Reset can end after it. No judge then reads whether the owner already knows the result, so they may be told twice.
 - `call-memory-rule.test.ts` says the rule once more as a small model, and compares it with what is saved of many calls whose events come in a random order.
 
 **A task from a call** can be in memory twice: as said on the call, and as the request and the finished answer that the Brain saves. That is not avoided. A duplicate is better than a loss.
@@ -114,6 +117,8 @@ One additive step after the existing backup. Old pointers and recaps stay unknow
 An answer that was waiting to be saved during the update is saved as a claim of the sources that its thread had read by then. What the old version kept out stays out. Old messages do not name their requests, so those that still wait are dropped if any task of the conversation was excluded since the last Reset. The old version gave every plugin result the same fence name, `portable-mcp`, also that of a camera, so such a result is `unknown`.
 
 Spoken turns are saved from the moment of the update: the position of every session starts at its current end. The queue of the old version is dropped with what still waited in it. The old version did not record what a call had seen. So if one goes on across the update, only the owner's words are saved from it, and nothing if it began before the last Reset. A ledger whose move to the main conversation failed has no positions, and saves no speech until the move succeeds.
+
+Recaps and pointers that quote what a Reset cleared stay in an existing ledger, but no model is given them, because their call began before the Reset. One gap stays: a call that began after the Reset may have been told such a recap by the old version and repeated it, in its own recap or in memory. Nothing recorded that, so these are not found.
 
 ## Commits
 
