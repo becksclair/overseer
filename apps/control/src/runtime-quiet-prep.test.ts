@@ -1725,21 +1725,20 @@ describe("a typed task's effort choice", () => {
     }
   });
 
-  test("an owner who reconnects during the probe gets no pick; the task goes at the default", async () => {
+  test("an owner who reconnects during the probe keeps the request, and it gets its pick", async () => {
     const probe = Promise.withResolvers<void>();
     const d = await daemon({ probe: () => probe.promise });
     try {
       await d.open();
       await d.type("effort-1", "Say hello");
       await until(() => d.choices.lookup("effort-1")?.state === "reserved");
-      // A new connection epoch: the dispatch's owner scope is no longer current.
+      // The request belongs to the owner and not to the connection it came in on.
       await d.open("desktop", "resume");
       probe.resolve();
-      await until(() => d.choices.lookup("effort-1")?.state === "none");
-      expect(d.choices.lookup("effort-1")).toEqual({ state: "none", reason: "cancelled" });
-      expect(d.calls.picks).toHaveLength(0);
       await until(() => ended(d.events()));
-      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["low"]);
+      expect(d.choices.lookup("effort-1")).toMatchObject({ state: "chosen", name: "deep" });
+      expect(d.calls.picks).toHaveLength(1);
+      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["high"]);
     } finally {
       await d.close();
     }
