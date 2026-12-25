@@ -356,8 +356,7 @@ function Feed({
   updatingIds,
   empty,
   options,
-  follow,
-  jump,
+  follower: { follow, jump, settle, shift },
   pinned,
   thinking,
   onStage,
@@ -370,8 +369,7 @@ function Feed({
   updatingIds: ReadonlyMap<string, "a" | "b">;
   empty?: string;
   options: ChatTimelineOptions;
-  follow: () => void;
-  jump: () => void;
+  follower: ReturnType<typeof createFollower>;
   pinned: boolean;
   thinking?: string;
   onStage?: boolean;
@@ -453,6 +451,19 @@ function Feed({
   }, [follow, options.composer]);
   const entries = withCallCards(rows, calls);
   const items = groupRows(preferences.timestamps ? withTimeDividers(entries) : entries);
+  const message = (row: IdentifiedRow) => (
+    <Message
+      key={row.id}
+      row={row}
+      options={options}
+      copy={preferences.copy}
+      entering={enteringIds.has(row.id)}
+      updating={updatingIds.get(row.id)}
+      actionsVisible={revealedRowId === row.id}
+      onRevealActions={setRevealedRowId}
+      onDismissActions={dismissActions}
+    />
+  );
   return (
     <>
       <div className="chat-feed" ref={list}>
@@ -464,9 +475,13 @@ function Feed({
             <CallCard
               key={item.id}
               call={item.call}
+              answers={item.answers}
               entering={enteringIds.has(item.id)}
               onOpen={(callId) => onOpenCall?.(callId)}
               onRetry={options.onRetryBrief}
+              renderRow={message}
+              onResized={settle}
+              onShifted={shift}
             />
           ) : item.kind === "agents" ? (
             <ul
@@ -491,17 +506,7 @@ function Feed({
               entering={enteringIds.has(item.row.id)}
             />
           ) : item.kind === "row" ? (
-            <Message
-              key={item.row.id}
-              row={item.row}
-              options={options}
-              copy={preferences.copy}
-              entering={enteringIds.has(item.row.id)}
-              updating={updatingIds.get(item.row.id)}
-              actionsVisible={revealedRowId === item.row.id}
-              onRevealActions={setRevealedRowId}
-              onDismissActions={dismissActions}
-            />
+            message(item.row)
           ) : (
             <WorkGroup
               key={item.rows[0]!.id}
@@ -527,6 +532,8 @@ function Feed({
 /** Keeps a scrolled view at its end until the reader leaves it, and again once they return. */
 function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) {
   let lastFollowTop = 0;
+  /** The place the reader keeps, for as long as the end of the content is the one it was then. */
+  let held: { top: number; bottom: number } | undefined;
   function setPinned(next: boolean) {
     if (pinned === next) return;
     pinned = next;
@@ -546,29 +553,46 @@ function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) 
       setPinned(false);
       return;
     }
+    if (bottom === held?.bottom) return;
+    held = undefined;
     view.scrollTop = bottom;
     lastFollowTop = view.scrollTop;
   }
-  function onScroll() {
+  /** Where the reader is now decides, after they scrolled or opened something. */
+  function settle() {
     if (!view.clientHeight) return;
-    const atEnd = view.scrollHeight - view.scrollTop - view.clientHeight <= 32;
+    const bottom = view.scrollHeight - view.clientHeight;
+    // It was moved to the kept place by itself, so they did not leave the end.
+    if (pinned && view.scrollTop === held?.top && bottom === held.bottom) return;
+    const atEnd = bottom - view.scrollTop <= 32;
     if (atEnd) lastFollowTop = view.scrollTop;
     setPinned(atEnd);
   }
-  view.addEventListener("scroll", onScroll, { passive: true });
+  function reset() {
+    lastFollowTop = 0;
+    held = undefined;
+    setPinned(true);
+  }
+  view.addEventListener("scroll", settle, { passive: true });
   return {
     follow,
-    pinned: () => pinned,
-    reset() {
-      lastFollowTop = 0;
-      setPinned(true);
+    settle,
+    reset,
+    /**
+     * Goes with what they read when it moved. Near the end it stays there, too, instead of going on
+     * to the end, until the content changes again.
+     */
+    shift(by: number) {
+      view.scrollTop += by;
+      lastFollowTop = view.scrollTop;
+      held = { top: view.scrollTop, bottom: view.scrollHeight - view.clientHeight };
     },
+    pinned: () => pinned,
     jump() {
-      lastFollowTop = 0;
-      setPinned(true);
+      reset();
       follow();
     },
-    dispose: () => view.removeEventListener("scroll", onScroll),
+    dispose: () => view.removeEventListener("scroll", settle),
   };
 }
 
@@ -712,8 +736,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
           calls={Array.from(calls.values())}
           empty={empty}
           options={effectiveOptions}
-          follow={chat.follow}
-          jump={chat.jump}
+          follower={chat}
           pinned={chat.pinned()}
           thinking={thinking}
           onStage={onStage}
@@ -733,8 +756,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                   calls={[]}
                   empty={call.endedAt ? "Nothing was said on this call." : "Nothing said yet."}
                   options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
-                  follow={opened.follower.follow}
-                  jump={opened.follower.jump}
+                  follower={opened.follower}
                   pinned={opened.follower.pinned()}
                 />,
                 opened.scroller,

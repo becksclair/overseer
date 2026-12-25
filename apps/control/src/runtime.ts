@@ -1885,20 +1885,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     Array.from(pendingEpisodeRefines.values()).some(
       (call) => call.voiceSessionId === sessionId && call.logicalCallId === callId,
     );
-  const sessionCalls = (sessionId: string) =>
-    callRecords.list(sessionId, {
-      liveCallId: liveCallId(sessionId),
-      canWrite:
-        options.liveContextEnabled !== false &&
-        options.episodeRefiner !== undefined &&
-        mayBriefSession(sessionId),
-      writing: (callId) =>
-        briefsDue.has(JSON.stringify([sessionId, callId])) || isRefining(sessionId, callId),
-    });
+  const callState = (sessionId: string) => ({
+    liveCallId: liveCallId(sessionId),
+    canWrite:
+      options.liveContextEnabled !== false &&
+      options.episodeRefiner !== undefined &&
+      mayBriefSession(sessionId),
+    writing: (callId: string) =>
+      briefsDue.has(JSON.stringify([sessionId, callId])) || isRefining(sessionId, callId),
+  });
+  const sessionCall = (sessionId: string, callId: string) =>
+    callRecords.get(sessionId, callId, callState(sessionId));
   const publishCall = (sessionId: string, callId: string) => {
     if (closing) return;
     try {
-      const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+      const call = sessionCall(sessionId, callId);
       if (call) service.broadcastSessionCall(sessionId, call);
     } catch (error) {
       options.onError?.(error);
@@ -2304,7 +2305,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const callId = callIdForUsage(connection);
     if (callRecords.isPrivate(sessionId, callId)) return;
     // A call that outlived a daemon restart began before this connection, and has legs it never saw.
-    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const call = sessionCall(sessionId, callId);
     const startedAt = call?.startedAt ?? connection.startedAtIso;
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const { conversation, sources } = callConversation(
@@ -2364,12 +2365,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   /** Saves what was written about these legs, unless the call recovered since and has more to tell. */
   const saveCallBrief = (sessionId: string, { callId, legs }: SessionCall, brief: string) => {
-    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const call = sessionCall(sessionId, callId);
     if (call?.legs.join() === legs.join()) callRecords.saveBrief(sessionId, callId, brief);
   };
   /** Writes the brief a call is missing. It changes only the card, never her own recap. */
   const retryCallBrief = (sessionId: string, callId: string) => {
-    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const call = sessionCall(sessionId, callId);
     const refiner = options.episodeRefiner;
     if (!call?.endedAt || call.brief.state !== "missing" || !refiner || closing) {
       publishCall(sessionId, callId);
@@ -3387,6 +3388,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed.providerSessionId,
         claimed.providerCallId,
       );
+      publishCall(claimed.sessionId, callIdForUsage(openAi));
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&
@@ -6037,7 +6039,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       sessionCalls: (sessionId) => {
         try {
-          return sessionCalls(sessionId);
+          return callRecords.list(sessionId, callState(sessionId));
         } catch (error) {
           // Cards are worth less than the connection that would show them.
           options.onError?.(error);

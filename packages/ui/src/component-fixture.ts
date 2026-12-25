@@ -111,6 +111,10 @@ export function mountComponent<P extends object>(
     if (Array.isArray(node)) return node.map(expand);
     if (!isElement(node)) return node;
     if (typeof node.type === "function") {
+      if (node.type.prototype?.isReactComponent) {
+        const type = node.type as new (props: NodeProps) => React.Component;
+        return expand(new type(node.props).render());
+      }
       return call(node.type as (props: NodeProps) => React.ReactNode, node.props);
     }
     if (!("children" in node.props)) return node;
