@@ -1553,28 +1553,35 @@ export function createContextPointerToolBinding(
       : options.extraSecrets;
   };
 
-  /** How far a pointer is trusted, or why it is not read here. A helper's plugins may take a while. */
-  const judge = async (
-    pointer: ContextPointer,
-  ): Promise<ContextPointerTrust | "foreign" | "phone-call-only"> => {
-    const trust = effectiveTrustOf(pointer);
-    if (pointer.kind !== "subagent") return trust;
+  type Helper = { meta?: PeekSubagentMetadata; isPhoneCallOnly: boolean };
+  /** What the trust in a helper depends on. It never changes, and may take a while to look up. */
+  const inspectHelper = async (pointer: ContextPointer): Promise<Helper | undefined> => {
+    if (pointer.kind !== "subagent") return undefined;
     const meta = await options.resolvers?.inspectSubagent?.(pointer);
-    // Without its record nothing tells where it read, so it counts as an outside source.
-    if (!meta) return isUntrustedPointerTrust(trust) ? trust : "untrusted_external";
-    if (meta.voiceSessionId !== pointer.parentSessionId) return "foreign";
-
-    const plugins = meta.plugins ?? [];
+    const plugins = meta?.plugins ?? [];
     let isPhoneCallOnly =
-      meta.isPhoneCallOnly === true ||
+      meta?.isPhoneCallOnly === true ||
       plugins.some((plugin) => BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(plugin));
     if (!isPhoneCallOnly && plugins.length > 0) {
       const phoneOnly = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
       isPhoneCallOnly = !phoneOnly.ok || plugins.some((plugin) => phoneOnly.plugins.has(plugin));
     }
-    if (isPhoneCallOnly) return "phone-call-only";
+    return { meta, isPhoneCallOnly };
+  };
 
-    const readOutside = plugins.length > 0 || meta.agentType === "plugin";
+  /** How far a pointer is trusted as it is now, or why it is not read here. */
+  const judge = (
+    pointer: ContextPointer,
+    helper: Helper | undefined,
+  ): ContextPointerTrust | "foreign" | "phone-call-only" => {
+    const trust = effectiveTrustOf(pointer);
+    if (pointer.kind !== "subagent") return trust;
+    const meta = helper?.meta;
+    // Without its record nothing tells where it read, so it counts as an outside source.
+    if (!meta) return isUntrustedPointerTrust(trust) ? trust : "untrusted_external";
+    if (meta.voiceSessionId !== pointer.parentSessionId) return "foreign";
+    if (helper.isPhoneCallOnly) return "phone-call-only";
+    const readOutside = (meta.plugins ?? []).length > 0 || meta.agentType === "plugin";
     return readOutside && !isUntrustedPointerTrust(trust) ? "untrusted_external" : trust;
   };
 
@@ -1632,15 +1639,7 @@ export function createContextPointerToolBinding(
         const found = options.store.getVisiblePointer(options.currentSessionId, pointerId);
         if (!found) return inaccessible;
 
-        const effectiveTrust = await judge(found);
-        if (effectiveTrust === "foreign") return inaccessible;
-        // External phone-call sessions are already fenced above (their own phone-only subagents
-        // remain accessible via `read_agent`); owner sessions can never peek them.
-        if (effectiveTrust === "phone-call-only")
-          return {
-            kind: "denied",
-            reason: `Subagent "${found.refId}" is only available in phone-call sessions.`,
-          } satisfies ContextPointerDeniedResult;
+        const helper = await inspectHelper(found);
         const resolvers = options.resolvers;
         let activity: Awaited<ReturnType<T3ReadOnlyInspector["readThreadActivity"]>> | undefined;
         let pendingQuestionIds: readonly string[] = [];
@@ -1658,6 +1657,15 @@ export function createContextPointerToolBinding(
         // have come before, so the pointer and what it opens to are read as they are now.
         const pointer = options.store.getVisiblePointer(options.currentSessionId, pointerId);
         if (!pointer) return inaccessible;
+        const effectiveTrust = judge(pointer, helper);
+        if (effectiveTrust === "foreign") return inaccessible;
+        // External phone-call sessions are already fenced above (their own phone-only subagents
+        // remain accessible via `read_agent`); owner sessions can never peek them.
+        if (effectiveTrust === "phone-call-only")
+          return {
+            kind: "denied",
+            reason: `Subagent "${pointer.refId}" is only available in phone-call sessions.`,
+          } satisfies ContextPointerDeniedResult;
         const read = {
           focus,
           maxChars,
@@ -1794,35 +1802,34 @@ export function createContextPointerToolBinding(
         }
 
         const requestedLimit = parsed.data.limit ?? 8;
-        const matches = options.store.searchPointers(options.currentSessionId, parsed.data.query, {
-          kinds: parsed.data.kinds,
-          includeFaded: parsed.data.includeFaded ?? true,
-          limit: Math.min(40, requestedLimit * 2 + 4),
-          nowMs,
-          salienceConfig: options.salienceConfig,
-        });
-
-        const checked: { match: (typeof matches)[number]; trust: ContextPointerTrust }[] = [];
-        for (const match of matches) {
-          const trust = await judge(match.pointer);
-          if (trust === "foreign" || trust === "phone-call-only") continue;
-          checked.push({ match, trust });
-        }
+        const search = () =>
+          options.store.searchPointers(options.currentSessionId, parsed.data.query, {
+            kinds: parsed.data.kinds,
+            includeFaded: parsed.data.includeFaded ?? true,
+            limit: Math.min(40, requestedLimit * 2 + 4),
+            nowMs,
+            salienceConfig: options.salienceConfig,
+          });
+        let matches = search();
+        const helpers = new Map<string, Helper | undefined>();
+        for (const { pointer } of matches)
+          if (pointer.kind === "subagent")
+            helpers.set(pointer.pointerId, await inspectHelper(pointer));
 
         // Nothing is awaited from here on. A Reset, a deletion, an exclusion or a revoked phone may
-        // have come before, so each pointer is read again as it is now.
+        // have come before, so what matches is asked again. A helper that turns up only now is left out.
+        if (helpers.size > 0)
+          matches = search().filter(
+            ({ pointer }) => pointer.kind !== "subagent" || helpers.has(pointer.pointerId),
+          );
         let hasUntrusted = false;
         const read: ContextPointer[] = [];
         const formattedMatches: Array<Record<string, unknown>> = [];
-        for (const { match: found, trust } of checked) {
+        for (const match of matches) {
           if (formattedMatches.length >= requestedLimit) break;
-          const pointer = options.store.getVisiblePointer(
-            options.currentSessionId,
-            found.pointer.pointerId,
-          );
-          if (!pointer) continue;
-          read.push(pointer);
-          const match = { ...found, pointer };
+          const trust = judge(match.pointer, helpers.get(match.pointer.pointerId));
+          if (trust === "foreign" || trust === "phone-call-only") continue;
+          read.push(match.pointer);
           if (isUntrustedPointerTrust(trust)) {
             hasUntrusted = true;
             const fencedSummary = fenceUntrustedPointerExcerpt(match.pointer.summary, {
