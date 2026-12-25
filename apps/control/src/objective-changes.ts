@@ -1,6 +1,7 @@
 import {
   areNamed,
   isObjectiveOpen,
+  isObjectiveResultCorrected,
   joinSources,
   type NewObjectiveEvidence,
   type Objective,
@@ -141,9 +142,16 @@ export function applyLimitOps(
   return [...result.values()];
 }
 
-/** Everything that rests on this evidence, also through a step that another one needs. */
+/**
+ * Everything that rests on this evidence or on what it corrected before, also through a step that
+ * another one needs.
+ */
 export function affectedBy(objective: Objective, evidenceId: string): ObjectiveAffected {
-  const rests = ({ evidence }: { evidence: readonly string[] }) => evidence.includes(evidenceId);
+  const wrong = new Set([evidenceId]);
+  for (const id of wrong)
+    for (const fact of objective.evidence) if (fact.correctedBy === id) wrong.add(fact.id);
+  const rests = ({ evidence }: { evidence: readonly string[] }) =>
+    evidence.some((id) => wrong.has(id));
   const through = new Map<string, "evidence" | "dependency">();
   for (const step of objective.steps)
     if (rests(step) || step.outputs.some(rests)) through.set(step.id, "evidence");
@@ -353,6 +361,9 @@ const kindsOf = (sources: Sources) =>
 const listed = (heading: string, lines: string[]) =>
   lines.length > 0 ? [`${heading}:`, ...lines.map((line) => `- ${line}`)] : [];
 
+/** Above a result that nobody changes any more. */
+export const RESULT_CORRECTED = "The result rests on a fact that was corrected later.";
+
 /** All of it in words. */
 export function objectiveText(objective: Objective): string {
   const { goal, state, until, nextWakeAt, waitingFor, latest, result, limits } = objective;
@@ -362,6 +373,7 @@ export function objectiveText(objective: Objective): string {
     ...(nextWakeAt ? [`Goes on: ${nextWakeAt}`] : []),
     ...(until ? [`Until: ${until}`] : []),
     ...(result ? [`Result: ${said(result)}`] : []),
+    ...(isObjectiveResultCorrected(objective) ? [RESULT_CORRECTED] : []),
     ...(latest ? [`Latest, ${latest.at}: ${said(latest)}`] : []),
     ...listed(
       "Limits",
@@ -408,6 +420,7 @@ export function summarize(objective: Objective): ObjectiveSummary {
     ...(latest && { latest }),
     ...(waitingFor && { waitingFor: { kind: waitingFor.kind, text: waitingFor.text } }),
     ...(isPaused && { isPaused }),
+    ...(isObjectiveResultCorrected(objective) && { isResultCorrected: true }),
     ...(nextWakeAt && { nextWakeAt }),
     progress: { done: steps.filter(({ status }) => status === "done").length, total: steps.length },
     updatedAt,

@@ -150,6 +150,7 @@ export const objectiveList: ObjectiveSummary[] = [
     state: "done",
     title: "Buy a gift for Jonas",
     latest: "The puzzle arrived and is wrapped.",
+    isResultCorrected: true,
     progress: { done: 4, total: 4 },
     updatedAt: "2026-02-20T15:00:00.000Z",
     endedAt: "2026-02-20T15:00:00.000Z",

@@ -1,6 +1,7 @@
 import {
   areNamed,
   isObjectiveOpen,
+  isObjectiveResultCorrected,
   type Objective,
   type ObjectiveDetail,
   type ObjectiveEnd,
@@ -54,6 +55,7 @@ const WAITS = {
   owner: "Waiting for you",
 };
 const REMOVED = "Removed with its source";
+const RESULT_CORRECTED = "The result rests on something that was corrected later";
 
 const when = (at: string) =>
   new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
@@ -119,6 +121,7 @@ function ObjectiveRows({
                     {waitingFor.text}
                   </span>
                 )}
+                {objective.isResultCorrected && <span>{RESULT_CORRECTED}</span>}
                 {latest && <span className="objectives__latest">{latest}</span>}
                 <span className="objectives__meta">
                   {progress.total > 0 && (
@@ -270,6 +273,7 @@ function ObjectiveView({
           <p>
             <Learned text={objective.result} />
           </p>
+          {isObjectiveResultCorrected(objective) && <p>{RESULT_CORRECTED}</p>}
         </Section>
       )}
       {(waitingFor || objective.nextWakeAt || objective.until) && isOpen && (

@@ -54,6 +54,7 @@ import {
   newEvidence,
   objectiveSources,
   objectiveTurns,
+  RESULT_CORRECTED,
   summarize,
   told,
   withoutTurns,
@@ -491,8 +492,12 @@ function saveObjective(database: Database, changed: Objective): Objective {
 /** The short form that the other legs see. Opening it shows the objective whole. */
 function writePointer(database: Database, objective: Objective): void {
   const { id, state, updatedAt } = objective;
-  const { latest, waitingFor } = summarize(objective);
-  const summary = [latest ?? objective.goal, waitingFor && `Waiting: ${waitingFor.text}`];
+  const { latest, waitingFor, isResultCorrected } = summarize(objective);
+  const summary = [
+    isResultCorrected && RESULT_CORRECTED,
+    latest ?? objective.goal,
+    waitingFor && `Waiting: ${waitingFor.text}`,
+  ];
   const openSteps = objective.steps.filter(({ status }) => status !== "done");
   const sources = objectiveSources(objective);
   new ContextPointerStore(database, { ensureSchema: false }).upsertPointer({

@@ -442,6 +442,26 @@ describe("what keeps it going", () => {
   });
 });
 
+test("a correction also finds what still cites the fact that was corrected before", () => {
+  const world = open();
+  const first = world.create(world.asked("Get me to the concert"), {
+    evidence: [{ id: "hall", text: "It is in the Old Hall", sources: [mail] }],
+    steps: [{ op: "add", id: "route", text: "Find the way", evidence: ["hall"] }],
+  });
+  const correct = (evidenceId: string, expectedRevision: number, id: string) =>
+    world.store.correct(
+      first.id,
+      { expectedRevision, evidenceId, evidence: { id, text: `It is in ${id}`, sources: [mail] } },
+      kate,
+    );
+  expect(correct("hall", 1, "the New Hall")).toMatchObject({
+    affected: { steps: [{ id: "route" }] },
+  });
+  expect(correct("the New Hall", 2, "the Park")).toMatchObject({
+    affected: { steps: [{ id: "route", through: "evidence" }] },
+  });
+});
+
 test("a correction returns every step and output that rests on the wrong fact", () => {
   const world = open();
   const first = world.create(world.asked("Get me to the concert"), {
@@ -510,6 +530,9 @@ test("a correction returns every step and output that rests on the wrong fact", 
   );
   const late = correct("time", ended.revision);
   expect(late).toMatchObject({ ok: true, affected: { result: true, steps: [{ id: "dress" }] } });
+  // Nobody changes the result any more, so everyone who reads it has to know.
+  expect(world.store.list()).toMatchObject([{ isResultCorrected: true }]);
+  expect(world.pointer(first).summary).toContain("rests on a fact that was corrected later");
 });
 
 /** Asked for in one message. A later one brought evidence, a step and a note. */

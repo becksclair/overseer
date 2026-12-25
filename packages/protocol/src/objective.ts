@@ -161,6 +161,10 @@ export const objectiveSchema = z
   });
 export type Objective = z.infer<typeof objectiveSchema>;
 
+/** What came of it was believed then. Nobody changes a result, so readers have to be told. */
+export const isObjectiveResultCorrected = ({ result, evidence }: Objective) =>
+  evidence.some((fact) => fact.correctedBy && result?.evidence.includes(fact.id));
+
 export const objectiveSummarySchema = z.strictObject({
   id,
   state: objectiveStateSchema,
@@ -169,6 +173,8 @@ export const objectiveSummarySchema = z.strictObject({
   latest: z.string().optional(),
   waitingFor: z.strictObject({ kind: objectiveWaitKindSchema, text: z.string() }).optional(),
   isPaused: z.literal(true).optional(),
+  /** Its result rests on a fact that was corrected later. */
+  isResultCorrected: z.literal(true).optional(),
   nextWakeAt: z.string().optional(),
   progress: z.strictObject({ done: z.number().int(), total: z.number().int() }),
   updatedAt: z.string(),

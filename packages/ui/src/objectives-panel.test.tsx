@@ -44,6 +44,7 @@ test("the list shows open and finished work with what each one waits for", async
     expect(open).toContain(text);
   expect(finished).toContain("Buy a gift for Jonas");
   expect(finished).toContain("Ended");
+  expect(finished).toContain("rests on something that was corrected");
 });
 
 test("one objective shows its origin, limits, steps with their reasons, and evidence", () => {
