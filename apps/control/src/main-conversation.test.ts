@@ -10,7 +10,8 @@ import {
   refreshScopedPointers,
 } from "./context-pointer-sources.ts";
 import { createContextPointerToolBinding, fastPeekPointers } from "./context-pointer-peek.ts";
-import { recordTaskSources, writeArchive } from "./conversation-archive.ts";
+import { limitCallAtReset } from "./call-limits.ts";
+import { recordTaskSources, settleIngestion, writeArchive } from "./conversation-archive.ts";
 import {
   LIVE_POINTER_TITLE_BYTES,
   renderBrainPointerTable,
@@ -885,6 +886,62 @@ async function told(epoch: number, pointerId: string) {
 const reads = () =>
   ledger.database.query<{ n: number }, []>("SELECT count(*) AS n FROM leg_reads").get()!.n;
 
+/** Runs with a ledger on disk, which `asAt` closes as an older version and opens again. */
+async function onDisk(run: (asAt: (version: number, also?: string) => void) => Promise<void>) {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-middle-"));
+  const path = join(directory, "ledger.sqlite");
+  ledger.close();
+  ledger = new Ledger(path);
+  try {
+    startSession(ledger, "friday");
+    await run((version, also = "") => {
+      ledger.database.exec(`
+        ALTER TABLE conversation_legs DROP COLUMN archived_held_back;
+        PRAGMA user_version = ${version};
+        ${also}
+      `);
+      ledger.close();
+      ledger = new Ledger(path);
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/** An archive with ordinary first and last words around one reply, which another has opened. */
+async function archiveReadElsewhere(sessionId: string, reply: string, reader = "friday") {
+  startSession(ledger, sessionId);
+  const turnId = `voice:${sessionId}-leg:assistant:1500`;
+  const turns = [
+    ["UserTurnFinal", `${sessionId}-hello`, "Good morning"],
+    ["AssistantTurnFinal", turnId, reply],
+    ["UserTurnFinal", `${sessionId}-thanks`, "Thank you"],
+    ["AssistantTurnFinal", `${sessionId}-welcome`, "You are welcome."],
+  ] as const;
+  for (const [type, id, text] of turns)
+    append(ledger, sessionId, {
+      eventId: id,
+      type,
+      payload: { turnId: id, text },
+    } as never);
+  ledger.database
+    .query(`
+      UPDATE conversation_legs SET archived_through_sequence =
+        (SELECT last_event_sequence FROM sessions WHERE session_id = ?1)
+      WHERE session_id = ?1
+    `)
+    .run(sessionId);
+  writeArchive(ledger.database, sessionId);
+  const archive = ledger.contextPointers.getByRef(sessionId, "archived_session", sessionId)!;
+  const open = async () =>
+    JSON.stringify(await pointerTools(ledger, reader).peek(archive.pointerId));
+  expect(await open()).toContain(reply);
+  return { turnId, archive, open };
+}
+const readsOf = (sessionId: string) =>
+  ledger.database.query("SELECT 1 FROM leg_reads WHERE source_session_id = ?").all(sessionId)
+    .length;
+
 describe("showing something", () => {
   const caption = "The marzipan manual";
   const shown = {
@@ -1201,6 +1258,55 @@ describe("showing something", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  test.each(["at the upgrade", "at a late verdict"])(
+    "a reply kept out amid an archive takes back what was read of it, %s",
+    (when) =>
+      onDisk(async (asAt) => {
+        const hidden = await archiveReadElsewhere("monday", "A marzipan submarine.");
+        startSession(ledger, "wednesday");
+        const ordinary = await archiveReadElsewhere("tuesday", "A paper lantern.", "wednesday");
+        recordSources(ledger.database, "monday", hidden.turnId, "kept-out");
+
+        const settle = () => settleIngestion(ledger.database, "monday", { eventId: hidden.turnId });
+        if (when === "at the upgrade") asAt(87);
+        else settle();
+
+        // Neither what the pointer says nor what can be searched has changed.
+        expect(ledger.contextPointers.getPointer(hidden.archive.pointerId)).toMatchObject({
+          title: hidden.archive.title,
+          summary: hidden.archive.summary,
+        });
+        expect([readsOf("monday"), readsOf("tuesday")]).toEqual([0, 1]);
+        expect(ledger.contextPointers.getPointer(ordinary.archive.pointerId)).toEqual(
+          expect.objectContaining({ summary: ordinary.archive.summary }),
+        );
+        expect(await hidden.open()).not.toContain("marzipan");
+
+        // What is read after that holds nothing back that the archive still shows.
+        settle();
+        expect(readsOf("monday")).toBe(1);
+      }),
+  );
+
+  test.each([86, 87])(
+    "a ledger of schema %i without the archive search table still opens",
+    (version) =>
+      onDisk(async (asAt) => {
+        const hidden = await archiveReadElsewhere("monday", "A marzipan submarine.");
+        recordSources(ledger.database, "monday", hidden.turnId, "kept-out");
+        // The step to 87 writes again the archives of calls that had a Reset.
+        if (version === 86) limitCallAtReset(ledger.database, "monday", "monday-leg");
+
+        asAt(version, "DROP TABLE archived_transcripts;");
+        expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
+        expect(ledger.database.query("SELECT text FROM archived_transcripts").all()).toEqual([
+          { text: expect.stringContaining("You are welcome.") },
+        ]);
+        expect(readsOf("monday")).toBe(0);
+        expect(await hidden.open()).not.toContain("marzipan");
+      }),
+  );
 
   test("a task that opening left out for want of room adds nothing to what was read", async () => {
     const { call } = showManual(shown["a file she picked"], {

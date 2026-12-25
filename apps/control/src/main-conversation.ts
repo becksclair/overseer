@@ -179,7 +179,9 @@ export function createConversationTables(database: Database): void {
       cleared_through_sequence INTEGER NOT NULL DEFAULT 0 CHECK (cleared_through_sequence >= 0),
       withheld INTEGER NOT NULL DEFAULT 0 CHECK (withheld IN (0, 1)),
       -- The last event that the pointer of an archived session was written from.
-      archived_through_sequence INTEGER NOT NULL DEFAULT 0
+      archived_through_sequence INTEGER NOT NULL DEFAULT 0,
+      -- A hash of the replies that the archive holds back from its readers, if it holds any back.
+      archived_held_back TEXT NOT NULL DEFAULT ''
     ) STRICT;
     CREATE INDEX IF NOT EXISTS conversation_legs_conversation
       ON conversation_legs (conversation_id, session_id);
@@ -215,6 +217,16 @@ export function createConversationTables(database: Database): void {
       ON context_pointers (parent_pointer_id) WHERE parent_pointer_id IS NOT NULL;
   `);
   createLegReads(database);
+  if (
+    !database
+      .query(
+        "SELECT 1 FROM pragma_table_info('conversation_legs') WHERE name = 'archived_held_back'",
+      )
+      .get()
+  )
+    database.exec(
+      "ALTER TABLE conversation_legs ADD COLUMN archived_held_back TEXT NOT NULL DEFAULT ''",
+    );
   if (tableExists(database, "archived_transcripts")) return;
   // Only a deliberate search reads this. The automatic peek of a call never does.
   database.exec(`
@@ -292,7 +304,8 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
       `)
       .all(sessionId, kind, refId);
     for (const { pointer_id, reached } of pointers)
-      if (reached) withdrawPointer(database, pointer_id);
+      // Its own session can still open it. A recap that closes to that one too says so by its label.
+      if (reached) withdrawPointer(database, pointer_id, true);
     labelPointer(database, sessionId, kind, refId);
   });
 }

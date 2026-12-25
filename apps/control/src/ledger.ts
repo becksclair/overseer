@@ -135,7 +135,9 @@ import {
 } from "./conversation-archive.ts";
 import { inOneTransaction, onLegWithdrawn, onReadsWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
+import { withdrawKeptOutRecaps } from "./kept-out-recaps.ts";
 import {
+  createConversationTables,
   EVENT_TASK,
   hasMainConversation,
   KEEPS_TASK_OUT_OF_RECAPS,
@@ -1646,6 +1648,13 @@ export class Ledger {
         migrateObjectives(this.database);
         this.database.exec("PRAGMA user_version = 86");
       });
+    // The next two steps write archives, so what a later start would repair is repaired first.
+    if (version < 88)
+      this.transaction(() => {
+        if (tableExists(this.database, "archived_transcripts"))
+          createConversationTables(this.database);
+        else restoreArchiveSearch(this.database);
+      });
     if (version < 87)
       this.transaction(() => {
         rewriteClearedArchives(this.database);
@@ -1655,6 +1664,7 @@ export class Ledger {
     if (version < 88)
       this.transaction(() => {
         rewriteKeptOutArchives(this.database);
+        withdrawKeptOutRecaps(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
   }

@@ -4791,6 +4791,7 @@ export class OpenAiLiveGateway {
         probabilities: answer?.probabilities,
         settledBy: answer?.settledBy,
         needsScreen: answer?.needsScreen,
+        operatesScreen: answer?.operatesScreen,
         latencyMs: Math.round(performance.now() - started),
         input,
       });

@@ -131,6 +131,8 @@ export type TurnAnswer = {
   settledBy?: { choice: string; confidence: number };
   /** Whether it takes a look at her screen to answer the turn, where it was asked. */
   needsScreen?: { choice: string; confidence: number };
+  /** Whether the turn asks for something to be done on her screen, where it was asked. */
+  operatesScreen?: { choice: string; confidence: number };
 };
 
 export type TurnClassifier = (
@@ -201,6 +203,28 @@ const NEEDS_SCREEN: Question = {
       value: "no",
       description:
         "What it is about was said in the conversation, or is something to say, write, plan, remember, look up or do elsewhere. Includes sending, saving, changing or finding something",
+    },
+  ],
+};
+
+/**
+ * Asked beside it on a Mac. "Scroll down and read me the rest" takes both, and looking alone would
+ * leave out what was asked for.
+ */
+const OPERATES_SCREEN: Question = {
+  name: "operates_screen",
+  instructions:
+    "Does the user's last turn ask the assistant to operate something on the user's screen?",
+  choices: [
+    {
+      value: "yes",
+      description:
+        "Asks to have something there opened, clicked, scrolled, typed, moved, changed or closed, alone or together with looking at it",
+    },
+    {
+      value: "no",
+      description:
+        "Asks only to have it looked at, read, judged or explained, or asks for nothing on the screen",
     },
   ],
 };
@@ -657,7 +681,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ),
       ];
     }
-    const askScreen = allowVisual && !cameraOn && !desktopMode;
+    // A look would take the place of Mac work that is running, so there it stays one more choice.
+    const askScreen = allowVisual && !cameraOn && !desktopActive;
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
@@ -968,9 +993,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...(hasBriefedCalendar ? [SETTLED_BY] : []),
           ...(onSendsMessage ? [SENDS_MESSAGE] : []),
           ...(askScreen ? [NEEDS_SCREEN] : []),
+          ...(askScreen && desktopMode ? [OPERATES_SCREEN] : []),
         ],
         signal,
       );
+      const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;
       const sends = onSendsMessage && additional.pop();
       if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
@@ -991,16 +1018,25 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           ...answer,
           ...(settledBy && { settledBy: verdictOf(settledBy) }),
           ...(needsScreen && { needsScreen: verdictOf(needsScreen) }),
+          ...(operatesScreen && { operatesScreen: verdictOf(operatesScreen) }),
         },
       );
       if (!answer) return "unsure";
+      if (answer.choice === "visual") {
+        // Something to be done on the screen is never only looked at.
+        if (operatesScreen?.choice === "yes") return "desktop";
+        if (needsScreen?.choice === "no") return "none";
+      }
       // Stopping, leaving and lasting rules are about the call, whatever else she points at.
       if (
         needsScreen?.choice === "yes" &&
+        operatesScreen?.choice !== "yes" &&
         (answer.choice === "none" ||
+          answer.choice === "acknowledge" ||
           answer.choice === "offer" ||
           answer.choice === "delegate" ||
-          answer.choice === "steer")
+          answer.choice === "steer" ||
+          answer.choice === "other_work")
       )
         return "visual";
       // Only a choice offered for this turn can reach here. The selected intent

@@ -1247,6 +1247,10 @@ const surroundingSources = (surroundings: CallSurroundings | undefined): Sources
   surroundings?.motion ? from("location") : [],
 ];
 
+/** The pointers whose words a live call is given, as it is told what they draw on. */
+const toldPointers = (pointers: readonly ContextPointer[]): readonly ContextPointer[] =>
+  pointers.map((pointer) => (saysUnknown(pointer) ? { ...pointer, sources: undefined } : pointer));
+
 const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
   from(source === "connector" ? "connector" : "coding");
 
@@ -7600,7 +7604,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const isLimited = () =>
                 later.callId !== undefined &&
                 callLimit(ledger.database, sessionId, later.callId).keptOut < Infinity;
-              /** The call is given something from before sources were recorded. */
+              /** The offer made, the last one asked for, holds something from before sources were recorded. */
               let isUnrecorded = false;
               /**
                * What is from before sources were recorded is told as before and names nothing. It
@@ -7617,7 +7621,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ),
                   typed?.sources ?? [],
                 ];
-                isUnrecorded ||= parts.includes("unknown");
+                isUnrecorded = parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
               };
               const startContext = () => ({
@@ -10402,13 +10406,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         const titled = named.filter(({ pointerId }) => index.titled.has(pointerId));
         const { pointerBinding } = connection;
-        const worded = toldPointers(
-          call,
-          named.filter(
-            (pointer) =>
-              pointer.parentSessionId === call.voiceSessionId ||
-              index.titled.has(pointer.pointerId),
-          ),
+        const worded = named.filter(
+          (pointer) =>
+            pointer.parentSessionId === call.voiceSessionId || index.titled.has(pointer.pointerId),
         );
         options.openAiRealtime.addBackground({
           isCurrent() {
@@ -10420,10 +10420,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               return false;
             const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
             if (tellable.size === named.length)
-              return noteTold(
-                call,
-                titled.map(({ parentSessionId }) => parentSessionId),
-                titled,
+              return (
+                noteTold(
+                  call,
+                  titled.map(({ parentSessionId }) => parentSessionId),
+                  worded,
+                ) && limitByWords(call, worded)
               );
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
@@ -10439,7 +10441,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
           sources: asCarried(
             joinSources(
-              worded.map((pointer) => {
+              toldPointers(worded).map((pointer) => {
                 const sources = pointerSources(pointer);
                 return pointer.parentSessionId === call.voiceSessionId
                   ? sources
@@ -10462,15 +10464,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const limitUnrecorded = (sessionId: string, providerSessionId: string) =>
     setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, "unrecorded"));
 
-  /** The pointers whose words a live call is given, as it is told what they draw on. */
-  const toldPointers = (
-    { voiceSessionId, providerSessionId }: { voiceSessionId: string; providerSessionId: string },
+  /**
+   * Asked last before their words are sent, since what is never sent limits nothing. Always true, so
+   * that it can end a check of whether to send.
+   */
+  const limitByWords = (
+    { voiceSessionId, providerSessionId }: CallIdentity,
     pointers: readonly ContextPointer[],
-  ): readonly ContextPointer[] => {
+  ): true => {
     if (pointers.some(saysUnknown)) limitUnrecorded(voiceSessionId, providerSessionId);
-    return pointers.map((pointer) =>
-      saysUnknown(pointer) ? { ...pointer, sources: undefined } : pointer,
-    );
+    return true;
   };
 
   /** What a private call knows. Recovered media keeps it, unless the session changed hands. */
@@ -10521,7 +10524,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const found = ambientSources(ledger.database, sessionId, source, items);
         // A recap that says it is unknown is told as at the start of a call.
         const isUnrecorded = source === "episodes" && found === "unknown";
-        if (isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -10545,9 +10547,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               (!restores || canPeekContext(sessionId));
             if (!mayTell) return false;
             if (isCurrent()) {
-              if (source !== "episodes" || withdraws === true) return true;
-              const { sessions, pieces } = recapsOf(items);
-              return noteTold({ voiceSessionId: sessionId, providerSessionId }, sessions, pieces);
+              const noteRecaps = () => {
+                const { sessions, pieces } = recapsOf(items);
+                return noteTold({ voiceSessionId: sessionId, providerSessionId }, sessions, pieces);
+              };
+              const isNoted = source !== "episodes" || withdraws === true || noteRecaps();
+              // Only now is it sure to be sent, and a limit holds for the whole call.
+              if (isNoted && isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
+              return isNoted;
             }
             // What it was made from is outdated, perhaps only in part.
             queueMicrotask(() => pruneAmbient(ambient));
@@ -10879,7 +10886,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.heardOthers = true;
     const found = hits.map(({ pointer }) => pointer);
     const { pointerBinding } = connection;
-    const worded = toldPointers(call, found);
     options.openAiRealtime?.addBackground?.({
       isCurrent() {
         if (
@@ -10890,10 +10896,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return false;
         const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
         if (tellable.size === found.length)
-          return noteTold(
-            call,
-            found.map(({ parentSessionId }) => parentSessionId),
-            found,
+          return (
+            noteTold(
+              call,
+              found.map(({ parentSessionId }) => parentSessionId),
+              found,
+            ) && limitByWords(call, found)
           );
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
@@ -10912,7 +10920,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",
       sources: joinSources(
-        worded.map((pointer) =>
+        toldPointers(found).map((pointer) =>
           sourcesOfPointer(pointer, pointer.trust, pointer.parentSessionId !== call.voiceSessionId),
         ),
       ),

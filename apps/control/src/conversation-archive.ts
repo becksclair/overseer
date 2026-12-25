@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { areNamed } from "@overseer/protocol";
 import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
@@ -123,6 +124,11 @@ export function writeArchive(database: Database, sessionId: string): boolean {
     return false;
   }
   const { messages, recaps } = archive;
+  // Opening the archive masks these, which neither the pointer nor the search text shows.
+  const held = messages.filter((message) => message.isHidden).map((message) => message.id);
+  database
+    .query("UPDATE conversation_legs SET archived_held_back = ? WHERE session_id = ?")
+    .run(held.length > 0 ? sha256(JSON.stringify(held)) : "", sessionId);
   const first = messages[0];
   const last = messages.at(-1);
   if (!first || !last) {
@@ -205,7 +211,12 @@ export function restoreArchiveSearch(database: Database): void {
       new MainConversation(database).withhold(leg.sessionId);
       continue;
     }
-    if (archive.messages.length > 0) writeSearchText(database, leg.sessionId, archive);
+    if (archive.messages.length === 0) continue;
+    writeSearchText(database, leg.sessionId, archive);
+    // What it shared until now is not known, so writing it again takes back what was read of it.
+    database
+      .query("UPDATE conversation_legs SET archived_held_back = 'lost' WHERE session_id = ?")
+      .run(leg.sessionId);
   }
 }
 
@@ -236,15 +247,23 @@ export function settleIngestion(
   if (isArchived) rewriteArchive(database, sessionId);
 }
 
-/** Writes an archive again, and takes back what others have read of it if it changed. */
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** Writes an archive again, and takes back what others have read of it if that changed. */
 function rewriteArchive(database: Database, sessionId: string): void {
   const pointers = new ContextPointerStore(database, { ensureSchema: false });
   const read = () => {
     const pointer = pointers.getByRef(sessionId, "archived_session", sessionId);
+    const held = database
+      .query<{ held: string }, [string]>(
+        "SELECT archived_held_back AS held FROM conversation_legs WHERE session_id = ?",
+      )
+      .get(sessionId)?.held;
+    const search = readSearchText(database, sessionId);
     return (
       pointer && {
         id: pointer.pointerId,
-        text: JSON.stringify([pointer.title, pointer.summary, readSearchText(database, sessionId)]),
+        text: JSON.stringify([pointer.title, pointer.summary, search, held]),
       }
     );
   };
