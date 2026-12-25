@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { SessionChatMessage, Sources } from "@overseer/protocol";
+import { areNamed, type SessionChatMessage, type Sources } from "@overseer/protocol";
 import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
@@ -233,8 +233,8 @@ export function settleIngestion(
 }
 
 /**
- * Records what a task drew on. One that turns out to be kept out takes back what a display had left
- * of it to be read, in pointers and in the archive of its session.
+ * Records what a task drew on. That decides whether a display leaves the rest of the task to be read,
+ * in pointers and in the archive of its session, so they are settled when it becomes known or changes.
  */
 export function recordTaskSources(
   database: Database,
@@ -243,9 +243,12 @@ export function recordTaskSources(
   added: Sources,
 ): void {
   inOneTransaction(database, () => {
-    const wasKeptOut = recordedSources(database, sessionId, taskId) === "kept-out";
+    const standing = () => {
+      const sources = recordedSources(database, sessionId, taskId);
+      return areNamed(sources) ? "named" : sources;
+    };
+    const before = standing();
     recordSources(database, sessionId, taskId, added);
-    if (!wasKeptOut && recordedSources(database, sessionId, taskId) === "kept-out")
-      settleIngestion(database, sessionId, { taskId });
+    if (standing() !== before) settleIngestion(database, sessionId, { taskId });
   });
 }

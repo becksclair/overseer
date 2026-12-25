@@ -1210,8 +1210,12 @@ export function createSqliteContextPointerResolvers(options: {
     omitted: boolean;
     sources: Sources;
   } => {
-    /** The tasks of which something was read, for what they drew on. */
-    const readTasks = new Set<string>();
+    /** The task that each turn and outcome belongs to, for what it drew on. */
+    const taskOf = new Map<object, string>();
+    const ofTask = <T extends object>(item: T, taskId?: string): T => {
+      if (taskId) taskOf.set(item, taskId);
+      return item;
+    };
     let turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
     let taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
     const focus = readOptions?.focus?.trim() || undefined;
@@ -1305,12 +1309,14 @@ export function createSqliteContextPointerResolvers(options: {
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
           const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
-          if (envelope.taskId) readTasks.add(envelope.taskId);
-          return {
-            role: role as "user" | "assistant",
-            text: text.trim(),
-            createdAt: row.created_at,
-          };
+          return ofTask(
+            {
+              role: role as "user" | "assistant",
+              text: text.trim(),
+              createdAt: row.created_at,
+            },
+            envelope.taskId,
+          );
         } catch {
           // Skip unparseable event payloads.
         }
@@ -1361,23 +1367,25 @@ export function createSqliteContextPointerResolvers(options: {
           if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") return;
-          if (envelope.taskId) readTasks.add(envelope.taskId);
-          return {
-            status:
-              row.event_type === "TaskCompleted"
-                ? "completed"
-                : row.event_type === "TaskFailed"
-                  ? "failed"
-                  : row.event_type === "TaskCancelled"
-                    ? "cancelled"
-                    : "accepted",
-            ...(typeof payload.title === "string" ? { title: payload.title } : {}),
-            ...(typeof payload.summary === "string"
-              ? { summary: payload.summary }
-              : typeof payload.message === "string"
-                ? { summary: payload.message }
-                : {}),
-          };
+          return ofTask(
+            {
+              status:
+                row.event_type === "TaskCompleted"
+                  ? "completed"
+                  : row.event_type === "TaskFailed"
+                    ? "failed"
+                    : row.event_type === "TaskCancelled"
+                      ? "cancelled"
+                      : "accepted",
+              ...(typeof payload.title === "string" ? { title: payload.title } : {}),
+              ...(typeof payload.summary === "string"
+                ? { summary: payload.summary }
+                : typeof payload.message === "string"
+                  ? { summary: payload.message }
+                  : {}),
+            },
+            envelope.taskId,
+          );
         } catch {
           // Skip unparseable event payloads.
         }
@@ -1428,6 +1436,9 @@ export function createSqliteContextPointerResolvers(options: {
     }
 
     // Whatever the pointer says. One from before labels adds nothing, as with the owner's recaps.
+    const readTasks = new Set(
+      [...turns, ...taskOutcomes].flatMap((item) => taskOf.get(item) ?? []),
+    );
     const sources = joinSources(
       [...readTasks]
         .map((taskId) => recordedSources(options.database, sessionId, taskId))

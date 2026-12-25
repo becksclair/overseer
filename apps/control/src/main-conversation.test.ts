@@ -30,7 +30,7 @@ import {
   saveCall,
   startSession,
 } from "./main-conversation-fixture.ts";
-import { linkWork } from "./main-conversation.ts";
+import { linkWork, settleSource } from "./main-conversation.ts";
 import { recordSources } from "./source-labels.ts";
 import { createControlService } from "./service.ts";
 
@@ -1082,6 +1082,75 @@ describe("showing something", () => {
     recordTaskSources(ledger.database, "monday", "manual", "kept-out");
 
     expect(archived()).not.toContain("manual");
+  });
+
+  test("a task whose sources are named after it showed something is there to be read again", async () => {
+    const { call } = showManual(shown["a file she picked"], { sources: "unknown" });
+    settleSource(ledger.database, "monday", "manual");
+    const { peek } = pointerTools(ledger, "friday");
+    expect(await peek(call.pointerId)).toMatchObject({ kind: "denied" });
+
+    recordTaskSources(ledger.database, "monday", "manual", []);
+
+    expect(JSON.stringify(await peek(call.pointerId))).toContain("Showed the beekeeping manual.");
+  });
+
+  test("the upgrade writes an archive again that left out a task for what it showed", () => {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-shown-"));
+    const path = join(directory, "ledger.sqlite");
+    ledger.close();
+    ledger = new Ledger(path);
+    try {
+      showManual(shown["a file she picked"]);
+      // As the schema before this step left it: nothing else was said, so there was no archive.
+      ledger.database.run(`
+        UPDATE conversation_legs SET archived_through_sequence =
+          (SELECT last_event_sequence FROM sessions WHERE session_id = 'monday')
+        WHERE session_id = 'monday'
+      `);
+      ledger.database.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+      ledger.close();
+      ledger = new Ledger(path);
+
+      expect(
+        ledger.database
+          .query("SELECT title FROM context_pointers WHERE kind = 'archived_session'")
+          .all(),
+      ).toEqual([{ title: "Find the beekeeping manual" }]);
+      expect(ledger.database.query("SELECT text FROM archived_transcripts").all()).toEqual([
+        { text: expect.stringContaining("The manual is on your screen.") },
+      ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("a task that opening left out for want of room adds nothing to what was read", async () => {
+    const { call } = showManual(shown["a file she picked"], {
+      sources: "kept-out",
+      isLinked: false,
+    });
+    for (let chore = 0; chore < 45; chore++) {
+      const taskId = `chore-${chore}`;
+      append(ledger, "monday", {
+        type: "TaskAccepted",
+        payload: { title: `Chore ${chore}` },
+        taskId,
+      });
+      recordSources(ledger.database, "monday", taskId, []);
+      append(ledger, "monday", { type: "TaskCompleted", payload: { summary: "Done." }, taskId });
+      append(ledger, "monday", {
+        type: "AssistantTurnFinal",
+        payload: { turnId: `chore-turn-${chore}`, text: `Chore ${chore} is done.` },
+        taskId,
+      } as never);
+    }
+
+    const opened = await pointerTools(ledger, "monday").peek(call.pointerId, "chore");
+
+    expect(opened).toMatchObject({ kind: "ok" });
+    expect(JSON.stringify(opened)).toContain("Chore 20 is done.");
+    expect(opened).not.toMatchObject({ sourceLabels: "kept-out" });
   });
 
   test("a task that is kept out stays out, whatever it showed", async () => {

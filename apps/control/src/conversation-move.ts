@@ -273,7 +273,8 @@ function linkEarlierWork(database: Database, sessionId: string): void {
  * Until this update, showing something hid the whole task. Shared history works that out as it reads.
  * Pointers are stored, so they are settled again. A recap was written without such a task, but
  * opening it reads the task now, so it is linked: the task's labels reach the pointer, and keeping
- * the task out later withdraws what was read. Belongs in a transaction.
+ * the task out later withdraws what was read. The archive of a session is written again with the task.
+ * Belongs in a transaction.
  */
 export function restoreShownWork(database: Database): void {
   // By session, the tasks of which nothing but what they showed is kept out.
@@ -301,6 +302,7 @@ export function restoreShownWork(database: Database): void {
     SET kept_out = ${isPrivatePointer(database, "p.parent_session_id", "p.kind", "p.ref_id")}
     WHERE p.kept_out = 1
   `);
+  for (const sessionId of restored.keys()) writeArchive(database, sessionId);
 }
 
 /**
