@@ -201,6 +201,8 @@ function serverKey(id: PortableMcpServerId): string {
 export function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
+    // Nobody is left to hear how it ends.
+    promise.catch(() => undefined);
     return Promise.reject(
       signal.reason instanceof Error
         ? signal.reason
@@ -416,10 +418,18 @@ export class PortableMcpPool {
     };
   }
 
-  /** Settles when the background work that is under way has ended. It has time limits of its own. */
+  /** Settles when the background work that is under way has ended. */
   async backgroundWorkDone(plugin: string, signal?: AbortSignal): Promise<void> {
     const work = [...(this.#activeWork.get(plugin) ?? [])].filter(({ background }) => background);
     await awaitWithAbort(Promise.all(work.map(({ done }) => done)), signal);
+  }
+
+  /**
+   * Run something Overseer does for itself that takes more than one request. A replacement waits
+   * for all of it. The first request must start at once, so that it cannot wait for a replacement.
+   */
+  inBackground<T>(plugin: string, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    return this.#admitWork(plugin, signal, work, {});
   }
 
   /** Settles when the current replacements of these plugins end. Undefined when there are none. */
@@ -568,7 +578,7 @@ export class PortableMcpPool {
     id: PortableMcpServerId,
     options: { refresh?: boolean; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<PortableMcpListEventsResult> {
-    return this.#admitWork(id.plugin, options.signal, () => this.#listEvents(id, options), {});
+    return this.#admitWork(id.plugin, options.signal, () => this.#listEvents(id, options));
   }
 
   async #listEvents(
@@ -653,13 +663,13 @@ export class PortableMcpPool {
   subscribeEvent(
     id: PortableMcpServerId,
     params: PortableMcpSubscribeEventParams,
-    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    options: { signal?: AbortSignal; timeoutMs?: number; background?: boolean } = {},
   ): Promise<PortableMcpSubscribeEventResult> {
     return this.#admitWork(
       id.plugin,
       options.signal,
       () => this.#subscribeEvent(id, params, options),
-      {},
+      options.background ? {} : undefined,
     );
   }
 
@@ -1342,7 +1352,7 @@ export class PortableMcpPool {
         this.#touchIdleTimer(existing);
         return existing;
       }
-      await this.#closeConnection(existing);
+      await awaitWithAbort(this.#closeConnection(existing), options.signal);
     }
 
     const epoch = this.#currentEpoch(id);

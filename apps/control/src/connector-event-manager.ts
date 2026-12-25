@@ -1381,7 +1381,9 @@ export class ConnectorEventManager {
       const currentOrigin = URL.parse(sub.callbackUrl)?.origin;
       if (this.#eventsOrigin && currentOrigin !== this.#eventsOrigin) {
         if (this.#isBackedOff(sub.id)) continue;
-        if (await this.#migrateOrigin(sub.id, this.#eventsOrigin)) changed = true;
+        const origin = this.#eventsOrigin;
+        if (await this.#inBackground(sub.plugin, () => this.#migrateOrigin(sub.id, origin)))
+          changed = true;
         continue;
       }
 
@@ -1390,12 +1392,18 @@ export class ConnectorEventManager {
         this.#renewalAt(sub.refreshBeforeMs, sub.ttlMs) <= this.#now();
       if (!due || this.#isBackedOff(sub.id)) continue;
 
-      if (await this.#renewSubscription(sub.id)) changed = true;
+      if (await this.#inBackground(sub.plugin, () => this.#renewSubscription(sub.id)))
+        changed = true;
     }
 
     if (changed && !this.#closed) {
       await this.#emitChange();
     }
+  }
+
+  /** An update to the plugin waits until this is done, and this waits for an update to finish. */
+  #inBackground(plugin: string, work: () => Promise<boolean>): Promise<boolean> {
+    return this.#pool.inBackground(plugin, this.#backgroundAbort.signal, work).catch(() => false);
   }
 
   async #migrateOrigin(id: string, targetOrigin: string): Promise<boolean> {
@@ -1419,7 +1427,7 @@ export class ConnectorEventManager {
           ttlMs: sub.ttlMs,
           delivery: { mode: "webhook", url: newUrl, secret: sub.secret },
         },
-        { signal: this.#backgroundAbort.signal },
+        { signal: this.#backgroundAbort.signal, background: true },
       );
 
       const nowMs = this.#now();
@@ -1498,7 +1506,7 @@ export class ConnectorEventManager {
           ttlMs: sub.ttlMs,
           delivery: { mode: "webhook", url: sub.callbackUrl, secret: sub.secret },
         },
-        { signal: this.#backgroundAbort.signal },
+        { signal: this.#backgroundAbort.signal, background: true },
       );
 
       const nowMs = this.#now();

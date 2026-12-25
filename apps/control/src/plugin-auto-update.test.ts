@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import type { PluginsSnapshot } from "@overseer/protocol";
 import {
   cpSync,
@@ -438,6 +438,7 @@ const describeTool = (name: string) => ({
 /** Serves the tools it is told to. Undefined means it is down. */
 function toolServer(
   tools: () => string[] | undefined | Promise<string[]> = () => ["send"],
+  options: { onSessionEnd?: () => Promise<void> } = {},
 ): string {
   const server = Bun.serve({
     port: 0,
@@ -445,6 +446,7 @@ function toolServer(
     async fetch(request) {
       const names = await tools();
       if (!names) return new Response(null, { status: 503 });
+      if (request.method === "DELETE") await options.onSessionEnd?.();
       if (request.method !== "POST") return new Response(null, { status: 405 });
       const body = (await request.json()) as { id?: number; method: string };
       if (body.id === undefined) return new Response(null, { status: 202 });
@@ -458,7 +460,8 @@ function toolServer(
           : body.method === "tools/list"
             ? { tools: names.map(describeTool) }
             : { content: [{ type: "text", text: "sent" }] };
-      return Response.json({ jsonrpc: "2.0", id: body.id, result });
+      const headers = options.onSessionEnd && { "mcp-session-id": "one" };
+      return Response.json({ jsonrpc: "2.0", id: body.id, result }, { headers });
     },
   });
   cleanups.push(() => server.stop(true));
@@ -652,6 +655,31 @@ test("an update does not wait for the tools that Overseer is still loading from 
   expect(savedTools(w, "mail")).toEqual(["reply"]);
 });
 
+test("an update does not wait for a server that is slow to end the session of the hourly look", async () => {
+  const w = workspace();
+  const ending = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  cleanups.push(() => gate.resolve());
+  const servers = http(
+    toolServer(() => ["send"], {
+      onSessionEnd: () => {
+        ending.resolve();
+        return gate.promise;
+      },
+    }),
+  );
+  await w.install("mail", { version: "1.0.0", servers });
+  await w.pool.listTools({ plugin: "mail", server: "api" });
+  const look = w.manager.refreshTools();
+  await ending.promise;
+
+  w.publish("mail", { version: "1.1.0", servers: http(toolServer(() => ["reply"])) });
+  await w.update("mail");
+  await look;
+  await until(() => savedTools(w, "mail"));
+  expect(savedTools(w, "mail")).toEqual(["reply"]);
+});
+
 test("an update does not wait for the hourly look at a server's tools", async () => {
   const w = workspace();
   let server = Promise.resolve(["send"]);
@@ -677,6 +705,86 @@ test("an update does not wait for the hourly look at a server's tools", async ()
   await look;
   await until(() => savedTools(w, "mail"));
   expect(savedTools(w, "mail")).toEqual(["reply"]);
+});
+
+/** Work of Overseer's own that uses the plugin until the test ends it. */
+function backgroundWork(w: ReturnType<typeof workspace>, plugin: string) {
+  const work = Promise.withResolvers<void>();
+  cleanups.push(() => work.resolve());
+  void w.pool.inBackground(plugin, new AbortController().signal, () => work.promise);
+  return { end: work.resolve };
+}
+
+test("an update that waits too long for background work is refused", async () => {
+  const w = workspace({ backgroundWorkMs: 1 });
+  await w.install("mail");
+  backgroundWork(w, "mail");
+  w.publish("mail", { version: "1.1.0" });
+  await expect(w.update("mail")).rejects.toThrow("The plugin is in use");
+  expect((await w.summary("mail")).version).toBe("1.0.0");
+});
+
+test("a failed update does not leave the old version without the tools it was still loading", async () => {
+  const w = workspace();
+  await w.install("mail");
+  const slow = slowToolServer(["send"]);
+  w.publish("mail", { version: "1.1.0", servers: slow.servers });
+  await w.update("mail");
+  await slow.asked;
+
+  const { evict } = w.pool;
+  spyOn(w.pool, "evict").mockImplementationOnce(async (id) => {
+    await evict.call(w.pool, id);
+    throw new Error("The disk is full.");
+  });
+  w.publish("mail", { version: "1.2.0" });
+  await expect(w.update("mail")).rejects.toThrow("The disk is full.");
+  slow.open();
+  await until(() => savedTools(w, "mail"));
+  expect(savedTools(w, "mail")).toEqual(["send"]);
+  expect((await w.summary("mail")).version).toBe("1.1.0");
+});
+
+test("a call that starts while an update waits for background work still stops the swap", async () => {
+  let call: string | undefined;
+  const w = workspace({ busyReason: () => call });
+  await w.install("mail");
+  w.publish("mail", { version: "1.1.0" });
+  const work = backgroundWork(w, "mail");
+  const { backgroundWorkDone } = w.pool;
+  spyOn(w.pool, "backgroundWorkDone").mockImplementation((...args) => {
+    call = "In a call.";
+    work.end();
+    return backgroundWorkDone.apply(w.pool, args);
+  });
+
+  await w.run();
+  expect(await w.summary("mail")).toMatchObject({
+    version: "1.0.0",
+    pendingUpdate: { state: "waiting", reason: "In a call." },
+  });
+  expect(w.invalidated).toEqual([]);
+});
+
+test("an update lets a lookup that is in progress finish", async () => {
+  const w = workspace();
+  const slow = slowToolServer(["send"]);
+  await w.install("mail", { version: "1.0.0", servers: slow.servers });
+  // It gets as far as learning that the tool may change something.
+  const lookup = expect(
+    w.pool.callReadOnlyTool({ plugin: "mail", server: "api" }, "send", {}),
+  ).rejects.toThrow("readOnlyHint");
+  await slow.asked;
+  const { backgroundWorkDone } = w.pool;
+  spyOn(w.pool, "backgroundWorkDone").mockImplementation((...args) => {
+    slow.open();
+    return backgroundWorkDone.apply(w.pool, args);
+  });
+
+  w.publish("mail", { version: "1.1.0" });
+  await w.update("mail");
+  await lookup;
+  expect((await w.summary("mail")).version).toBe("1.1.0");
 });
 
 test("one broken package keeps its old version and does not hold up the others", async () => {
