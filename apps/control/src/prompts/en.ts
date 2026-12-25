@@ -221,8 +221,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const undone = sendsMessage ? "It has not been sent." : "It has not run.";
-      const unseen =
-        "A tap they speak of is that one: the card closed and showed them nothing of this.";
+      const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap and not another try: the card showed them nothing of this.`;
       const say = toSay
         ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard this from you, it is of use to them now, with what could be done about it, in your own words.`
         : "";
@@ -248,7 +247,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         case "refused":
           return `The owner approved it and the plugin answered with an error: ${subject}. ${unseen} What the plugin said is in the task's result.${say}`;
         case "unknown":
-          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. The plugin was asked and never answered. ${unseen} It is not tried again by itself: it could happen twice.${say}`;
+          return `Nobody knows whether it was ${sendsMessage ? "sent" : "done"}, although the owner approved it: ${subject}. The plugin was asked and never answered. ${unseen} It is not tried again by itself, it could happen twice.${say}`;
         case "declined":
           return `The owner declined the card with ${subject}. ${undone}`;
         case "unanswered":

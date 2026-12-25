@@ -108,7 +108,9 @@ export function ownerCardsBrief(cards: readonly OwnerCard[]): string {
         refused: "The plugin answered it with an error.",
         unknown: "No answer came back, so nobody knows whether it went through.",
       }[state];
-      const unseen = cameToNothing(state) ? " The card closed and did not show them that." : "";
+      const unseen = cameToNothing(state)
+        ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
+        : "";
       return `At ${time} the owner approved ${what}. ${became}${unseen}`;
     })
     .join("\n");

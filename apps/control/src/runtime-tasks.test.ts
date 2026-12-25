@@ -614,9 +614,7 @@ describe("sending work back to the operator", () => {
           // A second card before she could say it: the owner's tap was not on that one.
           const askingAgain = authorizePluginCall!({ ...email, outcome: Promise.resolve("done") });
           await until(() => openAiRealtime.watched.length === 4);
-          expect(toSay!()).toMatch(
-            /^Not sent.*tap they speak of is that one.*new card.*not answered yet/u,
-          );
+          expect(toSay!()).toMatch(/^Not sent.*this same tap.*new card.*not answered yet/u);
           let again = await card();
           while (again.approvalId === shown.approvalId) again = await card();
           approve(again);
