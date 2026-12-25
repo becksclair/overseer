@@ -318,11 +318,11 @@ export function mountOwnerCards(
   }
 
   return {
-    /** Puts a card first. Returns whether it is on the screen. */
+    /** Puts a card first, also once it comes. Returns whether it is on the screen. */
     focus(cardId: string): boolean {
+      focused = cardId;
       if (!closed.has(cardId) && ![...open, ...withheld].some((card) => card.cardId === cardId))
         return false;
-      focused = cardId;
       render();
       host.scrollTop = 0;
       return true;

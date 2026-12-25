@@ -5997,9 +5997,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               JSON.stringify({
                 type: "event",
                 event: ready,
-                ...(replay && init.owner === "android"
-                  ? { pendingPrompt: ledger.androidResumePrompt(init.sessionId) }
-                  : {}),
+                ...(replay && { pendingPrompt: ledger.resumePrompt(init.sessionId) }),
               }),
             );
             if (init.mode === "resume") {

@@ -3715,7 +3715,7 @@ export class Ledger {
     return summaries;
   }
 
-  androidResumePrompt(sessionId: string) {
+  resumePrompt(sessionId: string) {
     return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
   }
 

@@ -1,7 +1,10 @@
 import {
   CONVERSATION_PAGE_MAX_LIMIT,
   callBriefRequestSchema,
+  commandEnvelopeSchema,
+  conversationAnswerSchema,
   conversationSeenSchema,
+  type ConversationCardsMessage,
   type ConversationControlMessage,
   type ConversationPage,
   type ConversationUpdates,
@@ -49,9 +52,11 @@ export function createConversationIpc<Result extends Outcome>(
       legs.add(sessionId);
     },
     /** What the connection says about other legs. */
-    received(message: ConversationControlMessage) {
+    received(message: ConversationControlMessage | ConversationCardsMessage) {
       if (message.type === "conversation.event") legs.add(message.event.sessionId);
       else if (message.type === "conversation.call") legs.add(message.sessionId);
+      else if (message.type === "conversation.cards")
+        for (const leg of sessionIds(message.open)) legs.add(leg);
     },
 
     async page(options: unknown) {
@@ -76,6 +81,12 @@ export function createConversationIpc<Result extends Outcome>(
     seen(message: unknown, own: string | undefined) {
       const { data } = conversationSeenSchema.safeParse(message);
       return data && data.sessionId !== own && legs.has(data.sessionId) ? data : undefined;
+    },
+    /** The answer to a card of another leg, or the question what became of it. */
+    answer(message: unknown) {
+      const { data } = conversationAnswerSchema.safeParse(message);
+      const command = data && commandEnvelopeSchema.safeParse(data.command).data;
+      return command && legs.has(command.sessionId) ? { ...data, command } : undefined;
     },
     /** A request to write the summary of a call again. */
     brief(message: unknown) {

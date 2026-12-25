@@ -2,7 +2,7 @@
 // serves as the contract says.
 import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
-import { cardLine, purchase } from "./halo-owner-cards.mjs";
+import { cardLine, cardFrom, purchase } from "./halo-owner-cards.mjs";
 
 export const OWN = "sample";
 const OTHER = "other";
@@ -112,6 +112,20 @@ export async function serveConversation(page, daemon) {
   await page.exposeFunction("followLeg", (sessionId) => {
     served.daemon.leg = { sessionId };
   });
+  /** What of this leg still waits for the owner, which the daemon says with each connection. */
+  await page.exposeFunction("openPrompt", (sessionId) => {
+    const events = served.daemon.eventsOf(sessionId, 0);
+    const asked = events.findLast(({ type }) =>
+      ["TaskQuestion", "TaskApprovalRequired"].includes(type),
+    );
+    const isOver = events.some(
+      ({ type, taskId, sequence }) =>
+        taskId === asked?.taskId &&
+        sequence > asked?.sequence &&
+        ["TaskAccepted", "TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type),
+    );
+    return asked && !isOver ? asked : null;
+  });
   // Takes each command once, and knows it again only over its own leg and as it was.
   await page.exposeFunction("takeCommand", (command, sessionId, isLookup) => {
     const { commands } = served;
@@ -181,7 +195,9 @@ export async function proveOneConversation(
   await headerSays("Online");
   await page.waitForFunction(() => window.qaCall.connects.length === 1);
   // Everything but the event that says that the connection is ready.
-  const afterSequence = daemon.lastSequence(OWN) - 1;
+  const { sequence: afterSequence } = daemon
+    .eventsOf(OWN, 0)
+    .findLast(({ type }) => type !== "SessionReady");
   assert.deepEqual(await connects(), [{ sessionId: OWN, mode: "resume", afterSequence }]);
   for (const gone of ["New", "Resume", "Sessions"])
     assert.equal(await page.getByRole("button", { name: gone }).count(), 0, `${gone} is gone`);
@@ -247,11 +263,13 @@ export async function proveOneConversation(
   await page.getByText(`on ${elsewhere.name}`).first().waitFor();
   await shot("elsewhere");
   const cards = cardLine(page);
-  await cards.show([{ ...purchase(), taskId: "Book the car on the nine o'clock" }]);
+  const paying = cardFrom({ ...elsewhere, sessionId: OTHER }, purchase());
+  await cards.show([{ ...paying, taskId: "Book the car on the nine o'clock" }]);
   await page.getByRole("button", { name: "Allow once" }).waitFor();
-  await page.getByText("Waiting for your approval on Studio Mac").waitFor({ state: "detached" });
+  const waits = page.getByText(`Waiting for your approval on ${elsewhere.name}`);
+  await waits.waitFor({ state: "detached" });
   await cards.show([]);
-  await page.getByText("Waiting for your approval on Studio Mac").waitFor();
+  await waits.waitFor();
 
   // Reading further back.
   await page.waitForFunction(() => {

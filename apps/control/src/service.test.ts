@@ -2727,73 +2727,78 @@ describe("control service", () => {
     }
   });
 
-  test("Android resume supplies only the still-actionable prompt even after its replay cursor", async () => {
-    const ledger = t3Ledger();
-    const id = "session-1";
-    const device = "prompt-device";
-    let epoch = startBoundSession(
-      ledger,
-      id,
-      "openai",
-      "android",
-      sessionBinding(id),
-      DEFAULT_VOICE_SETTINGS,
-      device,
-    );
-    const prompt = ledger.appendEvent(id, epoch, {
-      eventId: "approval",
-      taskId: "task-1",
-      type: "TaskApprovalRequired",
-      source: "operator",
-      ingestionPolicy: "eligible",
-      payload: { approvalId: "request", prompt: "Continue?" },
-    });
-    const service = createControlService({
-      ledger,
-      authenticate: () => ({ kind: "device", deviceId: device }),
-      prepareSession: async () => ({ commit() {}, rollback() {} }),
-    });
-    async function resume(afterSequence: number) {
-      const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
-      try {
-        inbox.socket.send(
-          JSON.stringify({
-            type: "resume",
-            sessionId: id,
-            provider: "openai",
-            owner: "android",
-            afterSequence,
-          }),
-        );
-        epoch = (await inbox.next("session")).connectionEpoch;
-        for (;;) {
-          const frame = await inbox.next("event");
-          if (!frame.replay) return frame;
-        }
-      } finally {
-        inbox.socket.close();
-      }
-    }
-    try {
-      expect((await resume(prompt.sequence)).pendingPrompt).toEqual(prompt);
-      ledger.commitCommand(
-        {
-          ...command(epoch),
-          source: "android",
-          type: "ApprovalRespond",
-          payload: { approvalId: "request", decision: "approve" },
-        },
-        () => [],
+  test.each([
+    ["phone", "android", { kind: "device", deviceId: "prompt-device" }],
+    ["desktop app", "desktop", { kind: "admin" }],
+  ] as const)(
+    "a resume of a %s supplies only the still-actionable prompt even after its replay cursor",
+    async (_, owner, principal) => {
+      const ledger = t3Ledger();
+      const id = "session-1";
+      let epoch = startBoundSession(
+        ledger,
+        id,
+        "openai",
+        owner,
+        sessionBinding(id),
+        DEFAULT_VOICE_SETTINGS,
+        principal.kind === "device" ? principal.deviceId : undefined,
       );
-      expect(await resume(0)).toMatchObject({
-        event: { type: "SessionReady" },
-        pendingPrompt: null,
+      const prompt = ledger.appendEvent(id, epoch, {
+        eventId: "approval",
+        taskId: "task-1",
+        type: "TaskApprovalRequired",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        payload: { approvalId: "request", prompt: "Continue?" },
       });
-    } finally {
-      await service.close();
-      ledger.close();
-    }
-  });
+      const service = createControlService({
+        ledger,
+        authenticate: () => principal,
+        prepareSession: async () => ({ commit() {}, rollback() {} }),
+      });
+      async function resume(afterSequence: number) {
+        const inbox = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`);
+        try {
+          inbox.socket.send(
+            JSON.stringify({
+              type: "resume",
+              sessionId: id,
+              provider: "openai",
+              owner,
+              afterSequence,
+            }),
+          );
+          epoch = (await inbox.next("session")).connectionEpoch;
+          for (;;) {
+            const frame = await inbox.next("event");
+            if (!frame.replay) return frame;
+          }
+        } finally {
+          inbox.socket.close();
+        }
+      }
+      try {
+        expect((await resume(prompt.sequence)).pendingPrompt).toEqual(prompt);
+        ledger.commitCommand(
+          {
+            ...command(epoch),
+            source: owner,
+            type: "ApprovalRespond",
+            payload: { approvalId: "request", decision: "approve" },
+          },
+          () => [],
+        );
+        expect(await resume(0)).toMatchObject({
+          event: { type: "SessionReady" },
+          pendingPrompt: null,
+        });
+      } finally {
+        await service.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("enrolls one Android principal and closes its live socket on revocation", async () => {
     const ledger = new Ledger(":memory:");
