@@ -1000,8 +1000,9 @@ export function migrateContextPointers(
       tokenize = 'unicode61 remove_diacritics 2'
     );
 
+    -- An archived session has an index of its own, so that the archive never slows a call down.
     CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_ai
-    AFTER INSERT ON context_pointers
+    AFTER INSERT ON context_pointers WHEN NEW.kind <> 'archived_session'
     BEGIN
       INSERT INTO context_pointers_fts (
         rowid, pointer_id, parent_session_id, title, summary, open_loops_text, topics_text, ref_id
@@ -1019,6 +1020,7 @@ export function migrateContextPointers(
 
     CREATE TRIGGER IF NOT EXISTS trg_context_pointers_fts_au
     AFTER UPDATE OF pointer_id, parent_session_id, title, summary, open_loops_json, topics_json, ref_id ON context_pointers
+    WHEN NEW.kind <> 'archived_session'
     BEGIN
       DELETE FROM context_pointers_fts WHERE rowid = OLD.rowid;
       INSERT INTO context_pointers_fts (
@@ -1054,7 +1056,7 @@ export function migrateContextPointers(
       COALESCE((SELECT group_concat(value, ' ') FROM json_each(cp.topics_json)), ''),
       cp.ref_id
     FROM context_pointers cp
-    WHERE NOT EXISTS (
+    WHERE cp.kind <> 'archived_session' AND NOT EXISTS (
       SELECT 1 FROM context_pointers_fts f WHERE f.rowid = cp.rowid
     );
   `);
@@ -1759,8 +1761,11 @@ export class ContextPointerStore {
    * The session's own pointers, then those the other legs of its conversation share. Asked anew for
    * every read, because a Reset, a deletion or a revoked phone takes effect at once. The two are
    * read one after the other, so that a long history never crowds out the session's own pointers.
+   *
+   * With `onlyTrusted`, the others lend only what is the owner's own memory. Anything else would make
+   * a call private, which nobody asked for when the daemon looks by itself.
    */
-  #scopes(sessionId: string): PointerScope[] {
+  #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
     const own = {
       join: "",
       where: "cp.parent_session_id = ? AND cp.kind <> 'archived_session'",
@@ -1771,7 +1776,8 @@ export class ContextPointerStore {
     // The join order is fixed: the newest pointers are found first, then checked against their leg.
     const shared = {
       join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
-      where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}`,
+      where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
+        ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
       params: [conversationId, sessionId],
     };
     return [own, shared];
@@ -1780,7 +1786,7 @@ export class ContextPointerStore {
   #select(
     scope: PointerScope,
     { from = "context_pointers cp", where = [] as string[], params = [] as string[] },
-    order?: { by: string; limit: number },
+    order?: { by: string; params?: (string | number)[]; limit: number },
   ): ContextPointer[] {
     const rows = this.#database
       .query<ContextPointerRow, (string | number)[]>(
@@ -1788,7 +1794,7 @@ export class ContextPointerStore {
          WHERE ${[...where, scope.where].join(" AND ")}
          ${order ? `ORDER BY ${order.by} LIMIT ?` : ""}`,
       )
-      .all(...params, ...scope.params, ...(order ? [order.limit] : []));
+      .all(...params, ...scope.params, ...(order ? [...(order.params ?? []), order.limit] : []));
     return this.#parseRows(rows);
   }
 
@@ -2091,23 +2097,32 @@ export class ContextPointerStore {
     matchExpr: string,
     kinds: readonly ContextPointerKind[] | undefined,
     limit: number,
-    newest = -1,
+    { quick = false } = {},
   ): ContextPointer[] {
     if (!this.#hasFtsTable()) return [];
     const inKinds = kinds ? [`cp.kind IN (${marks(kinds)})`] : [];
     const matches = "context_pointers_fts MATCH ?";
     try {
-      // Few rows are the session's own, so they are picked before any is scored.
-      if (!scope.join)
+      // Few rows are the session's own and they lie close together, so only that stretch is matched.
+      // Scoring counts the words in every row there is. A quick look does without if all of them fit.
+      if (!scope.join) {
+        const isCut = `(SELECT COUNT(*) FROM context_pointers cp WHERE ${scope.where}) > ?`;
+        const edge = (which: "MIN" | "MAX") =>
+          `(SELECT ${which}(cp.rowid) FROM context_pointers cp WHERE ${scope.where})`;
         return this.#select(
           scope,
           {
             from: "context_pointers_fts f CROSS JOIN context_pointers cp ON cp.rowid = f.rowid",
-            where: [matches, ...inKinds],
-            params: [matchExpr, ...(kinds ?? [])],
+            where: [matches, `f.rowid BETWEEN ${edge("MIN")} AND ${edge("MAX")}`, ...inKinds],
+            params: [matchExpr, ...scope.params, ...scope.params, ...(kinds ?? [])],
           },
-          { by: `${FTS_RANK}, cp.last_touched_at DESC`, limit },
+          {
+            by: `${quick ? `CASE WHEN ${isCut} THEN ${FTS_RANK} END` : FTS_RANK}, cp.last_touched_at DESC`,
+            params: quick ? [...scope.params, limit] : [],
+            limit,
+          },
         );
+      }
       // The best are known by number before any is read whole. Newer pointers have higher numbers.
       const rows = this.#database
         .query<ContextPointerRow, (string | number)[]>(`
@@ -2123,7 +2138,13 @@ export class ContextPointerStore {
           SELECT cp.* FROM best CROSS JOIN context_pointers cp ON cp.rowid = best.id
           ORDER BY best.score, best.touched DESC
         `)
-        .all(matchExpr, newest, ...(kinds ?? []), ...scope.params, limit);
+        .all(
+          matchExpr,
+          quick ? QUICK_NEWEST_MATCHES : -1,
+          ...(kinds ?? []),
+          ...scope.params,
+          quick ? Math.min(limit, QUICK_BEST_MATCHES) : limit,
+        );
       return this.#parseRows(rows);
     } catch {
       return [];
@@ -2131,7 +2152,7 @@ export class ContextPointerStore {
   }
 
   /** Archived sessions with these words anywhere in them. Better matches come first. */
-  #searchArchivedTranscripts(sessionId: string, matchExpr: string, limit: number) {
+  #searchArchives(sessionId: string, matchExpr: string, limit: number) {
     const shared = this.#scopes(sessionId)[1];
     if (!shared || !tableExists(this.#database, "archived_transcripts")) return [];
     return this.#select(
@@ -2188,18 +2209,10 @@ export class ContextPointerStore {
       if (t) exactRefs.add(t);
     }
 
-    const scopes = this.#scopes(parentSessionId);
+    const scopes = this.#scopes(parentSessionId, { onlyTrusted: options.quick });
     const findMatches = (expression: string, ofKind: typeof kinds, limit: number) =>
       scopes.map((scope) =>
-        options.quick && scope.join
-          ? this.#queryFtsCandidates(
-              scope,
-              expression,
-              ofKind,
-              Math.min(limit, QUICK_BEST_MATCHES),
-              QUICK_NEWEST_MATCHES,
-            )
-          : this.#queryFtsCandidates(scope, expression, ofKind, limit),
+        this.#queryFtsCandidates(scope, expression, ofKind, limit, { quick: options.quick }),
       );
     const addAll = (
       query: { where?: string[]; params?: string[] },
@@ -2358,6 +2371,26 @@ export class ContextPointerStore {
     );
     const salienceConfig = { ...options.salienceConfig, viewerSessionId: parentSessionId };
 
+    // The words may be anywhere in an archived session. One with all of them beats a weak match
+    // elsewhere. One with only some of them comes last.
+    const inArchives = new Map<string, number>();
+    const words = extractFtsTerms(trimmedQuery).map((term) => buildFtsMatchQuery([term])!);
+    if (words.length > 0 && (options.kinds?.includes("archived_session") ?? true))
+      for (const [expression, points] of [
+        [words.join(" AND "), 4],
+        [words.join(" OR "), 0.5],
+      ] as const)
+        for (const [index, pointer] of this.#searchArchives(
+          parentSessionId,
+          expression,
+          limit,
+        ).entries()) {
+          if (inArchives.has(pointer.pointerId)) continue;
+          inArchives.set(pointer.pointerId, points - index * 0.01);
+          if (!candidates.some((found) => found.pointerId === pointer.pointerId))
+            candidates.push(pointer);
+        }
+
     const foldedQuery = foldPointerSearchText(trimmedQuery);
     const tokens = tokenizePointerSearchText(trimmedQuery);
     const directTokenSet = new Set(tokens);
@@ -2462,6 +2495,11 @@ export class ContextPointerStore {
         score += recent.boost;
         matchedFields.add("recentTurns");
       }
+      const inArchive = inArchives.get(pointer.pointerId);
+      if (inArchive !== undefined) {
+        score += inArchive;
+        matchedFields.add("transcript");
+      }
 
       if (score > 0) {
         matchedCandidateScores.set(pointer.pointerId, score);
@@ -2496,34 +2534,6 @@ export class ContextPointerStore {
         matchedFields: [...item.matchedFields],
       });
     }
-
-    // The words may be anywhere in an archived session. One with all of them beats a weak match
-    // elsewhere. One with only some of them comes last.
-    const byId = new Map(matches.map((match) => [match.pointer.pointerId, match]));
-    const words = extractFtsTerms(trimmedQuery).map((term) => buildFtsMatchQuery([term])!);
-    const inTranscripts = new Set<string>();
-    if (words.length > 0 && (options.kinds?.includes("archived_session") ?? true))
-      for (const [expression, points] of [
-        [words.join(" AND "), 4],
-        [words.join(" OR "), 0.5],
-      ] as const)
-        for (const [index, pointer] of this.#searchArchivedTranscripts(
-          parentSessionId,
-          expression,
-          limit,
-        ).entries()) {
-          if (inTranscripts.has(pointer.pointerId)) continue;
-          inTranscripts.add(pointer.pointerId);
-          const { tier } = computePointerSalience(pointer, nowMs, salienceConfig);
-          if (!includeFaded && tier === "faded") continue;
-          let match = byId.get(pointer.pointerId);
-          if (!match) {
-            match = { pointer, score: 0, tier, matchedFields: [] };
-            matches.push(match);
-          }
-          match.score = Number((match.score + points - index * 0.01).toFixed(3));
-          match.matchedFields.push("transcript");
-        }
 
     return matches
       .toSorted(

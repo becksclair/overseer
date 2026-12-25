@@ -50,6 +50,8 @@ const everywhere = {
   peeked: true,
   opened: true,
 };
+/** Finding by itself would make a call private, so an outside source waits to be asked for. */
+const onRequest = { ...everywhere, peeked: false };
 const nowhere = {
   listed: false,
   searched: false,
@@ -121,7 +123,8 @@ describe("pointers across legs", () => {
     const fenced = saveCall(ledger, "monday", "glassblowing", { trusted: false });
 
     expect(await reach("friday", trusted.pointerId, "beekeeping")).toEqual(everywhere);
-    expect(await reach("friday", fenced.pointerId, "glassblowing")).toEqual(everywhere);
+    expect(await reach("friday", fenced.pointerId, "glassblowing")).toEqual(onRequest);
+    expect(await reach("monday", fenced.pointerId, "glassblowing")).toEqual(everywhere);
     const { peek } = pointerTools(ledger, "friday");
     expect(await peek(trusted.pointerId)).toMatchObject({ kind: "ok", preserveCapture: true });
     expect(await peek(fenced.pointerId)).toMatchObject({
@@ -242,7 +245,7 @@ describe("pointers across legs", () => {
     helper("shared", "Compare beekeeping suits", "open");
     helper("reused", "Compare gloves", "open");
     helper("early", "Read marzipan messages", "private");
-    expect(await seen("early", "marzipan messages")).toEqual([everywhere, everywhere]);
+    expect(await seen("early", "marzipan messages")).toEqual([onRequest, everywhere]);
 
     ledger.subagents.contribute({ agentId: "reused", voiceSessionId: "monday" }, "private");
     ledger.subagents.updateStatus("reused", "completed", { summary: "Marzipan gloves" });
@@ -251,7 +254,7 @@ describe("pointers across legs", () => {
     helper("late", "Sort marzipan messages", "private");
 
     // Both tasks were open at the same time. Only what they did counts.
-    expect(await seen("shared", "beekeeping suits")).toEqual([everywhere, everywhere]);
+    expect(await seen("shared", "beekeeping suits")).toEqual([onRequest, everywhere]);
     expect(await seen("reused", "gloves")).toEqual([nowhere, everywhere]);
     for (const agent of ["early", "late"])
       expect(await seen(agent, "marzipan messages")).toEqual([nowhere, everywhere]);

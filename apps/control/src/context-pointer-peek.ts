@@ -489,7 +489,8 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
         trust = "untrusted_external";
       }
     }
-    if (!allowUntrusted && isUntrustedPointerTrust(trust)) continue;
+    const isLent = pointer.parentSessionId !== input.parentSessionId;
+    if ((isLent || !allowUntrusted) && isUntrustedPointerTrust(trust)) continue;
     const salience = computePointerSalience(pointer, nowMs, salienceConfig);
     const match = scoreUtteranceAgainstPointer(utterance, pointer, salience.tier);
     const matchedFields = new Set(match.matchedFields);

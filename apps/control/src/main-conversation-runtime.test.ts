@@ -180,6 +180,8 @@ const talk = (startMs: number, user: string, reply: string) => {
   runtime.recordVoiceTurn({ ...call, role: "user", text: user, startMs });
   runtime.recordVoiceTurn({ ...call, role: "assistant", text: reply, startMs: startMs + 500 });
 };
+const hear = (conversation: string) =>
+  runtime.handleOpenAiMemoryRecall({ ...call, conversation: `Her: ${conversation}` });
 
 test("a recap is told to nobody once a task in it is kept out of memory", async () => {
   startSession(ledger, "friday");
@@ -204,6 +206,44 @@ test("a recap is told to nobody once a task in it is kept out of memory", async 
   expect([await briefed(), shared()]).toEqual([true, true]);
   excludeTask(ledger, "voice-1", "kayak");
   expect([await briefed(), shared()]).toEqual([false, false]);
+});
+
+test("a greeting that matches an old session leaves the call an ordinary one", async () => {
+  startSession(ledger, "monday");
+  ledger.contextPointers.upsertPointer({
+    parentSessionId: "monday",
+    kind: "archived_session",
+    refId: "monday",
+    title: "Hey Kate!",
+    summary: "Earlier conversation with Kate. Hey Kate! Good morning.",
+    state: "completed",
+    trust: "untrusted_external",
+  });
+  saveCall(ledger, "monday", "good morning Kate", { trusted: false });
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  runtime.handleOpenAiContextCompacted(call);
+  hear("Hey Kate! Good morning!");
+  expect(realtime.backgrounds.length).toBeGreaterThan(0);
+  expect(
+    realtime.backgrounds
+      .map((item) => (item as { trust?: string }).trust)
+      .filter((trust) => trust === "untrusted"),
+  ).toEqual([]);
+
+  const { onOrdinaryDialogue } = realtime.created[0] as unknown as {
+    onOrdinaryDialogue: (pair: object) => void;
+  };
+  for (const userStartMs of [1_000, 3_000])
+    onOrdinaryDialogue({
+      providerSessionId: call.providerSessionId,
+      userStartMs,
+      assistantStartMs: userStartMs + 500,
+    });
+  expect(captured.map((ids) => ids.length)).toEqual([2, 2]);
+  talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.trust).toBe("owner_memory");
 });
 
 test("work is recorded for the other legs when it changes, not when they ask", async () => {
