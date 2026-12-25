@@ -5273,6 +5273,9 @@ export class Ledger {
         commandId,
       );
       this.projectVoiceEventInside(event);
+      // The call can be told of it, or what was left for the voice, long before the work ends.
+      if (event.type === "AssistantTurnFinal")
+        recordWorkTold(this.database, dispatch.sessionId, dispatch.taskId);
       const state =
         terminalState ??
         (event.type === "TaskCompleted"
