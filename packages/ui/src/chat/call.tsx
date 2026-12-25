@@ -1,4 +1,5 @@
 import {
+  Component,
   lazy,
   Suspense,
   useEffect,
@@ -6,6 +7,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
 import type { SessionCall } from "@overseer/protocol";
@@ -103,6 +105,49 @@ function Answer({
   );
 }
 
+/** Where the answers are on the screen, and how far below the top of their card. */
+function placeOf(list: HTMLElement) {
+  const { top } = list.getBoundingClientRect();
+  return { top, inCard: top - list.parentElement!.getBoundingClientRect().top };
+}
+
+type AnswerListProps = {
+  list: RefObject<HTMLUListElement | null>;
+  call: SessionCall;
+  onShifted: (by: number) => void;
+  children: ReactNode;
+};
+
+/**
+ * Tells when what is above the answers, like the brief, changed while the reader is at one of them.
+ * Only a class can look at the page before React changes it. The distance is the one on the screen,
+ * because some browsers move the view along by themselves and others do not.
+ */
+export class AnswerList extends Component<AnswerListProps> {
+  override getSnapshotBeforeUpdate({ call }: AnswerListProps) {
+    return call === this.props.call ? null : placeOf(this.props.list.current!);
+  }
+
+  override componentDidUpdate(
+    _props: AnswerListProps,
+    _state: unknown,
+    before: ReturnType<typeof placeOf> | null,
+  ) {
+    const list = this.props.list.current!;
+    if (!before || !list.matches(":hover, :focus-within, :has([aria-expanded='true'])")) return;
+    const { top, inCard } = placeOf(list);
+    if (Math.abs(inCard - before.inCard) >= 1) this.props.onShifted(top - before.top);
+  }
+
+  override render() {
+    return (
+      <ul className="chat-call-answers" aria-label="Answers" ref={this.props.list}>
+        {this.props.children}
+      </ul>
+    );
+  }
+}
+
 /** One voice call in the chat: how long it took, a brief in place of its transcript, its answers. */
 export function CallCard({
   call,
@@ -122,7 +167,7 @@ export function CallCard({
   renderRow: (row: IdentifiedRow) => ReactNode;
   /** The reader opened or closed something here. */
   onResized: () => void;
-  /** Answers the reader is at moved by this many pixels. */
+  /** Something above the answer the reader is at changed, and it is this many pixels lower now. */
   onShifted: (by: number) => void;
 }) {
   const live = call.endedAt === null;
@@ -130,17 +175,6 @@ export function CallCard({
   const [failed, setFailed] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const list = useRef<HTMLUListElement>(null);
-  const top = useRef<number>(undefined);
-  // The brief is written above the answers, perhaps while the reader is at one of them.
-  useLayoutEffect(() => {
-    const before = top.current;
-    top.current = list.current
-      ? list.current.offsetTop - list.current.parentElement!.offsetTop
-      : undefined;
-    if (before === undefined || top.current === undefined || before === top.current) return;
-    if (list.current!.matches(":hover, :focus-within, :has([aria-expanded='true'])"))
-      onShifted(top.current - before);
-  }, [call, onShifted]);
   // Every answer from the daemon is a new call object, also when the brief failed again.
   useEffect(() => setAsking(false), [call]);
 
@@ -206,7 +240,7 @@ export function CallCard({
         </div>
       )}
       {answers.length > 0 && (
-        <ul className="chat-call-answers" aria-label="Answers" ref={list}>
+        <AnswerList list={list} call={call} onShifted={onShifted}>
           {(showAll ? answers : answers.slice(0, FIRST_ANSWERS)).map((answer) => (
             <Answer key={answer.id} answer={answer} renderRow={renderRow} onResized={onResized} />
           ))}
@@ -217,7 +251,7 @@ export function CallCard({
               </button>
             </li>
           )}
-        </ul>
+        </AnswerList>
       )}
     </article>
   );

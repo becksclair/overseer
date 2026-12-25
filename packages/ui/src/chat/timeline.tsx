@@ -532,6 +532,8 @@ function Feed({
 /** Keeps a scrolled view at its end until the reader leaves it, and again once they return. */
 function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) {
   let lastFollowTop = 0;
+  /** The end of the content at which the reader keeps the place they have. */
+  let heldBottom: number | undefined;
   function setPinned(next: boolean) {
     if (pinned === next) return;
     pinned = next;
@@ -551,6 +553,7 @@ function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) 
       setPinned(false);
       return;
     }
+    if (bottom === heldBottom) return;
     view.scrollTop = bottom;
     lastFollowTop = view.scrollTop;
   }
@@ -561,22 +564,27 @@ function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) 
     if (atEnd) lastFollowTop = view.scrollTop;
     setPinned(atEnd);
   }
+  function reset() {
+    lastFollowTop = 0;
+    heldBottom = undefined;
+    setPinned(true);
+  }
   view.addEventListener("scroll", settle, { passive: true });
   return {
     follow,
     settle,
-    /** Goes with what they read when it moved. */
+    reset,
+    /**
+     * Goes with what they read when it moved. Near the end it stays there, too, instead of going on
+     * to the end, until the content changes again.
+     */
     shift(by: number) {
       view.scrollTop += by;
+      heldBottom = view.scrollHeight - view.clientHeight;
     },
     pinned: () => pinned,
-    reset() {
-      lastFollowTop = 0;
-      setPinned(true);
-    },
     jump() {
-      lastFollowTop = 0;
-      setPinned(true);
+      reset();
       follow();
     },
     dispose: () => view.removeEventListener("scroll", settle),

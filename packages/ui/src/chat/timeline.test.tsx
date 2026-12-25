@@ -5,7 +5,7 @@ import { eventEnvelopeSchema, type EventEnvelope, type SessionCall } from "@over
 import { createChatProjection } from "../chat-events.ts";
 import { mountComponent } from "../component-fixture.ts";
 import { AudioChip, formatAudioTime, middleTruncateAttachmentName } from "./audio-chip.tsx";
-import { CallCard } from "./call.tsx";
+import { AnswerList, CallCard } from "./call.tsx";
 import { AnswerOpening, ChatMarkdown } from "./markdown.tsx";
 import {
   callTranscript,
@@ -475,7 +475,10 @@ test("a call card shows its time, then its brief, and offers a retry when it fai
   expect(asked).toEqual(["c1", "c1"]);
 });
 
-type Follower = Record<"follow" | "settle", () => void> & { shift: (by: number) => void };
+type Follower = Record<"follow" | "settle" | "jump", () => void> & {
+  shift: (by: number) => void;
+  pinned: () => boolean;
+};
 const answersOf = (count: number): CallAnswer[] =>
   Array.from({ length: count }, (_, index) => ({
     id: `answer ${index}`,
@@ -580,7 +583,64 @@ test("opening an answer keeps it in place, and closing it follows the chat again
   follower.shift(-40);
   follower.follow();
   expect(container.scrollTop).toBe(600);
+
+  // Just short of the end the open answer keeps its place as well, also where the browser had
+  // already moved the view along, until something new arrives.
+  for (const [browser, own] of [
+    [0, 40],
+    [40, 0],
+  ] as const) {
+    container.scrollTop = 580;
+    follower.settle();
+    container.scrollHeight = 1_040;
+    container.scrollTop += browser;
+    follower.shift(own);
+    follower.follow();
+    follower.follow();
+    expect(container.scrollTop).toBe(620);
+    expect(follower.pinned()).toBe(true);
+    container.scrollHeight = 1_100;
+    follower.follow();
+    expect(container.scrollTop).toBe(700);
+    container.scrollHeight = 1_000;
+  }
+
+  // The button to the latest message leads to the end all the same.
+  container.scrollTop = 580;
+  follower.settle();
+  follower.shift(0);
+  follower.jump();
+  expect(container.scrollTop).toBe(600);
   handle.destroy();
+});
+
+test("the reader's answer moves along by as much as it moved on the screen", () => {
+  let place = { card: 100, list: 144 };
+  let isRead = true;
+  const at = (key: "card" | "list") => ({ getBoundingClientRect: () => ({ top: place[key] }) });
+  const list = { ...at("list"), parentElement: at("card"), matches: () => isRead };
+  const before = call("c1", local(28, 9));
+  const after = { ...before };
+  /** What the view is told when the card changes like this. */
+  const shifted = (next: typeof place, previous: SessionCall = before) => {
+    const onShifted = mock();
+    const props = { call: after, list: { current: list as never }, onShifted, children: null };
+    const component = new AnswerList(props);
+    place = { card: 100, list: 144 };
+    const seen = component.getSnapshotBeforeUpdate({ ...props, call: previous });
+    place = next;
+    component.componentDidUpdate(props, null, seen);
+    return onShifted.mock.calls;
+  };
+
+  expect(shifted({ card: 100, list: 184 })).toEqual([[40]]);
+  // The browser kept the answers in place, and the view still has to know.
+  expect(shifted({ card: 60, list: 144 })).toEqual([[0]]);
+  // Something above the card changed, which is not the card's to put right.
+  expect(shifted({ card: 140.3, list: 184.3 })).toEqual([]);
+  expect(shifted({ card: 100, list: 184 }, after)).toEqual([]);
+  isRead = false;
+  expect(shifted({ card: 100, list: 184 })).toEqual([]);
 });
 
 test("the timeline keeps one card per call, forgets it on clear and yields to the stage", async () => {
