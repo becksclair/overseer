@@ -420,6 +420,13 @@ const kindsOf = (sources: Sources) =>
 const listed = (heading: string, lines: string[]) =>
   lines.length > 0 ? [`${heading}:`, ...lines.map((line) => `- ${line}`)] : [];
 
+/** Undefined while the last check worked. A failed one says nothing about what it looked for. */
+export function failedText({ lastCheck, failedChecks = 1 }: Objective): string | undefined {
+  if (lastCheck?.outcome !== "failed") return undefined;
+  const times = failedChecks > 1 ? `, ${failedChecks} times in a row` : "";
+  return `The last check, ${lastCheck.at}, failed${times}: ${said(lastCheck)}`;
+}
+
 /** Above a result that nobody changes any more. */
 export const RESULT_CORRECTED = "The result rests on a fact that was corrected later.";
 
@@ -456,7 +463,8 @@ export function seenByOthers(objective: Objective): Objective {
 /** All of it in words. */
 export function objectiveText(objective: Objective): string {
   const { goal, state, until, nextWakeAt, every, waitingFor, latest, result, limits } = objective;
-  const { mergedInto, lastCheck, failedChecks = 0 } = objective;
+  const { mergedInto, lastCheck } = objective;
+  const failed = failedText(objective);
   return [
     `Goal: ${goal}`,
     `State: ${state}${waitingFor ? `, for ${waitingFor.kind}: ${said(waitingFor)}` : ""}`,
@@ -466,8 +474,10 @@ export function objectiveText(objective: Objective): string {
           `Every: ${"cron" in every ? `${every.cron} (${every.timezone})` : `${every.minutes} minutes`}`,
         ]
       : []),
-    ...(lastCheck ? [`Last check, ${lastCheck.at}, ${lastCheck.outcome}: ${said(lastCheck)}`] : []),
-    ...(failedChecks > 1 ? [`Failed ${failedChecks} times in a row`] : []),
+    ...(lastCheck?.outcome === "completed"
+      ? [`Last check, ${lastCheck.at}: ${said(lastCheck)}`]
+      : []),
+    ...(failed ? [failed] : []),
     ...(until ? [`Until: ${until}`] : []),
     ...(mergedInto ? [`Goes on in objective ${mergedInto}`] : []),
     ...(result ? [`Result: ${said(result)}`] : []),

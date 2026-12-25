@@ -54,6 +54,7 @@ import {
   applyStepOps,
   askToGoOn,
   authorTurns,
+  failedText,
   InvalidObjectiveChange,
   isHeld,
   learned,
@@ -685,6 +686,7 @@ function shortForm(objective: Objective) {
     summary: [
       mergedInto && "Another objective has its work now",
       isResultCorrected && RESULT_CORRECTED,
+      isObjectiveOpen(objective) && failedText(objective),
       latest ?? objective.goal,
       waitingFor && `Waiting: ${waitingFor.text}`,
     ]

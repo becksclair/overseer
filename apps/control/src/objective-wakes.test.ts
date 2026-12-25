@@ -382,6 +382,23 @@ describe("a look that fails", () => {
     expect(read(id).failedChecks).toBeUndefined();
   });
 
+  test("shows in what other sessions read of it, until one works", async () => {
+    const { create, at, runs, ledger } = world();
+    const id = await create(hourly);
+    const summary = () => ledger.contextPointers.getByRef(id, "objective", id)!.summary;
+    await runs[0]!.finish(saw("Nothing yet"));
+    for (const time of [60, 120, 180]) {
+      await at(time);
+      await runs.at(-1)!.finish(failed("The page did not load"));
+    }
+    expect(summary()).toStartWith(
+      `The last check, ${iso(180)}, failed, 3 times in a row: The page did not load`,
+    );
+    await at(240);
+    await runs.at(-1)!.finish(saw("Nothing yet"));
+    expect(summary()).not.toContain("failed");
+  });
+
   test("is tried again after a growing pause when there is no interval", async () => {
     const { create, at, runs, read } = world();
     const id = await create({});
