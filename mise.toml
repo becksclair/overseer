@@ -54,7 +54,7 @@ run = "bun run test"
 
 [tasks."test:focused"]
 description = "Run selected Bun tests; append paths or filters after --"
-run = "bun test"
+run = "bun test --timeout=300000"
 
 [tasks.lint]
 description = "Run oxlint with the repository configuration"

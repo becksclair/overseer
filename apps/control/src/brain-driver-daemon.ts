@@ -186,14 +186,6 @@ export function reset(
   } as const;
 }
 
-export async function until(read: () => boolean, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!read()) {
-    if (Date.now() >= deadline) throw new Error("condition timeout");
-    await Bun.sleep(10);
-  }
-}
-
 export function enrollPhone(ledger: Ledger, deviceId: string, credential = "a".repeat(43)) {
   const enrollment = ledger.createAndroidEnrollmentTicket({
     origin: "https://fixture.invalid",

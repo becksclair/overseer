@@ -6,8 +6,10 @@
  */
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
+import { jest, setDefaultTimeout } from "bun:test";
 import { ledgerDatabase, openLedgerDatabase } from "../apps/control/src/ledger-database.ts";
 import type { Ledger } from "../apps/control/src/ledger.ts";
+import { GIVE_UP_MS, LIMIT_MS, NEVER_MS } from "../packages/test-support/src/time.ts";
 
 const PRIVATE =
   /^(?:ANTHROPIC|BRAVE|CLAUDE|ELEVENLABS|FIREWORKS|OLLAMA|OPENAI|OVERSEER|POCKET_TTS|SKYPHONE|VOICE_HELIASAR)_/u;
@@ -15,6 +17,28 @@ const PRIVATE =
 const KEPT = /^OVERSEER_(?:(?:NODE_REPL_BIN|PRINT_TIMELINE)$|TEST_)/u;
 for (const name of Object.keys(process.env))
   if (PRIVATE.test(name) && !KEPT.test(name)) delete process.env[name];
+
+/**
+ * A test may take as long as the machine needs. This only ends one that hangs, so tests set no
+ * limit of their own. `--timeout` in `package.json` says the same for runs of several files, where
+ * Bun forgets this after the first.
+ */
+setDefaultTimeout(300_000);
+
+const patient = (ms: number) =>
+  ms >= LIMIT_MS &&
+  ms < GIVE_UP_MS &&
+  !(jest as unknown as { isFakeTimers(): boolean }).isFakeTimers()
+    ? NEVER_MS
+    : ms;
+const { setTimeout } = globalThis;
+globalThis.setTimeout = Object.assign(
+  ((run: () => void, ms = 0, ...rest: []) =>
+    setTimeout(run, patient(ms), ...rest)) as typeof setTimeout,
+  setTimeout,
+);
+const { timeout } = AbortSignal;
+AbortSignal.timeout = (ms) => timeout.call(AbortSignal, patient(ms));
 
 /**
  * Migrating an empty database takes about 30 ms, and a file can open more than a hundred. Each

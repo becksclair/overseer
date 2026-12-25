@@ -7,6 +7,8 @@
  */
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { GIVE_UP_MS } from "@overseer/test-support";
+import { answerPause } from "./answer-pause.ts";
 import { freshTestDirectory } from "./test-directory.ts";
 
 type Item = Record<string, unknown>;
@@ -41,7 +43,7 @@ export type FixtureRequest = {
 export function startCodexSseFixture() {
   const requests: FixtureRequest[] = [];
   const firstCancellation = Promise.withResolvers<void>();
-  let delayMs = 0;
+  const pause = answerPause();
   let responses = 0;
   let cancelled = 0;
   let completed = 0;
@@ -58,10 +60,18 @@ export function startCodexSseFixture() {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A paused answer waits as long as the test does.
+    idleTimeout: 0,
     async fetch(req) {
       // Test-only progress probe, so a compiled client can wait for its request to land.
       if (new URL(req.url).pathname === "/backend-api/__state") {
         return Response.json({ requests: requests.length, cancelled });
+      }
+      // The same client's handles on `pause` and `resume`.
+      const control = /^\/backend-api\/__(pause|resume)$/.exec(new URL(req.url).pathname)?.[1];
+      if (control) {
+        pause.controls[control as "pause" | "resume"]();
+        return new Response();
       }
       // Stand-in for the OAuth token endpoint; each refresh rotates to the same fixed token.
       if (new URL(req.url).pathname === "/oauth/token" && req.method === "POST") {
@@ -142,7 +152,8 @@ export function startCodexSseFixture() {
                   (lastUserText === "(no reply)" ? "" : `Echo: ${lastUserText}`),
                 signed,
               );
-      const pace = delayMs;
+      const pausing = pause.next();
+      const end = events.findLastIndex((event) => event.type === "response.output_item.done");
       const hold = held === lastUserText;
       const disconnected = Promise.withResolvers<void>();
       let sent = 0;
@@ -150,6 +161,7 @@ export function startCodexSseFixture() {
         async start(controller) {
           try {
             for (const event of events) {
+              if (sent === end) await pausing?.();
               if (reported && event.type === "response.completed")
                 Object.assign(event.response as Item, reported);
               sent++;
@@ -157,11 +169,10 @@ export function startCodexSseFixture() {
               if (sent === events.length) completed++;
               // Bounded, so a client that never disconnects still gets its whole answer.
               if (hold && sent === 1) {
-                const deadline = setTimeout(disconnected.resolve, 10_000);
+                const deadline = setTimeout(disconnected.resolve, GIVE_UP_MS);
                 await disconnected.promise;
                 clearTimeout(deadline);
               }
-              if (pace) await Bun.sleep(pace);
             }
             controller.close();
           } catch {
@@ -239,10 +250,7 @@ export function startCodexSseFixture() {
         ...(model && { model }),
       };
     },
-    /** Milliseconds between streamed events. */
-    pace(ms: number) {
-      delayMs = ms;
-    },
+    ...pause.controls,
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),

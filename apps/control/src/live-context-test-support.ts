@@ -86,6 +86,7 @@ export async function openSocket(
     }
   }
   return {
+    socket: ws,
     epoch: session.connectionEpoch as number,
     /** Everything received so far, in order. */
     messages,
