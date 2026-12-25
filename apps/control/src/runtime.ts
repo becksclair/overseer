@@ -4445,7 +4445,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : undefined;
           const cued =
             pluginDeltaCue && baseAction.kind === "prompt"
-              ? { ...baseAction, text: `${baseAction.text}\n\n${pluginDeltaCue}` }
+              ? { ...baseAction, hostNote: pluginDeltaCue }
               : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
           const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
@@ -8511,6 +8511,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         kind: "prompt",
         commandId,
         text: SEND_BACK[kind].prompt,
+        isHostText: true,
         ...(sendBackOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",

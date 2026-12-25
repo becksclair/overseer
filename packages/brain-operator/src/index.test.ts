@@ -291,6 +291,23 @@ describe("brain operator", () => {
     ]);
   });
 
+  test("what the host writes is never kept as the owner's words, and its answer is kept", async () => {
+    const fixture = startCodexSseFixture();
+    const transcripts = memoryTranscripts(fixture);
+    const { operator } = await setup({ fixture, transcripts: transcripts.store });
+    const hostNote = "[System update: plugins changed]";
+    await runPrompt(operator, "c1", "Water the ferns", { hostNote });
+    await runPrompt(operator, "c2", "Now finish the rest", { isHostText: true });
+    expect(captures(transcripts)).toEqual([
+      { role: "user", text: "Water the ferns", sources: [] },
+      { role: "assistant", text: expect.any(String), sources: [] },
+      { role: "assistant", text: expect.any(String), sources: [] },
+    ]);
+    const [first, second] = fixture.requests;
+    expect(JSON.stringify(first)).toContain(hostNote);
+    expect(second!.userTexts.at(-1)).toBe("Now finish the rest");
+  });
+
   test("excluded text in the context keeps answers out of memory after a restart", async () => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
@@ -994,6 +1011,53 @@ describe("brain operator", () => {
     });
     await fixture.nextRequest();
     expect(fixture.requests[1]!.userTexts).toEqual(["original", "check and finish", "later"]);
+  });
+
+  test("memory gets once what the owner said in a prompt that a recovery adds", async () => {
+    const fixture = startCodexSseFixture();
+    const before = await setup({ fixture, transcripts: memoryTranscripts(fixture).store });
+    const { target } = before.operator;
+    await before.manager.close();
+    // The daemon stopped with all of these admitted, and none of them in the context.
+    const transcripts = memoryTranscripts(fixture);
+    const admit = (commandId: string, payload: object) =>
+      transcripts.store.commit(target.threadId, {
+        kind: "admission",
+        payload: JSON.stringify({
+          commandId,
+          message: { role: "user", content: [{ type: "text", text: commandId }], timestamp: 1 },
+          ...payload,
+        }),
+      });
+    admit("Water the ferns", { eligible: true, ownTextOf: "Water the ferns", run: 1 });
+    admit("Feed the cat", { eligible: true, ownTextOf: "Water the ferns" });
+    admit("Finish the rest", { eligible: true });
+    admit("PRIVATE", { eligible: false });
+
+    // The first recovery is cut short, once between the two texts and once after them.
+    for (const [kind, skip] of [
+      ["own-text", 1],
+      ["interrupted", 0],
+      ["none", 0],
+      ["none", 0],
+    ] as const) {
+      transcripts.failNextCommit(kind, { skip });
+      const { manager } = await setup({ fixture, transcripts: transcripts.store });
+      await untilTerminal(await subscribe(await manager.bind(target), { resume: true }));
+      await manager.close();
+    }
+    const kept = transcripts.commits.filter(({ record }) => record.capture);
+    expect(kept.map(({ record }) => [record.capture, JSON.parse(record.payload)])).toEqual([
+      [
+        { role: "user", text: "Water the ferns", sources: [] },
+        { commandId: "Water the ferns", requests: ["Water the ferns"] },
+      ],
+      [
+        { role: "user", text: "Feed the cat", sources: [] },
+        { commandId: "Feed the cat", requests: ["Water the ferns"] },
+      ],
+    ]);
+    expect(transcripts.summary().filter((s) => s === "interrupted:failed")).toHaveLength(1);
   });
 
   test("an abort's answer survives a restart, and an unanswered one is sent then", async () => {

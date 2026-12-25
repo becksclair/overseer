@@ -19,7 +19,7 @@ import {
   taskIdOf,
 } from "./interrupted-task-fixture.ts";
 import type { Ledger } from "./ledger.ts";
-import { reset as resetSource } from "./main-conversation-fixture.ts";
+import { excludeTask, reset as resetSource } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -413,6 +413,56 @@ test.each([false, true])(
         await stop();
         await memory.close();
         if (index === 0) ledger.database.run("VACUUM INTO ?", [copies[1]!]);
+        await next.close();
+      }
+    }
+  },
+);
+
+test.each([false, true])(
+  "a restart in the middle of an answer keeps what the owner said, once (excluded: %p)",
+  async (isExcluded) => {
+    const bank = developmentCollective();
+    const errors: unknown[] = [];
+    const openMemory = ({ database }: Ledger) =>
+      configureHindsight(
+        database,
+        bank.environment,
+        (error) => void errors.push(error),
+        "development",
+        bank.transport.bind(bank),
+      )!;
+    const running = await runningTask({ beforeFirst: (ledger) => openMemory(ledger).close() });
+    // The Brain has taken the addition, and the run ends before it reaches the model.
+    await running.add();
+    const path = running.crash();
+    await running.close();
+
+    for (const [index, copy] of [path, `${running.directory}/second.sqlite`].entries()) {
+      const next = await restarted(running, copy);
+      const { ledger } = next;
+      try {
+        expect((await next.ending()).type).toBe("TaskCompleted");
+        if (isExcluded && index === 0) excludeTask(ledger, SESSION, taskIdOf(ledger));
+        const memory = openMemory(ledger);
+        const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+        const last = ledger.brainTranscripts.transcripts.load(`${SESSION}/1`).length;
+        const receipts = new HindsightReceipts(ledger.database);
+        const cursor = () => receipts.cursor({ sessionId: SESSION, threadGeneration: 1 });
+        await until(() => cursor() >= last || errors.length > 0);
+        await stop();
+        expect(errors).toEqual([]);
+
+        const by = (role: string) =>
+          bank.records.flatMap(({ author, text }) => (author === role ? [text] : []));
+        expect(by("bex")).toEqual(isExcluded ? [] : [FIRST, ADDITION]);
+        // The daemon asked for this answer. It is still hers, with what it drew on.
+        const answers = by("kate-dev");
+        expect(answers).toHaveLength(isExcluded ? 0 : 1);
+        for (const answer of answers) expect(answer).toContain('{"kind":"calendar"}');
+      } finally {
+        if (index === 0)
+          ledger.database.run("VACUUM INTO ?", [`${running.directory}/second.sqlite`]);
         await next.close();
       }
     }

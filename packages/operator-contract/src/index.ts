@@ -79,6 +79,13 @@ export type OperatorAction =
   | {
       kind: "prompt";
       text: string;
+      /**
+       * The host wrote the text itself, as when it asks for the rest of an answer. An operator that
+       * keeps memory never takes it for the owner's words. The answer is kept as any other.
+       */
+      isHostText?: true;
+      /** What the host adds to the request. It is not part of what the owner said. */
+      hostNote?: string;
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
       /**

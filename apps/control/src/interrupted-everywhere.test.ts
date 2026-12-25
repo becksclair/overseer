@@ -199,10 +199,15 @@ function checkSources(
       records.includes("calendar") ? ["calendar", "session"] : [],
     );
   }
-  const kept = captured(ledger, SESSION).flatMap(({ role, text }) =>
-    role === "assistant" ? [text] : [],
-  );
-  expect(new Set(kept).size).toBe(kept.length);
+  const by = (speaker: string) =>
+    captured(ledger, SESSION).flatMap(({ role, text }) => (role === speaker ? [text] : []));
+  const [kept, said] = [by("assistant"), by("user")];
+  for (const texts of [kept, said]) expect(new Set(texts).size).toBe(texts.length);
+  // Memory has everything the owner said that the Brain took up, and nothing that the daemon wrote.
+  const admitted = [FIRST, ADDITION, SECOND, NEXT].filter((text) => records.includes(text));
+  expect(admitted).toEqual(expect.arrayContaining(said));
+  if (!ledger.taskCancelRequested(SESSION, taskIdOf(ledger)))
+    expect(said.toSorted()).toEqual(admitted.toSorted());
 
   if (!records.includes(SURPRISE)) return;
   for (const { lastUserText, toolOutputs } of requests) {

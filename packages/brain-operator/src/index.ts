@@ -1381,6 +1381,8 @@ class BrainOperator implements OperatorContract {
   readonly #steered = new Map<AgentMessage, Pick<Batch, "tools" | "reading">>();
   /** The command of the request that each prompt belongs to. */
   readonly #requests = new WeakMap<AgentMessage, string>();
+  /** Eligible prompts whose text is the owner's own. */
+  readonly #ownText = new WeakSet<AgentMessage>();
   /** The requests that what the current run says may answer. */
   readonly #answering = new Set<string>();
   #lastPromptId?: string;
@@ -2038,6 +2040,7 @@ class BrainOperator implements OperatorContract {
           action.ingestionPolicy === "eligible" &&
           effectiveTrustTier !== "external_phone" &&
           !action.text.includes(REDACTED_PASSPHRASE_MARKER);
+        const isOwnText = eligible && !action.isHostText;
         const recall =
           eligible &&
           !this.#closed &&
@@ -2188,7 +2191,7 @@ class BrainOperator implements OperatorContract {
           promptText,
           deviceContext,
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
-          pointerCue,
+          joined(action.hostNote, pointerCue),
           cancelled,
         );
         if (late)
@@ -2198,7 +2201,7 @@ class BrainOperator implements OperatorContract {
               promptText,
               deviceContext,
               joined(action.background, listed),
-              undefined,
+              action.hostNote,
               cancelled,
             ),
           );
@@ -2232,10 +2235,12 @@ class BrainOperator implements OperatorContract {
         };
         try {
           // Admitted durably before anything is accepted or sent, with whether memory may keep it.
+          // An eligible text that is the owner's own names the request it is part of.
           // An idle thread starts the run in the same record, so the receipt and the run agree.
           this.#record("admission", {
             commandId,
             eligible,
+            ...(isOwnText && { ownTextOf: request }),
             ...(background && { background }),
             ...(tail && { transcript: true }),
             ...((background || tail) && { sources: promptSources }),
@@ -2251,6 +2256,7 @@ class BrainOperator implements OperatorContract {
         this.#cancelledByOwner = false;
         this.#commands.set(message, commandId);
         this.#requests.set(message, request);
+        if (isOwnText) this.#ownText.add(message);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
@@ -2745,18 +2751,14 @@ class BrainOperator implements OperatorContract {
         // A tool result reaches the model only after this message commits.
         const sources =
           message.role === "user"
-            ? this.#isEligible(message)
+            ? this.#ownText.has(message)
               ? messageSources(message)
               : "kept-out"
             : this.#drawnOn.current;
         try {
-          // Whitespace stays in the message itself, but blank text is nothing to remember.
           const capture =
-            text.trim() &&
-            areNamed(sources) &&
-            !this.#isHelper &&
-            (message.role === "user" || message.role === "assistant")
-              ? { role: message.role, text, sources }
+            !this.#isHelper && (message.role === "user" || message.role === "assistant")
+              ? captureOf(message.role, text, sources)
               : undefined;
           const request = this.#requests.get(message);
           this.#record(
@@ -3407,11 +3409,6 @@ class BrainOperator implements OperatorContract {
     return messages.flatMap((m) => this.#commands.get(m) ?? []);
   }
 
-  #isEligible(message: AgentMessage): boolean {
-    const commandId = this.#commands.get(message);
-    return commandId !== undefined && this.#eligible.has(commandId);
-  }
-
   /** What answers shaped by this prompt draw on, besides the owner's own words in it. */
   #sourcesOf(message: AgentMessage): Sources {
     const id = this.#commands.get(message);
@@ -3587,11 +3584,17 @@ class BrainOperator implements OperatorContract {
           message: INTERRUPTED,
         };
     try {
+      // First, because the next record closes them. If only a part is recorded, the rest is next time.
+      for (const { commandId, message, ownTextOf } of restored.undelivered) {
+        if (ownTextOf === undefined) continue;
+        const capture = captureOf("user", userText(message), messageSources(message));
+        if (capture) this.#record("own-text", { commandId, requests: [ownTextOf] }, capture);
+      }
       this.#record("interrupted", {
         commandIds: restored.unstarted,
         runOpen: restored.runOpen,
         event: ended,
-        messages: restored.undelivered,
+        messages: restored.undelivered.map(({ commandId, message }) => ({ commandId, message })),
       });
       const added = restored.undelivered.map(({ message }) => message);
       this.#agent.state.messages = [...this.#agent.state.messages, ...added];
@@ -4425,7 +4428,19 @@ type RecordKind =
   | "run"
   | "event"
   | "interrupted"
+  /** For memory alone: the owner's words in a prompt that a recovery adds to the context. */
+  | "own-text"
   | "compaction";
+
+/** What memory may keep of a finalized text. */
+function captureOf(
+  role: "user" | "assistant",
+  text: string,
+  sources: Sources,
+): BrainTranscriptRecord["capture"] {
+  // Whitespace stays in the message itself, but blank text is nothing to remember.
+  return text.trim() && areNamed(sources) ? { role, text, sources } : undefined;
+}
 
 /** First wait before recovery is tried again after the records could not be read or written. */
 const RECOVERY_RETRY_MS = 250;
@@ -4676,8 +4691,14 @@ function restore(
   onRecord?: (sources: Sources) => void,
 ) {
   const allMessages: AgentMessage[] = [];
-  /** Admitted prompts by command, with their record number. */
-  const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
+  /**
+   * Admitted prompts by command, with their record number. One whose text memory may still keep has
+   * the request it is part of.
+   */
+  const admitted = new Map<
+    string,
+    { at: number; message: AgentMessage | undefined; ownTextOf: string | undefined }
+  >();
   const eligible = new Set<string>();
   const desktop = new Set<string>();
   const abandonedDesktop: AgentMessage[] = [];
@@ -4805,6 +4826,7 @@ function restore(
         admitted.set(commandId, {
           at: index + 1,
           message: payload.message as AgentMessage | undefined,
+          ownTextOf: payload.ownTextOf as string | undefined,
         });
         historyBefore.set(commandId, history.length);
         if (payload.eligible === true) eligible.add(commandId);
@@ -4820,6 +4842,12 @@ function restore(
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number")
           startRun(index + 1, payload.run, [commandId], payload as Reading);
+        return;
+      }
+      case "own-text": {
+        // Memory has it, so a recovery that was cut short does not give it again.
+        const own = admitted.get(payload.commandId as string);
+        if (own) own.ownTextOf = undefined;
         return;
       }
       case "abort":
@@ -4955,11 +4983,11 @@ function restore(
      * not recorded yet, and work still waiting for a run. None of them reached the provider.
      */
     undelivered: closing
-      ? [...admitted].flatMap(([commandId, { message }]) =>
+      ? [...admitted].flatMap(([commandId, { message, ownTextOf }]) =>
           message &&
           !delivered.has(commandId) &&
           (!consumed.has(commandId) || (openRun > 0 && openRunTook.includes(commandId)))
-            ? [{ commandId, message }]
+            ? [{ commandId, message, ownTextOf }]
             : [],
         )
       : [],
