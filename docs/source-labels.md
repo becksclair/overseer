@@ -12,11 +12,11 @@ Design for the rest of the Foundation stage of [ADR 0005](adr/0005-one-continuou
 
 The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. No text is inspected.
 
-**Three states.** What is known of a text is a list of labels, `kept-out` or `unknown`, and the type has no other way to say it. An empty list means that there is no outside source. `kept-out` means that memory must not keep the text. `unknown` means that nobody recorded its sources. Joined with others, `kept-out` wins over `unknown`, and `unknown` over any list. Only a text with a list is kept in memory. `private-memory.ts` holds both decisions: whether a conversation may use memory at all, and whether memory may keep a single turn of it. A place where labels can be missing, such as an old record, reads them as `unknown`.
+**Three states.** What is known of a text is a list of labels, `kept-out` or `unknown`, and the type has no other way to say it. An empty list means that there is no outside source. `kept-out` means that memory must not keep the text. `unknown` means that nobody recorded its sources. Joined with others, `kept-out` wins over `unknown`, and `unknown` over any list. Only a text with a list is kept in memory. `private-memory.ts` holds both decisions: whether a conversation may use memory at all, and whether memory may keep a single turn of it. A conversation that was withheld because a secret was read may still search memory: withholding ends what is saved, and a search saves nothing. A place where labels can be missing, such as an old record, reads them as `unknown`.
 
-**Saved together.** A text and its sources are written in one step, so nobody can read the one without the other. A helper's report is stored with what the helper had read by then and what its instruction drew on. Its status and summary change together with its labels. A reply comes back from a restart with the labels it was given with.
+**Saved together.** A text and its sources are written in one step, so nobody can read the one without the other. A helper's report is stored with what the helper had read by then and what its instruction drew on. Its status and summary change together with its labels. The line about a helper that filed nothing still repeats the name of its task, so it has the sources of that instruction and of what the helper read. If one of them was not recorded, it is `unknown`. A reply comes back from a restart with the labels it was given with.
 
-**Storage.** `source_labels (session_id, source, labels)` has one row for each task, spoken turn, helper and saved Brain message, and goes with the session. `labels` is JSON: a list, or null for `kept-out`. No row means `unknown`. A pointer keeps the union of what it was written from in a new column, written by `settleWork` like `kept_out`, so listing needs no join.
+**Storage.** `source_labels (session_id, source, labels)` has one row for each task, spoken turn, helper and saved Brain message, and goes with the session. `labels` is JSON: a list or `"kept-out"`. No row means `unknown`. A pointer keeps the union of what it was written from in a new column, written by `settleWork` like `kept_out`, so listing needs no join.
 
 | Carrier            | How labels reach it                                                                                                                        |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -33,7 +33,9 @@ A finished reply is saved with its labels, unless its context holds something ke
 
 **A task from a call.** The Brain's finished answer is saved. A spoken turn is skipped only while it can be put down to exactly one finished result from its start to its end. A second result, a briefing or a word of the caller before it or during it ends that, and it is saved. A duplicate is better than a loss.
 
-**Taken back late.** The owner can keep a task out of memory while its messages wait to be saved. Each message that memory may keep names the requests it belongs to, and the current policy is read again right before it is sent.
+**Taken back late.** The owner can keep a task out of memory while its messages wait to be saved. Each message that memory may keep names the requests it belongs to, and the current policy is read again right before it is sent. A picture or file shown for a task is always marked as excluded, for itself alone, so it does not keep the task out.
+
+**Whose words.** Only what the owner said is saved as theirs. A prompt that the daemon writes itself, such as the one that asks for the rest of an answer, says so, and its answer is saved like any other. What the daemon adds to a request goes in a block of its own. A handed off snapshot shows the owner's screen, so its task is kept out. If the daemon stops before a prompt has reached the thread, the recovery saves the owner's words from its admission, once.
 
 **`node_repl`** stays kept out, because its reach cannot be known. A cell runs in a process of its own. The daemon sends it code and gets text and images back, and never hears of a call that the cell makes. A cell has files, network, child processes and a browser, and what earlier cells left behind is still there. So a result can hold a password or a screenshot without saying so.
 
@@ -95,7 +97,7 @@ Checked on the development bank with `scripts/check-claim-memory.ts` and invente
 
 One additive step after the existing backup. Old pointers and recaps stay unknown: `owner_memory` ones behave as today, the rest stay handles. Only old Brain records and helpers whose tool results name their source get labels, read from those records when they are needed. A call does not qualify, because what its voice was told was never recorded. Replies skipped earlier are not saved afterwards.
 
-An answer that was waiting to be saved during the update is saved as a claim of the sources that its thread had read by then. What the old version kept out stays out. The old version gave every plugin result the same fence name, `portable-mcp`, also that of a camera, so such a result is `unknown`.
+An answer that was waiting to be saved during the update is saved as a claim of the sources that its thread had read by then. What the old version kept out stays out. Old messages do not name their requests, so those that still wait are dropped if any task of the conversation was excluded since the last Reset. The old version gave every plugin result the same fence name, `portable-mcp`, also that of a camera, so such a result is `unknown`.
 
 ## Commits
 
