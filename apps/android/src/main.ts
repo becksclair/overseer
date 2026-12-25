@@ -1188,6 +1188,7 @@ const seenReporter = createSeenReporter({
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,
+  searchButton: $("#search-chat"),
   resolveAssetUrl: assetUrl,
   downloadAsset: (asset) => {
     const sessionId = thread.target?.sessionId;

@@ -50,6 +50,8 @@ export interface ChatTimelineOptions {
   downloadAsset?: (asset: ChatAsset) => void;
   openLink?: (url: string) => void;
   composer?: HTMLElement;
+  /** Opens the search. It is hidden while there is nothing to find. */
+  searchButton?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;
   /** Submit an edited `editable-table` card back into the conversation. */
   onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
@@ -79,6 +81,11 @@ export interface CallAnswer {
   request?: string;
   rows: IdentifiedRow[];
 }
+/** The row or card that a search led to, and the words it was for. A new choice is a new object. */
+export interface Found {
+  id: string;
+  terms: readonly string[];
+}
 export interface CallCard {
   kind: "call";
   id: string;
@@ -93,6 +100,19 @@ export type FeedItem =
   | CallCard
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
+
+/** Without case and accents, which nobody types into a search. */
+export const foldText = (text: string) =>
+  text
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .toLowerCase();
+
+export const cardId = ({ callId }: SessionCall) => `call:${callId}`;
+
+/** Whether the row shows what someone said or sent, and not only that work went on. */
+export const isMessage = ({ role, subagent, assets }: ChatTimelineRow) =>
+  !subagent && role !== "compaction" && (role !== "activity" || Boolean(assets?.length));
 
 const DIVIDER_GAP_MS = 3 * 60 * 60 * 1000;
 
@@ -167,8 +187,12 @@ export function withCallCards(
   const cardsThrough = (time: number) => {
     while (waiting.length && Date.parse(waiting[0]!.startedAt) <= time) {
       const call = waiting.shift()!;
-      const { callId } = call;
-      result.push({ kind: "call", id: `call:${callId}`, call, answers: answers.get(callId) ?? [] });
+      result.push({
+        kind: "call",
+        id: cardId(call),
+        call,
+        answers: answers.get(call.callId) ?? [],
+      });
     }
   };
   for (const row of rows) {

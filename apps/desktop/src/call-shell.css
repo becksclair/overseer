@@ -443,9 +443,18 @@
     --grip-height: 0px;
     --drawer-handle-height: calc(44px + 1rem);
   }
+  .chat-drawer__title {
+    top: 0.35rem;
+  }
   .chat-drawer .plan-checklist-host:has(.plan-checklist[data-collapsed]) {
     left: 0.75rem;
     right: auto;
+  }
+  .chat-drawer:has(#search-chat:not([hidden])) .plan-checklist-host:has([data-collapsed]) {
+    left: calc(1.15rem + 44px);
+  }
+  .chat-drawer:has(#search-chat:not([hidden])) .plan-checklist[data-collapsed] {
+    max-width: calc(50vw - 3.4rem - 44px);
   }
   .chat-drawer .plan-checklist[data-collapsed],
   .chat-drawer .phone-inbox-drawer__trigger {
@@ -725,10 +734,18 @@
   .shell .chat-drawer__toggle {
     display: none;
   }
+  .chat-drawer__title {
+    position: static;
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 0.6rem;
+    box-sizing: border-box;
+    min-height: 4.35rem;
+    padding: 0.3rem 1.65rem 0;
+  }
   .halo-conversation-heading {
     display: block;
-    flex: none;
-    padding: 1.35rem 1.65rem 1.2rem;
   }
   .shell .chat-drawer__content {
     width: auto;
@@ -753,7 +770,7 @@
     margin-left: auto;
   }
   .shell .chat-drawer .plan-checklist[data-collapsed] {
-    max-width: min(12rem, 60vw - 27rem);
+    max-width: min(12rem, 60vw - 29.5rem);
     margin: 0 9.25rem 0 auto;
   }
 }

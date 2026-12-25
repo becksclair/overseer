@@ -903,11 +903,17 @@
 :root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__toggle {
   display: none;
 }
+:root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__title {
+  position: static;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.6rem;
+  padding-inline: 1.6rem;
+}
 :root[data-call-layout] .chat-drawer[data-mode="split"] .chat-drawer__heading {
   display: block;
-  flex: none;
   margin: 0;
-  padding-inline: 1.6rem;
   color: var(--t3-foreground);
   font-size: 28px;
   font-weight: 650;
@@ -934,6 +940,16 @@
   .plan-checklist[data-collapsed] {
   margin-inline-end: 11.5rem;
   max-width: min(9rem, 23vw);
+}
+/* A small tablet has no room for the title beside all three buttons. */
+@media (width < 62rem) {
+  :root[data-call-layout="wide"]
+    .chat-drawer[data-mode="split"]:has(
+      #phone-inbox-root:not([hidden]) .phone-inbox-drawer__trigger
+    )
+    .chat-drawer__heading {
+    display: none;
+  }
 }
 :root[data-call-layout]
   .chat-drawer[data-mode="split"]:has(.phone-inbox-preview)

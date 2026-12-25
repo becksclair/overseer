@@ -1538,6 +1538,7 @@ const seenReporter = createSeenReporter({
 });
 const chatTimeline = mountChatTimeline(timeline, {
   composer: taskForm,
+  searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
   githubPreview: (href) => window.overseer.githubPreview(href),
   assistantName: "Kate",
@@ -2654,8 +2655,11 @@ async function discardComposerAttachments() {
   );
 }
 
+/** The conversation whose events the chat shows. */
+let shownSessionId: string | undefined;
 function clearTimeline(message = "Start or resume a voice session.") {
   chatTimeline.clear(message);
+  shownSessionId = undefined;
   planChecklist.setSession(undefined);
   presentCaption(undefined, undefined);
   chatProjection.clear();
@@ -3345,6 +3349,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
+  shownSessionId = event.sessionId;
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
   if (
@@ -3800,8 +3805,11 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");
+  // The cursor counts what this app has received, which an empty chat no longer shows.
   const afterSequence =
-    mode === "resume" && !options.replayAll ? readSessionCursor(localStorage, sessionId) : 0;
+    mode === "resume" && !options.replayAll && shownSessionId === sessionId
+      ? readSessionCursor(localStorage, sessionId)
+      : 0;
   if (mode === "start") {
     await voiceDefaults.settled();
     if (sessionSelection.sessionId !== sessionId) throw new Error("Selected conversation changed");
@@ -5082,6 +5090,14 @@ taskInput.addEventListener("keydown", (event) => {
 });
 
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "f" || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey)
+    return;
+  if (!element("#search-chat").checkVisibility({ visibilityProperty: true })) return;
+  if (document.querySelector("dialog:modal")) return;
+  event.preventDefault();
+  chatTimeline.search();
+});
 
 addAttachmentButton.addEventListener("click", async () => {
   setChatDrawer(true);

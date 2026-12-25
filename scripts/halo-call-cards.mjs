@@ -190,6 +190,122 @@ export async function proveCallCards(page, { open, press, picture, theme }) {
   assert.equal(await seen(), behind + 1, "Going back to the chat shows its newest result");
 }
 
+/** Finds a turn in a transcript, an answer in a card and a message, and opens each at its place. */
+export async function proveChatSearch(page, { press, picture, theme }) {
+  const chat = page.locator(".chat-timeline").first();
+  const view = page.locator(".chat-call-view");
+  const { call, typed, spoken } = conversation();
+  const event = (item) => page.evaluate((args) => window.qaCall.event(...args), item);
+  const ANSWERS = [
+    "The **harbour café** opens at eight.",
+    "Two bikes are free until Sunday.",
+    "The distillery tour starts at eleven.",
+    "The bus back leaves at ten past five.",
+    "The *Café Marisol* by the old lighthouse is open until six. See [its page](https://example.org).",
+  ];
+  const turns = Array.from({ length: 30 }, (_, index) =>
+    spoken("leg-5", index, 250 + index / 2, [
+      index % 2 ? "assistant" : "user",
+      index === 17 ? "Nora wrote that the lighthouse keeper has the spare key." : `Line ${index}`,
+    ]),
+  );
+  for (const item of turns) await event(item);
+  for (const [index, text] of ANSWERS.entries()) {
+    const extra = (kind) => ({
+      taskId: `search-${index}`,
+      eventId: `${kind}-${index}`,
+      createdAt: new Date(Date.now() + 60_000 + index).toISOString(),
+      source: "operator",
+    });
+    await event(["TaskAccepted", { title: `Question ${index}` }, extra("asked")]);
+    await event(["AssistantTurnFinal", { turnId: `a-${index}`, text }, extra("answer")]);
+    await event(["TaskCompleted", { summary: text }, extra("done")]);
+  }
+  const { call: card } = call("search", ["leg-5"], 250, 265, { state: "ready", text: "A plan." });
+  await page.evaluate((item) => window.qaCall.receive(item), {
+    type: "session.call",
+    sessionId: SESSION,
+    call: {
+      ...card,
+      answers: ANSWERS.map((_, index) => ({ eventIds: [`answer-${index}`, `done-${index}`] })),
+    },
+  });
+  await event(typed("Is the lighthouse on the ferry side?", 270));
+  await event(typed(`${"A long note about the walk.\n\n".repeat(60)}The gate is green.`, 271));
+
+  const open = page.getByRole("button", { name: "Search this conversation", exact: true });
+  const field = view.getByRole("searchbox");
+  const results = view.locator(".chat-search-results li");
+  const shot = async (name) => {
+    for (const mode of ["light", "dark"]) {
+      await theme(mode);
+      await page.waitForTimeout(500);
+      await picture(`${name}-${mode}`);
+    }
+  };
+  /** The marked place is in view, and nothing lies over it. */
+  const marked = async (text) => {
+    const found = page.locator("[data-found]");
+    await found.waitFor();
+    assert.equal(await found.count(), 1);
+    await page.waitForTimeout(400);
+    const visible = await found.evaluate((element, words) => {
+      const nodes = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      while (nodes.nextNode()) if (nodes.currentNode.data.includes(words)) break;
+      const { x, y, height } = nodes.currentNode.parentElement.getBoundingClientRect();
+      return element.contains(document.elementFromPoint(x + 4, y + height / 2));
+    }, text);
+    assert(visible, `"${text}" is in view`);
+  };
+
+  await press(open);
+  assert(await field.evaluate((element) => element === document.activeElement));
+  await field.fill("LIGHTHOUSE");
+  await results.nth(2).waitFor();
+  assert.deepEqual(
+    (await results.locator(".chat-search-excerpt").allInnerTexts()).map((text) => text.trim()),
+    [
+      "Is the lighthouse on the ferry side?",
+      "The Café Marisol by the old lighthouse is open until six. See its page.",
+      "Nora wrote that the lighthouse keeper has the spare key.",
+    ],
+  );
+  await shot("search");
+
+  // A turn opens the transcript of its call there, and the way back is the chat.
+  await press(results.nth(2).getByRole("button"));
+  await marked("lighthouse keeper");
+  assert.equal(await view.getAttribute("aria-label"), "Call transcript");
+  await shot("search-turn");
+  await press(view.getByRole("button", { name: "Back to the chat" }));
+  await view.waitFor({ state: "detached" });
+  assert.equal(await page.locator("[data-found]").count(), 0);
+
+  // The fifth answer is neither listed nor open before the search leads to it.
+  await press(open);
+  assert.equal(await field.inputValue(), "LIGHTHOUSE");
+  await field.fill("until cafe");
+  await view.getByText("1 result", { exact: true }).waitFor();
+  await press(results.getByRole("button"));
+  await marked("Marisol");
+  assert.equal(await chat.locator('.chat-call-answers [aria-expanded="true"]').count(), 1);
+  await shot("search-answer");
+
+  // A message too long for the view opens at the words.
+  await press(open);
+  await field.fill("gate green");
+  await view.getByText("1 result", { exact: true }).waitFor();
+  await press(results.getByRole("button"));
+  await marked("The gate is green.");
+
+  // Nothing found says where it looked, and Escape leads back.
+  await press(open);
+  await field.fill("submarine");
+  await view.getByText("Nothing found in the messages and calls of this conversation.").waitFor();
+  await page.keyboard.press("Escape");
+  await view.waitFor({ state: "detached" });
+}
+
 /** The desktop app keeps one connection, and moves it between conversations. */
 export async function proveCallsStayInTheirConversation(page) {
   const cards = page.locator(".chat-timeline .chat-call");
@@ -211,7 +327,7 @@ export async function proveCallsStayInTheirConversation(page) {
   await failed.getByRole("button", { name: "Try again" }).click();
   await page.waitForFunction((count) => window.qaCall.connects.length > count, connects);
   await page.evaluate(() => document.querySelector("#new-session").click());
-  assert.equal(await cards.count(), 0);
+  await cards.first().waitFor({ state: "detached" });
   await page.evaluate(() => window.qaCall.release());
   await page.waitForTimeout(300);
   assert.equal(await cards.count(), 0, "Calls of another conversation stay out of a new one");
@@ -220,6 +336,20 @@ export async function proveCallsStayInTheirConversation(page) {
   // Coming back for its results fetches the whole conversation, not only what is new.
   await page.getByRole("button", { name: "Sessions", exact: true }).click();
   await page.getByRole("button", { name: "Check results", exact: true }).click();
+  await cards.first().waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => window.qaCall.connects.at(-1).afterSequence), 0);
+
+  // So does the next message, after the conversation could not be loaded.
+  await page.evaluate(() => {
+    document.querySelector("#new-session").click();
+    window.qaCall.refuse = "The service is away";
+  });
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
+  await page.locator(".session-row").first().click();
+  await page.getByText("The service is away").first().waitFor();
+  await page.evaluate(() => (window.qaCall.refuse = undefined));
+  await page.locator("#task-form textarea").fill("Is anyone there?");
+  await page.keyboard.press("Enter");
   await cards.first().waitFor({ state: "attached" });
   assert.equal(await page.evaluate(() => window.qaCall.connects.at(-1).afterSequence), 0);
 }

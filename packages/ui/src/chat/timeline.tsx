@@ -21,16 +21,20 @@ import { CopyButton } from "./copy-button.tsx";
 import {
   calendarDayIndex,
   callTranscript,
+  cardId,
+  foldText,
   groupRows,
   withCallCards,
   withTimeDividers,
   type ChatTimelineOptions,
   type ChatTimelineRow,
+  type Found,
   type IdentifiedRow,
 } from "./model.ts";
 import { TimeDividerRow, WorkStatus } from "./parts.tsx";
 import { useChatPreferences } from "./preferences.tsx";
 import { SubagentRow } from "./subagent.tsx";
+import type { Findable } from "./search.tsx";
 import "./timeline.css";
 
 export { readOnlyReason, showReadOnlyHistory } from "./read-only-history.ts";
@@ -49,6 +53,7 @@ const LONG_PRESS_MS = 350;
 const LONG_PRESS_MOVE_LIMIT_PX = 10;
 const LONG_PRESS_CLICK_SUPPRESS_MS = 400;
 
+const ChatSearch = lazy(async () => ({ default: (await import("./search.tsx")).ChatSearch }));
 const RichText = lazy(async () => ({ default: (await import("./markdown.tsx")).ChatMarkdown }));
 
 export class ChatMarkdown extends Component<ComponentProps<typeof RichText>, { failed: boolean }> {
@@ -106,6 +111,7 @@ export const Message = memo(function Message({
   entering,
   updating,
   actionsVisible,
+  found,
   onRevealActions,
   onDismissActions,
 }: {
@@ -115,6 +121,8 @@ export const Message = memo(function Message({
   entering: boolean;
   updating?: "a" | "b";
   actionsVisible: boolean;
+  /** A search led here. */
+  found?: boolean;
   onRevealActions: (rowId: string) => void;
   onDismissActions: () => void;
 }) {
@@ -234,6 +242,7 @@ export const Message = memo(function Message({
       data-updating={updating}
       data-actions-visible={actionsVisible || undefined}
       data-copyable={copyMessage || undefined}
+      data-found={found || undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -356,10 +365,11 @@ function Feed({
   updatingIds,
   empty,
   options,
-  follower: { follow, jump, settle, shift },
+  follower: { follow, jump, settle, shift, show },
   pinned,
   thinking,
   onStage,
+  found,
   onOpenCall,
   children,
 }: {
@@ -373,6 +383,7 @@ function Feed({
   pinned: boolean;
   thinking?: string;
   onStage?: boolean;
+  found?: Found;
   onOpenCall?: (callId: string) => void;
   children?: ReactNode;
 }) {
@@ -430,6 +441,10 @@ function Feed({
 
   useLayoutEffect(follow, [rows, calls, empty, follow]);
   useLayoutEffect(() => {
+    const row = found && list.current!.querySelector<HTMLElement>("[data-found]");
+    if (row) show(row, found.terms);
+  }, [found, show]);
+  useLayoutEffect(() => {
     if (!list.current) return;
     // Image decode, late diagram layout and reopening the drawer can all change the bottom edge.
     const viewport = list.current.parentElement!;
@@ -460,6 +475,7 @@ function Feed({
       entering={enteringIds.has(row.id)}
       updating={updatingIds.get(row.id)}
       actionsVisible={revealedRowId === row.id}
+      found={found?.id === row.id}
       onRevealActions={setRevealedRowId}
       onDismissActions={dismissActions}
     />
@@ -477,6 +493,7 @@ function Feed({
               call={item.call}
               answers={item.answers}
               entering={enteringIds.has(item.id)}
+              found={found}
               onOpen={(callId) => onOpenCall?.(callId)}
               onRetry={options.onRetryBrief}
               renderRow={message}
@@ -527,6 +544,15 @@ function Feed({
       {children}
     </>
   );
+}
+
+/** Where the first of the words begins in a long message, or the message itself. */
+function placeOfWords(row: HTMLElement, terms: readonly string[]): DOMRect {
+  const texts = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode())
+    if (terms.some((term) => foldText(texts.currentNode.nodeValue!).includes(term)))
+      return texts.currentNode.parentElement!.getBoundingClientRect();
+  return row.getBoundingClientRect();
 }
 
 /** Keeps a scrolled view at its end until the reader leaves it, and again once they return. */
@@ -587,6 +613,17 @@ function createFollower(view: HTMLElement, onPinned: () => void, pinned = true) 
       lastFollowTop = view.scrollTop;
       held = { top: view.scrollTop, bottom: view.scrollHeight - view.clientHeight };
     },
+    /** Brings what a search found to the middle, or the place in it if it is too long for that. */
+    show(row: HTMLElement, terms: readonly string[]) {
+      const covered = Number.parseFloat(getComputedStyle(view).scrollPaddingBottom) || 0;
+      const room = view.clientHeight - covered;
+      let place = row.getBoundingClientRect();
+      if (place.height > room) place = placeOfWords(row, terms);
+      const above = Math.max(16, (room - place.height) / 2);
+      view.scrollTop += place.top - view.getBoundingClientRect().top - above;
+      held = undefined;
+      settle();
+    },
     pinned: () => pinned,
     jump() {
       reset();
@@ -618,6 +655,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         leaving?: ReturnType<typeof setTimeout>;
       }
     | undefined;
+  /** Covers the chat with the search. What was searched for stays for the next time. */
+  let searching: HTMLElement | undefined;
+  let query = "";
+  let found: Found | undefined;
   // Rows keep data-entering only briefly, so a later remount (a work row gaining detail) does not
   // replay its entrance animation.
   const enteringIds = new Map<string, ReturnType<typeof setTimeout>>();
@@ -651,7 +692,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   /** Whether the newest row is in view. An open transcript shows it only during its call. */
   function atLatest() {
     const reader = reading();
-    return shown().pinned() && !(reader && calls.get(reader.callId)?.endedAt);
+    return !searching && shown().pinned() && !(reader && calls.get(reader.callId)?.endedAt);
   }
   /** Also reports going back to the chat from the end of a transcript, which was pinned as well. */
   function reportPinned() {
@@ -663,19 +704,54 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     options.onPinnedChange?.(next);
     if (!options.onPinnedChange) render();
   }
-  function openCall(callId: string) {
-    const call = calls.get(callId);
-    if (!call || reading()) return;
-    removeCallView();
+  /** A view in place of the chat, which stays laid out beneath it. */
+  function cover(name: string, label: string, close: () => void) {
     const host = document.createElement("section");
-    host.className = "chat-timeline chat-call-view";
-    host.setAttribute("aria-label", "Call transcript");
+    host.className = `chat-timeline chat-call-view ${name}`;
+    host.setAttribute("aria-label", label);
     host.addEventListener("keydown", (event) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
       event.stopPropagation();
-      closeCall();
+      close();
     });
+    container.after(host);
+    container.inert = true;
+    container.dataset.behind = "true";
+    return host;
+  }
+  function uncover() {
+    container.inert = false;
+    delete container.dataset.behind;
+  }
+  function openSearch() {
+    if (searching) return searching.querySelector("input")?.focus();
+    removeCallView();
+    found = undefined;
+    searching = cover("chat-search", "Search", closeSearch);
+    reportPinned();
+    render();
+  }
+  function closeSearch() {
+    if (!searching) return;
+    if (searching.contains(document.activeElement)) options.searchButton?.focus();
+    searching.remove();
+    searching = undefined;
+    uncover();
+    reportPinned();
+    render();
+  }
+  function goTo({ id, call, inTranscript }: Findable, terms: readonly string[]) {
+    closeSearch();
+    found = { id, terms };
+    if (inTranscript) openCall(call!.callId);
+    render();
+  }
+  function openCall(callId: string) {
+    const call = calls.get(callId);
+    if (!call || reading()) return;
+    removeCallView();
+    const host = cover("", "Call transcript", closeCall);
     const bar = document.createElement("header");
     bar.className = "chat-call-bar";
     const scroller = document.createElement("div");
@@ -685,9 +761,6 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     // A call in progress opens at its latest words, a finished one at its beginning.
     const follower = createFollower(scroller, reportPinned, call.endedAt === null);
     opened = { callId, host, bar, scroller, follower };
-    container.after(host);
-    container.inert = true;
-    container.dataset.behind = "true";
     reportPinned();
     render();
   }
@@ -701,8 +774,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       removeCallView();
       render();
     }, CALL_VIEW_LEAVE_MS);
-    container.inert = false;
-    delete container.dataset.behind;
+    found = undefined;
+    uncover();
     if (hadFocus)
       container
         .querySelector<HTMLElement>(`[data-call-id="${CSS.escape(view.callId)}"] .chat-call-open`)
@@ -719,11 +792,13 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   function render() {
     if (scheduled || disposed) return;
     scheduled = true;
+    if (options.searchButton) options.searchButton.hidden = !records.size && !calls.size;
     queueMicrotask(() => {
       scheduled = false;
       if (disposed) return;
       hydrated = true;
       const rows = Array.from(records.values());
+      const cards = Array.from(calls.values());
       const marks = {
         enteringIds: new Set(enteringIds.keys()),
         updatingIds: new Map(Array.from(updatingIds, ([id, entry]) => [id, entry.phase] as const)),
@@ -733,15 +808,34 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         <Feed
           {...marks}
           rows={rows}
-          calls={Array.from(calls.values())}
+          calls={cards}
           empty={empty}
           options={effectiveOptions}
           follower={chat}
           pinned={chat.pinned()}
           thinking={thinking}
           onStage={onStage}
-          onOpenCall={openCall}
+          found={reading() ? undefined : found}
+          onOpenCall={(callId) => {
+            found = undefined;
+            openCall(callId);
+          }}
         >
+          {searching &&
+            createPortal(
+              <Suspense>
+                <ChatSearch
+                  rows={rows}
+                  calls={cards}
+                  assistantName={assistantName}
+                  lastQuery={query}
+                  onQuery={(next) => (query = next)}
+                  onChoose={goTo}
+                  onClose={closeSearch}
+                />
+              </Suspense>,
+              searching,
+            )}
           {opened && call && (
             <>
               {createPortal(
@@ -758,6 +852,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                   options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
                   follower={opened.follower}
                   pinned={opened.follower.pinned()}
+                  found={found}
                 />,
                 opened.scroller,
               )}
@@ -776,6 +871,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       }, ENTERING_MARK_MS),
     );
   }
+  options.searchButton?.addEventListener("click", openSearch);
   render();
   return {
     append(row: ChatTimelineRow) {
@@ -805,8 +901,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       // What the owner types belongs to the chat, and also to a call that is still going on.
       const typed = row.role === "user" && row.voiceLeg === undefined && !previous;
       const reader = reading();
-      if (typed && reader && isFreshRow(row.createdAt) && calls.get(reader.callId)?.endedAt)
-        closeCall();
+      if (typed && isFreshRow(row.createdAt)) {
+        closeSearch();
+        if (reader && calls.get(reader.callId)?.endedAt) closeCall();
+      }
       if (row.forceScroll) {
         chat.jump();
         shown().jump();
@@ -819,7 +917,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
      */
     setCall(call: SessionCall) {
       if (hydrated && !calls.has(call.callId) && isFreshRow(call.startedAt))
-        markEntering(`call:${call.callId}`);
+        markEntering(cardId(call));
       calls.set(call.callId, call);
       render();
     },
@@ -871,6 +969,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       hydrated = false;
       records.clear();
       calls.clear();
+      query = "";
+      found = undefined;
+      closeSearch();
       closeCall();
       removeCallView();
       clearMotionMarks();
@@ -879,12 +980,15 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       render();
     },
     atLatest,
+    search: openSearch,
     jumpToLatest: () => shown().jump(),
     destroy() {
       disposed = true;
       clearMotionMarks();
       chat.dispose();
       removeCallView();
+      searching?.remove();
+      options.searchButton?.removeEventListener("click", openSearch);
       root.unmount();
       container.classList.remove("chat-timeline");
     },

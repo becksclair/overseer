@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { expect, mock, test } from "bun:test";
+import type { ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { eventEnvelopeSchema, type EventEnvelope, type SessionCall } from "@overseer/protocol";
 import { createChatProjection } from "../chat-events.ts";
-import { mountComponent } from "../component-fixture.ts";
+import { elementTree, mountComponent } from "../component-fixture.ts";
 import { AudioChip, formatAudioTime, middleTruncateAttachmentName } from "./audio-chip.tsx";
 import { AnswerList, CallCard } from "./call.tsx";
 import { AnswerOpening, ChatMarkdown } from "./markdown.tsx";
@@ -530,6 +531,31 @@ test("an answer opens in place, and says that it did", () => {
   expect(resized).toHaveBeenCalledTimes(1);
   card.fire(row(), "onClick");
   expect(card.hasElement("chat-call-answer")).toBe(false);
+});
+
+test("a search opens the answer it led to, also one that was not listed yet", () => {
+  const card = mountComponent<ComponentProps<typeof CallCard>>(CallCard, {
+    ...inFeed,
+    call: call("c1", local(28, 9)),
+    answers: answersOf(6),
+    onOpen() {},
+  });
+  expect(card.hasElement("chat-call-all")).toBe(true);
+
+  card.setProps({ found: { id: "answer 5", terms: ["five"] } });
+  card.render();
+  expect(card.hasElement("chat-call-all")).toBe(false);
+  const marked = () =>
+    [...elementTree(card.element("chat-call"))].flatMap(({ props: { answer, found } }) =>
+      answer && found ? [answer.id] : [],
+    );
+  expect(marked()).toEqual(["answer 5"]);
+  expect(card.element("chat-call").props["data-found"]).toBeUndefined();
+
+  // The brief is the card itself.
+  card.setProps({ found: { id: "call:c1", terms: ["trip"] } });
+  expect(card.element("chat-call").props["data-found"]).toBe(true);
+  expect(marked()).toEqual([]);
 });
 
 const opening = (text: string) => renderToStaticMarkup(<AnswerOpening text={text} />);

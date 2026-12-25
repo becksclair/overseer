@@ -883,3 +883,47 @@
     border-color: Highlight;
   }
 }
+
+/* The search of the chat stands beside its title, or at the edge of a drawer that shows none. */
+.chat-drawer__title {
+  position: absolute;
+  z-index: 24;
+  left: max(0.75rem, env(safe-area-inset-left));
+}
+.chat-drawer[data-open="false"] .chat-drawer__title {
+  display: none;
+}
+#search-chat {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--t3-border-subtle);
+  border-radius: 0.8rem;
+  color: var(--t3-primary-text);
+  background: var(--t3-grouped-card);
+  cursor: pointer;
+}
+#search-chat[hidden] {
+  display: none;
+}
+#search-chat:hover {
+  background: var(--t3-row-hover);
+}
+#search-chat:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}
+#search-chat svg {
+  width: 1.1rem;
+  height: 1.1rem;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
