@@ -1809,6 +1809,20 @@ class BrainOperator implements OperatorContract {
     return this.dispatch(action);
   }
 
+  history(promptId: string): OperatorEvent[] {
+    const { history, historyBefore } = restore(
+      this.#deps.transcripts?.load(this.target.threadId) ?? [],
+    );
+    const past = history.slice(historyBefore.get(promptId) ?? history.length);
+    // An ending that could not be recorded yet is only known here. It closed all that was open.
+    const recorded = new Set(history.map(({ eventId }) => eventId));
+    const lastPromptId = [...historyBefore.keys()].at(-1);
+    for (const event of this.#run)
+      if (historyBefore.has(promptId) && isEnding(event) && !recorded.has(event.eventId))
+        past.push({ ...event, lastPromptId });
+    return past;
+  }
+
   async events(
     signal?: AbortSignal,
     options?: { resume?: boolean },
@@ -2509,11 +2523,20 @@ class BrainOperator implements OperatorContract {
       if (!next || this.#closed) break;
       if (!unavailable && this.#start(next)) return;
       // Each accepted batch gets its own outcome; later ones check the credential again.
-      const reason = unavailable ? `brain unavailable (${unavailable})` : "brain transcript failed";
+      const message = unavailable
+        ? `brain unavailable (${unavailable})`
+        : "brain transcript failed";
+      const commandIds = this.#commandIds(next);
       // Its commands are resolved by this failure, so a restart does not close them again.
       this.#emit(
-        { kind: "failed", ...this.#ids(), message: reason },
-        { commandIds: this.#commandIds(next) },
+        {
+          kind: "failed",
+          ...this.#ids(),
+          message,
+          lastPromptId: commandIds.at(-1),
+          unstarted: true,
+        },
+        { commandIds },
       );
     }
     if (this.#storageLost) {
@@ -3434,7 +3457,11 @@ class BrainOperator implements OperatorContract {
     const { isRunCut } = restored;
     const ended: OperatorEvent = isRunCut
       ? { kind: "cancelled", ...ids, reason: "source-withdrawn" }
-      : { kind: "failed", ...ids, message: "The brain run was interrupted before it answered" };
+      : {
+          kind: "failed",
+          ...ids,
+          message: INTERRUPTED,
+        };
     try {
       this.#record("interrupted", {
         commandIds: restored.unstarted,
@@ -4168,6 +4195,11 @@ type RecordKind =
 const RECOVERY_RETRY_MS = 250;
 
 const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
+const isEnding = (
+  event: OperatorEvent,
+): event is Extract<OperatorEvent, { kind: "completed" | "failed" | "cancelled" }> =>
+  TERMINAL_KINDS.has(event.kind);
+const INTERRUPTED = "The brain run was interrupted before it answered";
 const isStoppedByCut = (event?: OperatorEvent) =>
   event?.kind === "cancelled" && event.reason === "source-withdrawn";
 
@@ -4187,12 +4219,12 @@ export type BrainRunReceipt = {
  */
 export function brainRunReceipt(records: BrainTranscriptRecord[]): BrainRunReceipt {
   const restored = restore(records);
-  const last = restored.run.findLast((event) => TERMINAL_KINDS.has(event.kind));
+  const last = restored.run.findLast(isEnding);
   return {
     admitted: restored.admitted,
     ...(last && {
       terminal: {
-        kind: last.kind as "completed" | "failed" | "cancelled",
+        kind: last.kind,
         ...(last.kind === "failed" && { message: last.message }),
       },
     }),
@@ -4418,6 +4450,15 @@ function restore(records: readonly BrainTranscriptRecord[]) {
   let openRunTook: string[] = [];
   let runStart = 0;
   let cutAt = 0;
+  /** Every event reported so far, and how many there were when each prompt was admitted. */
+  const history: OperatorEvent[] = [];
+  const historyBefore = new Map<string, number>();
+  /** The prompt that the thread took up last. */
+  let lastPromptId: string | undefined;
+  const report = (event: OperatorEvent, promptId = lastPromptId) =>
+    history.push(
+      isEnding(event) ? { ...event, lastPromptId: event.lastPromptId ?? promptId } : event,
+    );
   /** What was removed since the last answer or request, until it is clear how that turn ended. */
   let trace: Trace = { calls: [], isStopped: false };
   let hasTrace = false;
@@ -4445,6 +4486,7 @@ function restore(records: readonly BrainTranscriptRecord[]) {
     }
     consumed.add(commandId);
     delivered.add(commandId);
+    lastPromptId = commandId;
     // Once in the context, a prompt memory must not keep, or one carrying background, shapes
     // every later answer.
     if (!eligible.has(commandId) || background.has(commandId) || withTranscript.has(commandId))
@@ -4456,6 +4498,7 @@ function restore(records: readonly BrainTranscriptRecord[]) {
     openRun = at;
     runStart = allMessages.length;
     openRunTook = commandIds;
+    lastPromptId = commandIds.at(-1);
     for (const id of commandIds) consumed.add(id);
   };
   records.forEach((record, index) => {
@@ -4500,6 +4543,7 @@ function restore(records: readonly BrainTranscriptRecord[]) {
           at: index + 1,
           message: payload.message as AgentMessage | undefined,
         });
+        historyBefore.set(commandId, history.length);
         if (payload.eligible === true) eligible.add(commandId);
         if (payload.desktop === true) desktop.add(commandId);
         if (payload.background === true) background.add(commandId);
@@ -4514,7 +4558,10 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         if (payload.byOwner) cancelledByOwner = true;
         // An abort clears everything still waiting; the run it stops reports its own end.
         for (const id of admitted.keys()) consumed.add(id);
-        if (payload.event) run = [payload.event as OperatorEvent];
+        if (payload.event) {
+          run = [payload.event as OperatorEvent];
+          report(run[0]!);
+        }
         return;
       case "run":
         startRun(index + 1, payload.run as number, payload.commandIds as string[]);
@@ -4528,7 +4575,8 @@ function restore(records: readonly BrainTranscriptRecord[]) {
           openRun = 0;
         }
         run.push(event);
-        if (TERMINAL_KINDS.has(event.kind)) {
+        report(event, (payload.commandIds as string[] | undefined)?.at(-1));
+        if (isEnding(event)) {
           if (event.kind !== "completed") abandonDesktop();
           openRun = 0;
           if (isStoppedByCut(event)) trace.isStopped = true;
@@ -4536,12 +4584,21 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         }
         return;
       }
-      case "interrupted":
+      case "interrupted": {
         abandonDesktop();
         // An earlier recovery closed this work with the event it records, and added to the context
         // the prompts that had not reached it. The run was cut, and not those that waited for it.
-        let isStopped = isStoppedByCut(payload.event as OperatorEvent | undefined);
+        const ended = payload.event as OperatorEvent | undefined;
+        let isStopped = isStoppedByCut(ended);
         const waiting = (payload.commandIds ?? []) as string[];
+        if (ended && isStopped && payload.runOpen && waiting.length) {
+          report(ended);
+          const { eventId, threadId } = ended;
+          report(
+            { kind: "failed", eventId: `${eventId}:waiting`, threadId, message: INTERRUPTED },
+            waiting.at(-1),
+          );
+        } else if (ended) report(ended, waiting.at(-1));
         for (const item of (payload.messages as Array<{
           commandId: string;
           message: AgentMessage;
@@ -4556,11 +4613,12 @@ function restore(records: readonly BrainTranscriptRecord[]) {
         }
         for (const id of waiting) consumed.add(id);
         if (!payload.runOpen) run = [];
-        if (payload.event) run.push(payload.event as OperatorEvent);
+        if (ended) run.push(ended);
         if (isStopped) trace.isStopped = true;
         settleTrace();
         openRun = 0;
         return;
+      }
     }
   });
   abandonDesktop();
@@ -4613,6 +4671,8 @@ function restore(records: readonly BrainTranscriptRecord[]) {
     runOpen: openRun > 0,
     /** That run was stopped by a cut, but the daemon ended before it could say so. */
     isRunCut: openRun > 0 && cutAt >= openRun,
+    history,
+    historyBefore,
     unstarted: unstarted.map(([id]) => id),
     /**
      * Prompts accepted but never in the context: the open run's own, whose turn the daemon had

@@ -911,6 +911,33 @@ const INTERRUPT_OWNERS = `
     AND b.opencode_session_id = json_extract(i.target_json, '$.threadId')
 `;
 
+/**
+ * A restart ended the task before anything of it was handed to the operator. A request about the
+ * desktop can act there without the operator, so for one of those nothing proves that it did not.
+ */
+export const endedBeforeSend = ({
+  commandId,
+  requiredLookup,
+}: Pick<TaskDispatch, "commandId" | "requiredLookup">): EventDraft => ({
+  eventId: `dispatch-failed:${commandId}`,
+  source: "operator",
+  ingestionPolicy: "eligible",
+  type: "TaskFailed",
+  payload:
+    requiredLookup === "desktop"
+      ? {
+          code: "operator_failed",
+          message:
+            "Overseer stopped while it was working on this. It may already be done, so check before you ask again.",
+          retryable: false,
+        }
+      : {
+          code: "operator_unavailable",
+          message: "Overseer stopped before the task was sent",
+          retryable: true,
+        },
+});
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -4036,10 +4063,11 @@ export class Ledger {
       );
   }
 
-  assertSessionResetAllowed(input: unknown): OperatorGeneration {
+  /** Throws if this Reset would be refused, now or once `endedTaskId` has ended. */
+  assertSessionResetAllowed(input: unknown, endedTaskId?: string): OperatorGeneration {
     const command = parseCommandEnvelope(input);
     if (command.type !== "SessionReset") throw new Error("SessionReset command is required");
-    return this.transaction(() => this.assertSessionResetAllowedInside(command));
+    return this.transaction(() => this.assertSessionResetAllowedInside(command, endedTaskId));
   }
 
   /** Supersede the current generation. The next one's thread is created on its first use. */
@@ -4742,30 +4770,15 @@ export class Ledger {
     // dispatch to end, so a claim whose generation still has no thread was never sent. One she
     // chose to hold until T3 answers waits again; any other fails.
     const unsent = this.database
-      .query<{ command_id: string; queued_at: string | null }, []>(`
-        SELECT d.command_id, d.queued_at FROM task_dispatches d
+      .query<TaskDispatchRow, []>(`
+        SELECT d.* FROM task_dispatches d
         JOIN operator_thread_bindings b ON b.voice_session_id = d.session_id AND b.status = 'active'
         WHERE d.state = 'dispatching' AND d.quarantined_session_id IS NULL AND b.opencode_session_id IS NULL
       `)
       .all();
-    for (const { command_id, queued_at } of unsent)
-      if (queued_at !== null) this.requeueTaskDispatch(command_id);
-      else
-        this.appendTaskEvent(
-          command_id,
-          {
-            eventId: `dispatch-failed:${command_id}`,
-            source: "operator",
-            ingestionPolicy: "eligible",
-            type: "TaskFailed",
-            payload: {
-              code: "operator_unavailable",
-              message: "Overseer stopped before the task was sent",
-              retryable: true,
-            },
-          },
-          "failed",
-        );
+    for (const row of unsent)
+      if (row.queued_at !== null) this.requeueTaskDispatch(row.command_id);
+      else this.appendTaskEvent(row.command_id, endedBeforeSend(this.mapDispatch(row)), "failed");
     // A Cancel is acknowledged before the task it ends is recorded cancelled. Recorded or not, a
     // task that was never sent is ended here, before startup can send it. The same append
     // completes the Cancel.
@@ -5094,6 +5107,7 @@ export class Ledger {
               AND state IN ('pending','dispatching','indeterminate')
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
+        this.settleOpenSteersInside();
         if (["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type)) {
           this.database
             .query(`
@@ -6524,8 +6538,27 @@ export class Ledger {
            WHERE state = 'dispatching' AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)`,
         )
         .run(new Date().toISOString());
-      return this.delegationSteerRows();
+      this.settleOpenSteersInside();
+      return this.delegationSteers();
     });
+  }
+
+  /** Nothing comes of an open addition once its task has ended, so it may not block a Reset. */
+  private settleOpenSteersInside(): void {
+    const now = new Date().toISOString();
+    this.database
+      .query(`
+        UPDATE delegation_steers SET state = 'failed', updated_at = ?, completed_at = ?
+        WHERE state IN ('pending','indeterminate')
+          AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
+          AND NOT EXISTS (
+            SELECT 1 FROM task_dispatches t
+            WHERE t.session_id = delegation_steers.session_id
+              AND t.task_id = delegation_steers.task_id
+              AND t.state IN ('queued','pending','dispatching','active','indeterminate')
+          )
+      `)
+      .run(now, now);
   }
 
   claimDelegationSteer(steerId: string): DurableDelegationSteer | null {
@@ -6920,12 +6953,12 @@ export class Ledger {
     return row ? this.mapDelegationSteer(row) : null;
   }
 
-  private delegationSteerRows(): DurableDelegationSteer[] {
+  delegationSteers(): DurableDelegationSteer[] {
     return this.database
       .query<DelegationSteerRow, []>(
         `SELECT * FROM delegation_steers
          WHERE session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-         ORDER BY created_at, steer_id`,
+         ORDER BY rowid`,
       )
       .all()
       .map((row) => this.mapDelegationSteer(row));
@@ -7213,9 +7246,13 @@ export class Ledger {
       throw new Error("History deletion is blocked by an outstanding coding job");
   }
 
-  private assertSessionLifecycleIdleInside(sessionId: string, action: string): void {
+  private assertSessionLifecycleIdleInside(
+    sessionId: string,
+    action: string,
+    endedTaskId?: string,
+  ): void {
     this.assertSessionNotFrozenInside(sessionId);
-    const reason = this.sessionLifecycleBlockerInside(sessionId);
+    const reason = this.sessionLifecycleBlockerInside(sessionId, endedTaskId);
     if (reason) throw new Error(`${action} is blocked ${reason}`);
   }
 
@@ -7236,7 +7273,10 @@ export class Ledger {
       return "while the operator is settling";
   }
 
-  private sessionLifecycleBlockerInside(sessionId: string): string | undefined {
+  private sessionLifecycleBlockerInside(
+    sessionId: string,
+    endedTaskId: string | null = null,
+  ): string | undefined {
     const activeChildWork = this.database
       .query<{ found: number }, [string]>(`
         SELECT 1 AS found FROM coordinator_worker_tasks
@@ -7262,10 +7302,11 @@ export class Ledger {
       const placeholders = states.map(() => "?").join(",");
       return (
         this.database
-          .query<{ found: number }, Array<string>>(
-            `SELECT 1 AS found FROM ${table} WHERE session_id = ? AND state IN (${placeholders}) LIMIT 1`,
+          .query<{ found: number }, Array<string | null>>(
+            `SELECT 1 AS found FROM ${table}
+             WHERE session_id = ? AND task_id IS NOT ? AND state IN (${placeholders}) LIMIT 1`,
           )
-          .get(sessionId, ...states) !== null
+          .get(sessionId, endedTaskId, ...states) !== null
       );
     };
     if (
@@ -7283,9 +7324,9 @@ export class Ledger {
     if (outstanding("delegation_steers", ["pending", "dispatching", "indeterminate"]))
       return "by an outstanding delegation steer";
     const outstandingCallback = this.database
-      .query<{ found: number }, [string]>(`
+      .query<{ found: number }, [string, string | null]>(`
         SELECT 1 AS found FROM delegations d
-        WHERE d.session_id = ? AND (
+        WHERE d.session_id = ? AND d.task_id IS NOT ? AND (
           d.callback_state IN ('waiting_terminal','sending','indeterminate')
           OR (
             d.callback_state = 'eligible'
@@ -7298,7 +7339,7 @@ export class Ledger {
           )
         ) LIMIT 1
       `)
-      .get(sessionId);
+      .get(sessionId, endedTaskId);
     if (outstandingCallback !== null) return "by an outstanding delegation callback";
     const pendingSettings = this.database
       .query<{ found: number }, [string]>(`
@@ -7316,6 +7357,7 @@ export class Ledger {
 
   private assertSessionResetAllowedInside(
     command: Extract<CommandEnvelope, { type: "SessionReset" }>,
+    endedTaskId?: string,
   ): OperatorGeneration {
     const session = this.session(command.sessionId);
     if (session.provider !== command.provider)
@@ -7334,7 +7376,7 @@ export class Ledger {
         `Stale Reset generation ${command.payload.expectedThreadGeneration}/${command.payload.expectedContextEpoch}; current generation is ${binding.threadGeneration}/${binding.contextEpoch}`,
       );
 
-    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset");
+    this.assertSessionLifecycleIdleInside(command.sessionId, "Session Reset", endedTaskId);
     const pendingLateOutcome = this.database
       .query<{ found: number }, [string, number, number]>(`
         SELECT 1 AS found FROM client_deliveries

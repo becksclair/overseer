@@ -163,6 +163,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "Esto se ha detenido porque se ha eliminado algo que estaba usando. Puede que una parte ya esté hecha. Puedes volver a pedirlo.",
   firstPartWithdrawn:
     "La parte anterior a lo que has añadido se ha detenido porque se ha eliminado algo que estaba usando. Puede que algo ya esté hecho. Puedes volver a pedirla.",
+  additionUnconfirmed:
+    "Puede que algo de lo que has añadido no se haya tenido en cuenta. Puedes volver a pedir lo que falte.",
   failureWithoutReason: "Se ha detenido sin indicar el motivo",
   visualUnavailable: "La inspección visual no está disponible ahora mismo.",
   visualNoScreenText: "No he podido leer ningún texto en esa pantalla.",

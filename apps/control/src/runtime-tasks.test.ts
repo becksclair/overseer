@@ -114,7 +114,7 @@ class UnknownSteerOperator extends HeldSendOperator {
 /** A run that lost what it was using stops before it has taken up what the owner added. */
 const stopBeforeAddition = async (
   options: Parameters<typeof voiceTask>[1] = {},
-  act?: (voice: Awaited<ReturnType<typeof voiceTask>>) => Promise<unknown>,
+  act?: (voice: Awaited<ReturnType<typeof voiceTask>>, operator: FakeOperator) => Promise<unknown>,
 ) => {
   const operator = new FakeOperator();
   operator.target.projectId = BRAIN_PROJECT_ID;
@@ -129,7 +129,7 @@ const stopBeforeAddition = async (
     instruction: "Also count tests",
   });
   const [first, addition] = operator.actions.map(({ commandId }) => commandId);
-  await act?.(voice);
+  await act?.(voice, operator);
   operator.emit({
     kind: "cancelled",
     eventId: "run-1:cancelled",
@@ -157,6 +157,115 @@ const stopBeforeAddition = async (
       if (!keepsLedger) ledger.close();
     },
   };
+};
+
+const isOver = (type?: string) => ["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type!);
+
+/** Holds back its answers to what is sent from `isHolding` on. */
+class LateAnswerOperator extends HeldSendOperator {
+  isHolding = false;
+
+  override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+    if (this.isHolding) this.held.add(action.commandId);
+    return super.dispatch(action);
+  }
+}
+
+/** A Brain task, by default with one accepted addition, whose next sends only `answerPrompt` answers. */
+const lateAnswers = async (
+  options: Parameters<typeof voiceTask>[1] = {},
+  operator = new LateAnswerOperator(),
+  isAdded = true,
+) => {
+  operator.target.projectId = BRAIN_PROJECT_ID;
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const voice = await voiceTask(operator, {
+    ledger,
+    partialReplyDelayMs: 600_000,
+    ...options,
+  });
+  const add = (providerCallId: string) =>
+    voice.runtime.handleOpenAiFunctionCall({
+      ...voice.voiceCall,
+      providerCallId,
+      name: "steer_operator",
+      instruction: `Also count ${providerCallId}`,
+    });
+  if (isAdded) await add("tests");
+  const [first, addition] = operator.actions.map(({ commandId }) => commandId);
+  operator.isHolding = true;
+  const events = () => ledger.replay("voice-1", 0).events;
+  const messages = () =>
+    events().flatMap((event) => (event.type === "TaskProgress" ? [event.payload.message] : []));
+  let ends = 0;
+  return {
+    ...voice,
+    operator,
+    ledger,
+    first: first!,
+    addition: addition!,
+    messages,
+    last: () => events().at(-1),
+    /** Sends one more prompt and returns its ID while the operator's answer is still missing. */
+    async sending(send: () => unknown) {
+      const { length } = operator.actions;
+      void send();
+      await until(() => operator.actions.length > length);
+      return operator.actions.at(-1)!.commandId;
+    },
+    add,
+    /** The run whose last prompt is `lastPromptId` ends, and the runtime has seen it. */
+    async end(kind: "completed" | "failed" | "cancelled", lastPromptId: string) {
+      const eventId = `end-${(ends += 1)}`;
+      const { threadId } = operator.target;
+      operator.emit({
+        ...(kind === "failed"
+          ? { kind, message: "The line went dead" }
+          : kind === "cancelled"
+            ? { kind, reason: "source-withdrawn" }
+            : { kind }),
+        eventId,
+        threadId,
+        lastPromptId,
+      });
+      operator.emit({ kind: "progress", eventId, threadId, text: eventId });
+      await until(() => messages().includes(eventId) || isOver(events().at(-1)?.type));
+    },
+    async close() {
+      await voice.close();
+      ledger.close();
+    },
+  };
+};
+
+/** A task that was sent, without an answer that says whether the operator took it up. */
+const uncertainTask = async (operator: HeldSendOperator) => {
+  const runtime = await createT3OperatorRuntime({
+    operators: managerFor(operator),
+    resetWaitMs: 100,
+  });
+  const { inbox, session } = await startSession(runtime);
+  const epoch = session.connectionEpoch;
+  const send = (command: unknown) => inbox.socket.send(JSON.stringify(command));
+  send(taskCommand("voice-1", epoch, "c1"));
+  await until(() => operator.actions.length === 1);
+  operator.answerPrompt("c1", "indeterminate");
+  await until(() => runtime.ledger.taskDispatchForCommand("c1")?.state === "indeterminate");
+  return { runtime, inbox, epoch, send };
+};
+
+/** Resets, and shows that another command is answered before the Reset is refused. */
+const resetIsRefused = async ({
+  inbox,
+  epoch,
+  send,
+}: Awaited<ReturnType<typeof uncertainTask>>) => {
+  send(resetCommand("voice-1", epoch, "reset"));
+  send(taskCommand("voice-1", epoch, "meanwhile"));
+  const first = await inbox.type("error");
+  const second = await inbox.type("error");
+  expect([first.commandId, second.commandId]).toEqual(["meanwhile", "reset"]);
 };
 
 describe("sending work back to the operator", () => {
@@ -1695,12 +1804,54 @@ describe("sending work back to the operator", () => {
           }
           ends("failed");
           await until(() => tasks().includes("TaskFailed"));
-          expect(last()).toMatchObject({ type: "TaskFailed" });
+          // The owner hears of both.
+          const message = `${firstPartWithdrawn}\n\nThe line went dead`;
+          expect(last()).toMatchObject({ type: "TaskFailed", payload: { message } });
           expect(operator.actions).toHaveLength(2);
         } finally {
           await runtime?.close();
           if (runtime) ledger.close();
           else await close();
+        }
+      },
+    );
+
+    test.each([
+      ["before the stop", false],
+      ["after the stop", false],
+      ["after the stop", true],
+    ] as const)(
+      "keeps what the first part had replied once, judged %s (the answer reads as narration: %p)",
+      async (when, isNarration) => {
+        const verdict = Promise.withResolvers<boolean>();
+        const { operator, ends, tasks, last, types, close } = await stopBeforeAddition(
+          {
+            judgeNarration: (text) =>
+              text === "Two hundred files" ? verdict.promise : Promise.resolve(isNarration),
+            partialReplyDelayMs: 600_000,
+          },
+          async (voice, replying) => {
+            operatorReply(replying, "files", "Two hundred files");
+            await until(() => voice.types().includes("AssistantTurnFinal"));
+            if (when === "before the stop") verdict.resolve(false);
+            // The verdict has been acted on by the next turn of the event loop.
+            await Bun.sleep(0);
+          },
+        );
+        try {
+          await until(() => tasks().includes("TaskProgress"));
+          verdict.resolve(false);
+          operatorReply(operator, "answer", "Forty tests");
+          ends("completed");
+          await until(() => tasks().includes("TaskCompleted"));
+          const parts =
+            when === "before the stop"
+              ? ["Two hundred files", firstPartWithdrawn, "Forty tests"]
+              : [firstPartWithdrawn, "Two hundred files", "Forty tests"];
+          expect(last()).toMatchObject({ payload: { summary: parts.join("\n\n") } });
+          expect(types().filter((type) => type === "AssistantTurnFinal")).toHaveLength(2);
+        } finally {
+          await close();
         }
       },
     );
@@ -1722,6 +1873,219 @@ describe("sending work back to the operator", () => {
         expect(last()).toMatchObject({ type: "TaskCancelled", payload: {} });
       } finally {
         await close();
+      }
+    });
+  });
+
+  describe("a run that ends while a send is still unanswered", () => {
+    const { firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
+    describe.each(["addition", "retry", "rest", "report"] as const)("of its own %s", (sent) => {
+      test.each(["completed", "failed", "cancelled"] as const)("%s", async (kind) => {
+        const task = await lateAnswers(
+          sent === "rest" ? { judgeReply: async () => "partial" } : undefined,
+        );
+        const { operator, ledger, first, addition, messages, last, runtime, close } = task;
+        try {
+          const latest = await task.sending(() => {
+            if (sent === "addition") return task.add("ferns");
+            if (sent === "report") return submitReport(runtime, "r1");
+            if (sent === "rest") operatorReply(operator, "part", "Two hundred files");
+            return task.end(sent === "rest" ? "completed" : "failed", addition);
+          });
+          operatorReply(operator, "answer", "Forty tests");
+          await task.end(kind, latest);
+          expect(ledger.taskDispatchForCommand(first)?.state).toBe("active");
+          operator.answerPrompt(latest, "accepted");
+
+          if (kind === "failed" && sent !== "retry")
+            // Its one quiet retry, as after any other failure.
+            await until(() => operator.actions.at(-1)!.commandId === `${first}:retry`);
+          else if (kind === "completed" && sent === "report")
+            // The worker has not finished, so the end is kept for it.
+            await until(
+              () =>
+                ledger.coordinatorParentCompletionDeferral(
+                  "voice-1",
+                  ledger.taskDispatchForCommand(first)!.taskId,
+                ) !== undefined,
+            );
+          else {
+            await until(() => isOver(last()?.type));
+            expect(last()).toMatchObject(
+              {
+                completed: {
+                  type: "TaskCompleted",
+                  payload: { summary: expect.stringContaining("Forty tests") },
+                },
+                failed: { type: "TaskFailed", payload: { message: "The line went dead" } },
+                cancelled: { type: "TaskCancelled", payload: { reason: sourceWithdrawn } },
+              }[kind],
+            );
+          }
+          expect(messages()).not.toContain(firstPartWithdrawn);
+        } finally {
+          await close();
+        }
+      });
+    });
+
+    test.each(["accepted", "rejected"] as const)(
+      "of an earlier part is recorded at once if it was stopped, and the rest goes on (%s)",
+      async (answer) => {
+        const task = await lateAnswers();
+        const { operator, first, addition, messages, last, close } = task;
+        try {
+          const latest = await task.sending(() => task.add("ferns"));
+          await task.end("cancelled", first);
+          // The daemon may end before the answer comes.
+          expect(messages()).toContain(firstPartWithdrawn);
+          operator.answerPrompt(latest, answer);
+          operatorReply(operator, "answer", "Forty tests");
+          await task.end("completed", answer === "accepted" ? latest : addition);
+          await until(() => isOver(last()?.type));
+          expect(last()).toMatchObject({
+            type: "TaskCompleted",
+            payload: { summary: `${firstPartWithdrawn}\n\nForty tests` },
+          });
+          expect(messages().filter((message) => message === firstPartWithdrawn)).toHaveLength(1);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test.each(["completed", "failed", "cancelled"] as const)(
+      "of the part before it is final once the send is refused (%s)",
+      async (kind) => {
+        const task = await lateAnswers();
+        const { operator, first, addition, messages, last, close } = task;
+        try {
+          const refused = await task.sending(() => task.add("ferns"));
+          operatorReply(operator, "answer", "Forty tests");
+          await task.end(kind, addition);
+          expect(messages()).not.toContain(firstPartWithdrawn);
+          operator.answerPrompt(refused, "rejected");
+          if (kind === "failed")
+            await until(() => operator.actions.at(-1)!.commandId === `${first}:retry`);
+          else {
+            await until(() => isOver(last()?.type));
+            expect(last()?.type).toBe(kind === "completed" ? "TaskCompleted" : "TaskCancelled");
+          }
+          expect(messages()).not.toContain(firstPartWithdrawn);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test("of an earlier part is told as soon as an addition is accepted, before its answer", async () => {
+      const operator = new LateAnswerOperator();
+      const task = await lateAnswers({}, operator, false);
+      const { first, messages, last, close } = task;
+      try {
+        const second = await task.sending(() => task.add("ferns"));
+        const third = await task.sending(() => task.add("boats"));
+        await task.end("cancelled", first);
+        expect(messages()).not.toContain(firstPartWithdrawn);
+        operator.answerPrompt(second, "accepted");
+        await until(() => messages().includes(firstPartWithdrawn));
+        operatorReply(operator, "answer", "Forty ferns");
+        await task.end("completed", second);
+        operator.answerPrompt(third, "rejected");
+        await until(() => isOver(last()?.type));
+        expect(last()).toMatchObject({
+          type: "TaskCompleted",
+          payload: { summary: `${firstPartWithdrawn}\n\nForty ferns` },
+        });
+      } finally {
+        await close();
+      }
+    });
+
+    test("with two additions on their way waits for both answers", async () => {
+      const task = await lateAnswers();
+      const { operator, ledger, first, messages, last, close } = task;
+      try {
+        const second = await task.sending(() => task.add("ferns"));
+        const third = await task.sending(() => task.add("boats"));
+        await task.end("cancelled", second);
+        operator.answerPrompt(second, "accepted");
+        await until(
+          () =>
+            ledger.database
+              .query("SELECT 1 FROM delegation_steers WHERE steer_id = ? AND state = 'completed'")
+              .get(second) !== null,
+        );
+        // It ends the task if the third one is refused, and only a part of it otherwise.
+        expect(messages()).not.toContain(firstPartWithdrawn);
+        operator.answerPrompt(third, "accepted");
+        await until(() => messages().includes(firstPartWithdrawn));
+        expect(ledger.taskDispatchForCommand(first)?.state).toBe("active");
+        operatorReply(operator, "answer", "Three boats");
+        await task.end("completed", third);
+        await until(() => isOver(last()?.type));
+        expect(last()).toMatchObject({
+          type: "TaskCompleted",
+          payload: { summary: `${firstPartWithdrawn}\n\nThree boats` },
+        });
+      } finally {
+        await close();
+      }
+    });
+  });
+
+  describe("a Reset while it is not known whether the task was taken up", () => {
+    test("is refused, and stops nothing, if the operator has no durable receipts", async () => {
+      const operator = new HeldSendOperator();
+      operator.reconciliations.set("c1", { kind: "accepted", commandId: "c1" });
+      const { runtime, inbox, epoch, send } = await uncertainTask(operator);
+      try {
+        send(resetCommand("voice-1", epoch, "reset"));
+        const { error } = await inbox.type("error");
+        expect(error.message).toContain("blocked by outstanding operator work");
+        expect(operator.sent()).toEqual(["prompt:c1"]);
+        expect(runtime.ledger.taskDispatchForCommand("c1")?.state).toBe("indeterminate");
+      } finally {
+        inbox.socket.close();
+        await runtime.close();
+      }
+    });
+
+    test("ends when the Cancel is never answered", async () => {
+      class SilentAbortOperator extends HeldSendOperator {
+        readonly durableReceipts = true;
+        override dispatch(action: OperatorAction): Promise<OperatorResult> {
+          if (action.kind !== "abort") return super.dispatch(action);
+          this.actions.push(action);
+          return new Promise(() => {});
+        }
+      }
+      const operator = new SilentAbortOperator();
+      const task = await uncertainTask(operator);
+      try {
+        await resetIsRefused(task);
+        expect(operator.actions.map(({ kind }) => kind)).toEqual(["prompt", "abort"]);
+      } finally {
+        task.inbox.socket.close();
+        await task.runtime.close();
+      }
+    });
+
+    test("ends when the stopped turn does not, and works once it has", async () => {
+      const operator = Object.assign(new HeldSendOperator(), { durableReceipts: true });
+      const task = await uncertainTask(operator);
+      const { ledger } = task.runtime;
+      try {
+        await resetIsRefused(task);
+        expect(ledger.taskDispatchForCommand("c1")?.state).toBe("cancelled");
+        const { threadId } = operator.target;
+        operator.emit({ kind: "cancelled", eventId: "late", threadId });
+        await until(() => !ledger.operatorSettling());
+        task.send(resetCommand("voice-1", task.epoch, "reset-2"));
+        await until(() => ledger.operatorGeneration("voice-1")?.threadGeneration === 2);
+      } finally {
+        task.inbox.socket.close();
+        await task.runtime.close();
       }
     });
   });

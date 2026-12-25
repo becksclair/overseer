@@ -160,6 +160,8 @@ export type OperatorEvent =
       message: string;
       verbatim?: unknown;
       lastPromptId?: string;
+      /** The prompts it closed never reached the model, so work that goes on does not cover them. */
+      unstarted?: true;
     }
   | {
       kind: "cancelled";
@@ -434,8 +436,18 @@ export interface OperatorContract {
   /**
    * True when `reconcile` without an action answers from receipts that survive a daemon restart.
    * Startup recovery reads them only then, so it never waits on an operator that has none.
+   *
+   * Such an operator records a prompt before it runs it, ends every run with the daemon, and lets
+   * an abort stop all prompts sent before it. So after a restart a missing receipt proves that the
+   * prompt was not taken up, and an abort needs no receipt to be safe.
    */
   readonly durableReceipts?: boolean;
+  /**
+   * With `durableReceipts`, what came of a prompt before the restart: every event since it was
+   * accepted, in order, or nothing if it never was. Each ending names the last prompt it closed,
+   * and the last ending closes them all.
+   */
+  history?(promptId: string): OperatorEvent[];
   /**
    * Live events from subscription onward. With `resume`, used when the daemon recovers an
    * outstanding task, the latest run is replayed from its first item and always ends in a

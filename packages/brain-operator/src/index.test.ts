@@ -177,6 +177,40 @@ const runPrompt = async (
   return texts(await untilTerminal(events)).join("");
 };
 
+/** A record of a prompt's past as the transcript holds it. */
+const pastRecord = (kind: BrainTranscriptRecord["kind"], payload: object) => ({
+  kind,
+  payload: JSON.stringify(payload),
+});
+const promptEntry = (commandId: string) =>
+  pastRecord("admission", {
+    commandId,
+    message: { role: "user", content: commandId, timestamp: 1 },
+  });
+/** Each event as its kind, its text and the last prompt it closed. */
+const historyOf = async (records: BrainTranscriptRecord[], ...prompts: string[]) => {
+  const transcripts = memoryTranscripts();
+  const { operator, manager } = await setup({ transcripts: transcripts.store });
+  const { target } = operator;
+  await manager.close();
+  for (const each of records) transcripts.store.commit(target.threadId, each);
+  const after = await setup({ transcripts: transcripts.store });
+  const restarted = await after.manager.bind(target);
+  return {
+    transcripts,
+    threadId: target.threadId,
+    operator: restarted,
+    told: prompts.map((id) =>
+      restarted.history!(id).map((event) => [
+        event.kind,
+        "text" in event ? event.text : "lastPromptId" in event && event.lastPromptId,
+      ]),
+    ),
+  };
+};
+const eventEntry = (kind: string, eventId: string, rest: object = {}) =>
+  pastRecord("event", { event: { kind, eventId, threadId: "thread", ...rest } });
+
 describe("brain operator", () => {
   test("admission, turns and reported events are committed before they take effect", async () => {
     const fixture = startCodexSseFixture();
@@ -760,6 +794,71 @@ describe("brain operator", () => {
     }
     expect(transcripts.summary().filter((s) => s === "interrupted:failed")).toHaveLength(1);
     expect(fixture.requests).toHaveLength(1);
+  });
+
+  describe("the history of a prompt after a restart", () => {
+    test("starts at its admission, and names the prompt of an older ending", async () => {
+      const { told } = await historyOf(
+        [
+          promptEntry("c1"),
+          pastRecord("run", { run: 1, commandIds: ["c1"] }),
+          eventEntry("assistant-text", "e1", { text: "one" }),
+          eventEntry("completed", "e2"),
+          promptEntry("c2"),
+          pastRecord("run", { run: 2, commandIds: ["c2"] }),
+          eventEntry("completed", "e3"),
+        ],
+        "c1",
+        "c2",
+        "unknown",
+      );
+      const second = ["completed", "c2"];
+      expect(told).toEqual([
+        [["assistant-text", "one"], ["completed", "c1"], second],
+        [second],
+        [],
+      ]);
+    });
+
+    test("has one ending for a stopped run and one for the prompts that waited", async () => {
+      const event = {
+        kind: "cancelled",
+        eventId: "cut",
+        threadId: "thread",
+        reason: "source-withdrawn",
+      };
+      const { told } = await historyOf(
+        [
+          promptEntry("c1"),
+          pastRecord("run", { run: 1, commandIds: ["c1"] }),
+          promptEntry("c2"),
+          pastRecord("interrupted", { runOpen: true, commandIds: ["c2"], event }),
+        ],
+        "c1",
+        "c2",
+      );
+      const endings = [
+        ["cancelled", "c1"],
+        ["failed", "c2"],
+      ];
+      expect(told).toEqual([endings, endings]);
+    });
+
+    test("has the ending of an interrupted run, also while that cannot be recorded", async () => {
+      const records = [promptEntry("c1"), pastRecord("run", { run: 1, commandIds: ["c1"] })];
+      const { transcripts, threadId, operator } = await historyOf(records, "c1");
+      const ended = [{ kind: "failed", lastPromptId: "c1" }];
+      expect(operator.history!("c1")).toMatchObject(ended);
+      expect(transcripts.summary()).toContain("interrupted:failed");
+
+      transcripts.threads.set(threadId, records);
+      transcripts.failNextCommit("interrupted");
+      const { manager } = await setup({ transcripts: transcripts.store });
+      const unrecorded = await manager.bind(operator.target);
+      const kinds = transcripts.threads.get(threadId)!.map(({ kind }) => kind);
+      expect(kinds).not.toContain("interrupted");
+      expect(unrecorded.history!("c1")).toMatchObject(ended);
+    });
   });
 
   test("work admitted but never started is closed as failed after a restart", async () => {

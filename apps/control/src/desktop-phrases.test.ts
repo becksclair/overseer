@@ -163,6 +163,32 @@ const authenticate: OperatorRuntimeOptions["authenticate"] = () => ({
 
 type Dispatch = OperatorContract["dispatch"];
 
+/** The Brain as a daemon has it that opens the ledger at `path`. */
+function brainOn(path: string, keyFile: string, baseUrl: string) {
+  const ledger = new Ledger(path);
+  ledger.operatorDriver = "brain";
+  const manager = new BrainOperatorManager({
+    fireworksKeyFile: keyFile,
+    fireworksTestBaseUrl: baseUrl,
+    systemPrompt: "Phrase fixture",
+    projectId: BRAIN_PROJECT_ID,
+    transcripts: ledger.brainTranscripts.transcripts,
+  });
+  const operators = new OperatorDrivers(
+    {
+      deleteTarget: async (target) => ({ kind: "verified-absent", target }),
+      catalog: async () => ({ providers: [] }),
+    },
+    {
+      manager,
+      foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+      model: DEFAULT_BRAIN_MODEL,
+    },
+    (id, generation) => ledger.operatorGenerationDriver(id, generation),
+  );
+  return { ledger, manager, operators };
+}
+
 /** `onDispatch` stands between the runtime and the operator. */
 async function call({
   on = true,
@@ -188,15 +214,11 @@ async function call({
     brain.answer(() => (first ? "" : "[observed] The Brain answered."));
   });
 
-  const ledger = new Ledger(join(profile, "ledger.sqlite"));
-  ledger.operatorDriver = "brain";
-  const manager = new BrainOperatorManager({
-    fireworksKeyFile: keyFile,
-    fireworksTestBaseUrl: brain.baseUrl,
-    systemPrompt: "Phrase fixture",
-    projectId: BRAIN_PROJECT_ID,
-    transcripts: ledger.brainTranscripts.transcripts,
-  });
+  const { ledger, manager, operators } = brainOn(
+    join(profile, "ledger.sqlite"),
+    keyFile,
+    brain.baseUrl,
+  );
   if (onDispatch) {
     const create = manager.create.bind(manager);
     manager.create = async (...args) => {
@@ -206,19 +228,6 @@ async function call({
       return operator;
     };
   }
-  const operators = new OperatorDrivers(
-    {
-      deleteTarget: async (target) => ({ kind: "verified-absent", target }),
-      catalog: async () => ({ providers: [] }),
-    },
-    {
-      manager,
-      foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
-      model: DEFAULT_BRAIN_MODEL,
-    },
-    (id, generation) => ledger.operatorGenerationDriver(id, generation),
-  );
-
   let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
   let push: ((event: object) => void) | undefined;
   const state = { intent: "desktop" as TurnIntent | Promise<TurnIntent> };
@@ -358,6 +367,8 @@ async function call({
     return outcomes().at(-1);
   };
   return {
+    profile,
+    keyFile,
     brain,
     ledger,
     identity,
@@ -416,6 +427,33 @@ test.each<[string, MacOperation[], string]>([
   expect(c.files.opened).toBe(1);
   expect(c.reports()).toHaveLength(1);
   expect(c.reports()[0]!.content).toContain(answer);
+});
+
+test("an action the daemon stopped after is not offered again as one that never happened", async () => {
+  const c = await call();
+  // The Brain has a thread, and knows nothing about the phrase that follows.
+  await c.ask("Describe this window.");
+  const path = join(c.profile, "stopped.sqlite");
+  c.mac.onInput = () => void (c.mac.window = { ...c.mac.window, title: "private-next" });
+  c.mac.onCapture = () => {
+    if (c.mac.inputs.length && !existsSync(path)) c.ledger.database.run("VACUUM INTO ?", [path]);
+  };
+  await c.ask("Next tab.");
+  expect(c.mac.inputs).toHaveLength(1);
+
+  const { ledger, operators } = brainOn(path, c.keyFile, c.brain.baseUrl);
+  const events = () => ledger.replay("voice", 0).events;
+  const runtime = await createOperatorRuntime({ ledger, operators, authenticate });
+  try {
+    await until(() => events().at(-1)?.type === "TaskFailed", "the end of the phrase");
+    expect(events().at(-1)?.payload).toMatchObject({
+      message: expect.stringContaining("It may already be done"),
+      retryable: false,
+    });
+  } finally {
+    await runtime.close();
+    ledger.close();
+  }
 });
 
 test("the action keeps the usual history and telemetry, and neither holds the words or screen", async () => {
