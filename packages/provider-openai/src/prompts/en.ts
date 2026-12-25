@@ -111,6 +111,13 @@ export type DesktopStatusPrompts = {
   readonly standing: (task: string, correction?: string) => string;
 };
 
+/** Work under way during a call, as far as the host knows. */
+export type WorkState = {
+  seconds: number;
+  /** What the operator said it was doing, last time it said. */
+  step?: { text: string; seconds: number };
+};
+
 export type OpenAiLivePrompts = {
   readonly folded: string;
   /** `said` is her transcript, which has the `code` right, in her words. `heard` is what the line carried. */
@@ -143,7 +150,10 @@ export type OpenAiLivePrompts = {
   readonly fileChanges: (change: FileChangeCounts) => string;
   readonly desktopHostFacts: (label: DesktopHostLabelInput) => string;
   readonly taskSequenceJoiner: string;
-  readonly stillWorking: readonly [string, string, string];
+  /** The first sound of a wait. */
+  readonly busySound: string;
+  /** Where the work stands, once the wait goes on. What she says of it is hers to decide. */
+  readonly stillWorking: (work: WorkState) => string;
   readonly registerPrefix: string;
   readonly registerLines: Readonly<Record<Register, string>>;
   readonly capabilitiesPrefix: string;
@@ -400,11 +410,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   fileChanges,
   desktopHostFacts: (label) => desktopHostFacts(label, EN_PROMPTS),
   taskSequenceJoiner: ", then ",
-  stillWorking: [
+  busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
-    "Let a different little sound trail off under your breath, then go quiet again.",
-    "This is taking a while. One dry aside about the wait if you like, then quiet again.",
-  ],
+  stillWorking: ({ seconds, step }) =>
+    `This has been running for ${seconds} seconds and there is no result yet. ${step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:

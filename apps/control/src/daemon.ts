@@ -1031,6 +1031,7 @@ async function startDaemon(
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
+        | "activeTaskStep"
         | "waitingTask"
         | "offerPassed"
         | "recordVoiceTurn"
@@ -1205,6 +1206,7 @@ async function startDaemon(
     videoTransmitting: (voiceSessionId) => camera?.isVideoTransmitting(voiceSessionId) ?? false,
     onSilentVisualDelegation: (delegation) => voice?.handleSilentVisualDelegation(delegation),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
+    activeStep: (voiceSessionId) => voice?.activeTaskStep(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
     judgeHangup: createHangupJudge(decisions),

@@ -5958,9 +5958,9 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         // A commentary append naming the delegation releases Live's hold on standby.
         // Only the final answer may do that, including after sideband recovery.
         expect(cue.delegation_id).toBeNull();
-        expect(cue.content).toContain("quiet");
-        expect(cue.content).not.toMatch(/\b(yes|no|none|zero|\d+|active|got it)\b/i);
+        expect(cue.content).not.toMatch(/\b(yes|none|zero|active|got it)\b/i);
       }
+      if (connected) expect(cues[1]?.content).toContain("there is no result yet");
 
       // The result should reach Live even in the middle of a waiting phrase.
       if (countOnly)

@@ -88,6 +88,7 @@ function harness(
   const passedOffers: string[] = [];
   const state: {
     activeTask?: string;
+    activeStep?: { text: string; at: number };
     waitingTask?: WaitingTask;
     intent: TurnIntent;
     failCalls?: boolean;
@@ -160,6 +161,7 @@ function harness(
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
+    activeStep: () => state.activeStep,
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     onDecisionUsage: options.onDecisionUsage,
@@ -2545,6 +2547,29 @@ describe("OpenAiLiveGateway", () => {
       while (!live.appends("commentary").length && Date.now() - said < 1_000) await clock.pass(5);
       expect(live.appends("commentary")).toMatchObject([{ content: firstBusyCue }]);
       expect(Date.now() - said).toBeLessThan(450);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("once a wait goes on, she hears how long it has run and what is being done", async () => {
+    using clock = manualClock();
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [2_000, 5_000, 5_000] } });
+    await clock.during(live.start());
+    try {
+      live.say("Show me the photo.");
+      await clock.pass(3_000);
+      live.state.activeStep = { text: 'Opening "lighthouse"', at: Date.now() };
+      await clock.pass(4_500);
+      live.state.activeStep = undefined;
+      await clock.pass(6_000);
+      const cues = live.appends("commentary").map((frame) => String(frame.content));
+      expect(cues).toHaveLength(3);
+      expect(cues[0]).toBe(firstBusyCue);
+      expect(cues[1]).toMatch(/running for [78] seconds .*started 4 seconds ago: "Opening/);
+      expect(cues[1]).toContain(String.raw`"Opening \"lighthouse\""`);
+      expect(cues[2]).toMatch(/running for 1[2-4] seconds/);
+      expect(cues[2]).not.toContain("lighthouse");
     } finally {
       live.gateway.closeAll();
     }
