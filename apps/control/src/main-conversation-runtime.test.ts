@@ -1184,6 +1184,27 @@ test("what is found to be kept out while the provider waits is not in the offer"
   expect(offered).not.toContain("submarine");
 });
 
+test("an offer made again limits the call by what that one holds", async () => {
+  const connectionEpoch = await connect("voice-1");
+  // Just accepted, so nothing says yet what it draws on.
+  append(ledger, "voice-1", {
+    type: "TaskAccepted",
+    payload: { title: "Water the ferns" },
+    taskId: "ferns",
+    source: "system",
+  });
+  const create = realtime.createCall.bind(realtime);
+  realtime.createCall = async (input) => {
+    // That is named while the provider hangs up an earlier call, before the offer is made.
+    recordSources(ledger.database, "voice-1", "ferns", []);
+    (input as { current?: () => LiveCallStart }).current!();
+    return create(input);
+  };
+  await openAiCall(runtime, "POST", { connectionEpoch });
+
+  expect(ledger.database.query("SELECT cause FROM hindsight_call_limits").all()).toEqual([]);
+});
+
 test.each(["brain", "t3"] as const)(
   "a %s task takes the words along as they may be told when it is sent",
   async (driver) => {

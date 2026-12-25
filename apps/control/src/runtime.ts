@@ -7557,7 +7557,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     ambientSources(ledger.database, sessionId, about, items),
                   ),
                 ];
-                isUnrecorded ||= parts.includes("unknown");
+                isUnrecorded = parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
               };
               const startContext = () => ({
