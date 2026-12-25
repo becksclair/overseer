@@ -65,6 +65,12 @@ async function updates(through: string, device?: string) {
   return conversationUpdatesSchema.parse(await response.json());
 }
 
+/** The content of a file, or the status if it is refused. */
+async function open(sessionId: string, id: string, device?: string) {
+  const response = await get(`/v1/sessions/${sessionId}/assets/${id}`, device);
+  return response.ok ? response.text() : response.status;
+}
+
 /** A device whose app is connected to a session. */
 async function connect(
   sessionId: string,
@@ -325,8 +331,8 @@ test("the phone line, a public persona and a revoked phone get nothing", async (
     sessionChannel: "phone_call",
   });
   const phone = await connect("phone-leg", { device: "phone" });
-  const guest = await connect("guest", { device: "tablet" });
-  ledger.conversation.leave("guest");
+  startSession(ledger, "guest", { device: "tablet", persona: "kate-public" });
+  const guest = await connect("guest", { device: "tablet", mode: "resume" });
   await Promise.all([line.others(), phone.others(), guest.others()]);
 
   turn("desk", "Between us");
@@ -345,6 +351,43 @@ test("the phone line, a public persona and a revoked phone get nothing", async (
   // What is said on the line is not part of the chat.
   turn("phone-line-native-1", "A caller");
   expect((await page()).events.map(({ sessionId }) => sessionId)).toEqual(["desk", "desk"]);
+});
+
+test("a phone opens a file of another leg only while its chat shows it", async () => {
+  const guest = { device: "tablet", persona: "kate-public" };
+  startSession(ledger, "desk");
+  startSession(ledger, "guest", guest);
+  const show = (sessionId: string, id: string, isShown = true) => {
+    ledger.database.run(
+      `INSERT INTO display_assets (id, session_id, mime, content) VALUES (?, ?, 'image/png', ?)`,
+      [id, sessionId, Buffer.from(id)],
+    );
+    if (isShown)
+      append(ledger, sessionId, {
+        type: "TaskDisplay",
+        taskId: `task-${id}`,
+        payload: { text: "", assets: [{ id, title: "Plan", kind: "image", mime: "image/png" }] },
+      });
+  };
+  show("desk", "plan");
+  show("desk", "draft", false);
+  show("guest", "caller");
+
+  expect(await open("desk", "plan", "phone")).toBe("plan");
+  expect(await open("desk", "draft", "phone")).toBe(404);
+  expect(await open("guest", "caller", "phone")).toBe(404);
+  // The files are there for the device that holds the session.
+  expect(await open("desk", "draft")).toBe("draft");
+  expect(await open("guest", "caller", "tablet")).toBe("caller");
+  expect(ledger.currentSessionConnection("desk")).toMatchObject({ connectionEpoch: 1 });
+
+  ledger.conversation.withhold("desk");
+  expect(await open("desk", "plan", "phone")).toBe(404);
+  expect(await open("desk", "plan")).toBe("plan");
+  recordSources(ledger.database, "desk", "task-plan", []);
+  expect(await open("desk", "plan", "phone")).toBe("plan");
+  revokePhone(ledger, "phone");
+  expect(await open("desk", "plan", "phone")).toBe(404);
 });
 
 /** A call in the leg of the phone, on which something was said. */

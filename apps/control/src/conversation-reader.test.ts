@@ -420,6 +420,10 @@ describe("a device that was away", () => {
     let { through } = conversation.page(DESKTOP);
     const before = new Set(history().map(({ id }) => id));
     converse(ledger, 2_500, { seed: 9, from: at(200) });
+    // All of this leg waits until the last part.
+    setSystemTime(new Date(at(20_000)));
+    startSession(ledger, "latest");
+    exchange(ledger, "latest", "Question", "Answer");
 
     const missed: string[] = [];
     for (let hasMore = true, parts = 0; hasMore; parts++) {
@@ -547,6 +551,23 @@ describe("after a secret was opened in a leg", () => {
     const [first] = conversation.page(PHONE_READER).events;
     expect(conversation.readThrough(PHONE_READER, "desk-one", 99)).toBe(first!.sequence + 2);
   });
+});
+
+test("what an objective works out stays in its own leg", () => {
+  startLegs(ledger);
+  exchange(ledger, "desk-one", "Question", "Answer");
+  exchange(ledger, "desk-two", "Step", "Finding");
+  const legs = () =>
+    new Set(
+      conversationReader(ledger)
+        .page(DESKTOP)
+        .events.map(({ sessionId }) => sessionId),
+    );
+  expect(legs()).toEqual(new Set(["desk-one", "desk-two"]));
+  ledger.database.run(
+    "UPDATE conversation_legs SET kind = 'objective' WHERE session_id = 'desk-two'",
+  );
+  expect(legs()).toEqual(new Set(["desk-one"]));
 });
 
 test("a file opens where the shared history shows it", () => {
