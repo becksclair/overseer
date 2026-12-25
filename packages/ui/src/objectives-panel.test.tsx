@@ -91,6 +91,7 @@ test("one objective says first what happens next, and last what it is based on",
     "Because: The shop takes returns until 10 March (corrected since)",
     "Your limits",
     "Up to €10 for postage",
+    "Spends at most €10",
     "How it started",
     "Send that lamp back for me",
     "You said this · Sunday, ",
@@ -105,10 +106,18 @@ test("what it needs from the owner stands before everything else", async () => {
   expectInOrder(plain(asks), [
     "Needs you",
     "Do you want the voucher or the money?",
+    "Please answer in the chat.",
     "What happens",
   ]);
   expect(asks.markup()).toContain("No check until this is settled");
-  expect(asks.markup()).not.toContain("> Pause");
+  // That would let it go on without the answer.
+  expect(asks.markup()).not.toContain("Go on");
+  const { objective } = objectiveScenes["needs-you"];
+  const paused = plain(
+    mount({}, { initialDetail: { objective: { ...objective, isPaused: true }, origin: null } }),
+  );
+  expectInOrder(paused, ["Paused", "It still needs your answer: The shop offers", "Go on"]);
+  expect(paused).not.toContain("Please answer in the chat.");
   expectInOrder(plain(scene("paused")), [
     "Paused",
     "Nothing happens until you let it go on.",
@@ -316,7 +325,7 @@ test("paused work and work without its first message only offer to go on", async
   };
   for (const objective of [
     { ...lampReturn, isPaused: true as const },
-    { ...lampReturn, isUnconfirmed: true as const },
+    objectiveScenes.removed.objective,
   ]) {
     const view = mount({ update }, { initialDetail: { objective, origin: null } });
     expect(view.markup()).not.toContain("> Pause");

@@ -3,6 +3,7 @@ import {
   type Objective,
   type ObjectiveEvidence,
   type ObjectiveInterval,
+  type ObjectiveLimit,
   type ObjectiveOutput,
   type ObjectiveStep,
   type ObjectiveSummary,
@@ -109,6 +110,10 @@ export function sourcesText({ sources }: Pick<ObjectiveEvidence, "sources">): st
     .map(({ kind, name }) => (name ? `${SOURCE_NAMES[kind]}: ${name}` : SOURCE_NAMES[kind]))
     .join(", ");
 }
+
+/** The amount that counts, which can differ from the words beside it. */
+export const amountText = ({ max, currency }: NonNullable<ObjectiveLimit["spend"]>): string =>
+  max.toLocaleString([], { style: "currency", currency, trailingZeroDisplay: "stripIfInteger" });
 
 export const counted = (count: number, one: string, many = `${one}s`): string =>
   `${count} ${count === 1 ? one : many}`;

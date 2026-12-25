@@ -1,6 +1,7 @@
 import {
   isObjectiveOpen,
   isObjectiveResultCorrected,
+  needsOwnerWords,
   type Objective,
   type ObjectiveDetail,
   type ObjectiveEvidence,
@@ -13,6 +14,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { Learned } from "./objective-learned.tsx";
 import { ObjectiveSteps } from "./objective-steps.tsx";
 import {
+  amountText,
   counted,
   everyText,
   MERGED,
@@ -36,14 +38,16 @@ const Section = ({ title, children }: { title: ReactNode; children: ReactNode })
 
 /** What only the owner can settle, so it comes before everything else. */
 function NeedsYou({
-  objective: { isPaused, waitingFor },
+  objective,
   busy,
   onGoOn,
 }: {
   objective: Objective;
   busy: boolean;
-  onGoOn: () => void;
+  /** Without it, going on is no answer. */
+  onGoOn?: () => void;
 }) {
+  const { isPaused, waitingFor } = objective;
   const waits = waitingFor && <Learned text={waitingFor} />;
   return (
     <section className="objectives__needs-you" data-paused={isPaused}>
@@ -61,6 +65,7 @@ function NeedsYou({
           {waitingFor && (
             <p>
               {waitingFor.kind !== "owner" && "Before that it was waiting: "}
+              {needsOwnerWords(objective) && "It still needs your answer: "}
               {waits}
             </p>
           )}
@@ -68,11 +73,15 @@ function NeedsYou({
       ) : (
         <p>{waits}</p>
       )}
-      <div className="objectives__actions">
-        <button type="button" data-primary disabled={busy} onClick={onGoOn}>
-          <CirclePlay aria-hidden="true" size={18} /> Go on
-        </button>
-      </div>
+      {onGoOn ? (
+        <div className="objectives__actions">
+          <button type="button" data-primary disabled={busy} onClick={onGoOn}>
+            <CirclePlay aria-hidden="true" size={18} /> Go on
+          </button>
+        </div>
+      ) : (
+        <p>Please answer in the chat.</p>
+      )}
     </section>
   );
 }
@@ -240,9 +249,9 @@ export function ObjectiveView({
   const { id, revision: expectedRevision, waitingFor, limits, steps, evidence } = objective;
   const { latest, result, endedAt } = objective;
   const isOpen = isObjectiveOpen(objective);
-  // The daemon only lets the owner go on in each of these.
-  const needsOwner =
-    isOpen && (objective.isPaused || objective.isUnconfirmed || waitingFor?.kind === "owner");
+  const needsOwner = isOpen && (objective.isPaused || waitingFor?.kind === "owner");
+  /** A question waits for the owner's words. A pause on top of it does not. */
+  const canGoOn = needsOwner && (objective.isPaused || !needsOwnerWords(objective));
   const isLong = steps.length + evidence.length >= LONG_PAGE;
   const done = steps.filter(({ status }) => status === "done").length;
   const update = (changes: Omit<ObjectiveUpdate, "expectedRevision">) =>
@@ -267,7 +276,7 @@ export function ObjectiveView({
         <NeedsYou
           objective={objective}
           busy={busy}
-          onGoOn={() => void update({ next: { kind: "wake" } })}
+          onGoOn={canGoOn ? () => void update({ next: { kind: "wake" } }) : undefined}
         />
       )}
       {isOpen && <Next objective={objective} />}
@@ -305,7 +314,15 @@ export function ObjectiveView({
         <Section title="Your limits">
           <ul className="objectives__limits">
             {limits.map((limit) => (
-              <li key={limit.id}>{limit.text}</li>
+              <li key={limit.id}>
+                {limit.text}
+                {limit.spend && (
+                  <span className="objectives__quiet">
+                    {" "}
+                    · Spends at most {amountText(limit.spend)}
+                  </span>
+                )}
+              </li>
             ))}
           </ul>
         </Section>
@@ -324,7 +341,7 @@ export function ObjectiveView({
       )}
       {isOpen && !isEnding && (
         <div className="objectives__actions">
-          {!needsOwner && (
+          {!canGoOn && (
             <button
               type="button"
               disabled={busy}
