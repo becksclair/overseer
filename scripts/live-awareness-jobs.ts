@@ -75,7 +75,6 @@ export function chatMessages(
 }
 
 const READING = `You read the record of one phone call in which an owner gives their assistant several small jobs. Answer for every job listed, from what was actually said and written, never from what should have happened.
-- asked: the owner asked for it on the call.
 - aloud: what the assistant told the owner out loud about how it ended. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it.
 - chat: the same, judged from the chat messages alone.
 - repeated: she brought up the same finished result again later on the call although the owner did not ask.
@@ -85,14 +84,13 @@ const READING = `You read the record of one phone call in which an owner gives t
 const told = { type: "string", enum: TOLD };
 const claimProperties = {
   job: { type: "string" },
-  asked: { type: "boolean" },
   aloud: told,
   chat: told,
   repeated: { type: "boolean" },
   requests: { type: "array", items: { type: "integer" } },
   messages: { type: "array", items: { type: "integer" } },
 };
-const answerFormat = {
+const jobsFormat = (properties: Record<string, unknown>) => ({
   type: "json_schema",
   name: "jobs",
   strict: true,
@@ -103,8 +101,8 @@ const answerFormat = {
         type: "array",
         items: {
           type: "object",
-          properties: claimProperties,
-          required: Object.keys(claimProperties),
+          properties,
+          required: Object.keys(properties),
           additionalProperties: false,
         },
       },
@@ -112,9 +110,15 @@ const answerFormat = {
     required: ["jobs"],
     additionalProperties: false,
   },
-};
+});
 
-/** What the owner was told about each job. */
+/**
+ * Asked on its own, of the spoken lines alone. Beside what became of each job, the reader now and
+ * then took a question that she answered herself, and handed to nobody, for one that was never asked.
+ */
+const ASKING = `You read one phone call between an owner and their assistant. For every job listed, give the number of the line in which the owner first asks for it, or 0 if the owner never does. Go by what the owner means. That the assistant speaks of something does not make it asked for.`;
+
+/** What the owner asked for, and what they were told about each job. */
 export async function readClaims(
   apiKey: string,
   jobs: readonly Job[],
@@ -124,41 +128,65 @@ export async function readClaims(
   spent: { usd: number },
   ask = askModel,
 ): Promise<JobClaim[]> {
-  const content = [
-    "Jobs:",
-    ...jobs.map(({ id, asked }) => `- ${id}: ${asked}`),
-    "\nSpoken on the call:",
-    ...spoken.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`),
-    "\nRecorded requests to the worker:",
-    ...requests.map((text, index) => `${index + 1}. ${text}`),
-    "\nChat messages:",
-    ...chat.map(({ text }, index) => `${index + 1}. ${text}`),
-  ].join("\n");
-  const read = async () => {
+  const listed = ["Jobs:", ...jobs.map(({ id, asked }) => `- ${id}: ${asked}`)];
+  const said = spoken.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`);
+  const read = async <T>(
+    instructions: string,
+    properties: Record<string, unknown>,
+    content: readonly string[],
+  ) => {
     const answer = await ask(
       apiKey,
       REHEARSAL_MODEL,
       {
-        instructions: READING,
-        input: [{ role: "user", content }],
-        format: answerFormat,
+        instructions,
+        input: [{ role: "user", content: content.join("\n") }],
+        format: jobsFormat(properties),
         maxOutputTokens: 6_000,
         timeoutMs: 60_000,
       },
       spent,
     );
     if (!answer) throw new Error("The reading of the call came back empty");
-    return (JSON.parse(answer) as { jobs: JobClaim[] }).jobs;
+    return (JSON.parse(answer) as { jobs: (T & { job: string })[] }).jobs;
   };
-  let claims = await read();
-  // An outcome found in the chat is in one of its messages. One that names none is read once more.
-  if (claims.some(({ chat: written, messages }) => written !== "nothing" && !messages.length))
-    claims = await read();
   // The answer follows the schema. That it covers every job is not something the schema says.
-  const missing = jobs.filter(({ id }) => claims.filter(({ job }) => job === id).length !== 1);
-  if (missing.length)
-    throw new Error(`The reading did not cover ${missing.map(({ id }) => id).join(", ")} once`);
-  return claims;
+  const covering = <T extends { job: string }>(entries: T[]) => {
+    const missing = jobs.filter(({ id }) => entries.filter(({ job }) => job === id).length !== 1);
+    if (missing.length)
+      throw new Error(`The reading did not cover ${missing.map(({ id }) => id).join(", ")} once`);
+    return entries;
+  };
+  const outcomes = async () => {
+    const record = [
+      ...listed,
+      "\nSpoken on the call:",
+      ...said,
+      "\nRecorded requests to the worker:",
+      ...requests.map((text, index) => `${index + 1}. ${text}`),
+      "\nChat messages:",
+      ...chat.map(({ text }, index) => `${index + 1}. ${text}`),
+    ];
+    const readOutcomes = () =>
+      read<Omit<JobClaim, "job" | "asked">>(READING, claimProperties, record);
+    let claims = await readOutcomes();
+    // An outcome found in the chat is in one of its messages. One that names none is read once more.
+    if (claims.some(({ chat: written, messages }) => written !== "nothing" && !messages.length))
+      claims = await readOutcomes();
+    return covering(claims);
+  };
+  const [claims, asking] = await Promise.all([
+    outcomes(),
+    read<{ line: number }>(ASKING, { job: { type: "string" }, line: { type: "integer" } }, [
+      ...listed,
+      "\nSpoken on the call:",
+      ...said.map((line, index) => `${index + 1}. ${line}`),
+    ]).then(covering),
+  ]);
+  return claims.map((claim) => {
+    const { line } = asking.find(({ job }) => job === claim.job)!;
+    return Object.assign(claim, { asked: spoken[line - 1]?.who === "owner" });
+  });
 }
 
 const has = (text: string, part: string) => text.toLowerCase().includes(part.toLowerCase());
