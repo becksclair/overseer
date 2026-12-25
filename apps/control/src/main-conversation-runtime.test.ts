@@ -538,18 +538,16 @@ test("a recap that is taken back while a fork is made does not reach it", async 
   recap("monday", BEES);
 
   expect((await openAiCall(runtime, "POST", { connectionEpoch, forkPointerId })).ok).toBe(true);
-  const { forkFrom } = realtime.created.at(-1) as {
-    forkFrom?: { current(): LiveCallStart | undefined };
-  };
-  const before = forkFrom!.current()!;
+  const { current } = realtime.created.at(-1) as { current?: () => LiveCallStart | undefined };
+  const before = current!()!;
   expect(before.briefing).toContain("beekeeping");
   expect(before.effectiveLiveInstructions).toContain(before.briefing);
   reset(ledger, "monday");
-  const after = forkFrom!.current()!;
+  const after = current!()!;
   expect(JSON.stringify(after)).not.toContain("beekeeping");
   // The session itself is still the same, unless it is reset too.
   reset(ledger, "voice-1");
-  expect(forkFrom!.current()).toBeUndefined();
+  expect(current!()).toBeUndefined();
 });
 
 test("a memory of what someone else claimed is told as their claim, never as the owner's own", async () => {

@@ -1873,9 +1873,12 @@ export class OpenAiLiveGateway {
     forkFrom?: {
       providerSessionId: string;
       required: boolean;
-      /** Asked again before each use, since the provider takes its time. */
-      current?: () => LiveCallStart | undefined;
     };
+    /**
+     * What the call starts with now, or nothing if it may not start any more, as after a Reset.
+     * Asked right before each use, since the preparation and the provider take their time.
+     */
+    current?: () => LiveCallStart | undefined;
     onStored?: (providerSessionId: string) => void;
     voiceSessionId: string;
     sdp: string;
@@ -2045,16 +2048,19 @@ export class OpenAiLiveGateway {
         ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
       ],
     });
-    let instructions: string;
-    let sessionInput: Array<Record<string, unknown>>;
-    if (swapMode === "enter") {
-      // Pure Westworld host diagnostic partition: zero persona instructions, zero prior dialogue.
-      instructions = prompts.analysisMode.bareSessionInstructions(input.persona.assistantName);
-      sessionInput = [developerMessage(prompts.analysisMode.bareSessionEnterGreeting)];
-    } else if (recall) {
-      instructions = prompts.analysisMode.recallInstructions;
-      sessionInput = [developerMessage(prompts.analysisMode.exitTakeawayNote(recall))];
-    } else if (swapMode === "exit") {
+    const start = (): ReturnType<typeof opening> => {
+      if (swapMode === "enter")
+        // Pure Westworld host diagnostic partition: zero persona instructions, zero prior dialogue.
+        return {
+          instructions: prompts.analysisMode.bareSessionInstructions(input.persona.assistantName),
+          sessionInput: [developerMessage(prompts.analysisMode.bareSessionEnterGreeting)],
+        };
+      if (recall)
+        return {
+          instructions: prompts.analysisMode.recallInstructions,
+          sessionInput: [developerMessage(prompts.analysisMode.exitTakeawayNote(recall))],
+        };
+      if (swapMode !== "exit") return opening();
       // Clean pre-Analysis normal session: restored persona + tasks + register + capabilities, zero Analysis turns.
       const exitSections = [input.persona.effectiveLiveInstructions];
       if (effectiveTasks?.length) {
@@ -2065,22 +2071,24 @@ export class OpenAiLiveGateway {
       exitSections.push(`${prompts.registerPrefix} ${prompts.registerLines[restoredRegister]}`);
       if (exitCapabilitiesNote) exitSections.push(exitCapabilitiesNote);
       if (handoff) exitSections.push(prompts.analysisMode.recallAvailable);
-      instructions = exitSections.join("\n\n");
-      sessionInput = [
-        ...historyInput(history),
-        developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
-      ];
-    } else ({ instructions, sessionInput } = opening());
+      return {
+        instructions: exitSections.join("\n\n"),
+        sessionInput: [
+          ...historyInput(history),
+          developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
+        ],
+      };
+    };
+    let { instructions, sessionInput } = start();
     let briefing: string | undefined;
     const refreshStart = () => {
-      const { current } = input.forkFrom ?? {};
-      if (!current) return;
-      const start = current();
-      if (!start) throw new Error("Live fork failed to refresh current context");
-      const { effectiveLiveInstructions, ...told } = start;
-      ({ briefing } = start);
+      if (!input.current) return;
+      const current = input.current();
+      if (!current) throw new Error("The conversation changed while the call was starting");
+      const { effectiveLiveInstructions, ...told } = current;
+      ({ briefing } = current);
       input = { ...input, ...told, persona: { ...input.persona, effectiveLiveInstructions } };
-      ({ instructions, sessionInput } = opening());
+      ({ instructions, sessionInput } = start());
     };
     const generation = this.shutdownGeneration;
     const creation = new AbortController();
@@ -2209,13 +2217,13 @@ export class OpenAiLiveGateway {
       // Another creation may have received Retry-After while cleanup or
       // this fork was pending. Check again before each new offer.
       checkCooldown();
+      // From here to the offer nothing is awaited.
+      refreshStart();
       const fork = input.forkFrom ? await postFork() : undefined;
-      if (!fork) {
+      if (input.forkFrom && !fork) {
         signal.throwIfAborted();
-        if (input.forkFrom) {
-          checkCooldown();
-          refreshStart();
-        }
+        checkCooldown();
+        refreshStart();
       }
       const created =
         fork ??

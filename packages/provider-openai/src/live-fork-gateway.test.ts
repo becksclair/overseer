@@ -55,14 +55,14 @@ function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<
     forkFrom: {
       providerSessionId: "parent",
       required: false,
-      current: (): LiveCallStart | undefined => ({
-        effectiveLiveInstructions: "Be concise.",
-        briefing: "BRIEFING_TANGERINE",
-        greetingHint: "GREETING_VIOLET",
-        ownerBriefingCovers: undefined,
-        startup: { sources: [] },
-      }),
     },
+    current: (): LiveCallStart | undefined => ({
+      effectiveLiveInstructions: "Be concise.",
+      briefing: "BRIEFING_TANGERINE",
+      greetingHint: "GREETING_VIOLET",
+      ownerBriefingCovers: undefined,
+      startup: { sources: [] },
+    }),
     greetingHint: "GREETING_VIOLET",
   } as const;
   return { gateway, offers, bodies, sent, hangups, diagnostics, input };
@@ -238,7 +238,7 @@ test.each(["the fork", "the fallback offer"])(
         : new Response("{}", { status: 404 });
     });
     const current = () => ({
-      ...f.input.forkFrom.current()!,
+      ...f.input.current()!,
       briefing,
       effectiveLiveInstructions: `Be concise. ${briefing}`,
     });
@@ -246,7 +246,7 @@ test.each(["the fork", "the fallback offer"])(
       const { forkedFrom } = await f.gateway.createCall({
         ...f.input,
         persona: { ...f.input.persona, ...current() },
-        forkFrom: { ...f.input.forkFrom, current },
+        current,
       });
       expect(!!forkedFrom).toBe(sentIn === "the fork");
       const sent = [...f.sent, ...f.bodies.slice(1)].join("");
@@ -265,7 +265,9 @@ test("a strict checkpoint never falls back and a stale binding receives no refre
       await expect(
         f.gateway.createCall({
           ...f.input,
-          forkFrom: { ...f.input.forkFrom, required: true, current: () => undefined },
+          forkFrom: { ...f.input.forkFrom, required: true },
+          // It goes stale while the provider answers.
+          current: () => (f.offers.length ? undefined : f.input.current()),
         }),
       ).rejects.toThrow();
       expect(f.offers).toHaveLength(1);
@@ -276,3 +278,22 @@ test("a strict checkpoint never falls back and a stale binding receives no refre
     }
   }
 });
+
+test.each(["a fork", "a new session"])(
+  "what goes stale before the offer is not sent with %s",
+  async (sentIn) => {
+    const f = fixture();
+    try {
+      await expect(
+        f.gateway.createCall({
+          ...f.input,
+          ...(sentIn === "a new session" && { forkFrom: undefined }),
+          current: () => undefined,
+        }),
+      ).rejects.toThrow("The conversation changed");
+      expect(f.offers).toEqual([]);
+    } finally {
+      f.gateway.closeAll();
+    }
+  },
+);

@@ -757,8 +757,8 @@ export type OperatorRuntimeOptions = Omit<
       forkFrom?: {
         providerSessionId: string;
         required: boolean;
-        current?: () => LiveCallStart | undefined;
       };
+      current?: () => LiveCallStart | undefined;
       onStored?: (providerSessionId: string) => void;
       voiceSessionId: string;
       isMediaReconnect?: boolean;
@@ -7386,36 +7386,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       : ("unknown" as const),
                 },
               });
+              /** Asked right before each offer. After a Reset the call may not start with what was read. */
+              const current = (): LiveCallStart | undefined => {
+                const active = ledger.operatorGeneration(sessionId);
+                const isCurrent =
+                  !closing &&
+                  !creation.ended &&
+                  sessionTrustTier(sessionId) === "owner" &&
+                  active?.threadGeneration === binding.threadGeneration &&
+                  active.contextEpoch === binding.contextEpoch &&
+                  latestSessionOwnerEventId(ledger.database, sessionId) === effectiveOwnerEventId &&
+                  (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext));
+                if (!isCurrent) return;
+                if (ownerBriefing && ambient)
+                  ownerBriefing = ownerBriefingBuilder.refresh(
+                    ambient,
+                    ownerBriefing,
+                    ambient.slots.states(),
+                  );
+                return {
+                  effectiveLiveInstructions: ownerInstructions(),
+                  briefing: ownerBriefing?.instructionsBlock ?? "",
+                  ...startContext(),
+                };
+              };
               const call = await gateway.createCall({
-                ...(forkFrom && {
-                  forkFrom: {
-                    ...forkFrom,
-                    current: () => {
-                      const active = ledger.operatorGeneration(sessionId);
-                      const isCurrent =
-                        !closing &&
-                        !creation.ended &&
-                        sessionTrustTier(sessionId) === "owner" &&
-                        active?.threadGeneration === binding.threadGeneration &&
-                        active.contextEpoch === binding.contextEpoch &&
-                        latestSessionOwnerEventId(ledger.database, sessionId) ===
-                          effectiveOwnerEventId &&
-                        (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext));
-                      if (!isCurrent) return;
-                      if (ownerBriefing && ambient)
-                        ownerBriefing = ownerBriefingBuilder.refresh(
-                          ambient,
-                          ownerBriefing,
-                          ambient.slots.states(),
-                        );
-                      return {
-                        effectiveLiveInstructions: ownerInstructions(),
-                        briefing: ownerBriefing?.instructionsBlock ?? "",
-                        ...startContext(),
-                      };
-                    },
-                  },
-                }),
+                forkFrom,
+                ...(isOwnerSession && { current }),
                 ...(forkRevision &&
                   forkRegistry && {
                     onStored: (id: string) =>
