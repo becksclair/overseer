@@ -44,6 +44,7 @@ import {
   conversationControlMessageSchema,
   conversationPageSchema,
   conversationUpdatesSchema,
+  CONTROL_CALL_ELSEWHERE,
   CONTROL_TAKEN_OVER,
   computeCallConnectLatencyDeltas,
   draftCardControlMessageSchema,
@@ -1547,8 +1548,16 @@ const conversation = createConversation({
   timeline: chatTimeline,
   page: (request) =>
     readConversation(window.overseer.conversation.page(request), conversationPageSchema),
-  updates: (after) =>
-    readConversation(window.overseer.conversation.updates(after), conversationUpdatesSchema),
+  async updates(after) {
+    const updates = await readConversation(
+      window.overseer.conversation.updates(after),
+      conversationUpdatesSchema,
+    );
+    // It can be the one that kept this computer out.
+    if (updates.state === "current" && updates.calls.some(({ call }) => call.endedAt))
+      legConnection.wake();
+    return updates;
+  },
   onNewest(leg, events) {
     const sessionId = identity?.sessionId ?? leg.sessionId;
     workOf = sessionId;
@@ -1594,6 +1603,8 @@ function followSettings() {
 
 const RESTING_KEY = "overseer.desktop.resting";
 const RESTING_NOTICE = "Your other computer has the conversation now. Click or type here to go on.";
+const CALL_ELSEWHERE_NOTICE =
+  "Your other computer is in a call. What you write here is sent as soon as it ends.";
 const RESTING_READ_MS = 10_000;
 /**
  * Another computer took the conversation over, and keeps it until this one is used again. An app
@@ -1610,8 +1621,10 @@ function stopResting() {
   localStorage.removeItem(RESTING_KEY);
   void legConnection.check();
 }
+/** The last try to connect was refused, because another computer has a call. */
+let isCallElsewhere = false;
 function keepRestingChatCurrent() {
-  if (isResting && !document.hidden) void conversation.next().catch(() => {});
+  if ((isResting || isCallElsewhere) && !document.hidden) void conversation.next().catch(() => {});
 }
 setInterval(keepRestingChatCurrent, RESTING_READ_MS);
 
@@ -3239,7 +3252,8 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "event")
       handleControlEvent(message.event as EventEnvelope, message.replay === true);
     else if (message.type === "error") {
-      const error = message.error as { message?: string } | undefined;
+      const error = message.error as { code?: string; message?: string } | undefined;
+      if (error?.code === CONTROL_CALL_ELSEWHERE.code) return refuseForCall();
       const messageText = error?.message ?? "Control request failed";
       lateOutcomeClient.rejectAll(new Error(messageText));
       deliveryController.rejectPending(new Error(messageText));
@@ -3340,6 +3354,15 @@ function interruptSpeech() {
 
 /** The daemon answered, and does not want this connection. */
 class Refused extends Error {}
+/** Another computer is in a call. The app tries again by itself, now and then and once it ends. */
+function refuseForCall() {
+  isCallElsewhere = true;
+  conversation.rest(CALL_ELSEWHERE_NOTICE);
+  const refusal = new Refused(CALL_ELSEWHERE_NOTICE);
+  connectProblem = refusal;
+  connecting?.reject(refusal);
+  stopWaitingForControl?.();
+}
 const CONNECT_MS = 8_000;
 const REACH_MS = 10_000;
 /** The connection that is being made, until the daemon says that it is ready. */
@@ -3377,6 +3400,7 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
       }),
     ]);
     connectProblem = undefined;
+    isCallElsewhere = false;
   } catch (error) {
     connectProblem = error;
     await dropConnection();
@@ -3388,6 +3412,7 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
   updateComposerAvailability();
 }
 
+let stopWaitingForControl: (() => void) | undefined;
 /** Connects if there is no connection, and says why when that takes too long. */
 async function ensureControl(): Promise<OwningClientSession> {
   if (identity) return identity;
@@ -3395,9 +3420,13 @@ async function ensureControl(): Promise<OwningClientSession> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     legConnection.check(),
-    new Promise((resolve) => (timer = setTimeout(resolve, REACH_MS))),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, REACH_MS);
+      stopWaitingForControl = resolve;
+    }),
   ]);
   clearTimeout(timer);
+  stopWaitingForControl = undefined;
   const connected = identity as OwningClientSession | undefined;
   if (connected) return connected;
   throw connectProblem instanceof Refused
