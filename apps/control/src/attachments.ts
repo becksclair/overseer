@@ -32,6 +32,8 @@ async function statIfPresent(path: string) {
   }
 }
 
+export class UnsupportedAttachmentError extends Error {}
+
 export class AttachmentStore {
   readonly root: string;
   private initialized: Promise<void>;
@@ -116,7 +118,7 @@ export class AttachmentStore {
       const mime =
         mediaMime(prefix.subarray(0, prefixLength), input.filename) ??
         (validText ? "text/plain" : undefined);
-      if (!mime) throw new Error("Unsupported attachment type");
+      if (!mime) throw new UnsupportedAttachmentError("Unsupported attachment type");
       await handle.sync();
       await handle.close();
       input.assertLive?.();

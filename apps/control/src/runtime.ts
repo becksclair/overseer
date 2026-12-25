@@ -1417,11 +1417,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
   }
   const firstQueueRetryMs = options.recoveryRetryMs ?? 1_000;
-  // The first read can be blocked before we even know which request is oldest.
-  let queueRetry: ReturnType<typeof setTimeout> | undefined;
-  let queueRetryMs = firstQueueRetryMs;
-  /** Only the oldest held request owns a probe. Cancellation can replace it mid-probe. */
+  /**
+   * The backoff of each held request the operator could not take, by its `QueueHead` id. The empty
+   * id stands for a read that was blocked before we even knew which request is oldest.
+   */
+  const queueRetries = new Map<string, { ms: number; timer?: ReturnType<typeof setTimeout> }>();
+  /** Only the first request that can start owns a probe. Cancellation can replace it mid-probe. */
   type QueueHead = {
+    /** The request in its operator generation. */
+    id: string;
     task: TaskDispatch;
     threadGeneration: number;
     probing: boolean;
@@ -3449,7 +3453,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const holdTask = (command: CommandEnvelope): EventDraft[] | undefined => {
     if (command.type !== "TaskSteer" || sessionTrustTier(command.sessionId) !== "owner") return;
     if (ledger.operatorGeneration(command.sessionId)?.driver !== "brain") return;
-    if (slot.free && !queuedTask(command.sessionId)?.needsOwner) return;
+    const waits = ({ sessionId, needsOwner }: TaskDispatch) =>
+      needsOwner && sessionId === command.sessionId;
+    if (slot.free && !ledger.queuedTaskDispatches().some(waits)) return;
     return [
       taskAccepted(command, true),
       {
@@ -3463,11 +3469,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ];
   };
 
-  /** What a held request's turn starts with, or undefined while its owner is not connected. */
+  /**
+   * What a held request's turn starts with, or undefined while its owner is not connected. A phone
+   * call in the same conversation is not its owner.
+   */
   const heldRequest = (task: TaskDispatch) => {
     if (!task.needsOwner) return {};
     const context = service.currentDaemonToolContext(task.sessionId);
-    if (!context) return;
+    if (!context || sessionTrustTier(task.sessionId) !== "owner") return;
     const scope = { ...context, taskId: task.taskId, dispatchId: task.commandId };
     return { foregroundTools: { scope, trigger: "user" as const } };
   };
@@ -4193,7 +4202,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               spokenDesktop.run.fileScope?.correcting
                 ? "desktop_list_folder"
                 : lookup && desktopLookups[lookup].name;
-            if (claimed.needsOwner && driverOf(operator.target) === "brain" && !tools) {
+            if (
+              claimed.needsOwner &&
+              (currentTrustTier !== "owner" || (driverOf(operator.target) === "brain" && !tools))
+            ) {
               // Its owner left as its turn came, so it goes back to waiting for them.
               unavailable = true;
               result = { ...NOT_SENT, commandId: claimed.commandId };
@@ -4304,7 +4316,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger.requeueTaskDispatch(claimed.commandId);
       options.workGraph?.markDirty(claimed.sessionId);
       slot.endTask(claimed);
-      if (queueHead?.task.commandId === claimed.commandId) retryQueue();
+      if (queueHead?.task.commandId === claimed.commandId) retryQueue(queueHead.id);
       return;
     }
     // A held task leaves the queue for good once the operator may have it.
@@ -8516,40 +8528,53 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         error instanceof SQLiteError &&
         /^SQLITE_(?:BUSY(?:_[A-Z]+)?|LOCKED_SHAREDCACHE)$/.test(error.code ?? "")
       )
-        retryQueue();
+        retryQueue(queueHead?.id);
       throw error;
     }
   }
 
+  /**
+   * The oldest held request that can be tried now. One that waits for its owner to come back lets
+   * the others pass. So does one whose operator is out of reach, except that a conversation keeps
+   * its order, and so do the requests held for the same T3 Code outage.
+   */
   function currentQueueHead(): QueueHead | undefined {
-    // One that waits for its owner to come back lets the others pass.
-    const task = ledger.queuedTaskDispatches().find(heldRequest);
-    const generation = task && ledger.operatorGeneration(task.sessionId);
-    if (
-      queueHead &&
-      queueHead.task.commandId === task?.commandId &&
-      queueHead.threadGeneration === generation?.threadGeneration
-    )
-      return queueHead;
-    clearTimeout(queueRetry);
-    queueRetry = undefined;
-    queueRetryMs = firstQueueRetryMs;
-    queueHead = undefined;
-    if (!task) return;
-    if (!generation) throw new Error("Queued task has no active operator generation");
-    queueHead = {
-      task,
-      threadGeneration: generation.threadGeneration,
-      probing: false,
-    };
-    return queueHead;
+    const waiting: TaskDispatch[] = [];
+    const ids = new Set<string>();
+    let head: QueueHead | undefined;
+    for (const task of ledger.queuedTaskDispatches()) {
+      const threadGeneration = ledger.operatorGeneration(task.sessionId)?.threadGeneration;
+      const id = `${task.commandId}:${threadGeneration}`;
+      ids.add(id);
+      if (head || !heldRequest(task)) continue;
+      if (queueRetries.get(id)?.timer) {
+        waiting.push(task);
+        continue;
+      }
+      if (
+        waiting.some(
+          (older) => older.sessionId === task.sessionId || (!older.needsOwner && !task.needsOwner),
+        )
+      )
+        continue;
+      if (threadGeneration === undefined)
+        throw new Error("Queued task has no active operator generation");
+      head = queueHead?.id === id ? queueHead : { id, task, threadGeneration, probing: false };
+    }
+    for (const [id, { timer }] of queueRetries) {
+      if (ids.has(id)) continue;
+      clearTimeout(timer);
+      queueRetries.delete(id);
+    }
+    queueHead = head;
+    return head;
   }
 
-  /** Probe only the FIFO head. A different head need never wait for an old probe to finish. */
+  /** Probe only the head. A different head need never wait for an old probe to finish. */
   async function drainQueue(): Promise<void> {
     if (closing || !slot.free) return;
     const head = queueLedgerAccess(currentQueueHead);
-    if (!head || head.probing || queueRetry) return;
+    if (!head || head.probing) return;
     head.probing = true;
     let failure: { error: unknown } | undefined;
     try {
@@ -8564,24 +8589,26 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Cancel may already be committed even if its idle wake hasn't run yet.
     if (closing || queueHead !== head) return;
     if (queueLedgerAccess(currentQueueHead) !== head) return drainSoon();
-    if (queueRetry) return;
     if (failure) {
       if (!operatorUnreachable(failure.error)) options.onError?.(failure.error);
-      return retryQueue();
+      retryQueue(head.id);
+      return drainSoon();
     }
     const start = heldRequest(head.task);
     if (slot.free && start) await dispatchPending(head.task, start);
   }
 
-  /** Double the delay until this request leaves the queue, up to 30 seconds. */
-  function retryQueue(): void {
-    if (closing || queueRetry) return;
-    queueRetry = setTimeout(() => {
-      queueRetry = undefined;
+  /** Double this request's delay until it leaves the queue, up to 30 seconds. */
+  function retryQueue(id = ""): void {
+    const retry = queueRetries.get(id) ?? { ms: firstQueueRetryMs };
+    if (closing || retry.timer) return;
+    queueRetries.set(id, retry);
+    retry.timer = setTimeout(() => {
+      retry.timer = undefined;
       drainQueue().catch((error: unknown) => options.onError?.(error));
-    }, queueRetryMs);
-    queueRetry.unref?.();
-    queueRetryMs = Math.min(queueRetryMs * 2, 30_000);
+    }, retry.ms);
+    retry.timer.unref?.();
+    retry.ms = Math.min(retry.ms * 2, 30_000);
   }
 
   let abortRetry: ReturnType<typeof setTimeout> | undefined;
@@ -11686,7 +11713,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
       clearTimeout(recovery?.retry);
-      clearTimeout(queueRetry);
+      for (const { timer } of queueRetries.values()) clearTimeout(timer);
       queueHead = undefined;
       clearTimeout(abortRetry);
       if (slot.task) clearTimeout(slot.task.partialTimer);

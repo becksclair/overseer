@@ -126,7 +126,7 @@ import {
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
-import { AttachmentStore } from "./attachments.ts";
+import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
 import {
   DEFAULT_SFACE_MODEL_NAME,
@@ -2414,7 +2414,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           return json({ attachment: meta }, 201);
         } catch (error) {
-          return requestFailure(error, "invalid_request", 400);
+          const status = error instanceof UnsupportedAttachmentError ? 415 : 400;
+          return requestFailure(error, "invalid_request", status);
         }
       }
       const isActiveCameraConnection = (
@@ -5367,6 +5368,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 livePersona: { provider: "openai", voice: openAiVoice },
               }),
             );
+            // A client may resume past the event that said a request waits.
+            const tasks = ledger
+              .queuedTaskDispatches()
+              .filter(({ sessionId }) => sessionId === init.sessionId)
+              .map(({ taskId, instruction }) => ({ taskId, title: instruction.slice(0, 120) }));
+            if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));
             if (generation)
               for (const delivery of ledger.recoverPendingLateOutcomeDeliveries({
                 voiceSessionId: init.sessionId,

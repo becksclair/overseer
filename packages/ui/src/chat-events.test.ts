@@ -164,6 +164,23 @@ test("requests held until T3 Code answers stay out of the way of new work, and e
   expect(held.stopTarget(undefined)).toBeUndefined();
 });
 
+test("what already waited when the app connects is listed once, and leaves as usual", () => {
+  const held = createHeldTasks();
+  const waiting = [
+    { taskId: "first", title: "Fix the build" },
+    { taskId: "second", title: "Count the files" },
+  ];
+  held.restore(waiting);
+  const accepted = event("TaskAccepted", { title: "Fix the build", queued: true });
+  held.apply({ ...accepted, taskId: "first" });
+  held.restore(waiting);
+  expect(held.list()).toEqual(waiting);
+  expect(held.stopTarget(undefined)).toBe("second");
+
+  held.apply({ ...event("TaskCancelled", {}), taskId: "second" });
+  expect(held.list()).toEqual(waiting.slice(0, 1));
+});
+
 test("an operator reply belongs to the held request that started, not the newest one held", () => {
   const feed = createChatProjection();
   const on = (type: EventEnvelope["type"], payload: unknown, taskId: string) =>

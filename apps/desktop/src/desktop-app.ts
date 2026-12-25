@@ -64,6 +64,7 @@ import {
   sessionPlanSuccessResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
 import type {
   ActionApprovalControlMessage,
@@ -563,6 +564,9 @@ let stagedReminderMove: ReminderMoveControlMessage | undefined;
 let activeTaskId: string | undefined;
 /** Requests that wait: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
+const WAITING_SESSION_KEY = "overseer.waiting-session";
+/** The conversation that still had messages waiting when the app was last closed. */
+let leftWaiting = localStorage.getItem(WAITING_SESSION_KEY);
 const renderWaitingMessages = createWaitingMessages(element("#waiting-messages"), cancelTask);
 let pendingSubmissionTaskId: string | undefined;
 type ComposerAttachment = ComposerFenceFile & {
@@ -1400,11 +1404,11 @@ async function refreshServiceStatus() {
   try {
     const { online } = await window.overseer.service.health();
     setServiceStatus(online);
-    if (online && !identity && activeTaskId && !running) {
+    if (online && !identity && heldTasks.stopTarget(activeTaskId) && !running) {
       // An unacknowledged command may already be reconciling over a new socket.
-      const taskId = activeTaskId;
+      const taskId = heldTasks.stopTarget(activeTaskId);
       await controlCommandTask;
-      if (activeTaskId === taskId && !running && !identity)
+      if (heldTasks.stopTarget(activeTaskId) === taskId && !running && !identity)
         await ensureComposerControl().catch(() => {
           // Retry on the next daemon health check while this task still needs its result.
         });
@@ -2532,7 +2536,10 @@ function updateComposerAvailability() {
   const btwQuestion = parseBtwCommand(taskInput.value);
   const canBtw = btwQuestion !== null && !deleting;
   const hasText = taskInput.value.trim().length > 0;
-  renderWaitingMessages(heldTasks.list());
+  const waiting = heldTasks.list();
+  renderWaitingMessages(waiting);
+  if (identity && waiting.length) localStorage.setItem(WAITING_SESSION_KEY, identity.sessionId);
+  else if (identity) localStorage.removeItem(WAITING_SESSION_KEY);
   const thinking =
     !!activeTaskId && !!identity && !pendingApproval && !pendingQuestion
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
@@ -2640,6 +2647,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
   activeTaskId = undefined;
+  pendingSubmissionTaskId = undefined;
   heldTasks.clear();
   pendingApproval = undefined;
   pendingQuestion = undefined;
@@ -3027,10 +3035,18 @@ async function refreshSessionCatalog() {
     await resolveSelectedCatalogRecord();
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
       renderSessionCatalog();
+      reopenWaitingConversation();
     }
   } catch (error) {
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) throw error;
   }
+}
+
+/** A waiting message runs only while its owner is connected, so a relaunch goes back to it. */
+function reopenWaitingConversation() {
+  const item = catalogState().sessions.find(({ sessionId }) => sessionId === leftWaiting);
+  leftWaiting = null;
+  if (item?.hasOutstandingWork && !identity && !running && !openingComposer) openCatalogItem(item);
 }
 
 async function loadMoreSessionCatalog() {
@@ -3261,7 +3277,7 @@ function queueCommand<T>(send: () => Promise<T>) {
 
 /** Whether a message is on its way that the daemon has not accepted yet. */
 function submittingTask() {
-  return pendingSubmissionTaskId !== undefined && activeTaskId !== undefined;
+  return pendingSubmissionTaskId !== undefined;
 }
 
 async function delegate(submit: (taskId: string) => Promise<unknown>, canWait = false) {
@@ -3285,6 +3301,7 @@ async function delegate(submit: (taskId: string) => Promise<unknown>, canWait = 
 
 function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
+  if (pendingSubmissionTaskId === taskId) pendingSubmissionTaskId = undefined;
   actionApprovalCard.clearPending(taskId);
   draftCard.clearPending(taskId);
   reminderPauseCard.clearPending(taskId);
@@ -3543,6 +3560,9 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "PluginsChanged") {
       const parsed = pluginsChangedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
+    } else if (message.type === "waiting_tasks") {
+      heldTasks.restore(waitingTasksControlMessageSchema.parse(message).tasks);
+      updateComposerAvailability();
     } else if (message.type === "session.plan") {
       const parsed = sessionPlanControlMessageSchema.parse(message);
       planChecklist.updatePlan(parsed.sessionId, parsed.plan);

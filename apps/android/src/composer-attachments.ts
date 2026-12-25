@@ -1,6 +1,6 @@
 /** Why a file was not attached. The native side passes on only the daemon's status. */
 export function uploadProblem(filename: string, error: unknown) {
-  return (error as { code?: unknown }).code === "HTTP_400"
+  return (error as { code?: unknown }).code === "HTTP_415"
     ? `${filename} was not sent. Overseer does not support this type of file. Remove it to send the rest.`
     : `${filename} was not sent. Check the connection and try again.`;
 }

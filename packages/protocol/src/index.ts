@@ -2814,6 +2814,15 @@ export const owningClientSessionSchema = z
   .strict();
 
 export type OwningClientSession = z.infer<typeof owningClientSessionSchema>;
+
+/** The requests that already waited in the session when its owner connected, oldest first. */
+export const waitingTasksControlMessageSchema = z
+  .object({
+    type: z.literal("waiting_tasks"),
+    tasks: z.array(z.object({ taskId: z.string().min(1), title: z.string() }).strict()),
+  })
+  .strict();
+
 export type VoiceWorkStatus = {
   voiceSessionId: string;
   recipientId: string;

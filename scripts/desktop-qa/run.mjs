@@ -634,6 +634,12 @@ async function proveMedia(page, lines) {
   await page.waitForFunction(() => document.querySelectorAll("#waiting-messages li").length === 1);
   assert.match(await waiting.innerText(), /What day is it\?/);
   assert(await page.locator("#cancel-task").isEnabled(), "Stop still ends the running work");
+
+  await page.reload();
+  await waiting.first().waitFor();
+  assert.equal(await waiting.count(), 1);
+  assert.match(await waiting.innerText(), /What day is it\?/);
+  await shot("waiting-after-relaunch");
 }
 
 async function proveBrainComposer(page) {

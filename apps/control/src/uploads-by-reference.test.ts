@@ -5,7 +5,11 @@
 import { expect, test } from "bun:test";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
-import { FIREWORKS_BRAIN_MODEL, type OperatorToolBinding } from "@overseer/operator-contract";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  type OperatorToolBinding,
+  OperatorUnavailableError,
+} from "@overseer/operator-contract";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -61,6 +65,8 @@ async function startUploads() {
     workers.push({ prompt, task: "" });
     return createSubagent(agentId, selection, prompt, options);
   };
+  /** Conversations whose provider is out of reach, and those that are a phone call. */
+  const [outages, phoneCalls] = [new Set<string>(), new Set<string>()];
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
   async function startDaemon() {
     const coordinator = new BrainSubagentCoordinator({
@@ -87,9 +93,16 @@ async function startUploads() {
       },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
     );
+    const probe = operators.probeGeneration.bind(operators);
+    operators.probeGeneration = async (id, generation) => {
+      if (outages.has(id)) throw new OperatorUnavailableError("unreachable");
+      await probe(id, generation);
+    };
     ({ runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
       operators,
       brainSubagents: coordinator,
+      isPhoneCallSession: (id) => phoneCalls.has(id),
+      recoveryRetryMs: 50,
     }));
   }
   await startDaemon();
@@ -123,19 +136,18 @@ async function startUploads() {
     onCleanup(() => socket.close());
     return {
       socket,
-      async upload(filename: string, body: string | Uint8Array<ArrayBuffer>) {
-        const response = await fetch(
-          `http://127.0.0.1:${port}/v1/sessions/${sessionId}/attachments`,
-          {
-            method: "POST",
-            headers: {
-              "x-client-id": clientId,
-              "x-connection-epoch": String(socket.epoch),
-              "x-filename": filename,
-            },
-            body,
+      post: (filename: string, body: string | Uint8Array<ArrayBuffer>) =>
+        fetch(`http://127.0.0.1:${port}/v1/sessions/${sessionId}/attachments`, {
+          method: "POST",
+          headers: {
+            "x-client-id": clientId,
+            "x-connection-epoch": String(socket.epoch),
+            "x-filename": filename,
           },
-        );
+          body,
+        }),
+      async upload(filename: string, body: string | Uint8Array<ArrayBuffer>) {
+        const response = await this.post(filename, body);
         expect(response.status).toBe(201);
         return ((await response.json()) as { attachment: { id: string } }).attachment.id;
       },
@@ -198,6 +210,9 @@ async function startUploads() {
     ]);
   return {
     owner,
+    ledger,
+    outages,
+    phoneCalls,
     received: messenger.received,
     workers,
     stored,
@@ -436,6 +451,82 @@ test("a waiting message survives a restart and runs once its owner is back", asy
   expect(uploads.received).toEqual([Buffer.from("Menu").toString("base64")]);
 }, 20_000);
 
+test("a conversation whose provider is down keeps its order and holds up no other", async () => {
+  const { uploads, owner, finish } = await busyOwner();
+  uploads.outages.add("busy");
+  await owner.leave("second", "Second", []);
+  const other = await uploads.owner("other");
+  await other.leave("other", "What day is it?", []);
+
+  finish();
+  await until(() => uploads.state("other") === "completed");
+  expect(uploads.state("second")).toBe("queued");
+
+  // She is free, but what the owner said on a call and typed since still waits behind it.
+  const spoken = task("busy", owner.socket.epoch, "third", "Third");
+  uploads.ledger.commitCommand(spoken, () => [], undefined, undefined, undefined, { queued: true });
+  await owner.leave("fourth", "Fourth", []);
+  await other.say("again", "And tomorrow?", [], []);
+  expect(uploads.state("second")).toBe("queued");
+
+  const asked = uploads.requests.length;
+  uploads.outages.clear();
+  await until(() => uploads.state("fourth") === "completed");
+  const said = uploads.requests.slice(asked).map(({ text }) => text);
+  expect(said.map((text) => /Fourth|Third|Second/.exec(text)?.[0])).toEqual([
+    "Second",
+    "Second",
+    "Second",
+  ]);
+  expect(said.map((text) => [text.includes("Third"), text.includes("Fourth")])).toEqual([
+    [false, false],
+    [true, false],
+    [true, true],
+  ]);
+}, 20_000);
+
+test("a waiting message never runs in a phone call, and holds up no other", async () => {
+  const { uploads, owner, finish } = await busyOwner();
+  await owner.leave("send", "Plan tomorrow", []);
+  const other = await uploads.owner("other");
+  await other.leave("other", "What day is it?", []);
+  uploads.phoneCalls.add("busy");
+
+  finish();
+  await until(() => uploads.state("other") === "completed");
+  expect(uploads.state("send")).toBe("queued");
+  expect(JSON.stringify(uploads.requests)).not.toContain("Plan tomorrow");
+
+  uploads.phoneCalls.clear();
+  await uploads.owner("busy");
+  await until(() => uploads.state("send") === "completed");
+}, 20_000);
+
+test("an app that reconnects learns what still waits in its conversation", async () => {
+  const { uploads, owner, finish } = await busyOwner();
+  const waiting = ({ socket }: typeof owner) =>
+    socket.messages.filter(({ type }) => type === "waiting_tasks");
+  await owner.leave("send", "Plan tomorrow", []);
+  await owner.leave("thanks", "Thanks", []);
+  expect(waiting(owner)).toEqual([]);
+
+  const back = await uploads.owner("busy");
+  await until(() => back.socket.messages.some(({ type }) => type === "event"));
+  expect(waiting(back)).toEqual([
+    {
+      type: "waiting_tasks",
+      tasks: [
+        { taskId: "task-send", title: "Plan tomorrow" },
+        { taskId: "task-thanks", title: "Thanks" },
+      ],
+    },
+  ]);
+  expect(waiting(await uploads.owner("other"))).toEqual([]);
+
+  finish();
+  await until(() => uploads.state("thanks") === "completed");
+}, 20_000);
+
 test("audio and video are passed on unread, and never opened", async () => {
   const uploads = await startUploads();
   const owner = await uploads.owner("media");
@@ -456,4 +547,11 @@ test("audio and video are passed on unread, and never opened", async () => {
   expect(opened?.text).toContain("You cannot hear audio or watch video");
   expect(opened?.tools).toContain("spawn_agent");
   expect(uploads.received).toEqual([clip.toString("base64")]);
+}, 20_000);
+
+test("the app can tell a file she cannot take from an upload that went wrong", async () => {
+  const uploads = await startUploads();
+  const owner = await uploads.owner("types");
+  expect((await owner.post("tool.bin", new Uint8Array([0, 1, 2, 3]))).status).toBe(415);
+  expect((await owner.post("empty.txt", "")).status).toBe(400);
 }, 20_000);

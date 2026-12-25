@@ -44,6 +44,10 @@ export function createHeldTasks() {
     /** The task Stop cancels: the running one, otherwise the newest held request. */
     stopTarget: (running: string | undefined): string | undefined => running ?? held.at(-1)?.taskId,
     list: (): readonly HeldTask[] => held,
+    /** Adds what already waited when this client connected. */
+    restore(tasks: readonly HeldTask[]) {
+      for (const task of tasks) if (position(task.taskId) < 0) held.push(task);
+    },
     clear: () => void held.splice(0),
   };
 }
