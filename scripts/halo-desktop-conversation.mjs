@@ -158,7 +158,8 @@ export function installDesktop(data) {
       qa.sent.push(message);
       const command = message.command ?? message;
       if (message.type === "SessionReset") qa.resetIn = connected;
-      if (command.type === "TaskCancel") await qa.slowReceipt;
+      if (command.type === "TaskCancel" && (await qa.slowReceipt) === "lost")
+        return { sent: false, uncertain: true, reason: "Nobody answered." };
       if (command.type !== "TaskSteer") return { sent: true };
       const { taskId, payload } = command;
       const taken =
@@ -509,6 +510,31 @@ export async function proveLegs(page, { served, theme, picture, closeSettings })
   assert.equal(later.sessionId, NEW);
   daemon.add(OWN, "TaskCancelled", { reason: "Cancelled from desktop" }, { taskId: "ice" });
   await event("TaskCompleted", {}, later.taskId);
+
+  // A Stop worked, but its answer was lost. The app goes back to its part to ask, though another one
+  // is next by now. That is no way for a side question.
+  await event("TaskAccepted", { title: "Look up the fog" }, "fog");
+  await page.evaluate(() => (window.qaCall.slowReceipt = Promise.resolve("lost")));
+  name(OWN);
+  daemon.hasNewSettings = true;
+  await page.evaluate(() => (window.qaCall.refusesReads = "all"));
+  const before = (await connects(page)).length;
+  await page.locator("#cancel-task").click();
+  await page.locator('#connection-status[data-online="false"]').waitFor({ state: "attached" });
+  await write("/btw Is it foggy there?");
+  const dialog = page.getByRole("dialog", { name: "Side question" });
+  await dialog.getByText("Thinking…").waitFor();
+  daemon.add(NEW, "TaskCancelled", { reason: "Cancelled from desktop" }, { taskId: "fog" });
+  await page.evaluate(() => {
+    window.qaCall.slowReceipt = undefined;
+    window.qaCall.refusesReads = undefined;
+  });
+  await dialog.getByRole("alert").getByText("Try again in a moment.").waitFor();
+  assert.equal((await connects(page))[before].sessionId, NEW);
+  assert.equal(await input.inputValue(), "/btw Is it foggy there?");
+  daemon.hasNewSettings = false;
+  await input.fill("");
+  await page.getByRole("button", { name: "Dismiss side question" }).click();
 
   // What does not go through the outbox asks as well, and the lookup does so before its dialog.
   const aside = page.getByRole("dialog", { name: "Side question" });

@@ -109,7 +109,8 @@ export async function serveConversation(page, daemon) {
     served.daemon.add(sessionId, type, payload, { source: "system", ...extra }),
   );
   await page.exposeFunction("followLeg", (sessionId) => {
-    served.daemon.leg = { sessionId };
+    // With another voice it still names the next leg, whoever asks for something in an earlier one.
+    if (!served.daemon.hasNewSettings) served.daemon.leg = { sessionId };
   });
   // Takes each command once, and knows it again only over its own leg and as it was.
   await page.exposeFunction("takeCommand", (command, sessionId, isLookup) => {
