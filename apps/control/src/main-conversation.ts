@@ -9,7 +9,13 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
-import { hasSourceLabels, labelPointer, recordedSources } from "./source-labels.ts";
+import {
+  hasSourceLabels,
+  labelPointer,
+  recordedSources,
+  TITLE_ONLY,
+  titleOnly,
+} from "./source-labels.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -117,13 +123,36 @@ export const isPrivateWork = (
   kind: string,
   refId: string,
   among = "1",
-) => `EXISTS (
+) => `(EXISTS (
   SELECT 1 FROM work_sources w
   WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND ${among} AND (
     w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
     OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
       WHERE hidden.session_id = w.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
-        AND ${EVENT_TASK("hidden")} = w.source)))`;
+        AND ${EVENT_TASK("hidden")} =
+          CASE WHEN w.source GLOB '${TITLE_ONLY}*' THEN substr(w.source, ${TITLE_ONLY.length + 1})
+          ELSE w.source END)
+    ${hasSourceLabels(database) ? RECAPPED_WORDS_KEPT_OUT : ""}))${
+      hasSourceLabels(database) ? labelledKeptOut(sessionId, kind, refId) : ""
+    })`;
+
+/**
+ * A recap holds words of every task and turn that it names as a source. One that turns out to be
+ * kept out after the recap was written takes the recap with it. A title link brought no words, and
+ * has no labels of its own.
+ */
+const RECAPPED_WORDS_KEPT_OUT = `OR (w.kind = 'episode' AND EXISTS (SELECT 1 FROM source_labels label
+      WHERE label.session_id = w.session_id AND label.source = w.source
+        AND label.labels = '"kept-out"'))`;
+
+/**
+ * What a recap itself is labelled counts as well. A limit of its call can keep it out, which the
+ * labels of the single turns that it was written from do not show.
+ */
+const labelledKeptOut = (sessionId: string, kind: string, refId: string) => `
+  OR (${kind} = 'episode' AND EXISTS (SELECT 1 FROM context_pointers recap
+    WHERE recap.parent_session_id = ${sessionId} AND recap.ref_id = ${refId}
+      AND recap.kind IN ('episode', 'live_fork') AND recap.sources IS '"kept-out"'))`;
 
 /** The same for a pointer, given its own columns. */
 export const isPrivatePointer = (
@@ -175,7 +204,9 @@ export function createConversationTables(database: Database): void {
       cleared_through_sequence INTEGER NOT NULL DEFAULT 0 CHECK (cleared_through_sequence >= 0),
       withheld INTEGER NOT NULL DEFAULT 0 CHECK (withheld IN (0, 1)),
       -- The last event that the pointer of an archived session was written from.
-      archived_through_sequence INTEGER NOT NULL DEFAULT 0
+      archived_through_sequence INTEGER NOT NULL DEFAULT 0,
+      -- A hash of the replies that the archive holds back from its readers, if it holds any back.
+      archived_held_back TEXT NOT NULL DEFAULT ''
     ) STRICT;
     CREATE INDEX IF NOT EXISTS conversation_legs_conversation
       ON conversation_legs (conversation_id, session_id);
@@ -211,6 +242,16 @@ export function createConversationTables(database: Database): void {
       ON context_pointers (parent_pointer_id) WHERE parent_pointer_id IS NOT NULL;
   `);
   createLegReads(database);
+  if (
+    !database
+      .query(
+        "SELECT 1 FROM pragma_table_info('conversation_legs') WHERE name = 'archived_held_back'",
+      )
+      .get()
+  )
+    database.exec(
+      "ALTER TABLE conversation_legs ADD COLUMN archived_held_back TEXT NOT NULL DEFAULT ''",
+    );
   if (tableExists(database, "archived_transcripts")) return;
   // Only a deliberate search reads this. The automatic peek of a call never does.
   database.exec(`
@@ -288,7 +329,8 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
       `)
       .all(sessionId, kind, refId);
     for (const { pointer_id, reached } of pointers)
-      if (reached) withdrawPointer(database, pointer_id);
+      // Its own session can still open it. A recap that closes to that one too says so by its label.
+      if (reached) withdrawPointer(database, pointer_id, true);
     labelPointer(database, sessionId, kind, refId);
   });
 }
@@ -350,10 +392,10 @@ export function settleDelivery(
 /** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
 export function settleSource(database: Database, sessionId: string, source: string): void {
   for (const work of database
-    .query<{ kind: WorkKind; refId: string }, [string, string]>(
-      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source = ?",
+    .query<{ kind: WorkKind; refId: string }, [string, string, string]>(
+      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source IN (?, ?)",
     )
-    .all(sessionId, source))
+    .all(sessionId, source, titleOnly(source)))
     settleWork(database, { sessionId, ...work });
 }
 

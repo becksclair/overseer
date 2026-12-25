@@ -2,6 +2,7 @@ import { parseThreadId } from "./brain-transcript-store.ts";
 import {
   PointerDeltaTracker,
   pointerHandle,
+  pointersToldInIndex,
   type ContextPointerState,
   type UpsertContextPointerInput,
 } from "./context-pointers.ts";
@@ -198,13 +199,22 @@ export function brainPointerIndex(
       }
       refreshScopedPointers(ledger, id, threadGeneration);
       // Raw untrusted text belongs only in an explicit nonce-fenced, capture-excluding peek.
-      return tracker.consumePointerDeltaCue(
+      const listed = ledger.contextPointers.listPointers(id);
+      const cue = tracker.consumePointerDeltaCue(
         threadId,
-        ledger.contextPointers
-          .listPointers(id)
-          .map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
+        listed.map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
         { viewerSessionId: id },
       );
+      // It says what the session's own recaps say, so the thread has read the ones it has words of.
+      if (cue) {
+        const told = new Set(pointersToldInIndex(cue));
+        ledger.contextPointers.recordRead(
+          id,
+          threadId,
+          listed.filter((p) => p.parentSessionId === id && told.has(p.pointerId)),
+        );
+      }
+      return cue;
     },
   };
 }

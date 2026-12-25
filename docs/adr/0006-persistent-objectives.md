@@ -108,10 +108,11 @@ After the shared history and the one chat of ADR 0005, and before the unprompted
 
 ### Before it is switched on
 
-Step 1 and the timed wakes of step 2 are built but switched off: Kate has no tool for objectives, and no runner wakes them. Three things must be settled first.
+Step 1 and the timed wakes of step 2 are built but switched off: Kate has no tool for objectives, and no runner wakes them. Four things must be settled first.
 
 - **Another objective is read only through `read(id)`.** It puts that objective's turns and sources behind everything the reader writes, so that forgetting them reaches those texts too. A run has it. The main chat needs the same when Kate gets her tool. Text that arrives another way and is reported later is not covered.
 - **How many turns a run reports.** Each run carries on the turns that the objective already has, so the stamps grow with every check that reports a new one. An hourly check that reports one turn each time adds 8,760 a year to each new text, close to a megabyte. Report only turns whose content the run used, and set a bound that forgetting still respects.
+- **What a model reads of kept-out evidence.** `peek_context` gives an objective's text to a later call as it is stored, also what may repeat what a camera or a screen showed. Its texts have to follow [the rule for later models](../source-labels.md) first, like reports and helper pointers.
 - **Whether one kept-out check hides an objective for good.** A single source that is kept out of memory hides the whole objective from other sessions. Later runs have read that check and carry its label on, so it stays hidden after the check itself is replaced. Decide whether that is intended, or whether only the texts that rest on it stay hidden.
 
 ## Acceptance

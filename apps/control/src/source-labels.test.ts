@@ -11,6 +11,8 @@ import { linkWork } from "./main-conversation.ts";
 import {
   ambientSources,
   clearTurn,
+  hiddenReplies,
+  isHiddenReply,
   pluginSources,
   recordedSources,
   recordSources,
@@ -122,6 +124,67 @@ test("a reply and its recap are kept out from the limit of the call on, and only
   expect(kept()).toEqual([[chat], [chat], [chat]]);
 });
 
+test("the bulk check hides the same events of a session as the check of one", () => {
+  const { ledger } = openLedger();
+  const { database } = ledger;
+  const epoch = ledger.startSessionConnection("today", "openai", "desktop");
+  const events: { eventId: string; sequence: number; type: string; taskId: string | null }[] = [];
+  const said = (
+    type: "UserTurnFinal" | "AssistantTurnFinal" | "TaskAccepted" | "TaskCompleted",
+    eventId: string,
+    taskId: string | null = null,
+  ) => {
+    ledger.appendEvent("today", epoch, {
+      eventId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      type,
+      ...(taskId && { taskId }),
+      payload:
+        type === "TaskAccepted"
+          ? { title: "Look" }
+          : type === "TaskCompleted"
+            ? { summary: "Looked" }
+            : { turnId: eventId, text: "Words" },
+    } as Parameters<Ledger["appendEvent"]>[2]);
+    events.push({ eventId, sequence: ledger.sessionEventSequence("today"), type, taskId });
+  };
+  // One call over two connections, and one from before logical calls.
+  for (const providerSessionId of ["live-1", "live-2"])
+    ledger.usage.upsertVoiceUsage({
+      voiceSessionId: "today",
+      providerSessionId,
+      logicalCallId: "call",
+    });
+  said("AssistantTurnFinal", "voice:live-1:assistant:100");
+  said("UserTurnFinal", "voice:live-1:user:150");
+  said("AssistantTurnFinal", "voice:old:assistant:100");
+  limitCall(database, "today", "live-1", "context");
+  limitCall(database, "today", "old", "unrecorded");
+  said("AssistantTurnFinal", "voice:live-2:assistant:200");
+  said("UserTurnFinal", "voice:live-2:user:250");
+  said("AssistantTurnFinal", "voice:old:assistant:200");
+  said("UserTurnFinal", "voice:old:user:300");
+  recordSources(database, "today", "voice:old:user:300", "kept-out");
+  for (const [taskId, sources] of [
+    ["seen", "kept-out"],
+    ["plain", [chat]],
+  ] as const) {
+    said("TaskAccepted", `${taskId}:accepted`, taskId);
+    said("TaskCompleted", `${taskId}:completed`, taskId);
+    recordSources(database, "today", taskId, sources);
+  }
+
+  const isHidden = hiddenReplies(database, "today");
+  const hidden = events.filter(isHidden).map(({ eventId }) => eventId);
+  expect(hidden).toEqual(
+    events
+      .filter(({ eventId }) => isHiddenReply(database, "today", eventId))
+      .map(({ eventId }) => eventId),
+  );
+  expect(hidden).toEqual(["voice:live-2:assistant:200", "voice:old:user:300", "seen:completed"]);
+});
+
 test("what a pointer opens to brings its labels, and another session's only their kinds", async () => {
   const { ledger } = openLedger();
   startSession(ledger, "earlier");
@@ -145,7 +208,9 @@ test("what a pointer opens to brings its labels, and another session's only thei
 
   const own = pointerTools(ledger, "earlier");
   expect(await own.peek(labelled.pointerId)).toMatchObject({ sourceLabels: [chat] });
-  expect(await own.peek(keptOut.pointerId)).toMatchObject({ sourceLabels: "kept-out" });
+  // A recap that holds kept-out words is given to no later call, its own session's included.
+  expect(await own.peek(keptOut.pointerId)).not.toHaveProperty("sourceLabels");
+  expect(JSON.stringify(ledger.contextPointers.listPointers("earlier"))).not.toContain("vault");
   expect(await own.peek(old.pointerId)).toMatchObject({ sourceLabels: [] });
 
   // The other session can take its call back. A label of it that stayed must not say whose chat.
@@ -189,7 +254,9 @@ test("a ledger from before labels keeps everything, and nothing in it gets one",
     ALTER TABLE context_pointers DROP COLUMN sources;
     PRAGMA user_version = 81;
   `);
-  expect(ledger.contextPointers.getPointer(pointerId)).toEqual(before);
+  // Nothing is left of what was said about it, not even that it is unknown.
+  const { sources: _said, ...rest } = before!;
+  expect(ledger.contextPointers.getPointer(pointerId)).toEqual(rest);
   expect(recordedSources(ledger.database, "today", task)).toBe("unknown");
 
   recordSources(ledger.database, "today", task, [chat]);
@@ -238,6 +305,9 @@ test("what a call is told of its own accord brings the labels of what it was mad
     ledger.contextPointers.getPointer(recapOf(ledger, "today", topic, tasks).pointerId)!.refId;
   const labelled = recap("climbing", [club]);
   const old = recap("kites", []);
+  const unrecorded = recap("knots", []);
+  // A recap from before labels has nothing in the column. One written since says "unknown".
+  database.query("UPDATE context_pointers SET sources = NULL WHERE ref_id = ?").run(old);
   const told = (source: AmbientSource, ...keys: string[]) =>
     ambientSources(
       database,
@@ -247,6 +317,7 @@ test("what a call is told of its own accord brings the labels of what it was mad
     );
   expect(told("episodes", labelled, old)).toEqual([chat]);
   expect(told("episodes", old)).toEqual([]);
+  expect(told("episodes", labelled, unrecorded)).toBe("unknown");
 
   // Each report brings what its helper had read. One without that does not count as clean.
   const mail = { key: "helper-1", sources: [{ kind: "mail" as const }] };

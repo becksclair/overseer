@@ -10,6 +10,7 @@ import {
   KEEPS_TASK_OUT_OF_RECAPS,
   KEEPS_TASK_OUT,
 } from "./main-conversation.ts";
+import { hiddenReplies } from "./source-labels.ts";
 
 /** Who asks. A client connection is not enough: a phone names itself and is looked up each time. */
 export type HistoryReader = { kind: "admin" } | { kind: "device"; deviceId: string };
@@ -135,17 +136,28 @@ export function readConversationHistory(
   };
 }
 
+/** `isHidden`: a reply whose words a model may not be shown. */
+export type SharedMessage = SessionChatMessage & { isHidden?: true };
+
 /** What one leg shares with the others up to an event, oldest first. A model reads it, so what a
  * Reset cleared is not there. The owner finds it in `readConversationHistory` or the session. */
 export function readSharedMessages(
   database: Database,
   sessionId: string,
   through = Number.MAX_SAFE_INTEGER,
-): SessionChatMessage[] {
+): SharedMessage[] {
   const cleared = readCleared(database, sessionId);
   const events = database
-    .query<Pick<EventRow, "sequence" | "begun"> & { eventId: string }, [string, number]>(`
-      SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun
+    .query<
+      Pick<EventRow, "sequence" | "begun"> & {
+        eventId: string;
+        type: string;
+        taskId: string | null;
+      },
+      [string, number]
+    >(`
+      SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun, e.event_type AS type,
+        json_extract(e.envelope_json, '$.taskId') AS taskId
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
       WHERE e.session_id = ? AND e.sequence <= ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
         AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
@@ -155,5 +167,10 @@ export function readSharedMessages(
     .filter((event) => !cleared.hides(event));
   if (events.length === 0) return [];
   const messages = projectEvents(database, sessionId, events);
-  return events.flatMap(({ sequence }) => messages.get(sequence) ?? []);
+  const isHidden = hiddenReplies(database, sessionId);
+  return events.flatMap((event) => {
+    const message = messages.get(event.sequence);
+    if (!message) return [];
+    return isHidden(event) ? Object.assign(message, { isHidden: true as const }) : message;
+  });
 }

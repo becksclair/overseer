@@ -3,13 +3,16 @@ import {
   areNamed,
   joinSources,
   sourcesSchema,
+  voiceTurnLeg,
   type ContextSnapshot,
   type SourceKind,
   type Sources,
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
-import { isLimitedReply, liftLimit } from "./call-limits.ts";
+import { callLimit, keptOutLimits, liftLimit, replyLimit } from "./call-limits.ts";
 import { legChanged } from "./leg-changes.ts";
+import { withdrawPointer } from "./leg-reads.ts";
+import { UsageStore } from "./usage-store.ts";
 
 /** What plugins read that have a kind of their own. */
 const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
@@ -79,11 +82,11 @@ export function ambientSources(
     return joinSources(
       items.map(({ key }) => {
         const found = recap.get(sessionId, key);
-        const sources = parseSources(found?.sources ?? null);
-        // The owner's own recaps never ended the capture of replies, so one from before labels
-        // does not either.
-        if (sources === "unknown") return [];
-        return found?.isOwn ? sources : lentSources(sources);
+        // The owner's own recaps never ended the capture of replies, so one from before labels,
+        // which says nothing, does not either. One written since can say that it is unknown.
+        if (!found || found.sources === null) return [];
+        const sources = parseSources(found.sources);
+        return found.isOwn ? sources : lentSources(sources);
       }),
     );
   }
@@ -145,79 +148,266 @@ export function parseSources(labels: string | null): Sources {
   }
 }
 
-/** What was recorded for a task, spoken turn, helper or message itself. */
-function ownSources(database: Database, sessionId: string, source: string): Sources {
-  if (!hasSourceLabels(database)) return "unknown";
-  const row = database
+/**
+ * For SQL over an attached ledger, where `d` is a task's dispatch: its words are not kept from a
+ * later model. A ledger without labels has nothing recorded that would keep them.
+ */
+export const isToldTask = (database: Database): string =>
+  database.query("SELECT 1 FROM ledger.sqlite_schema WHERE name = 'source_labels'").get()
+    ? `NOT EXISTS (SELECT 1 FROM ledger.source_labels l WHERE l.session_id = d.session_id
+        AND l.source = d.task_id AND l.labels = '"kept-out"')`
+    : "TRUE";
+
+const readLabels = (database: Database, sessionId: string, source: string): string | null =>
+  database
     .query<{ labels: string }, [string, string]>(
       "SELECT labels FROM source_labels WHERE session_id = ? AND source = ?",
     )
-    .get(sessionId, source);
-  return parseSources(row?.labels ?? null);
+    .get(sessionId, source)?.labels ?? null;
+
+/** What was recorded for a task, spoken turn, helper or message itself. */
+const ownSources = (database: Database, sessionId: string, source: string): Sources =>
+  hasSourceLabels(database) ? parseSources(readLabels(database, sessionId, source)) : "unknown";
+
+/**
+ * What a task, spoken turn, helper or message drew on. Unknown if nobody recorded it. A reply from
+ * after a limit of its call draws on what the limit says too.
+ */
+export function recordedSources(database: Database, sessionId: string, source: string): Sources {
+  const limit = replyLimit(database, sessionId, source);
+  const own = ownSources(database, sessionId, source);
+  return limit ? joinSources([limit, own]) : own;
+}
+
+export const TITLE_ONLY = "title:";
+
+/**
+ * A link from a piece of work to a task of which it holds only the title. Keeping the task out
+ * later still hides the work, but what the task drew on is not what the work drew on.
+ */
+export const titleOnly = (taskId: string) => `${TITLE_ONLY}${taskId}`;
+
+/**
+ * What to link a recap to, given all that it was written from. One that was written from no words,
+ * as when a Reset cleared them all, draws on nothing, which a recap without a source cannot say.
+ */
+export function recapLinks(
+  database: Database,
+  sessionId: string,
+  sources: readonly string[],
+): readonly string[] {
+  if (sources.some((source) => !source.startsWith(TITLE_ONLY))) return sources;
+  recordSources(database, sessionId, "nothing", []);
+  return [...sources, "nothing"];
+}
+
+/** What a later reader finds in the place of words that it does not get. */
+export const REPLY_NOT_SHOWN = "(This reply is not shown here.)";
+
+/** The call that a connection belongs to. One from before logical calls is its own. */
+const callOf = (database: Database, sessionId: string, leg: string): string =>
+  new UsageStore(database).logicalCallForLeg(sessionId, leg) ?? leg;
+
+/*
+ * What a model that reads after a call does not get, as it may repeat what a camera, a screen or
+ * another private source showed: a spoken reply, or what a task said about its work, that is
+ * `kept-out`. What nobody recorded anything for, as before there were labels, is told as before.
+ * The request and the title stay, and the owner's own history keeps every word. The call that goes
+ * on, `currentCallId`, keeps what it said.
+ */
+
+/** Whether the replies, summary and other words of a task are kept from such a reader. */
+export function isHiddenTask(
+  database: Database,
+  sessionId: string,
+  taskId: string,
+  currentCallId?: string,
+): boolean {
+  if (recordedSources(database, sessionId, taskId) !== "kept-out") return false;
+  if (currentCallId === undefined) return true;
+  const asked = database
+    .query<{ leg: string }, [string, string]>(
+      "SELECT provider_session_id AS leg FROM delegations WHERE session_id = ? AND task_id = ?",
+    )
+    .get(sessionId, taskId);
+  return !asked || callOf(database, sessionId, asked.leg) !== currentCallId;
+}
+
+/** Whether a call asked for any of the work of a helper, and so keeps what that says. */
+export function isHelperOfCall(
+  database: Database,
+  sessionId: string,
+  agentId: string,
+  callId: string,
+): boolean {
+  return database
+    .query<{ leg: string }, [string, string]>(`
+      SELECT d.provider_session_id AS leg FROM work_sources w
+      JOIN delegations d ON d.session_id = w.session_id AND d.task_id = w.source
+      WHERE w.session_id = ? AND w.kind = 'subagent' AND w.ref_id = ?
+    `)
+    .all(sessionId, agentId)
+    .some(({ leg }) => callOf(database, sessionId, leg) === callId);
 }
 
 /**
- * What a task, spoken turn, helper or message drew on. Unknown only if nobody recorded it. A reply
- * from after the limit of its call is `kept-out`, whatever was recorded for it.
+ * What a worker is told when a call asks it for something. It sees no camera or screen itself, so
+ * it can only repeat this: `kept-out` if the call is limited by then, `unknown` if it was given
+ * something from before sources were recorded, and otherwise what the turns of that connection
+ * drew on.
  */
-export const recordedSources = (database: Database, sessionId: string, source: string): Sources =>
-  isLimitedReply(database, sessionId, source)
-    ? "kept-out"
-    : ownSources(database, sessionId, source);
+export function askedSources(database: Database, sessionId: string, leg: string): Sources {
+  const call = callOf(database, sessionId, leg);
+  const limit = callLimit(database, sessionId, call);
+  if (limit.keptOut < Infinity) return "kept-out";
+  if (limit.assistant < Infinity) return "unknown";
+  const turns = database
+    .query<{ eventId: string }, [string, string, string]>(`
+      SELECT event_id AS eventId FROM session_events
+      WHERE session_id = ? AND event_id >= ? AND event_id < ?
+    `)
+    .all(sessionId, `voice:${leg}:`, `voice:${leg};`);
+  return joinSources(
+    turns
+      .map(({ eventId }) => recordedSources(database, sessionId, eventId))
+      .filter((sources) => sources !== "unknown"),
+  );
+}
+
+/** Whether the words of this event are kept from such a reader. The owner's words never are. */
+export function isHiddenReply(
+  database: Database,
+  sessionId: string,
+  eventId: string,
+  currentCallId?: string,
+): boolean {
+  const leg = voiceTurnLeg(eventId);
+  if (leg !== undefined)
+    return (
+      recordedSources(database, sessionId, eventId) === "kept-out" &&
+      (currentCallId === undefined || callOf(database, sessionId, leg) !== currentCallId)
+    );
+  const taskId = database
+    .query<{ taskId: string | null }, [string]>(`
+      SELECT json_extract(envelope_json, '$.taskId') AS taskId FROM session_events
+      WHERE event_id = ? AND event_type NOT IN ('UserTurnFinal', 'TaskAccepted')
+    `)
+    .get(eventId)?.taskId;
+  return !!taskId && isHiddenTask(database, sessionId, taskId, currentCallId);
+}
+
+/**
+ * `isHiddenReply` for the many events of one session that nobody goes on with. Its labels, limits
+ * and call IDs are read here once, so it is good for one synchronous read.
+ */
+export function hiddenReplies(database: Database, sessionId: string) {
+  const parsed = new Map<string, boolean>();
+  const isKeptOut = (labels: string) => {
+    let known = parsed.get(labels);
+    if (known === undefined) parsed.set(labels, (known = parseSources(labels) === "kept-out"));
+    return known;
+  };
+  const keptOut = new Set(
+    hasSourceLabels(database)
+      ? database
+          .query<{ source: string; labels: string }, [string]>(
+            "SELECT source, labels FROM source_labels WHERE session_id = ? AND labels <> '[]'",
+          )
+          .all(sessionId)
+          .flatMap(({ source, labels }) => (isKeptOut(labels) ? source : []))
+      : [],
+  );
+  const limits = keptOutLimits(database, sessionId);
+  const calls = new Map(
+    limits.size === 0
+      ? []
+      : database
+          .query<{ leg: string; callId: string | null }, [string]>(`
+            SELECT provider_session_id AS leg, logical_call_id AS callId FROM voice_call_usage
+            WHERE voice_session_id = ?
+          `)
+          .all(sessionId)
+          .map(({ leg, callId }) => [leg, callId ?? leg]),
+  );
+
+  return (event: { eventId: string; sequence: number; type: string; taskId: string | null }) => {
+    const leg = voiceTurnLeg(event.eventId);
+    if (leg !== undefined)
+      return (
+        keptOut.has(event.eventId) ||
+        (event.type === "AssistantTurnFinal" &&
+          event.sequence > (limits.get(calls.get(leg) ?? leg) ?? Infinity))
+      );
+    return (
+      event.type !== "UserTurnFinal" &&
+      event.type !== "TaskAccepted" &&
+      !!event.taskId &&
+      keptOut.has(event.taskId)
+    );
+  };
+}
+
+type SaidEvent = { eventId: string; taskId?: string | null };
+
+const saidSources = (database: Database, sessionId: string, { eventId, taskId }: SaidEvent) => {
+  const sources = recordedSources(database, sessionId, eventId);
+  return sources === "unknown" && taskId ? recordedSources(database, sessionId, taskId) : sources;
+};
 
 /** What was said or shown in these events drew on. */
 export const eventSources = (
   database: Database,
   sessionId: string,
-  events: readonly { eventId: string; taskId?: string | null }[],
-): Sources =>
-  joinSources(
-    events.map(({ eventId, taskId }) => {
-      const sources = recordedSources(database, sessionId, eventId);
-      return sources === "unknown" && taskId
-        ? recordedSources(database, sessionId, taskId)
-        : sources;
-    }),
-  );
+  events: readonly SaidEvent[],
+): Sources => joinSources(events.map((event) => saidSources(database, sessionId, event)));
 
 /** Which call reads what was said before. The replies of other calls can be hidden from it. */
 export type LaterCall = { callId?: string | undefined };
 
-/** What the dialogue and tasks that a new call starts with drew on. */
+/** What each part of the dialogue and tasks that a new call starts with drew on. */
 export function snapshotSources(
   database: Database,
   sessionId: string,
   { dialogue, tasks }: Pick<ContextSnapshot, "dialogue" | "tasks">,
-): Sources {
+  later?: LaterCall,
+): Sources[] {
   const turn = database.query<{ eventId: string; taskId: string | null }, [string, number]>(`
     SELECT event_id AS eventId, json_extract(envelope_json, '$.taskId') AS taskId
     FROM session_events WHERE session_id = ? AND sequence = ?
   `);
-  return eventSources(
-    database,
-    sessionId,
-    [...dialogue, ...tasks].flatMap(({ sequence }) => turn.get(sessionId, sequence) ?? []),
+  const events = [...dialogue, ...tasks].flatMap(
+    ({ sequence }) => turn.get(sessionId, sequence) ?? [],
   );
+  // What the call does not get brings nothing into it, a title that stays included.
+  const given = later
+    ? events.filter(
+        ({ eventId, taskId }) =>
+          !isHiddenReply(database, sessionId, eventId, later.callId) &&
+          !(taskId && isHiddenTask(database, sessionId, taskId, later.callId)),
+      )
+    : events;
+  return given.map((event) => saidSources(database, sessionId, event));
 }
 
 /**
  * Adds to what is recorded for a task, spoken turn, helper or message. What nobody can tell now
- * stays out for good: the rules for unknown sources are only for texts from before labels.
+ * stays out for good: the rules for unknown sources are only for texts from before labels. A worker
+ * that was told such a text is `unrecorded`: told as before and out of memory, whatever is added.
  */
 export function recordSources(
   database: Database,
   sessionId: string,
   source: string,
-  added: Sources,
+  added: Sources | "unrecorded",
 ): void {
   if (!hasSourceLabels(database)) return;
-  const known = ownSources(database, sessionId, source);
+  const known = readLabels(database, sessionId, source);
   const sources = joinSources([
-    known === "unknown" ? [] : known,
-    added === "unknown" ? "kept-out" : added,
+    known === null ? [] : parseSources(known),
+    added === "unknown" ? "kept-out" : added === "unrecorded" ? "unknown" : added,
   ]);
   const labels = JSON.stringify(sources);
-  if (known !== "unknown" && labels === JSON.stringify(known)) return;
+  if (labels === known) return;
   database
     .query(`
       INSERT INTO source_labels VALUES (?, ?, ?)
@@ -246,7 +436,8 @@ export function contributedSources(
   if (!hasSourceLabels(database)) return ["unknown"];
   return database
     .query<{ source: string }, [string, string, string]>(
-      "SELECT source FROM work_sources WHERE session_id = ? AND kind = ? AND ref_id = ?",
+      `SELECT source FROM work_sources
+       WHERE session_id = ? AND kind = ? AND ref_id = ? AND source NOT GLOB '${TITLE_ONLY}*'`,
     )
     .all(sessionId, kind, refId)
     .map(({ source }) => recordedSources(database, sessionId, source));
@@ -282,12 +473,17 @@ export function labelPointer(
       : contributedSources(database, sessionId, kind, refId);
   if (!known.length) known.push("unknown");
   if (kind === "t3_thread") known.push([{ kind: "coding", ref: refId }]);
-  database
-    .query(`
+  const sources = joinSources(known);
+  const labelled = database
+    .query<{ id: string }, [string, string, string, string]>(`
       UPDATE context_pointers SET sources = ?4 WHERE parent_session_id = ?1 AND ref_id = ?3
         AND CASE kind WHEN 'live_fork' THEN 'episode' ELSE kind END = ?2
+      RETURNING pointer_id AS id
     `)
-    .run(sessionId, kind, refId, JSON.stringify(joinSources(known)));
+    .all(sessionId, kind, refId, JSON.stringify(sources));
+  // A recap that is kept out is closed to its own session too, so what any thread has of it goes.
+  if (kind === "episode" && sources === "kept-out")
+    for (const { id } of labelled) withdrawPointer(database, id);
 }
 
 /**

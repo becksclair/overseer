@@ -68,13 +68,21 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
     judged,
     taskId,
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch }),
-    says: (text: string, startMs = 1_000, role: "assistant" | "user" = "assistant") =>
+    says: (
+      text: string,
+      startMs = 1_000,
+      role: "assistant" | "user" = "assistant",
+      more: { sources?: "kept-out"; visual?: boolean } = {},
+    ) =>
       runtime.recordVoiceTurn({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         role,
         text,
         startMs,
+        // As the provider records them: each turn says what it drew on, here nothing.
+        sources: [],
+        ...more,
       }),
     finish: async () => {
       operatorReply(operator, "reply", RESULT);
@@ -137,6 +145,17 @@ describe("a delegated job", () => {
     expect(jobs(job.runtime.ledger)).toEqual([]);
   });
 
+  test("the judge reads no reply that is kept out of memory or excluded from it", async () => {
+    const job = await delegated(() => ({ told: true }));
+    await job.finish();
+    await until(() => job.openAiRealtime.outputs.length > 0);
+    job.says("A marzipan submarine.", 1_000, "assistant", { sources: "kept-out" });
+    job.says("The password is on your screen.", 3_000, "assistant", { visual: true });
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: ["(This reply is not shown here.)"] }]);
+  });
+
   test("asks no judge after a Reset, who would read what was cleared", async () => {
     using timers = stoppedClock();
     const job = await delegated(() => ({ told: true }));
@@ -172,6 +191,8 @@ describe("a delegated job", () => {
     await until(() => thread() !== job.operator && thread().actions.length === 1);
     // The call still knows what was cleared, and repeats it.
     job.says("I will order them. Hotel Sol costs 90 euros, by the way.");
+    // A look in that call leaves no placeholder either: all of the call is left out first.
+    job.says("On your screen it says 90.", 2_000, "assistant", { sources: "kept-out" });
     job.says("Hotel Sol it is.", 3_000, "user");
     operatorReply(thread(), "tulips", "The tulips are ordered.");
     operatorFinish(thread(), "tulips-done");
