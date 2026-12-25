@@ -401,6 +401,27 @@ export function renewExpiredSignIn(
   serverUrl: string,
   baseFetch: FetchLike,
 ): FetchLike {
+  type Renewal = { tokens: OAuthTokens | undefined; renewed: boolean };
+  const renewals = new Map<string, Promise<Renewal>>();
+  /** Requests that sent the same token share one renewal and its outcome. */
+  const renew = (sent: string, refused: Response): Promise<Renewal> => {
+    const renewal =
+      renewals.get(sent) ??
+      (async () => {
+        const tokens = await provider.tokens();
+        if (sent !== `Bearer ${tokens?.access_token}`) return { tokens, renewed: false };
+        if (!tokens?.refresh_token) return { tokens: undefined, renewed: false };
+        await auth(provider, {
+          serverUrl,
+          ...extractWWWAuthenticateParams(refused),
+          fetchFn: baseFetch,
+        });
+        return { tokens: await provider.tokens(), renewed: true };
+      })().finally(() => renewals.delete(sent));
+    renewals.set(sent, renewal);
+    return renewal;
+  };
+
   return async (resource, init) => {
     // Closing a connection is not worth a renewal that a shutdown could cut off before it is saved.
     if (init?.method === "DELETE") return baseFetch(resource, init);
@@ -412,24 +433,15 @@ export function renewExpiredSignIn(
       const sent = headers.get("authorization");
       if (response.status !== 401 || !sent) return response;
 
-      let tokens = await provider.tokens();
-      if (sent === `Bearer ${tokens?.access_token}`) {
-        if (!tokens?.refresh_token) return response;
-        if (renewed) {
-          throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
-        }
-        await auth(provider, {
-          serverUrl,
-          ...extractWWWAuthenticateParams(response),
-          fetchFn: baseFetch,
-        });
-        renewed = true;
-        tokens = await provider.tokens();
+      if (renewed && sent === `Bearer ${(await provider.tokens())?.access_token}`) {
+        throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
       }
-      if (!tokens) return response;
+      const renewal = await renew(sent, response);
+      if (!renewal.tokens) return response;
+      renewed ||= renewal.renewed;
 
       await response.body?.cancel();
-      headers.set("authorization", `Bearer ${tokens.access_token}`);
+      headers.set("authorization", `Bearer ${renewal.tokens.access_token}`);
     }
   };
 }
