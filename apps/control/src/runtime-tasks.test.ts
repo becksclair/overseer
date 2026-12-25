@@ -429,6 +429,30 @@ describe("a call is told what its work had read", () => {
       }
     },
   );
+
+  test("nothing of its end stays if recording it undoes everything around it", async () => {
+    const errors: string[] = [];
+    const { ledger, operator, types, close } = await workThatRead({
+      onError: (error) => errors.push(String(error)),
+    });
+    try {
+      operatorReply(operator, "answer", "Under the blue tarp");
+      await until(() => types().includes("AssistantTurnFinal"));
+      const states = () => ledger.database.query("SELECT callback_state FROM delegations").all();
+      const before = states();
+      // As a disk that fails does it.
+      ledger.database.exec(`
+        CREATE TRIGGER broken BEFORE INSERT ON call_told BEGIN SELECT RAISE(ROLLBACK, 'broken'); END
+      `);
+      operatorFinish(operator, "done");
+      await until(() => errors.length > 0);
+      expect(errors.join()).toContain("broken");
+      expect(types()).not.toContain("TaskCompleted");
+      expect(states()).toEqual(before);
+    } finally {
+      await close();
+    }
+  });
 });
 
 test("a late result that no call was up for limits none after a Reset", async () => {
