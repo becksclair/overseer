@@ -1511,10 +1511,10 @@ export class Ledger {
         migrateHindsightLive(this.database);
         this.database.exec("PRAGMA user_version = 83");
       });
-    if (version < 84)
+    if (version < 85)
       this.transaction(() => {
         restoreShownWork(this.database);
-        this.database.exec("PRAGMA user_version = 84");
+        this.database.exec("PRAGMA user_version = 85");
       });
   }
 
