@@ -6,7 +6,7 @@ import {
 } from "@overseer/brain-operator";
 import type { Sources } from "@overseer/protocol";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
-import { EVENT_TASK, EXCLUDED } from "./main-conversation.ts";
+import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
 import {
   brainMessageSource,
   hasSourceLabels,
@@ -120,14 +120,12 @@ function readSourcesBeforeLabels(database: Database) {
 }
 
 /**
- * Whether the owner has kept out of memory a task that a message belongs to, or anything of it. What
- * a task shows is always marked, for itself alone. A message from before they named their requests
- * could belong to any task since the last Reset.
+ * Whether the owner has kept out of memory a task that a message belongs to, or anything of it. A
+ * message from before they named their requests could belong to any task since the last Reset.
  */
 const IS_KEPT_OUT = `capture_role IS NOT NULL AND EXISTS (
   SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
-  WHERE hidden.session_id = voice_session_id AND ${EXCLUDED("hidden")}
-    AND hidden.event_type <> 'TaskDisplay'
+  WHERE hidden.session_id = voice_session_id AND ${KEEPS_TASK_OUT("hidden")}
     AND CASE WHEN json_type(payload, '$.requests') IS NULL
       THEN ${EVENT_TASK("hidden")} IS NOT NULL AND hidden.sequence > (
         SELECT coalesce(max(context_start_sequence), 0) FROM operator_thread_bindings binding

@@ -18,7 +18,7 @@ import type { Ledger } from "./ledger.ts";
 import { ledgerHint } from "./ledger-hint.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork, settleDelivery } from "./main-conversation.ts";
-import { handOffCodingJobs } from "./worker-jobs.ts";
+import { dropPendingSend, handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
   job_id: string;
@@ -33,6 +33,7 @@ type JobRow = {
   state: "launching" | "open" | "cancelling" | "stopped" | "manual";
   send_id: string | null;
   send_text: string | null;
+  send_task: string | null;
   delivery_unknown: 0 | 1;
 };
 
@@ -219,13 +220,8 @@ export function createCodingWorkerLane(options: {
   /** Dropping a pending send prevents replay but cannot establish whether T3 received it. */
   function discardPending(job: JobRow, state: "open" | "manual" | "cancelling") {
     inOneTransaction(database, () => {
-      update(job.job_id, {
-        state,
-        send_id: null,
-        send_text: null,
-        ...(job.send_id !== null ? { delivery_unknown: 1 } : {}),
-      });
-      if (job.send_id !== null) settleDelivery(database, threadOf(job), true);
+      if (job.send_id !== null) dropPendingSend(database, job);
+      update(job.job_id, { state });
     });
   }
   /** The job can no longer be sent to or stopped from here; the owner resolves it in T3. */
@@ -243,7 +239,14 @@ export function createCodingWorkerLane(options: {
    */
   async function deliver(
     job: JobRow,
-    fresh?: { id: string; text: string; taskId: string; authorized: () => boolean },
+    fresh?: {
+      id: string;
+      text: string;
+      taskId: string;
+      /** The request that wrote it. */
+      dispatchId: string;
+      authorized: () => boolean;
+    },
   ): Promise<Delivery> {
     if (!fresh && !job.send_id) return "sent";
     // Its text was taken back, so nothing will ever tell whether it arrived.
@@ -265,11 +268,13 @@ export function createCodingWorkerLane(options: {
       (fresh ? fresh.authorized() : row(job.job_id)?.send_text === job.send_text);
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
+    let earlier = job.delivery_unknown;
     const thread = threadOf(job);
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
           if (!authorized()) throw new StaleInstruction();
+          earlier = row(job.job_id)!.delivery_unknown;
           // From here on the thread may know what the task asked, and show it in all it says later.
           if (fresh)
             inOneTransaction(database, () => {
@@ -277,7 +282,12 @@ export function createCodingWorkerLane(options: {
               const threadId = brainThreadId(sessionId, generation);
               linkWork(database, thread, [fresh.taskId], true);
               lendLegReads(database, { sessionId, threadId }, thread, true);
-              update(job.job_id, { state: "open", send_id: fresh.id, send_text: fresh.text });
+              update(job.job_id, {
+                state: "open",
+                send_id: fresh.id,
+                send_text: fresh.text,
+                send_task: fresh.dispatchId,
+              });
             });
         }),
       );
@@ -300,7 +310,8 @@ export function createCodingWorkerLane(options: {
     }
     inOneTransaction(database, () => {
       settleDelivery(database, thread, outcome === "sent");
-      update(job.job_id, { send_id: null, send_text: null });
+      // A Cancel during the send called this one unknown, and now its outcome is known after all.
+      update(job.job_id, { send_id: null, send_text: null, delivery_unknown: earlier });
     });
     return outcome;
   }
@@ -558,6 +569,7 @@ export function createCodingWorkerLane(options: {
               id: `${launchId}:task`,
               text: input.data.task,
               taskId: expected.taskId,
+              dispatchId: expected.dispatchId,
               authorized: active,
             });
             if (delivered === "stale") {
@@ -632,6 +644,7 @@ export function createCodingWorkerLane(options: {
               id: `overseer-worker:${job.job_id}:${toolCallId}`,
               text: input.data.message,
               taskId: expected.taskId,
+              dispatchId: expected.dispatchId,
               authorized: active,
             });
             if (delivered === "refused" || delivered === "stale" || delivered === "unknown")

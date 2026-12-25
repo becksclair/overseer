@@ -23,6 +23,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
+import { CallRecords } from "../apps/control/src/call-records.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
 import type { OpenAiSpeechEagerness, VoiceLocale } from "../packages/protocol/src/index.ts";
@@ -32,6 +33,7 @@ import type { Appended, Received } from "./live-awareness-tap.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
+import type { SyntheticConnector } from "./synthetic-connector.ts";
 import { syntheticWhatsApp, type SyntheticChat } from "./synthetic-whatsapp.ts";
 import {
   loadSelftestBrainEnv,
@@ -58,12 +60,16 @@ export type LabMemory = { text: string; domain: "relationship" | "private" };
 
 export type LabDay = {
   notes: Record<Note, string>;
+  /** Further notes in the vault, by name. */
+  otherNotes?: Readonly<Record<string, string>>;
   calendar: readonly LabEvent[];
   chats: readonly SyntheticChat[];
-  messages: readonly { chat: string; text: string; minutesAgo: number }[];
+  messages: readonly { chat: string; text: string; minutesAgo: number; read?: true }[];
   memories: readonly LabMemory[];
   /** She can also write to these chats. Each send asks for approval on a screen. */
   sends?: true;
+  /** Chats that cannot be written to, each with the reason the connector gives. */
+  refuses?: Readonly<Record<string, string>>;
 };
 
 /**
@@ -159,6 +165,37 @@ export function whatsappAnswer(
   return { chats: unread.filter((chat) => chat.messages.length) };
 }
 
+/**
+ * Holds back the first search whose answer shows the awaited message, whoever else searches in the
+ * meantime. Only once, so that work which searches several times over does not run into its script's
+ * time limit.
+ */
+export function heldSearch(
+  answer: (tool: string, args: Record<string, unknown>) => ReturnType<typeof whatsappAnswer>,
+  sleep: (ms: number) => Promise<unknown> = Bun.sleep,
+) {
+  let held: { text: string; ms: number } | undefined;
+  return {
+    hold(text: string, ms: number) {
+      held = { text, ms };
+    },
+    async answer(tool: string, args: Record<string, unknown>) {
+      const found = answer(tool, args);
+      const awaited = held;
+      if (
+        awaited &&
+        tool === "search_messages" &&
+        "messages" in found &&
+        found.messages?.some(({ text }) => text === awaited.text)
+      ) {
+        held = undefined;
+        await sleep(awaited.ms);
+      }
+      return found;
+    },
+  };
+}
+
 /** The scoped Collective routes a development companion uses. */
 async function collective(home: string, memories: readonly LabMemory[]) {
   const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
@@ -233,8 +270,13 @@ export async function openLab(options: {
   rehearsal?: RehearsalLine;
   /** Her reply pacing. Without it she has the default of the app. */
   speechEagerness?: OpenAiSpeechEagerness | undefined;
+  /** Connectors beside WhatsApp, installed and allowed to read. */
+  connectors?: readonly SyntheticConnector[];
+  /** How far the daemon's date is from today's. The caller shifts its own clock with `shiftClock`. */
+  clockOffsetMs?: number | undefined;
 }) {
   const { root, evidence, personaId, zone, day, rehearsal, speechEagerness } = options;
+  const { connectors = [], clockOffsetMs } = options;
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
   const vault = join(home, "vault");
   const database = join(home, "ledger.sqlite");
@@ -269,18 +311,21 @@ export async function openLab(options: {
       written[note] = text;
     };
     for (const [note, text] of Object.entries(day.notes)) await writeNote(note as Note, text);
+    for (const [name, text] of Object.entries(day.otherNotes ?? {}))
+      await writeFile(join(vault, `${name}.md`), text);
 
-    const messages: LabMessage[] = day.messages.map(({ chat, text, minutesAgo }) => ({
+    const messages: LabMessage[] = day.messages.map(({ chat, text, minutesAgo, read }) => ({
       id: crypto.randomUUID(),
       chat,
       text,
-      unread: true,
+      unread: !read,
       time: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
     }));
-    const whatsapp = syntheticWhatsApp(
-      (tool, args) => whatsappAnswer(day.chats, messages, tool, args),
-      { drafts: day.sends && day.chats },
-    );
+    const lookups = heldSearch((tool, args) => whatsappAnswer(day.chats, messages, tool, args));
+    const whatsapp = syntheticWhatsApp(lookups.answer, {
+      drafts: day.sends && day.chats,
+      refuses: day.refuses,
+    });
     closers.push(whatsapp.stop);
     const memory = await collective(home, day.memories);
     closers.push(memory.stop);
@@ -288,6 +333,10 @@ export async function openLab(options: {
     const port = freePort();
     const origin = `http://127.0.0.1:${port}`;
     await whatsapp.plugin.setup(home, origin);
+    for (const connector of connectors) {
+      closers.push(connector.stop);
+      await connector.setup(home);
+    }
     const { OVERSEER_WHATSAPP_UNREAD: _startup, ...inherited } = selftestEnvironment(process.env);
     const credentials = await loadSelftestBrainEnv({
       envPath: join(homedir(), ".overseer", "daemon.env"),
@@ -309,6 +358,7 @@ export async function openLab(options: {
       preload,
       "--preload",
       join(import.meta.dir, "voice-opening-preload.ts"),
+      ...(clockOffsetMs ? ["--preload", join(import.meta.dir, "lab-clock.ts")] : []),
       ...(rehearsal ? ["--preload", join(import.meta.dir, "voice-rehearsal-preload.ts")] : []),
       "apps/control/src/main.ts",
     ];
@@ -326,6 +376,7 @@ export async function openLab(options: {
         OVERSEER_AWARENESS_TAP: tap,
         OVERSEER_VOICE_OPENING: opening,
         OVERSEER_DIAGNOSTICS: "1",
+        ...(clockOffsetMs && { OVERSEER_LAB_CLOCK_OFFSET_MS: String(clockOffsetMs) }),
         ...(rehearsal
           ? { OVERSEER_VOICE_REHEARSAL_URL: rehearsal.url("assistant") }
           : { OVERSEER_RECORD_CALLS_DIR: evidence }),
@@ -383,9 +434,10 @@ export async function openLab(options: {
         realtime: { ...realtime, ...(speechEagerness && { speech_eagerness: speechEagerness }) },
       },
     });
-    const plugin = whatsapp.plugin.name;
-    await request("/v1/plugins/enable", "POST", { plugin, enabled: true });
-    await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
+    for (const { name: plugin } of [whatsapp.plugin, ...connectors]) {
+      await request("/v1/plugins/enable", "POST", { plugin, enabled: true });
+      await request("/v1/plugins/permission", "POST", { plugin, permissionTier: "allow_low_risk" });
+    }
     await until("the WhatsApp subscription", 90_000, whatsapp.delivery);
 
     // A phone of the lab's own, enrolled the way the app does it.
@@ -441,7 +493,12 @@ export async function openLab(options: {
     let shared = true;
     let shareCalendar: (() => void) | undefined;
     let pendingCard: (() => { approve(): void } | undefined) | undefined;
-    const card = () => until("an approval card", 45_000, async () => pendingCard?.());
+    let cardSeen = false;
+    const card = async () => {
+      const shown = await until("an approval card", 45_000, async () => pendingCard?.());
+      cardSeen = true;
+      return shown;
+    };
 
     return {
       home,
@@ -455,6 +512,12 @@ export async function openLab(options: {
       /** The owner taps the button that approves it. */
       async approveCard() {
         (await card()).approve();
+      },
+      /** Whether a card has come up for the owner so far. */
+      cardSeen: () => cardSeen || pendingCard?.() !== undefined,
+      /** For a card that the product may fail to show, which the checks then report. */
+      async cardIfShown() {
+        return card().catch(() => undefined);
       },
       async setNote(note: Note, text: string, what: string, reaches: string[][]) {
         changed(note, what, reaches);
@@ -510,6 +573,26 @@ export async function openLab(options: {
         }
         return edited;
       },
+      /** A note of `otherNotes` as it stands now. */
+      otherNote: (name: string) => readFile(join(vault, `${name}.md`), "utf8"),
+      /** Every message the daemon wrote for the owner, in any session, and every phone alert. */
+      forTheOwner() {
+        using ledger = new Database(database, { readonly: true });
+        ledger.run("PRAGMA busy_timeout = 5000");
+        const all = (sql: string) => ledger.query<Record<string, unknown>, []>(sql).all();
+        return {
+          messages: all(
+            "SELECT event_id, created_at, json_extract(envelope_json, '$.payload.text') AS text, json_extract(envelope_json, '$.payload.summary') AS summary FROM session_events WHERE event_type IN ('AssistantTurnFinal', 'TaskCompleted') ORDER BY created_at",
+          ).map((row) => ({
+            id: String(row.event_id),
+            at: Date.parse(String(row.created_at)),
+            text: String(row.text ?? row.summary ?? ""),
+          })),
+          alerts: all("SELECT payload_json FROM phone_inbox_items").map(
+            ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
+          ),
+        };
+      },
       /** What passed between the daemon and the live session since a moment. */
       async sideband(since: number) {
         const text = await readFile(tap, "utf8").catch(() => "");
@@ -536,20 +619,70 @@ export async function openLab(options: {
           openJobs: all("SELECT * FROM job_alerts"),
         };
       },
+      /**
+       * The search that first shows this message takes this long, so that the work looking for it
+       * is still running while they talk. Below the 30 s a plugin call may take.
+       */
+      slowSearchShowing: lookups.hold,
       ledgerEvents(sessionId: string) {
         using ledger = new Database(database, { readonly: true });
         // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
         ledger.run("PRAGMA busy_timeout = 5000");
         return ledger
-          .query<{ event_type: string; created_at: string; payload: string | null }, [string]>(
-            "SELECT event_type, created_at, json_extract(envelope_json, '$.payload') AS payload FROM session_events WHERE session_id = ? ORDER BY sequence",
+          .query<
+            {
+              event_type: string;
+              created_at: string;
+              event_id: string;
+              task_id: string | null;
+              source: string;
+              payload: string | null;
+            },
+            [string]
+          >(
+            "SELECT event_type, created_at, event_id, envelope_json ->> '$.taskId' AS task_id, envelope_json ->> '$.source' AS source, json_extract(envelope_json, '$.payload') AS payload FROM session_events WHERE session_id = ? ORDER BY sequence",
           )
           .all(sessionId)
-          .map(({ event_type, created_at, payload }) => ({
+          .map(({ event_type, created_at, event_id, task_id, source, payload }) => ({
             type: event_type,
             at: Date.parse(created_at),
+            eventId: event_id,
+            taskId: task_id ?? undefined,
+            source,
             payload: payload ? (JSON.parse(payload) as Record<string, unknown>) : null,
           }));
+      },
+      /** What was put on running work, and the call records the chat draws its cards from. */
+      requestsAndCalls(sessionId: string) {
+        // Not read-only: the store of call records creates its own table.
+        using ledger = new Database(database);
+        ledger.run("PRAGMA busy_timeout = 5000");
+        return {
+          tasks: ledger
+            .query<{ instruction: string; created_at: string }, [string]>(
+              "SELECT instruction, created_at FROM task_dispatches WHERE session_id = ? ORDER BY created_at",
+            )
+            .all(sessionId)
+            .map(({ instruction, created_at }) => ({ instruction, at: Date.parse(created_at) })),
+          additions: ledger
+            .query<
+              { instruction: string; state: string; task_id: string; created_at: string },
+              [string]
+            >(
+              "SELECT instruction, state, task_id, created_at FROM delegation_steers WHERE session_id = ? ORDER BY created_at",
+            )
+            .all(sessionId)
+            .map(({ instruction, state, task_id, created_at }) => ({
+              instruction,
+              state,
+              taskId: task_id,
+              at: Date.parse(created_at),
+            })),
+          calls: new CallRecords(ledger).list(sessionId, {
+            writing: () => false,
+            canWrite: false,
+          }),
+        };
       },
 
       /** Call her from the phone and put the simulated caller on the line. */

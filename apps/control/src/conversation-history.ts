@@ -2,7 +2,13 @@ import type { Database } from "bun:sqlite";
 import type { SessionChatMessage } from "@overseer/protocol";
 import { z } from "zod";
 import { projectSessionChatMessages } from "./ledger-projections.ts";
-import { EVENT_TASK, HISTORY_EVENT_TYPES, isSharedEvent } from "./main-conversation.ts";
+import {
+  EVENT_TASK,
+  HISTORY_EVENT_TYPES,
+  isSharedEvent,
+  KEEPS_TASK_OUT_OF_RECAPS,
+  KEEPS_TASK_OUT,
+} from "./main-conversation.ts";
 
 /** Who asks. A client connection is not enough: a phone names itself and is looked up each time. */
 export type HistoryReader = { kind: "admin" } | { kind: "device"; deviceId: string };
@@ -86,7 +92,8 @@ export function readConversationHistory(
         CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
         WHERE e.event_type IN (${HISTORY_EVENT_TYPES})
           AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
-          AND leg.conversation_id = ? AND ${isSharedEvent("e", "leg")}
+          AND leg.conversation_id = ?
+          AND ${isSharedEvent("e", "leg", KEEPS_TASK_OUT)}
         ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC
         LIMIT ?
       `)
@@ -124,7 +131,7 @@ export function readConversationHistory(
   };
 }
 
-/** What one leg shares with the others up to an event, oldest first. */
+/** What one leg shares with the others up to an event, oldest first. A model reads it. */
 export function readSharedMessages(
   database: Database,
   sessionId: string,
@@ -135,7 +142,7 @@ export function readSharedMessages(
       SELECT e.sequence, ${BEGUN} AS begun
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
       WHERE e.session_id = ? AND e.sequence <= ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
-        AND ${isSharedEvent("e", "leg")}
+        AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
       ORDER BY e.sequence
     `)
     .all(sessionId, through);

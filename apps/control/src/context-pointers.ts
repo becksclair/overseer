@@ -2044,7 +2044,7 @@ export class ContextPointerStore {
           title, summary, open_loops_json, topics_json, state, forkable, trust,
           created_at, updated_at, last_touched_at, completed_at${keepsOut ? ", kept_out" : ""}
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
-          ${keepsOut ? `, ${isPrivatePointer("?2", "?3", "?4")}` : ""})
+          ${keepsOut ? `, ${isPrivatePointer(this.#database, "?2", "?3", "?4")}` : ""})
         ON CONFLICT(parent_session_id, kind, ref_id) DO UPDATE SET
           provider_session_id = excluded.provider_session_id,
           parent_pointer_id = excluded.parent_pointer_id,

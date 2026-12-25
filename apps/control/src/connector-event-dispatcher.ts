@@ -147,7 +147,8 @@ class DispatcherClosedError extends Error {
 class HydrationTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Connector event hydration timed out after ${timeoutMs}ms.`);
-    this.name = "HydrationTimeoutError";
+    // What a deadline is called everywhere, by which a plugin connection knows it got no answer.
+    this.name = "TimeoutError";
   }
 }
 

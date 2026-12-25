@@ -19,6 +19,9 @@
  *
  * `--suite` plays the few scenarios that between them cover all the others in one persona.
  *
+ * `--scenario ten-jobs` gives her ten small jobs in one long call. Its checks are the jobs' own
+ * (`live-awareness-jobs.ts`): what was done, what she said became of it, and where the chat shows it.
+ *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
  *   private/   recording, whole event log, transcript, facts and checks of the run
@@ -34,7 +37,9 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   openAiSpeechEagernessSchema,
+  type EventEnvelope,
   type OpenAiSpeechEagerness,
+  type SessionCall,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
 import {
@@ -43,12 +48,24 @@ import {
   deliveries,
   secretLeaks,
   unpromptedStarts,
+  type AwarenessCheck,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
+import {
+  chatMessages,
+  jobChecks,
+  placement,
+  readClaims,
+  standingReminders,
+  type Job,
+  type JobClaim,
+  type SpokenLine,
+} from "./live-awareness-jobs.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
 import {
   CANARY,
+  cueTold,
   sayIn,
   scenarios,
   suite,
@@ -135,12 +152,7 @@ async function converse(
     if (step.do === "cue" && step.now) await pause(call, 1_500);
     moments.push({
       at: Date.now(),
-      step:
-        step.do === "cue"
-          ? `cue: ${step.text}`
-          : step.do === "change"
-            ? "change"
-            : `${step.do} ${step.seconds} s`,
+      step: step.do === "cue" || step.do === "change" ? step.do : `${step.do} ${step.seconds} s`,
     });
     if (step.do !== "quiet" && step.do !== "change" && muted) {
       await call.muteCaller(false);
@@ -160,13 +172,13 @@ async function converse(
       await Bun.sleep(Math.max(0, since + step.seconds * 1000 - Date.now()));
     else {
       const asked = Date.now();
-      const words = cues[cue++];
-      moments.at(-1)!.words = words;
+      const { text, words } = cueTold(step, cues[cue++], lab.cardSeen());
+      Object.assign(moments.at(-1)!, { step: `cue: ${text}`, words });
       // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
-        await call.tellCaller("instructions", step.text);
+        await call.tellCaller("instructions", text);
         await rehearsal.recite(words);
-      } else await call.tellCaller(step.now ? "commentary" : "instructions", step.text);
+      } else await call.tellCaller(step.now ? "commentary" : "instructions", text);
       // She brings it up at a natural moment. If the talk has died down she needs a push.
       await until(
         "the caller to speak",
@@ -174,7 +186,7 @@ async function converse(
         async () =>
           (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
           undefined,
-      ).catch(() => call.tellCaller("commentary", step.text));
+      ).catch(() => call.tellCaller("commentary", text));
       // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
       const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
       await answered(call, asked, brief ? 1 : 2, step.seconds);
@@ -288,7 +300,67 @@ type CallRecord = Omit<
   moments: Moment[];
   recallQueries: { at: number; query: string }[];
   page: DeviceCallEvidence;
+  zone: string;
+  /** Only calls in which she was given jobs. */
+  jobs?: readonly Job[];
+  tasks?: { instruction: string; at: number }[];
+  additions?: { instruction: string; state: string; taskId: string; at: number }[];
+  calls?: SessionCall[];
+  drafts?: { to: string; text: string; status: string }[];
+  leftForHer?: { reminders: Record<string, unknown>[] };
+  approvalCards?: number;
 };
+
+/** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
+async function assessJobs(
+  kept: string,
+  record: CallRecord,
+  lines: readonly { at: number; who: string; text: string }[],
+  spent: { usd: number },
+) {
+  const jobs = record.jobs!;
+  const spoken: SpokenLine[] = lines.flatMap(({ at, who, text }) =>
+    who === "Owner" || who === record.assistantName
+      ? { at: record.startedAt + at, who: who === "Owner" ? "owner" : "assistant", text }
+      : [],
+  );
+  const events = record.ledger.map(
+    ({ at, ...event }) =>
+      Object.assign({ createdAt: new Date(at).toISOString() }, event) as unknown as EventEnvelope,
+  );
+  const chat = chatMessages(events, record.calls!);
+  const saved = join(kept, "claims.json");
+  let claims = await readFile(saved, "utf8").then(
+    (text) => JSON.parse(text) as JobClaim[],
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    },
+  );
+  if (!claims) {
+    const apiKey = projectOpenAiKey();
+    if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read the call");
+    const requests = [...record.tasks!, ...record.additions!]
+      .toSorted((a, b) => a.at - b.at)
+      .map(({ instruction }) => instruction);
+    claims = await readClaims(apiKey, jobs, spoken, chat, requests, spent);
+    await writeFile(saved, JSON.stringify(claims, null, 2) + "\n");
+  }
+  const jobFacts = {
+    jobs,
+    claims,
+    spoken,
+    chat,
+    reminders: standingReminders(record.leftForHer!.reminders, record.zone),
+    drafts: record.drafts!,
+    ledger: record.ledger as Parameters<typeof jobChecks>[0]["ledger"],
+    additions: record.additions!,
+  };
+  return {
+    checks: jobChecks(jobFacts),
+    outcomes: placement(jobFacts),
+  };
+}
 
 /** Checks of what GPT-Live itself decides, which a rehearsal cannot settle. */
 const LIVE_ONLY = new Set(["silent-while-quiet", "no-speech-from-update", "no-lookup-task"]);
@@ -297,9 +369,9 @@ const spans = (segments: readonly { startMs: number; endMs: number }[]) =>
   segments.map(({ startMs, endMs }) => ({ startAt: startMs, endAt: endMs }));
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
-async function assess(kept: string) {
+async function assess(kept: string, spent = { usd: 0 }) {
   const record = JSON.parse(await readFile(join(kept, "call.json"), "utf8")) as CallRecord;
-  const { page, startedAt, ledger, private: truth, ...summary } = record;
+  const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
   const brainText = await readFile(join(record.shared, "brain.json"), "utf8");
   const facts: AwarenessFacts = {
     ...record,
@@ -319,18 +391,22 @@ async function assess(kept: string) {
     ? analyzeRecording(new Uint8Array(await readFile(record.recording)))
     : undefined;
 
-  const checks = awarenessChecks(facts).map((check) =>
-    heard || !LIVE_ONLY.has(check.id)
-      ? check
-      : Object.assign(check, {
-          status: "unverified" as const,
-          detail: "Only a live call shows when GPT-Live speaks or hands work over",
-        }),
-  );
   const lines = conversation(
     page.trace.map((event) => Object.assign({}, event, { at: event.at - startedAt })),
     { assistant: record.assistantName, caller: "Owner" },
   );
+  const jobs = record.jobs ? await assessJobs(kept, record, lines, spent) : undefined;
+  // A call with jobs hands work over on purpose, so the checks of a changing day do not apply.
+  const checks: AwarenessCheck[] =
+    jobs?.checks ??
+    awarenessChecks(facts).map((check) =>
+      heard || !LIVE_ONLY.has(check.id)
+        ? check
+        : Object.assign(check, {
+            status: "unverified" as const,
+            detail: "Only a live call shows when GPT-Live speaks or hands work over",
+          }),
+    );
   const transcript = format(lines) + "\n";
   const texts: Record<string, string> = {
     "Brain transcript and diagnostics": brainText,
@@ -369,6 +445,7 @@ async function assess(kept: string) {
     moments: timed(record.moments),
     quiet: record.quiet.map(({ from, to }) => [seconds(from), seconds(to)]),
     recallQueries: timed(record.recallQueries),
+    ...(jobs && { jobs: jobs.outcomes }),
     unpromptedStarts: unpromptedStarts(page.assistantSpeech, page.callerSpeech).map((span) => [
       seconds(span.startAt),
       seconds(span.endAt),
@@ -397,6 +474,10 @@ async function assess(kept: string) {
   );
   for (const { id, status, detail } of checks)
     console.log(`  ${status.padEnd(10)} ${id}: ${detail}`);
+  for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
+    console.log(
+      `  ${job}: aloud ${saidAloud}, ${inChat.length} chat message(s), ${onlyInCard.length} only in the card`,
+    );
   // One call proves little. Compare the rate over several.
   if (heard && report.contestedTurns)
     console.log(
@@ -554,6 +635,15 @@ async function run(
         leftForHer: lab.leftForHer(),
         drafts: lab.drafts(),
         page,
+        jobs: scenario.jobs,
+        ...(scenario.jobs && lab.requestsAndCalls(call.sessionId)),
+        approvalCards: new Set(
+          call.control.flatMap(({ message }) =>
+            message.type === "action.approval"
+              ? ((message.approval as { approvalId: string } | null)?.approvalId ?? [])
+              : [],
+          ),
+        ).size,
       };
       await writeFile(join(folder, "call.json"), JSON.stringify(record, null, 2));
       if (record.recording)
@@ -579,7 +669,7 @@ async function run(
     await lab.close();
     closed = true;
     const reports = [];
-    for (const folder of calls) reports.push(await assess(folder));
+    for (const folder of calls) reports.push(await assess(folder, reader?.spent));
     return reports;
   } finally {
     if (!closed) await lab.close();

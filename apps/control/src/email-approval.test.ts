@@ -82,6 +82,8 @@ async function mailbox(
     dropSend: false,
     /** Holds a sent email until it resolves, and says when one is held. */
     sending: undefined as undefined | { started(): void; delivered: Promise<void> },
+    /** Says that a search started, which then never ends by itself. */
+    searching: () => {},
     screen: "ready" as PluginApprovalScreen,
     current: true,
     ownerStays: true,
@@ -94,6 +96,10 @@ async function mailbox(
       { inputSchema: { draftId: z.string() }, annotations: { readOnlyHint: true } },
       async () => ({ ...text("A draft"), _meta: { [REVIEW]: state.draft } }),
     );
+    server.registerTool("search", { inputSchema: {}, annotations: { readOnlyHint: true } }, () => {
+      state.searching();
+      return new Promise<never>(() => {});
+    });
     server.registerTool(
       "save_draft",
       {
@@ -306,6 +312,12 @@ async function mailbox(
       )) as { data: { ok: boolean; error?: { kind: string; message: string } } };
       return reply.data;
     },
+    /** The plugin forgets its sessions, and a call finds out. */
+    async disconnect() {
+      sessions.clear();
+      await pool.callTool(id, "show_draft", { draftId: "D1" }).catch(() => {});
+    },
+    connections: () => sessions.size,
     card: () => until(() => approvals.currentCard(scope), "an approval card"),
     file: (approvalId: string, index: number) => approvals.file(scope, approvalId, index),
     answer(approvalId: string, decision: "approve" | "deny") {
@@ -545,6 +557,62 @@ test("the owner can take longer to read than the script and the connection would
   mail.answer(card.approvalId, "approve");
   expect((await sending).ok).toBe(true);
   expect(mail.state.sent).toEqual(["v1"]);
+});
+
+test("a search that is cancelled takes nothing from an email the owner is reading", async () => {
+  await using mail = await mailbox();
+  const searching = Promise.withResolvers<void>();
+  mail.state.searching = searching.resolve;
+  const cancelled = new AbortController();
+  const search = mail.run("return await tools.mail.search({});", cancelled.signal);
+  await searching.promise;
+  const sending = mail.run(send);
+  const card = await mail.card();
+  cancelled.abort();
+  expect((await search).ok).toBe(false);
+  mail.answer(card.approvalId, "approve");
+  expect(await sending).toMatchObject({ ok: true });
+  expect(mail.state.sent).toEqual(["v1"]);
+});
+
+test("a script that ran out of time on a plugin's answer has the connection replaced", async () => {
+  await using mail = await mailbox({ scriptMs: 1_000 });
+  const searching = Promise.withResolvers<void>();
+  mail.state.searching = searching.resolve;
+  {
+    using timers = stoppedClock();
+    const search = mail.run("return await tools.mail.search({});");
+    await searching.promise;
+    await timers.pass(1_000);
+    expect((await search).error?.kind).toBe("timeout");
+  }
+  expect(mail.connections()).toBe(1);
+  await mail.run(`return await tools.mail.show_draft({ draftId: "D1" });`);
+  expect(mail.connections()).toBe(2);
+});
+
+test("an approved email goes out once although the connection was lost", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(send);
+  const card = await mail.card();
+  await mail.disconnect();
+  mail.answer(card.approvalId, "approve");
+  expect(await sending).toMatchObject({ ok: true });
+  expect(mail.state.sent).toEqual(["v1"]);
+});
+
+test("an approved email that another one replaced meanwhile is reported as not sent", async () => {
+  await using mail = await mailbox();
+  const sending = mail.run(send);
+  const card = await mail.card();
+  await mail.disconnect();
+  // The same version by name, so that only reading it again can tell.
+  mail.state.draft = { ...syntheticDraft(), text: "Something else" };
+  mail.answer(card.approvalId, "approve");
+  expect((await sending).error?.message).toContain("Nothing was sent");
+  expect(mail.state.sent).toEqual([]);
+  // One answer is good for one try.
+  expect(mail.changes.map(({ state }) => state)).toEqual(["waiting", "approved"]);
 });
 
 test("the Brain waits for the owner's answer, but hears at once what the owner adds", async () => {
