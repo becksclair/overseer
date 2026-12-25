@@ -44,6 +44,13 @@ test("visual finals keep the narrative and omit code, tables and media destinati
   );
 });
 
+test("code in a quote, a list or an indented block is not said aloud either", () => {
+  expect(spokenRichReply("Run this:\n\n> ```sh\n> bun test\n> ```")).toBe("Run this:");
+  expect(spokenRichReply("- Run this:\n  ```sh\n  bun test\n  ```")).toBe("Run this:");
+  expect(spokenRichReply("Run this:\n\n    bun test")).toBe("Run this:");
+  expect(spokenRichReply("Run `bun test`.\n\n> It takes a minute.")).toBeUndefined();
+});
+
 test("Apparition scene references remain silent in spoken replies", () => {
   const marker = "[[apparition:" + crypto.randomUUID() + "]]";
   expect(spokenRichReply("Your picks. " + marker + " " + marker)).toBe("Your picks.");

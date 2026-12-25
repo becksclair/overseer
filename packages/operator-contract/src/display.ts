@@ -84,7 +84,6 @@ export function localMediaLinks(text: string): LocalMediaLink[] {
 
 /** A final containing visual content still has a separate, readable spoken result. */
 export function spokenRichReply(text: string): string | undefined {
-  if (!text.includes("[") && !/^\s*(?:`{3,}|~{3,}|\$\$)|\|/m.test(text)) return;
   const projected = withoutApparition(text);
   const document = fromMarkdown(projected, {
     extensions: [gfmTable()],
