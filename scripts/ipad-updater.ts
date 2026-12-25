@@ -402,6 +402,13 @@ export function isXcodeSigningAccountError(reason: string): boolean {
   return /\bno accounts: add a new account\b/i.test(reason);
 }
 
+/** Signing trouble says nothing against the build folder, so it need not be built from nothing. */
+export function keepsBuildCache(reason: string): boolean {
+  return /\b(?:no accounts|add a new account|session has expired|authentication failed|no signing certificate|sign in.*xcode)\b/i.test(
+    reason,
+  );
+}
+
 /** A new signed build failed. */
 export class IpadBuildError extends Error {}
 /** The build is ready, but Overseer is running on the iPad and may be in use. */
@@ -1512,8 +1519,8 @@ async function buildCandidateApp(
     return { appPath: candidatePath, expiresSec, commit };
   } catch (error) {
     await restoreHeldProfiles(config.stateDir, profilesDir);
-    // A damaged cache must not fail every retry. Account problems have nothing to do with it.
-    if (!isXcodeSigningAccountError((error as Error).message)) {
+    // A damaged cache must not fail every retry. Signing trouble has nothing to do with it.
+    if (!keepsBuildCache((error as Error).message)) {
       await Promise.all(
         [workspace, derivedData].map((path) => rm(path, { recursive: true, force: true })),
       );

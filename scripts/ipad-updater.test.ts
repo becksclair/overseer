@@ -16,6 +16,7 @@ import {
   formatXcodebuildFailure,
   isSingleDeviceLocalProfile,
   isXcodeSigningAccountError,
+  keepsBuildCache,
   MIN_NEW_LIFE_SEC,
   parseStableReleaseRecord,
   profileMatchesTarget,
@@ -410,6 +411,15 @@ describe("ipad-updater pure logic", () => {
 
     expect(isXcodeSigningAccountError(formatted)).toBe(true);
     expect(isXcodeSigningAccountError("Overseer has an active control session")).toBe(false);
+  });
+
+  test.each([
+    "No Accounts: Add a new account in Accounts settings.",
+    "Your session has expired. Please log in.",
+    'No signing certificate "iOS Development" found',
+  ])("keeps the build folder after signing trouble: %s", (said) => {
+    expect(keepsBuildCache(`xcodebuild failed (65): ${said}`)).toBe(true);
+    expect(keepsBuildCache("xcodebuild failed (65): Command CompileSwift failed")).toBe(false);
   });
 
   test("invalidates cached candidate reuse when ARCore iOS key presence or value changes", () => {
