@@ -2383,6 +2383,30 @@ describe("ordinary speech on a call that can see the screen", () => {
     },
   );
 
+  test("a check of last words that fails is tried again only until the call has settled", async () => {
+    const verdicts = ["failed", "failed", "unsure", "ordinary"] as const;
+    let screened = 0;
+    const { gateway, socket, turns, functionCalls } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "unsure",
+      judgeScreen: async () => {
+        const verdict = verdicts[screened++]!;
+        if (verdict === "failed") throw new Error("offline");
+        return verdict;
+      },
+      judgeLastWords: async () => true,
+      timing: { screenRetryMs: [30, 30, 30] },
+    });
+    say(socket, "input", "What does COBALT mean there?", 100);
+    say(socket, "output", "COBALT is the blue one.", 200);
+    await gateway.closeCall("sess-vis", { hungUp: true });
+    expect(screened).toBe(3);
+    await Bun.sleep(100);
+    expect(screened).toBe(3);
+    expect(keptOut(turns)).toEqual({ 100: true, 200: true });
+    expect(functionCalls).toEqual([]);
+  });
+
   test.each([
     { seen: "camera", verdict: "screen" },
     { seen: "camera", verdict: "ordinary" },

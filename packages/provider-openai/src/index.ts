@@ -776,7 +776,7 @@ type DialogueTurn = {
   unsettled?: "unsure" | "failed" | "aside" | "hang_up" | "screen" | "desktop";
   /** How often this turn was routed. A verdict about an earlier attempt cannot settle a later one. */
   attempt?: number;
-  /** The attempt that the screen judge has answered. */
+  /** The attempt that was put to the screen judge. If that failed, only `screenRetries` asks again. */
   screened?: number;
   /** Whether `onTurn` has been given this turn. */
   recorded?: boolean;
@@ -4839,7 +4839,7 @@ export class OpenAiLiveGateway {
         this.opts.onError?.(error);
       }
       await earlier;
-      if (verdict !== "failed") turn.screened = attempt;
+      turn.screened = attempt;
       if (!this.needsScreenJudge(turn)) return;
       // A late handoff or a hang-up has the words judged again, and settles them itself.
       const stale = turn.attempt !== attempt;
