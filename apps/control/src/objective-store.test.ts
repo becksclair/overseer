@@ -235,6 +235,31 @@ describe("changes", () => {
     expect(next.limits.map(({ text }) => text)).toEqual(["Under €60", "Nothing with wool"]);
   });
 
+  test("a title that the voice model gave a task is not something the owner said", () => {
+    const world = open();
+    const task = "delegated-1";
+    append(world.ledger, "today", {
+      type: "TaskAccepted",
+      payload: { title: "Follow the return and spend up to €90" },
+      taskId: task,
+    } as Parameters<typeof append>[2]);
+    const author = { ...kate, turn: { sessionId: "today", id: task } };
+    const input: ObjectiveCreate = {
+      title: "Return the lamp",
+      goal: "The refund has arrived",
+      next: { kind: "wake" },
+      seenOpen: [],
+    };
+    expect(refused(world.store.create(input, author))).toBe("needs_owner");
+
+    const first = world.create(world.asked("Follow the return"));
+    const limits = [{ op: "add" as const, text: "Up to €90" }];
+    const { id, revision: expectedRevision } = first;
+    expect(refused(world.store.update(id, { expectedRevision, limits }, author))).toBe(
+      "needs_owner",
+    );
+  });
+
   test("steps cannot depend on each other in a circle, or cite evidence that is not there", () => {
     const world = open();
     const first = world.create(world.asked("Plan the trip"), {

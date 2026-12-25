@@ -113,23 +113,26 @@ function isReadable(database: Database, { sessionId, id }: TurnRef): boolean {
   );
 }
 
-/** What the owner said or typed in a turn. Undefined if it is not theirs or cannot be read. */
+/**
+ * What the owner said or typed in a turn, and nothing that was written about it, such as the title
+ * that the voice model gave a task. Undefined if it is not theirs or cannot be read.
+ */
 function ownerWords(database: Database, turn: TurnRef): ObjectiveOrigin | undefined {
   if (!isReadable(database, turn)) return undefined;
   const words = database
-    .query<{ eventId: string; at: string; text: string | null }, [string, string]>(`
-      SELECT e.event_id AS eventId, e.created_at AS at, COALESCE(
-        json_extract(e.envelope_json, '$.payload.submission.text'),
-        json_extract(e.envelope_json, '$.payload.text'),
-        json_extract(e.envelope_json, '$.payload.title')) AS text
-      FROM session_events e WHERE e.session_id = ?1 AND (
-        (e.event_id = ?2 AND e.event_type = 'UserTurnFinal')
-        OR (e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2))
-      ORDER BY e.sequence LIMIT 1
+    .query<{ eventId: string; at: string; text: string }, [string, string]>(`
+      SELECT * FROM (
+        SELECT e.event_id AS eventId, e.created_at AS at, json_extract(e.envelope_json,
+          IIF(e.event_type = 'UserTurnFinal', '$.payload.text', '$.payload.submission.text')
+        ) AS text
+        FROM session_events e WHERE e.session_id = ?1 AND (
+          (e.event_id = ?2 AND e.event_type = 'UserTurnFinal')
+          OR (e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2))
+      ) WHERE text IS NOT NULL LIMIT 1
     `)
     .get(turn.sessionId, turn.id);
   return words
-    ? { text: words.text ?? "", at: words.at, isSpoken: voiceTurnLeg(words.eventId) !== undefined }
+    ? { text: words.text, at: words.at, isSpoken: voiceTurnLeg(words.eventId) !== undefined }
     : undefined;
 }
 
