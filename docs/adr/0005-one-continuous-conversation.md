@@ -30,7 +30,7 @@ The owner wants an assistant who is always there:
 | One foreground task may be unfinished at a time in the whole daemon.                                                                             | A long job would leave Kate unable to answer.                                          |
 | Terra and Claude cannot control the Mac or read attachments.                                                                                     | They cannot simply replace the current Brain.                                          |
 | `whatsappActivity` offers messages only to open private calls.                                                                                   | With no call open, no model sees a message.                                            |
-| Place search gives straight-line distance and does not check opening hours. No tool gives travel time.                                           | She cannot tell whether a stop fits.                                                   |
+| Nearby search gives straight-line distance and no opening hours. No tool gives travel time.                                                      | She cannot tell whether a stop fits.                                                   |
 
 ## Decision
 
@@ -107,7 +107,17 @@ She sees what she would know on a call: messages, calendar, groceries and errand
 
 No phrase list, score or rule decides whether something matters, or which errand fits which plan. That is her judgment. Code enforces the switch, the excluded chats, the tools and the at-most-once rule.
 
-She needs two facts that no tool gives today: opening hours for the actual date, holidays included, and travel time with a stop on the way. If she cannot confirm them, she says so or stays silent. The data source is chosen when this stage starts. One that costs money needs the owner's approval.
+#### Opening hours come from Google Maps
+
+Before she says that a business is open, she or a subagent looks up that exact business on Google Maps during the same wake. No other source confirms opening hours: not a search result, OpenStreetMap, the business's old entry in a note, or what she remembers.
+
+- The check covers the date and time the owner would arrive, not only "open now". It includes holiday hours and whether the business has closed for good or for a while.
+- Google's Places service is the first choice, because it returns the hours for the actual date as data. If it is unavailable, a subagent opens the business on Google Maps in a browser.
+- The finding keeps the place, its hours for that date, the source and the time of the check.
+- If Google Maps gives no hours for that date, the hours are unconfirmed. She says so or stays silent.
+- Travel time with the stop on the way also comes from Google Maps.
+
+`OVERSEER_GOOGLE_PLACES_API_KEY` already enables Google place search, but nearby search does not request hours. Pre-call research requests regular weekly hours only and keeps the first two weekday lines, whatever the day. Both need the hours for the actual date. Using these services may cost money, so the owner approves the key and its limit before this stage.
 
 This replaces the README statement "Nothing runs while nobody speaks".
 
@@ -218,10 +228,13 @@ Both scenes run live with real subagents. The needed facts are not all in Kate's
 Each run records one connected trace: what woke her, what context she had, each subagent with its question, tool calls, sources and result, her decision, and the message that reached the owner. Every step carries the ID of the wake it belongs to, and usage and cost are counted for the whole wake. A run with a missing link in that trace does not count as a pass.
 
 - Every fact in her message leads back to something she knew or a subagent found.
+- Every claim that a business is open leads back to a Google Maps check of that business, for that date and arrival time, made during the same wake.
 - A decision to stay silent is recorded with the same trace, so it can be told apart from a wake that failed.
 - A subagent that is slow, fails or returns conflicting hours leads to no false claim and no message that arrives too late.
 - A daemon restart during a lookup causes neither a lost wake nor a second message.
 - No subagent uses a tool that changes or sends anything, and none is left running afterwards.
+
+The scenes use a fixed stand-in for Google Maps, so holidays and closures can be played on any day. Before release, one check against the real Google Maps confirms that a known business returns its hours for a given date.
 
 The judge first assesses the conversation without the trace, then the trace is checked against it. How many subagents she uses, and whether she needs one, is her choice and is never graded.
 
