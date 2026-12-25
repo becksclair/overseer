@@ -15,11 +15,18 @@ import {
   type PreparedObjectiveRun,
 } from "./objective-wakes.ts";
 import { Ledger } from "./ledger.ts";
-import { beginDeletion, exchange, excludeTask, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  beginDeletion,
+  exchange,
+  excludeTask,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { ReminderClock } from "./reminders.ts";
 import { OBJECTIVE_EXECUTOR } from "./routine-runs.ts";
 import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
 import { createControlService } from "./service.ts";
+import { recordSources } from "./source-labels.ts";
 
 const MINUTE = 60_000;
 const START = Date.parse("2026-03-02T09:00:00.000Z");
@@ -159,7 +166,6 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
       await settle();
       return result;
     },
-    /** Moves the clock to so many minutes after the start. */
     /** From now on every write to this table fails, until the returned function is called. */
     refuseWrites(table: "routines" | "objectives") {
       daemon.ledger.database.run(`
@@ -172,6 +178,7 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
       await daemon.routines.reconcile();
       await settle();
     },
+    /** Moves the clock to so many minutes after the start. */
     async at(minutes: number) {
       time.now = START + minutes * MINUTE;
       daemon.clock.changed();
@@ -833,6 +840,26 @@ describe("an interruption", () => {
     expect(JSON.stringify(read(id))).not.toContain("login");
   });
 
+  test.each([
+    ["goes on after it showed its owner a file", [], false],
+    ["is cut off after it showed its owner a camera", "kept-out", true],
+  ] as const)("a run %s", async (_, sources, isCutOff) => {
+    const { create, runs, ledger, read } = world();
+    const id = await create({ next: { kind: "wake" } });
+    const [run] = runs;
+    recordSources(ledger.database, id, run!.runId, sources);
+    append(ledger, id, {
+      type: "TaskDisplay",
+      payload: { text: "", assets: [] },
+      taskId: run!.runId,
+      ingestionPolicy: "exclude",
+    });
+    await settle();
+    expect(run!.signal.aborted).toBe(isCutOff);
+    await run!.finish(saw("The page is still empty"));
+    expect(read(id).lastCheck).toMatchObject({ outcome: isCutOff ? "failed" : "completed" });
+  });
+
   test.each<[string, (run: Run) => unknown]>([
     ["reads", (run) => run.read()],
     ["gets with a refusal", (run) => run.update({ expectedRevision: 1 }, { sources: [] })],
@@ -1127,6 +1154,69 @@ function binding(names: string[]) {
     },
   };
 }
+
+test.each(["that started it", "in its own leg"])(
+  "a Cancel of the request %s ends the request, not the objective",
+  async (which) => {
+    const { create, runs, ledger, read, at } = world();
+    const id = await create({ ...hourly, ...fact("The page was empty at nine") });
+    const { origin } = read(id);
+    const request =
+      which === "that started it"
+        ? origin!
+        : { sessionId: id, id: exchange(ledger, id, "Fix the page", "I will.") };
+    const commit = (type: "TaskSteer" | "TaskCancel", payload: object) =>
+      ledger.commitCommand({
+        protocolVersion: 1,
+        sessionId: request.sessionId,
+        provider: "openai",
+        connectionEpoch: ledger.database
+          .query<{ epoch: number }, [string]>(
+            "SELECT connection_epoch AS epoch FROM sessions WHERE session_id = ?",
+          )
+          .get(request.sessionId)!.epoch,
+        eventId: `event-${type}`,
+        commandId: type,
+        taskId: request.id,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: iso(0),
+        type,
+        payload,
+      });
+    commit("TaskSteer", { instruction: "Fix the page" });
+    ledger.claimTaskDispatch("TaskSteer");
+    ledger.transitionTaskDispatch("TaskSteer", "dispatching", "active");
+    // Its coding instruction was saved, and still waits to be sent.
+    ledger.database.run(
+      `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+         instance_id, model, thread_id, state, send_id, send_text, created_at, send_task)
+       VALUES ('job', ?, 1, 'test', 'shop', 'here', 'model', 'thread', 'open', 'send', 'Fix it', 1,
+         'TaskSteer')`,
+      [request.sessionId],
+    );
+    const before = read(id);
+
+    commit("TaskCancel", {});
+    await settle();
+    expect(
+      ledger.database.query("SELECT send_text AS waiting FROM coding_worker_jobs").get(),
+    ).toEqual({ waiting: null });
+    expect(read(id)).toEqual(before);
+    expect(runs[0]!.signal.aborted).toBe(false);
+
+    await runs[0]!.finish(saw("The page is still empty"));
+    await at(60);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.objective).toMatchObject({
+      state: "active",
+      origin,
+      evidence: [{ text: "The page was empty at nine" }],
+      lastCheck: { outcome: "completed", text: "The page is still empty" },
+    });
+    expect(runs[1]!.origin).toMatchObject({ text: "Watch the shoe page for me" });
+  },
+);
 
 describe("what a run may do", () => {
   const effects: Record<string, ObjectiveToolEffect> = {

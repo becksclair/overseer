@@ -790,10 +790,12 @@ function writePointer(database: Database, objective: Objective): void {
 /**
  * Takes out of every objective what came from this session and can no longer be read: a turn kept out
  * of memory, or all of it after a Reset or a deletion. The threads that read the objective lose what
- * they read. Belongs in the transaction that takes the source back.
+ * they read. If only one turn changed, it is named: one that can still be read, such as a request that
+ * showed a file, takes nothing back. Belongs in the transaction that takes the source back.
  */
-export function forgetInObjectives(database: Database, sessionId: string): void {
+export function forgetInObjectives(database: Database, sessionId: string, turnId?: string): void {
   if (!tableExists(database, "objectives")) return;
+  if (turnId && isReadable(database, { sessionId, id: turnId })) return;
   // It can be the session of an objective that is about to be deleted.
   announce(database, sessionId, true);
   forget(database, sessionId, (turn) => !isReadable(database, turn));
