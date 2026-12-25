@@ -144,6 +144,13 @@ public class SecureCredentialPlugin extends Plugin {
         }
     };
     private volatile boolean foreground = true;
+    /** How long unfinished work keeps the connection while another app, such as a file picker, is in front. */
+    private static final long AWAY_MILLIS = 5 * 60_000L;
+    /** The conversation has typed work that ends with the connection. */
+    private boolean working;
+    /** When the app left the front with its connection, by a clock that also runs in deep sleep. */
+    private long awaySince;
+    private final Runnable leave = this::leaveForeground;
 
     record DeviceConfig(
         String origin,
@@ -192,14 +199,18 @@ public class SecureCredentialPlugin extends Plugin {
     public static void foregroundChanged(boolean active, boolean assistantLaunch, long assistantLaunchId) {
         SecureCredentialPlugin plugin = current;
         if (plugin == null) return;
-        plugin.foreground = active;
+        synchronized (plugin) {
+            if (plugin.awaySince != 0 && SystemClock.elapsedRealtime() - plugin.awaySince >= AWAY_MILLIS)
+                plugin.leaveForeground();
+            plugin.foreground = active;
+        }
         if (!active) {
             if (CallAudioPlugin.protectsVoice()) return;
             plugin.endActiveCallBestEffort();
-            plugin.suspendControl();
-            plugin.notifyListeners("foregroundLost", new JSObject());
+            if (!plugin.stayForWork()) plugin.leaveForeground();
         } else {
             synchronized (plugin) {
+                plugin.stopWaiting();
                 JSObject status = new JSObject()
                     .put("resuming", plugin.resume != null && plugin.resume.established)
                     .put("assistantLaunch", assistantLaunch);
@@ -210,6 +221,36 @@ public class SecureCredentialPlugin extends Plugin {
                 if (!assistantLaunch || CallAudioPlugin.protectsVoice()) plugin.scheduleResume(true);
             }
         }
+    }
+
+    /** Keeps an established text connection for a while, but nothing that shares the screen. */
+    private synchronized boolean stayForWork() {
+        if (!working || controlSocket == null || resume == null || !resume.canStayAway()) return false;
+        withdrawScreen();
+        if (awaySince == 0) {
+            awaySince = SystemClock.elapsedRealtime();
+            controlTimer.postDelayed(leave, AWAY_MILLIS);
+        }
+        return true;
+    }
+
+    private synchronized void stopWaiting() {
+        controlTimer.removeCallbacks(leave);
+        awaySince = 0;
+    }
+
+    private synchronized void leaveForeground() {
+        stopWaiting();
+        if (foreground) return;
+        suspendControl();
+        notifyListeners("foregroundLost", new JSObject());
+    }
+
+    @PluginMethod
+    public synchronized void keepControl(PluginCall call) {
+        working = call.getBoolean("working", false);
+        if (!working && awaySince != 0) leaveForeground();
+        call.resolve();
     }
 
     static boolean isVoiceConnecting() {
@@ -2227,6 +2268,7 @@ public class SecureCredentialPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         foreground = false;
+        stopWaiting();
         connectivity.unregisterNetworkCallback(networkChanges);
         endActiveCallBestEffort();
         closeControl();
