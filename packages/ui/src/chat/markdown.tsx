@@ -6,13 +6,13 @@ import highlight from "highlight.js/lib/common";
 import katex from "katex";
 import type { Element, Nodes, Root } from "hast";
 import { Code2, Link, Network, WrapText } from "lucide-react";
-import { EDITABLE_TABLE_FENCE, parseEditableMarkdownTable } from "@overseer/protocol";
+import { EDITABLE_TABLE_FENCE, mediaKind, parseEditableMarkdownTable } from "@overseer/protocol";
 import { EditableTableCard } from "../editable-table-card.tsx";
 import { embedApparitionScenes } from "./apparition-scene.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
-import { assetId, mediaKind, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
+import { assetId, type ChatTimelineOptions, type ChatTimelineRow } from "./model.ts";
 
 function MarkdownTable({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLTableElement>(null);

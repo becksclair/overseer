@@ -267,14 +267,6 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   return result;
 }
 
-export function mediaKind(source: string): ChatAsset["kind"] | undefined {
-  if (!/^https:\/\//i.test(source)) return;
-  const path = source.split(/[?#]/, 1)[0] ?? "";
-  if (/\.(avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(path)) return "image";
-  if (/\.(aac|aiff?|flac|m4a|midi?|mp3|oga|ogg|opus|wav)$/i.test(path)) return "audio";
-  if (/\.(m4v|mov|mp4|ogv|webm)$/i.test(path)) return "video";
-}
-
 export function assetId(source: string) {
   return source.startsWith("overseer-asset:") ? source.slice("overseer-asset:".length) : undefined;
 }

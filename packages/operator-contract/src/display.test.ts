@@ -75,7 +75,18 @@ test("the blocks of a quote or a list are said apart", () => {
   expect(spokenRichReply(`Open the door.  \nClose it.${code}`)).toBe("Open the door. Close it.");
 });
 
+const HOST = "https://example.org";
 test.each([
+  ["a recording with a query", `Hear [the chime](${HOST}/chime.mp3?download=1).`],
+  ["a recording with a fragment", `Hear [the chime](${HOST}/chime.mp3#t=4).`],
+  ["a bare address of a picture", `The view: ${HOST}/view.png`],
+  ["a bare address in a footnote", `The view.[^1]\n\n[^1]: ${HOST}/view.png`],
+  ["a bare address in a crossed out line", `~~The view: ${HOST}/view.png~~`],
+  ["a reference to a recording", `Hear [the chime][1].\n\n[1]: ${HOST}/chime.wav`],
+  ["a drawing", `See [the plan](${HOST}/plan.svg).`],
+  ["a bitmap", `See [the plan](${HOST}/plan.bmp).`],
+  ["a recording in AAC", `Hear [the chime](${HOST}/chime.aac).`],
+  ["a recording in Opus", `Hear [the chime](${HOST}/chime.opus).`],
   ["a table without a pipe", "Rooms\n:-"],
   ["a table without a pipe, the other way", "Rooms\n-:"],
   ["a picture without an ending", "![The view](https://example.org/view)"],
@@ -84,14 +95,23 @@ test.each([
   ["a file URL that drops a tab", "[Listen](<file:///tmp/chime.w\tav>)"],
   ["an escaped file URL that drops a tab", "[Listen](<file\\:///tmp/chime.w\tav>)"],
   ["a formula", "$$\nx\n$$"],
+  ["a formula with stars", "$$\na *b* c\n$$"],
 ])("%s has to be seen", (_, text) => {
   expect(spokenRichReply(text)).toBeDefined();
+});
+
+test.each([
+  ["a page", `See [the hours](${HOST}/hours?from=plan.png).`],
+  ["a bare address of a page", `The hours: ${HOST}/hours`],
+  ["a picture that the chat only links to", "See [the view](http://example.org/view.png)."],
+])("%s is only a link", (_, text) => {
+  expect(spokenRichReply(text)).toBeUndefined();
 });
 
 test("a reply is never passed over that the Markdown parser finds something to see in", () => {
   const pieces = [
     ...'abc \n\n\t>-*_`~|:$%&\\[]()<>!."#1',
-    ..."\n\n|    |```|~~~|$$|![|](|[[|]]|](a.png)|<https://a.b/c.|png>|.png|%2E|&#46;|png|&#36;$|file:///".split(
+    ..."\n\n|    |```|~~~|$$|![|](|[[|]]|](a.png)|<https://a.b/c.|png>|.png|%2E|&#46;|png|&#36;$|file:///|https://a.b/|.svg|.opus?a|.aac#|[^1]".split(
       "|",
     ),
     ..."p\tng>|](<|[x]: |[x]|:-|-:|--|a \\| b|\\$".split("|"),

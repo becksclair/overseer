@@ -1,9 +1,9 @@
-import { withoutApparition, apparitionFallback } from "@overseer/protocol";
+import { withoutApparition, apparitionFallback, MEDIA_ENDING, mediaKind } from "@overseer/protocol";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
-import { gfmTable } from "micromark-extension-gfm-table";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
 
 export const DISPLAY_SUMMARY = apparitionFallback;
 
@@ -15,15 +15,16 @@ export interface LocalMediaLink {
   image: boolean;
 }
 
-const mediaSuffix = String.raw`\.(?:png|jpe?g|webp|gif|avif|wav|mp3|ogg|oga|flac|m4a|mp4|m4v|webm|weba|ogv|mov)`;
-const mediaExtension = new RegExp(`${mediaSuffix}$`, "i");
+/** The files on the owner's machine that can be brought into the chat. */
+const fileEnding = String.raw`\.(?:png|jpe?g|webp|gif|avif|wav|mp3|ogg|oga|flac|m4a|mp4|m4v|webm|weba|ogv|mov)`;
+const mediaFile = new RegExp(`${fileEnding}$`, "i");
 /**
  * Anything a table, fenced code, media, a formula or a scene needs, or that can disguise one of
  * them: a pipe or a colon at a dash, a fence, "$$", "![", "[[", a media ending, a file URL, an
  * escape or an entity. It may match plain prose, but whatever the parser finds rich has a match.
  */
 const mayBeRich = new RegExp(
-  String.raw`[|\\]|&#?\w+;|\$\$|:-|-:|\x60{3}|~{3}|!\[|\[\[|%[\da-f]{2}|file:|${mediaSuffix}`,
+  String.raw`[|\\]|&#?\w+;|\$\$|:-|-:|\x60{3}|~{3}|!\[|\[\[|%[\da-f]{2}|file:|${MEDIA_ENDING}|${fileEnding}`,
   "i",
 );
 
@@ -35,16 +36,28 @@ function nodeText(node: MarkdownNode): string {
   return "children" in node ? node.children.map(nodeText).join("") : "";
 }
 
-// Positions belong to the original Markdown; literals inside code fences and inline code are untouched.
-function documentMediaLinks(tree: ReturnType<typeof fromMarkdown>): LocalMediaLink[] {
+/** Where each reference leads. The first definition of a name holds. */
+function definitionsIn(tree: ReturnType<typeof fromMarkdown>): Map<string, string> {
   const definitions = new Map<string, string>();
+  const visit = (node: MarkdownNode) => {
+    if (node.type === "definition" && !definitions.has(node.identifier))
+      definitions.set(node.identifier, node.url);
+    else if ("children" in node) node.children.forEach(visit);
+  };
+  tree.children.forEach(visit);
+  return definitions;
+}
+
+// Positions belong to the original Markdown; literals inside code fences and inline code are untouched.
+function documentMediaLinks(
+  tree: ReturnType<typeof fromMarkdown>,
+  definitions: Map<string, string>,
+): LocalMediaLink[] {
   const links: Array<
     Extract<MarkdownNode, { type: "link" | "image" | "linkReference" | "imageReference" }>
   > = [];
   const visit = (node: MarkdownNode) => {
-    if (node.type === "definition" && !definitions.has(node.identifier))
-      definitions.set(node.identifier, node.url);
-    else if (
+    if (
       node.type === "image" ||
       node.type === "imageReference" ||
       node.type === "link" ||
@@ -71,7 +84,7 @@ function documentMediaLinks(tree: ReturnType<typeof fromMarkdown>): LocalMediaLi
     } catch {
       return [];
     }
-    if (!mediaExtension.test(path)) return [];
+    if (!mediaFile.test(path)) return [];
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
     if (start === undefined || end === undefined) return [];
@@ -88,7 +101,9 @@ function documentMediaLinks(tree: ReturnType<typeof fromMarkdown>): LocalMediaLi
 }
 
 export function localMediaLinks(text: string): LocalMediaLink[] {
-  return text.includes("[") ? documentMediaLinks(fromMarkdown(text)) : [];
+  if (!text.includes("[")) return [];
+  const document = fromMarkdown(text);
+  return documentMediaLinks(document, definitionsIn(document));
 }
 
 /** A final containing visual content still has a separate, readable spoken result. */
@@ -97,14 +112,22 @@ export function spokenRichReply(text: string): string | undefined {
   const projected = withoutApparition(text);
   const document = fromMarkdown(projected, {
     // Prose that is only indented is said aloud. Code that has to be seen comes in a fence.
-    extensions: [gfmTable(), { disable: { null: ["codeIndented"] } }],
-    mdastExtensions: [gfmTableFromMarkdown()],
+    extensions: [gfm(), { disable: { null: ["codeIndented"] } }],
+    mdastExtensions: [gfmFromMarkdown()],
   });
   const paragraphs: string[] = [];
-  const media = new Set(documentMediaLinks(document).map((link) => link.start));
-  let rich = media.size > 0 || text.trim() !== projected;
+  const definitions = definitionsIn(document);
+  const media = new Set(documentMediaLinks(document, definitions).map((link) => link.start));
+  // The parser here knows no formulas, and may take what is in one for something else.
+  let rich = media.size > 0 || text.trim() !== projected || projected.includes("$$");
   type Block = (typeof document.children)[number];
   function spoken(node: Block): string {
+    const address =
+      node.type === "link"
+        ? node.url
+        : node.type === "linkReference"
+          ? definitions.get(node.identifier)
+          : undefined;
     // A paragraph starts at its first link's offset, so only the link itself is omitted.
     if (
       ((node.type === "link" || node.type === "linkReference") &&
@@ -113,7 +136,7 @@ export function spokenRichReply(text: string): string | undefined {
       node.type === "table" ||
       node.type === "image" ||
       node.type === "imageReference" ||
-      (node.type === "link" && mediaExtension.test(node.url))
+      (address && mediaKind(address))
     ) {
       rich = true;
       return "";
