@@ -1,4 +1,6 @@
 import { DEFAULT_VOICE_SETTINGS } from "../packages/protocol/src/index.ts";
+import { CallRecords } from "../apps/control/src/call-records.ts";
+import { ConversationReader } from "../apps/control/src/conversation-reader.ts";
 import { Ledger, type OperatorBinding } from "../apps/control/src/ledger.ts";
 import { createControlService } from "../apps/control/src/service.ts";
 import {
@@ -6,7 +8,7 @@ import {
   ANDROID_DEBUG_MAIN_ACTIVITY,
   ANDROID_DEBUG_TEST_APPLICATION_ID,
 } from "./android-acceptance-enrollment.ts";
-import { onlineTextThreadReady } from "./android-acceptance-ui.ts";
+import { historyAction, onlineTextThreadReady, openHistory } from "./android-acceptance-ui.ts";
 
 const device = process.env.OVERSEER_ANDROID_DEVICE;
 if (process.env.OVERSEER_ANDROID_LIFECYCLE_ACCEPTANCE !== "1" || !device)
@@ -24,8 +26,8 @@ const androidProject = `${repositoryRoot}/apps/android/android`;
 const ledger = new Ledger(":memory:");
 ledger.operatorDriver = "t3";
 const backendGenerations = new Map<string, { contentItems: number }>();
-let explicitResumeSessionId: string | undefined;
-let explicitResumeEpoch: number | undefined;
+let connectedSessionId: string | undefined;
+let connectedEpoch: number | undefined;
 let injectedIndeterminate = false;
 let requestId = 0;
 let forwarded = false;
@@ -105,7 +107,25 @@ ledger.appendEvent(sessionA, 1, {
   },
 });
 let silentAnswer = false;
+/** The phone goes on in A, then in B from the moment that A is being deleted. */
+const chosenLeg = () =>
+  ledger
+    .sessionCatalogPage(deviceId, { limit: 50 })
+    .sessions.filter(({ sessionId, deletion }) => sessionId !== blockedSession && !deletion)
+    .map(({ sessionId }) => sessionId)
+    .toSorted()[0] ?? "next";
+const calls = new CallRecords(ledger.database);
 const service = createControlService({
+  conversation: new ConversationReader({
+    database: ledger.database,
+    conversationId: () => ledger.conversation.id,
+    calls: (sessionId) => calls.list(sessionId, { writing: () => false, canWrite: false }),
+    unsettledCalls: () => [],
+    chooseLeg: () => {
+      const sessionId = chosenLeg();
+      return { sessionId, provider: "openai", mode: sessionId === "next" ? "start" : "resume" };
+    },
+  }),
   decide(command) {
     if (command.type !== "QuestionRespond") return [];
     if (
@@ -143,10 +163,8 @@ const service = createControlService({
   },
   prepareSession: async () => ({ commit() {}, async rollback() {} }),
   onSession: ({ sessionId, connectionEpoch }) => {
-    if (sessionId === sessionA && explicitResumeSessionId === undefined) {
-      explicitResumeSessionId = sessionId;
-      explicitResumeEpoch = connectionEpoch;
-    }
+    connectedSessionId = sessionId;
+    connectedEpoch = connectionEpoch;
   },
   executeDeletion: async (command, actorId, androidDeviceId) => {
     const prepared = ledger.prepareDeletion(command, actorId, androidDeviceId);
@@ -251,8 +269,7 @@ async function waitFor(expression: string, description: string, timeoutMs = 20_0
       result: document.querySelector('#result')?.textContent,
       connection: document.querySelector('#connection')?.textContent,
       voiceAction: document.querySelector('#voice-toggle')?.textContent.trim(),
-      lifecycle: document.querySelector('#session-lifecycle-status')?.textContent,
-      sessions: [...document.querySelectorAll('.session-item')].map((item) => item.textContent),
+      history: document.querySelector('.history-panel')?.textContent,
     })`);
   } catch {
     ui = "unavailable";
@@ -275,15 +292,23 @@ async function waitForServer(predicate: () => boolean, description: string, time
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-const row = (sessionId: string) => `document.querySelector('[data-session-id="${sessionId}"]')`;
-const action = (sessionId: string, label: string) =>
-  `[...(${row(sessionId)}?.querySelectorAll('.session-actions button') ?? [])].find(b => b.textContent === ${JSON.stringify(label)})`;
-const clickAction = (sessionId: string, label: string) =>
-  `(() => { const button = ${action(sessionId, label)}; if (!(button instanceof HTMLButtonElement)) throw new Error('session action unavailable'); button.click(); })()`;
+const row = (sessionId: string) => historyAction("reset", sessionId);
+const click = (element: string) => evaluate(`${element}.click()`);
+/** Presses the button of a part, and the one that confirms it. */
+async function change(element: string) {
+  await waitFor(`${element}?.disabled === false`, "an available history action");
+  await click(element);
+  const confirm = `document.querySelector(".history-panel [role=group] button")`;
+  await waitFor(confirm, "the question before a change of the history");
+  await click(confirm);
+}
+const says = (text: string) =>
+  `document.querySelector(".history-panel")?.textContent.includes(${JSON.stringify(text)})`;
 
 let result:
   | {
-      exactResume: boolean;
+      connectsByItself: boolean;
+      goesOnByItself: boolean;
       silentAnswer: boolean;
       resetEmptyGeneration: boolean;
       outstandingBlocked: boolean;
@@ -293,7 +318,6 @@ let result:
       deleteOneFinalized: boolean;
       deleteAllFinalized: boolean;
       revokedAfterward: boolean;
-      confirmations: number;
       backendGenerationsAbsent: boolean;
     }
   | undefined;
@@ -366,29 +390,19 @@ try {
       once: true,
     });
   });
-  await waitFor(
-    `${row(sessionA)} && ${row(sessionB)} && ${row(blockedSession)}`,
-    "session catalog",
-  );
-  await evaluate(
-    "window.__overseerConfirmations = []; window.confirm = (message) => { window.__overseerConfirmations.push(String(message)); return true; };",
-  );
+  // Only leaving the app's own pages asks with a dialog of the system.
+  await evaluate("window.confirm = () => true");
 
   const resumedBinding = ledger.operatorBinding(sessionA)!;
-  await evaluate(`${row(sessionA)}?.querySelector('.session-row')?.click()`);
-  await waitForServer(() => explicitResumeSessionId === sessionA, "explicit Resume control path");
-  const bindingAfterResume = ledger.operatorBinding(sessionA)!;
-  const exactResume =
-    explicitResumeEpoch !== undefined &&
-    explicitResumeEpoch > 1 &&
-    bindingAfterResume.opencodeSessionId === resumedBinding.opencodeSessionId &&
-    bindingAfterResume.threadGeneration === resumedBinding.threadGeneration &&
-    bindingAfterResume.contextEpoch === resumedBinding.contextEpoch;
-  await waitFor(onlineTextThreadReady, "silent control resume without starting voice");
-  await waitFor(
-    `${action(sessionA, "Reset")}?.disabled === false`,
-    "lifecycle controls after exact Resume cleanup",
-  );
+  await waitForServer(() => connectedSessionId === sessionA, "the connection to the named session");
+  const bindingAfterConnecting = ledger.operatorBinding(sessionA)!;
+  const connectsByItself =
+    connectedEpoch !== undefined &&
+    connectedEpoch > 1 &&
+    bindingAfterConnecting.opencodeSessionId === resumedBinding.opencodeSessionId &&
+    bindingAfterConnecting.threadGeneration === resumedBinding.threadGeneration &&
+    bindingAfterConnecting.contextEpoch === resumedBinding.contextEpoch;
+  await waitFor(onlineTextThreadReady, "a silent connection without starting voice");
 
   await waitFor("document.querySelector('#question')?.hidden === false", "silent question replay");
   await evaluate(
@@ -396,11 +410,16 @@ try {
   );
   await waitForServer(() => silentAnswer, "answer sent without starting voice");
 
-  await evaluate(clickAction(sessionA, "Reset"));
-  await waitFor(
-    "document.querySelector('#session-lifecycle-status')?.textContent?.includes('starts empty with the next task')",
-    "verified Reset generation",
+  await evaluate(openHistory);
+  await waitFor(`${row(sessionA)} && ${row(sessionB)} && ${row(blockedSession)}`, "the history");
+  const outstandingBlocked = Boolean(
+    await evaluate(
+      `${row(blockedSession)}?.disabled === true && ${historyAction("delete", blockedSession)}?.disabled === true && ${historyAction("delete", "all")}?.disabled === true`,
+    ),
   );
+
+  await change(row(sessionA));
+  await waitFor(says("Done. Your assistant starts fresh."), "verified Reset generation");
   // The new generation has no thread until its first task creates an empty one.
   const resetGeneration = ledger.operatorGeneration(sessionA);
   const resetEmptyGeneration =
@@ -408,28 +427,21 @@ try {
     resetGeneration.contextEpoch === 2 &&
     ledger.operatorBinding(sessionA) === undefined;
 
-  const outstandingBlocked = Boolean(
-    await evaluate(`(() => {
-      return ${action(blockedSession, "Reset")}?.disabled === true && ${action(blockedSession, "Delete")}?.disabled === true &&
-        document.querySelector('#delete-all-sessions')?.disabled === true;
-    })()`),
-  );
-
-  await evaluate(clickAction(sessionA, "Delete"));
+  await change(historyAction("delete", sessionA));
   await waitFor(
     "document.querySelector('#revoke')?.disabled === true",
     "revocation blocking during lifecycle work",
   );
   const revocationBlocked = true;
-  await waitFor(
-    "document.querySelector('#session-lifecycle-status')?.textContent?.includes('Deletion is uncertain')",
-    "visible indeterminate deletion",
-  );
-  const indeterminateVisible = Boolean(await evaluate(`!!${action(sessionA, "Retry deletion")}`));
-  await evaluate(clickAction(sessionA, "Retry deletion"));
+  await waitFor(says("It is not certain that this was deleted"), "visible indeterminate deletion");
+  const retry = `[...document.querySelectorAll(".history-panel article button")].find((button) => button.textContent === "Try to delete again")`;
+  const indeterminateVisible = Boolean(await evaluate(`!!${retry}`));
+  await waitFor(`${retry}?.disabled === false`, "the retry of a deletion");
+  // At once, while the app still connects to the next session.
+  await click(retry);
   await waitFor(
     "document.querySelector('#revoke')?.disabled === true",
-    "revocation blocking during deletion retry",
+    "revocation blocking during a deletion retry",
   );
   const retryRevocationBlocked = true;
   await waitFor(`!${row(sessionA)}`, "delete-one local finalization");
@@ -441,26 +453,23 @@ try {
         )
         .get(sessionA)!.deletion_operation_id,
     )?.state === "finalized";
-  const confirmationsBeforeReload = Number(
-    await evaluate("window.__overseerConfirmations?.length ?? 0"),
-  );
 
   ledger.transitionTaskDispatch(blockedCommandId, "pending", "completed");
   await evaluate("location.reload()");
-  await waitFor(`${row(sessionB)} && ${row(blockedSession)}`, "refreshed unblocked catalog");
-  await evaluate(
-    "window.__overseerConfirmations = []; window.confirm = (message) => { window.__overseerConfirmations.push(String(message)); return true; };",
-  );
-  await waitFor(
-    "document.querySelector('#delete-all-sessions')?.disabled === false",
-    "enabled device-scoped delete all",
-  );
-  await evaluate("document.querySelector('#delete-all-sessions').click()");
-  await waitFor(
-    "document.querySelectorAll('.session-item').length === 0 && document.querySelector('#session-lifecycle-status')?.textContent?.includes('owned by this phone was deleted')",
+  await waitFor(onlineTextThreadReady, "the next session after a deletion");
+  const goesOnByItself = connectedSessionId === sessionB;
+  await evaluate("window.confirm = () => true");
+  await evaluate(openHistory);
+  await change(historyAction("delete", "all"));
+  await waitForServer(
+    () =>
+      ![sessionA, sessionB, blockedSession].some((sessionId) =>
+        ledger.sessionExists(deviceId, sessionId),
+      ),
     "delete-all backend and local finalization",
   );
-  const deleteAllFinalized = !ledger.sessionCatalogStatus(deviceId).hasSessions;
+  const deleteAllFinalized = true;
+  await waitFor("document.querySelector('#revoke')?.disabled === false", "the end of the deletion");
 
   await evaluate("document.querySelector('#revoke').click()");
   await waitFor(
@@ -470,11 +479,9 @@ try {
   const revokedAfterward = ledger
     .androidDevices()
     .some((item) => item.deviceId === deviceId && item.status === "revoked");
-  const confirmations =
-    confirmationsBeforeReload +
-    Number(await evaluate("window.__overseerConfirmations?.length ?? 0"));
   result = {
-    exactResume,
+    connectsByItself,
+    goesOnByItself,
     silentAnswer,
     resetEmptyGeneration,
     outstandingBlocked,
@@ -484,7 +491,6 @@ try {
     deleteOneFinalized,
     deleteAllFinalized,
     revokedAfterward,
-    confirmations,
     backendGenerationsAbsent: backendGenerations.size === 0,
   };
 } finally {
@@ -499,11 +505,6 @@ try {
   ledger.close();
 }
 
-if (
-  !result ||
-  Object.entries(result).some(([key, value]) => key !== "confirmations" && value !== true)
-)
+if (!result || Object.values(result).some((value) => value !== true))
   throw new Error(`Android lifecycle acceptance failed (${JSON.stringify(result)})`);
-if (result.confirmations < 4)
-  throw new Error("Reset, delete-one, delete-all, and revocation confirmations were not observed");
 console.log(JSON.stringify(result));
