@@ -14,6 +14,14 @@ import { createHash } from "node:crypto";
 export const voiceNoteTag = (sessionId: string) =>
   `for-voice-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
 
+const NOTE_TURN = "voice-note:";
+/**
+ * The turn that shows the owner a note that no call could be told. It belongs to no task, so nothing
+ * on it says whether its task is kept out. Only the owner reads it.
+ */
+export const noteTurnId = (of: string) => `${NOTE_TURN}${of}`;
+export const isNoteTurn = (eventId: string) => eventId.startsWith(NOTE_TURN);
+
 /** A reply, or a result, as the record holds it. */
 export type Reply = { text: string; forVoice?: string };
 

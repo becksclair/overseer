@@ -10,6 +10,7 @@ export * from "./objective.ts";
 export const OPENAI_OUT_OF_CREDITS =
   "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
 import { sourcesSchema } from "./source-labels.ts";
+import { sessionCallSchema } from "./call-card.ts";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
   apparitionMarker,
@@ -2003,7 +2004,15 @@ const commandPayloadSchemas = {
   }),
   RevokeDevice: z.object({ deviceId: z.string().min(1) }),
   SessionStart: z.object({}),
-  SessionResume: z.object({ afterSequence: z.number().int().nonnegative() }),
+  SessionResume: z.object({
+    afterSequence: z.number().int().nonnegative(),
+    /**
+     * The device connects only to do something to an older session, such as a Reset, and does not
+     * go on with it. The main conversation then stays where it was, unless the owner sends a
+     * message on this connection. What the connection may do is the same as without it.
+     */
+    visit: z.literal(true).optional(),
+  }),
   SessionRelease: z.object({}),
   SessionReset: z.strictObject({
     expectedThreadGeneration: z.number().int().positive(),
@@ -2067,6 +2076,8 @@ const eventPayloadSchemas = {
     owner: sessionOwnerSchema,
     resumed: z.boolean(),
     replayFrom: z.number().int().nonnegative().optional(),
+    /** The device resumed the session as a visit. */
+    visit: z.literal(true).optional(),
   }),
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
   VoiceStandbyChanged: z.strictObject({ standby: z.boolean() }),
@@ -3044,3 +3055,146 @@ export {
   type OwningClientDeliveryControllerOptions,
 } from "./client-delivery-controller.ts";
 export * from "./call-latency.ts";
+
+/**
+ * The owner's one conversation as every device shows it (ADR 0005). Sessions are its legs. A device
+ * writes to its own leg only, and reads all of them.
+ */
+
+/** Opaque to clients. It outlives a restart of the daemon. */
+const positionSchema = z.string().min(1);
+
+/**
+ * The leg that this device goes on with. The daemon chooses it, so no client ever asks the owner to
+ * pick or begin one. A `start` leg does not exist yet: it begins with its first connection, and
+ * until then the daemon names the same one again.
+ */
+export const conversationLegSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: voiceProviderSchema,
+  mode: z.enum(["start", "resume"]),
+  /**
+   * What the newest page already holds of this leg. Connecting with it as the replay cursor misses
+   * nothing and repeats nothing.
+   */
+  afterSequence: z.number().int().nonnegative(),
+});
+export type ConversationLeg = z.infer<typeof conversationLegSchema>;
+
+/** The device that holds a leg, for saying where something waits. */
+export const conversationDeviceSchema = z.object({
+  sessionId: z.string().min(1),
+  /** Not known for every enrolled device. */
+  kind: z.enum(["desktop", "phone", "watch", "ipad"]).optional(),
+  /** What the owner called it when it was enrolled. */
+  name: z.string().min(1).optional(),
+});
+export type ConversationDevice = z.infer<typeof conversationDeviceSchema>;
+
+/** The devices of all legs in the same answer, except those whose device nobody recorded. */
+const devicesSchema = z.array(conversationDeviceSchema);
+
+/** The calls of a leg, each as its card shows it. */
+export const conversationCallSchema = z.object({
+  sessionId: z.string().min(1),
+  call: sessionCallSchema,
+});
+export type ConversationCall = z.infer<typeof conversationCallSchema>;
+
+/**
+ * One page of the conversation, in time order across its legs. It holds events, not messages, so
+ * that files, charts, approvals and cards look as they did when they arrived. A request, all that
+ * belongs to it, and a call are never split between two pages.
+ */
+export const conversationPageSchema = z.object({
+  leg: conversationLegSchema,
+  /** Oldest first. Each names its own session. */
+  events: z.array(eventEnvelopeSchema),
+  /** Every call that has a turn in `events`, and calls of this time in which nothing was said. */
+  calls: z.array(conversationCallSchema),
+  devices: devicesSchema,
+  /**
+   * On the newest page, all that belongs to requests that are not finished and lie further back, of
+   * every leg. It tells what still runs or waits. The chat shows it in its place once that page is
+   * loaded, so it can arrive twice. Empty on older pages.
+   */
+  open: z.array(eventEnvelopeSchema),
+  /**
+   * Pages go by when a request, message or call last moved. This is when the one on this page that
+   * rested longest did. All that is later is on this page or a newer one, so the chat is complete
+   * down to here. Earlier events of a long request wait until the chat is loaded that far.
+   */
+  since: z.iso.datetime(),
+  /** For the page before this one. Null once nothing older is left. */
+  before: positionSchema.nullable(),
+  /** Where this read ended, for asking later what came after it. */
+  through: positionSchema,
+});
+export type ConversationPage = z.infer<typeof conversationPageSchema>;
+
+/** What came after a `through`, for a device that was away. */
+export const conversationUpdatesSchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("current"),
+    events: z.array(eventEnvelopeSchema),
+    calls: z.array(conversationCallSchema),
+    devices: devicesSchema,
+    /** More is waiting. Ask again with the new `through`. */
+    hasMore: z.boolean(),
+    through: positionSchema,
+  }),
+  /** Something that was shown may be gone, or the position is too old. Read the newest page again. */
+  z.object({ state: z.literal("reload") }),
+]);
+export type ConversationUpdates = z.infer<typeof conversationUpdatesSchema>;
+
+/**
+ * Sent on the control connection of each of the owner's devices when another leg changes. Its own
+ * leg keeps arriving as `event` and `session.call`.
+ */
+export const conversationControlMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("conversation.event"),
+    event: eventEnvelopeSchema,
+    device: conversationDeviceSchema.optional(),
+  }),
+  conversationCallSchema.extend({
+    type: z.literal("conversation.call"),
+    device: conversationDeviceSchema.optional(),
+  }),
+  /** Something that was shown was deleted, cleared or taken out of the history. */
+  z.object({ type: z.literal("conversation.reload") }),
+]);
+export type ConversationControlMessage = z.infer<typeof conversationControlMessageSchema>;
+
+/**
+ * The owner has read a leg that this device does not hold, up to an event, so nothing alerts them to
+ * it any more. It acknowledges nothing for the device that holds the leg. For its own leg a device
+ * sends `ClientAck`.
+ */
+export const conversationSeenSchema = z.strictObject({
+  type: z.literal("conversation.seen"),
+  sessionId: z.string().min(1),
+  throughSequence: z.number().int().nonnegative(),
+});
+export type ConversationSeen = z.infer<typeof conversationSeenSchema>;
+
+/**
+ * How the daemon closes a control connection once another one with the control token holds its leg.
+ * All desktop apps share the leg, so without this the earlier one could not know. An enrolled
+ * device never gets it.
+ */
+export const CONTROL_TAKEN_OVER = { code: 4009, reason: "Taken over" } as const;
+
+/**
+ * The error of a start or resume with the control token while another app has a call in that leg.
+ * The control connection stays open without a session, so the app can ask again after the call.
+ */
+export const CONTROL_CALL_ELSEWHERE = {
+  code: "call_elsewhere",
+  message: "Another computer is in a call",
+} as const;
+
+/** Counts requests, single messages and calls, not events. */
+export const CONVERSATION_PAGE_DEFAULT_LIMIT = 40;
+export const CONVERSATION_PAGE_MAX_LIMIT = 100;

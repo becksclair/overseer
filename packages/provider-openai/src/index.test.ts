@@ -1,6 +1,6 @@
 import { describe, expect, jest, test } from "bun:test";
-import { ownClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
+import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot, OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
@@ -1555,6 +1555,27 @@ describe("OpenAiLiveGateway", () => {
     expect(said()).toHaveLength(2);
   });
 
+  test("what she still has to say stays, however many updates come after it", async () => {
+    const live = harness();
+    await live.start();
+    const note = (key: string, brief: string, toSay?: () => string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key,
+        brief,
+        bare: true,
+        ...(toSay && { toSay }),
+      });
+    live.say("I tapped Send.");
+    note("card:1", "Not sent.", () => "Not sent. Tell them.");
+    for (let index = 0; index < 20; index++) note(`watch:${index}`, `News ${index}.`);
+    const said = () => live.appends("commentary").map(({ content }) => content);
+    await until(() => said().length > 0);
+    await pastTurnGap();
+    expect(said()).toEqual(["Not sent. Tell them."]);
+  });
+
   test("a card's state survives a compaction, and the cut is marked", async () => {
     const live = harness();
     await live.start();
@@ -2367,6 +2388,68 @@ describe("OpenAiLiveGateway", () => {
       "Second fact (notes)",
     ]);
   });
+
+  // What `isCurrent` records as told has to be true, so nothing may wait or fail after it.
+  test.each(["the sideband is down", "she owes an acknowledgement"] as const)(
+    "a part that waits while %s is asked about only as it is sent",
+    async (wait) => {
+      const live = harness({ timing: { ackWindowMs: 60_000 } });
+      await live.start();
+      const told: string[] = [];
+      let isWanted = true;
+      const add = (brief: string, wanted = () => true) =>
+        live.gateway.addBackground({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          brief,
+          volatile: true,
+          isCurrent: () => wanted() && told.push(brief) > 0,
+        });
+      if (wait === "the sideband is down") live.socket().onclose();
+      else {
+        live.say("Find me an easy pie recipe online.");
+        live.delegate("item_1");
+        await until(() => live.calls.length === 1);
+      }
+
+      add("The marzipan fact", () => isWanted);
+      expect(told).toEqual([]);
+      // Found to be kept out while it waits.
+      isWanted = false;
+      add("The other fact");
+      live.reply("Oh, lovely.");
+      await until(() => told.length > 0);
+
+      expect(told).toEqual(["The other fact"]);
+      expect(live.appends("thinking").map((frame) => String(frame.content))).toEqual([
+        expect.stringContaining("The other fact"),
+      ]);
+    },
+  );
+
+  test.each([true, false])(
+    "private background that waits ends the recording checkpoint only if it is sent: %s",
+    async (isSent) => {
+      const live = harness({ recordCalls: true });
+      const stored: string[] = [];
+      await live.gateway.createCall({
+        voiceSessionId: "voice-1",
+        sdp: SDP,
+        persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+        onStored: (providerSessionId) => stored.push(providerSessionId),
+      });
+      live.gateway.addBackground({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        brief: "Someone else wrote this.",
+        isCurrent: () => isSent,
+      });
+      live.gateway.closeCall("voice-1");
+      await until(() => live.recordings.length === 1);
+
+      expect(stored).toEqual(isSent ? [] : ["live_1"]);
+    },
+  );
 
   test("a hand-off goes ahead when the check is unsure", async () => {
     const live = harness({ intent: "unsure" });

@@ -886,6 +886,7 @@ async function run(
       const fromNow = takeFrom(plan, saidOn(page.trace), ran.moments);
       taken.push(take?.opening.length ? { ...fromNow, opening: take.opening } : fromNow);
       await plan.after?.(lab);
+      if (scenario.jobs) await lab.callRead(call.sessionId);
       const wavName = rehearsal
         ? undefined
         : await until("the recording", 60_000, async () =>

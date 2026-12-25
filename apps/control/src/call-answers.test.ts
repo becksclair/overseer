@@ -18,6 +18,7 @@ import { t3Ledger } from "./test-support.ts";
 
 const ASKED = "Count the files and name the branch";
 const HOURS = "It opens at nine, says [the museum](https://example.org/hours).";
+const OVER = { writing: () => false, canWrite: true };
 type Host = Awaited<ReturnType<typeof createT3OperatorRuntime>>;
 
 /** A call with one lookup running. */
@@ -39,6 +40,9 @@ async function call(options: Parameters<typeof voiceTask>[1] = {}, driver = "t3"
       }),
     ]);
   let last: SessionCall | undefined;
+  const records = new CallRecords(ledger.database);
+  const given = () =>
+    records.list("voice-1", OVER).flatMap(({ legs }) => records.given("voice-1", legs));
   return {
     ...host,
     ledger,
@@ -50,6 +54,13 @@ async function call(options: Parameters<typeof voiceTask>[1] = {}, driver = "t3"
       for (const message of host.inbox.drain())
         if (message.type === "session.call") last = message.call as SessionCall;
       return inCard(last);
+    },
+    given,
+    /** She told everything that the call was given, as the requests after a call would find. */
+    toldAll() {
+      const told = given().map(({ id }) => [id, true]);
+      const [{ callId }] = records.list("voice-1", OVER) as [SessionCall];
+      records.saveBrief("voice-1", callId, "Settled.", Object.fromEntries(told));
     },
     /** The card as a client gets it that opens the conversation now, which takes it over. */
     async reopened(runtime: Host = host.runtime) {
@@ -75,7 +86,7 @@ async function call(options: Parameters<typeof voiceTask>[1] = {}, driver = "t3"
   };
 }
 
-test("an answer belongs to the card once the voice was given it, live and after a reload", async () => {
+test("an answer belongs to the card once she told it, and to the chat until then", async () => {
   const live = await call();
   try {
     operatorReply(live.operator, "hours", HOURS);
@@ -83,10 +94,11 @@ test("an answer belongs to the card once the voice was given it, live and after 
     expect(live.card()).toBeUndefined();
 
     operatorFinish(live.operator, "run-1:completed");
-    const answer = [[ASKED, HOURS, "TaskCompleted"]];
-    await until(() => live.card() !== undefined);
-    expect(live.card()).toEqual(answer);
-    expect(await live.reopened()).toEqual(answer);
+    await until(() => live.outputs.length === 1);
+    expect(live.card()).toBeUndefined();
+    expect(await live.reopened()).toBeUndefined();
+    live.toldAll();
+    expect(await live.reopened()).toEqual([[ASKED, HOURS, "TaskCompleted"]]);
   } finally {
     await live.stop();
   }
@@ -98,7 +110,8 @@ test("a restarted daemon still knows the answer, and not one it stopped in the m
   try {
     operatorReply(live.operator, "hours", HOURS);
     operatorFinish(live.operator, "run-1:completed");
-    await until(() => live.card() !== undefined);
+    await until(() => live.outputs.length === 1);
+    live.toldAll();
     await live.close();
 
     const restart = async () => {
@@ -127,6 +140,7 @@ test("a result that arrives after hanging up stays in the chat", async () => {
     operatorFinish(live.operator, "run-1:completed");
     await live.ended("TaskCompleted");
     expect(live.outputs).toBeEmpty();
+    live.toldAll();
     expect(await live.reopened()).toBeUndefined();
   } finally {
     await live.stop();
@@ -143,6 +157,7 @@ test("a result the voice did not take stays in the chat", async () => {
     operatorReply(live.operator, "hours", HOURS);
     operatorFinish(live.operator, "run-1:completed");
     await until(() => errors.length > 0);
+    live.toldAll();
     expect(await live.reopened()).toBeUndefined();
   } finally {
     await live.stop();
@@ -155,6 +170,7 @@ test("a failure the voice was told about is no answer", async () => {
     operatorReply(live.operator, "start", "It opens at nine.");
     operatorFail(live.operator, "run-1:failed");
     await until(() => live.outputs.length === 1);
+    live.toldAll();
     expect(await live.reopened()).toBeUndefined();
   } finally {
     await live.stop();
@@ -166,10 +182,17 @@ test("a result given in parts is one answer, once all of it was given", async ()
   try {
     operatorReply(live.operator, "one", "It opens at nine.");
     await until(() => live.outputs.length === 1);
+    live.toldAll();
     expect(await live.reopened()).toBeUndefined();
     operatorReply(live.operator, "two", "It closes at five.");
     operatorFinish(live.operator, "run-1:completed");
     await until(() => live.outputs.length === 2);
+    // It is judged as a whole, so one part she never told keeps all of it in the chat.
+    expect(live.given().map(({ text }) => text)).toEqual([
+      "It opens at nine.\n\nIt closes at five.",
+    ]);
+    expect(await live.reopened()).toBeUndefined();
+    live.toldAll();
     expect(await live.reopened()).toEqual([
       [ASKED, "It opens at nine.", "It closes at five.", "TaskCompleted"],
     ]);
@@ -186,6 +209,7 @@ test("a reply that is no part of what the voice was given stays in the chat", as
     operatorFinish(live.operator, "run-1:completed");
     await until(() => live.outputs.length === 1);
     expect(live.outputs[0]!.output).toMatchObject({ summary: "It opens at nine." });
+    live.toldAll();
     expect(await live.reopened()).toEqual([[ASKED, "It opens at nine.", "TaskCompleted"]]);
   } finally {
     await live.stop();
@@ -201,6 +225,7 @@ test.each(["t3", "brain"])(
       operatorReply(live.operator, "table", table);
       operatorFinish(live.operator, "run-1:completed");
       await until(() => live.outputs.length === 1);
+      live.toldAll();
       expect(await live.reopened()).toBeUndefined();
     } finally {
       await live.stop();
@@ -221,6 +246,7 @@ test.each([
     operatorFinish(live.operator, "run-1:completed");
     await until(() => live.outputs.length === 1);
     expect(live.outputs[0]!.output).toMatchObject({ summary: final });
+    live.toldAll();
     expect(await live.reopened()).toEqual([[ASKED, final, "TaskCompleted"]]);
   } finally {
     await live.stop();
@@ -236,6 +262,7 @@ test("a remark after the result stays in the chat, though it repeats the end of 
     operatorFinish(live.operator, "run-1:completed");
     await until(() => live.outputs.length === 1);
     expect(live.outputs[0]!.output).toMatchObject({ summary: given });
+    live.toldAll();
     expect(await live.reopened()).toEqual([[ASKED, given, "TaskCompleted"]]);
   } finally {
     await live.stop();
@@ -255,10 +282,8 @@ test("every part of a result goes into the card when the daemon added a sentence
         'It opens at nine.' || char(10, 10) || 'The addition may be lost.' || char(10, 10) || 'It closes at five.')
       WHERE event_type = 'TaskCompleted'
     `);
-    const [card] = new CallRecords(live.ledger.database).list("voice-1", {
-      writing: () => false,
-      canWrite: true,
-    });
+    live.toldAll();
+    const [card] = new CallRecords(live.ledger.database).list("voice-1", OVER);
     expect(live.inCard(card)).toEqual([
       [ASKED, "It opens at nine.", "It closes at five.", "TaskCompleted"],
     ]);
@@ -282,10 +307,8 @@ test("a remark that repeats a paragraph stays in the chat when the daemon added 
         envelope_json ->> '$.payload.summary' || char(10, 10) || 'The addition may be lost.')
       WHERE event_type = 'TaskCompleted'
     `);
-    const [card] = new CallRecords(live.ledger.database).list("voice-1", {
-      writing: () => false,
-      canWrite: true,
-    });
+    live.toldAll();
+    const [card] = new CallRecords(live.ledger.database).list("voice-1", OVER);
     expect(live.inCard(card)).toEqual([[ASKED, given, "TaskCompleted"]]);
   } finally {
     await live.stop();
@@ -318,6 +341,7 @@ test.each([
     expect(events.find(({ type }) => type === "TaskCompleted")?.payload).toMatchObject({
       summary: parts.join("\n\n"),
     });
+    live.toldAll();
     expect(await live.reopened()).toBeUndefined();
   } finally {
     await live.stop();
@@ -330,6 +354,10 @@ test("what the daemon wrote for the operator of a phone call is not shown as the
     operatorReply(live.operator, "hours", HOURS);
     operatorFinish(live.operator, "run-1:completed");
     await until(() => live.outputs.length === 1);
+    // No model reads such a call, so only one from before that request has its answers in the card.
+    live.toldAll();
+    expect(await live.reopened()).toBeUndefined();
+    live.ledger.database.exec("UPDATE call_records SET told = NULL");
     expect(await live.reopened()).toEqual([[undefined, HOURS, "TaskCompleted"]]);
   } finally {
     await live.stop();

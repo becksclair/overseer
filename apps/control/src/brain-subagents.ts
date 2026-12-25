@@ -6,6 +6,7 @@ import type {
   OperatorToolBinding,
   TrustTier,
 } from "@overseer/operator-contract";
+import { OWNER_NAME } from "@overseer/personas";
 import { joinSources, type BrainChoice, type Sources } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
@@ -48,7 +49,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
-import { contributedSources } from "./source-labels.ts";
+import { contributedSources, isHelperOfCall, type LaterCall } from "./source-labels.ts";
 import {
   modelUnavailable,
   SPAWN_PROFILE_IDS,
@@ -61,6 +62,7 @@ import {
   WorkerResultFeed,
   WorkerResultStore,
   withReportTool,
+  withoutWords,
   workerResultText,
   workerSourceSchema,
   type WorkerResult,
@@ -466,7 +468,8 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
     plugins: record.plugins,
     status: record.status,
     loadedSkills: record.loadedSkills,
-    ...(result && result.outcome !== "unfiled" && { result: workerResultText(result) }),
+    ...(result &&
+      (result.outcome !== "unfiled" || result.cards) && { result: workerResultText(result) }),
     // A follow-up that filed nothing new answered a detail, and this is that answer.
     ...(replaced
       ? result.followUp?.state === "unfiled" &&
@@ -614,7 +617,7 @@ export class BrainSubagentCoordinator {
   /** What a worker of the owner's private session is told on top of its own prompt. */
   #ownerRules(agentType: BrainSubagentType) {
     const reads = agentType === "general" ? [workerFilesRule(this.#options.notesFolder)] : [];
-    return ["", ...reads, WORKER_REPORT_RULE].join("\n\n");
+    return ["", OWNER_NAME, ...reads, WORKER_REPORT_RULE].join("\n\n");
   }
 
   /** A general worker of the owner's private session reads files. A plugin worker has its plugins. */
@@ -646,9 +649,17 @@ export class BrainSubagentCoordinator {
   /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
    * disabled is left out. `undefined` means that the session may hold no results at all.
+   *
+   * With `later`, as a model gets them that was not there: without the words of those that may
+   * repeat what a camera or a screen showed. The call that asked for one keeps it.
    */
-  workerResults(voiceSessionId: string, threadGeneration: number): WorkerResult[] | undefined {
+  workerResults(
+    voiceSessionId: string,
+    threadGeneration: number,
+    later?: LaterCall,
+  ): WorkerResult[] | undefined {
     if (!this.#filesResults(voiceSessionId, {})) return;
+    const { database } = this.#options.store;
     return this.results
       .list(voiceSessionId, threadGeneration)
       .filter(
@@ -656,6 +667,13 @@ export class BrainSubagentCoordinator {
           !this.#isLivePhoneCallOnly(handle) &&
           !plugins.some((name) => this.#phoneCallOnlyPlugins.has(name)) &&
           !this.#revokedPlugin({ plugins: [...plugins] }),
+      )
+      .map((result) =>
+        later &&
+        result.sources === "kept-out" &&
+        !(later.callId && isHelperOfCall(database, voiceSessionId, result.handle, later.callId))
+          ? withoutWords(result)
+          : result,
       );
   }
 
@@ -690,7 +708,8 @@ export class BrainSubagentCoordinator {
 
   /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
   nextResults(voiceSessionId: string, threadGeneration: number) {
-    const results = this.workerResults(voiceSessionId, threadGeneration);
+    // The job that starts is not the one they were for.
+    const results = this.workerResults(voiceSessionId, threadGeneration, {});
     return this.#feed.next(`${voiceSessionId}/${threadGeneration}`, results);
   }
 
@@ -701,9 +720,15 @@ export class BrainSubagentCoordinator {
 
   /**
    * What a tool call returns for one worker. It also counts as telling Kate its result, unless the
-   * reply never reaches her thread: an Analysis replay asked, or the call was aborted.
+   * reply never reaches her thread: an Analysis replay asked, or the call was aborted. `callId` is
+   * the tool call that returns it.
    */
-  #summary(record: BrainSubagentRecord, sessionContext: SessionChannelContext, unheard = false) {
+  #summary(
+    record: BrainSubagentRecord,
+    sessionContext: SessionChannelContext,
+    callId: string,
+    unheard = false,
+  ) {
     const withheld = this.#withheld(record, sessionContext);
     if (withheld) {
       const { agentId, taskName, status } = record;
@@ -715,7 +740,7 @@ export class BrainSubagentCoordinator {
     const news = unheard
       ? undefined
       : this.#options.ownerCardNews?.(record.voiceSessionId, record.threadGeneration);
-    news?.accepted();
+    news?.accepted(callId);
     return {
       ...summarizeAgent(record, result),
       ...(record.agentType === "plugin" && {
@@ -1257,7 +1282,12 @@ export class BrainSubagentCoordinator {
             sourceLabels: this.#labels(records),
             data: {
               agents: records.map((record) =>
-                this.#summary(record, sessionContext, ephemeralReplay || call.signal?.aborted),
+                this.#summary(
+                  record,
+                  sessionContext,
+                  call.toolCallId,
+                  ephemeralReplay || call.signal?.aborted,
+                ),
               ),
             },
           };
@@ -1345,6 +1375,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
+            call.toolCallId,
             params.authorizePluginCall,
             call.signal,
             sessionContext,
@@ -1369,6 +1400,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
+            call.toolCallId,
             params.authorizePluginCall,
             call.signal,
             sessionContext,
@@ -1384,6 +1416,7 @@ export class BrainSubagentCoordinator {
             sessionId,
             threadGeneration,
             parsed.data,
+            call.toolCallId,
             call.signal,
             sessionContext,
             call.ownerAdded,
@@ -1409,6 +1442,7 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof spawnAgentArgsSchema>,
+    callId: string,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
@@ -1670,7 +1704,10 @@ export class BrainSubagentCoordinator {
           kind: "untrusted" as const,
           source: "portable-mcp",
           sourceLabels: this.#labels([record]),
-          data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
+          data: {
+            ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+            ...madeCopies,
+          },
         };
       }
 
@@ -1683,7 +1720,10 @@ export class BrainSubagentCoordinator {
         kind: "untrusted" as const,
         source: "portable-mcp",
         sourceLabels: this.#labels([record]),
-        data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
+        data: {
+          ...this.#summary(record, sessionContext, callId, parentSignal?.aborted),
+          ...madeCopies,
+        },
       };
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);
@@ -1715,6 +1755,7 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof sendInputArgsSchema>,
+    callId: string,
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
@@ -1840,7 +1881,7 @@ export class BrainSubagentCoordinator {
         kind: "untrusted" as const,
         source: "portable-mcp",
         sourceLabels: this.#labels([record]),
-        data: this.#summary(record, sessionContext, parentSignal?.aborted),
+        data: this.#summary(record, sessionContext, callId, parentSignal?.aborted),
       };
     }
 
@@ -1853,7 +1894,7 @@ export class BrainSubagentCoordinator {
       kind: "untrusted" as const,
       source: "portable-mcp",
       sourceLabels: this.#labels([record]),
-      data: this.#summary(record, sessionContext, parentSignal?.aborted),
+      data: this.#summary(record, sessionContext, callId, parentSignal?.aborted),
     };
   }
 
@@ -2074,6 +2115,7 @@ export class BrainSubagentCoordinator {
     sessionId: string,
     threadGeneration: number,
     input: z.infer<typeof waitAgentArgsSchema>,
+    callId: string,
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     ownerAdded?: () => boolean,
@@ -2137,7 +2179,7 @@ export class BrainSubagentCoordinator {
       sourceLabels: this.#labels(records),
       data: {
         agents: records.map((record) =>
-          this.#summary(record, sessionContext, parentSignal?.aborted),
+          this.#summary(record, sessionContext, callId, parentSignal?.aborted),
         ),
       },
     };

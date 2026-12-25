@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { areNamed, type EventEnvelope } from "@overseer/protocol";
+import { legChanged } from "./leg-changes.ts";
 import {
   createLegReads,
   inOneTransaction,
@@ -8,7 +9,13 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
-import { hasSourceLabels, labelPointer, recordedSources } from "./source-labels.ts";
+import {
+  hasSourceLabels,
+  labelPointer,
+  recordedSources,
+  TITLE_ONLY,
+  titleOnly,
+} from "./source-labels.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -74,6 +81,31 @@ export const isSharedEvent = (event: string, leg: string, keepsOut: (hidden: str
       AND ${EVENT_TASK("private_event")} = ${EVENT_TASK(event)})`;
 
 /**
+ * What the owner reads of their own conversation, on any of their devices. `isSharedEvent` keeps
+ * things from memory and later models: what a Reset cleared, what was seen on a camera or a screen,
+ * and what the owner took out of memory. None of that is a secret from the owner, so nothing here
+ * asks for it. Only the legs that are being deleted are gone for them too, and what an objective
+ * works out stays in its own place. The phone line and public personas have no leg.
+ */
+export const isShownLeg = (leg: string) => `${leg}.kind <> 'objective' AND NOT EXISTS (
+  SELECT 1 FROM deletion_operation_sessions frozen
+  JOIN deletion_operations o ON o.deletion_operation_id = frozen.deletion_operation_id
+  WHERE frozen.session_id = ${leg}.session_id AND o.state <> 'finalized')`;
+
+/**
+ * The one exception: in a leg where a secret was opened, another device of the owner shows only
+ * what is known to be free of it. The device that holds the leg shows all of it. Nobody recorded
+ * what an `unknown` text drew on, so it may repeat the secret.
+ */
+export const isFreeOfSecrets = (
+  database: Database,
+  sessionId: string,
+  { eventId, taskId }: { eventId: string; taskId?: string | null | undefined },
+): boolean =>
+  areNamed(recordedSources(database, sessionId, taskId ?? eventId)) &&
+  !(taskId && recordedSources(database, sessionId, eventId) === "kept-out");
+
+/**
  * What a piece of work drew on, by the names its pointer has: a helper, a coding thread, a routine
  * run or the recap of a call. A recap is an `episode`, also when its pointer can be forked.
  */
@@ -91,13 +123,36 @@ export const isPrivateWork = (
   kind: string,
   refId: string,
   among = "1",
-) => `EXISTS (
+) => `(EXISTS (
   SELECT 1 FROM work_sources w
   WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND ${among} AND (
     w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
     OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
       WHERE hidden.session_id = w.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
-        AND ${EVENT_TASK("hidden")} = w.source)))`;
+        AND ${EVENT_TASK("hidden")} =
+          CASE WHEN w.source GLOB '${TITLE_ONLY}*' THEN substr(w.source, ${TITLE_ONLY.length + 1})
+          ELSE w.source END)
+    ${hasSourceLabels(database) ? RECAPPED_WORDS_KEPT_OUT : ""}))${
+      hasSourceLabels(database) ? labelledKeptOut(sessionId, kind, refId) : ""
+    })`;
+
+/**
+ * A recap holds words of every task and turn that it names as a source. One that turns out to be
+ * kept out after the recap was written takes the recap with it. A title link brought no words, and
+ * has no labels of its own.
+ */
+const RECAPPED_WORDS_KEPT_OUT = `OR (w.kind = 'episode' AND EXISTS (SELECT 1 FROM source_labels label
+      WHERE label.session_id = w.session_id AND label.source = w.source
+        AND label.labels = '"kept-out"'))`;
+
+/**
+ * What a recap itself is labelled counts as well. A limit of its call can keep it out, which the
+ * labels of the single turns that it was written from do not show.
+ */
+const labelledKeptOut = (sessionId: string, kind: string, refId: string) => `
+  OR (${kind} = 'episode' AND EXISTS (SELECT 1 FROM context_pointers recap
+    WHERE recap.parent_session_id = ${sessionId} AND recap.ref_id = ${refId}
+      AND recap.kind IN ('episode', 'live_fork') AND recap.sources IS '"kept-out"'))`;
 
 /** The same for a pointer, given its own columns. */
 export const isPrivatePointer = (
@@ -149,7 +204,9 @@ export function createConversationTables(database: Database): void {
       cleared_through_sequence INTEGER NOT NULL DEFAULT 0 CHECK (cleared_through_sequence >= 0),
       withheld INTEGER NOT NULL DEFAULT 0 CHECK (withheld IN (0, 1)),
       -- The last event that the pointer of an archived session was written from.
-      archived_through_sequence INTEGER NOT NULL DEFAULT 0
+      archived_through_sequence INTEGER NOT NULL DEFAULT 0,
+      -- A hash of the replies that the archive holds back from its readers, if it holds any back.
+      archived_held_back TEXT NOT NULL DEFAULT ''
     ) STRICT;
     CREATE INDEX IF NOT EXISTS conversation_legs_conversation
       ON conversation_legs (conversation_id, session_id);
@@ -185,6 +242,16 @@ export function createConversationTables(database: Database): void {
       ON context_pointers (parent_pointer_id) WHERE parent_pointer_id IS NOT NULL;
   `);
   createLegReads(database);
+  if (
+    !database
+      .query(
+        "SELECT 1 FROM pragma_table_info('conversation_legs') WHERE name = 'archived_held_back'",
+      )
+      .get()
+  )
+    database.exec(
+      "ALTER TABLE conversation_legs ADD COLUMN archived_held_back TEXT NOT NULL DEFAULT ''",
+    );
   if (tableExists(database, "archived_transcripts")) return;
   // Only a deliberate search reads this. The automatic peek of a call never does.
   database.exec(`
@@ -262,7 +329,8 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
       `)
       .all(sessionId, kind, refId);
     for (const { pointer_id, reached } of pointers)
-      if (reached) withdrawPointer(database, pointer_id);
+      // Its own session can still open it. A recap that closes to that one too says so by its label.
+      if (reached) withdrawPointer(database, pointer_id, true);
     labelPointer(database, sessionId, kind, refId);
   });
 }
@@ -324,10 +392,10 @@ export function settleDelivery(
 /** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
 export function settleSource(database: Database, sessionId: string, source: string): void {
   for (const work of database
-    .query<{ kind: WorkKind; refId: string }, [string, string]>(
-      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source = ?",
+    .query<{ kind: WorkKind; refId: string }, [string, string, string]>(
+      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source IN (?, ?)",
     )
-    .all(sessionId, source))
+    .all(sessionId, source, titleOnly(source)))
     settleWork(database, { sessionId, ...work });
 }
 
@@ -338,7 +406,6 @@ export const isPhoneLineSessionId = (sessionId: string) => sessionId.startsWith(
 export class MainConversation {
   readonly #database: Database;
   #id: string | undefined;
-
   constructor(database: Database) {
     this.#database = database;
   }
@@ -373,6 +440,7 @@ export class MainConversation {
       this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
       purgeArchivedTranscripts(this.#database, [sessionId]);
       withdrawLeg(this.#database, sessionId);
+      legChanged(this.#database, sessionId, "removed");
     });
   }
 
@@ -433,14 +501,16 @@ export class MainConversation {
       .run(now, throughSequence, sessionId);
     purgeArchivedTranscripts(this.#database, [sessionId]);
     withdrawLeg(this.#database, sessionId);
+    legChanged(this.#database, sessionId, "rules");
   }
 
   /** The session left memory. Only Reset ends that. */
   withhold(sessionId: string): void {
     if (!this.id) return;
     inOneTransaction(this.#database, () => {
-      this.#withhold(sessionId);
+      const isNew = this.#withhold(sessionId);
       withdrawLeg(this.#database, sessionId);
+      if (isNew) legChanged(this.#database, sessionId, "withheld");
     });
   }
 
@@ -449,11 +519,14 @@ export class MainConversation {
     if (!this.id) return;
     for (const sessionId of sessionIds) this.#withhold(sessionId);
     withdrawDeletedLegs(this.#database, sessionIds);
+    for (const sessionId of sessionIds) legChanged(this.#database, sessionId, "removed");
   }
 
-  #withhold(sessionId: string): void {
-    this.#database
-      .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
-      .run(sessionId);
+  #withhold(sessionId: string): boolean {
+    return (
+      this.#database
+        .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
+        .run(sessionId).changes > 0
+    );
   }
 }

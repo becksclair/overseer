@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import { until } from "@overseer/test-support";
+import { CONTROL_CALL_ELSEWHERE, CONTROL_TAKEN_OVER } from "@overseer/protocol";
+import { arrival, roundTrip, until } from "@overseer/test-support";
 import type {
   OperatorAction,
   OperatorDispatchContext,
@@ -26,6 +27,8 @@ async function delegatedJob(
     lastWordsWaitMs?: number;
     /** What the app that starts the call says about itself. */
     start?: Record<string, unknown>;
+    /** The client ID of that app. */
+    app?: string;
   } = {},
 ) {
   let tools: OperatorToolBinding | undefined;
@@ -55,8 +58,11 @@ async function delegatedJob(
   });
   const inboxes: Inbox[] = [];
   const finished: string[] = [];
-  const connect = async (start: Record<string, unknown> = {}) => {
-    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  const ask = async (start: Record<string, unknown> = {}, app?: string) => {
+    const inbox = await Inbox.open(
+      `ws://127.0.0.1:${runtime.port}/v1/control`,
+      app ? { "x-client-id": app } : undefined,
+    );
     inboxes.push(inbox);
     inbox.socket.send(
       JSON.stringify({
@@ -67,10 +73,14 @@ async function delegatedJob(
         ...start,
       }),
     );
+    return inbox;
+  };
+  const connect = async (start?: Record<string, unknown>, app?: string) => {
+    const inbox = await ask(start, app);
     const session = await inbox.type("session");
     return { inbox, connectionEpoch: session.connectionEpoch as number };
   };
-  const { inbox, connectionEpoch } = await connect(options.start);
+  const { inbox, connectionEpoch } = await connect(options.start, options.app);
   expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBeTrue();
   const delegation = runtime.handleOpenAiFunctionCall({
     voiceSessionId: "voice-1",
@@ -110,6 +120,7 @@ async function delegatedJob(
       ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskAccepted"),
     alerts: () => ledger.phoneErrands.listInboxItems({ kind: "job_result" }),
     inbox,
+    ask,
     connect,
     connectionEpoch,
     given,
@@ -256,6 +267,95 @@ test("reconnecting keeps them, and handing the conversation to another owner end
   await job.connect({ type: "resume", lastEventSequence: 0, owner: "android" });
   expect(await job.remind("Cancel the hotel")).toMatchObject({ kind: "denied" });
   expect(job.reminders()).toEqual(["Book the hotel"]);
+});
+
+test("another desktop goes on with the job and the dropped call of the one it displaced", async () => {
+  await using job = await delegatedJob();
+  const displaced = Promise.withResolvers<{ code: number; reason: string }>();
+  job.inbox.socket.addEventListener("close", ({ code, reason }) =>
+    displaced.resolve({ code, reason }),
+  );
+  await openAiCall(job.runtime, "DELETE", {
+    connectionEpoch: job.connectionEpoch,
+    reason: "media-recovery",
+  });
+
+  const { inbox, connectionEpoch } = await job.connect({ type: "resume", lastEventSequence: 0 });
+  const recovered = await openAiCall(job.runtime, "POST", { connectionEpoch });
+  expect(recovered.ok).toBeTrue();
+  expect(await arrival(displaced.promise, "the close")).toEqual(CONTROL_TAKEN_OVER);
+  await roundTrip(inbox.socket);
+
+  expect(job.ledger.currentSessionConnection("voice-1")).toMatchObject({
+    connectionEpoch,
+    owner: "desktop",
+  });
+  expect(job.ledger.liveCallId("voice-1")).toBeDefined();
+  expect(await job.remind("Book the hotel")).toMatchObject({ saved: true });
+  await job.finish();
+  await until(() => job.ledger.replay("voice-1", 0).events.some((e) => e.type === "TaskCompleted"));
+});
+
+test("a call keeps another desktop out until it ended or can no longer recover", async () => {
+  await using job = await delegatedJob({ app: "study" });
+  const refused = async () => {
+    const other = await job.ask({ type: "resume", lastEventSequence: 0 }, "kitchen");
+    expect((await other.type("error")).error).toEqual(CONTROL_CALL_ELSEWHERE);
+    expect(job.ledger.currentSessionConnection("voice-1")).toMatchObject({ connectionEpoch });
+  };
+  let { connectionEpoch } = job;
+  await refused();
+  // It reads the chat all the same.
+  const url = `http://127.0.0.1:${job.runtime.port}/v1/conversation`;
+  const { events, through } = await (await fetch(url)).json();
+  expect(events).not.toEqual([]);
+  expect(await (await fetch(`${url}/updates?after=${through}`)).json()).toMatchObject({
+    state: "current",
+  });
+
+  const drop = () =>
+    openAiCall(job.runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+  expect((await drop()).ok).toBeTrue();
+  await refused();
+  ({ connectionEpoch } = await job.connect({ type: "resume", lastEventSequence: 0 }, "study"));
+  expect((await openAiCall(job.runtime, "POST", { connectionEpoch })).ok).toBeTrue();
+  await refused();
+
+  const timers = spyOn(globalThis, "setTimeout");
+  expect((await drop()).ok).toBeTrue();
+  const giveUp = timers.mock.calls.find(([, delay]) => delay === 60_000);
+  timers.mockRestore();
+  await refused();
+  // The desktop that was in the call never came back.
+  (giveUp![0] as () => void)();
+  await job.connect({ type: "resume", lastEventSequence: 0 }, "kitchen");
+});
+
+test("a refused desktop costs the one in the call nothing, and gets in once it hangs up", async () => {
+  await using job = await delegatedJob({ app: "study" });
+  const other = await job.ask({ type: "resume", lastEventSequence: 0 }, "kitchen");
+  expect((await other.type("error")).error).toEqual(CONTROL_CALL_ELSEWHERE);
+  await job.hangUp();
+  expect(job.ledger.liveCallId("voice-1")).toBeUndefined();
+
+  // The next call counts from when it starts to connect.
+  const started = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<void>();
+  const createCall = job.realtime.createCall.bind(job.realtime);
+  job.realtime.createCall = async (call) => {
+    started.resolve();
+    await answered.promise;
+    return createCall(call);
+  };
+  const { connectionEpoch } = job;
+  const calling = openAiCall(job.runtime, "POST", { connectionEpoch });
+  await arrival(started.promise, "the call");
+  const early = await job.ask({ type: "resume", lastEventSequence: 0 }, "kitchen");
+  expect((await early.type("error")).error).toEqual(CONTROL_CALL_ELSEWHERE);
+  answered.resolve();
+  expect((await calling).ok).toBeTrue();
+  await job.hangUp();
+  await job.connect({ type: "resume", lastEventSequence: 0 }, "kitchen");
 });
 
 test("what she asked for as she hung up reaches her phone if it cannot start", async () => {

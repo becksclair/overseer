@@ -19,7 +19,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { labelPointer, parseSources } from "./source-labels.ts";
+import { hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -315,8 +315,8 @@ export const contextPointerSchema = z
     updatedAt: z.string().trim().min(1).max(64),
     lastTouchedAt: z.string().trim().min(1).max(64),
     completedAt: z.string().trim().min(1).max(64).nullable(),
-    /** The outside sources behind it. */
-    sources: sourcesSchema.default("unknown"),
+    /** The outside sources behind it. None at all on one from before labels. */
+    sources: sourcesSchema.optional(),
   })
   .strict();
 
@@ -1136,7 +1136,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     updatedAt: row.updated_at,
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
-    sources: parseSources(row.sources ?? null),
+    ...(row.sources != null && { sources: parseSources(row.sources) }),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -1439,14 +1439,25 @@ function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line:
     .slice(0, 16);
 }
 
+const READ_WITH_PEEK = "Read with peek_context";
+
 /** A pointer without its words. They are read only inside a fence, with peek_context. */
 export const pointerHandle = (pointer: ContextPointer): ContextPointer => ({
   ...pointer,
   title: pointer.kind,
-  summary: "Read with peek_context",
+  summary: READ_WITH_PEEK,
   openLoops: [],
   topics: [],
 });
+
+/**
+ * The pointers that a rendered index, or a later update of it, tells the words of. A line that stands
+ * for a handle tells none, nor does one that only names pointers that left the index.
+ */
+export const pointersToldInIndex = (text: string): string[] =>
+  [...text.matchAll(/^[-+~] \[(ptr_[\w-]+) · (\w+) · [^\]]*\] (?:\[UNTRUSTED [^\]]*\] )?(.*)$/gmu)]
+    .filter(([, , kind, words]) => words !== kind && words !== `${kind} — ${READ_WITH_PEEK}`)
+    .map(([, pointerId]) => pointerId!);
 
 /** A pointer of another leg. What it says is only told where it is opened, which is recorded. */
 const lentPointer = (pointer: ContextPointer): ContextPointer => ({
@@ -1463,29 +1474,40 @@ const TITLED_KINDS: ReadonlySet<ContextPointerKind> = new Set([
 ]);
 
 /**
- * Whether a call may be told what a pointer of another leg is about. That takes a call or objective
- * whose sources are known, or the owner's own memory, and never what memory must not keep.
+ * What a pointer draws on. One from before labels keeps the rule of its trust. One written since
+ * can say that it is unknown, and then it is.
  */
-const isTitled = ({ kind, trust, sources }: ContextPointer) =>
-  sources !== "kept-out" &&
-  trust !== "fenced_phone_caller" &&
-  (trust === "owner_memory" || (areNamed(sources) && TITLED_KINDS.has(kind)));
-
-/** What a pointer draws on. One from before labels keeps the rule of its trust. */
 export const pointerSources = ({
   sources,
   trust,
 }: Pick<ContextPointer, "sources" | "trust">): Sources =>
-  sources === "unknown" && !isUntrustedPointerTrust(trust) ? [] : sources;
+  sources ?? (isUntrustedPointerTrust(trust) ? "unknown" : []);
+
+/** One of the owner's own that was written as unknown. */
+export const saysUnknown = ({ sources, trust }: ContextPointer) =>
+  sources === "unknown" && !isUntrustedPointerTrust(trust);
+
+/**
+ * Whether a call may be told what a pointer of another leg is about. That takes a call or objective
+ * whose sources are known, or the owner's own memory, and never what memory must not keep.
+ */
+const isTitled = (pointer: ContextPointer) => {
+  const { kind, trust } = pointer;
+  const sources = pointerSources(pointer);
+  return (
+    sources !== "kept-out" &&
+    trust !== "fenced_phone_caller" &&
+    (trust === "owner_memory" || (areNamed(sources) && TITLED_KINDS.has(kind)))
+  );
+};
 
 /** Its lines from the fullest, each with its date and what it drew on. */
 function titledLines(
   { summary, ...pointer }: ContextPointer,
   options: Parameters<typeof formatHotPointerLine>[1],
 ): string[] {
-  const kinds = [
-    ...new Set(areNamed(pointer.sources) ? pointer.sources.map(({ kind }) => kind) : []),
-  ].join(", ");
+  const sources = pointerSources(pointer);
+  const kinds = [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
   const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
   const line = (words: string) =>
     formatHotPointerLine(
@@ -1857,10 +1879,15 @@ export class ContextPointerStore {
    * a call private, which nobody asked for when the daemon looks by itself.
    */
   #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
-    // What the owner cleared is closed to their own session too.
+    // What the owner cleared is closed to their own session too. And a recap that was written
+    // before what it holds was found to be kept out is given to nobody, which its labels also say
+    // of the recaps that were stored before that rule.
+    const recapped = hasSourceLabels(this.#database)
+      ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
+      : "";
     const own = {
       join: "",
-      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session'${
+      where: `cp.parent_session_id = ? AND cp.kind <> 'archived_session' ${recapped}${
         hasLegs(this.#database)
           ? ` AND cp.created_at > COALESCE(
               (SELECT cleared_at FROM conversation_legs WHERE session_id = cp.parent_session_id), '')`
@@ -1874,7 +1901,7 @@ export class ContextPointerStore {
     const shared = {
       join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
       where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
-        ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
+        ${recapped} ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
       params: [conversationId, sessionId],
     };
     return [own, shared];

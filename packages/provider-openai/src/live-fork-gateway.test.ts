@@ -5,6 +5,38 @@ import {
   type LiveCallStart,
   type LiveDiagnostic,
 } from "./index.ts";
+import type { ContextSnapshot } from "@overseer/protocol";
+
+const budget = (maxItems: number, maxUtf8Bytes: number) => ({
+  maxItems,
+  maxUtf8Bytes,
+  includedItems: 0,
+  includedUtf8Bytes: 0,
+  truncatedItems: 0,
+});
+/** A snapshot of one reply of the assistant. */
+const heard = (text: string, voiceSessionId = "owner"): ContextSnapshot => {
+  return {
+    schemaVersion: 1,
+    snapshotId: "snapshot",
+    voiceSessionId,
+    threadGeneration: 1,
+    contextEpoch: 1,
+    capturedThroughSequence: 1,
+    tag: "overseer_context_snapshot",
+    possiblyStale: true,
+    dialogue: [{ sequence: 1, role: "assistant", text }],
+    tasks: [],
+    metrics: {
+      dialogue: {
+        ...budget(12, 12_000),
+        includedItems: 1,
+        includedUtf8Bytes: Buffer.byteLength(text),
+      },
+      tasks: budget(8, 4_000),
+    },
+  };
+};
 
 function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<Response>) {
   const offers: string[] = [];
@@ -62,10 +94,30 @@ function fixture(response?: (signal?: AbortSignal | null) => Response | Promise<
       greetingHint: "GREETING_VIOLET",
       ownerBriefingCovers: undefined,
       startup: { sources: [] },
+      contextSnapshot: heard("Reply at send."),
     }),
     greetingHint: "GREETING_VIOLET",
-  } as const;
+  };
   return { gateway, offers, bodies, sent, hangups, diagnostics, input };
+}
+
+for (const forked of [false, true]) {
+  test(`what is sent of the conversation is read as it is sent, forked=${forked}`, async () => {
+    const f = fixture();
+    try {
+      await f.gateway.createCall({
+        ...f.input,
+        contextSnapshot: heard("Reply withdrawn since."),
+        ...(!forked && { forkFrom: undefined }),
+      });
+      // A fork gets it as context afterwards, another call in its offer.
+      const given = forked ? f.sent.join() : f.bodies.join();
+      expect(given).toContain("Reply at send.");
+      expect(f.sent.join() + f.bodies.join()).not.toContain("Reply withdrawn since.");
+    } finally {
+      f.gateway.closeAll();
+    }
+  });
 }
 
 for (const recovering of [false, true]) {

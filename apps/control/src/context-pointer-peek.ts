@@ -34,7 +34,13 @@ import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { lentSources, recordedSources } from "./source-labels.ts";
+import {
+  isHiddenReply,
+  isHiddenTask,
+  lentSources,
+  recordedSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -155,6 +161,8 @@ export type PeekSubagentSlice = {
   scratchpad?: Record<string, unknown>;
   /** What it has read until now. Its pointer has only what it had read when it last stopped. */
   sources?: Sources;
+  /** Its words are kept from this reader, so the slice has none. */
+  isHidden?: boolean;
 };
 
 export type PeekPhoneCallSlice = {
@@ -846,6 +854,7 @@ const composeSubagent = (
           ([k, v]) => `- ${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`,
         ),
       },
+      slice?.isHidden && REPLY_NOT_SHOWN,
       { title: "Subagent transcript:", lines: turnLines(slice?.turns) },
     ],
     focus,
@@ -1210,7 +1219,11 @@ export function createSqliteContextPointerResolvers(options: {
   const readSessionTurnsAndTasks = (
     sessionId: string,
     window?: { startedAt?: string | null; endedAt?: string | null },
-    readOptions?: Partial<PeekReadOptions> & { providerSessionId?: string | null },
+    readOptions?: Partial<PeekReadOptions> & {
+      providerSessionId?: string | null;
+      /** Read by a later call, which does not get what was said from a camera or screen. */
+      isLaterRead?: boolean;
+    },
   ): {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
@@ -1336,13 +1349,15 @@ export function createSqliteContextPointerResolvers(options: {
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
           const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
+          const isHidden =
+            readOptions?.isLaterRead && isHiddenReply(options.database, sessionId, row.event_id);
           return ofTask(
             {
               role: role as "user" | "assistant",
-              text: text.trim(),
+              text: isHidden ? REPLY_NOT_SHOWN : text.trim(),
               createdAt: row.created_at,
             },
-            envelope.taskId,
+            isHidden ? undefined : envelope.taskId,
           );
         } catch {
           // Skip unparseable event payloads.
@@ -1394,6 +1409,11 @@ export function createSqliteContextPointerResolvers(options: {
           if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") return;
+          const isHidden =
+            readOptions?.isLaterRead &&
+            !!envelope.taskId &&
+            isHiddenTask(options.database, sessionId, envelope.taskId);
+          const summary = isHidden ? undefined : (payload.summary ?? payload.message);
           return ofTask(
             {
               status:
@@ -1405,13 +1425,9 @@ export function createSqliteContextPointerResolvers(options: {
                       ? "cancelled"
                       : "accepted",
               ...(typeof payload.title === "string" ? { title: payload.title } : {}),
-              ...(typeof payload.summary === "string"
-                ? { summary: payload.summary }
-                : typeof payload.message === "string"
-                  ? { summary: payload.message }
-                  : {}),
+              ...(typeof summary === "string" ? { summary } : {}),
             },
-            envelope.taskId,
+            isHidden ? undefined : envelope.taskId,
           );
         } catch {
           // Skip unparseable event payloads.
@@ -1530,6 +1546,7 @@ export function createSqliteContextPointerResolvers(options: {
       return readSessionTurnsAndTasks(pointer.parentSessionId, window, {
         ...peekOptions,
         providerSessionId: pointer.providerSessionId,
+        isLaterRead: true,
       });
     },
     readObjective: ({ refId }) => new ObjectiveStore(options.database).read(refId),
@@ -1552,9 +1569,13 @@ export function createSqliteContextPointerResolvers(options: {
       if (!record) return undefined;
       const newest = peekOptions?.whole ? Infinity : 20;
       const turns = options.subagents.readTranscriptTurns(record.agentId, newest + 1);
+      const sources = options.subagents.sourcesOf(record.agentId);
+      // What it said of its work is not for a model that was not there. What was asked stays.
+      const isHidden = joinSources([pointer.sources ?? [], sources]) === "kept-out";
       // Explicitly allow reading across threadGeneration boundaries, while still pinning voiceSessionId.
       return {
-        sources: options.subagents.sourcesOf(record.agentId),
+        sources: isHidden ? [] : sources,
+        ...(isHidden && { isHidden }),
         agentId: record.agentId,
         voiceSessionId: record.voiceSessionId,
         threadGeneration: record.threadGeneration,
@@ -1562,11 +1583,13 @@ export function createSqliteContextPointerResolvers(options: {
         status: record.status,
         agentType: record.agentType,
         plugins: record.plugins,
-        summary: record.summary,
-        lastError: record.lastError,
-        turns: turns.slice(-newest),
-        omitted: turns.length > newest,
-        scratchpad: options.subagents.getScratchpad(record.agentId),
+        ...(!isHidden && {
+          summary: record.summary,
+          lastError: record.lastError,
+          turns: turns.slice(-newest),
+          omitted: turns.length > newest,
+          scratchpad: options.subagents.getScratchpad(record.agentId),
+        }),
       };
     },
     ...(options.t3Inspector ? { t3Inspector: options.t3Inspector } : {}),
@@ -1792,7 +1815,9 @@ export function createContextPointerToolBinding(
           case "subagent": {
             const slice = resolvers?.readSubagent?.(pointer, read);
             opened = composeSubagent(pointer, slice, focus);
-            if (slice) sources = joinSources([sources, slice.sources ?? "unknown"]);
+            // Without the words, the call draws nothing from it.
+            if (slice?.isHidden) sources = read.shared ? lentSources([]) : [];
+            else if (slice) sources = joinSources([sources, slice.sources ?? "unknown"]);
             break;
           }
           case "t3_thread": {

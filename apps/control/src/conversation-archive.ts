@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
-import { areNamed, type SessionChatMessage, type Sources } from "@overseer/protocol";
+import { createHash } from "node:crypto";
+import { areNamed } from "@overseer/protocol";
 import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
   ContextPointerStore,
   scrubPointerText,
 } from "./context-pointers.ts";
-import { readSharedMessages } from "./conversation-history.ts";
+import { readSharedMessages, type SharedMessage } from "./conversation-history.ts";
 import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
 import {
   createConversationTables,
@@ -18,10 +19,10 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { forgetInObjectives } from "./objective-store.ts";
-import { recordedSources, recordSources } from "./source-labels.ts";
+import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 type Recap = { summary: string; openLoops: string[]; topics: string[] };
-type Archive = { recaps: Recap[]; messages: SessionChatMessage[] };
+type Archive = { recaps: Recap[]; messages: SharedMessage[] };
 
 const listOf = (json: string): string[] => {
   const parsed: unknown = JSON.parse(json);
@@ -81,8 +82,13 @@ const passages = ({ recaps, messages }: Archive): { label: string; text: string 
 export function readArchivedText(database: Database, sessionId: string): string | undefined {
   const leg = findArchivedLeg(database, sessionId);
   if (!leg) return undefined;
+  const { recaps, messages } = readArchive(database, leg);
+  // The stored text has the words, so that they can be found. A reader gets what it may be shown.
+  const shown = messages.map((message) =>
+    message.isHidden ? Object.assign(message, { text: REPLY_NOT_SHOWN }) : message,
+  );
   return scrubPointerText(
-    passages(readArchive(database, leg))
+    passages({ recaps, messages: shown })
       .map(({ label, text }) => `${label}: ${text}`)
       .join("\n"),
     { preserveNewlines: true },
@@ -118,6 +124,11 @@ export function writeArchive(database: Database, sessionId: string): boolean {
     return false;
   }
   const { messages, recaps } = archive;
+  // Opening the archive masks these, which neither the pointer nor the search text shows.
+  const held = messages.filter((message) => message.isHidden).map((message) => message.id);
+  database
+    .query("UPDATE conversation_legs SET archived_held_back = ? WHERE session_id = ?")
+    .run(held.length > 0 ? sha256(JSON.stringify(held)) : "", sessionId);
   const first = messages[0];
   const last = messages.at(-1);
   if (!first || !last) {
@@ -125,17 +136,24 @@ export function writeArchive(database: Database, sessionId: string): boolean {
     return true;
   }
 
-  const opening = messages.find((message) => message.role === "user") ?? first;
+  // The pointer is listed as it is, so it takes nothing that a model may not be shown.
+  const shown = messages.filter((message) => !message.isHidden);
+  const opening = shown.find((message) => message.role === "user") ?? shown[0];
+  const lastShown = shown.at(-1);
   const [from, to] = [first.createdAt.slice(0, 10), last.createdAt.slice(0, 10)];
   const summary = [
     `Earlier conversation with ${persona?.name?.trim() || "Overseer"}, ${from === to ? from : `${from} to ${to}`}.`,
-    ...(recaps.length > 0 ? recaps.map((recap) => recap.summary) : [last.text]),
+    ...(recaps.length > 0
+      ? recaps.map((recap) => recap.summary)
+      : lastShown
+        ? [lastShown.text]
+        : []),
   ].join(" ");
   pointers.upsertPointer({
     parentSessionId: sessionId,
     kind: "archived_session",
     refId: sessionId,
-    title: opening.text.slice(0, CONTEXT_POINTER_MAX_TITLE_CHARS * 2),
+    title: (opening?.text ?? "Earlier conversation").slice(0, CONTEXT_POINTER_MAX_TITLE_CHARS * 2),
     summary: summary.slice(0, CONTEXT_POINTER_MAX_SUMMARY_CHARS * 2),
     topics: [...new Set(recaps.flatMap((recap) => recap.topics))].slice(0, 24),
     state: "completed",
@@ -193,7 +211,12 @@ export function restoreArchiveSearch(database: Database): void {
       new MainConversation(database).withhold(leg.sessionId);
       continue;
     }
-    if (archive.messages.length > 0) writeSearchText(database, leg.sessionId, archive);
+    if (archive.messages.length === 0) continue;
+    writeSearchText(database, leg.sessionId, archive);
+    // What it shared until now is not known, so writing it again takes back what was read of it.
+    database
+      .query("UPDATE conversation_legs SET archived_held_back = 'lost' WHERE session_id = ?")
+      .run(leg.sessionId);
   }
 }
 
@@ -224,34 +247,63 @@ export function settleIngestion(
   if (isArchived) rewriteArchive(database, sessionId);
 }
 
-/** Writes an archive again, and takes back what others have read of it if it changed. */
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+/** Writes an archive again, and takes back what others have read of it if that changed. */
 function rewriteArchive(database: Database, sessionId: string): void {
-  const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
-    sessionId,
-    "archived_session",
-    sessionId,
-  );
-  const before = readSearchText(database, sessionId);
+  const pointers = new ContextPointerStore(database, { ensureSchema: false });
+  const read = () => {
+    const pointer = pointers.getByRef(sessionId, "archived_session", sessionId);
+    const held = database
+      .query<{ held: string }, [string]>(
+        "SELECT archived_held_back AS held FROM conversation_legs WHERE session_id = ?",
+      )
+      .get(sessionId)?.held;
+    const search = readSearchText(database, sessionId);
+    return (
+      pointer && {
+        id: pointer.pointerId,
+        text: JSON.stringify([pointer.title, pointer.summary, search, held]),
+      }
+    );
+  };
+  const before = read();
   writeArchive(database, sessionId);
   // It can have been without this already. Then nothing that others have read of it changes.
-  if (pointer && readSearchText(database, sessionId) !== before)
-    withdrawPointer(database, pointer.pointerId);
+  if (before && read()?.text !== before.text) withdrawPointer(database, before.id);
+}
+
+/** Writes again the archives of the sessions that a query names, of those that share anything. */
+function rewriteArchivesOf(database: Database, sessions: string): void {
+  for (const { sessionId } of database
+    .query<{ sessionId: string }, []>(`
+      SELECT session_id AS sessionId FROM conversation_legs
+      WHERE archived_through_sequence > 0 AND withheld = 0 AND session_id IN (${sessions})
+    `)
+    .all())
+    rewriteArchive(database, sessionId);
 }
 
 /**
  * Schema 87. Takes what was said on a call that had a Reset out of the archives, which quoted it if
  * it was said after the last one. Belongs in a transaction.
  */
-export function rewriteClearedArchives(database: Database): void {
-  for (const { sessionId } of database
-    .query<{ sessionId: string }, []>(`
-      SELECT session_id AS sessionId FROM conversation_legs
-      WHERE archived_through_sequence > 0 AND withheld = 0 AND session_id IN (
-        SELECT session_id FROM hindsight_call_limits WHERE cause = 'reset')
-    `)
-    .all())
-    rewriteArchive(database, sessionId);
-}
+export const rewriteClearedArchives = (database: Database) =>
+  rewriteArchivesOf(database, "SELECT session_id FROM hindsight_call_limits WHERE cause = 'reset'");
+
+/**
+ * Schema 88. Writes again the archives of sessions with words that are kept out. One may quote them
+ * still, where it was written before they were labelled so, or before its readers heeded the label.
+ * Belongs in a transaction.
+ */
+export const rewriteKeptOutArchives = (database: Database) =>
+  rewriteArchivesOf(
+    database,
+    `SELECT session_id FROM source_labels WHERE labels = '"kept-out"'
+      UNION SELECT session_id FROM hindsight_call_limits WHERE cause <> 'unrecorded'
+      UNION SELECT parent_session_id FROM context_pointers
+        WHERE kind IN ('episode', 'live_fork') AND sources IS '"kept-out"'`,
+  );
 
 /**
  * Records what a task drew on. That decides whether a display leaves the rest of the task to be read,
@@ -261,7 +313,7 @@ export function recordTaskSources(
   database: Database,
   sessionId: string,
   taskId: string,
-  added: Sources,
+  added: Parameters<typeof recordSources>[3],
 ): void {
   inOneTransaction(database, () => {
     const standing = () => {

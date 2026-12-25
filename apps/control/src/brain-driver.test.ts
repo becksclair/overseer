@@ -1592,8 +1592,8 @@ describe("brain driver", () => {
           return Response.json({
             id: "Label_fixture",
             type: "user",
-            messagesTotal: 5193,
-            messagesUnread: 4271,
+            messagesTotal: 51930,
+            messagesUnread: 42719,
             threadsTotal: 6011,
             name: "Private label name",
           });
@@ -1607,7 +1607,7 @@ describe("brain driver", () => {
         gmailLabelRead: scenario === "absent" ? undefined : read,
       });
       const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
-      const expected = { messagesTotal: 5193, messagesUnread: 4271 };
+      const expected = { messagesTotal: 51930, messagesUnread: 42719 };
       try {
         if (scenario === "admin") {
           const readonly = runtime.bindOperatorTools(
@@ -1651,7 +1651,7 @@ describe("brain driver", () => {
         expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
         expect(JSON.stringify(fixture.requests)).not.toContain("6011");
         // The count as a word: random IDs in the same requests may contain its digits.
-        if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b4271\b/);
+        if (!sent) expect(JSON.stringify(fixture.requests)).not.toMatch(/\b42719\b/);
         expect(invocations()).toBe(0);
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
@@ -1670,7 +1670,7 @@ describe("brain driver", () => {
         const next = await start(reopened);
         const resumed = await connect(next.runtime.port!, sessionId);
         try {
-          fixture.answer(() => "4271 unread");
+          fixture.answer(() => "42719 unread");
           resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the count"));
           await until(() => outcomes(reopened, sessionId).length === turn + 1);
           expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
@@ -1680,7 +1680,7 @@ describe("brain driver", () => {
           expect(captured(reopened, sessionId)).toHaveLength(2 * (turn + 1));
           expect(captured(reopened, sessionId).at(-1)).toEqual({
             role: "assistant",
-            text: "4271 unread",
+            text: "42719 unread",
             sources: [{ kind: "mail", isCarried: true }],
           });
           expect([tokens, requests.length]).toEqual([1, 1]);

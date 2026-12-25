@@ -2534,6 +2534,7 @@ describe("operator runtime", () => {
         providerSessionId: "rtc_voice_1",
         role: "assistant",
         text: "You're on your Galaxy Watch.",
+        sources: [],
         startMs: 1000,
       });
       await runtime.handleOpenAiFunctionCall({
@@ -4436,7 +4437,8 @@ describe("operator runtime", () => {
           output: { status: "completed", summary: "Everything is ready" },
           responseInstructions:
             "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
-          sources: "unknown",
+          // A T3 worker repeats only what it was told, and this call held nothing from a source.
+          sources: [],
         },
       ]);
       expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState).toBe(
@@ -5900,7 +5902,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
     const authorization = "Bearer voice-lookup-fixture";
     const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
     const original = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
-    const replacement = await Inbox.open(url, { authorization, "x-client-id": "next-owner" });
+    const replacement = await Inbox.open(url, { authorization, "x-client-id": "lookup-owner" });
     const sessionId = "watch-lookup-voice";
     const session = { sessionId, provider: "openai", owner: "desktop" };
     const reconnectSideband = async () => {
@@ -6940,14 +6942,15 @@ test("the first operator tool call waits for its own foreground admission", asyn
       () => runtime.ledger.taskDispatchForCommand(first.commandId)?.state === "completed",
     );
 
+    // Another connection holds the session, and this one is not closed yet.
+    const takenEpoch = runtime.ledger.resumeSessionConnection(sessionId, "openai", "desktop");
+    original.socket.send(JSON.stringify(taskCommand(sessionId, takenEpoch, "forged-task")));
+    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
+    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
+
     replacement.socket.send(JSON.stringify({ type: "resume", ...session }));
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    original.socket.send(
-      JSON.stringify(taskCommand(sessionId, resumed.connectionEpoch, "forged-task")),
-    );
-    expect(await answerTo(original, "forged-task")).toMatchObject({ type: "error" });
-    expect(runtime.ledger.taskDispatchForCommand("forged-task")).toBeNull();
 
     const next = {
       ...taskCommand(sessionId, resumed.connectionEpoch, "next-tool-task"),
@@ -7169,8 +7172,9 @@ test("a draft card sends only the owner's exact revision through the configured 
       revisionHash: second.revisionHash,
       action: "send",
     };
-    owner.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
-    expect(await answerTo(owner, "send-after-handoff")).toMatchObject({ type: "error" });
+    // Under the connection that had the card.
+    other.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
+    expect(await answerTo(other, "send-after-handoff")).toMatchObject({ type: "error" });
     other.socket.send(
       JSON.stringify({
         ...respond("send-from-other", secondSend),
@@ -7795,8 +7799,10 @@ test("a resumed socket needs a fresh approval, and another client's session sees
       type: "ApprovalRespond",
       payload: { approvalId: proposed.approval.approvalId, decision: "approve" },
     };
-    desktop.socket.send(JSON.stringify(confirm));
-    expect(await desktop.type("error")).toMatchObject({ commandId: confirm.commandId });
+    // Under the connection that had the card.
+    resumed.socket.send(JSON.stringify(confirm));
+    expect(await resumed.type("error")).toMatchObject({ commandId: confirm.commandId });
+    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
     expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
     android.socket.send(
       JSON.stringify({
