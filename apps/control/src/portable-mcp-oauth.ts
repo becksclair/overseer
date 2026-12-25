@@ -1,8 +1,10 @@
 import {
   auth,
+  extractWWWAuthenticateParams,
   type OAuthClientProvider,
   type OAuthDiscoveryState,
 } from "@modelcontextprotocol/sdk/client/auth.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type {
   OAuthClientInformationMixed,
   OAuthClientMetadata,
@@ -388,6 +390,48 @@ function replacesRefreshToken(body: string, token: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Renews an expired sign-in and repeats the request that found out. The MCP client does this too,
+ * but gives up on a request whose 401 arrives while another one is being repeated.
+ */
+export function renewExpiredSignIn(
+  provider: OAuthClientProvider,
+  serverUrl: string,
+  baseFetch: FetchLike,
+): FetchLike {
+  return async (resource, init) => {
+    // Closing a connection is not worth a renewal that a shutdown could cut off before it is saved.
+    if (init?.method === "DELETE") return baseFetch(resource, init);
+
+    const headers = new Headers(init?.headers);
+    let renewed = false;
+    for (;;) {
+      const response = await baseFetch(resource, { ...init, headers });
+      const sent = headers.get("authorization");
+      if (response.status !== 401 || !sent) return response;
+
+      let tokens = await provider.tokens();
+      if (sent === `Bearer ${tokens?.access_token}`) {
+        if (!tokens?.refresh_token) return response;
+        if (renewed) {
+          throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
+        }
+        await auth(provider, {
+          serverUrl,
+          ...extractWWWAuthenticateParams(response),
+          fetchFn: baseFetch,
+        });
+        renewed = true;
+        tokens = await provider.tokens();
+      }
+      if (!tokens) return response;
+
+      await response.body?.cancel();
+      headers.set("authorization", `Bearer ${tokens.access_token}`);
+    }
+  };
 }
 
 export type OAuthConnectSession = {

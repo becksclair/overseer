@@ -386,6 +386,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
   let activeAccessToken = "initial-access-token";
   let refreshCount = 0;
   let refreshToken = "refresh-token-0";
+  const refreshed = Promise.withResolvers<void>();
   const codes = new Map<string, string>();
   const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
   let origin = "";
@@ -464,6 +465,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
           refreshCount += 1;
           refreshToken = `refresh-token-${refreshCount}`;
           activeAccessToken = `refreshed-token-${refreshCount}`;
+          if (refreshCount === 2) setTimeout(refreshed.resolve, 20);
           return Response.json({
             access_token: activeAccessToken,
             token_type: "Bearer",
@@ -475,6 +477,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
       }
       if (url.pathname === "/mcp") {
         if (req.headers.get("authorization") !== `Bearer ${activeAccessToken}`) {
+          if ((await req.text()).includes("attic")) await refreshed.promise;
           return new Response("Unauthorized", {
             status: 401,
             headers: {
@@ -494,6 +497,7 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
           const mcp = buildMockMcpServer();
           await mcp.connect(transport);
         }
+        if (refreshCount === 2) await Bun.sleep(50);
         return transport.handleRequest(req);
       }
       return new Response("Not found", { status: 404 });
@@ -577,11 +581,17 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     expect(refreshCount).toBe(1);
 
     // Calls that meet the expired token together share one refresh, so none reuses a spent token.
+    // One of them hears that its token expired only after the refresh, while another is retrying.
     activeAccessToken = "rotated-expired-again";
     const together = await Promise.all(
       ["den", "patio", "attic"].map((room) => pool.callTool(id, "now_playing", { room })),
     );
     expect(together.map((result) => result.isError ?? false)).toEqual([false, false, false]);
+    expect(refreshCount).toBe(2);
+
+    // Closing a connection renews nothing: a shutdown could end before the new token is saved.
+    activeAccessToken = "expired-before-closing";
+    await pool.evict(id);
     expect(refreshCount).toBe(2);
   } finally {
     await pool.close();
