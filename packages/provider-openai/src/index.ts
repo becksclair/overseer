@@ -1138,6 +1138,11 @@ type ActiveCall = {
   work?: { callId: string; folded: string[]; nudges: number; startedAt: number; timer?: Timer };
   workEndedAt?: number;
   appends: number;
+  /**
+   * Results sent to be said, by append id. Kept until the next user turn shows whether one arrived
+   * over their words. `atMs` is where Live put it on the session clock.
+   */
+  sentResults: Map<string, { about: string; sources: Sources; atMs?: number }>;
   /** The register in force, the last verdict, and a register line waiting for her to finish. */
   register: {
     current: Register;
@@ -1339,6 +1344,8 @@ function endProviderSession(socket: Socket) {
 }
 
 const trimmed = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+const appendId = (kind: string, count: number) => `overseer_${kind}_${count}`;
+
 const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
 
@@ -2214,6 +2221,7 @@ export class OpenAiLiveGateway {
         visualTurns: new WeakMap(),
         visualTurnsById: new Map(),
         appends: 0,
+        sentResults: new Map(),
         register: { current: restoredRegister, userTurns: 0, applied: 0 },
         background: [],
         meter: new LiveContextMeter(),
@@ -2871,6 +2879,9 @@ export class OpenAiLiveGateway {
           );
         }
       }
+    } else if (event.type === "session.commentary.appended") {
+      const sent = call.sentResults.get(event.client_event_id);
+      if (sent && Number.isFinite(event.start_ms)) sent.atMs = event.start_ms;
     } else if (event.type === "session.started") {
       if (typeof event.session?.speech_eagerness === "string")
         this.diagnose(call, "session.started", {
@@ -3729,6 +3740,21 @@ export class OpenAiLiveGateway {
     return Math.min(userTurnGapMs, Math.max(handoffSettleMs, quietAt - Date.now()));
   }
 
+  /**
+   * A result that arrives while they are still talking is easy to lose, so say that it did. Only
+   * an arrival strictly between their first and last word counts.
+   */
+  private noteResultsOverSpeech(call: ActiveCall, turn: OpenTurn): void {
+    const prompts = openAiPrompts(call.locale);
+    for (const [id, { about, sources, atMs }] of call.sentResults) {
+      if (atMs === undefined || atMs >= turn.endMs) continue;
+      call.sentResults.delete(id);
+      if (atMs <= turn.startMs) continue;
+      const note = prompts.functionOutput.cameWhileTalking(clip(about, 100, prompts.cutShort));
+      this.append(call, "thinking", undefined, note, sources);
+    }
+  }
+
   private discardOverlap(call: ActiveCall, turn: OpenTurn) {
     if (turn.recallEligible) this.diagnose(call, "turn.discard", { replyId: turn.reply?.id });
     if (!turn.pendingOutput) return;
@@ -3799,6 +3825,8 @@ export class OpenAiLiveGateway {
       this.requestRecallSwap(call);
       return;
     }
+    if (role === "user" && route && !turn.analysis && !call.privateExit)
+      this.noteResultsOverSpeech(call, turn);
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
     if (role === "assistant" && !turn.analysis && !turn.analysisForgotten)
@@ -8405,7 +8433,7 @@ export class OpenAiLiveGateway {
       nativeId && (call.work?.callId === nativeId || call.work?.folded.includes(nativeId));
     if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
     try {
-      const id = `overseer_${kind}_${++call.appends}`;
+      const id = appendId(kind, ++call.appends);
       const text = clip(content, MAX_APPEND_CHARS, openAiPrompts(call.locale).clipMore);
       call.socket.send(
         JSON.stringify({
@@ -8477,6 +8505,7 @@ export class OpenAiLiveGateway {
       send(kind, id, content, []);
     const prompts = openAiPrompts(call.locale);
     const outputPrompts = prompts.functionOutput;
+    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
       // Only the last part should trigger speech and release the native delegation. The silent
@@ -8495,8 +8524,12 @@ export class OpenAiLiveGateway {
         parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
         sources,
       );
+      const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
+      call.sentResults.set(appendId("commentary", call.appends), {
+        about: about || summary,
+        sources,
+      });
     };
-    const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const told = (result: string) => {
       call.results.push(clip(result, 300, prompts.cutShort));
       if (call.results.length > MAX_RESULTS_KEPT) call.results.shift();

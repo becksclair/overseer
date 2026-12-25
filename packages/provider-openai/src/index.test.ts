@@ -272,6 +272,9 @@ const earlierSnapshot: ContextSnapshot = {
   metrics: { dialogue: budget(12, 12_000, 2, 13), tasks: budget(8, 4_000, 0, 0) },
 };
 
+/** Long enough for a turn that has gone quiet to count as finished. */
+const pastTurnGap = () => Bun.sleep(TIMING.userTurnGapMs * 3);
+
 function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
   const live = harness({ intent: "none", ...options });
   function speak(role: "user" | "assistant", start: number, end: number, text = "Ordinary speech") {
@@ -1727,6 +1730,83 @@ describe("OpenAiLiveGateway", () => {
     const [, tail] = parts.at(-1)!.split(/Its last part: /u);
     expect(parts.at(-1)).toContain(`came in ${parts.length} parts`);
     expect([...parts.slice(0, -1), tail].join("")).toBe(summary);
+  });
+
+  describe("a result and the owner's speech", () => {
+    const summary = "The basil order is cancelled.";
+
+    async function conversation() {
+      const live = dialogueHarness();
+      await live.start();
+      /** Send an outcome, and have Live say where on the session clock it arrived. */
+      async function outcome(startMs: number, output: object = { status: "completed", summary }) {
+        await live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId: "item_1",
+          output,
+        });
+        live.push({
+          type: "session.commentary.appended",
+          client_event_id: live.appends("commentary").at(-1)!.event_id,
+          start_ms: startMs,
+          end_ms: startMs + 200,
+        });
+      }
+      /** What she was told about the result, besides the result itself. */
+      const notes = () =>
+        live
+          .appends("thinking")
+          .map((frame) => String(frame.content))
+          .filter((content) => content.includes(summary));
+      return { ...live, outcome, notes };
+    }
+
+    test("is noted once when it arrives while the owner is talking", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while you are there, ");
+      await live.outcome(1_500);
+      live.speak("user", 1_600, 3_000, "look at the thyme too.");
+      expect(live.notes()).toEqual([]);
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+
+      live.speak("user", 5_000, 6_000, "Thanks.");
+      await pastTurnGap();
+      expect(live.notes()).toHaveLength(1);
+    });
+
+    test.each([
+      ["began", 1_000],
+      ["ended", 2_000],
+    ])("is not noted when it only touches where their words %s", async (_, startMs) => {
+      const live = await conversation();
+      live.speak("user", 1_000, 2_000, "Look at the thyme too.");
+      await live.outcome(startMs);
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is not noted when they interrupt her telling it and she finishes afterwards", async () => {
+      const live = await conversation();
+      await live.outcome(500);
+      live.speak("assistant", 700, 1_100, "So the basil order ");
+      live.speak("user", 1_000, 1_500, "Sorry, one moment.");
+      await pastTurnGap();
+      live.speak("assistant", 1_700, 2_400, "is cancelled.");
+      await pastTurnGap();
+      expect(live.notes()).toEqual([]);
+    });
+
+    test("is not noted for an acknowledgement that carries no result", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while you are there, ");
+      await live.outcome(1_500, { status: "queued" });
+      live.speak("user", 1_600, 3_000, "look at the thyme too.");
+      const before = live.appends("thinking").length;
+      await pastTurnGap();
+      expect(live.appends("thinking").slice(before)).toEqual([]);
+    });
   });
 
   test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {
