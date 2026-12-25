@@ -21,6 +21,7 @@ import type {
 } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { onLegReadsWithdrawn, type WithdrawnRead } from "./leg-reads.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
@@ -560,6 +561,8 @@ export class BrainSubagentCoordinator {
     };
   }
 
+  readonly #unsubscribe: () => void;
+
   constructor(options: BrainSubagentCoordinatorOptions) {
     this.#options = options;
     this.results = new WorkerResultStore(options.store.database);
@@ -570,6 +573,20 @@ export class BrainSubagentCoordinator {
       options.brainChoices ?? (() => []),
       options.brainSpeed,
     );
+    this.#unsubscribe = onLegReadsWithdrawn(options.store.database, (withdrawn) =>
+      // The transaction that removed it is still open.
+      queueMicrotask(() => this.#forgetWithdrawn(withdrawn)),
+    );
+  }
+
+  /** Stops a worker that was removed, because the session that it was told about took that back. */
+  #forgetWithdrawn({ sessionId, threadId, helper }: WithdrawnRead) {
+    if (this.#closed) return;
+    this.forgetTold(threadId);
+    if (helper === undefined) return;
+    const live = this.#live.get(helper);
+    if (live) void this.#closeLive(live).catch(() => undefined);
+    this.#notifyChanged(sessionId);
   }
 
   /** Asked before a worker starts, so Kate hears it at once and not from a worker that failed. */
@@ -1065,6 +1082,7 @@ export class BrainSubagentCoordinator {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#unsubscribe();
     this.invalidatePluginInventory();
     const all = [...this.#live.values()];
     // The daemon stops, not the workers' jobs. After a restart their handles open again.
@@ -1161,6 +1179,9 @@ export class BrainSubagentCoordinator {
         if (this.#closed || call.signal?.aborted || !isCurrent()) {
           return REQUEST_OVER;
         }
+        /** The instructions in this call may repeat something that was withdrawn since. */
+        const isWithdrawn = () =>
+          this.#options.store.isWithdrawn(sessionId, threadGeneration, call.toolCallId);
         if (ephemeralReplay && mutatingSubagentToolNames.has(name)) {
           return {
             kind: "denied",
@@ -1301,6 +1322,7 @@ export class BrainSubagentCoordinator {
             call.signal,
             sessionContext,
             params.taskId,
+            isWithdrawn,
             call.ownerAdded,
           );
         }
@@ -1325,6 +1347,7 @@ export class BrainSubagentCoordinator {
             call.signal,
             sessionContext,
             params.taskId,
+            isWithdrawn,
             call.ownerAdded,
           );
         }
@@ -1365,6 +1388,7 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
+    isWithdrawn: () => boolean,
     ownerAdded?: () => boolean,
   ) {
     const activeCount = [...this.#live.values()].filter(
@@ -1424,6 +1448,7 @@ export class BrainSubagentCoordinator {
     );
     const isSpawnInvalidated = () =>
       this.#closed ||
+      isWithdrawn() ||
       parentSignal?.aborted === true ||
       (this.#sessionCloseEpoch.get(sessionId) ?? 0) !== sessionEpoch ||
       (requestedPlugins.length > 0 && this.#allPluginsCloseEpoch !== allPluginsEpoch) ||
@@ -1667,6 +1692,7 @@ export class BrainSubagentCoordinator {
     parentSignal: AbortSignal | undefined,
     sessionContext: SessionChannelContext,
     taskId: string | undefined,
+    isWithdrawn: () => boolean,
     ownerAdded?: () => boolean,
   ) {
     const known = this.#options.store.get(input.target);
@@ -1759,7 +1785,11 @@ export class BrainSubagentCoordinator {
         };
       }
 
+      if (isWithdrawn())
+        return { kind: "denied" as const, reason: "Not delivered. The request was withdrawn." };
+
       live.currentAuthorize = authorizePluginCall;
+      this.#options.store.lend(live);
       this.#options.store.appendEvent(live.agentId, sessionId, "input", {
         interrupt: input.interrupt === true,
         messagePreview: sanitizeText(input.message.slice(0, 240)),

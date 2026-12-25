@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
+import { recordLegReads } from "./leg-reads.ts";
 import {
   isPrivatePointer,
   isSharedPointer,
@@ -1814,6 +1816,20 @@ export class ContextPointerStore {
       if (pointer) return pointer;
     }
     return undefined;
+  }
+
+  /** Notes what a tool call of this session's Brain is about to answer with, so it can be undone. */
+  recordRead(sessionId: string, toolCallId: string, read: readonly ContextPointer[]): void {
+    if (read.every((pointer) => pointer.parentSessionId === sessionId)) return;
+    const thread = this.#database
+      .query<{ thread_generation: number }, [string]>(`
+        SELECT thread_generation FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND status = 'active'
+      `)
+      .get(sessionId);
+    if (!thread) return;
+    const threadId = brainThreadId(sessionId, thread.thread_generation);
+    recordLegReads(this.#database, { sessionId, threadId, part: toolCallId }, "opened", read);
   }
 
   /**

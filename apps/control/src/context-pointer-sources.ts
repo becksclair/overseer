@@ -6,6 +6,7 @@ import {
   type UpsertContextPointerInput,
 } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
+import { recordLegReads } from "./leg-reads.ts";
 import { linkWork, type WorkKind } from "./main-conversation.ts";
 
 const agentStates = {
@@ -191,7 +192,7 @@ export function brainPointerIndex(
   const tracker = new PointerDeltaTracker();
   return {
     reset: () => tracker.reset(threadId),
-    consume() {
+    consume(commandId: string) {
       const { voiceSessionId: id, threadGeneration } = parseThreadId(threadId);
       if (!allowed(id) || ledger.operatorGeneration(id)?.threadGeneration !== threadGeneration) {
         tracker.reset(threadId);
@@ -200,11 +201,19 @@ export function brainPointerIndex(
       refreshScopedPointers(ledger, id, threadGeneration);
       // Raw untrusted text belongs only in an explicit nonce-fenced, capture-excluding peek.
       const pointers = ledger.contextPointers.listPointers(id);
-      return tracker.consumePointerDeltaCue(
+      const cue = tracker.consumePointerDeltaCue(
         threadId,
         pointers.map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
         { viewerSessionId: id },
       );
+      if (cue)
+        recordLegReads(
+          ledger.database,
+          { sessionId: id, threadId, part: commandId },
+          "listed",
+          pointers.filter((p) => p.trust === "owner_memory" && cue.includes(p.pointerId)),
+        );
+      return cue;
     },
   };
 }

@@ -154,6 +154,10 @@ This is a separate decision with its own tests, because it changes the rule that
 
 Reset disappears from the ordinary interface. The owner can delete a message, a call or a period. Deletion also removes the matching transcript, brief and pointers, and rebuilds every summary that included them. If a saved Hindsight memory cannot be matched or removed, she says so.
 
+**What another session read of it goes too.** Every read across sessions is recorded with its source. When the source is cleared, deleted or kept out of memory, a short note takes its place in the Brain thread that read it. The same happens to whatever may repeat it there: later tool calls with their results, and compaction summaries, which are written again from what remains. A subagent that was started or instructed after such a read is removed with its findings. A request in progress is cancelled and sent again without the text.
+
+**What she told the owner stays where she said it.** It belongs to that session and goes when that session does.
+
 ## What does not change
 
 - Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome.

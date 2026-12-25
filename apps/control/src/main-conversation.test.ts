@@ -610,7 +610,7 @@ describe("the prompt index", () => {
     expect(index("monday").text).toContain("beekeeping");
     expect(index("monday").hasUntrusted).toBe(true);
 
-    const brain = brainPointerIndex(ledger, "friday/1", () => true).consume();
+    const brain = brainPointerIndex(ledger, "friday/1", () => true).consume("prompt");
     expect(brain).toContain(fenced.pointerId);
     expect(brain).not.toContain("beekeeping");
   });

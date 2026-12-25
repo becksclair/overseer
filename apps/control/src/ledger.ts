@@ -3769,7 +3769,7 @@ export class Ledger {
         ) VALUES (?, ?, ?, ?)
       `);
       // The deletion may wait for a backend. The other legs forget these sessions now.
-      for (const session of snapshot.sessions) this.conversation.withhold(session.session_id);
+      this.conversation.withholdForDeletion(snapshot.sessions.map((s) => s.session_id));
       for (const session of snapshot.sessions)
         insertSession.run(
           deletionOperationId,

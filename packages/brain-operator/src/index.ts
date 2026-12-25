@@ -137,6 +137,8 @@ import { providerModelEfforts } from "./model-efforts.ts";
 export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
+import { withdrawResult } from "./withdrawal.ts";
+export { withdrawFromRecords, type Withdrawal } from "./withdrawal.ts";
 import { RoutineBudget } from "./routine-budget.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
@@ -304,7 +306,8 @@ export type BrainOperatorOptions = {
   localClock?: () => string;
   /** Per-open foreground index. Dynamic data never becomes part of the system prompt. */
   foregroundPointerIndex?: (threadId: string) => {
-    consume(): string | undefined;
+    /** What the prompt of this command is told. */
+    consume(commandId: string): string | undefined;
     reset(): void;
   };
   /** Project id that marks brain targets. */
@@ -366,6 +369,13 @@ export interface BrainTranscripts {
   load(threadId: string): BrainTranscriptRecord[];
   /** Commits one record after the previous ones; throws if it could not be made durable. */
   commit(threadId: string, record: BrainTranscriptRecord): void;
+  /** Whether the result of this tool call must not reach the thread, as its source is withdrawn. */
+  isWithdrawn?(threadId: string, toolCallId: string): boolean;
+  /**
+   * Announces that `withdrawFromRecords` took something out of a thread's records, so that its open
+   * operator forgets it at once. Returns a function that ends that.
+   */
+  onWithdrawn?(listener: (threadId: string) => void): () => void;
 }
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = [
@@ -445,6 +455,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly #created = new WeakSet<BrainOperator>();
   #availability: OperatorAvailability = { status: "connecting" };
   #closed = false;
+  readonly #unsubscribe: (() => void) | undefined;
 
   constructor(options: BrainOperatorOptions) {
     // ADR 0001: a compiled binary cannot resolve Pi's lazy OAuth import without this.
@@ -464,6 +475,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         : {},
     );
     this.#models.setProvider(openaiCodexProvider());
+    this.#unsubscribe = options.transcripts?.onWithdrawn?.((threadId) =>
+      this.#operators.get(threadId)?.withdrawn(),
+    );
   }
 
   async create(
@@ -782,6 +796,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   async close(): Promise<void> {
     this.#closed = true;
     await Promise.all([...this.#operators.values()].map((operator) => operator.close()));
+    this.#unsubscribe?.();
   }
 
   #assertOpen() {
@@ -1228,6 +1243,26 @@ const EMPTY_USAGE: Usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+type Answer = ReturnType<MutableModels["streamSimple"]>;
+
+/** Ends an answer that could not be streamed. */
+function failAnswer(answer: Answer, model: Model<any>, error: unknown, signal?: AbortSignal) {
+  const reason = signal?.aborted ? "aborted" : "error";
+  const failed: AssistantMessage = {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: EMPTY_USAGE,
+    stopReason: reason,
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now(),
+  };
+  answer.push({ type: "error", reason, error: failed });
+  answer.end(failed);
+}
+
 export const COMPACTION_SYSTEM_PROMPT = [
   "Summarize the earlier conversation turns for continuity in the same session.",
   "Keep factual decisions, user goals, constraints, tool outcomes, file paths, IDs, and open next steps.",
@@ -1367,6 +1402,11 @@ class BrainOperator implements OperatorContract {
   #closing: Promise<void> | undefined;
   /** The command that admitted each user message, so the transcript records what it consumed. */
   readonly #commands = new WeakMap<AgentMessage, string>();
+  /** Admitted prompts that no record of the context holds yet, by command. */
+  readonly #admitted = new Map<string, AgentMessage>();
+  /** Cancels the request in flight, so that it is sent again without what was withdrawn. */
+  #request: AbortController | undefined;
+  #withdrawals = 0;
   readonly #usageCalls = new WeakMap<AgentMessage, UsageCall>();
   #reportedCostUsd?: number;
   #served: Served = {};
@@ -1565,120 +1605,122 @@ class BrainOperator implements OperatorContract {
         return { ...override, context: { ...context, messages: compacted } };
       },
       // SSE until the live WebSocket gate passes.
-      streamFn: (m, ctx, options) => {
-        if (deps.budget) options?.signal?.throwIfAborted();
-        // Read once, so a speed saved while this request streams changes neither it nor its price.
-        const serviceTier = deps.serviceTier?.();
-        this.#requestTier = serviceTier;
-        return requestTier.run(serviceTier, () => {
-          const streamOptions = {
-            ...options,
-            transport: "sse",
-            ...(deps.fetch && { fetch: deps.fetch }),
-            ...deps.streamOptions,
-            // The Fireworks route applies its own tier, together with the model it must name.
-            ...(serviceTier &&
-              this.target.model.instanceId === BRAIN_PROVIDER && {
-                onPayload: async (body: unknown, requested: typeof m) => ({
-                  ...(((await options?.onPayload?.(body, requested)) ?? body) as object),
-                  service_tier: serviceTier,
+      streamFn: (m, ctx, streamed) =>
+        this.#whileShared(m, streamed, (options) => {
+          if (deps.budget) options?.signal?.throwIfAborted();
+          // Read once, so a speed saved while this request streams changes neither it nor its price.
+          const serviceTier = deps.serviceTier?.();
+          this.#requestTier = serviceTier;
+          return requestTier.run(serviceTier, () => {
+            const streamOptions = {
+              ...options,
+              transport: "sse",
+              ...(deps.fetch && { fetch: deps.fetch }),
+              ...deps.streamOptions,
+              // The Fireworks route applies its own tier, together with the model it must name.
+              ...(serviceTier &&
+                this.target.model.instanceId === BRAIN_PROVIDER && {
+                  onPayload: async (body: unknown, requested: typeof m) => ({
+                    ...(((await options?.onPayload?.(body, requested)) ?? body) as object),
+                    service_tier: serviceTier,
+                  }),
                 }),
-              }),
-            ...deps.budget?.request(m.maxTokens, options?.maxTokens),
-          } as typeof options;
-          this.#reportedCostUsd = undefined;
-          this.#served = {};
-          if (streamOptions)
-            observeFee(
-              streamOptions,
-              (usd) => {
-                this.#reportedCostUsd = usd;
-              },
-              (served) => {
-                Object.assign(this.#served, served);
-              },
-            );
-          if (this.#observation) {
-            if (this.#desktopStart !== undefined)
-              ctx = {
-                ...ctx,
-                messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
-              };
-            this.#observation.onUsage = (answer) => {
-              this.#emitUsage(
-                answer,
-                usageSurfaceForThread(this.target.threadId),
-                this.#reportedCostUsd,
-                this.#requestTier,
+              ...deps.budget?.request(m.maxTokens, options?.maxTokens),
+            } as typeof options;
+            this.#reportedCostUsd = undefined;
+            this.#served = {};
+            if (streamOptions)
+              observeFee(
+                streamOptions,
+                (usd) => {
+                  this.#reportedCostUsd = usd;
+                },
+                (served) => {
+                  Object.assign(this.#served, served);
+                },
               );
-              this.#reportedCostUsd = undefined;
-            };
-            const { gracefulTurnWrapUp, maxTurns = Infinity } = deps;
-            const last =
-              gracefulTurnWrapUp &&
-              this.#desktopStart !== undefined &&
-              this.#turns > 0 &&
-              maxTurns - this.#turns <= 1;
-            if (last) deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
-            return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
-          }
-          if (this.#attachments) {
-            const { blocks, tokens, images } = this.#attachments;
-            const context = this.#withDialogue(ctx);
-            // A call to a tool this turn does not have leaves its refusal after the owner's message.
-            const at = context.messages.findLastIndex((message) => message.role === "user");
-            const asked = context.messages[at];
-            const available = Math.min(
-              this.#compactionThresholds(m).compactAtTokens,
-              m.contextWindow - m.maxTokens,
-            );
-            if (
-              asked?.role !== "user" ||
-              !deps.computerRoute ||
-              estimateMessagesTokens(context.messages) + tokens > available
-            ) {
-              throw new Error(ATTACHMENT_OVERFLOW);
+            if (this.#observation) {
+              if (this.#desktopStart !== undefined)
+                ctx = {
+                  ...ctx,
+                  messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
+                };
+              this.#observation.onUsage = (answer) => {
+                this.#emitUsage(
+                  answer,
+                  usageSurfaceForThread(this.target.threadId),
+                  this.#reportedCostUsd,
+                  this.#requestTier,
+                );
+                this.#reportedCostUsd = undefined;
+              };
+              const { gracefulTurnWrapUp, maxTurns = Infinity } = deps;
+              const last =
+                gracefulTurnWrapUp &&
+                this.#desktopStart !== undefined &&
+                this.#turns > 0 &&
+                maxTurns - this.#turns <= 1;
+              if (last)
+                deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
+              return this.#observation.stream(ctx, streamOptions, last ? "limit" : undefined);
             }
-            const content =
-              typeof asked.content === "string"
-                ? [{ type: "text" as const, text: asked.content }]
-                : asked.content;
-            return deps.models.streamSimple(
-              m,
-              {
-                ...context,
-                messages: context.messages.with(at, {
-                  ...asked,
-                  content: [...content, ...blocks],
-                }),
-              },
-              {
-                ...streamOptions,
-                fetch: deps.computerRoute.fetchFor({
-                  image: images.length > 0,
-                  admit: () => !options?.signal?.aborted,
-                  validate(body) {
-                    const messages = body.messages as { role: string; content: unknown }[];
-                    const owner = messages.findLast(({ role }) => role === "user");
-                    const sent = Array.isArray(owner?.content)
-                      ? owner.content.filter((part) => part.type === "image_url")
-                      : [];
-                    if (
-                      sent.length !== images.length ||
-                      sent.some((part, i) => part.image_url?.url !== images[i])
-                    )
-                      throw new Error("Unexpected attachment image");
-                  },
-                }),
-              },
-            );
-          }
-          if (deps.budget || !this.#compactionEnabled()) {
-            return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
-          }
-          return this.#streamWithOverflowRetry(m, ctx, streamOptions);
-        });
-      },
+            if (this.#attachments) {
+              const { blocks, tokens, images } = this.#attachments;
+              const context = this.#withDialogue(ctx);
+              // A call to a tool this turn does not have leaves its refusal after the owner's message.
+              const at = context.messages.findLastIndex((message) => message.role === "user");
+              const asked = context.messages[at];
+              const available = Math.min(
+                this.#compactionThresholds(m).compactAtTokens,
+                m.contextWindow - m.maxTokens,
+              );
+              if (
+                asked?.role !== "user" ||
+                !deps.computerRoute ||
+                estimateMessagesTokens(context.messages) + tokens > available
+              ) {
+                throw new Error(ATTACHMENT_OVERFLOW);
+              }
+              const content =
+                typeof asked.content === "string"
+                  ? [{ type: "text" as const, text: asked.content }]
+                  : asked.content;
+              return deps.models.streamSimple(
+                m,
+                {
+                  ...context,
+                  messages: context.messages.with(at, {
+                    ...asked,
+                    content: [...content, ...blocks],
+                  }),
+                },
+                {
+                  ...streamOptions,
+                  fetch: deps.computerRoute.fetchFor({
+                    image: images.length > 0,
+                    admit: () => !options?.signal?.aborted,
+                    validate(body) {
+                      const messages = body.messages as { role: string; content: unknown }[];
+                      const owner = messages.findLast(({ role }) => role === "user");
+                      const sent = Array.isArray(owner?.content)
+                        ? owner.content.filter((part) => part.type === "image_url")
+                        : [];
+                      if (
+                        sent.length !== images.length ||
+                        sent.some((part, i) => part.image_url?.url !== images[i])
+                      )
+                        throw new Error("Unexpected attachment image");
+                    },
+                  }),
+                },
+              );
+            }
+            if (deps.budget || !this.#compactionEnabled()) {
+              return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
+            }
+            return this.#streamWithOverflowRetry(m, ctx, streamOptions);
+          });
+        }),
     });
     this.#defaultModel = deps.model;
     this.#defaultEffort = this.#agent.state.thinkingLevel;
@@ -2081,7 +2123,7 @@ class BrainOperator implements OperatorContract {
           tools?.tools.some((tool) => tool.name === "peek_context")
         ) {
           try {
-            pointerCue = this.#deps.pointerIndex?.consume();
+            pointerCue = this.#deps.pointerIndex?.consume(commandId);
           } catch {
             this.#deps.pointerIndex?.reset();
           }
@@ -2103,6 +2145,10 @@ class BrainOperator implements OperatorContract {
           effectiveTrustTier === "external_phone" ? undefined : hostBackground,
           pointerCue,
           effectiveTrustTier === "owner" && this.#cancelledByOwner ? CANCELLED_BY_OWNER : undefined,
+        );
+        /** The blocks that can hold what other sessions or workers found. */
+        const added = [hostBackground, pointerCue].flatMap((text) =>
+          text ? [(message.content as { text?: string }[]).findIndex((b) => b.text === text)] : [],
         );
         const tail =
           effectiveTrustTier === "owner" &&
@@ -2129,6 +2175,7 @@ class BrainOperator implements OperatorContract {
             ...(tail && { transcript: true }),
             // Rebuild task boundaries after a restart without persisting the tool binding.
             ...(runTools?.observation?.binding.desktop && { desktop: true }),
+            ...(added.length > 0 && { added }),
             message,
             ...(idle && { run: this.#runs + 1 }),
           });
@@ -2138,6 +2185,7 @@ class BrainOperator implements OperatorContract {
         }
         this.#cancelledByOwner = false;
         this.#commands.set(message, commandId);
+        this.#admitted.set(commandId, message);
         this.#usageCalls.set(message, attribution);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
@@ -2479,6 +2527,7 @@ class BrainOperator implements OperatorContract {
     } else if (!this.#closed) {
       this.#maybeStartBackgroundCompaction();
     }
+    this.#admitted.clear();
     this.#running = false;
     this.#idle.splice(0).forEach((settle) => settle());
   }
@@ -2566,6 +2615,12 @@ class BrainOperator implements OperatorContract {
               this.#requestTier,
             );
         }
+        // Its source was withdrawn while the call ran.
+        if (
+          message.role === "toolResult" &&
+          this.#deps.transcripts?.isWithdrawn?.(this.target.threadId, message.toolCallId)
+        )
+          withdrawResult(message);
         // Every message is kept, aborted ones included; only finalized text is offered for capture.
         // Pi awaits this before it sends a user turn, and a throw fails the run before anything is
         // sent, so a turn reaches the provider only once it is durable.
@@ -2596,6 +2651,7 @@ class BrainOperator implements OperatorContract {
           throw error;
         }
         this.#trackMessage(message);
+        if (commandId !== undefined) this.#admitted.delete(commandId);
         if (this.#steered.delete(message)) this.#lastPromptId = commandId;
         if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
           this.#excluded = true;
@@ -2953,11 +3009,16 @@ class BrainOperator implements OperatorContract {
       toKeep = cut.toKeep;
       firstKeptSequence = this.#firstKeptSequenceFor(toKeep);
       const previousSummary = extractPreviousCompactionSummary(messages);
+      const withdrawals = this.#withdrawals;
       summary = await this.#summarizeForCompaction(
         cut.toSummarize,
         previousSummary,
         options.signal,
       );
+      if (withdrawals !== this.#withdrawals)
+        // The summary can hold what was withdrawn meanwhile. The messages do not any more. A request
+        // that overflowed was cancelled with it, and the next one starts over by itself.
+        return options.reason === "overflow" ? undefined : this.#compactMessages(messages, options);
     }
 
     const prefixSystem = getCurrentSystemMessage(messages.slice(0, cutIndex));
@@ -3140,23 +3201,7 @@ class BrainOperator implements OperatorContract {
         this.#pendingCompactedMessages = compacted;
         activeContext = normalizeContext({ messages: compacted });
       }
-    })().catch((error: unknown) => {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const reason: "aborted" | "error" = streamOptions?.signal?.aborted ? "aborted" : "error";
-      const failed: AssistantMessage = {
-        role: "assistant",
-        content: [],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: EMPTY_USAGE,
-        stopReason: reason,
-        errorMessage,
-        timestamp: Date.now(),
-      };
-      wrapper.push({ type: "error", reason, error: failed });
-      wrapper.end(failed);
-    });
+    })().catch((error: unknown) => failAnswer(wrapper, model, error, streamOptions?.signal));
     return wrapper;
   }
 
@@ -3240,6 +3285,85 @@ class BrainOperator implements OperatorContract {
   #lose() {
     this.#storageLost = true;
     if (this.#piRun) this.#agent.abort();
+  }
+
+  /**
+   * Takes over what the host removed from this thread's records. Pi and a run in progress hold the
+   * same message objects, so they are changed in place. What this thread said to the owner is its
+   * own and stays, in the records as here.
+   */
+  withdrawn(): void {
+    this.#withdrawals++;
+    this.#preparedCompaction = undefined;
+    this.#backgroundCompactionAbort?.abort();
+    this.#deps.pointerIndex?.reset();
+    try {
+      const restored = restore(this.#deps.transcripts?.load(this.target.threadId) ?? []);
+      const summary = restored.messages.find(isCompactionSummaryMessage);
+      const live = [...this.#agent.state.messages, ...(this.#pendingCompactedMessages ?? [])];
+      for (const message of live) {
+        const sequence = this.#messageSequences.get(message);
+        const kept =
+          sequence !== undefined
+            ? restored.allMessages[sequence - 1]
+            : isCompactionSummaryMessage(message)
+              ? summary
+              : undefined;
+        if (kept) Object.assign(message, kept, { timestamp: message.timestamp });
+      }
+      for (const [commandId, message] of this.#admitted) {
+        const kept = restored.prompts.get(commandId);
+        if (kept) Object.assign(message, kept);
+      }
+    } catch {
+      // The run stops, and nothing is sent before the records can be read again.
+      this.#lose();
+      if (!this.#running) this.#retryRecovery();
+      return;
+    }
+    // A request about a window or a screen holds an image that is sent only once.
+    if (this.#observation) this.#agent.abort();
+    else this.#request?.abort();
+  }
+
+  /**
+   * Streams one request. If something it holds is withdrawn before it is answered, it is cancelled
+   * and sent again without that. Nobody has heard any of the first answer by then.
+   */
+  #whileShared(
+    model: Model<any>,
+    options: SimpleStreamOptions | undefined,
+    send: (options: SimpleStreamOptions | undefined) => Answer | Promise<Answer>,
+  ): Answer | Promise<Answer> {
+    if (!this.#deps.transcripts?.isWithdrawn || this.#observation) return send(options);
+    const begin = () => {
+      const request = new AbortController();
+      this.#request = request;
+      const signals = options?.signal ? [options.signal, request.signal] : [request.signal];
+      return { request, answer: send({ ...options, signal: AbortSignal.any(signals) }) };
+    };
+    const stream = createAssistantMessageEventStream();
+    let { request, answer } = begin();
+    const isWithdrawn = () => request.signal.aborted && !options?.signal?.aborted;
+    void (async () => {
+      let hasStarted = false;
+      for (;;) {
+        for await (const event of await answer) {
+          if (isWithdrawn()) break;
+          // Pi adds a message for each start. The second answer replaces the first.
+          if (event.type !== "start" || !hasStarted) stream.push(event);
+          if (event.type === "start") hasStarted = true;
+          if (event.type === "done" || event.type === "error") return;
+        }
+        if (!isWithdrawn()) return stream.end(await (await answer).result());
+        ({ request, answer } = begin());
+      }
+    })()
+      .catch((error: unknown) => failAnswer(stream, model, error, options?.signal))
+      .finally(() => {
+        if (this.#request === request) this.#request = undefined;
+      });
+    return stream;
   }
 
   /** Resets this thread to its committed records, as a restart would; false if unreadable. */
@@ -4219,6 +4343,7 @@ function restore(records: BrainTranscriptRecord[]) {
     lastCompactedMs,
     providerSessionId,
     admitted: [...admitted.keys(), ...aborts],
+    prompts: new Map([...admitted].map(([id, { message }]) => [id, message])),
     desktop,
     abandonedDesktop,
     eligible,

@@ -1602,7 +1602,7 @@ export function createContextPointerToolBinding(
       },
     ],
 
-    async invoke(name, rawArgs): Promise<unknown> {
+    async invoke(name, rawArgs, call): Promise<unknown> {
       if (isExternalPhone) {
         return {
           kind: "denied",
@@ -1706,6 +1706,7 @@ export function createContextPointerToolBinding(
           }
         }
 
+        options.store.recordRead(options.currentSessionId, call.toolCallId, [pointer]);
         const touched = options.store.touchPointer(pointer.pointerId, nowMs) ?? pointer;
 
         // Secrets go first, so that no cut can leave half of one, and the length is the final one.
@@ -1811,6 +1812,7 @@ export function createContextPointerToolBinding(
         // Nothing is awaited from here on. A Reset, a deletion, an exclusion or a revoked phone may
         // have come before, so each pointer is read again as it is now.
         let hasUntrusted = false;
+        const read: ContextPointer[] = [];
         const formattedMatches: Array<Record<string, unknown>> = [];
         for (const { match: found, trust } of checked) {
           if (formattedMatches.length >= requestedLimit) break;
@@ -1819,6 +1821,7 @@ export function createContextPointerToolBinding(
             found.pointer.pointerId,
           );
           if (!pointer) continue;
+          read.push(pointer);
           const match = { ...found, pointer };
           if (isUntrustedPointerTrust(trust)) {
             hasUntrusted = true;
@@ -1866,6 +1869,7 @@ export function createContextPointerToolBinding(
           });
         }
 
+        options.store.recordRead(options.currentSessionId, call.toolCallId, read);
         if (hasUntrusted) {
           return {
             kind: "untrusted",

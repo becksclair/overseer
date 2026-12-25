@@ -3,6 +3,8 @@ import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-op
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
+import { isWithdrawnRead, lendToHelper } from "./leg-reads.ts";
 import { linkWork, withdrawLinks } from "./main-conversation.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
@@ -344,6 +346,7 @@ export class BrainSubagentStore {
   }): BrainSubagentRecord {
     const now = input.now ?? new Date().toISOString();
     if (input.taskId) this.contribute(input, input.taskId);
+    this.lend(input);
     this.#ready().run(
       `INSERT INTO brain_subagents
        (agent_id, voice_session_id, thread_generation, agent_type, task_name, plugins_json,
@@ -376,6 +379,28 @@ export class BrainSubagentStore {
     const work = { sessionId: voiceSessionId, kind: "subagent", refId: agentId } as const;
     const added = linkWork(this.#ready(), work, [taskId]);
     return () => withdrawLinks(this.database, work, added);
+  }
+
+  /**
+   * Records what other sessions told the thread that instructs this subagent, before it is given
+   * more. Once one of them takes that back, the subagent is removed.
+   */
+  lend({
+    agentId,
+    voiceSessionId: sessionId,
+    threadGeneration,
+  }: Pick<BrainSubagentRecord, "agentId" | "voiceSessionId" | "threadGeneration">): void {
+    const threadId = brainThreadId(sessionId, threadGeneration);
+    lendToHelper(this.#ready(), { sessionId, threadId, agentId });
+  }
+
+  /** Whether that was taken back while the tool call that carries the instructions ran. */
+  isWithdrawn(voiceSessionId: string, threadGeneration: number, toolCallId: string): boolean {
+    return isWithdrawnRead(
+      this.#ready(),
+      brainThreadId(voiceSessionId, threadGeneration),
+      toolCallId,
+    );
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {

@@ -7,6 +7,7 @@ import {
   scrubPointerText,
 } from "./context-pointers.ts";
 import { readSharedMessages } from "./conversation-history.ts";
+import { withdrawPointer } from "./leg-reads.ts";
 import {
   EVENT_TASK,
   isPrivateWork,
@@ -166,5 +167,12 @@ export function settleIngestion(
             AND e.sequence <= leg.archived_through_sequence))
     `)
     .get(sessionId, eventId, taskId ?? null);
-  if (isArchived) writeArchive(database, sessionId);
+  if (!isArchived) return;
+  const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
+    sessionId,
+    "archived_session",
+    sessionId,
+  );
+  writeArchive(database, sessionId);
+  if (pointer) withdrawPointer(database, pointer.pointerId);
 }

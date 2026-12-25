@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createLegReads, withdrawDeletedLegs, withdrawLeg, withdrawPointer } from "./leg-reads.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -122,6 +123,7 @@ export function createConversationTables(database: Database): void {
     CREATE INDEX IF NOT EXISTS idx_context_pointers_child
       ON context_pointers (parent_pointer_id) WHERE parent_pointer_id IS NOT NULL;
   `);
+  createLegReads(database);
   if (tableExists(database, "archived_transcripts")) return;
   // Only a deliberate search reads this. The automatic peek of a call never does.
   database.exec(`
@@ -181,13 +183,16 @@ type Work = { sessionId: string; kind: WorkKind; refId: string };
  */
 export function settleWork(database: Database, { sessionId, kind, refId }: Work): void {
   if (!tableExists(database, "work_sources")) return;
-  database
-    .query(`
+  const pointers = database
+    .query<{ pointer_id: string; kept_out: number }, [string, string, string]>(`
       UPDATE context_pointers AS p
       SET kept_out = ${isPrivatePointer("p.parent_session_id", "p.kind", "p.ref_id")}
       WHERE p.parent_session_id = ? AND ${WORK_KIND("p.kind")} = ? AND p.ref_id = ?
+      RETURNING pointer_id, kept_out
     `)
-    .run(sessionId, kind, refId);
+    .all(sessionId, kind, refId);
+  for (const { pointer_id, kept_out } of pointers)
+    if (kept_out) withdrawPointer(database, pointer_id);
 }
 
 /**
@@ -278,6 +283,7 @@ export class MainConversation {
     if (!this.id || !this.has(sessionId)) return;
     this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
     purgeArchivedTranscript(this.#database, sessionId);
+    withdrawLeg(this.#database, sessionId);
   }
 
   has(sessionId: string): boolean {
@@ -323,13 +329,26 @@ export class MainConversation {
       `)
       .run(now, throughSequence, sessionId);
     purgeArchivedTranscript(this.#database, sessionId);
+    withdrawLeg(this.#database, sessionId);
   }
 
-  /** The session left memory, or is being deleted. Reset ends the first, nothing ends the second. */
+  /** The session left memory. Only Reset ends that. */
   withhold(sessionId: string): void {
-    if (this.id)
-      this.#database
-        .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
-        .run(sessionId);
+    if (!this.id) return;
+    this.#withhold(sessionId);
+    withdrawLeg(this.#database, sessionId);
+  }
+
+  /** Deletion of these sessions begins. Nothing ends that. */
+  withholdForDeletion(sessionIds: readonly string[]): void {
+    if (!this.id) return;
+    for (const sessionId of sessionIds) this.#withhold(sessionId);
+    withdrawDeletedLegs(this.#database, sessionIds);
+  }
+
+  #withhold(sessionId: string): void {
+    this.#database
+      .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
+      .run(sessionId);
   }
 }
