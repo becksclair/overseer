@@ -1600,6 +1600,14 @@ export type LiveCallStart = {
   startup: { sources: Sources };
 };
 
+/** What memory has to hear about a call besides its turns. */
+export type MemoryObserver = {
+  /** The call now holds something that may not be named, so none of her replies may be kept. */
+  contextUnnamed(call: SessionIds): void;
+  /** Nothing is open any more about whether a turn belongs in the conversation. */
+  turnsSettled(call: SessionIds): void;
+};
+
 export class OpenAiLiveGateway {
   private readonly eligibility = new WeakMap<
     DialogueTurn,
@@ -1637,6 +1645,11 @@ export class OpenAiLiveGateway {
     );
   }
 
+  /** What a call left open when it ended is settled by `closeCall`. */
+  private noteSettled(call: ActiveCall) {
+    if (!call.closed && !this.hasUnsettledTurns(call)) this.memoryObserver?.turnsSettled(call);
+  }
+
   private judging(turn: DialogueTurn): Promise<unknown>[] {
     return [...(this.judgments.get(turn) ?? [])];
   }
@@ -1655,6 +1668,7 @@ export class OpenAiLiveGateway {
     const done = judged.then(noop, noop).finally(() => {
       call.settling.delete(done);
       this.judgments.get(turn)?.delete(done);
+      this.noteSettled(call);
     });
     call.settling.add(done);
     if (!this.judgments.has(turn)) this.judgments.set(turn, new Set());
@@ -1674,6 +1688,10 @@ export class OpenAiLiveGateway {
   private closedObserver?: (sessionId: string, providerSessionId: string) => void;
   setCallClosedObserver(observer?: (sessionId: string, providerSessionId: string) => void) {
     this.closedObserver = observer;
+  }
+  private memoryObserver?: MemoryObserver;
+  setMemoryObserver(observer?: MemoryObserver) {
+    this.memoryObserver = observer;
   }
   private observer?: CausalObserver;
   setCausalObserver(observer?: CausalObserver) {
@@ -2161,7 +2179,12 @@ export class OpenAiLiveGateway {
         reconnectAbort: new AbortController(),
         reconnectAttempt: 0,
         seen: new Set(),
-        sources: new ContextSources(),
+        sources: new ContextSources(() =>
+          this.memoryObserver?.contextUnnamed({
+            voiceSessionId: input.voiceSessionId,
+            providerSessionId,
+          }),
+        ),
         open: {},
         dialogue,
         delegations: new Map(),
@@ -4849,6 +4872,7 @@ export class OpenAiLiveGateway {
         call.screenRetries.delete(turn);
         if (turn.attempt === attempt && this.needsScreenJudge(turn))
           await this.settleScreen(call, request, later);
+        else this.noteSettled(call);
       };
       const timer = setTimeout(() => void again(), wait);
       timer.unref?.();
@@ -4909,7 +4933,7 @@ export class OpenAiLiveGateway {
   }
 
   private isExchangeKept(call: ActiveCall, { question, without }: Exchange): boolean {
-    if (question) return !question.visual && !!question.recorded;
+    if (question) return !question.visual && !question.analysis && !!question.recorded;
     return without ? without === "empty" : !this.maySeeScreen(call);
   }
 
@@ -4945,7 +4969,7 @@ export class OpenAiLiveGateway {
     answer.withheld = withheld;
     const undecided = exchanges.some(({ question, without }) =>
       question
-        ? !question.recorded && !!question.provisionalVisual
+        ? !question.recorded && !!question.provisionalVisual && !question.analysis
         : !without && this.maySeeScreen(call),
     );
     if (undecided && !answer.recorded && !final) {
@@ -5327,6 +5351,7 @@ export class OpenAiLiveGateway {
         if (late) late.settle = settle;
         else settle();
       }
+      this.noteSettled(call);
       const ordinaryOnly = turn.desktopSpeech?.ordinaryOnly;
       if (trace && trace.attempt === attempt)
         trace.sink({
@@ -5470,10 +5495,11 @@ export class OpenAiLiveGateway {
     this.causal.get(turn)?.sink({ type: "withdrawn" });
     this.recordAnalysisTrigger(call, turn, "enter", undefined, false);
     // The request belongs to Analysis Mode, so the conversation it returns to never holds it, and
-    // neither does memory.
+    // memory holds neither it nor what she already said to it.
+    call.sources.add("kept-out");
     if (turn.recorded) this.publish(call, turn, true);
     turn.analysis = true;
-    call.sources.add("kept-out");
+    this.recordAnswers(call, turn);
     this.applyAnalysisMode(call, true, { forget: false, source: "voice", delegationId, folded });
   }
 

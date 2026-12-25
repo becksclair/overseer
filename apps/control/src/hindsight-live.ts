@@ -8,8 +8,10 @@ import type {
 import { tableExists } from "./main-conversation.ts";
 import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 import { hasSourceLabels, parseSources } from "./source-labels.ts";
+import { UsageStore } from "./usage-store.ts";
 
 const POSITIONS = "hindsight_speech_positions";
+const LIMITS = "hindsight_call_limits";
 
 /** Speech is saved from here on. What was said before the update is not. */
 export function migrateHindsightLive(database: Database) {
@@ -24,12 +26,34 @@ export function migrateHindsightLive(database: Database) {
       user_through INTEGER NOT NULL,
       assistant_through INTEGER NOT NULL CHECK (assistant_through <= user_through)
     ) STRICT;
+    -- What memory may still keep of a call until it is hung up. Every connection that takes over
+    -- finds here what the ones before it knew.
+    CREATE TABLE IF NOT EXISTS ${LIMITS} (
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      -- The connection on which it came up. It holds for the whole call.
+      provider_session_id TEXT NOT NULL,
+      -- The last event before it did.
+      after_sequence INTEGER NOT NULL,
+      keeps TEXT NOT NULL CHECK (keeps IN ('owner', 'nothing')),
+      PRIMARY KEY (session_id, provider_session_id)
+    ) STRICT;
   `);
   const hasEpoch = database
     .query("SELECT 1 FROM pragma_table_info('hindsight_capture_policy') WHERE name = 'epoch'")
     .get();
   if (hasEpoch) database.exec("ALTER TABLE hindsight_capture_policy DROP COLUMN epoch");
   skipSpeech(database);
+  // Nothing says what the calls from before the update have seen, and one of them may go on.
+  database.exec(`
+    INSERT OR IGNORE INTO ${LIMITS}
+    SELECT s.session_id, u.provider_session_id, s.last_event_sequence,
+      CASE WHEN EXISTS (
+        SELECT 1 FROM operator_thread_bindings b
+        WHERE b.voice_session_id = s.session_id AND b.status = 'active'
+          AND b.thread_generation > 1 AND b.created_at >= u.first_seen_at
+      ) THEN 'nothing' ELSE 'owner' END
+    FROM voice_call_usage u JOIN sessions s ON s.session_id = u.voice_session_id
+  `);
 }
 
 /** Passes everything said so far without saving it, in one session or in all. */
@@ -44,6 +68,47 @@ export function skipSpeech(database: Database, sessionId: string | null = null) 
         assistant_through = excluded.assistant_through
     `)
     .run(sessionId);
+}
+
+/** A Reset: a call that goes on still knows what was cleared, so memory keeps nothing more of it. */
+export function keepCallsOut(database: Database, sessionId: string) {
+  if (!tableExists(database, LIMITS)) return;
+  database
+    .query(`
+      INSERT INTO ${LIMITS}
+      SELECT s.session_id, u.provider_session_id, s.last_event_sequence, 'nothing'
+      FROM voice_call_usage u JOIN sessions s ON s.session_id = u.voice_session_id
+      WHERE s.session_id = ?
+      ON CONFLICT DO UPDATE SET keeps = excluded.keeps
+    `)
+    .run(sessionId);
+}
+
+/** The call holds something without a name, so memory keeps only the owner's words from here on. */
+export function keepRepliesOut(database: Database, sessionId: string, providerSessionId: string) {
+  if (!tableExists(database, LIMITS)) return;
+  database
+    .query(`
+      INSERT INTO ${LIMITS}
+      SELECT session_id, ?, last_event_sequence, 'owner' FROM sessions WHERE session_id = ?
+      ON CONFLICT DO NOTHING
+    `)
+    .run(providerSessionId, sessionId);
+}
+
+type CallLimit = { leg: string; after: number; keeps: "owner" | "nothing" };
+
+/** What came up on any connection of a call. One from before logical calls has only itself. */
+export function callLimits(database: Database, sessionId: string, callId: string): CallLimit[] {
+  if (!tableExists(database, LIMITS)) return [];
+  return database
+    .query<CallLimit, [string, string]>(`
+      SELECT l.provider_session_id AS leg, l.after_sequence AS after, l.keeps
+      FROM ${LIMITS} l LEFT JOIN voice_call_usage u
+        ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
+      WHERE l.session_id = ? AND COALESCE(u.logical_call_id, l.provider_session_id) = ?
+    `)
+    .all(sessionId, callId);
 }
 
 /**
@@ -116,12 +181,12 @@ export class HindsightSpeech {
     for (;;) {
       const role = user > assistant ? "assistant" : "user";
       const from = assistant;
-      const through = role === "assistant" ? user : this.#stretchEnd(sessionId, from, reset, open);
+      const through = role === "assistant" ? user : this.#stretchEnd(sessionId, from, open);
       if (through === undefined) return;
       if (role === "assistant") assistant = through;
       else user = through;
 
-      const said = [...this.#turns(sessionId, from, through, reset)].flatMap(({ kept }) =>
+      const said = [...this.#turns(sessionId, from, through)].flatMap(({ kept }) =>
         kept?.role === role ? kept : [],
       );
       const sources = joinSources(said.map((turn) => turn.sources));
@@ -158,11 +223,11 @@ export class HindsightSpeech {
   }
 
   /** The last event of the stretch that begins after `from`, or undefined while it can still grow. */
-  #stretchEnd(sessionId: string, from: number, reset: number, open?: OpenCall) {
+  #stretchEnd(sessionId: string, from: number, open?: OpenCall) {
     const bytes = { user: 0, assistant: 0 };
     let first: string | undefined;
     let end: number | undefined;
-    for (const { sequence, leg, kept } of this.#turns(sessionId, from, Infinity, reset)) {
+    for (const { sequence, leg, kept } of this.#turns(sessionId, from, Infinity)) {
       first ??= leg;
       if (leg !== first) return end;
       if (kept) {
@@ -175,7 +240,7 @@ export class HindsightSpeech {
   }
 
   /** The spoken turns of a session, each with what memory may keep of it now. */
-  *#turns(sessionId: string, from: number, through: number, reset: number) {
+  *#turns(sessionId: string, from: number, through: number) {
     const { database } = this.receipts;
     const labels = hasSourceLabels(database)
       ? `(SELECT labels FROM source_labels
@@ -193,21 +258,17 @@ export class HindsightSpeech {
         ORDER BY sequence
       `)
       .iterate(sessionId, from, Math.min(through, Number.MAX_SAFE_INTEGER));
-    // A call that goes on after a Reset still knows what was cleared.
-    const beganBefore = database.query<unknown, [string, number, string, string]>(`
-      SELECT 1 FROM session_events
-      WHERE session_id = ? AND sequence <= ? AND event_id >= ? AND event_id < ? LIMIT 1
-    `);
-    const isCleared = new Map<string, boolean>();
+    const usage = new UsageStore(database);
+    const limits = new Map<string, CallLimit[]>();
     for (const row of rows) {
       const event = eventEnvelopeSchema.safeParse(JSON.parse(row.envelope)).data;
       if (event?.type !== "UserTurnFinal" && event?.type !== "AssistantTurnFinal") continue;
       const leg = voiceTurnLeg(event.eventId);
       if (leg === undefined) continue;
-      if (!isCleared.has(leg))
-        isCleared.set(
+      if (!limits.has(leg))
+        limits.set(
           leg,
-          reset > 0 && beganBefore.get(sessionId, reset, `voice:${leg}:`, `voice:${leg};`) !== null,
+          callLimits(database, sessionId, usage.logicalCallForLeg(sessionId, leg) ?? leg),
         );
 
       const isUser = event.type === "UserTurnFinal";
@@ -223,7 +284,14 @@ export class HindsightSpeech {
         event.ingestionPolicy === "eligible" &&
         !event.taskId &&
         !(event.type === "AssistantTurnFinal" && event.payload.displayed) &&
-        !isCleared.get(leg);
+        // Replies on the connection where it came up have a label of their own that says so.
+        !limits
+          .get(leg)!
+          .some(
+            (limit) =>
+              limit.keeps === "nothing" ||
+              (!isUser && limit.leg !== leg && limit.after < row.sequence),
+          );
       yield { sequence: row.sequence, leg, kept: mayKeep && isMemorable(turn) ? turn : undefined };
     }
   }

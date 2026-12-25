@@ -330,14 +330,21 @@ describe("what memory may keep of a call", () => {
     const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
     const gate = Promise.withResolvers<void>();
     r.state.classifyGate = gate.promise;
+    const settled: boolean[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed() {},
+      turnsSettled: () => settled.push(!r.gateway.hasUnsettledTurns(ids)),
+    });
     r.pair();
     await Bun.sleep(98);
     expect(memorable(r.turns)).not.toContain(100);
+    expect(settled).toEqual([]);
     expect(r.gateway.hasUnsettledTurns(ids)).toBe(true);
     expect(r.gateway.hasUnsettledTurns({ ...ids, providerSessionId: "other" })).toBe(false);
     gate.resolve();
     await Bun.sleep(98);
     expect(r.gateway.hasUnsettledTurns(ids)).toBe(false);
+    expect(new Set(settled)).toEqual(new Set([true]));
     r.gateway.closeCall("voice-1");
     expect(r.turns.filter((t) => t.role === "user").map((t) => t.visual)).toEqual([true, false]);
     expect(memorable(r.turns).toSorted()).toEqual([100, 155]);
@@ -355,8 +362,31 @@ describe("what memory may keep of a call", () => {
     expect(memorable(r.turns)).toEqual([400]);
   });
 
+  test("an answer that was over before its question opened Analysis Mode is taken back too", async () => {
+    const r = dialogueHarness();
+    await r.start();
+    r.pair();
+    await Bun.sleep(100);
+    const gate = Promise.withResolvers<void>();
+    r.state.classifyGate = gate.promise;
+    r.state.intent = "analysis";
+    r.pair(400);
+    await Bun.sleep(100);
+    expect(memorable(r.turns)).toEqual([100, 155, 400, 455]);
+    gate.resolve();
+    await Bun.sleep(100);
+    expect(r.gateway.isAnalysisMode("voice-1")).toBe(true);
+    expect(memorable(r.turns)).toEqual([100, 155]);
+    r.gateway.closeCall("voice-1");
+  });
+
   test("each of her turns names the sources that were in the call by then", async () => {
     const r = dialogueHarness();
+    const unnamed: object[] = [];
+    r.gateway.setMemoryObserver({
+      contextUnnamed: (call) => void unnamed.push(call),
+      turnsSettled() {},
+    });
     await r.start();
     const ids = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
     r.pair();
@@ -377,7 +407,9 @@ describe("what memory may keep of a call", () => {
     r.gateway.noteWatch({ ...ids, key: "chat", brief: "New", sources: [{ kind: "whatsapp" }] });
     r.pair(500);
     await Bun.sleep(100);
+    expect(unnamed).toEqual([]);
     r.gateway.addBackground({ ...ids, brief: "From an unknown source" });
+    expect(unnamed).toEqual([ids]);
     r.pair(700);
     await Bun.sleep(100);
     r.gateway.closeCall("voice-1");

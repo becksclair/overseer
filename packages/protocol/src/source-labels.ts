@@ -70,10 +70,15 @@ export class ContextSources {
   readonly #labels = new Map<string, SourceLabel>();
   #unnamed?: Exclude<Sources, readonly SourceLabel[]>;
 
+  /** `onUnnamed` is told once, when the first source without a name comes in. */
+  constructor(private readonly onUnnamed?: () => void) {}
+
   /** Of the states without names `kept-out` is the stronger. Neither ever ends. */
   add(sources: Sources): void {
     if (!areNamed(sources)) {
+      const isFirst = this.#unnamed === undefined;
       if (this.#unnamed !== "kept-out") this.#unnamed = sources;
+      if (isFirst) this.onUnnamed?.();
       return;
     }
     for (const label of sources) {

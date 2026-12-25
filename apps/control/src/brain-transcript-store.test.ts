@@ -184,6 +184,7 @@ describe("schema 39", () => {
     ledger.database.exec(`
       DROP TABLE brain_transcript_entries;
       DROP TABLE hindsight_speech_positions;
+      DROP TABLE hindsight_call_limits;
       ALTER TABLE operator_thread_bindings DROP COLUMN driver;
       PRAGMA user_version = 38;
     `);
@@ -195,7 +196,12 @@ describe("schema 39", () => {
       user_version: SCHEMA_VERSION,
     });
     expect(tables(upgraded)).toEqual(
-      [...before.keys(), "brain_transcript_entries", "hindsight_speech_positions"].toSorted(),
+      [
+        ...before.keys(),
+        "brain_transcript_entries",
+        "hindsight_call_limits",
+        "hindsight_speech_positions",
+      ].toSorted(),
     );
     for (const [table, contents] of before) {
       if (table === "operator_thread_bindings")

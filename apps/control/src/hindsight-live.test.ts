@@ -8,7 +8,7 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
 import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
-import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
+import { HindsightSpeech, keepRepliesOut, type OpenCall } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION, type EventDraft } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
@@ -133,6 +133,14 @@ function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
       if (role === "assistant" && sources)
         recordSources(ledger.database, sessionId, eventId, sources);
       return eventId;
+    },
+    /** A connection of a call. One that takes over has another ID and the same call. */
+    connect(providerSessionId: string, logicalCallId: string) {
+      ledger.usage.upsertVoiceUsage({
+        voiceSessionId: sessionId,
+        providerSessionId,
+        logicalCallId,
+      });
     },
     restart() {
       ledger.close();
@@ -532,31 +540,93 @@ test("a reply that is taken back after the owner's words were sent stays out", a
   await memory.close();
 });
 
-test("a Reset ends what waits, and a call that goes on after it stays out", async () => {
+test.each(["Pending at reset", undefined])(
+  "a Reset ends what waits, and a call that goes on after it stays out (%s)",
+  async (pending) => {
+    using tmp = disk();
+    using f = fixture("brain", tmp.path);
+    let memory = f.configure();
+    f.connect("synthetic-call", "attempt-1");
+    if (pending) f.turn("user", pending);
+    f.reset();
+    // This call still knows what was cleared, also on the connection that takes over.
+    f.turn("user", "Still on the old call");
+    f.turn("assistant", "As I said");
+    await memory.close();
+    f.restart();
+    memory = f.configure();
+    f.reconnect();
+    f.connect("second-connection", "attempt-1");
+    f.turn("user", "Where were we?", { call: "second-connection" });
+    f.turn("assistant", "At the fair", { call: "second-connection" });
+    await save(memory);
+    await save(memory, undefined, 2);
+    expect(f.records).toHaveLength(0);
+
+    f.connect("next-call", "attempt-2");
+    f.turn("user", "New call", { call: "next-call" });
+    f.turn("assistant", "Hello again", { call: "next-call" });
+    await save(memory, undefined, 2);
+    expect(f.saved).toEqual([
+      ["user", "New call"],
+      ["assistant", "Hello again"],
+    ]);
+    await memory.close();
+  },
+);
+
+test("what a connection may not name keeps out the replies on those that take over from it", async () => {
   using f = fixture();
   const memory = f.configure();
-  f.turn("user", "Pending at reset");
-  f.reset();
-  // This call still knows what was cleared.
-  f.turn("user", "Still on the old call");
-  f.turn("assistant", "As I said");
+  f.connect("first", "attempt-1");
+  f.turn("user", "Is the fair on?", { call: "first" });
+  f.turn("assistant", "It opens at ten.", { call: "first" });
+  keepRepliesOut(f.ledger.database, sessionId, "first");
+  // It answers a question from before, and its own label says that it may be kept.
+  f.turn("assistant", "On both days.", { call: "first" });
+  f.connect("second", "attempt-1");
+  f.turn("user", "And the market?", { call: "second" });
+  f.turn("assistant", "Like the letter says", { call: "second" });
+  f.connect("other", "attempt-2");
+  f.turn("user", "Good morning", { call: "other" });
+  f.turn("assistant", "Morning!", { call: "other" });
   await save(memory);
-  await save(memory, undefined, 2);
-  expect(f.records).toHaveLength(0);
-
-  f.reconnect();
-  f.turn("user", "New call", { call: "next-call" });
-  await save(memory);
-  await save(memory, undefined, 2);
-  expect(f.saved).toEqual([["user", "New call"]]);
+  expect(f.saved).toEqual([
+    ["user", "Is the fair on?"],
+    ["assistant", "It opens at ten.\nOn both days."],
+    ["user", "And the market?"],
+    ["user", "Good morning"],
+    ["assistant", "Morning!"],
+  ]);
   await memory.close();
 });
+
+test.each([true, false])(
+  "dropping what waits before a Reset passes nothing said after it (withheld: %s)",
+  async (isWithheld) => {
+    using f = fixture();
+    const memory = f.configure();
+    f.turn("user", "Before");
+    if (isWithheld) f.ledger.conversation.withhold(sessionId);
+    f.reset();
+    f.turn("user", "After", { call: "next-call" });
+    memory.discardCapture(scope);
+    await save(memory, undefined, 2);
+    expect(f.saved).toEqual([["user", "After"]]);
+    memory.discardCapture({ sessionId, threadGeneration: 2 });
+    f.turn("user", "Later", { call: "next-call" });
+    await save(memory, undefined, 2);
+    expect(f.saved.at(-1)).toEqual(["user", "Later"]);
+    await memory.close();
+  },
+);
 
 describe("an upgrade", () => {
   const before = {
     /** The queue of version 56, which knew single turns. */
     82: `
       DROP TABLE hindsight_speech_positions;
+      DROP TABLE hindsight_call_limits;
       ALTER TABLE hindsight_capture_policy ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
       CREATE TABLE hindsight_live_queue (
         session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
@@ -576,7 +646,7 @@ describe("an upgrade", () => {
         DELETE FROM hindsight_live_queue WHERE session_id = OLD.voice_session_id;
       END;
     `,
-    55: "DROP TABLE hindsight_speech_positions;",
+    55: "DROP TABLE hindsight_speech_positions; DROP TABLE hindsight_call_limits;",
   };
 
   test.each([82, 55] as const)("from version %i saves only what is said after it", async (from) => {
@@ -606,8 +676,35 @@ describe("an upgrade", () => {
     f.reset();
     database.query("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
     expect(database.query("SELECT * FROM hindsight_speech_positions").all()).toEqual([]);
+    expect(database.query("SELECT * FROM hindsight_call_limits").all()).toEqual([]);
     expect(database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     await upgraded.close();
+  });
+
+  test.each([
+    [false, [["user", "Now that we're back"]]],
+    [true, []],
+  ])("keeps out what a call that goes on may still know (Reset: %s)", async (isReset, saved) => {
+    using tmp = disk();
+    using f = fixture("brain", tmp.path);
+    f.connect("before-update", "attempt-1");
+    if (isReset) f.reset();
+    f.ledger.database.exec(`${before[82]} PRAGMA user_version = 82;`);
+
+    f.restart();
+    const memory = f.configure();
+    f.reconnect();
+    f.connect("after-update", "attempt-1");
+    f.turn("user", "Now that we're back", { call: "after-update" });
+    f.turn("assistant", "As on your screen", { call: "after-update" });
+    const generation = isReset ? 2 : 1;
+    await save(memory, undefined, generation);
+    expect(f.saved).toEqual(saved);
+    f.connect("new-call", "attempt-2");
+    f.turn("assistant", "Good morning", { call: "new-call" });
+    await save(memory, undefined, generation);
+    expect(f.saved).toEqual([...saved, ["assistant", "Good morning"]]);
+    await memory.close();
   });
 });
 

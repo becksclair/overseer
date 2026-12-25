@@ -137,7 +137,7 @@ export class HindsightReceipts {
     );
   }
 
-  /** Passes everything stored so far without sending it. */
+  /** Passes everything stored so far without sending it. What was said since a Reset stays. */
   skipCapture({ sessionId, threadGeneration }: HindsightScope) {
     this.database
       .query(`
@@ -149,7 +149,13 @@ export class HindsightReceipts {
         SET sequence = MAX(sequence, excluded.sequence)
     `)
       .run(sessionId, threadGeneration);
-    skipSpeech(this.database, sessionId);
+    const isActive = this.database
+      .query(`
+        SELECT 1 FROM operator_thread_bindings
+        WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'
+      `)
+      .get(sessionId, threadGeneration);
+    if (isActive) skipSpeech(this.database, sessionId);
   }
 
   captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {

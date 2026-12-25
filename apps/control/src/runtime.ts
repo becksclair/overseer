@@ -93,7 +93,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import type { OpenCall } from "./hindsight-live.ts";
+import { callLimits, keepRepliesOut, type OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
   buildDeterministicCallEpisode,
@@ -150,6 +150,7 @@ import type {
   LiveCallStart,
   AnswerPicker,
   CausalObserver,
+  MemoryObserver,
   TurnClassifier,
   FunctionCall,
   LiveAnalysisModeChange,
@@ -708,6 +709,7 @@ export type OperatorRuntimeOptions = Omit<
     setCallClosedObserver?: (
       observer?: (sessionId: string, providerSessionId: string) => void,
     ) => void;
+    setMemoryObserver?: (observer?: MemoryObserver) => void;
     createCall(input: {
       forkFrom?: {
         providerSessionId: string;
@@ -1809,11 +1811,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  /** The call of a connection, if its device or an earlier connection names one. */
+  const knownCallId = ({
+    voiceCallId,
+    desktopAttemptId,
+    providerSessionIds,
+  }: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId" | "providerSessionIds">) =>
+    voiceCallId ?? desktopAttemptId ?? providerSessionIds?.values().next().value;
   const callIdForUsage = (connection: OpenAiConnection) =>
-    connection.voiceCallId ??
-    connection.desktopAttemptId ??
-    connection.providerSessionIds?.values().next().value ??
-    connection.providerSessionId;
+    knownCallId(connection) ?? connection.providerSessionId;
 
   const registerCallLeg = (sessionId: string, connection: OpenAiConnection) => {
     try {
@@ -1936,6 +1942,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       callMediaLost(sessionId, connection);
       options.camera?.pauseProviderLeg?.(sessionId);
     }
+  });
+  options.openAiRealtime?.setMemoryObserver?.({
+    contextUnnamed({ voiceSessionId, providerSessionId }) {
+      try {
+        keepRepliesOut(ledger.database, voiceSessionId, providerSessionId);
+      } catch (error) {
+        options.onError?.(error);
+      }
+    },
+    turnsSettled: ({ voiceSessionId }) => options.hindsight?.spoke(voiceSessionId),
   });
   const callConnectLatency = new CallConnectLatencyStore();
   /** Hangs up a revoked device's calls here, since the device may never see that it was revoked. */
@@ -2534,7 +2550,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connection.offerRevision = (connection.offerRevision ?? 0) + 1;
   };
   /** Calls that ended while it was still open whether their last words belong in the conversation. */
-  const lastWords = new Map<string, Promise<void>>();
+  const lastWords = new Map<string, Set<Promise<void>>>();
   /** The call a session is on, for as long as its turns can change or more can follow. */
   const openCall = (sessionId: string): OpenCall | undefined => {
     const connection = openAiConnections.get(sessionId);
@@ -4074,6 +4090,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (wasOwnerStandardCall) recordClosedCallEpisode(sessionId, connection, endingRegister);
     };
     if (settled && !closing) {
+      const outstanding = lastWords.get(sessionId) ?? new Set();
       const recorded = settled
         .then(record)
         .catch((error: unknown) => {
@@ -4081,10 +4098,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           briefSettled(sessionId, connection);
         })
         .finally(() => {
-          if (lastWords.get(sessionId) === recorded) lastWords.delete(sessionId);
+          outstanding.delete(recorded);
+          if (outstanding.size === 0) lastWords.delete(sessionId);
           options.hindsight?.spoke(sessionId);
         });
-      lastWords.set(sessionId, recorded);
+      outstanding.add(recorded);
+      lastWords.set(sessionId, outstanding);
     } else {
       record();
       options.hindsight?.spoke(sessionId);
@@ -6681,9 +6700,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 throw new Error("Android voice call is no longer current");
               return intent;
             };
-            // What she said as the last call dropped may be about to join the history this one gets.
+            // What she said as the calls before dropped may be about to join the history this one gets.
             const words = analysisSwap ? undefined : lastWords.get(sessionId);
-            if (words) await Promise.race([words, Bun.sleep(LAST_WORDS_WAIT_MS)]);
+            if (words) await Promise.race([Promise.all(words), Bun.sleep(LAST_WORDS_WAIT_MS)]);
             const previous = creatingOpenAiCalls.get(sessionId);
             if (
               (previous?.owner.voiceCallId &&
@@ -7060,6 +7079,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const briefing = ownerBriefing?.instructionsBlock;
                 return briefing ? `${base}\n\n${briefing}` : base;
               };
+              const callId = knownCallId({
+                voiceCallId,
+                desktopAttemptId,
+                providerSessionIds: recoveringMediaConnection?.providerSessionIds,
+              });
+              /** An earlier connection of this call held what may not be named, or was Reset. */
+              const isLimited = () =>
+                callId !== undefined && callLimits(ledger.database, sessionId, callId).length > 0;
               const startContext = () => ({
                 greetingHint: analysisSwap ? undefined : ownerBriefing?.greetingHint,
                 ownerBriefingCovers: ownerBriefing?.coveredAreas,
@@ -7068,6 +7095,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     isOwnerSession && !analysisSwap
                       ? asCarried(
                           joinSources([
+                            isLimited() ? "kept-out" : [],
                             snapshotSources(ledger.database, sessionId, initialContext),
                             surroundings.location ? from("location") : [],
                             surroundings.weather ? from("location", "web") : [],
@@ -7838,6 +7866,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   } catch (error) {
     eventAbort?.abort();
     options.openAiRealtime?.setCallClosedObserver?.(undefined);
+    options.openAiRealtime?.setMemoryObserver?.(undefined);
     if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
     turnLedger?.close();
     await analysisCoordinator?.close();
@@ -12462,6 +12491,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       options.openAiRealtime?.setCallClosedObserver?.(undefined);
+      options.openAiRealtime?.setMemoryObserver?.(undefined);
       if (turnLedger) options.openAiRealtime?.setCausalObserver?.(undefined);
       turnLedger?.close();
       unsubscribeAnalysisTelemetry?.();
