@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { SessionCall } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
+import { CallRecords } from "./call-records.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import {
   createT3OperatorRuntime,
@@ -43,6 +44,7 @@ async function call(options: Parameters<typeof voiceTask>[1] = {}, driver = "t3"
     ledger,
     operator,
     outputs: host.openAiRealtime.outputs,
+    inCard,
     /** The card as an open client has it. */
     card() {
       for (const message of host.inbox.drain())
@@ -205,3 +207,108 @@ test.each(["t3", "brain"])(
     }
   },
 );
+
+test.each([
+  ["a short reply", "Yes.", "Yes. It opens at nine."],
+  ["a reply that is a paragraph of the final one", "Yes.", "Yes.\n\nIt opens at nine."],
+  ["a first draft", "It opens at nine.", "It opens at nine. It closes at five."],
+])("%s that was replaced stays in the chat, though the result has its words", async (...given) => {
+  const [, first, final] = given;
+  const live = await call();
+  try {
+    operatorReply(live.operator, "first", first);
+    operatorReply(live.operator, "final", final);
+    operatorFinish(live.operator, "run-1:completed");
+    await until(() => live.outputs.length === 1);
+    expect(live.outputs[0]!.output).toMatchObject({ summary: final });
+    expect(await live.reopened()).toEqual([[ASKED, final, "TaskCompleted"]]);
+  } finally {
+    await live.stop();
+  }
+});
+
+test("a remark after the result stays in the chat, though it repeats the end of it", async () => {
+  const given = "The site is slow.\n\nIt opens at nine.";
+  const live = await call({ judgeNarration: async (text) => text !== given });
+  try {
+    operatorReply(live.operator, "result", given);
+    operatorReply(live.operator, "remark", "It opens at nine.");
+    operatorFinish(live.operator, "run-1:completed");
+    await until(() => live.outputs.length === 1);
+    expect(live.outputs[0]!.output).toMatchObject({ summary: given });
+    expect(await live.reopened()).toEqual([[ASKED, given, "TaskCompleted"]]);
+  } finally {
+    await live.stop();
+  }
+});
+
+test("every part of a result goes into the card when the daemon added a sentence of its own", async () => {
+  const live = await call({ partialReplyDelayMs: 30 });
+  try {
+    operatorReply(live.operator, "one", "It opens at nine.");
+    await until(() => live.outputs.length === 1);
+    operatorReply(live.operator, "two", "It closes at five.");
+    operatorFinish(live.operator, "run-1:completed");
+    await until(() => live.outputs.length === 2);
+    live.ledger.database.exec(`
+      UPDATE session_events SET envelope_json = json_set(envelope_json, '$.payload.summary',
+        'It opens at nine.' || char(10, 10) || 'The addition may be lost.' || char(10, 10) || 'It closes at five.')
+      WHERE event_type = 'TaskCompleted'
+    `);
+    const [card] = new CallRecords(live.ledger.database).list("voice-1", {
+      writing: () => false,
+      canWrite: true,
+    });
+    expect(live.inCard(card)).toEqual([
+      [ASKED, "It opens at nine.", "It closes at five.", "TaskCompleted"],
+    ]);
+  } finally {
+    await live.stop();
+  }
+});
+
+const ROOMS = "Two rooms are free, take room A.";
+const TABLE = "| Room | Opens |\n| --- | --- |\n| A | 9 |";
+/** The whole answer would resolve both links with the first definition, and find no recording. */
+const PLAN = "Here is [the plan][1].\n\n[1]: https://example.org/plan";
+const CHIME = "Here is [the chime][1].\n\n[1]: chime.wav";
+test.each([
+  ["a table at the end", [ROOMS, TABLE]],
+  ["a table at the start", [TABLE, ROOMS]],
+  ["a table, and a remark before the result", ["Let me look.", ROOMS, TABLE]],
+  ["a recording that only its own message leads to", [PLAN, CHIME]],
+])("an answer in several messages stays in the chat whole with %s", async (_, texts) => {
+  const live = await call({
+    partialReplyDelayMs: 30,
+    judgeNarration: async (text) => text === "Let me look.",
+  });
+  try {
+    const parts = texts.filter((text) => text !== "Let me look.");
+    if (parts.length < texts.length) operatorReply(live.operator, "remark", "Let me look.");
+    for (const [i, text] of parts.entries()) {
+      operatorReply(live.operator, `part-${i}`, text);
+      if (i === 0) await until(() => live.outputs.length === 1);
+    }
+    operatorFinish(live.operator, "run-1:completed");
+    await until(() => live.outputs.length === 2);
+    const { events } = live.ledger.replay("voice-1", 0);
+    expect(events.find(({ type }) => type === "TaskCompleted")?.payload).toMatchObject({
+      summary: parts.join("\n\n"),
+    });
+    expect(await live.reopened()).toBeUndefined();
+  } finally {
+    await live.stop();
+  }
+});
+
+test("what the daemon wrote for the operator of a phone call is not shown as the request", async () => {
+  const live = await call({ isPhoneCallSession: () => true }, "brain");
+  try {
+    operatorReply(live.operator, "hours", HOURS);
+    operatorFinish(live.operator, "run-1:completed");
+    await until(() => live.outputs.length === 1);
+    expect(await live.reopened()).toEqual([[undefined, HOURS, "TaskCompleted"]]);
+  } finally {
+    await live.stop();
+  }
+});

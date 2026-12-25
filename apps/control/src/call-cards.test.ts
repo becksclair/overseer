@@ -613,3 +613,75 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     await stop(host);
   }
 });
+
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 2, 9, minute)).toISOString();
+
+test("one call reads the same alone as among all of them", () => {
+  const ledger = new Ledger(":memory:");
+  const { database } = ledger;
+  const calls = new CallRecords(database);
+  const now = { liveCallId: "one-c", writing: (id: string) => id === "one-a", canWrite: true };
+  try {
+    const addSession = database.query(`
+      INSERT INTO sessions (session_id, provider, history_generation, created_at, updated_at)
+      VALUES (?, 'openai', 1, '', '')
+    `);
+    const addLeg = database.query(`
+      INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+        pricing_version, seconds, first_seen_at, updated_at) VALUES (?, ?, ?, '1', 30, ?, '')
+    `);
+    const addTurn = database.query(`
+      INSERT INTO session_events VALUES (?1, ?2, ?3, 1, 1, 1, 'timeline', ?4, NULL,
+        json_object('ingestionPolicy', 'eligible', 'payload', json_object('text', ?5)), ?6)
+    `);
+    for (const session of ["one", "two"]) {
+      addSession.run(session);
+      // "a" recovered on "a:2". Its first leg is as old as "old" and "older": the usage table came later.
+      for (const [leg, call] of [
+        ["a:2", "a"],
+        ["b", null],
+        ["b2", "b1"],
+        ["c", "c"],
+      ] as const)
+        addLeg.run(session, `${session}-${leg}`, call && `${session}-${call}`, at(leg.length));
+      for (const [index, leg] of [
+        "b:2",
+        "old",
+        "a",
+        "a:2",
+        "older",
+        "b",
+        "b1",
+        "b2",
+        "c",
+      ].entries())
+        for (const [turn, type] of ["UserTurnFinal", "AssistantTurnFinal"].entries()) {
+          const sequence = index * 2 + turn + 1;
+          const id = `voice:${session}-${leg}:${turn ? "assistant" : "user"}:${sequence}`;
+          addTurn.run(
+            session,
+            sequence,
+            id,
+            type,
+            `We talked about the ferry ${index}.`,
+            at(index),
+          );
+        }
+    }
+    const all = calls.list("one", now);
+    expect(all.map(({ legs }) => legs.map((leg) => leg.slice("one-".length)))).toEqual([
+      ["b:2"],
+      ["b"],
+      ["c"],
+      ["old"],
+      ["b2", "b1"],
+      ["a:2", "a"],
+      ["older"],
+    ]);
+    for (const call of all) expect(calls.get("one", call.callId, now)).toEqual(call);
+    expect(calls.get("one", "one-a:2", now)).toBeUndefined();
+    expect(calls.get("one", "two-a", now)).toBeUndefined();
+  } finally {
+    ledger.close();
+  }
+});
