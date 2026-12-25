@@ -70,10 +70,10 @@ const callback = (id: string, minute: number, more: Partial<PhoneInboxItem> = {}
     createdAt: at(minute),
     ...more,
   });
-const toldIn = (...items: PhoneInboxItem[]) =>
-  calls(...items).map((call) =>
-    call.toldIn.map((id) => id.replace("owner-msg:turn:errand-callback:errand-1:", "")),
-  );
+const told = (call: OutsideCall, turn: string) => {
+  const message = row(`owner-msg:turn:errand-${turn}`, 25);
+  return withCallCards([message], [], [call]).some((entry) => "told" in entry && entry.told);
+};
 const work = (id: string, minute: number): IdentifiedRow => ({
   ...row(id, minute),
   role: "activity",
@@ -137,21 +137,36 @@ test("the outcome is on the card unless a message in the chat tells it", () => {
   expect(card(call!, true)).not.toContain("Who collects it?");
 });
 
-test("a callback is told by the message for it, or by the one that settled the errand after it", () => {
-  expect(toldIn(callback("first", 14, { openItems: ["The price"] }), callback("last", 20))).toEqual(
-    [["first"], ["last", "resolved"]],
+test("only a message that names the call tells its outcome", () => {
+  const [first] = calls(callback("first", 14));
+  expect(told(first!, "callback:errand-1:first")).toBe(true);
+  // It settled the errand after another call, whose item can be gone.
+  expect(told(first!, "callback:errand-1:resolved")).toBe(false);
+  expect(told(first!, "summary:errand-1:first")).toBe(false);
+  expect(told(calls(item({ errandId: undefined }))[0]!, "summary:errand-1:phone-1")).toBe(false);
+});
+
+test("a call that nobody answered stands right before the message about it", () => {
+  const known = calls(
+    item({ itemId: "silent", scrubbedTranscript: [], createdAt: at(16) }),
+    item({ itemId: "other", callSessionId: "phone-2", scrubbedTranscript: [], createdAt: at(17) }),
   );
-  expect(toldIn(callback("first", 14), callback("last", 20))).toEqual([
-    ["first"],
-    ["last", "resolved"],
+  const ids = (...rows: IdentifiedRow[]) => withCallCards(rows, [], known).map(({ id }) => id);
+  const message = row("owner-msg:turn:errand-summary:errand-1:phone-1", 15);
+  expect(ids(row("before", 14), message, row("after", 18))).toEqual([
+    "before",
+    "call:silent",
+    message.id,
+    "call:other",
+    "after",
   ]);
-  // One that left something open settled nothing. Later calls of another kind or errand do not count.
-  expect(toldIn(callback("open", 20, { openItems: ["The price"] }))).toEqual([["open"]]);
-  for (const other of [
-    callback("other", 25, { errandId: "errand-2" }),
-    item({ itemId: "other", createdAt: at(25) }),
-  ])
-    expect(toldIn(callback("last", 20), other)[0]).toEqual(["last", "resolved"]);
+  // Without the message, the time of its report is the only one there is.
+  expect(ids(row("before", 14), row("after", 18))).toEqual([
+    "before",
+    "call:silent",
+    "call:other",
+    "after",
+  ]);
 });
 
 test("the card divides work and time like any other call", () => {

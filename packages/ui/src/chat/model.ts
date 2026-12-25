@@ -105,8 +105,8 @@ export interface OutsideCall {
   startedAt: string;
   endedAt: string;
   outcome: string;
-  /** The messages that tell the outcome as well. */
-  toldIn: readonly string[];
+  /** The message that tells the outcome of exactly this call as well. */
+  toldIn?: string;
   turns: readonly IdentifiedRow[];
 }
 export interface OutsideCallCard {
@@ -202,7 +202,8 @@ function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall
 /**
  * Puts one card where each call began, in place of what was spoken on it and of the written answers
  * it was given to tell. Everything else that happened during the call keeps its own place. Without
- * the call, all of it stays as it was. A call with someone else gets a card and replaces nothing.
+ * the call, all of it stays as it was. A call with someone else gets a card and replaces nothing. If
+ * nothing was said on it, it only has the time of its report, so it goes right before that message.
  */
 export function withCallCards(
   rows: readonly IdentifiedRow[],
@@ -211,7 +212,14 @@ export function withCallCards(
 ): (IdentifiedRow | CallCard | OutsideCallCard)[] {
   const spoken = new Set(calls.flatMap((call) => call.legs));
   const { answers, taken } = callAnswers(rows, calls);
-  const told = outsideCalls.length ? new Set(rows.map(({ id }) => id)) : undefined;
+  const shown = outsideCalls.length ? new Set(rows.map(({ id }) => id)) : undefined;
+  const others = outsideCalls.map((call) => ({
+    kind: "outside-call" as const,
+    id: cardId(call),
+    call,
+    told: call.toldIn !== undefined && shown!.has(call.toldIn),
+  }));
+  const silent = others.filter(({ call, told }) => told && !call.turns.length);
   const waiting: (CallCard | OutsideCallCard)[] = [
     ...calls.map((call) => ({
       kind: "call" as const,
@@ -219,12 +227,7 @@ export function withCallCards(
       call,
       answers: answers.get(call.callId) ?? [],
     })),
-    ...outsideCalls.map((call) => ({
-      kind: "outside-call" as const,
-      id: cardId(call),
-      call,
-      told: call.toldIn.some((id) => told!.has(id)),
-    })),
+    ...others.filter((card) => !silent.includes(card)),
   ].toSorted((a, b) => Date.parse(a.call.startedAt) - Date.parse(b.call.startedAt));
   const result: (IdentifiedRow | CallCard | OutsideCallCard)[] = [];
   const cardsThrough = (time: number) => {
@@ -235,7 +238,7 @@ export function withCallCards(
     if ((row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) || taken.has(row.id)) continue;
     const at = rowTime(row) ?? row.seenAt;
     if (at !== undefined) cardsThrough(at);
-    result.push(row);
+    result.push(...silent.filter(({ call }) => call.toldIn === row.id), row);
   }
   cardsThrough(Number.POSITIVE_INFINITY);
   return result;

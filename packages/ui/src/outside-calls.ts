@@ -14,27 +14,15 @@ export const TRANSCRIPT_ROLE_LABELS: Record<PhoneLineTranscriptEntry["role"], st
   system: "System",
 };
 
-/** The chat messages in which the daemon tells how this call ended, by the IDs it gives them. */
-function outcomeMessages(
-  item: PhoneInboxItem,
-  callSessionId: string,
-  items: readonly PhoneInboxItem[],
-): string[] {
-  const { errandId, createdAt } = item;
-  if (!errandId) return [];
-  if (item.kind !== "callback_update")
-    return [ownerMessageEventId(callOutcomeTurnId("summary", errandId, callSessionId))];
-  // The one that settles an errand does not name its call, which left nothing open and was the last.
-  const settled =
-    !item.openItems?.length &&
-    !items.some(
-      (other) =>
-        other.kind === item.kind && other.errandId === errandId && other.createdAt > createdAt,
-    );
-  return [callSessionId, ...(settled ? ["resolved"] : [])].map((call) =>
-    ownerMessageEventId(callOutcomeTurnId("callback", errandId, call)),
+/**
+ * The chat message in which the daemon tells how this call ended, by the ID it gives it. The message
+ * that settles an errand does not name its call, so no card relies on that one.
+ */
+const outcomeMessage = ({ kind, errandId }: PhoneInboxItem, callSessionId: string) =>
+  errandId &&
+  ownerMessageEventId(
+    callOutcomeTurnId(kind === "callback_update" ? "callback" : "summary", errandId, callSessionId),
   );
-}
 
 /** The calls with other people that belong to this conversation, as the phone inbox shows them. */
 export function outsideCalls(
@@ -55,7 +43,7 @@ export function outsideCalls(
         summary,
         ...openItems.filter((open) => !summary.includes(open)).map((open) => `Still open: ${open}`),
       ].join("\n"),
-      toldIn: outcomeMessages(item, callSessionId, items),
+      toldIn: outcomeMessage(item, callSessionId),
       turns: entries.map(({ id, role, text, createdAt }) => ({
         id,
         role: "assistant" as const,

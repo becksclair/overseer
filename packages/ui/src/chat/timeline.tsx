@@ -258,7 +258,10 @@ export const Message = memo(function Message({
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
       {copyMessage && (
         <div className="chat-message-meta">
-          <CopyButton label="Copy message" value={() => row.text} />
+          <CopyButton
+            label="Copy message"
+            value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
+          />
         </div>
       )}
     </article>
@@ -801,6 +804,13 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         ?.focus({ preventScroll: true });
     reportPinned();
   }
+  const canSearch = () => Boolean(records.size || calls.size || outsideCalls.length);
+  /** For when the call that had the focus is gone. */
+  function focusChat() {
+    if (options.searchButton && canSearch()) return options.searchButton.focus();
+    container.tabIndex = -1;
+    container.focus({ preventScroll: true });
+  }
   function removeCallView() {
     if (!opened) return;
     clearTimeout(opened.leaving);
@@ -811,8 +821,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   function render() {
     if (scheduled || disposed) return;
     scheduled = true;
-    if (options.searchButton)
-      options.searchButton.hidden = !records.size && !calls.size && !outsideCalls.length;
+    if (options.searchButton) options.searchButton.hidden = !canSearch();
     queueMicrotask(() => {
       scheduled = false;
       if (disposed) return;
@@ -948,11 +957,16 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
      * among them any more goes at once, also from an open transcript.
      */
     setOutsideCalls(next: readonly OutsideCall[]) {
+      const focused = document.activeElement;
+      const callId = opened?.host.contains(focused)
+        ? opened.callId
+        : focused?.closest<HTMLElement>("[data-call-id]")?.dataset.callId;
       outsideCalls = next;
       if (opened && !findCall(opened.callId)) {
         closeCall();
         removeCallView();
       }
+      if (callId && !findCall(callId)) focusChat();
       render();
     },
     /** Whether a card still waits for the daemon: for its call to end, or for its brief. */

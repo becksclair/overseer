@@ -71,7 +71,7 @@ Spoken turns no longer fill the chat. Each call is one card, in its place in the
 - **Nothing moves under the reader.** During a call new rows are added below the others. An opened answer stays where it is while the brief is written above it.
 - **A reconnect is not a new call.** All connections of one logical call share one card.
 - **Search** covers transcripts and opens the card's transcript at the matching turn.
-- **Calls with other people** get a card with the outcome and the scrubbed transcript that the phone inbox already offers. The app makes this card from the inbox it has on the screen, stores and sends nothing for it, and removes it together with its inbox item. A permanent transcript was not chosen, because it would keep what other people said for longer than today. A device that gets no call items from the inbox shows no card, and a card leaves out the outcome when a message in the chat tells it.
+- **Calls with other people** get a card with the outcome and the scrubbed transcript that the phone inbox already offers. The app makes this card from the inbox it has on the screen, stores and sends nothing for it, and removes it together with its inbox item. A permanent transcript was not chosen, because it would keep what other people said for longer than today. A device that gets no call items from the inbox shows no card, and a card leaves out the outcome only when a message in the chat names that same call and tells it.
 
 The daemon must supply the cards of the owner's calls. Today the client keeps call starts in memory only, and `sessionChatMessages` does not say which turns were spoken.
 
