@@ -44,11 +44,73 @@ test("visual finals keep the narrative and omit code, tables and media destinati
   );
 });
 
-test("code in a quote, a list or an indented block is not said aloud either", () => {
+test("fenced code in a quote or a list is not said aloud either", () => {
   expect(spokenRichReply("Run this:\n\n> ```sh\n> bun test\n> ```")).toBe("Run this:");
   expect(spokenRichReply("- Run this:\n  ```sh\n  bun test\n  ```")).toBe("Run this:");
-  expect(spokenRichReply("Run this:\n\n    bun test")).toBe("Run this:");
   expect(spokenRichReply("Run `bun test`.\n\n> It takes a minute.")).toBeUndefined();
+});
+
+test("an indented paragraph is said aloud, also next to code", () => {
+  const code = "\n\n```\nvoid 0\n```";
+  for (const indent of ["    ", "\t"]) {
+    const note = `Here is the note:\n\n${indent}Dinner is at eight. Bring the folder.`;
+    expect(spokenRichReply(note)).toBeUndefined();
+    expect(spokenRichReply(note + code)).toBe(
+      "Here is the note:\n\nDinner is at eight. Bring the folder.",
+    );
+  }
+});
+
+test("the blocks of a quote or a list are said apart", () => {
+  const code = "\n\n```\nvoid 0\n```";
+  expect(spokenRichReply(`> Open the door.\n>\n> Close *it*.${code}`)).toBe(
+    "Open the door. Close it.",
+  );
+  expect(spokenRichReply(`- Open the door.\n- Close it.\n  - Lock it.${code}`)).toBe(
+    "Open the door. Close it. Lock it.",
+  );
+  expect(spokenRichReply("> Open the door.\n>\n> ```\n> void 0\n> ```\n>\n> Close it.")).toBe(
+    "Open the door. Close it.",
+  );
+  expect(spokenRichReply(`Open the door.  \nClose it.${code}`)).toBe("Open the door. Close it.");
+});
+
+test.each([
+  ["a table without a pipe", "Rooms\n:-"],
+  ["a table without a pipe, the other way", "Rooms\n-:"],
+  ["a picture without an ending", "![The view](https://example.org/view)"],
+  ["an ending in percent code", "[Listen](chime%2Ewav)"],
+  ["an ending as an entity", "[Listen](chime&#46;wav)"],
+  ["a file URL that drops a tab", "[Listen](<file:///tmp/chime.w\tav>)"],
+  ["an escaped file URL that drops a tab", "[Listen](<file\\:///tmp/chime.w\tav>)"],
+  ["a formula", "$$\nx\n$$"],
+])("%s has to be seen", (_, text) => {
+  expect(spokenRichReply(text)).toBeDefined();
+});
+
+test("a reply is never passed over that the Markdown parser finds something to see in", () => {
+  const pieces = [
+    ...'abc \n\n\t>-*_`~|:$%&\\[]()<>!."#1',
+    ..."\n\n|    |```|~~~|$$|![|](|[[|]]|](a.png)|<https://a.b/c.|png>|.png|%2E|&#46;|png|&#36;$|file:///".split(
+      "|",
+    ),
+    ..."p\tng>|](<|[x]: |[x]|:-|-:|--|a \\| b|\\$".split("|"),
+    "|\n|-|",
+  ];
+  let seed = 7;
+  const next = (limit: number) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return seed % limit;
+  };
+  let seen = 0;
+  for (let round = 0; round < 5_000; round++) {
+    const text = Array.from({ length: 1 + next(12) }, () => pieces[next(pieces.length)]).join("");
+    // The character at the end alone makes sure that the parser reads the text.
+    const parsed = spokenRichReply(`${text}\n\n&`) !== undefined;
+    if (parsed) seen++;
+    if (parsed && spokenRichReply(text) === undefined) throw new Error(JSON.stringify(text));
+  }
+  expect(seen).toBeGreaterThan(200);
 });
 
 test("Apparition scene references remain silent in spoken replies", () => {

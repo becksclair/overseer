@@ -15,8 +15,17 @@ export interface LocalMediaLink {
   image: boolean;
 }
 
-const mediaExtension =
-  /\.(?:png|jpe?g|webp|gif|avif|wav|mp3|ogg|oga|flac|m4a|mp4|m4v|webm|weba|ogv|mov)$/i;
+const mediaSuffix = String.raw`\.(?:png|jpe?g|webp|gif|avif|wav|mp3|ogg|oga|flac|m4a|mp4|m4v|webm|weba|ogv|mov)`;
+const mediaExtension = new RegExp(`${mediaSuffix}$`, "i");
+/**
+ * Anything a table, fenced code, media, a formula or a scene needs, or that can disguise one of
+ * them: a pipe or a colon at a dash, a fence, "$$", "![", "[[", a media ending, a file URL, an
+ * escape or an entity. It may match plain prose, but whatever the parser finds rich has a match.
+ */
+const mayBeRich = new RegExp(
+  String.raw`[|\\]|&#?\w+;|\$\$|:-|-:|\x60{3}|~{3}|!\[|\[\[|%[\da-f]{2}|file:|${mediaSuffix}`,
+  "i",
+);
 
 type MarkdownNode = ReturnType<typeof fromMarkdown>["children"][number];
 
@@ -84,9 +93,11 @@ export function localMediaLinks(text: string): LocalMediaLink[] {
 
 /** A final containing visual content still has a separate, readable spoken result. */
 export function spokenRichReply(text: string): string | undefined {
+  if (!mayBeRich.test(text)) return;
   const projected = withoutApparition(text);
   const document = fromMarkdown(projected, {
-    extensions: [gfmTable()],
+    // Prose that is only indented is said aloud. Code that has to be seen comes in a fence.
+    extensions: [gfmTable(), { disable: { null: ["codeIndented"] } }],
     mdastExtensions: [gfmTableFromMarkdown()],
   });
   const paragraphs: string[] = [];
@@ -112,8 +123,14 @@ export function spokenRichReply(text: string): string | undefined {
       rich = true;
       return "";
     }
-    if ("children" in node) return node.children.map(spoken).join("");
-    return "value" in node ? node.value : "";
+    if (node.type === "break") return " ";
+    if (!("children" in node)) return "value" in node ? node.value : "";
+    const holdsBlocks =
+      node.type === "blockquote" || node.type === "list" || node.type === "listItem";
+    return node.children
+      .map(spoken)
+      .filter(Boolean)
+      .join(holdsBlocks ? " " : "");
   }
   for (const node of document.children) {
     const paragraph = spoken(node).trim();
