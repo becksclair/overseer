@@ -686,7 +686,8 @@ class Account {
  * Whatever happens in whatever order, each device ends up with what somebody sees who reads the
  * conversation for the first time, and that is what the account of the test says.
  */
-test.each([1, 2, 3, 4, 5, 6, 7, 8])(
+// The last one has a Reset that counts from before something a device was already shown.
+test.each([1, 2, 3, 4, 5, 6, 7, 8, 1036])(
   "devices agree with the ledger, whatever happens (%i)",
   async (seed) => {
     const pick = numbers(seed);

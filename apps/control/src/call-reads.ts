@@ -378,10 +378,13 @@ export function recordWorkTold(database: Database, sessionId: string, taskId: st
       recordCallTold(database, { sessionId, callId }, { tasks: [taskId] }),
     )();
   } catch (error) {
+    // An error that ended the transaction around this has undone the work's end as well.
+    if (!database.inTransaction) throw error;
     console.error("What work tells a call could not be recorded", error);
     try {
       limitCall(database, sessionId, callId, "context");
-    } catch {
+    } catch (limitError) {
+      if (!database.inTransaction) throw limitError;
       const calls = owedLimits.get(database) ?? new Set();
       owedLimits.set(database, calls.add(nameOf({ sessionId, callId })));
     }
