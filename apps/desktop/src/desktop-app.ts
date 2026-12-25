@@ -3,12 +3,13 @@ import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { sessionModelSchema } from "@overseer/protocol";
 import { mountChatPreferences, mountChatTimeline, type ChatTimelineRow } from "@overseer/ui/chat";
-import { createConversation } from "@overseer/ui/conversation";
+import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createLegConnection } from "@overseer/ui/leg-connection";
 import {
   createOutbox,
   deviceUnsentStore,
   Interrupted,
+  type MessageCommand,
   type UnsentMessage,
 } from "@overseer/ui/outbox";
 import { createOwnWork } from "@overseer/ui/own-work";
@@ -33,7 +34,6 @@ import type {
   ConversationSeen,
   EventEnvelope,
   PhoneInboxItem,
-  SessionCatalogItem,
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
@@ -533,8 +533,8 @@ const ownWork = createOwnWork();
 const renderWaitingMessages = createWaitingMessages(element("#waiting-messages"), cancelTask);
 /** A lookup that the daemon has not accepted yet. */
 let pendingLookupTaskId: string | undefined;
-/** What runs now, or is on its way to. */
-const activeTaskId = () => ownWork.running ?? pendingLookupTaskId ?? outbox.sending?.taskId;
+/** What runs now, or a lookup that is on its way to. */
+const activeTaskId = () => ownWork.running ?? pendingLookupTaskId;
 /** The task that Stop cancels. */
 const stopTarget = () => activeTaskId() ?? ownWork.stopTarget();
 type ComposerAttachment = ComposerFenceFile & {
@@ -1334,14 +1334,23 @@ phoneLineForm.addEventListener("submit", (event) => {
     showError(error);
   });
 });
-function setServiceStatus(online: boolean) {
+let isServiceUp = false;
+/** What the chat says about its connection. It knows better whether anything arrives. */
+let chatReach: Reach = "fine";
+function setServiceStatus(isUp: boolean) {
+  const isBack = isUp && !isServiceUp;
+  isServiceUp = isUp;
+  renderStatus();
+  if (!isBack) return;
   // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
-  if (online && statusLabel.dataset.online !== "true") {
-    reminderStrip.refresh();
-    conversation.retry();
-    void legConnection.keep();
-  }
-  statusLabel.textContent = online ? "Online" : "Offline";
+  reminderStrip.refresh();
+  conversation.retry();
+  void legConnection.keep();
+}
+function renderStatus() {
+  const isOutdated = chatReach === "outdated";
+  const online = isServiceUp && chatReach === "fine";
+  statusLabel.textContent = isOutdated ? "Needs update" : online ? "Online" : "Offline";
   statusLabel.dataset.online = String(online);
   statusLabel.dataset.healthy = String(online);
 }
@@ -1482,19 +1491,17 @@ const presentCaption = createCaptionPresenter((label) => {
 const assetUrl = (id: string, sessionId?: string) =>
   `overseer-asset://session/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
 const seenReporter = createSeenReporter({
-  // Without a connection nobody hears it, so it waits for the next one.
   showing: () =>
-    identity !== undefined &&
     desktopWindowFocused &&
     !document.hidden &&
     chatDrawer.dataset.open === "true" &&
     chatTimeline.atLatest(),
-  report: (sessionId, throughSequence) => {
-    if (!identity) return;
+  async report(sessionId, throughSequence) {
+    if (!identity) return false;
     if (sessionId === identity.sessionId)
-      return void sendCommand("ClientAck", { throughSequence, seen: true }).catch(() => {});
+      return (await sendCommand("ClientAck", { throughSequence, seen: true })).sent;
     const seen: ConversationSeen = { type: "conversation.seen", sessionId, throughSequence };
-    void window.overseer.control.send(seen).catch(() => {});
+    return (await window.overseer.control.send(seen)).sent;
   },
 });
 const chatTimeline = mountChatTimeline(timeline, {
@@ -1530,15 +1537,7 @@ const chatTimeline = mountChatTimeline(timeline, {
       signal?.removeEventListener("abort", cancel);
     }
   },
-  onSubmitEditableTable: async (markdown) => {
-    setChatDrawer(true);
-    await ensureComposerControl();
-    await sendCommand(
-      "TaskSteer",
-      { instruction: markdown, attachmentIds: [] },
-      crypto.randomUUID(),
-    );
-  },
+  onSubmitEditableTable: submitEditedTable,
   openLink: (url) => {
     void window.overseer.openLink(url);
   },
@@ -1562,25 +1561,31 @@ const conversation = createConversation({
     workOf = sessionId;
     ownWork.restore(events);
     showPrompt(openPrompt(events));
-    const last = events.at(-1)?.sequence ?? 0;
-    handled.set(sessionId, Math.max(handled.get(sessionId) ?? 0, last));
+    // Of a part that was deleted nothing more may be reported.
+    seenReporter.clear();
     updateComposerAvailability();
   },
   onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+  onMissed(event) {
+    applyToOwnWork(event);
+    // It went on, so somebody answered.
+    if (event.type === "TaskProgress") takeBackPrompt(event.taskId);
+  },
+  onReach(reach) {
+    chatReach = reach;
+    renderStatus();
+  },
 });
 /** The leg that `ownWork` and the open question are about. */
 let workOf: string | undefined;
-/**
- * The last event of each leg that this app acted on. The chat can have later ones, which it read
- * without a connection.
- */
-const handled = new Map<string, number>();
+/** The last event of each leg that came over a connection to it. */
+const received = new Map<string, number>();
 const legConnection = createLegConnection({
   async next() {
     // The daemon chooses the leg by these.
     await voiceDefaults.settled();
     const leg = await conversation.next();
-    return receiptLeg ?? leg;
+    return receiptLeg && receiptLeg.sessionId !== leg.sessionId ? receiptLeg : leg;
   },
   connect: connectControl,
   current: () => identity?.sessionId,
@@ -2583,7 +2588,7 @@ function updateComposerAvailability() {
     (item) => item.state === "ready",
   ).length;
   // A message sent while she works waits its turn. A lookup does not.
-  const canCompose = !composerMessage && !pendingLookupTaskId && !isConnectionBusy;
+  const canCompose = !pendingLookupTaskId;
   const btwQuestion = parseBtwCommand(taskInput.value);
   const canBtw = btwQuestion !== null && !isConnectionBusy;
   const hasText = taskInput.value.trim().length > 0;
@@ -2605,7 +2610,8 @@ function updateComposerAvailability() {
   computerUse.setSessionBlocked(isConnectionBusy && !running);
   chooser.current();
   lookPicker.current();
-  addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
+  addAttachmentButton.disabled =
+    !canCompose || isConnectionBusy || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
   sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
@@ -2809,10 +2815,15 @@ async function dropConnection() {
 
 /** Where a command went that got no answer. Only that leg can say what became of it. */
 let receiptLeg: ConversationLeg | undefined;
-const { deliver, deliverOnce } = createCommandDelivery({
+const { deliver, deliverOnce, deliverMessage } = createCommandDelivery({
   send: (message) => window.overseer.control.send(message),
+  unanswered() {
+    if (!identity || controlLost || running) return;
+    void dropConnection();
+    void legConnection.check();
+  },
   async reconnect({ sessionId, provider }) {
-    const afterSequence = handled.get(sessionId) ?? 0;
+    const afterSequence = received.get(sessionId) ?? 0;
     receiptLeg = { sessionId, provider, mode: "resume", afterSequence };
     try {
       await dropConnection();
@@ -2876,7 +2887,7 @@ function queueCommand<T>(send: () => Promise<T>) {
 
 async function delegateLookup(lookup: string, submit: (taskId: string) => Promise<unknown>) {
   await ensureComposerControl();
-  if (activeTaskId() || composerMessage)
+  if (activeTaskId() || outbox.waiting().length)
     throw new Error("Wait until the current work is done, then try again.");
   const taskId = crypto.randomUUID();
   pendingLookupTaskId = taskId;
@@ -2901,16 +2912,35 @@ function clearTaskState(taskId: string | undefined) {
   reminderPauseCard.clearPending(taskId);
   reminderCreateCard.clearPending(taskId);
   reminderMoveCard.clearPending(taskId);
-  if (pendingApproval?.taskId === taskId) {
-    pendingApproval = undefined;
-    approval.dataset.visible = "false";
-  }
-  if (pendingQuestion?.taskId === taskId) {
-    pendingQuestion = undefined;
-    renderQuestion();
-  }
+  takeBackPrompt(taskId);
   updateComposerAvailability();
   followSettings();
+}
+/** The question or approval of this task needs no answer any more. */
+function takeBackPrompt(taskId: string | undefined) {
+  if (taskId && (pendingApproval ?? pendingQuestion)?.taskId === taskId) showPrompt(undefined);
+}
+
+/** What an event changes about the work of this computer, however it came. */
+function applyToOwnWork(event: EventEnvelope) {
+  ownWork.apply(event);
+  switch (event.type) {
+    case "TaskAccepted":
+      if (event.taskId === pendingLookupTaskId) pendingLookupTaskId = undefined;
+      break;
+    case "TaskQuestion":
+      showPrompt(event);
+      break;
+    case "TaskApprovalRequired":
+      if (!isDaemonApprovalId(event.payload.approvalId)) showPrompt(event);
+      break;
+    case "TaskCompleted":
+    case "TaskFailed":
+    case "TaskCancelled":
+      clearTaskState(event.taskId);
+      break;
+  }
+  updateComposerAvailability();
 }
 
 function handleControlEvent(event: EventEnvelope, replay = false) {
@@ -2918,14 +2948,14 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
-  handled.set(event.sessionId, Math.max(handled.get(event.sessionId) ?? 0, event.sequence));
+  received.set(event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   conversation.event(event);
   for (const row of bubbleProjection.rows(event)) {
     const caption = bubbleCaption(row);
     if (caption) void bubbleClient.setText(caption).catch(reportBubblePresentationError);
   }
-  ownWork.apply(event);
+  applyToOwnWork(event);
   switch (event.type) {
     case "VoiceAnalysisModeChanged": {
       if (!running || !identity || event.connectionEpoch !== identity.connectionEpoch) break;
@@ -2951,26 +2981,10 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
       }
       break;
     }
-    case "TaskAccepted":
-      if (event.taskId === pendingLookupTaskId) pendingLookupTaskId = undefined;
-      updateComposerAvailability();
-      break;
     case "TaskDisplay":
       if (!replay && event.payload.assets.length) setChatDrawer(true);
       break;
-    case "TaskQuestion":
-      showPrompt(event);
-      break;
-    case "TaskApprovalRequired":
-      if (!isDaemonApprovalId(event.payload.approvalId)) showPrompt(event);
-      break;
-    case "TaskCompleted":
-    case "TaskFailed":
-    case "TaskCancelled":
-      clearTaskState(event.taskId);
-      break;
   }
-  updateComposerAvailability();
 }
 
 function receiveActionApproval(message: ActionApprovalControlMessage) {
@@ -3210,7 +3224,11 @@ window.overseer.control.onMessage((raw) => {
       const messageText = error?.message ?? "Control request failed";
       lateOutcomeClient.rejectAll(new Error(messageText));
       deliveryController.rejectPending(new Error(messageText));
-      if (!identity) return connecting?.reject(new Refused(messageText));
+      if (!identity)
+        // The ledger was busy, so the next try can work.
+        return connecting?.reject(
+          error?.code === "unavailable" ? new Error(messageText) : new Refused(messageText),
+        );
       entry("error", messageText);
     }
   } catch {
@@ -3307,10 +3325,11 @@ function interruptSpeech() {
 
 /** The daemon answered, and does not want this connection. */
 class Refused extends Error {}
+class KeptOut extends Refused {}
 /** Another computer is in a call. The app tries again by itself, now and then and once it ends. */
 function refuseForCall() {
   otherComputer.keptOut();
-  const refusal = new Refused(IS_IN_CALL);
+  const refusal = new KeptOut(IS_IN_CALL);
   connectProblem = refusal;
   connecting?.reject(refusal);
   stopWaitingForControl?.();
@@ -3342,11 +3361,7 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
       sessionId,
       provider,
       clientId: desktopClientId,
-      // Without this, what the chat read by itself would never reach the rest of the app. A daemon
-      // that was restored from a backup has less than the app.
-      afterSequence: visiting
-        ? afterSequence
-        : Math.min(handled.get(sessionId) ?? afterSequence, afterSequence),
+      afterSequence,
     });
     await Promise.all([
       ready,
@@ -3392,25 +3407,26 @@ async function ensureControl(): Promise<OwningClientSession> {
 
 /** For what the owner does besides a call, which goes first when it begins or ends. */
 async function ensureComposerControl() {
-  if (identity) return identity;
+  if (identity && !visiting) return identity;
   await lifecycleTask;
   return ensureControl();
 }
 
-/** Another leg, connected only to reset it. */
+/** Another leg, connected only to reset it or to ask about a message. */
 let visiting: string | undefined;
-/** Sends Reset or a deletion. The chat goes on by itself afterwards, in whatever leg is next. */
-function changeHistory(change: HistoryChange): Promise<unknown> {
-  const work = lifecycleTask.then(async () => {
+/**
+ * Does the work with the connection, which ends afterwards. The chat goes on by itself, in whatever
+ * leg is next.
+ */
+function whileAway<T>(work: (connected: OwningClientSession) => Promise<T>): Promise<T> {
+  const operation = lifecycleTask.then(async () => {
     // The last change ended the connection a moment ago.
     const connected = await ensureControl();
     isConnectionBusy = true;
     startButton.disabled = true;
     updateComposerAvailability();
     try {
-      if (change.action === "reset" && change.item.sessionId !== connected.sessionId)
-        await visit(change.item);
-      return await sendHistoryChange(change);
+      return await work(connected);
     } finally {
       await dropConnection();
       visiting = undefined;
@@ -3420,23 +3436,32 @@ function changeHistory(change: HistoryChange): Promise<unknown> {
       void legConnection.check();
     }
   });
-  lifecycleTask = work.then(
+  lifecycleTask = operation.then(
     () => {},
     () => {},
   );
-  return work;
+  return operation;
 }
-
-async function visit({ sessionId, provider, lastSequence }: SessionCatalogItem) {
+/** Connects to this leg, of which nothing shows. */
+function visit(
+  { sessionId, provider }: Pick<ConversationLeg, "sessionId" | "provider">,
+  afterSequence = 0,
+) {
   visiting = sessionId;
   conversation.lost();
-  try {
-    await connectControl({ sessionId, provider, mode: "resume", afterSequence: lastSequence });
-  } catch (error) {
-    if (!(error instanceof Refused)) throw error;
-    throw new Error("This part belongs to another device. Reset it there.", { cause: error });
-  }
+  return connectControl({ sessionId, provider, mode: "resume", afterSequence });
 }
+
+/** Sends Reset or a deletion. */
+const changeHistory = (change: HistoryChange) =>
+  whileAway(async (connected) => {
+    if (change.action === "reset" && change.item.sessionId !== connected.sessionId)
+      await visit(change.item, change.item.lastSequence).catch((error: unknown) => {
+        if (!(error instanceof Refused) || error instanceof KeptOut) throw error;
+        throw new Error("This part belongs to another device. Reset it there.", { cause: error });
+      });
+    return sendHistoryChange(change);
+  });
 
 async function sendHistoryChange(change: HistoryChange) {
   if (!identity) throw new Error("The connection was lost. Nothing was changed.");
@@ -4230,6 +4255,7 @@ interruptButton.addEventListener("click", interruptSpeech);
 async function cancelTask(taskId: string) {
   try {
     if (outbox.cancel(taskId)) return;
+    if (outbox.has(taskId)) throw new Error("This message is on its way already.");
     await ensureComposerControl();
     if (activeTaskId() === taskId || ownWork.waiting().some((task) => task.taskId === taskId))
       await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
@@ -4391,45 +4417,89 @@ lookConfirm.addEventListener("click", () => {
   void lookPicker.confirm();
 });
 
-/** A message that the composer still shows, because it is on its way. */
-let composerMessage: UnsentMessage | undefined;
 /** The connection has brought everything that the chat was missing. */
 let isCaughtUp = false;
 const FILES_GONE = "The files you added are gone, so this was not sent. Please add them again.";
+const OTHER_LEG =
+  "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
+const lost = () => new Interrupted("The connection was lost. Try again in a moment.");
 /** The uploads behind the files of a message. They belong to one connection and one app start. */
 const uploads = new WeakMap<File, ComposerAttachment>();
+
+/** What the cards of tables that are on their way wait for. */
+const sentTables = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+/** Returns whether a card shows what became of it. */
+function settleTable(taskId: string, error?: unknown) {
+  const card = sentTables.get(taskId);
+  sentTables.delete(taskId);
+  if (error === undefined) card?.resolve();
+  else card?.reject(error);
+  return card !== undefined;
+}
+
+const ASK_AGAIN_MS = 60_000;
+let askElsewhereFrom = 0;
+/** A call keeps the connection, and what failed is not tried again and again. */
+const canAskElsewhere = () => !running && Date.now() >= askElsewhereFrom;
+const deliverHere = (command: MessageCommand) =>
+  queueCommand(async () => {
+    if (controlLost || identity?.sessionId !== command.sessionId) throw lost();
+    await deliverMessage(command, identity.connectionEpoch);
+  });
+/**
+ * Whether a message arrived, only the leg knows that it was sent to. This has to be settled before
+ * the message, or a later one, goes to another leg.
+ */
+async function askElsewhere(command: MessageCommand) {
+  let isThere = false;
+  try {
+    await whileAway(async () => {
+      await visit(command);
+      isThere = true;
+      await deliverHere(command);
+    });
+  } catch (error) {
+    if (isThere && !(error instanceof Interrupted)) throw error;
+    if (error instanceof Refused && !(error instanceof KeptOut))
+      throw new Error(
+        "This may have arrived in a part of your conversation that is gone. Have a look before you send it again.",
+        { cause: error },
+      );
+    askElsewhereFrom = Date.now() + ASK_AGAIN_MS;
+    setTimeout(() => void outbox.flush(), ASK_AGAIN_MS);
+    throw new Interrupted("Overseer is out of reach right now.", { cause: error });
+  }
+}
 const outbox = createOutbox({
   store: deviceUnsentStore(),
   // One that was on its way before can be in the chat already, once that has everything.
-  canSend: ({ isTried }) =>
-    !!identity && !controlLost && !isConnectionBusy && (!isTried || isCaughtUp),
+  canSend: ({ command }) =>
+    !!identity &&
+    !controlLost &&
+    !isConnectionBusy &&
+    (!command || (isCaughtUp && (command.sessionId === identity.sessionId || canAskElsewhere()))),
   hasArrived: ({ taskId }) => conversation.hasRequest(taskId),
-  send: (message) => sendMessage(message),
+  prepare: prepareMessage,
+  send: (command) =>
+    command.sessionId === identity?.sessionId ? deliverHere(command) : askElsewhere(command),
   onChange() {
-    if (composerMessage && outbox.sending !== composerMessage) {
-      const message = composerMessage;
-      composerMessage = undefined;
-      takeOutOfComposer(message);
-    }
+    saveDraft();
     updateComposerAvailability();
   },
   onSettled(message, error) {
-    const isShown = composerMessage === message;
-    composerMessage = undefined;
-    if (error === undefined) {
-      if (isShown) takeOutOfComposer(message);
-    } else {
-      if (isShown) setDraft(taskInput.value);
-      else putBackIntoComposer(message);
-      showError(error);
-    }
-    renderAttachments();
+    if (settleTable(message.taskId, error) || error === undefined) return;
+    putBackIntoComposer(message);
+    showError(error);
   },
 });
 
 const DRAFT_KEY = "overseer.desktop.draft";
+/** What is typed but not sent stays, also when the app is closed. */
 function saveDraft() {
-  if (taskInput.value) localStorage.setItem(DRAFT_KEY, taskInput.value);
+  const draft = [...outbox.unstored().map(({ text }) => text), taskInput.value]
+    .filter(Boolean)
+    .join("\n\n");
+  if (draft) localStorage.setItem(DRAFT_KEY, draft);
   else localStorage.removeItem(DRAFT_KEY);
 }
 function setDraft(text: string) {
@@ -4437,65 +4507,50 @@ function setDraft(text: string) {
   saveDraft();
   resizeTaskInput();
 }
-function takeOutOfComposer({ text, files }: UnsentMessage) {
-  if (taskInput.value.trim() === text) setDraft("");
-  for (const file of files) composerAttachments.delete(uploads.get(file)?.uploadId ?? "");
-  renderAttachments();
-}
+/** The owner can have begun another message meanwhile. Both stay. */
 function putBackIntoComposer({ text, files }: UnsentMessage) {
   setDraft([text, taskInput.value.trim()].filter(Boolean).join("\n\n"));
   for (const file of files) {
     const upload = uploads.get(file);
     if (upload) composerAttachments.set(upload.uploadId, upload);
   }
+  renderAttachments();
 }
 
-const lost = () => new Interrupted("The connection was lost. Try again in a moment.");
-function sendMessage({ taskId, text, files }: UnsentMessage) {
-  return queueCommand(async () => {
-    const session = identity;
-    if (!session || controlLost) throw lost();
-    const attached = files.map((file) => uploads.get(file));
-    if (!attached.every((upload) => upload !== undefined)) throw new Error(FILES_GONE);
-    expireComposerFiles(attached, session);
-    const attachmentIds = composerAttachmentIds(attached);
-    if (!attachmentIds) throw new Error(CONNECTION_CHANGED);
-    const command = createDesktopCommand(
-      session,
-      "TaskSteer",
-      { instruction: text, attachmentIds },
-      taskId,
-    );
-    const { sent, uncertain, reason } = await window.overseer.control.send(command);
-    if (sent) return;
-    if (uncertain && identity === session && !controlLost) {
-      // It is connected and does not answer.
-      await dropConnection();
-      void legConnection.check();
-    }
-    if (uncertain || controlLost || identity !== session) throw lost();
-    throw new Error(reason ?? "Your message could not be sent.");
-  });
+async function prepareMessage({ taskId, text, files, sessionId }: UnsentMessage) {
+  if (!identity || controlLost) throw lost();
+  if (sessionId !== undefined && sessionId !== identity.sessionId) throw new Error(OTHER_LEG);
+  const attached = files.map((file) => uploads.get(file));
+  if (!attached.every((upload) => upload !== undefined)) throw new Error(FILES_GONE);
+  expireComposerFiles(attached, identity);
+  const attachmentIds = composerAttachmentIds(attached);
+  if (!attachmentIds) throw new Error(CONNECTION_CHANGED);
+  const payload = { instruction: text, attachmentIds };
+  return createDesktopCommand(identity, "TaskSteer", payload, taskId) as MessageCommand;
 }
 
 function submitMessage(text: string) {
-  if (composerMessage) return;
   const files = Array.from(composerAttachments.values(), (upload) => {
     const file = new File([], upload.filename);
     uploads.set(file, upload);
     return file;
   });
-  const message = outbox.add(text, files);
+  taskInput.value = "";
+  composerAttachments.clear();
+  outbox.add(text, files);
+  resizeTaskInput();
+  renderAttachments();
   chatTimeline.jumpToLatest();
-  if (outbox.sending === message) {
-    composerMessage = message;
-    // From here on the outbox keeps it.
-    localStorage.removeItem(DRAFT_KEY);
-  } else {
-    takeOutOfComposer(message);
-    if (!identity) void ensureComposerControl().catch(() => {});
-  }
-  updateComposerAvailability();
+  if (!identity) void ensureComposerControl().catch(() => {});
+}
+async function submitEditedTable(markdown: string, sessionId?: string) {
+  setChatDrawer(true);
+  const owner = await ensureComposerControl();
+  if (sessionId !== owner.sessionId) throw new Error(OTHER_LEG);
+  const { taskId } = outbox.add(markdown, [], sessionId);
+  const card = Promise.withResolvers<void>();
+  sentTables.set(taskId, card);
+  await card.promise;
 }
 
 async function submitLookup(

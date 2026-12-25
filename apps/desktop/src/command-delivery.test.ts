@@ -1,7 +1,16 @@
 import { expect, test } from "bun:test";
 import type { CommandEnvelope } from "@overseer/protocol";
+import { ownClock } from "@overseer/test-support/clock";
+import {
+  createOutbox,
+  Interrupted,
+  type MessageCommand,
+  type UnsentMessage,
+} from "@overseer/ui/outbox";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
 import { createDesktopCommand } from "./desktop-state.ts";
+
+ownClock();
 
 /** Keeps receipts as the ledger does, on connections that can lose a command or its answer. */
 function setup() {
@@ -11,8 +20,10 @@ function setup() {
     owner,
     ran: [] as CommandEnvelope[],
     reconnected: [] as string[],
+    /** How often a message got no answer. */
+    unanswered: 0,
     /** What happens to the next commands. */
-    losing: [] as ("command" | "answer")[],
+    losing: [] as ("command" | "answer" | "busy")[],
     /** Runs a command that was still on its way. */
     commit(command: CommandEnvelope): SendResult {
       const receipt = receipts.get(command.commandId);
@@ -30,6 +41,7 @@ function setup() {
     async send(message) {
       const lost = daemon.losing.shift();
       if (lost === "command") return { sent: false, uncertain: true };
+      if (lost === "busy") return { sent: false, code: "unavailable", reason: "Busy" };
       const { type, command } = message as { type: string; command: CommandEnvelope };
       const result =
         type !== "client.command.lookup"
@@ -44,6 +56,7 @@ function setup() {
       owner.connectionEpoch += 1;
       return owner;
     },
+    unanswered: () => void daemon.unanswered++,
   });
   const command = createDesktopCommand(
     { ...owner },
@@ -107,4 +120,82 @@ test("an answer to an approval is only looked up after a lost receipt", async ()
   gone.daemon.losing = ["command"];
   await expect(gone.delivery.deliverOnce(gone.command, unclear)).rejects.toThrow("Ask again");
   expect(gone.daemon.ran).toEqual([]);
+});
+
+/** The app from its start on, with what an earlier start stored. */
+async function startApp(
+  { daemon, delivery }: ReturnType<typeof setup>,
+  stored: { messages: UnsentMessage[] },
+) {
+  const settled: string[] = [];
+  const app = { isConnected: true, isAlive: true };
+  const outbox = createOutbox({
+    store: {
+      load: async () => stored.messages,
+      save: async (messages) => void (stored.messages = messages.map((item) => ({ ...item }))),
+    },
+    canSend: () => app.isConnected && app.isAlive,
+    hasArrived: () => false,
+    async prepare({ taskId, text }) {
+      const payload = { instruction: text, attachmentIds: [] };
+      return createDesktopCommand(
+        { ...daemon.owner },
+        "TaskSteer",
+        payload,
+        taskId,
+      ) as MessageCommand;
+    },
+    send: (command) => delivery.deliverMessage(command, daemon.owner.connectionEpoch),
+    onSettled: ({ text }, error) => settled.push(error ? `${text}: ${error}` : text),
+    onChange() {},
+  });
+  await outbox.restore();
+  return { app, outbox, settled };
+}
+
+test.each(["answer", "command", "busy"] as const)(
+  "a message is worked on once although the %s was lost, on the same connection",
+  async (lost) => {
+    const place = setup();
+    const { outbox, settled } = await startApp(place, { messages: [] });
+    place.daemon.losing = [lost];
+    const { taskId } = outbox.add("Book the ferry", []);
+    await Bun.sleep(5_000);
+    expect(settled).toEqual(["Book the ferry"]);
+    expect(place.daemon.ran.map((command) => command.taskId)).toEqual([taskId]);
+    expect(place.daemon.unanswered).toBe(lost === "busy" ? 0 : 1);
+  },
+);
+
+test.each(["answer", "command"] as const)(
+  "a message is worked on once although the %s was lost and the app was closed",
+  async (lost) => {
+    const place = setup();
+    const { daemon } = place;
+    const stored = { messages: [] as UnsentMessage[] };
+    const before = await startApp(place, stored);
+    daemon.losing = [lost];
+    const { taskId } = before.outbox.add("Book the ferry", []);
+    before.app.isConnected = false;
+    await Bun.sleep(5_000);
+    expect(before.settled).toEqual([]);
+    before.app.isAlive = false;
+
+    daemon.owner.connectionEpoch += 1;
+    const after = await startApp(place, stored);
+    await Bun.sleep(5_000);
+    expect(after.settled).toEqual(["Book the ferry"]);
+    expect(daemon.ran.map((command) => command.taskId)).toEqual([taskId]);
+    expect(stored.messages).toEqual([]);
+  },
+);
+
+test("a message that the daemon refuses is not tried again", async () => {
+  const { delivery, command } = setup();
+  const message = command as MessageCommand;
+  await delivery.deliverMessage(message, 1);
+  const changed = { ...message, createdAt: "2026-12-01T10:00:00.000Z" };
+  const refusal = await delivery.deliverMessage(changed, 1).catch((error: unknown) => error);
+  expect(refusal).toEqual(new Error(`command_id_reuse: ${command.commandId}`));
+  expect(refusal).not.toBeInstanceOf(Interrupted);
 });

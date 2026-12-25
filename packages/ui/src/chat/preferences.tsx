@@ -1,7 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { CopyButton } from "./copy-button.tsx";
-import { TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { MessageTime, TimeDividerRow, WorkStatus } from "./parts.tsx";
 
 import {
   key,
@@ -15,7 +15,7 @@ export { readChatPreferences } from "./preference-store.ts";
 
 const labels = {
   copy: "Message copy buttons",
-  timestamps: "Day and gap timestamps",
+  timestamps: "Days and times",
   thinking: "Thinking animation",
 } satisfies Record<Preference, string>;
 const sampleText = "Find me a ferry to Cádiz tomorrow.";
@@ -28,25 +28,29 @@ export function useChatPreferences() {
 /** Sample lines drawn with the timeline's own parts, so every switch shows its effect at once. */
 export function ChatSample({ preferences }: { preferences: Preferences }) {
   const startedAt = new Date().setHours(19, 8, 0, 0);
+  const hasMeta = preferences.copy || preferences.timestamps;
   return (
     <div className="chat-sample" role="group" aria-label="Preview">
       <span className="chat-sample-heading" aria-hidden="true">
         Preview
       </span>
       {preferences.timestamps && (
-        <TimeDividerRow divider={{ kind: "time", id: "sample", at: startedAt, newDay: false }} />
+        <TimeDividerRow divider={{ kind: "time", id: "sample", at: startedAt, newDay: true }} />
       )}
       <article
         className="chat-row chat-row--user"
         aria-label="You"
-        data-copyable={preferences.copy || undefined}
+        data-meta={hasMeta || undefined}
       >
         <div className="chat-bubble">
           <div className="chat-prose">{sampleText}</div>
         </div>
-        {preferences.copy && (
+        {hasMeta && (
           <div className="chat-message-meta">
-            <CopyButton label="Copy sample message" value={() => sampleText} />
+            {preferences.copy && (
+              <CopyButton label="Copy sample message" value={() => sampleText} />
+            )}
+            {preferences.timestamps && <MessageTime at={startedAt} />}
           </div>
         )}
       </article>

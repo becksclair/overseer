@@ -155,7 +155,7 @@ function Fence({
   if (language === EDITABLE_TABLE_FENCE) {
     const table = parseEditableMarkdownTable(code);
     const elsewhere = options.elsewhere?.(sessionId);
-    if (table && (options.readOnly || elsewhere))
+    if (table && (options.readOnly || options.writesTo?.(sessionId) === false))
       return (
         <MarkdownTable>
           {(table.title || elsewhere) && (
@@ -189,7 +189,7 @@ function Fence({
       return (
         <EditableTableCard
           table={table}
-          onSubmit={onSubmit ? (markdown) => onSubmit(markdown) : undefined}
+          onSubmit={onSubmit ? (markdown) => onSubmit(markdown, sessionId) : undefined}
         />
       );
     }

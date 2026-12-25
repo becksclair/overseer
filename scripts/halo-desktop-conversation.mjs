@@ -1,7 +1,7 @@
 // The desktop app's side of the one conversation: a stand-in for its bridge, and what only a
 // computer does.
 import assert from "node:assert/strict";
-import { OWN } from "./halo-one-conversation.mjs";
+import { MAC, OWN, PHONE, sampleConversation } from "./halo-one-conversation.mjs";
 
 /**
  * Runs in the page. The conversation comes from `serveConversation`. Everything the page asks for
@@ -18,6 +18,7 @@ export function installDesktop(data) {
   const listeners = {};
   let epoch = 0;
   let isUp = false;
+  let connected;
   const [{ persona }] = data.getSessionCatalogPage.sessions;
   const away = { available: false, reason: "Overseer is unreachable." };
   const qa = (window.qaCall = {
@@ -40,15 +41,25 @@ export function installDesktop(data) {
       window.dispatchEvent(new Event("focus"));
     },
     openAlert: (target) => listeners["alerts.onOpen"](target),
+    /** The computer sleeps, and wakes up again. */
+    background: () => qa.drop(),
+    foreground: () => qa.restore(),
     receive: (message) => listeners["control.onMessage"](JSON.stringify(message)),
     /** Something of this computer's own leg, which the daemon numbers and keeps. */
     async event(type, payload, extra) {
-      const event = await window.addToConversation(type, payload, extra);
-      if (isUp) qa.receive({ type: "event", event: { ...event, connectionEpoch: epoch } });
+      const event = await window.addToConversation(connected, type, payload, extra);
+      if (isUp && !qa.losesAnswers)
+        qa.receive({ type: "event", event: { ...event, connectionEpoch: epoch } });
     },
   });
-  const read = async (kind, request) =>
-    qa.offline ? away : { available: true, body: await window.readConversation(kind, request) };
+  const read = async (kind, request) => {
+    if (qa.offline) return away;
+    if (qa.outdated) return { available: false, reason: "Not found", status: 404 };
+    const { code, answer } = await window.readConversation(kind, request);
+    if (code)
+      return { available: false, reason: "Refused", status: Number(code.replace("HTTP_", "")) };
+    return { available: true, body: answer };
+  };
   const answers = {
     "app.version": () => "1.2.3",
     "service.health": () => ({ online: !qa.offline }),
@@ -66,6 +77,7 @@ export function installDesktop(data) {
         return { available: true };
       }
       isUp = true;
+      connected = sessionId;
       qa.receive({
         type: "session",
         sessionId,
@@ -82,14 +94,24 @@ export function installDesktop(data) {
       return { available: true };
     },
     async "control.send"(message) {
-      if (!isUp) return { sent: false, uncertain: true, reason: "The connection is gone." };
+      if (!isUp) return { sent: false, code: "disconnected", reason: "The connection is gone." };
       qa.sent.push(message);
-      if (message.type === "TaskSteer") {
-        const { taskId, payload } = message;
+      const command = message.command ?? message;
+      if (command.type !== "TaskSteer") return { sent: true };
+      const { taskId, payload } = command;
+      const taken =
+        payload.instruction === qa.refuses
+          ? { error: { message: "This message is too long." } }
+          : await window.takeCommand(command, connected, Boolean(message.command));
+      await qa.slowAnswer;
+      if (taken.error) return { sent: false, code: "invalid_message", reason: taken.error.message };
+      if (!taken.duplicate) {
         const submission = { text: payload.instruction, attachments: [] };
         await qa.event("TaskAccepted", { title: payload.instruction, submission }, { taskId });
       }
-      return { sent: true };
+      // The app is closed before the bridge gives up.
+      if (qa.losesAnswers) await new Promise(() => {});
+      return { sent: true, duplicate: taken.duplicate };
     },
   };
   const bridge = (path) =>
@@ -116,10 +138,13 @@ export function installDesktop(data) {
 
 /** Another computer takes the conversation over, and this one goes on when it is used again. */
 export async function proveTakeover(page, { served, theme, picture }) {
+  const daemon = sampleConversation(MAC, PHONE);
+  daemon.ask(OWN, "Ask the harbour office about bikes", undefined);
+  served.serve(daemon);
+  await page.reload();
   await page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
   // An update waits for the requests that are still open, also those from before a restart.
   await page.waitForFunction(() => window.qaCall.idle?.busyReason === "operator-task");
-  const { daemon } = served;
   const chat = page.locator(".chat-timeline").first();
   const connects = () => page.evaluate(() => window.qaCall.connects.length);
   const notice = chat.getByText("Your other computer has the conversation now.");

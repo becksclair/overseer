@@ -28,6 +28,7 @@ import {
   groupRows,
   itemKey,
   readable,
+  rowTime,
   shownIn,
   showsRow,
   withCallCards,
@@ -40,7 +41,8 @@ import {
   type OutsideCall,
   type WorkElsewhere,
 } from "./model.ts";
-import { OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { MessageTime, OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { followDay } from "./day.ts";
 import { createPlace } from "./place.ts";
 import { useChatPreferences } from "./preferences.tsx";
 import { createRange } from "./range.ts";
@@ -126,6 +128,7 @@ export const Message = memo(function Message({
   row,
   options,
   copy,
+  timed,
   entering,
   updating,
   actionsVisible,
@@ -134,6 +137,8 @@ export const Message = memo(function Message({
   onDismissActions,
 }: {
   copy: boolean;
+  /** Offers the time of the message. */
+  timed?: boolean;
   row: IdentifiedRow;
   options: ChatTimelineOptions;
   entering: boolean;
@@ -152,6 +157,8 @@ export const Message = memo(function Message({
         ? "Error"
         : options.assistantName?.trim() || "Kate");
   const copyMessage = copy && Boolean(row.text);
+  const at = timed ? rowTime(row) : undefined;
+  const hasMeta = copyMessage || at !== undefined;
 
   const pressState = useRef<{
     timer?: ReturnType<typeof setTimeout>;
@@ -178,7 +185,7 @@ export const Message = memo(function Message({
     pressState.current.lastPointerType = event.pointerType;
     pressState.current.triggeredAt = 0;
     pressState.current.revealedPointerId = undefined;
-    if (!copyMessage || event.pointerType === "mouse") return;
+    if (!hasMeta || event.pointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     cancelLongPress();
@@ -220,7 +227,7 @@ export const Message = memo(function Message({
   }
 
   function handleContextMenu(event: React.MouseEvent<HTMLElement>) {
-    if (!copyMessage || pressState.current.lastPointerType === "mouse") return;
+    if (!hasMeta || pressState.current.lastPointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     const activePointerId = pressState.current.pointerId ?? pressState.current.revealedPointerId;
@@ -260,7 +267,7 @@ export const Message = memo(function Message({
       data-entering={entering || undefined}
       data-updating={updating}
       data-actions-visible={actionsVisible || undefined}
-      data-copyable={copyMessage || undefined}
+      data-meta={hasMeta || undefined}
       data-found={found || undefined}
       tabIndex={found ? -1 : undefined}
       onPointerDown={handlePointerDown}
@@ -273,12 +280,15 @@ export const Message = memo(function Message({
     >
       {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
-      {copyMessage && (
+      {hasMeta && (
         <div className="chat-message-meta">
-          <CopyButton
-            label="Copy message"
-            value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
-          />
+          {copyMessage && (
+            <CopyButton
+              label="Copy message"
+              value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
+            />
+          )}
+          {at !== undefined && <MessageTime at={at} />}
         </div>
       )}
     </article>
@@ -441,19 +451,7 @@ function Feed({
   const [dayKey, setDayKey] = useState(() => calendarDayIndex(new Date()));
   const dismissActions = useCallback(() => setRevealedRowId(null), []);
 
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const now = new Date();
-      setDayKey(calendarDayIndex(now));
-      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-      timer = setTimeout(schedule, Math.max(1_000, nextMidnight - now.getTime() + 50));
-    };
-    schedule();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, []);
+  useEffect(() => followDay(setDayKey), []);
 
   useEffect(() => {
     if (revealedRowId && !rows.some((row) => row.id === revealedRowId)) {
@@ -524,7 +522,7 @@ function Feed({
     const entries = entriesSince(withCallCards(rows, calls, outsideCalls), since);
     return groupRows(preferences.timestamps ? withTimeDividers(entries) : entries);
   }, [rows, calls, outsideCalls, since, preferences.timestamps, dayKey]);
-  const items = range ? range.apply(all) : all;
+  const items = range ? range.apply(all, !pinned, MOST_ITEMS) : all;
   const atEnd = !range || range.reachesEnd();
   const isEmpty = items.length === 0 && elsewhere.length === 0;
   const message = (row: IdentifiedRow) => (
@@ -533,6 +531,7 @@ function Feed({
       row={row}
       options={options}
       copy={preferences.copy}
+      timed={preferences.timestamps}
       entering={enteringIds.has(row.id)}
       updating={updatingIds.get(row.id)}
       actionsVisible={revealedRowId === row.id}
@@ -817,6 +816,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   let assistantName = options.assistantName?.trim() || "Kate";
   const baseOptions: ChatTimelineOptions = {
     ...options,
+    writesTo: isOwn,
     onRetryBrief:
       options.onRetryBrief && ((callId) => options.onRetryBrief!(callId, callLegs.get(callId))),
   };
@@ -1025,10 +1025,17 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     opened.host.remove();
     opened = undefined;
   }
+  /** Nothing can be read in a transcript whose call was deleted, so the chat is back at once. */
+  function leaveGoneCall() {
+    if (!opened || findCall(opened.callId)) return;
+    const hadFocus = opened.host.contains(document.activeElement);
+    closeCall();
+    removeCallView();
+    if (hadFocus) focusChat();
+  }
   function render() {
     if (scheduled || disposed) return;
     scheduled = true;
-    if (options.searchButton) options.searchButton.hidden = !canSearch();
     queueMicrotask(() => {
       if (scheduled) draw();
     });
@@ -1041,6 +1048,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     scheduled = false;
     if (disposed) return;
     hydrated = true;
+    if (options.searchButton) options.searchButton.hidden = !canSearch();
+    leaveGoneCall();
     const rows = records.rows();
     cards ??= Array.from(calls.values());
     const marks = {
@@ -1143,6 +1152,16 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         : { ...baseOptions, assistantName };
     render();
   }
+  /** When the first row that the reader sees in the chat was said, unless they are at its end. */
+  function topSince(): number | undefined {
+    const key = chat.pinned() ? undefined : place.first();
+    const item = range.shown().find((candidate) => itemKey(candidate) === key);
+    if (!item) return;
+    if (item.kind === "time") return item.at;
+    if ("call" in item) return Date.parse(item.call.startedAt);
+    const row = item.kind === "row" ? item.row : item.rows[0]!;
+    return Date.parse(row.firstCreatedAt ?? "") || row.seenAt;
+  }
   const ownCalls = () =>
     Array.from(calls.values()).filter(({ callId }) => isOwn(callLegs.get(callId)));
   function markEntering(id: string) {
@@ -1244,15 +1263,14 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       render();
     },
     hasCall: (callId: string) => calls.has(callId),
-    /** When the row at the top of the view was said, unless the reader is at the end. */
+    /**
+     * When the row at the top of the view was said, unless the reader is at the end. A transcript
+     * they read can be of a call that is further back than the chat behind it.
+     */
     readingSince(): number | undefined {
-      const key = chat.pinned() ? undefined : place.first();
-      const item = range.shown().find((candidate) => itemKey(candidate) === key);
-      if (!item) return;
-      if (item.kind === "time") return item.at;
-      if ("call" in item) return Date.parse(item.call.startedAt);
-      const row = item.kind === "row" ? item.row : item.rows[0]!;
-      return Date.parse(row.firstCreatedAt ?? "") || row.seenAt;
+      const reader = reading();
+      const call = reader && findCall(reader.callId);
+      return call ? Math.min(Date.parse(call.startedAt), topSince() ?? Infinity) : topSince();
     },
     /** Goes to a row, or to the call it was part of. Returns whether the chat shows it. */
     show(id: string): boolean {
@@ -1290,15 +1308,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
      * among them any more goes at once, also from an open transcript.
      */
     setOutsideCalls(next: readonly OutsideCall[]) {
-      const focused = document.activeElement;
-      const callId = opened?.host.contains(focused)
-        ? opened.callId
-        : focused?.closest<HTMLElement>("[data-call-id]")?.dataset.callId;
+      const callId = document.activeElement?.closest<HTMLElement>("[data-call-id]")?.dataset.callId;
       outsideCalls = next;
-      if (opened && !findCall(opened.callId)) {
-        closeCall();
-        removeCallView();
-      }
+      leaveGoneCall();
       if (callId && !findCall(callId)) focusChat();
       render();
     },

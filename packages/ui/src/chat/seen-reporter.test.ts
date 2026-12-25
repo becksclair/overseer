@@ -4,10 +4,14 @@ import { createSeenReporter } from "./seen-reporter.ts";
 function setup() {
   const paints: Array<() => void> = [];
   const reports: Array<[string, number]> = [];
-  const view = { showing: true };
+  const view = { showing: true, isConnected: true };
   const seen = createSeenReporter({
     showing: () => view.showing,
-    report: (...report) => reports.push(report),
+    async report(...report) {
+      if (!view.isConnected) throw new Error("Not connected");
+      reports.push(report);
+      return true;
+    },
     afterPaint: (run) => paints.push(run),
   });
   return { seen, view, reports, paint: () => paints.splice(0).forEach((run) => run()) };
@@ -65,4 +69,28 @@ test("each leg is reported once, and nothing that the chat does not show any mor
   seen.check();
   paint();
   expect(reports).toHaveLength(2);
+});
+
+test("what could not be delivered is reported over the next connection, unless it is gone", async () => {
+  const { seen, view, reports, paint } = setup();
+  view.isConnected = false;
+  seen.received("a", 4);
+  paint();
+  await Bun.sleep(0);
+  expect(reports).toEqual([]);
+
+  view.isConnected = true;
+  seen.check();
+  paint();
+  expect(reports).toEqual([["a", 4]]);
+
+  view.isConnected = false;
+  seen.received("a", 5);
+  paint();
+  seen.clear();
+  await Bun.sleep(0);
+  view.isConnected = true;
+  seen.check();
+  paint();
+  expect(reports).toHaveLength(1);
 });

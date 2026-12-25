@@ -221,9 +221,11 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         if let device = try Enrollment.load() {
           var request = try device.request("/v1/android/devices/self")
           request.httpMethod = "DELETE"
-          do { _ = try await DeviceAPI.perform(request) } catch let error as DeviceError
-            where error.code == "HTTP_401"
-          {}
+          if call.getBool("local") != true {
+            do { _ = try await DeviceAPI.perform(request) } catch let error as DeviceError
+              where error.code == "HTTP_401"
+            {}
+          }
           control?.close()
           control = nil
           try Enrollment.remove()

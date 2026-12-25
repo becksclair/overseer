@@ -3,6 +3,9 @@ import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@oversee
 export type AndroidThread = { sessionId: string; provider: VoiceProvider };
 type Bootstrap = AndroidThread & { mode: "start" | "resume"; afterSequence: number };
 
+/** The daemon does not connect this device to the thread, for example because it is gone. */
+export class ThreadRefused extends Error {}
+
 /** A thread owns its replay cursor and control epoch independently of a microphone or call. */
 export class AndroidThreadConnection {
   target?: AndroidThread;
@@ -88,8 +91,8 @@ export class AndroidThreadConnection {
     return true;
   }
 
-  disconnect(message = "Control connection was replaced") {
-    this.#pending?.reject(new Error(message));
+  disconnect(reason: string | Error = "Control connection was replaced") {
+    this.#pending?.reject(typeof reason === "string" ? new Error(reason) : reason);
     this.#pending = undefined;
     this.identity = undefined;
     this.ready = false;

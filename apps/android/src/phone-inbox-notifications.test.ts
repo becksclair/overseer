@@ -38,8 +38,8 @@ test("Android notification bridge syncs authorized snapshots and clears only whe
   const clearing = [...main.matchAll(/deactivatePhoneInbox\("([^"]+)", \{ clearNotifications/gu)];
   expect(clearing.map(([, reason]) => reason)).toEqual([
     "Phone inbox authorization lost.",
+    "This device was removed.",
     "Phone inbox unavailable.",
-    "This phone was revoked.",
   ]);
   // Closing the app must not take a waiting result off the lock screen.
   const destroyed = plugin.match(/void handleOnDestroy\(\) \{([\s\S]*?)\n    \}/)?.[1];

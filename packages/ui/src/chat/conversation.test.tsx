@@ -1,10 +1,10 @@
 import { beforeEach, expect, test } from "bun:test";
-import type { SessionCall } from "@overseer/protocol";
+import { voiceTurnId, type SessionCall } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { recordRoots } from "../component-fixture.ts";
-import { createFakeConversation } from "./conversation-fixture.ts";
+import { createFakeConversation, refusal } from "./conversation-fixture.ts";
 import { entriesSince, isMessage, withCallCards, type WorkElsewhere } from "./model.ts";
-import { createConversation, type ConversationOptions } from "./conversation.ts";
+import { createConversation, type ConversationOptions, type Reach } from "./conversation.ts";
 
 const roots = recordRoots();
 const { mountChatTimeline } = await import("./timeline.tsx");
@@ -52,6 +52,8 @@ function setup({
   const network = { isUp: true };
   const reach = <T,>(answer: () => Promise<T>) =>
     network.isUp ? answer() : Promise.reject(new Error("offline"));
+  const missed: string[] = [];
+  const reaches: Reach[] = [];
   const newest: Parameters<NonNullable<ConversationOptions["onNewest"]>>[] = [];
   const received = new Map<string, number>();
   const conversation = createConversation({
@@ -60,8 +62,20 @@ function setup({
     updates: (after) => reach(() => daemon.updates(after)),
     onNewest: (...page) => newest.push(page),
     onReceived: (...event) => received.set(...event),
+    onMissed: ({ type }) => missed.push(type),
+    onReach: (next) => void (next !== reaches.at(-1) && reaches.push(next)),
   });
-  return { daemon, timeline, conversation, network, newest, received, retried };
+  return {
+    daemon,
+    timeline,
+    conversation,
+    network,
+    newest,
+    received,
+    retried,
+    missed,
+    reaches,
+  };
 }
 const calm = () => Bun.sleep(50);
 beforeEach(() => roots.reset());
@@ -263,7 +277,7 @@ test("work of another device says where it waits, until it is over", async () =>
   expect(lines().slice(-1)).toEqual(["working on Studio: Book the ferry"]);
 });
 
-test("a table can be edited only where its request was made", async () => {
+test("a table can be edited only in the leg its request was made in", async () => {
   const { daemon, timeline, conversation } = setup();
   daemon.device({ sessionId: "mac", name: "Studio" });
   daemon.device({ sessionId: "phone", name: "Pixel" });
@@ -276,6 +290,9 @@ test("a table can be edited only where its request was made", async () => {
   expect(conversation.elsewhere("phone")).toBeUndefined();
   expect(conversation.elsewhere("earlier")).toBeUndefined();
   expect(conversation.elsewhere("unknown")).toBe("on another device");
+  await calm();
+  const { writesTo } = roots.lastElement().props.options;
+  expect(["phone", "mac", "earlier"].map(writesTo)).toEqual([true, false, false]);
   timeline.destroy();
 });
 
@@ -533,4 +550,278 @@ test("a device that was signed out keeps nothing, also not what was still on its
   await opened;
   await calm();
   expect(lines()).toEqual(["Connect this device"]);
+});
+
+test("the connection goes on after what the chat shows, not after what the daemon has", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  daemon.ask("phone", "First", "One");
+  const { conversation } = setup({
+    daemon,
+    page: async (request) => {
+      // The chat has caught up by now, and this comes before the question for the leg is answered.
+      if (request.limit === 1) {
+        await calm();
+        daemon.ask("phone", "Between", "Two");
+      }
+      return daemon.page(request);
+    },
+  });
+  await conversation.open();
+  await conversation.connected("phone");
+  conversation.lost();
+  const { afterSequence } = await conversation.next();
+  expect(afterSequence).toBe(3);
+  void conversation.connected("phone");
+  for (const event of daemon.eventsOf("phone", afterSequence)) conversation.event(event);
+  await calm();
+  expect(lines()).toEqual(["First", "One", "Between", "Two"]);
+});
+
+test("the app hears of its own work that ended while it was away", async () => {
+  const { daemon, conversation, missed } = setup();
+  daemon.ask("phone", "Job");
+  await conversation.open();
+  await conversation.connected("phone");
+  conversation.lost();
+  daemon.add("phone", "TaskCompleted", {}, { taskId: "Job" });
+  daemon.ask("mac", "Elsewhere", "Done");
+  const { afterSequence } = await conversation.next();
+  // The connection will not send it again.
+  expect(afterSequence).toBe(2);
+  expect(missed).toEqual(["TaskCompleted"]);
+  await conversation.connected("phone");
+  for (const event of daemon.ask("phone", "On the connection")) conversation.event(event);
+  await calm();
+  expect(missed).toEqual(["TaskCompleted"]);
+});
+
+const shownCall = (callId = "call"): SessionCall =>
+  roots.lastElement().props.calls.find((call: SessionCall) => call.callId === callId);
+
+test("an answer that was on its way does not put a call back to what it was", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  daemon.ask("phone", "Old", "Yes");
+  const running = callAt(daemon.clock + 60_000, { endedAt: null });
+  const ended = callAt(daemon.clock + 60_000, { brief: { state: "ready", text: "All booked" } });
+  daemon.call("mac", running);
+  for (let day = 1; day <= 45; day++) daemon.ask("phone", `Ask ${day}`, `Say ${day}`);
+  let slow = Promise.resolve();
+  const { conversation, network } = setup({
+    daemon,
+    page: async (request) => {
+      const page = await daemon.page(request);
+      await slow;
+      return page;
+    },
+  });
+  daemon.listen((message) => network.isUp && conversation.message(message));
+  await conversation.open();
+  await conversation.connected("phone");
+  await calm();
+  expect(shownCall()).toBeUndefined();
+
+  // An older page that was asked for before the call ended.
+  let answer = Promise.withResolvers<void>();
+  slow = answer.promise;
+  const older = conversation.older(false);
+  await calm();
+  daemon.call("mac", ended);
+  answer.resolve();
+  await older;
+  await calm();
+  expect(shownCall()).toMatchObject({ endedAt: ended.endedAt, brief: { state: "ready" } });
+
+  // The newest one, for a chat that is read anew.
+  answer = Promise.withResolvers<void>();
+  slow = answer.promise;
+  const next = callAt(daemon.clock + 60_000, { callId: "next", endedAt: null });
+  daemon.call("mac", next);
+  conversation.message({ type: "conversation.reload" });
+  await calm();
+  daemon.call("mac", { ...next, endedAt: new Date(daemon.clock + 90_000).toISOString() });
+  answer.resolve();
+  await calm();
+  expect(shownCall("next").endedAt).not.toBeNull();
+});
+
+test("a call state that waited for the updates does not replace the newer one in them", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  daemon.ask("phone", "First", "One");
+  const { conversation } = setup({ daemon });
+  await conversation.open();
+  const running = callAt(daemon.clock, { endedAt: null });
+  daemon.call("mac", running);
+  daemon.call("mac", callAt(daemon.clock));
+  const caughtUp = conversation.connected("phone");
+  conversation.message({ type: "conversation.call", sessionId: "mac", call: running });
+  await caughtUp;
+  await calm();
+  expect(shownCall().endedAt).not.toBeNull();
+});
+
+test("a call that began many requests ago has its card as soon as something is said on it", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  const running = callAt(daemon.clock, { endedAt: null });
+  daemon.call("mac", running);
+  daemon.clock += 60_000;
+  const say = (turn: string, text: string) =>
+    daemon.add(
+      "mac",
+      "AssistantTurnFinal",
+      { turnId: turn, text },
+      { eventId: voiceTurnId("voice", "assistant", daemon.clock), source: "openai" },
+    );
+  say("t1", "Shall I read it?");
+  for (let day = 1; day <= 45; day++) daemon.ask("phone", `Ask ${day}`, `Say ${day}`);
+  const { conversation } = setup({ daemon });
+  daemon.listen(conversation.message);
+  await conversation.open();
+  await conversation.connected("phone");
+  await calm();
+  expect(lines()).not.toContain("call:call");
+  const asked = daemon.requests.length;
+  say("t2", "Still there?");
+  await calm();
+  say("t3", "Hello?");
+  await calm();
+  expect(lines().filter((line) => line === "call:call")).toHaveLength(1);
+  // What is said on a call is in its card.
+  expect(lines()).not.toContain("Still there?");
+  expect(lines()).not.toContain("Hello?");
+  expect(daemon.requests.slice(asked)).toEqual(["page 40"]);
+  // Reading anew forgets the card, and the call goes on.
+  for (let day = 1; day <= 45; day++) daemon.ask("phone", `Then ${day}`, `So ${day}`);
+  conversation.message({ type: "conversation.reload" });
+  await calm();
+  say("t4", "And now?");
+  await calm();
+  expect(lines()).toContain("call:call");
+  expect(lines()).not.toContain("And now?");
+  daemon.call("mac", callAt(Date.parse(running.startedAt), { endedAt: new Date().toISOString() }));
+  await calm();
+  expect(shownCall().endedAt).not.toBeNull();
+});
+
+test("a position that no longer holds is no outage: the chat is read again from the newest page", async () => {
+  let readingSince: number | undefined;
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  for (let day = 1; day <= 150; day++)
+    daemon.ask(day % 2 ? "phone" : "mac", `Ask ${day}`, `Say ${day}`);
+  const positions: (string | undefined)[] = [];
+  const { conversation, reaches } = setup({
+    daemon,
+    readingSince: () => readingSince,
+    page: (request) => {
+      positions.push(request.before);
+      return daemon.page(request);
+    },
+  });
+  await conversation.open();
+  await conversation.connected("phone");
+  await conversation.older(false);
+  readingSince = Date.parse("2026-12-01T09:00:00Z") + 230 * 60_000;
+  // Nothing has told this device yet.
+  daemon.delete("mac");
+  expect(await conversation.older(false)).toBe(false);
+  await calm();
+  expect(lines()).toContain("Ask 77");
+  expect(lines().at(-1)).toBe("Say 149");
+  expect(roots.lastElement().props.older).not.toBe("failed");
+  expect(new Set(positions.filter(Boolean)).size).toBe(positions.filter(Boolean).length);
+
+  // Also between two pages of one reading, and while something is searched for.
+  daemon.requests.length = 0;
+  readingSince = undefined;
+  conversation.message({ type: "conversation.reload" });
+  await calm();
+  daemon.delete("nobody");
+  expect(await conversation.find({ sessionId: "phone", at: 0, sequence: 1 })).toBe("shown");
+  expect(lines()).toContain("Ask 1");
+  expect(reaches).toEqual(["fine"]);
+});
+
+test("a daemon that refuses every position is not asked over and over", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  for (let day = 1; day <= 60; day++) daemon.ask("phone", `Ask ${day}`, `Say ${day}`);
+  const { conversation } = setup({
+    daemon,
+    page: async (request) => {
+      const page = await daemon.page(request);
+      if (request.before) throw refusal(409);
+      return page;
+    },
+  });
+  await conversation.open();
+  await conversation.older(false);
+  await calm();
+  expect(roots.lastElement().props.older).toBe("more");
+  await conversation.older(false);
+  await calm();
+  expect(roots.lastElement().props.older).toBe("failed");
+  expect(daemon.requests).toEqual(["page 40", "older 40", "page 40", "older 40"]);
+  // Trying again begins with a new position.
+  await conversation.older(false);
+  await calm();
+  expect(roots.lastElement().props.older).toBe("more");
+  expect(daemon.requests.slice(4)).toEqual(["page 40"]);
+  expect(await conversation.find({ sessionId: "phone", at: 0, sequence: 1 })).toBe("unreachable");
+});
+
+test("something that is deleted between two pages of one reading begins it again", async () => {
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  for (let day = 1; day <= 60; day++) daemon.ask("phone", `Ask ${day}`, `Say ${day}`);
+  let deletions = 1;
+  const { conversation, reaches } = setup({
+    daemon,
+    readingSince: () => Date.parse("2026-12-01T09:00:00Z"),
+    page: async (request) => {
+      if (request.before && deletions-- > 0) daemon.delete("nobody");
+      return daemon.page(request);
+    },
+  });
+  await conversation.open();
+  await calm();
+  expect(lines()[0]).toBe("Ask 1");
+  expect(lines()).toHaveLength(120);
+  expect(daemon.requests).toEqual(["page 40", "older 100", "page 40", "older 100"]);
+  expect(reaches).toEqual(["fine"]);
+});
+
+test("a daemon that is too old is asked to be updated, and the chat goes on by itself after that", async () => {
+  let isOld = true;
+  const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+  daemon.ask("phone", "First", "One");
+  const { conversation, reaches } = setup({
+    daemon,
+    page: async (request) => {
+      if (isOld) throw refusal(404);
+      return daemon.page(request);
+    },
+  });
+  void conversation.open();
+  await calm();
+  expect(lines()).toHaveLength(1);
+  expect(lines()[0]).toContain("needs an update");
+  await expect(Promise.race([conversation.next(), calm().then(() => "waits")])).resolves.toBe(
+    "waits",
+  );
+  isOld = false;
+  await Bun.sleep(31_000);
+  expect(lines().slice(0, 2)).toEqual(["First", "One"]);
+  expect(reaches.slice(0, 3)).toEqual(["fine", "outdated", "fine"]);
+});
+
+test("a message that was reported late is found by its place in its leg", async () => {
+  const { daemon, conversation } = setup();
+  const [asked] = daemon.ask("mac", "Long ago", "One");
+  for (let day = 1; day <= 150; day++) daemon.ask("phone", `Ask ${day}`, `Say ${day}`);
+  await conversation.open();
+  await calm();
+  const { sequence } = asked!;
+  // The time is that of the notification.
+  expect(await conversation.find({ sessionId: "mac", at: daemon.clock, sequence })).toBe("shown");
+  expect(lines()).toContain("Long ago");
+  expect(await conversation.find({ sessionId: "deleted", at: daemon.clock, sequence })).toBe(
+    "gone",
+  );
 });

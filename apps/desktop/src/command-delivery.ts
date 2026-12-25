@@ -1,4 +1,5 @@
 import type { CommandEnvelope } from "@overseer/protocol";
+import { Interrupted, NeverArrived, type MessageCommand } from "@overseer/ui/outbox";
 import type { ControlIdentity } from "./desktop-state.ts";
 
 export type SendResult = Awaited<ReturnType<typeof window.overseer.control.send>>;
@@ -9,6 +10,10 @@ export type SendResult = Awaited<ReturnType<typeof window.overseer.control.send>
  */
 const isUnknownThere = ({ reason }: SendResult) => !!reason?.includes("Stale connection epoch");
 
+/** The daemon did not get to it, or nobody heard what it said. */
+const isUndecided = ({ uncertain, code }: SendResult) =>
+  uncertain || code === "disconnected" || code === "unavailable";
+
 /**
  * Sends commands so that a lost answer never runs one twice. The daemon keeps a receipt for each
  * command ID and repeats the outcome for exactly the same envelope. So the first one is asked about
@@ -18,6 +23,8 @@ export function createCommandDelivery(options: {
   send(message: unknown): Promise<SendResult>;
   /** A new connection to the leg that a command was sent to. */
   reconnect(command: CommandEnvelope): Promise<ControlIdentity>;
+  /** A message got no answer, so the connection may be dead without anybody having heard of it. */
+  unanswered(): void;
 }) {
   const { send } = options;
 
@@ -54,6 +61,20 @@ export function createCommandDelivery(options: {
       const receipt = await send({ type: "client.command.lookup", command });
       if (!receipt.sent) throw unclear(receipt.reason);
       return receipt;
+    },
+    /**
+     * Sends a message of the outbox, for the first time or again, as `send` of `createOutbox` says.
+     * `epoch` is that of the connection of now, which has to be one to the leg of the command.
+     */
+    async deliverMessage(command: MessageCommand, epoch: number): Promise<void> {
+      // What the daemon can have from an earlier connection, it only looks up.
+      const isEarlier = command.connectionEpoch < epoch;
+      const result = await send(isEarlier ? { type: "client.command.lookup", command } : command);
+      if (result.sent) return;
+      const reason = result.reason ?? "Your message could not be sent.";
+      if (result.uncertain) options.unanswered();
+      if (isUndecided(result)) throw new Interrupted(reason);
+      throw isEarlier ? new NeverArrived(reason) : new Error(reason);
     },
   };
 }

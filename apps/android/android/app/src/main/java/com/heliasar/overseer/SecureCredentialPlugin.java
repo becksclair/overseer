@@ -87,7 +87,9 @@ public class SecureCredentialPlugin extends Plugin {
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
         "analysis-mode.set", "analysis-mode.select", "analysis-mode.action", "phone_inbox.request",
-        "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
+        "phone_line.active_call.get", "phone_line.active_call.whisper", "phone_line.active_call.hangup",
+        "phone_line.active_call.take_over",
+        "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief", "conversation.seen",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "client.live_video.stats"
     );
@@ -311,7 +313,12 @@ public class SecureCredentialPlugin extends Plugin {
     private void clearEnrollment(DeviceConfig device, boolean revoke) throws Exception {
         PhoneInboxNotifications.clear(getContext());
         WearPhoneService.clearEnrollment(getContext(), device, () -> {
-            if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null);
+            if (revoke) try {
+                execute(device, "/v1/android/devices/self", "DELETE", null);
+            } catch (HttpStatusException refused) {
+                // Revoked elsewhere before.
+                if (refused.code != 401) throw refused;
+            }
             preferences().edit().remove(VALUE).commit();
             return null;
         });
@@ -500,7 +507,7 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    private static String safeCode(Exception error) {
+    static String safeCode(Exception error) {
         String value = error.getMessage();
         return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
     }
@@ -958,8 +965,7 @@ public class SecureCredentialPlugin extends Plugin {
     public void revoke(PluginCall call) {
         io.execute(() -> {
             try {
-                DeviceConfig value = config();
-                clearEnrollment(value, true);
+                clearEnrollment(config(), !Boolean.TRUE.equals(call.getBoolean("local")));
                 JSObject result = new JSObject();
                 result.put("revoked", true);
                 call.resolve(result);

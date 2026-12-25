@@ -9,9 +9,12 @@ import Foundation
     "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
     "analysis-mode.set", "analysis-mode.select", "analysis-mode.action",
     "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
+    "conversation.seen",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "client.live_video.stats", "phone_inbox.request",
+    "phone_line.active_call.get", "phone_line.active_call.whisper",
+    "phone_line.active_call.hangup", "phone_line.active_call.take_over",
   ]
 
   private weak var plugin: DevicePlugin?
@@ -140,8 +143,8 @@ import Foundation
         stopCalendar()
         plugin?.locality.cancel()
         let status = (current.response as? HTTPURLResponse)?.statusCode ?? 0
-        let code = current.closeCode.rawValue
-        let terminal = refused || [4003, 1008, 1009].contains(code) || [401, 403].contains(status)
+        let code = status >= 400 ? status : current.closeCode.rawValue
+        let terminal = refused || [4003, 1008, 1009, 401, 403].contains(code)
         plugin?.notifyListeners(
           "controlStatus", data: ["state": "closed", "terminal": terminal, "code": code])
         guard established && !terminal else {

@@ -218,7 +218,15 @@ try {
     const [place, its] = await openDesktop(viewport, sampleConversation(MAC, PHONE));
     const picture = (what) =>
       place.screenshot({ path: join(output, `${engine.name()}-one-${what}.png`) });
-    const check = { served: its, theme: theme(place), elsewhere: PHONE, name };
+    const connection = "#connection-status";
+    const check = {
+      served: its,
+      theme: theme(place),
+      own: MAC,
+      elsewhere: PHONE,
+      connection,
+      name,
+    };
     await proveOneConversation(place, { ...check, picture });
     const own = { ...check, picture: (what) => picture(`${name}-${what}`) };
     await closeSettings(place);

@@ -143,6 +143,8 @@ type ControlSendResult = {
   outcome?: unknown;
   uncertain?: boolean;
   reason?: string;
+  /** The one of the daemon's refusal, or `disconnected`. */
+  code?: string;
 };
 
 type PendingControlCommand = {
@@ -1972,6 +1974,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         pending.resolve({
           sent: false,
           reason: message.error?.message ?? "control command failed",
+          code: message.error?.code,
         });
         return;
       }
@@ -2069,7 +2072,7 @@ function sendControlFrame(socket: WebSocketClient, payload: unknown): Promise<Co
 ipcMain.handle("control-send", (event, message) => {
   const record = controlSockets.get(event.sender.id);
   if (!record || record.socket.readyState !== WebSocketClient.OPEN)
-    return { sent: false, reason: "control is disconnected" };
+    return { sent: false, code: "disconnected", reason: "control is disconnected" };
   const payload = JSON.stringify(message);
   if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
   if (message?.type === "btw.ask" || message?.type === "btw.cancel") {
@@ -2156,7 +2159,7 @@ ipcMain.handle("control-send", (event, message) => {
       if (!error) return;
       clearTimeout(timer);
       record.pending.delete(commandId);
-      resolve({ sent: false, reason: error.message });
+      resolve({ sent: false, code: "disconnected", reason: error.message });
     });
   });
 });

@@ -95,12 +95,13 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
     text: "> Quoted line\n\nYeah, lets do that.",
     createdAt: "2026-11-27T19:04:00.000Z",
   };
-  const message = (copy: boolean) =>
+  const message = (copy: boolean, timed = false) =>
     renderToStaticMarkup(
       <Message
         row={row}
         options={{}}
         copy={copy}
+        timed={timed}
         entering={false}
         actionsVisible={false}
         onRevealActions={() => {}}
@@ -111,10 +112,12 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
   expect(html).toContain('aria-label="You"');
   expect(html).not.toContain("<time");
   expect(html).not.toContain(">You<");
-  expect(html).toContain('data-copyable="true"');
+  expect(html).toContain('data-meta="true"');
   expect(html).toContain('</div></div><div class="chat-message-meta"><button');
   expect(message(false)).not.toContain("<button");
   expect(message(false)).not.toContain("chat-message-meta");
+  expect(message(false, true)).toContain('<time dateTime="2026-11-27T19:04:00.000Z"');
+  expect(message(false, true)).toContain('data-meta="true"');
 });
 
 test("assistant messages use the configured assistant name", () => {
@@ -194,7 +197,6 @@ const say = (id: string, createdAt?: string): IdentifiedRow => ({
   text: id,
   createdAt,
 });
-const today = new Date(2026, 10, 28, 23, 0);
 const shape = (entries: FeedEntry[]) =>
   entries.map((entry) =>
     "role" in entry
@@ -212,7 +214,8 @@ test("dividers mark new days and silences of three hours or more", () => {
     say("untimed"),
     say("d", local(29, 0, 1)),
   ];
-  expect(shape(withTimeDividers(rows, today))).toEqual([
+  expect(shape(withTimeDividers(rows))).toEqual([
+    "time:a day",
     "a",
     "b",
     "time:c",
@@ -220,10 +223,6 @@ test("dividers mark new days and silences of three hours or more", () => {
     "untimed",
     "time:d day",
     "d",
-  ]);
-  expect(shape(withTimeDividers([say("old", local(20, 9))], today))).toEqual([
-    "time:old day",
-    "old",
   ]);
 });
 
@@ -432,8 +431,8 @@ test("cards are placed by time, also between and after rows without a time", () 
 
 test("a silence is measured from the end of a call, and a card divides grouped work", () => {
   const long = call("long", local(28, 9), { endedAt: local(28, 13) });
-  const entries = withTimeDividers(withCallCards([say("next", local(28, 14))], [long]), today);
-  expect(shape(entries)).toEqual(["call:long", "next"]);
+  const entries = withTimeDividers(withCallCards([say("next", local(28, 14))], [long]));
+  expect(shape(entries)).toEqual(["time:call:long day", "call:long", "next"]);
   const split = groupRows(
     withCallCards(
       [work("w1", local(28, 9)), work("w2", local(28, 9, 20))],
@@ -449,7 +448,7 @@ test("a row updated hours later keeps its first place in time", () => {
     { ...say("work", local(28, 18)), firstCreatedAt: local(28, 9, 1) },
     say("b", local(28, 9, 2)),
   ];
-  expect(shape(withTimeDividers(rows, today))).toEqual(["a", "work", "b"]);
+  expect(shape(withTimeDividers(rows))).toEqual(["time:a day", "a", "work", "b"]);
 });
 
 const work = (id: string, createdAt: string): IdentifiedRow => ({
@@ -465,24 +464,24 @@ const agent = (id: string, createdAt: string): IdentifiedRow => ({
 });
 
 test("a divider splits grouped work, and never dangles after a joined subagent card", () => {
-  const split = groupRows(
-    withTimeDividers([work("w1", local(28, 9)), work("w2", local(28, 13))], today),
-  );
-  expect(split.map((item) => item.kind)).toEqual(["work", "time", "work"]);
+  const split = groupRows(withTimeDividers([work("w1", local(28, 9)), work("w2", local(28, 13))]));
+  expect(split.map((item) => item.kind)).toEqual(["time", "work", "time", "work"]);
   const joined = groupRows(
-    withTimeDividers([agent("s1", local(28, 9)), agent("s2", local(28, 13))], today),
+    withTimeDividers([agent("s1", local(28, 9)), agent("s2", local(28, 13))]),
   );
-  expect(joined.map((item) => item.kind)).toEqual(["agents"]);
+  expect(joined.map((item) => item.kind)).toEqual(["time", "agents"]);
 });
 
-test("divider labels name the day and the time", () => {
-  const at = new Date(2026, 10, 28, 19, 8).getTime();
-  const time = new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  const base = { kind: "time" as const, id: "d", at };
-  const now = new Date(2026, 10, 28);
-  expect(formatDividerLabel({ ...base, newDay: false }, now)).toBe(time);
-  expect(formatDividerLabel({ ...base, newDay: true }, now)).toContain("28");
-  expect(formatDividerLabel({ ...base, newDay: true }, new Date(2027, 0, 2))).toContain("2026");
+test("a heading names the day in the language of the owner", () => {
+  const at = new Date(2026, 10, 28, 19, 5).getTime();
+  const label = (now: Date, language: string, newDay = true) =>
+    formatDividerLabel({ at, newDay }, now, language);
+  expect(label(new Date(2026, 10, 28, 23, 59), "en-GB")).toBe("Today · 19:05");
+  expect(label(new Date(2026, 10, 29, 0, 1), "en-GB")).toBe("Yesterday · 19:05");
+  expect(label(new Date(2026, 10, 29, 0, 1), "de")).toBe("Gestern · 19:05");
+  expect(label(new Date(2026, 10, 30), "en-GB")).toBe("Sat 28 Nov · 19:05");
+  expect(label(new Date(2027, 0, 2), "en-GB")).toBe("Sat, 28 Nov 2026 · 19:05");
+  expect(label(new Date(2026, 10, 30), "en-GB", false)).toBe("19:05");
 });
 
 const inFeed = {

@@ -1,22 +1,44 @@
 import { memo } from "react";
 import { renderWorkLabel } from "../chat-events.ts";
-import type { TimeDivider, WorkElsewhere } from "./model.ts";
+import { calendarDayIndex, type TimeDivider, type WorkElsewhere } from "./model.ts";
 
+/** Today and yesterday by their names, any other day by its date. */
+function dayName(date: Date, now: Date, language?: string): string {
+  const ago = calendarDayIndex(now) - calendarDayIndex(date);
+  if (ago === 0 || ago === 1) {
+    const names = new Intl.RelativeTimeFormat(language, { numeric: "auto" });
+    const name = names.format(ago ? -1 : 0, "day");
+    return name.charAt(0).toLocaleUpperCase(language) + name.slice(1);
+  }
+  return date.toLocaleDateString(language, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}
+const timeOfDay = (date: Date, language?: string) =>
+  date.toLocaleTimeString(language, { hour: "numeric", minute: "2-digit" });
+
+/** In the time zone of this device, and in its language unless another one is given. */
 export function formatDividerLabel(
-  divider: Pick<TimeDivider, "at" | "newDay">,
+  { at, newDay }: Pick<TimeDivider, "at" | "newDay">,
   now: Date = new Date(),
+  language?: string,
 ): string {
-  const date = new Date(divider.at);
-  const day = divider.newDay
-    ? date.toLocaleDateString(undefined, {
-        weekday: "short",
-        month: "short",
-        day: "numeric",
-        ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
-      })
-    : undefined;
-  const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  return [day, time].filter(Boolean).join(" · ");
+  const date = new Date(at);
+  const time = timeOfDay(date, language);
+  return newDay ? `${dayName(date, now, language)} · ${time}` : time;
+}
+
+/** When a message was said. A screen reader always finds it, also while nobody sees it. */
+export function MessageTime({ at }: { at: number }) {
+  const date = new Date(at);
+  return (
+    <time dateTime={date.toISOString()} title={date.toLocaleString()}>
+      {timeOfDay(date)}
+    </time>
+  );
 }
 
 export const TimeDividerRow = memo(function TimeDividerRow({
@@ -31,8 +53,10 @@ export const TimeDividerRow = memo(function TimeDividerRow({
   return (
     <div
       className="chat-divider"
-      role="separator"
-      aria-label={label}
+      // A screen reader can go from one day to the next.
+      {...(divider.newDay
+        ? { role: "heading", "aria-level": 3 }
+        : { role: "separator", "aria-label": label })}
       data-entering={entering || undefined}
     >
       <time dateTime={date.toISOString()} title={date.toLocaleString()}>

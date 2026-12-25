@@ -373,6 +373,7 @@ interface Window {
         duplicate?: boolean;
         uncertain?: boolean;
         reason?: string;
+        code?: string;
         outcome?: unknown;
       }>;
       disconnect(): Promise<{ disconnected: boolean }>;
