@@ -43,7 +43,7 @@ There is one copy of each result, so a correction or a withdrawal has one place 
 results into the pointers would add a second copy, and that index deliberately carries no content.
 
 The Brain gets a result from the tool call that waited for it. If the worker ran in the background,
-the next Brain turn carries it in `background`, which is untrusted and stays out of memory capture.
+the next Brain turn carries it in `background`, which is untrusted. Memory capture never saves it.
 It is read when the turn is admitted, after the sign-in check, so a result withdrawn during that wait
 stays out. It counts as told only after the Brain accepts the turn, and that survives a restart.
 

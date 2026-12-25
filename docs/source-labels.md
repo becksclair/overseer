@@ -33,7 +33,7 @@ A finished reply is saved with its labels, unless its context holds something ke
 
 ### Index
 
-Title and summary show on calls for the owner's own calls whose sources are known, and for `owner_memory` pointers. Everything else stays a handle.
+Title and summary show on calls for the owner's own calls whose sources are known, and for `owner_memory` pointers. Everything else stays a handle. The titles have their own budget of 2,400 bytes on top of the one for handles, so they displace none. A title from another session lends its kinds to the call, as carried labels without names or IDs.
 
 The Brain keeps today's handles, byte for byte. Its titles move to stage 3. Today it does legwork for the voice and has handles, peek and search. The index matters to it once it is the main thread, which gets its own shape then. Showing titles now would mean blanking inputs and reasoning run by run after a withdrawal, the piecemeal editing that #612 abandoned because it kept leaking. It would also add approval cards and block `node_repl`.
 
@@ -48,6 +48,8 @@ Titles go into the voice context, fenced, and are checked again before every sen
 **Limit.** A call can put a title into a request to the Brain. That request is what was said, so it stays after the withdrawal.
 
 ## Raw outside text
+
+**Not built yet.** Replacing a tool result changes a thread that holds reasoning blocks. A real request to each provider must first show that it accepts such a thread, and that the model opens the handle when it needs the detail.
 
 After its turn, an outside tool result becomes a stub with source, time and a handle. `peek_context` opens the handle from the thread's own local record, so prompt and tool definitions stay the same. It returns the original label and fence, and still counts as outside text for authority. The record behind the stub goes when the thread is cut or the source is withdrawn. Helper reports stay. The prompt changes once, from that result on. Threads without outside results are untouched.
 
@@ -71,5 +73,6 @@ One additive step after the existing backup. Old pointers and recaps stay unknow
 4. Memory: the rule, the claim line, recall.
 5. Titles on calls.
 6. A check for a development memory bank.
-7. Raw outside text becomes a pointer, once each provider has been shown to accept such a thread.
-8. Measure again. Update the ADR and README.
+7. Update the README and this document.
+
+Raw outside text follows once the provider check above has passed.

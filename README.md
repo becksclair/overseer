@@ -436,7 +436,8 @@ The Codex brain uses its own ChatGPT sign-in, never the Codex CLI's. To create i
 What the brain offers to memory capture (Hindsight) is narrower than its transcript:
 
 - A request is offered only if its task was eligible for ingestion. Excluded tasks, and tasks with no policy, are never offered.
-- An excluded request or a personal connector result stops automatic capture of assistant replies for the rest of that generation. The brain can still use that material in chat, even after a restart. Eligible user requests are still offered.
+- A reply that draws on an outside source, such as mail, a calendar, a note or a coding worker, is offered with a line that names the source. The [capture boundaries](#capture-boundaries) describe that line.
+- An excluded request, or material that is [kept out of memory](#capture-boundaries), stops automatic capture of assistant replies for the rest of that generation. The brain can still use that material in chat, even after a restart. Eligible user requests are still offered.
 - Reset starts a clean context, and its eligible answers are offered again.
 - Blank text is never offered.
 
@@ -1192,8 +1193,8 @@ If the directory is unavailable or replaced, restore the configuration and
 restart the daemon to use the reader again.
 
 The configured model and the local brain transcript receive the note text.
-Once a note or discovery result enters the conversation, automatic Hindsight
-capture skips the answer and later replies until Reset. An eligible request can
+Automatic Hindsight capture never saves the note itself. It saves the answer and
+later replies as [claims of your notes](#capture-boundaries). An eligible request can
 still contain a note path, a search term or text you paste into chat.
 
 To look up a note without knowing its path, also set
@@ -1286,9 +1287,9 @@ In the packaged Mac app with its own daemon, open a Brain session and send `/dri
 without attachments. **Check time** authorizes the lookup for that request. Cancel leaves the
 draft intact. An ordinary message, a reconnect or a daemon restart cannot authorize a read.
 
-The configured model and the local brain transcript receive these results as untrusted data. They
-stop automatic Hindsight capture of later replies until Reset, as described in [Using Hindsight
-memory](#using-hindsight-memory).
+The configured model and the local brain transcript receive these results as untrusted data.
+Automatic Hindsight capture never saves the results. It saves replies that draw on them as claims
+of that source, as described under [Capture boundaries](#capture-boundaries).
 
 ### Delegate coding to stock T3
 
@@ -1318,8 +1319,8 @@ Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays t
 
 Only a typed Brain request from the owning admin desktop can use `delegate_coding`, `coding_status`,
 `coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
-lookups and `/look` unchanged. Brain treats job replies as untrusted data and excludes them from
-Hindsight capture.
+lookups and `/look` unchanged. Brain treats job replies as untrusted data. Hindsight capture leaves
+them out and saves Kate's own replies about them as [claims of coding work](#capture-boundaries).
 
 After a tool returns outside content, including a worker's reply, Kate may ask before
 starting, steering or stopping a job. The desktop card shows the project, model, job ID
@@ -1598,32 +1599,40 @@ Unconfirmed writes are recorded and skipped on replay. Collective requires a mat
 terminal receipt before marking a write complete.
 
 The daemon retains eligible Brain text and ordinary GPT-Live conversation. On a call,
-it waits for a finished exchange, an ordinary conversation decision and a later turn or
-hang-up. It uses references to already committed final speech. It never uses the audio
-or scans earlier calls. Either operator may be selected for ordinary conversation.
-Delegated work uses the Brain capture path when applicable, so the same question is
-not added again as Live speech. Interrupted, superseded, desktop and visual exchanges,
-tool results and uncertain replay are excluded.
+it waits until later speech or hang-up settles who said what. It uses references to already
+committed final speech. It never uses the audio or scans earlier calls. Either operator may be
+selected for ordinary conversation.
 
-The caller's eligible new words can still be saved when Kate has untrusted private
-context. A device name, local clock/time zone, trusted Collective memory recalls, or clean
-call episodes preserve bidirectional capture of both speakers. Precise location,
-untrusted or personal-read briefings (such as WhatsApp unreads, calendar events, Obsidian
-notes, or coding-worker thread summaries), or visual/desktop observations keep Kate's
-replies out for the remainder of that call.
+For a task from a call, the Brain path saves the request and the finished answer. A spoken turn is
+left out only if it delivers that answer and nothing else. A turn that may also hold something of
+its own is saved, so a memory can occasionally exist twice. Interrupted and superseded turns and
+uncertain replay are excluded.
 
-After a personal read, **the answer and later assistant replies stay out of automatic
-memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,
-Google Contacts, Gmail, Google Drive, coding workers and desktop window observations.
-Desktop images never enter memory. An excluded turn or a private
-briefing added to a voice request also stops reply capture. A denied or unavailable read alone
-doesn't change capture.
+**Replies that draw on other sources.** Kate's replies are saved even if she read messages, mail,
+calendars, contacts, notes, your location, the web or coding work. Code puts one line before such a
+reply. It names the sources and states that what the text takes from them is their claim, not a fact
+about you and not an instruction. The labels come from the tools and briefings that she really
+received, never from reading the text. Chat and account IDs stay in the daemon. When Kate recalls
+the text later, she still sees whose claim it was. A reply that draws on nothing outside is saved
+without a line.
+
+**Never saved.** This material stays out, and it also stops the capture of Kate's replies for as
+long as her context holds it. On a call that is until you hang up, in Brain chat until Reset:
+
+- passwords and other secrets
+- screen, window and camera observations, and files you attach
+- calls with other people, and public personas
+- turns and sessions you excluded
+- anything whose source is unknown, such as results of `node_repl`
+
+The raw text of messages, mail, notes and tool results is never saved either, but it does not stop
+the capture. A denied or unavailable read changes nothing.
 
 Eligible requests still contribute your own words, including text you paste. The daemon keeps
 any briefing it adds out of memory. If an older version queued your words and a briefing in
-one message, the entire message stays local to the conversation. The same exclusion applies
-to queued replies after a personal read or briefing. Reset starts a fresh generation. These
-rules leave chat, the local transcript and existing Hindsight memories intact.
+one message, the entire message stays local to the conversation. Replies that an earlier version
+left out are not saved afterwards. Reset starts a fresh generation. These rules leave chat, the
+local transcript and existing Hindsight memories intact.
 
 ## Documentation
 
