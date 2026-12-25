@@ -6005,10 +6005,10 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
       );
       original.socket.close();
       await closed;
+      // The job goes on while the app is away, until another connection takes the call's place.
       expect(
         await foreground.invoke("list_watch_rules", {}, { toolCallId: "after-disconnect" }),
-      ).toMatchObject({ kind: "denied" });
-      // The job goes on without the call, so it can still look up its own context.
+      ).toEqual({ kind: "result", rules: rule ? [rule] : [] });
       expect(
         await foreground.invoke("search_pointers", { query: "watch" }, { toolCallId: "ongoing" }),
       ).toMatchObject({ kind: "ok" });
@@ -7154,23 +7154,23 @@ test("a draft card sends only the owner's exact revision through the configured 
       outcome: "sent",
     });
 
-    // Another client taking the session revokes the open draft for everyone.
-    const revoked = tools.invoke("draft_message", { ...message, body: "Second draft." }, toolCall);
+    // The draft stays open when the desktop app comes back on another connection.
+    const kept = tools.invoke("draft_message", { ...message, body: "Second draft." }, toolCall);
     let second = await readDraftCard(owner);
     while (second?.state !== "pending") second = await readDraftCard(owner);
     other.socket.send(JSON.stringify({ type: "resume", ...session }));
     const resumed = await other.type("session");
-    expect(await readDraftCard(other)).toBeNull();
-    expect(await revoked).toEqual({ kind: "denied", reason: "Tool binding is no longer active" });
+    expect(await readDraftCard(other)).toEqual(second);
     const secondSend = {
       draftId: second.draftId,
       revision: 1,
       revisionHash: second.revisionHash,
       action: "send",
     };
-    // Under the connection that had the card.
+    // Under the connection that is gone.
     other.socket.send(JSON.stringify(respond("send-after-handoff", secondSend)));
     expect(await answerTo(other, "send-after-handoff")).toMatchObject({ type: "error" });
+    expect(deliveries).toHaveLength(1);
     other.socket.send(
       JSON.stringify({
         ...respond("send-from-other", secondSend),
@@ -7178,10 +7178,11 @@ test("a draft card sends only the owner's exact revision through the configured 
       }),
     );
     expect(await answerTo(other, "send-from-other")).toMatchObject({
-      type: "error",
-      error: { message: expect.stringContaining("stale") },
+      type: "command",
+      outcome: { status: "succeeded" },
     });
-    expect(deliveries).toHaveLength(1);
+    expect(await kept).toMatchObject({ kind: "draft", outcome: "sent" });
+    expect(deliveries).toHaveLength(2);
   } finally {
     owner.socket.close();
     other.socket.close();
@@ -7309,9 +7310,8 @@ test("a client that reconnects during Send sees the settled draft outcome", asyn
     second = await Inbox.open(url, headers);
     second.socket.send(JSON.stringify({ type: "resume", ...session }));
     await second.type("session");
-    // The model's call ends with the old connection; only the send's settlement can update the card.
-    expect(await waiting).toMatchObject({ kind: "denied" });
     held.resolve();
+    expect(await waiting).toMatchObject({ kind: "draft", outcome: "sent" });
     let seen = await readDraftCard(second);
     while (seen?.state !== "resolved" || seen.outcome !== "sent")
       seen = await readDraftCard(second);
@@ -7330,7 +7330,7 @@ test("a client that reconnects during Send sees the settled draft outcome", asyn
   }
 });
 
-test("thread creation cannot transfer the submitting socket's tool authority", async () => {
+test("the desktop app keeps its tools when it reconnects during thread creation", async () => {
   const context = Promise.withResolvers<OperatorDispatchContext | undefined>();
   class CapturingOperator extends FakeOperator {
     override async dispatch(action: OperatorAction, dispatchContext?: OperatorDispatchContext) {
@@ -7358,7 +7358,7 @@ test("thread creation cannot transfer the submitting socket's tool authority", a
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
     manager.gate.resolve();
-    expect((await context.promise)?.tools).toBeUndefined();
+    expect((await context.promise)?.tools).toBeDefined();
     await until(() => runtime.ledger.taskDispatchForCommand(command.commandId)?.state === "active");
   } finally {
     manager.gate.resolve();
@@ -7717,7 +7717,7 @@ test.each(["desktop", "android"] as const)(
   },
 );
 
-test("a resumed socket needs a fresh approval, and another client's session sees no card", async () => {
+test("a card survives a reconnect, and another session cannot answer it as its own", async () => {
   const operator = new FakeOperator();
   const ledger = t3Ledger();
   const deviceId = crypto.randomUUID();
@@ -7785,20 +7785,21 @@ test("a resumed socket needs a fresh approval, and another client's session sees
     resumed.socket.send(JSON.stringify({ type: "resume", ...session }));
     const current = await resumed.type("session");
     expect(current.connectionEpoch).toBeGreaterThan(connectionEpoch);
-    expect(await desktop.type("action.approval")).toMatchObject({ approval: null });
-    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
+    const { approvalId } = proposed.approval;
+    const pending = { approval: { state: "pending", approvalId, args: { ruleId: rule.id } } };
+    expect(await resumed.type("action.approval")).toMatchObject(pending);
 
     const confirm = {
       ...dispatch,
       commandId: "delayed-confirm",
       eventId: "event-delayed-confirm",
       type: "ApprovalRespond",
-      payload: { approvalId: proposed.approval.approvalId, decision: "approve" },
+      payload: { approvalId, decision: "approve" },
     };
-    // Under the connection that had the card.
+    // Under the connection that is gone.
     resumed.socket.send(JSON.stringify(confirm));
     expect(await resumed.type("error")).toMatchObject({ commandId: confirm.commandId });
-    expect(await resumed.type("action.approval")).toMatchObject({ approval: null });
+    expect(await resumed.type("action.approval")).toMatchObject(pending);
     expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
     android.socket.send(
       JSON.stringify({
@@ -7814,34 +7815,24 @@ test("a resumed socket needs a fresh approval, and another client's session sees
     expect(await android.type("action.approval")).toMatchObject({ approval: null });
     expect(runtime.watchRules.findRule(rule.id)).toEqual(rule);
 
-    const fresh = runtime
-      .bindDaemonTools(sessionId, dispatch.commandId, "user")
-      .invoke("remove_watch_rule", { ruleId: rule.id });
-    if (fresh.kind !== "approval-required") throw new Error("Missing fresh approval");
-    expect(fresh.approval.approvalId).not.toBe(proposed.approval.approvalId);
-    expect(await resumed.type("action.approval")).toMatchObject({
-      approval: {
-        state: "pending",
-        approvalId: fresh.approval.approvalId,
-        args: { ruleId: rule.id },
-      },
-    });
     resumed.socket.send(
       JSON.stringify({
         ...confirm,
         commandId: "fresh-confirm",
         eventId: "event-fresh-confirm",
         connectionEpoch: current.connectionEpoch,
-        payload: { ...confirm.payload, approvalId: fresh.approval.approvalId },
       }),
     );
     expect(await resumed.type("command")).toMatchObject({
       commandId: "fresh-confirm",
       duplicate: false,
     });
-    expect(await resumed.type("action.approval")).toMatchObject({
-      approval: { outcome: "removed" },
-    });
+    for (;;) {
+      const { approval } = await resumed.type("action.approval");
+      if (approval?.state === "pending") continue;
+      expect(approval).toMatchObject({ outcome: "removed" });
+      break;
+    }
     expect(runtime.watchRules.findRule(rule.id)).toBeUndefined();
   } finally {
     desktop.socket.close();

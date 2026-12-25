@@ -656,6 +656,19 @@ export class ConversationReader {
   }
 
   /**
+   * Whether this device may show everything about a task, or undefined if the owner's chat has no
+   * such leg. In a leg with a secret, that is only what is known to be free of it.
+   */
+  showsTask(reader: Reader, sessionId: string, taskId: string): boolean | undefined {
+    const [leg] = this.#read(reader, sessionId).legs;
+    if (!leg) return;
+    const { database } = this.#options;
+    return (
+      !isKeptBack(leg, reader) || isFreeOfSecrets(database, sessionId, { eventId: taskId, taskId })
+    );
+  }
+
+  /**
    * How much of a leg the owner has read, given up to where this device has shown it. What the
    * device did not get is not read, so alerts to it go on.
    */

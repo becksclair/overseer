@@ -11,7 +11,15 @@ export const OPENAI_OUT_OF_CREDITS =
   "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
 import { sourcesSchema } from "./source-labels.ts";
 import { sessionCallSchema } from "./call-card.ts";
-import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
+import { actionApprovalControlMessageSchema } from "./action-approval.ts";
+import {
+  draftCardControlMessageSchema,
+  draftEditPayloadSchema,
+  draftRespondPayloadSchema,
+} from "./draft-card.ts";
+import { reminderCreateControlMessageSchema } from "./reminder-create.ts";
+import { reminderMoveControlMessageSchema } from "./reminder-move.ts";
+import { reminderPauseControlMessageSchema } from "./reminder-pause.ts";
 export {
   apparitionMarker,
   apparitionLayoutSchema,
@@ -3168,6 +3176,111 @@ export const conversationSeenSchema = z.strictObject({
   throughSequence: z.number().int().nonnegative(),
 });
 export type ConversationSeen = z.infer<typeof conversationSeenSchema>;
+
+/** A card that waits for the owner, as the leg that asked shows it. */
+const waitingCardSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("action"),
+    card: actionApprovalControlMessageSchema.shape.approval.unwrap(),
+  }),
+  z.object({ kind: z.literal("draft"), card: draftCardControlMessageSchema.shape.draft.unwrap() }),
+  z.object({
+    kind: z.literal("reminder.pause"),
+    card: reminderPauseControlMessageSchema.shape.pause.unwrap(),
+  }),
+  z.object({
+    kind: z.literal("reminder.create"),
+    card: reminderCreateControlMessageSchema.shape.create.unwrap(),
+  }),
+  z.object({
+    kind: z.literal("reminder.move"),
+    card: reminderMoveControlMessageSchema.shape.move.unwrap(),
+  }),
+  z.object({ kind: z.literal("approval"), card: eventPayloadSchemas.TaskApprovalRequired }),
+  z.object({ kind: z.literal("question"), card: eventPayloadSchemas.TaskQuestion }),
+]);
+const cardPlaceSchema = z.object({
+  /** The leg that asked. */
+  sessionId: z.string().min(1),
+  /** Of the approval, the draft or the question. */
+  cardId: z.string().min(1),
+  /** The device that holds the leg. */
+  device: conversationDeviceSchema.optional(),
+});
+export const conversationCardSchema = cardPlaceSchema
+  .extend({ taskId: z.string().min(1), connectionEpoch: z.number().int().positive() })
+  .and(waitingCardSchema);
+export type ConversationCard = z.infer<typeof conversationCardSchema>;
+
+/** Its text may repeat a secret, so it can only be answered on the device that holds the leg. */
+export const withheldCardSchema = cardPlaceSchema.extend({ isConnected: z.boolean() });
+export type WithheldCard = z.infer<typeof withheldCardSchema>;
+
+export const cardDecisionSchema = z.object({
+  sessionId: z.string().min(1),
+  cardId: z.string().min(1),
+  outcome: z.enum([
+    "approved",
+    "declined",
+    "answered",
+    "sending",
+    "sent",
+    "cancelled",
+    "failed",
+    /** It was answered, and nobody knows whether that had its effect. */
+    "uncertain",
+    /** It closed without an answer, because it expired or its request ended or changed. */
+    "closed",
+  ]),
+  /** The device it was answered on, if it is known. */
+  device: conversationDeviceSchema.optional(),
+});
+export type CardDecision = z.infer<typeof cardDecisionSchema>;
+
+/** Every app that starts or resumes with `conversationCards: 1` gets these. */
+export const conversationCardsMessageSchema = z.discriminatedUnion("type", [
+  /** All that waits in the legs that this connection does not hold. It replaces what came before. */
+  z.object({
+    type: z.literal("conversation.cards"),
+    /** The rest follows at once. A phone closes its connection on a frame that is too long. */
+    more: z.literal(true).optional(),
+    open: z.array(conversationCardSchema),
+    withheld: z.array(withheldCardSchema),
+    /** What became of the last card of each leg, also of the device's own, until the next one. */
+    decided: z.array(cardDecisionSchema),
+  }),
+  /** Instead of a receipt, for an answer to a card that was no longer open. */
+  z.object({
+    type: z.literal("conversation.decided"),
+    commandId: z.string().min(1),
+    decision: cardDecisionSchema,
+  }),
+]);
+export type ConversationCardsMessage = z.infer<typeof conversationCardsMessageSchema>;
+
+/**
+ * The owner answers a card of another leg on this device. The command names that leg and its
+ * connection, and comes from this device. `lookup` asks for the receipt and answers nothing.
+ */
+export const conversationAnswerSchema = z.strictObject({
+  type: z.literal("conversation.answer"),
+  command: z.unknown(),
+  lookup: z.boolean().optional(),
+});
+export type ConversationAnswer = Omit<z.infer<typeof conversationAnswerSchema>, "command"> & {
+  command: CommandEnvelope;
+};
+
+/**
+ * Whether the owner is at this device now, and the cards they have in front of them there. Sent
+ * whenever either changes, so that a card alerts them where they are, and not where they see it.
+ */
+export const conversationAttentionSchema = z.strictObject({
+  type: z.literal("conversation.attention"),
+  here: z.boolean(),
+  cards: z.array(z.string().min(1)),
+});
+export type ConversationAttention = z.infer<typeof conversationAttentionSchema>;
 
 /**
  * How the daemon closes a control connection once another one with the control token holds its leg.

@@ -38,12 +38,15 @@ export function createConversationFeed({
   ledger,
   conversation,
   listeners,
+  onTakenOut,
   onError,
 }: {
   ledger: Ledger;
   conversation: ConversationReader;
   /** Those that hold the current connection of their session. */
   listeners: () => Iterable<Listener>;
+  /** What is shown of these legs changed, or they are gone. */
+  onTakenOut?: (sessionIds: readonly string[]) => void;
   onError?: ((error: unknown) => void) | undefined;
 }) {
   const { database } = ledger;
@@ -83,6 +86,7 @@ export function createConversationFeed({
   function reload() {
     const due = reloads;
     reloads = [];
+    onTakenOut?.(due.flatMap(({ sessionIds }) => sessionIds));
     attempt(() => {
       for (const listener of others()) {
         const holds = (sessionId: string) =>

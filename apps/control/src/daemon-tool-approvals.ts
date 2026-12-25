@@ -6,7 +6,7 @@ import type { CommandOutcome, Ledger } from "./ledger.ts";
 import type { WatchRule, WatchRulesBroker } from "./watch-rules.ts";
 
 const APPROVAL_LIFETIME_MS = 2 * 60 * 1_000;
-/** A card for typed phone or tablet work also waits for an owner who left the app to come back. */
+/** A card that every device of the owner can answer also waits for them to come back to one. */
 export const RETURN_APPROVAL_LIFETIME_MS = 60 * 60 * 1_000;
 
 export type DaemonApprovalCommand = Extract<CommandEnvelope, { type: "ApprovalRespond" }>;
@@ -15,6 +15,11 @@ export interface DaemonToolOwner {
   sessionId: string;
   connectionEpoch: number;
   ownerId: string;
+  /**
+   * Set for a part of the one conversation that the desktop holds. Whichever desktop app is
+   * connected then has its cards and its work, so they do not end when another one takes over.
+   */
+  holder?: "desktop";
 }
 
 export interface DaemonToolScope extends DaemonToolOwner {
@@ -23,8 +28,8 @@ export interface DaemonToolScope extends DaemonToolOwner {
   threadGeneration: number;
   contextEpoch: number;
   /**
-   * The connection a request typed on an enrolled phone or tablet came in on. It identifies that
-   * request across reconnects, for as long as the same owner has the conversation.
+   * The connection that the owner's request came in on. It identifies that request across
+   * reconnects, and from one desktop app to the next, for as long as they have the conversation.
    */
   requestEpoch?: number;
 }
@@ -67,6 +72,13 @@ type ApprovalRow = {
 
 export { isDaemonApprovalId } from "@overseer/protocol";
 
+/** Whom a card belongs to. */
+export const cardHolder = ({ ownerId, holder }: DaemonToolOwner) => holder ?? ownerId;
+
+/** How long a card waits. One that ends with its connection waits only as long as it takes to read. */
+export const cardLifetime = ({ requestEpoch }: DaemonToolScope, toReadMs: number) =>
+  requestEpoch === undefined ? toReadMs : RETURN_APPROVAL_LIFETIME_MS;
+
 export function daemonToolScopeKey(scope: DaemonToolScope): string {
   return JSON.stringify([
     scope.sessionId,
@@ -75,7 +87,7 @@ export function daemonToolScopeKey(scope: DaemonToolScope): string {
     scope.threadGeneration,
     scope.contextEpoch,
     scope.requestEpoch ?? scope.connectionEpoch,
-    scope.ownerId,
+    cardHolder(scope),
   ]);
 }
 
@@ -191,9 +203,7 @@ export class DaemonToolApprovals {
         if (!rule || !ruleHash) return "missing";
 
         const approvalId = `daemon:watch:${randomUUID()}`;
-        const expiresAt =
-          now +
-          (scope.requestEpoch === undefined ? APPROVAL_LIFETIME_MS : RETURN_APPROVAL_LIFETIME_MS);
+        const expiresAt = now + cardLifetime(scope, APPROVAL_LIFETIME_MS);
         this.database
           .query(`
             INSERT INTO daemon_tool_approvals
@@ -204,7 +214,7 @@ export class DaemonToolApprovals {
             approvalId,
             scope.dispatchId,
             scope.sessionId,
-            scope.ownerId,
+            cardHolder(scope),
             key,
             ruleId,
             ruleHash,
@@ -232,7 +242,7 @@ export class DaemonToolApprovals {
         WHERE approval.session_id = ? AND approval.owner_id = ?
         ORDER BY approval.seq DESC LIMIT 1
       `)
-      .get(owner.sessionId, owner.ownerId);
+      .get(owner.sessionId, cardHolder(owner));
     if (!row || row.status === "superseded") return null;
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
@@ -402,7 +412,7 @@ export class DaemonToolApprovals {
       row.status === "superseded" ||
       row.session_id !== owner.sessionId ||
       row.session_id !== command.sessionId ||
-      row.owner_id !== owner.ownerId
+      row.owner_id !== cardHolder(owner)
     )
       throw new Error("Tool approval is stale or unavailable");
     return this.receiptFor(command, row);

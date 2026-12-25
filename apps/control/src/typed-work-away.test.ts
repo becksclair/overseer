@@ -348,7 +348,7 @@ describe("what still ends typed work or its card while the owner is away", () =>
     expect(away.received).toEqual([]);
   });
 
-  test("the desktop app's own typed work still ends with its connection", async () => {
+  test("what the desktop app asked waits for its owner too", async () => {
     const away = await phoneWork();
     const desktop = await away.owner("desk");
     const id = await desktop.upload("menu.txt", "Menu");
@@ -356,10 +356,15 @@ describe("what still ends typed work or its card while the owner is away", () =>
     const input = task("desk", desktop.socket.epoch, "send", "Send this to Ana");
     input.payload.attachmentIds.push(id);
     desktop.socket.send(input);
-    await desktop.card();
+    const card = await desktop.card();
     desktop.socket.close();
-    await until(() => away.state("send") === "completed");
+    await until(() => !away.runtime.appConnected("desk"));
+
+    const back = await away.owner("desk");
+    expect((await back.card()).approvalId).toBe(card.approvalId);
     expect(away.received).toEqual([]);
-    expect(away.alerts()).toEqual([]);
+    back.approve(card);
+    await until(() => away.state("send") === "completed");
+    expect(away.received).toEqual([FILE]);
   });
 });

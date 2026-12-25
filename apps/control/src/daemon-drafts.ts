@@ -9,6 +9,8 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { sharedWaiterRegistry, waitForChange, type WaiterRegistry } from "./approval-waiters.ts";
 import {
+  cardHolder,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonToolOwner,
   type DaemonToolScope,
@@ -218,7 +220,7 @@ export class DaemonDrafts {
           superseded = last.draft_id;
         }
         const draftId = `daemon:draft:${randomUUID()}`;
-        const expiresAt = now + DRAFT_LIFETIME_MS;
+        const expiresAt = now + cardLifetime(scope, DRAFT_LIFETIME_MS);
         this.insertRevision(scope, key, draftId, 1, transport.channel, message, hash, expiresAt);
         return { draftId, revision: 1, revisionHash: hash, expiresAt };
       })
@@ -236,7 +238,7 @@ export class DaemonDrafts {
         WHERE draft.session_id = ? AND draft.owner_id = ?
         ORDER BY draft.seq DESC LIMIT 1
       `)
-      .get(owner.sessionId, owner.ownerId);
+      .get(owner.sessionId, cardHolder(owner));
     if (!row || row.status === "superseded") return null;
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
@@ -308,7 +310,7 @@ export class DaemonDrafts {
           base.channel,
           message,
           hash,
-          now + DRAFT_LIFETIME_MS,
+          now + cardLifetime(scope, DRAFT_LIFETIME_MS),
         );
         const outcome: CommandOutcome = { status: "succeeded", eventRefs: [] };
         this.ledger.reserveDaemonApprovalReceipt(command);
@@ -454,7 +456,7 @@ export class DaemonDrafts {
       !row ||
       row.session_id !== owner.sessionId ||
       row.session_id !== command.sessionId ||
-      row.owner_id !== owner.ownerId
+      row.owner_id !== cardHolder(owner)
     )
       throw new Error("Draft is stale or unavailable");
     return this.receiptFor(command, row);
@@ -524,7 +526,7 @@ export class DaemonDrafts {
         hash,
         scope.dispatchId,
         scope.sessionId,
-        scope.ownerId,
+        cardHolder(scope),
         key,
         channel,
         message.recipient.name,

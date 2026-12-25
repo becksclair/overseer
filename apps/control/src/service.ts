@@ -45,7 +45,12 @@ import { controlPrompts } from "./prompts/index.ts";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { note, protectText } from "./diagnostic-note.ts";
 import { latestSessionOwner } from "./ledger-projections.ts";
-import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
+import {
+  Ledger,
+  SessionAuthorizationError,
+  type CommandOutcome,
+  type EventDraft,
+} from "./ledger.ts";
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
@@ -166,7 +171,7 @@ import {
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
-import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
+import { CodingApprovals } from "./coding-approvals.ts";
 import {
   brainSubagentToolNames,
   REQUEST_OVER,
@@ -188,7 +193,6 @@ import {
   type OnePasswordSecretPlane,
 } from "./onepassword-secrets.ts";
 import {
-  pluginApprovalPrefix,
   PluginApprovals,
   type MessageApprovalScreen,
   type PluginApprovalChange,
@@ -206,17 +210,11 @@ import { DaemonDrafts, notifyDaemonDraftsChanged, type DraftTransport } from "./
 import {
   DaemonReminderMoves,
   DaemonReminderPauses,
-  isReminderMoveId,
-  isReminderPauseId,
   moveReminderTool,
   pauseReminderTool,
   type ReminderCardReport,
 } from "./daemon-reminder-pauses.ts";
-import {
-  DaemonReminderCreates,
-  createReminderTool,
-  isReminderCreateId,
-} from "./daemon-reminder-creates.ts";
+import { DaemonReminderCreates, createReminderTool } from "./daemon-reminder-creates.ts";
 import {
   combineOperatorToolBindings,
   externalPhoneToolPolicy,
@@ -304,6 +302,9 @@ import {
   type PluginMcpApproval,
   type AnalysisReadoutControlMessage,
   callBriefRequestSchema,
+  type CardDecision,
+  conversationAnswerSchema,
+  type ConversationCardsMessage,
   conversationSeenSchema,
   type CallCostUpdatedControlMessage,
   type SessionCall,
@@ -340,7 +341,9 @@ import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-so
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
+import { cardAnswer, type CardAnswer, createCardAnswers } from "./card-answers.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
+import { answeredCard, type CardListener, type OpenCard, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -420,6 +423,8 @@ type SocketData = {
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
   reminderMoveCards?: boolean;
+  /** It shows the cards of every part of the conversation, and can answer them. */
+  conversationCards?: boolean;
   androidScreen?: AndroidScreenCapture;
   sessionId?: string;
   epoch?: number;
@@ -657,8 +662,8 @@ export type ControlServiceOptions = {
   onPluginApproval?: (change: PluginApprovalChange) => void;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
   onApprovalScreen?: (sessionId: string) => void;
-  /** An action of the daemon itself may now wait for the owner's approval. */
-  onApprovalWaiting?: (sessionId: string) => void;
+  /** The cards that wait in a session may have changed. */
+  onCards?: (sessionId: string) => void;
   /** A reminder's card has gone up for a tool that waits on it, or has come to something. */
   onReminderCard?: (
     card: ReminderCardReport & { sessionId: string; taskId: string; approvalId: string },
@@ -890,6 +895,27 @@ export type ControlServiceOptions = {
   attachmentRoot?: string;
   displayAssetRoots?: DisplayAssetRoots;
 };
+
+/** What an app has to show to answer each kind of card of its own session. */
+const ANSWERED_BY = {
+  draft: "draftCards",
+  pause: "reminderPauseCards",
+  create: "reminderCreateCards",
+  move: "reminderMoveCards",
+  coding: "codingApprovalCards",
+  plugin: "pluginApprovalCards",
+  action: "actionApprovalCards",
+} as const satisfies Record<CardAnswer["kind"], keyof SocketData>;
+/** After these a card can be open, or no longer be. */
+const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
+  "SessionOwnerChanged",
+  "TaskQuestion",
+  "TaskApprovalRequired",
+  "TaskCompleted",
+  "TaskFailed",
+  "TaskCancelled",
+  "HistoryDeleted",
+]);
 
 const readerOf = (auth: AuthPrincipal): Reader =>
   auth.kind === "device" ? { deviceId: auth.deviceId } : {};
@@ -1811,7 +1837,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       sessionId,
       connectionEpoch: target.session.epoch,
       ownerId: target.socket.data.clientId,
+      ...desktopHolder(target.session),
     };
+  }
+  /** Without the one conversation, no other device could show what the desktop asks. */
+  const desktopHolder = ({ sessionId, deviceId }: { sessionId: string; deviceId: string | null }) =>
+    !deviceId && readableConversation(ledger.database, sessionId)
+      ? { holder: "desktop" as const }
+      : undefined;
+  /** The same scope, as its session is held now. */
+  function heldScope(scope: DaemonToolScope): DaemonToolScope {
+    const session = ledger.actionSession(scope.sessionId);
+    const { holder: _before, ...rest } = scope;
+    return { ...rest, ...(session && desktopHolder(session)) };
   }
   function daemonToolContext(
     sessionId: string,
@@ -1847,40 +1885,43 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
   /**
-   * Work that the owner typed on their phone or tablet belongs to that device and conversation,
-   * not to the connection it came in on. Leaving the app, locking the screen or losing the network
-   * does not end it. A phone call in the same conversation is not its owner.
+   * Work that the owner asked for belongs to them and that part of their conversation, not to the
+   * connection it came in on. Leaving the app, locking the screen or losing the network does not end
+   * it, and another of their devices can approve what it needs. A phone call in the same
+   * conversation is not its owner.
    */
   function keptRequestEpoch(sessionId: string, dispatchId: string): number | undefined {
-    if (
-      options.isPhoneCallSession?.(sessionId) === true ||
-      (options.sessionTrustTier?.(sessionId) ?? "owner") !== "owner" ||
-      !ledger.actionSession(sessionId)?.deviceId
-    )
+    const session = ledger.actionSession(sessionId);
+    if (!session || !isOwnersSession(sessionId) || (!session.deviceId && !desktopHolder(session)))
       return;
-    return ledger.typedDeviceRequestEpoch(sessionId, dispatchId);
+    return ledger.ownerRequestEpoch(sessionId, dispatchId, session.owner);
   }
-  /** The enrolled device that owns the conversation, while it is not connected. */
+  /** Not a phone call, and nobody else speaks in it. */
+  const isOwnersSession = (sessionId: string) =>
+    options.isPhoneCallSession?.(sessionId) !== true &&
+    (options.sessionTrustTier?.(sessionId) ?? "owner") === "owner";
+  /** The device that owns the conversation, while it is not connected. */
   function awayContext(sessionId: string): OpenAiCallRequest["toolContext"] {
     const session = ledger.actionSession(sessionId);
     const generation = ledger.operatorGeneration(sessionId);
-    if (!session?.deviceId || !generation || targetFor(session, false)?.socket) return;
+    if (!session || !generation || targetFor(session, false)?.socket) return;
     return {
       sessionId,
       connectionEpoch: session.epoch,
-      ownerId: `android:${session.deviceId}`,
+      ownerId: session.deviceId ? `android:${session.deviceId}` : "desktop",
+      ...desktopHolder(session),
       threadGeneration: generation.threadGeneration,
       contextEpoch: generation.contextEpoch,
     };
   }
-  /** Whether the owner of this typed request can be away now and still come back to it. */
+  /** Whether the owner of this request can be away now and still come back to it. */
   function ownerReturns(expected: DaemonToolScope): boolean {
     return (
       sameDispatchOwner(expected) &&
       keptRequestEpoch(expected.sessionId, expected.dispatchId) !== undefined
     );
   }
-  /** Whether the owner of this typed request has left, with no connection of theirs open. */
+  /** Whether the device of this request has left, with no connection of it open. */
   function ownerAway(sessionId: string, dispatchId: string): boolean {
     return (
       !targetFor(ledger.actionSession(sessionId), false)?.socket &&
@@ -1910,7 +1951,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** Whether a dispatch's scope still has its owner: the same client, generation and epochs. */
   function sameDispatchOwner(expected: DaemonToolScope): boolean {
     const current = daemonToolScopeForDispatch(expected.sessionId, expected);
-    return current !== undefined && daemonToolScopeKey(current) === daemonToolScopeKey(expected);
+    return (
+      current !== undefined &&
+      daemonToolScopeKey(current) === daemonToolScopeKey(heldScope(expected))
+    );
   }
   /** Whether the session's owner is the admin desktop app, on a brain generation. */
   function hasDesktopBrainOwner(sessionId: string, localOnly = false): boolean {
@@ -2021,7 +2065,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     message: OutgoingMessage | undefined,
   ): PluginApprovalScreen {
     if (socket && !socket.data.pluginApprovalCards) return "no_screen";
-    if (socket && !showsMessage(socket.data, message)) return "outdated_app";
+    if (socket && !showsMessage(socket.data, message) && !anyShowsCards()) return "outdated_app";
     const taken =
       (active && codingApprovals.currentCard(active)) ||
       daemonTools.currentCard(owner, active)?.state === "pending";
@@ -2030,9 +2074,204 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
 
   function messageApprovalScreen(sessionId: string): MessageApprovalScreen {
+    if (anyShowsCards() && readableConversation(ledger.database, sessionId)) return "ready";
     const data = targetFor(ledger.actionSession(sessionId), false)?.socket?.data;
     if (!data?.pluginApprovalCards) return "no_screen";
     return data.messageApprovalCards && data.chatApprovalCards ? "ready" : "outdated_app";
+  }
+
+  type CardScreen = (typeof ANSWERED_BY)[CardAnswer["kind"]];
+  /** Whether a device is connected that shows the cards of every part of the conversation. */
+  const anyShowsCards = () => ownerCards !== undefined && cardListeners().next().done !== true;
+  /** Whether a card of this request can reach the owner: on a screen now, or once they are back. */
+  function cardsReachOwner(sessionId: string, dispatchId: string, screen: CardScreen): boolean {
+    const own = targetFor(ledger.actionSession(sessionId), false)?.socket;
+    return (
+      own?.data[screen] === true ||
+      (keptRequestEpoch(sessionId, dispatchId) !== undefined && (!own || anyShowsCards()))
+    );
+  }
+  /** The connection of a device that shows them, while it is the current one of its session. */
+  function cardListener(socket: ServerWebSocket<SocketData>): CardListener | undefined {
+    const { sessionId, epoch, conversationCards } = socket.data;
+    if (
+      !conversationCards ||
+      !sessionId ||
+      socket.readyState !== 1 ||
+      !conversationReader(socket.data) ||
+      ledger.currentSessionConnection(sessionId)?.connectionEpoch !== epoch
+    )
+      return;
+    return {
+      ...readerOf(socket.data.principal),
+      sessionId,
+      connection: socket,
+      send: (message) => void socket.send(message),
+    };
+  }
+  function* cardListeners() {
+    for (const socket of clients.keys()) {
+      const listener = cardListener(socket);
+      if (listener) yield listener;
+    }
+  }
+  const cardOwner = (sessionId: string) => daemonToolOwner(sessionId) ?? awayContext(sessionId);
+  /** The cards that wait in a session now, whether or not the device that holds it is connected. */
+  function openCards(sessionId: string): OpenCard[] {
+    const owner = isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
+    if (!owner) return [];
+    const { connectionEpoch } = owner;
+    const scope = daemonToolScope(sessionId);
+    const daemonCards = [
+      { kind: "action" as const, card: scope && codingApprovals.currentCard(scope) },
+      { kind: "action" as const, card: pluginApprovals.currentCard(owner) },
+      { kind: "action" as const, card: daemonTools.currentCard(owner, scope) },
+      { kind: "draft" as const, card: drafts.currentCard(owner, scope) },
+      { kind: "reminder.pause" as const, card: reminderPauses.currentCard(owner, scope) },
+      { kind: "reminder.create" as const, card: reminderCreates.currentCard(owner, scope) },
+      { kind: "reminder.move" as const, card: reminderMoves.currentCard(owner, scope) },
+    ].flatMap(({ kind, card }) => {
+      if (card?.state !== "pending") return [];
+      const cardId = "draftId" in card ? card.draftId : card.approvalId;
+      return { sessionId, connectionEpoch, cardId, taskId: card.taskId, kind, card } as OpenCard;
+    });
+    const taskId = scope?.taskId;
+    const request = taskId && ledger.projectedTaskRequest(sessionId, taskId);
+    if (!request) return daemonCards;
+    const { kind, requestId: cardId, event } = request;
+    return [
+      ...daemonCards,
+      { sessionId, connectionEpoch, cardId, taskId, kind, card: event.payload } as OpenCard,
+    ];
+  }
+  const ownerCards =
+    options.conversation &&
+    new OwnerCards({
+      ledger,
+      conversation: options.conversation,
+      read: openCards,
+      isConnected: (sessionId) => !!targetFor(ledger.actionSession(sessionId), false)?.socket,
+      listeners: cardListeners,
+      onError: options.onError,
+    });
+  /** Shows the cards of a session as they are now, on the device that holds it and on the others. */
+  function cardsChanged(sessionId: string): void {
+    const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+    if (socket) sendApprovalCards(socket);
+    options.workGraph?.markDirty(sessionId);
+    cardsMoved(sessionId);
+  }
+  /** The same for a change that the device which holds the session hears of by itself. */
+  function cardsMoved(sessionId: string): void {
+    ownerCards?.changed(sessionId);
+    options.onCards?.(sessionId);
+  }
+
+  const answerCard = createCardAnswers({
+    drafts,
+    pauses: reminderPauses,
+    creates: reminderCreates,
+    moves: reminderMoves,
+    coding: codingApprovals,
+    plugins: pluginApprovals,
+    actions: daemonTools,
+    onReminder: () => reminders.changed(),
+  });
+  function answerOperator(command: CommandEnvelope, data: SocketData) {
+    const isElsewhere = command.sessionId !== data.sessionId;
+    const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId, {
+      isElsewhere,
+    });
+    Promise.resolve(options.afterCommit?.(command, result)).catch((error) =>
+      options.onError?.(error),
+    );
+    return result;
+  }
+  /** Carries out an answer. One that came too late hears what was decided, if the app can say so. */
+  async function settleAnswer(
+    socket: ServerWebSocket<SocketData>,
+    command: CommandEnvelope,
+    run: () => { duplicate: boolean; outcome: CommandOutcome } | ReturnType<typeof answerCard>,
+  ): Promise<void> {
+    const { data } = socket;
+    try {
+      const receipt = await (ownerCards
+        ? ownerCards.answer({ sessionId: data.sessionId! }, command, run)
+        : run());
+      sendReceipt(socket, command, receipt);
+    } catch (error) {
+      const decision =
+        data.conversationCards && ownerCards?.decision(command.sessionId, answeredCard(command)!);
+      if (!decision) throw error;
+      sendDecision(socket, command, decision);
+    } finally {
+      cardsChanged(command.sessionId);
+    }
+  }
+  const sendReceipt = (
+    socket: ServerWebSocket<SocketData>,
+    { commandId }: CommandEnvelope,
+    { duplicate, outcome }: { duplicate: boolean; outcome: CommandOutcome },
+  ) => void socket.send(JSON.stringify({ type: "command", commandId, duplicate, outcome }));
+  const sendDecision = (
+    socket: ServerWebSocket<SocketData>,
+    { commandId }: CommandEnvelope,
+    decision: CardDecision,
+  ) =>
+    void socket.send(
+      JSON.stringify({
+        type: "conversation.decided",
+        commandId,
+        decision,
+      } satisfies ConversationCardsMessage),
+    );
+  /**
+   * The owner answers a card of another part of their conversation on this device. What the device
+   * may do is asked now, because it can have been revoked since the card was shown to it.
+   */
+  async function answerElsewhere(
+    socket: ServerWebSocket<SocketData>,
+    command: CommandEnvelope,
+    lookup: boolean,
+  ): Promise<void> {
+    const { sessionId } = command;
+    const cardId = answeredCard(command);
+    const device = () => {
+      const listener = cardListener(socket);
+      return ownerCards && listener && ownerCards.mayAnswerIn(listener, sessionId)
+        ? listener
+        : undefined;
+    };
+    const reader = device();
+    if (!ownerCards || !reader || cardId === undefined || command.source !== socket.data.owner)
+      throw new Error("This device cannot answer that card");
+
+    const receipt = ledger.commandResult(command);
+    if (receipt) return sendReceipt(socket, command, { duplicate: true, outcome: receipt.outcome });
+    const seen = ownerCards.find(reader, sessionId, cardId);
+    if (!seen || lookup) {
+      const decision = seen ? undefined : ownerCards.decision(sessionId, cardId);
+      if (!decision) throw new Error("No committed receipt yet. Check the card before retrying.");
+      return sendDecision(socket, command, decision);
+    }
+    if (seen.state === "withheld")
+      throw new Error("This card can only be answered on the device that asked");
+    if (seen.card.taskId !== command.taskId) throw new Error("This card belongs to another task");
+    // The ledger tells the leg's request apart. This connection is another one.
+    const { connectionEpoch } = command;
+    const answer = cardAnswer(command);
+    await settleAnswer(socket, command, () => {
+      if (!answer) return answerOperator(command, socket.data);
+      return answerCard(
+        answer,
+        { ...cardOwner(sessionId)!, connectionEpoch },
+        () => {
+          const scope = device() && daemonToolScope(sessionId);
+          return scope && { ...scope, connectionEpoch };
+        },
+        false,
+      );
+    });
   }
 
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
@@ -2130,9 +2369,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   ) {
     const effectiveTrustTier: TrustTier =
       trustTier ?? (options.isPhoneCallSession?.(sessionId) === true ? "external_phone" : "owner");
-    const ownerShowsActions = () =>
-      targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards ===
-        true || ownerAway(sessionId, dispatchId);
+    const ownerShowsActions = () => cardsReachOwner(sessionId, dispatchId, "actionApprovalCards");
     const binding = daemonTools.bind(
       trigger,
       resolveCurrentScope ??
@@ -2151,12 +2388,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (name === "remove_watch_rule" && !ownerShowsActions())
           return { kind: "denied", reason: "The owner cannot review this action" } as const;
         const result = binding.invoke(name, args);
-        if (name === "remove_watch_rule") {
-          const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-          if (socket) sendApprovalCards(socket);
-          options.workGraph?.markDirty(sessionId);
-          options.onApprovalWaiting?.(sessionId);
-        }
+        if (name === "remove_watch_rule") cardsChanged(sessionId);
         return result;
       },
     };
@@ -2373,6 +2605,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           };
         }
       },
+      onTakenOut: (sessionIds) => ownerCards?.forget(sessionIds),
       onError: options.onError,
     });
 
@@ -2407,6 +2640,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
     }
     conversationFeed?.event(event);
+    if (MOVES_CARDS.has(event.type)) cardsMoved(event.sessionId);
     try {
       const batch = ledger.voiceUpdateProjectionForEvent(event);
       if (!batch) return;
@@ -2450,6 +2684,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         options.onError?.(error);
       }
       notifyDecisionWaiters();
+      ownerCards?.refresh();
       return json(revoked);
     } catch (error) {
       return requestFailure(error, "invalid_request");
@@ -5333,7 +5568,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             connectionEpoch: closedData.epoch,
           });
           notifyDecisionWaiters();
-          if (!closed) options.onApprovalScreen?.(closedData.sessionId);
+          if (!closed) {
+            cardsChanged(closedData.sessionId);
+            options.onApprovalScreen?.(closedData.sessionId);
+          }
         }
         phoneActions.disconnect(socket);
         closedData.androidScreen?.finish();
@@ -5486,6 +5724,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               (version) => version === value.approvalFilePreviews,
             );
             data.draftCards = value.draftCards === 1;
+            data.conversationCards = value.conversationCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
               init.owner === "desktop" &&
@@ -5687,7 +5926,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             mark("session-ready-sent");
             attachDesktop(socket);
-            sendApprovalCards(socket);
+            cardsChanged(init.sessionId);
+            const listener = cardListener(socket);
+            if (listener) ownerCards?.show(listener);
             options.onApprovalScreen?.(init.sessionId);
             return;
           }
@@ -6296,8 +6537,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "approval.file.request") {
             const { requestId, sessionId, approvalId, index, offset } =
               approvalFileRequestSchema.parse(value);
+            const reader = cardListener(socket);
             const owner =
-              sessionId === data.sessionId ? daemonToolOwner(sessionId, socket) : undefined;
+              sessionId === data.sessionId
+                ? daemonToolOwner(sessionId, socket)
+                : reader && ownerCards?.find(reader, sessionId, approvalId)?.state === "open"
+                  ? cardOwner(sessionId)
+                  : undefined;
             const file = owner && pluginApprovals.file(owner, approvalId, index);
             const response: ApprovalFileResponse = {
               type: "approval.file.response",
@@ -6307,6 +6553,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : { reason: "This file is no longer waiting for approval." }),
             };
             socket.send(JSON.stringify(response));
+            return;
+          }
+          if (value?.type === "conversation.answer") {
+            const { command: sent, lookup = false } = conversationAnswerSchema.parse(value);
+            const command = parseCommandEnvelope(sent);
+            commandId = command.commandId;
+            await answerElsewhere(socket, command, lookup);
             return;
           }
           if (value?.type === "session.call.brief") {
@@ -6386,174 +6639,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             command.payload.response !== undefined
           )
             throw new Error("Use the native action card");
-          if (command.type === "DraftRespond" || command.type === "DraftEdit") {
+          const answer = cardAnswer(command);
+          if (answer) {
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
             const owner = daemonToolOwner(command.sessionId, socket);
-            if (!owner) throw new Error("Draft is outside the current owner");
+            const isCoding = answer.kind === "coding";
+            if (!owner || (isCoding && !hasDesktopBrainOwner(command.sessionId)))
+              throw new Error("This card is outside the current owner");
+            // Only an app that shows such a card can answer one.
+            const shows = data[ANSWERED_BY[answer.kind]] === true;
+            if (!shows && (!lookup || isCoding)) throw new Error("No such card is available");
             const scope = () => daemonToolScope(command.sessionId, socket);
-            try {
-              const result = lookup
-                ? drafts.lookup(command, owner)
-                : command.type === "DraftEdit"
-                  ? drafts.edit(command, scope)
-                  : await drafts.respond(command, scope);
-              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            } finally {
-              // A send can settle after the owner reconnects, so refresh whoever owns it now.
-              const current = targetFor(ledger.actionSession(command.sessionId), false)?.socket;
-              sendApprovalCards(socket);
-              if (current && current !== socket) sendApprovalCards(current);
-              options.workGraph?.markDirty(command.sessionId);
-            }
-            return;
-          }
-          if (command.type === "ApprovalRespond" && isReminderPauseId(command.payload.approvalId)) {
-            if (!data.epoch) throw new Error("Control session is incomplete");
-            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            const owner = daemonToolOwner(command.sessionId, socket);
-            if (!owner) throw new Error("Reminder pause is outside the current owner");
-            try {
-              const result = lookup
-                ? reminderPauses.lookup(command, owner)
-                : // Only the current owner that shows these cards can approve one.
-                  reminderPauses.respond(command, () =>
-                    socket.data.reminderPauseCards
-                      ? daemonToolScope(command.sessionId, socket)
-                      : undefined,
-                  );
-              // Only a fresh approved pause moves a due time, so only it re-arms the clock.
-              if (
-                !lookup &&
-                !result.duplicate &&
-                command.payload.decision === "approve" &&
-                result.outcome.status === "succeeded"
-              )
-                reminders.changed();
-              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            } finally {
-              sendApprovalCards(socket);
-              options.workGraph?.markDirty(command.sessionId);
-            }
-            return;
-          }
-          if (
-            command.type === "ApprovalRespond" &&
-            isReminderCreateId(command.payload.approvalId)
-          ) {
-            if (!data.epoch) throw new Error("Control session is incomplete");
-            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            const owner = daemonToolOwner(command.sessionId, socket);
-            if (!owner) throw new Error("Reminder create is outside the current owner");
-            try {
-              const result = lookup
-                ? reminderCreates.lookup(command, owner)
-                : // Only the current owner that shows these cards can approve one.
-                  reminderCreates.respond(command, () =>
-                    socket.data.reminderCreateCards
-                      ? daemonToolScope(command.sessionId, socket)
-                      : undefined,
-                  );
-              // Only a fresh approved creation adds a due time, so only it re-arms the clock.
-              if (
-                !lookup &&
-                !result.duplicate &&
-                command.payload.decision === "approve" &&
-                result.outcome.status === "succeeded"
-              )
-                reminders.changed();
-              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            } finally {
-              sendApprovalCards(socket);
-              options.workGraph?.markDirty(command.sessionId);
-            }
-            return;
-          }
-          if (command.type === "ApprovalRespond" && isReminderMoveId(command.payload.approvalId)) {
-            if (!data.epoch) throw new Error("Control session is incomplete");
-            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            const owner = daemonToolOwner(command.sessionId, socket);
-            if (!owner) throw new Error("Reminder move is outside the current owner");
-            try {
-              const result = lookup
-                ? reminderMoves.lookup(command, owner)
-                : // Only the current owner that shows these cards can approve one.
-                  reminderMoves.respond(command, () =>
-                    socket.data.reminderMoveCards
-                      ? daemonToolScope(command.sessionId, socket)
-                      : undefined,
-                  );
-              // Only a fresh approved move can change a due time, so only it re-arms the clock.
-              // An indeterminate one may have applied, and an extra re-arm is harmless.
-              if (
-                !lookup &&
-                !result.duplicate &&
-                command.payload.decision === "approve" &&
-                (result.outcome.status === "succeeded" || result.outcome.status === "indeterminate")
-              )
-                reminders.changed();
-              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            } finally {
-              sendApprovalCards(socket);
-              options.workGraph?.markDirty(command.sessionId);
-            }
-            return;
-          }
-          if (
-            command.type === "ApprovalRespond" &&
-            command.payload.approvalId.startsWith(codingApprovalPrefix)
-          ) {
-            if (
-              !data.epoch ||
-              !data.codingApprovalCards ||
-              !hasDesktopBrainOwner(command.sessionId) ||
-              !daemonToolOwner(command.sessionId, socket)
-            )
-              throw new Error("Coding approval is outside the current owner");
-            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            const result = codingApprovals.respond(
-              command,
-              daemonToolScope(command.sessionId, socket),
-              lookup,
-            );
-            options.workGraph?.markDirty(command.sessionId);
-            socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            return;
-          }
-          if (
-            command.type === "ApprovalRespond" &&
-            command.payload.approvalId.startsWith(pluginApprovalPrefix)
-          ) {
-            if (!data.pluginApprovalCards && !lookup)
-              throw new Error("No plugin approval card is available");
-            if (!data.epoch) throw new Error("Control session is incomplete");
-            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            const owner = daemonToolOwner(command.sessionId, socket);
-            if (!owner) throw new Error("Plugin approval is outside the current owner");
-            const result = pluginApprovals.respond(command, owner, lookup);
-            options.workGraph?.markDirty(command.sessionId);
-            socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            return;
-          }
-          if (
-            command.type === "ApprovalRespond" &&
-            isDaemonApprovalId(command.payload.approvalId)
-          ) {
-            if (!data.actionApprovalCards && !lookup)
-              throw new Error("No action card is available");
-            if (!data.epoch) throw new Error("Control session is incomplete");
-            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
-            const owner = daemonToolOwner(command.sessionId, socket);
-            if (!owner) throw new Error("Tool approval is outside the current owner");
-            try {
-              const result = lookup
-                ? daemonTools.lookup(command, owner)
-                : daemonTools.respond(command, () => daemonToolScope(command.sessionId, socket));
-              socket.send(JSON.stringify({ type: "command", commandId, ...result }));
-            } finally {
-              sendApprovalCards(socket);
-              options.workGraph?.markDirty(command.sessionId);
-            }
+            await settleAnswer(socket, command, () => answerCard(answer, owner, scope, lookup));
             return;
           }
           if (lookup) {
@@ -6610,7 +6708,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 outcome: result.outcome,
               }),
             );
-            sendApprovalCards(socket);
+            cardsChanged(command.sessionId);
             return;
           }
           if (command.type === "HistoryDeleteSession" || command.type === "HistoryDeleteAll") {
@@ -6631,6 +6729,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             );
             return;
           }
+          if (answeredCard(command) !== undefined)
+            return await settleAnswer(socket, command, () => answerOperator(command, data));
           let foregroundToolScope: DaemonToolScope | undefined;
           let held: readonly EventDraft[] | undefined;
           if (command.type === "TaskSteer") {
@@ -6832,7 +6932,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
     bindOperatorTools(
-      expected: DaemonToolScope,
+      bound: DaemonToolScope,
       trigger: DaemonToolTrigger,
       admissionAccepted: Promise<boolean>,
       isCurrentRun: () => boolean,
@@ -6858,6 +6958,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         };
       },
     ): OperatorToolBinding | undefined {
+      const expected = heldScope(bound);
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
       const sameOwner = () => sameDispatchOwner(expected);
@@ -7041,8 +7142,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const initialTrustTier: TrustTier = initialPhoneContext?.trustTier ?? "owner";
       const ownerTrusted = () => !readPhoneContext || !isSandboxedPhoneContext(readPhoneContext());
       const isOwnerCurrent = () => isCurrent() && ownerTrusted();
-      // Only what is checked with this outlives the call. Cards, screens, devices, phone errands
-      // and call controls stay bound to the live connection.
+      // Only what is checked with this outlives the call. Cards do, because any device of the owner
+      // can answer them. Screens, devices, phone errands and call controls stay bound to the live
+      // connection.
       const jobRuns = () => bindOptions?.afterCall?.jobRuns() === true;
       const jobContinues = () => isOwnerCurrent() || jobRuns();
       const stillBound = () => isCurrent() || jobRuns();
@@ -7083,7 +7185,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? targetFor(ledger.actionSession(sessionId))
           : undefined;
       // What the phone supports is not known while it is away. It is checked when a tool is used.
-      const deviceAway = !!device?.session && ownerAway(sessionId, dispatchId);
+      const deviceAway = !!device?.session.deviceId && ownerAway(sessionId, dispatchId);
       const actions: OperatorToolBinding = {
         tools:
           device?.session && (device.socket || deviceAway)
@@ -7096,7 +7198,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const active = () =>
             isOwnerCurrent() &&
             !call.signal?.aborted &&
-            (ownerReturns(expected) ||
+            ((!!device.session.deviceId && ownerReturns(expected)) ||
               targetFor(ledger.actionSession(sessionId))?.socket === device.socket);
           if (!active()) return denied;
           const result = await deviceAction(
@@ -7171,8 +7273,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           })
         : undefined;
       // A draft must be shown to be approved, so only an owner client that renders cards gets it.
-      const ownerShowsDrafts = () =>
-        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.draftCards === true;
+      const ownerShowsDrafts = () => cardsReachOwner(sessionId, dispatchId, "draftCards");
       const draftTool =
         !ephemeralReplay && trigger === "user" && drafts.available && ownerShowsDrafts()
           ? {
@@ -7185,6 +7286,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
           : undefined;
       const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId);
+      // Coding work and what waits on a card do not happen on the owner's Mac, so they go on without
+      // it, and after they hung up.
+      const cardsContinue = () =>
+        desktopBrainCurrent() ||
+        (jobContinues() &&
+          ownerReturns(expected) &&
+          ledger.operatorGeneration(sessionId)?.driver === "brain");
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
       // The owner's own voice call: not the phone line, another person's or a sandbox.
       const ownCall = ownerToolsAllowed && allowVoicePlugins;
@@ -7199,21 +7307,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
       // A pause must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderPauses = () =>
-        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderPauseCards === true;
+        cardsReachOwner(sessionId, dispatchId, "reminderPauseCards");
       const pauseTool =
         changesReminders && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
       // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderCreates = () =>
-        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderCreateCards ===
-        true;
+        cardsReachOwner(sessionId, dispatchId, "reminderCreateCards");
       const createTool =
         !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
           ? createReminderTool
           : undefined;
       // A move is offered alongside creation, and only to an owner client that renders its card.
       const ownerShowsReminderMoves = () =>
-        ownerShowsReminderCreates() &&
-        targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
+        ownerShowsReminderCreates() && cardsReachOwner(sessionId, dispatchId, "reminderMoveCards");
       const moveTool = changesReminders && ownerShowsReminderMoves() ? moveReminderTool : undefined;
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
@@ -7257,13 +7363,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? [
                   options.codingWorkers?.bind(
                     expected,
-                    desktopBrainCurrent,
+                    cardsContinue,
                     codingApprovals.bind(
                       expected,
-                      desktopBrainCurrent,
+                      cardsContinue,
                       () =>
-                        targetFor(ledger.actionSession(sessionId), false)?.socket?.data
-                          .codingApprovalCards === true &&
+                        cardsReachOwner(sessionId, dispatchId, "codingApprovalCards") &&
                         !pluginApprovals.currentCard(expected) &&
                         daemonTools.currentCard(expected, expected)?.state !== "pending",
                       refreshCards,
@@ -7313,9 +7418,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ? undefined
         : offered;
       function refreshCards() {
-        const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-        if (socket) sendApprovalCards(socket);
-        options.workGraph?.markDirty(sessionId);
+        cardsChanged(sessionId);
       }
       /** Shows a reminder's card and waits for it, reporting when it goes up and what it comes to. */
       async function awaitReminderCard(
@@ -7405,7 +7508,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const approve = !ephemeralReplay
         ? pluginApprovals.bind(
             expected,
-            isOwnerCurrent,
+            jobContinues,
             (message) =>
               approvalScreen(
                 targetFor(ledger.actionSession(sessionId), false)?.socket,
@@ -7424,7 +7527,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           )
         : undefined;
-      // Its workers may go on with what needs no card. A card needs the owner at the screen.
+      // Its workers may go on with what needs no card.
       const approveJob: typeof approve =
         approve &&
         ((call) =>
@@ -7547,7 +7650,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
       const outlivesCall = (name: string) =>
         jobContinues() &&
-        (name === saveTool?.name ||
+        ([saveTool, pauseTool, moveTool].some((tool) => tool?.name === name) ||
           [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
             group?.tools.some((tool) => tool.name === name),
           ));
@@ -7683,7 +7786,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return { kind: "untrusted", source: "weather", data: weather.read() };
           }
           if (draftTool && name === draftTool.name) {
-            const scope = isCurrent() && ownerShowsDrafts() && daemonToolScope(sessionId);
+            const scope = jobContinues() && ownerShowsDrafts() && daemonToolScope(sessionId);
             if (!scope) return denied;
             const parsed = draftMessageSchema.safeParse(args);
             if (!parsed.success) return { kind: "denied", reason: "Invalid draft arguments" };
@@ -7693,14 +7796,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
             refreshCards();
             // The model can't approve its own draft; it hears the owner's outcome.
             try {
-              return await drafts.awaitDecision(draft.draftId, { signal: call.signal, isCurrent });
+              return await drafts.awaitDecision(draft.draftId, {
+                signal: call.signal,
+                isCurrent: jobContinues,
+              });
             } finally {
               refreshCards();
             }
           }
           if (pauseTool && name === pauseTool.name) {
             const scope =
-              desktopBrainCurrent() && ownerShowsReminderPauses() && daemonToolScope(sessionId);
+              cardsContinue() && ownerShowsReminderPauses() && daemonToolScope(sessionId);
             if (!scope) return denied;
             const parsed = pauseTool.inputSchema.safeParse(args);
             if (!parsed.success)
@@ -7720,12 +7826,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // The model can't approve its own pause; it hears the owner's outcome.
             return await awaitReminderCard(reminderPauses, scope.taskId, pause.approvalId, {
               signal: call.signal,
-              isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
+              isCurrent: () => jobContinues() && ownerShowsReminderPauses(),
             });
           }
           if (createTool && name === createTool.name) {
             const scope =
-              desktopBrainCurrent() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
+              cardsContinue() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
             if (!scope) return denied;
             const parsed = createTool.inputSchema.safeParse(args);
             if (!parsed.success)
@@ -7743,7 +7849,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             try {
               return await reminderCreates.awaitDecision(proposal.approvalId, {
                 signal: call.signal,
-                isCurrent: () => isCurrent() && ownerShowsReminderCreates(),
+                isCurrent: () => jobContinues() && ownerShowsReminderCreates(),
               });
             } finally {
               refreshCards();
@@ -7751,7 +7857,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (moveTool && name === moveTool.name) {
             const scope =
-              desktopBrainCurrent() && ownerShowsReminderMoves() && daemonToolScope(sessionId);
+              cardsContinue() && ownerShowsReminderMoves() && daemonToolScope(sessionId);
             if (!scope) return denied;
             const parsed = moveTool.inputSchema.safeParse(args);
             if (!parsed.success)
@@ -7779,7 +7885,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             // The model can't approve its own move; it hears the owner's outcome.
             return await awaitReminderCard(reminderMoves, scope.taskId, move.approvalId, {
               signal: call.signal,
-              isCurrent: () => isCurrent() && ownerShowsReminderMoves(),
+              isCurrent: () => jobContinues() && ownerShowsReminderMoves(),
             });
           }
           if (memory?.tools.some((tool) => tool.name === name)) {
@@ -7916,7 +8022,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           try {
             return await daemonTools.awaitDecision(result.approval.approvalId, {
               signal: call.signal,
-              isCurrent,
+              isCurrent: jobContinues,
             });
           } finally {
             refreshCards();
@@ -8184,6 +8290,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
     },
     daemonToolScopeForDispatch,
+    keptRequestEpoch,
     /** The card of this typed request that waits for its owner, whether or not they are there. */
     waitingApproval(sessionId: string, taskId: string, dispatchId: string) {
       const scope = daemonToolScopeForDispatch(sessionId, { taskId, dispatchId });

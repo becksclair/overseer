@@ -140,8 +140,8 @@ async function delegatedJob(
           sessionId: "voice-1",
           provider: "openai",
           connectionEpoch,
-          eventId: "press",
-          commandId: "press",
+          eventId: `event-${card.approvalId}`,
+          commandId: `press-${card.approvalId}`,
           taskId: card.taskId,
           source: "desktop",
           ingestionPolicy: "eligible",
@@ -257,13 +257,15 @@ test("a reminder is paused from a call only once its card is pressed", async () 
   expect(await paused).toMatchObject({ kind: "approval", outcome: "paused" });
   expect(scheduled()).toEqual(["Water the plants"]);
 
-  // Nobody can press a card for a call that has ended.
-  const unpressed = job.invoke("pause_reminder", { reminderId: plants });
-  await card(unpressed);
+  // The card belongs to the job, so it still waits once the call has ended.
+  const later = job.invoke("pause_reminder", { reminderId: plants });
+  const waiting = await card(later);
   const told = job.realtime.watched.length;
   await job.hangUp();
-  expect(await unpressed).not.toMatchObject({ outcome: "paused" });
   expect(scheduled()).toEqual(["Water the plants"]);
+  job.press(waiting, "approve");
+  expect(await later).toMatchObject({ outcome: "paused" });
+  expect(scheduled()).toEqual([]);
   // There is no call left to tell.
   expect(job.realtime.watched).toHaveLength(told);
 });

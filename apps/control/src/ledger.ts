@@ -4507,11 +4507,14 @@ export class Ledger {
       transcriptTail: frozenTail,
       desktop = false,
       needsOwner = false,
+      isElsewhere = false,
     }: {
       queued?: boolean;
       transcriptTail?: TaskSteerTranscriptTail;
       desktop?: boolean;
       needsOwner?: boolean;
+      /** An answer from another device, which was checked. This session may have reconnected since. */
+      isElsewhere?: boolean;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4551,7 +4554,7 @@ export class Ledger {
       const commandSession = this.session(command.sessionId);
       if (commandSession.provider !== command.provider)
         throw new Error(`Provider mismatch for ${command.sessionId}`);
-      if (commandSession.connection_epoch !== command.connectionEpoch) {
+      if (!isElsewhere && commandSession.connection_epoch !== command.connectionEpoch) {
         throw new Error(
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
@@ -4966,26 +4969,34 @@ export class Ledger {
   }
 
   /**
-   * The connection that a request typed on an enrolled phone or tablet came in on, while the same
-   * owner still has the conversation. A release or a handoff since then ends it for good.
+   * The connection that a request of the owner came in on, typed or spoken, while the same kind of
+   * device still has the session. A release or a handoff since then ends it for good.
    */
-  typedDeviceRequestEpoch(sessionId: string, commandId: string): number | undefined {
+  ownerRequestEpoch(
+    sessionId: string,
+    commandId: string,
+    owner: "android" | "desktop",
+  ): number | undefined {
     return this.database
-      .query<{ epoch: number }, [string, string]>(`
+      .query<{ epoch: number }, [string, string, string]>(`
         SELECT dispatch.connection_epoch AS epoch
         FROM task_dispatches dispatch
         JOIN command_receipts receipt ON receipt.command_id = dispatch.command_id
         JOIN session_events accepted ON accepted.event_id = 'accepted:' || dispatch.command_id
         WHERE dispatch.command_id = ?2 AND dispatch.session_id = ?1
-          AND receipt.envelope_json ->> '$.source' = 'android'
+          AND receipt.envelope_json ->> '$.source' IN (?3, 'openai')
+          -- What was picked on the desktop is only looked up while that app is connected.
+          AND COALESCE(receipt.envelope_json ->> '$.requiresWindowSelection',
+            receipt.envelope_json ->> '$.requiresDriveSelection',
+            receipt.envelope_json ->> '$.requiresContactSelection') IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM session_events INDEXED BY session_events_type
             WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
               AND sequence > accepted.sequence
-              AND envelope_json ->> '$.payload.owner' IS NOT 'android'
+              AND envelope_json ->> '$.payload.owner' IS NOT ?3
           )
       `)
-      .get(sessionId, commandId)?.epoch;
+      .get(sessionId, commandId, owner)?.epoch;
   }
 
   /** The latest request that a task ID was used for, and the event that ended it. */

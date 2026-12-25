@@ -175,8 +175,7 @@ export class CodingApprovals {
 
   respond(command: DaemonApprovalCommand, scope: DaemonToolScope | undefined, lookup: boolean) {
     const { approvalId, decision, response } = command.payload;
-    if (response !== undefined || command.source !== "desktop")
-      throw new Error("Use the desktop coding card");
+    if (response !== undefined) throw new Error("Use the coding card");
     const receipt = this.ledger.commandResult(command);
     if (receipt) return receipt;
     const pending = this.#pending.get(command.sessionId);

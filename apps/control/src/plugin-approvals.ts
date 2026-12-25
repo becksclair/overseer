@@ -4,6 +4,7 @@ import {
   type PluginMcpApproval,
 } from "@overseer/protocol";
 import {
+  cardHolder,
   RETURN_APPROVAL_LIFETIME_MS,
   type DaemonApprovalCommand,
   type DaemonToolOwner,
@@ -207,7 +208,8 @@ export class PluginApprovals {
     const pending = this.#pending.get(owner.sessionId);
     if (
       // The card itself knows whether its request survived a reconnect.
-      pending?.owner.ownerId === owner.ownerId &&
+      pending &&
+      cardHolder(pending.owner) === cardHolder(owner) &&
       pending.current()
     )
       return pending;

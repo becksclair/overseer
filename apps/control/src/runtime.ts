@@ -4105,11 +4105,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /**
    * What a held request's turn starts with, or undefined while its owner is not there for it. One
-   * typed on a phone or tablet runs while they are away. A phone call in the same conversation is
-   * not its owner.
+   * typed on a phone or tablet runs while they are away. One typed on the desktop waits for it,
+   * because its tools are chosen at the start. A phone call in the same conversation is not its
+   * owner.
    */
   const heldRequest = (task: TaskDispatch) => {
     if (!task.needsOwner) return {};
+    if (
+      !ledger.actionSession(task.sessionId)?.deviceId &&
+      !service.currentDaemonToolContext(task.sessionId)
+    )
+      return;
     const scope = service.daemonToolScopeForDispatch(task.sessionId, {
       taskId: task.taskId,
       dispatchId: task.commandId,
@@ -6473,7 +6479,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
-      onApprovalWaiting: (sessionId) => jobAlerts.changed(sessionId),
+      onCards: (sessionId) => jobAlerts.changed(sessionId),
       onPluginApproval: (change) => {
         jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
@@ -11754,7 +11760,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       foregroundTools:
         toolContext && (isCurrentCall() || (call.afterHangUp && ownerHolds()))
           ? {
-              scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
+              scope: {
+                ...toolContext,
+                taskId: delegatedTaskId,
+                dispatchId: commandId,
+                requestEpoch: service.keptRequestEpoch(voiceSessionId, commandId),
+              },
               trigger: "read-only",
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,
