@@ -123,9 +123,11 @@ import {
 } from "./conversation-history.ts";
 import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { moveToMainConversation } from "./conversation-move.ts";
+import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import {
+  EVENT_TASK,
   hasMainConversation,
+  KEEPS_TASK_OUT_OF_RECAPS,
   MainConversation,
   purgeArchivedTranscripts,
   tableExists,
@@ -152,7 +154,12 @@ import {
 } from "./phone-line-settings.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateJobAlerts } from "./job-alerts.ts";
-import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
+import {
+  addCodingSendTask,
+  dropCancelledSends,
+  migrateCodingWorkerJobs,
+  migrateStockCodingJobs,
+} from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import { BrainSubagentStore, migrateBrainSubagents } from "./brain-subagent-store.ts";
 import { migrateUsageLedger, UsageStore } from "./usage-store.ts";
@@ -846,6 +853,23 @@ function commandHash(command: CommandEnvelope): string {
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(command)).digest("hex");
 }
 
+/** Tells the owner which part of a cancelled request will not reach its coding job. */
+function droppedSendsNotice(command: CommandEnvelope, count: number): EventDraft {
+  return {
+    eventId: `coding-dropped:${command.commandId}`,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    taskId: command.taskId,
+    type: "TaskProgress",
+    payload: {
+      message:
+        count === 1
+          ? "A coding instruction that was still waiting will not be sent again. It may not have reached the coding thread."
+          : `${count} coding instructions that were still waiting will not be sent again. They may not have reached their coding threads.`,
+    },
+  };
+}
+
 function deletionTokenHash(token: string): string {
   return new Bun.CryptoHasher("sha256").update(token).digest("hex");
 }
@@ -1498,6 +1522,8 @@ export class Ledger {
           PRAGMA user_version = 80;
         `);
       });
+    // Before the move, so that a ledger whose move failed can still instruct coding jobs.
+    if (version < 84) this.transaction(() => addCodingSendTask(this.database));
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1509,6 +1535,12 @@ export class Ledger {
       this.transaction(() => {
         migrateHindsightLive(this.database);
         this.database.exec("PRAGMA user_version = 83");
+      });
+    if (version < 84) this.database.exec("PRAGMA user_version = 84");
+    if (version < 85)
+      this.transaction(() => {
+        restoreShownWork(this.database);
+        this.database.exec("PRAGMA user_version = 85");
       });
   }
 
@@ -4509,7 +4541,16 @@ export class Ledger {
             )
           : [];
 
-      const eventDrafts = decide(command).map((draft) => {
+      const decided = decide(command);
+      // A Cancel also calls off what the request still waits to tell a coding job.
+      const dropped =
+        command.type === "TaskCancel"
+          ? dropCancelledSends(this.database, command.sessionId, command.taskId!)
+          : 0;
+      const eventDrafts = [
+        ...decided,
+        ...(dropped ? [droppedSendsNotice(command, dropped)] : []),
+      ].map((draft) => {
         if (command.type !== "TaskSteer" || draft.type !== "TaskAccepted") return draft;
         // A request spoken in an OpenAI call is already in the session as her turn.
         if (command.source === "openai") return draft;
@@ -7732,15 +7773,15 @@ export class Ledger {
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
-      // An excluded event taints the whole task, including an otherwise
-      // eligible title or terminal summary. Filter before counting or capping.
+      // A task that is kept out takes its eligible title and summary along. Filter before
+      // counting or capping.
       const eligibleTasks = `
         WITH excluded_tasks AS (
-          SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
-          FROM session_events
-          WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
-            AND json_type(envelope_json, '$.taskId') = 'text'
-            AND json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'
+          SELECT DISTINCT ${EVENT_TASK("e")} AS task_id
+          FROM session_events e
+          WHERE e.session_id = ?1 AND e.sequence > ?2 AND e.sequence <= ?3
+            AND json_type(e.envelope_json, '$.taskId') = 'text'
+            AND ${KEEPS_TASK_OUT_OF_RECAPS(this.database, "e")}
         ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id
@@ -7751,6 +7792,7 @@ export class Ledger {
                 'TaskCompleted', 'TaskFailed', 'TaskCancelled'
               )
               AND json_type(envelope_json, '$.taskId') = 'text'
+              AND json_extract(envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
               AND json_extract(envelope_json, '$.taskId') NOT IN (SELECT task_id FROM excluded_tasks)
           )`;
       const taskRows = this.database

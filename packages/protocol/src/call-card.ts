@@ -28,6 +28,20 @@ export const sessionCallSchema = z.object({
     z.object({ state: z.literal("missing") }),
     z.object({ state: z.literal("ready"), text: z.string().min(1) }),
   ]),
+  /**
+   * The written answers the call was given to tell, in order. They belong to its card, however much
+   * of them she said. Any other answer stays in the chat. An older daemon names none.
+   */
+  answers: z
+    .array(
+      z.object({
+        /** Its events: each message, then the end of the task. */
+        eventIds: z.array(z.string().min(1)).min(1),
+        /** What the owner asked for. */
+        request: z.string().optional(),
+      }),
+    )
+    .optional(),
 });
 export type SessionCall = z.infer<typeof sessionCallSchema>;
 

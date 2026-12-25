@@ -45,8 +45,14 @@ function openLedger() {
 const chat: SourceLabel = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" };
 
 /** A call of this session whose recap was written from these tasks. */
-function recapOf(ledger: Ledger, sessionId: string, topic: string, tasks: readonly string[]) {
-  const pointer = saveCall(ledger, sessionId, topic);
+function recapOf(
+  ledger: Ledger,
+  sessionId: string,
+  topic: string,
+  tasks: readonly string[],
+  at?: string,
+) {
+  const pointer = saveCall(ledger, sessionId, topic, { at });
   linkWork(ledger.database, { sessionId, kind: "episode", refId: pointer.refId }, tasks);
   return {
     pointerId: pointer.pointerId,
@@ -121,13 +127,21 @@ test("what a pointer opens to brings its labels, and another session's only thei
   startSession(ledger, "earlier");
   startSession(ledger, "today");
   const { database } = ledger;
-  const club = exchange(ledger, "earlier", "What did the club say?", "They meet on Tuesday");
+  // A call that no record times covers one instant, so each gets its own.
+  const [first, second, third] = [
+    "2026-01-05T09:00:00.000Z",
+    "2026-01-05T10:00:00.000Z",
+    "2026-01-05T11:00:00.000Z",
+  ];
+  const club = exchange(ledger, "earlier", "What did the club say?", "They meet on Tuesday", {
+    at: first,
+  });
   recordSources(database, "earlier", club, [chat]);
-  const labelled = recapOf(ledger, "earlier", "climbing", [club]);
-  const secret = exchange(ledger, "earlier", "Open the vault", "Done");
+  const labelled = recapOf(ledger, "earlier", "climbing", [club], first);
+  const secret = exchange(ledger, "earlier", "Open the vault", "Done", { at: second });
   recordSources(database, "earlier", secret, "kept-out");
-  const keptOut = recapOf(ledger, "earlier", "vault", [secret]);
-  const old = saveCall(ledger, "earlier", "kites");
+  const keptOut = recapOf(ledger, "earlier", "vault", [secret], second);
+  const old = saveCall(ledger, "earlier", "kites", { at: third });
 
   const own = pointerTools(ledger, "earlier");
   expect(await own.peek(labelled.pointerId)).toMatchObject({ sourceLabels: [chat] });

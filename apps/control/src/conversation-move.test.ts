@@ -17,6 +17,7 @@ import { Ledger } from "./ledger.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
+  append,
   excludeTask,
   exchange,
   pointerTools,
@@ -347,6 +348,31 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     } finally {
       ledger.close();
     }
+  });
+
+  test("showing something leaves a task from before the labels to the owner's history", () => {
+    const { path } = oldLedger();
+    using(path, (ledger) => {
+      append(ledger, "kate-pending", {
+        type: "TaskDisplay",
+        payload: { text: "", assets: [] },
+        taskId: "task-kayak",
+        ingestionPolicy: "exclude",
+      });
+      ledger.database.exec(`PRAGMA user_version = ${SCHEMA_VERSION - 1}`);
+    });
+
+    using(path, (ledger) => {
+      const history = ledger.conversationHistory({ kind: "admin" }, { limit: 200 });
+      expect(JSON.stringify(history)).toContain("Order the crimson kayak");
+      // Nobody recorded what it drew on, so no later call is told of its recap or opens it.
+      expect(JSON.stringify(texts(ledger))).not.toContain("lake");
+      expect(
+        ledger.database
+          .query("SELECT kept_out FROM context_pointers WHERE pointer_id = 'ptr_kayak0000001'")
+          .get(),
+      ).toEqual({ kept_out: 1 });
+    });
   });
 
   test("a task that a test adds never has the ID of an old one", () => {
@@ -683,6 +709,10 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         expect(String(ledger.conversationMove.error)).toContain("disk full");
         expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 80 });
         expect(ledger.sessionChatMessages("kate-desktop").messages.length).toBeGreaterThan(0);
+        // The coding lane still records which request wrote an instruction.
+        expect(() =>
+          ledger.database.query("SELECT send_task FROM coding_worker_jobs"),
+        ).not.toThrow();
       });
     } finally {
       ContextPointerStore.prototype.upsertPointer = upsert;

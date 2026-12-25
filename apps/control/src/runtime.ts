@@ -59,7 +59,8 @@ import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { linkWork, unlinkWork } from "./main-conversation.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -1907,20 +1908,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     Array.from(pendingEpisodeRefines.values()).some(
       (call) => call.voiceSessionId === sessionId && call.logicalCallId === callId,
     );
-  const sessionCalls = (sessionId: string) =>
-    callRecords.list(sessionId, {
-      liveCallId: liveCallId(sessionId),
-      canWrite:
-        options.liveContextEnabled !== false &&
-        options.episodeRefiner !== undefined &&
-        mayBriefSession(sessionId),
-      writing: (callId) =>
-        briefsDue.has(JSON.stringify([sessionId, callId])) || isRefining(sessionId, callId),
-    });
+  const callState = (sessionId: string) => ({
+    liveCallId: liveCallId(sessionId),
+    canWrite:
+      options.liveContextEnabled !== false &&
+      options.episodeRefiner !== undefined &&
+      mayBriefSession(sessionId),
+    writing: (callId: string) =>
+      briefsDue.has(JSON.stringify([sessionId, callId])) || isRefining(sessionId, callId),
+  });
+  const sessionCall = (sessionId: string, callId: string) =>
+    callRecords.get(sessionId, callId, callState(sessionId));
   const publishCall = (sessionId: string, callId: string) => {
     if (closing) return;
     try {
-      const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+      const call = sessionCall(sessionId, callId);
       if (call) service.broadcastSessionCall(sessionId, call);
     } catch (error) {
       options.onError?.(error);
@@ -2221,8 +2223,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const event of ledger.replay(sessionId, 0).events) {
       if (throughSequence !== undefined && event.sequence > throughSequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
-        excludedTaskIds.add(event.taskId);
-        tasksById.delete(event.taskId);
+        if (keepsTaskOutOfRecaps(ledger.database, event)) {
+          excludedTaskIds.add(event.taskId);
+          tasksById.delete(event.taskId);
+        }
         continue;
       }
       // A job asked for before the call can finish or fail during it, and needs its name.
@@ -2326,7 +2330,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const callId = callIdForUsage(connection);
     if (callRecords.isPrivate(sessionId, callId)) return;
     // A call that outlived a daemon restart began before this connection, and has legs it never saw.
-    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const call = sessionCall(sessionId, callId);
     const startedAt = call?.startedAt ?? connection.startedAtIso;
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const { conversation, sources } = callConversation(
@@ -2386,12 +2390,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   /** Saves what was written about these legs, unless the call recovered since and has more to tell. */
   const saveCallBrief = (sessionId: string, { callId, legs }: SessionCall, brief: string) => {
-    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const call = sessionCall(sessionId, callId);
     if (call?.legs.join() === legs.join()) callRecords.saveBrief(sessionId, callId, brief);
   };
   /** Writes the brief a call is missing. It changes only the card, never her own recap. */
   const retryCallBrief = (sessionId: string, callId: string) => {
-    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const call = sessionCall(sessionId, callId);
     const refiner = options.episodeRefiner;
     if (!call?.endedAt || call.brief.state !== "missing" || !refiner || closing) {
       publishCall(sessionId, callId);
@@ -3434,6 +3438,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed.providerSessionId,
         claimed.providerCallId,
       );
+      publishCall(claimed.sessionId, callIdForUsage(openAi));
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&
@@ -4753,7 +4758,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return binding.tools;
     },
     invoke(name, args, call) {
-      recordSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
+      recordTaskSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
       return binding.invoke(name, args, call);
     },
   });
@@ -6096,7 +6101,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...options,
       sessionCalls: (sessionId) => {
         try {
-          return sessionCalls(sessionId);
+          return callRecords.list(sessionId, callState(sessionId));
         } catch (error) {
           // Cards are worth less than the connection that would show them.
           options.onError?.(error);
@@ -8997,7 +9002,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         // Only the Brain knows what its replies draw on.
         if (ledger.operatorGeneration(task.sessionId)?.driver === "brain")
-          recordSources(ledger.database, task.sessionId, task.taskId, event.sources ?? "unknown");
+          recordTaskSources(
+            ledger.database,
+            task.sessionId,
+            task.taskId,
+            event.sources ?? "unknown",
+          );
         const reply = forOwner(task, event.text);
         takeReply(task, reply);
         append(task, {
@@ -9742,7 +9752,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const abort = new AbortController();
     lane.abort = abort;
     const timer = setTimeout(
-      () => abort.abort(),
+      () => abort.abort(new DOMException("The preparation ran out of time.", "TimeoutError")),
       options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS,
     );
     timer.unref?.();

@@ -1,16 +1,18 @@
 import { readFileSync } from "node:fs";
 import { expect, mock, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { SessionCall } from "@overseer/protocol";
+import { eventEnvelopeSchema, type EventEnvelope, type SessionCall } from "@overseer/protocol";
+import { createChatProjection } from "../chat-events.ts";
 import { mountComponent } from "../component-fixture.ts";
 import { AudioChip, formatAudioTime, middleTruncateAttachmentName } from "./audio-chip.tsx";
-import { CallCard } from "./call.tsx";
-import { ChatMarkdown } from "./markdown.tsx";
+import { AnswerList, CallCard } from "./call.tsx";
+import { AnswerOpening, ChatMarkdown } from "./markdown.tsx";
 import {
   callTranscript,
   groupRows,
   withCallCards,
   withTimeDividers,
+  type CallAnswer,
   type FeedEntry,
   type IdentifiedRow,
 } from "./model.ts";
@@ -211,6 +213,128 @@ test("a call is one card in place of its spoken turns, and everything else stays
   expect(live.at(-1)?.id).toBe("after");
 });
 
+type StoredEvent = readonly [id: string, type: EventEnvelope["type"], payload: unknown];
+/** The rows of stored events, as every client makes them. Each event is a minute later. */
+function stored(...events: StoredEvent[]) {
+  const feed = createChatProjection();
+  const rows = new Map<string, IdentifiedRow>();
+  for (const [index, [eventId, type, payload]] of events.entries())
+    for (const row of feed.rows(
+      eventEnvelopeSchema.parse({
+        protocolVersion: 1,
+        provider: "openai",
+        sessionId: "session",
+        taskId: eventId.split(" ")[0],
+        connectionEpoch: 1,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        sequence: index + 1,
+        createdAt: local(28, 9, 11 + index),
+        eventId,
+        type,
+        payload,
+      }),
+    ))
+      rows.set(row.id!, { ...row, id: row.id! });
+  return [...rows.values()];
+}
+const starts = (task: string) => [`${task} starts`, "TaskAccepted", { title: task }] as const;
+const step = (task: string) => [`${task} step`, "TaskProgress", { message: "Reading" }] as const;
+const answers = (task: string, text = task) =>
+  [`${task} answer`, "AssistantTurnFinal", { turnId: task, text }] as const;
+const ends = (task: string, summary = task) =>
+  [`${task} ends`, "TaskCompleted", { summary }] as const;
+/** A call that was given these answers, each named by its events. */
+const given = (...events: string[][]) =>
+  call("call", local(28, 9, 10), { answers: events.map((eventIds) => ({ eventIds })) });
+/** What the chat shows, and the rows of each answer in the card. */
+const placed = (rows: readonly IdentifiedRow[], known: SessionCall) => {
+  const entries = withCallCards(rows, [known]);
+  const inCard = entries.flatMap((entry) => ("role" in entry ? [] : entry.answers));
+  return {
+    chat: shape(entries).filter((id) => id !== "call:call"),
+    card: inCard.map((answer) => answer.rows.map(({ id }) => id)),
+  };
+};
+
+test("an answer the call was given is a row of its card, with its work, live and after a reload", () => {
+  const all = [starts("ferry"), step("ferry"), answers("ferry"), ends("ferry")] as const;
+  const ids = ["ferry starts", "ferry step", "ferry answer", "ferry ends"];
+  const known = given(["ferry answer", "ferry ends"]);
+
+  // The chat shows it while it runs, until the ledger has the handover, and with an older daemon.
+  expect(placed(stored(...all.slice(0, 2)), given()).chat).toEqual(ids.slice(0, 2));
+  expect(placed(stored(...all), given())).toEqual({ chat: ids, card: [] });
+  expect(placed(stored(...all), call("call", local(28, 9, 10))).chat).toEqual(ids);
+  expect(placed(stored(...all), known)).toEqual({ chat: [], card: [["ferry answer"]] });
+
+  // The transcript has all of it, also if the record of the call ends too early.
+  const early = { ...known, endedAt: local(28, 9, 10) };
+  expect(callTranscript(stored(...all), early).map(({ id }) => id)).toEqual(ids);
+});
+
+test("what an answer has beside its words stays in the chat with the work around it", () => {
+  const chart = { id: "chart", title: "Chart", kind: "image", mime: "image/png" };
+  const known = given(["trip answer", "trip ends"]);
+  for (const kept of [
+    ["trip chart", "TaskDisplay", { text: "By month", assets: [chart] }],
+    ["trip approval", "TaskApprovalRequired", { approvalId: "a", prompt: "Book it?", scopes: [] }],
+    ["trip aside", "AssistantTurnFinal", { turnId: "aside", text: "The site is slow." }],
+  ] as const) {
+    const trip = stored(starts("trip"), kept, answers("trip"), ends("trip"));
+    expect(placed(trip, known)).toEqual({
+      chat: ["trip starts", kept[0], "trip ends"],
+      card: [["trip answer"]],
+    });
+  }
+});
+
+test("an answer in parts is one row, and an ending that repeats them stands for all", () => {
+  const second = [
+    "plan more",
+    "AssistantTurnFinal",
+    { turnId: "more", text: "Then lunch." },
+  ] as const;
+  const events = ["plan answer", "plan more", "plan ends"];
+  const parts = [starts("plan"), answers("plan", "First the tram."), second] as const;
+  const joined = stored(...parts, ends("plan", "First the tram.\n\nThen lunch."));
+  expect(placed(joined, given(events))).toEqual({ chat: [], card: [events.slice(0, 2)] });
+  const longer = stored(...parts, ends("plan", "First the tram.\n\nThen lunch.\n\nThat is all."));
+  expect(placed(longer, given(events))).toEqual({ chat: [], card: [["plan ends"]] });
+});
+
+test("a task that failed, was cancelled or runs again under the same ID shows its state", () => {
+  const known = given(["ferry answer", "ferry ends"]);
+  const failed = [
+    "ferry fails",
+    "TaskFailed",
+    { code: "x", message: "No.", retryable: true },
+  ] as const;
+  const cancelled = ["ferry stops", "TaskCancelled", {}] as const;
+  for (const end of [failed, cancelled]) {
+    const rows = stored(starts("ferry"), answers("ferry"), end);
+    expect(placed(rows, given()).chat).toEqual(["ferry starts", "ferry answer", end[0]]);
+  }
+  const again = stored(
+    ["ferry first", "TaskAccepted", { title: "ferry" }],
+    failed,
+    starts("ferry"),
+    answers("ferry"),
+    ends("ferry"),
+    ["ferry again", "TaskAccepted", { title: "ferry" }],
+  );
+  expect(placed(again, known).chat).toEqual(["ferry first", "ferry fails", "ferry again"]);
+
+  // A subagent that still works after the answer is work that still goes on.
+  const child = { id: "child", title: "Fares", provider: "p", model: "m", status: "running" };
+  const working = stored(starts("ferry"), answers("ferry"), ends("ferry"));
+  const agent = { ...working[0]!, id: "child", subagent: child as IdentifiedRow["subagent"] };
+  const running = placed(working.toSpliced(1, 0, agent), known);
+  expect(running.chat).toEqual(["ferry starts", "child", "ferry ends"]);
+  const over = placed(working.toSpliced(1, 0, { ...agent, parentEnded: true }), known);
+  expect(over.chat).toEqual([]);
+});
+
 test("spoken turns stay in the chat until their call is known", () => {
   const rows = [
     spoken("known", "leg-1", local(28, 9, 11)),
@@ -290,8 +414,14 @@ test("divider labels name the day and the time", () => {
   expect(formatDividerLabel({ ...base, newDay: true }, new Date(2027, 0, 2))).toContain("2026");
 });
 
+const inFeed = {
+  answers: [],
+  renderRow: (row: IdentifiedRow) => <p key={row.id}>{row.text}</p>,
+  onResized() {},
+  onShifted() {},
+};
 const markup = (value: SessionCall, onRetry?: () => Promise<void>) =>
-  renderToStaticMarkup(<CallCard call={value} onOpen={() => {}} onRetry={onRetry} />);
+  renderToStaticMarkup(<CallCard {...inFeed} call={value} onOpen={() => {}} onRetry={onRetry} />);
 const retry = async () => {};
 
 test("a call card shows its time, then its brief, and offers a retry when it failed", async () => {
@@ -317,6 +447,7 @@ test("a call card shows its time, then its brief, and offers a retry when it fai
   const card = mountComponent(
     CallCard,
     {
+      ...inFeed,
       call: missing,
       onOpen: (callId) => opened.push(callId),
       onRetry: async (callId) => {
@@ -342,6 +473,220 @@ test("a call card shows its time, then its brief, and offers a retry when it fai
   card.render();
   expect(card.element("chat-call-retry").props.disabled).toBe(false);
   expect(asked).toEqual(["c1", "c1"]);
+});
+
+type Follower = Record<"follow" | "settle" | "jump", () => void> & {
+  shift: (by: number) => void;
+  pinned: () => boolean;
+};
+const answersOf = (count: number): CallAnswer[] =>
+  Array.from({ length: count }, (_, index) => ({
+    id: `answer ${index}`,
+    request: `Question ${index}?`,
+    rows: [{ ...say(`answer ${index}`), role: "assistant" }],
+  }));
+
+test("a card shows the first answers and says how many there are", () => {
+  const known = call("c1", local(28, 9));
+  const card = mountComponent(CallCard, {
+    ...inFeed,
+    call: known,
+    answers: answersOf(4),
+    onOpen() {},
+  });
+  const questions = () => card.markup().match(/Question \d/g);
+  expect(questions()).toHaveLength(4);
+  expect(card.hasElement("chat-call-all")).toBe(false);
+  // One more arriving on a live call leaves the rows that are there where they are.
+  card.setProps({ answers: answersOf(5) });
+  expect(questions()).toHaveLength(4);
+  expect(card.markup()).toContain("Show all 5");
+  card.setProps({ answers: answersOf(9) });
+  expect(card.markup()).toContain("Show all 9");
+  card.fire("chat-call-all", "onClick");
+  expect(questions()).toHaveLength(9);
+  expect(card.hasElement("chat-call-all")).toBe(false);
+});
+
+test("an answer opens in place, and says that it did", () => {
+  const resized = mock();
+  const card = mountComponent(
+    CallCard,
+    {
+      ...inFeed,
+      call: call("c1", local(28, 9)),
+      answers: answersOf(1),
+      onOpen() {},
+      onResized: resized,
+    },
+    { nested: true },
+  );
+  const row = () => card.elements("chat-call-answers")[0]!.props.children[0][0].props.children[0];
+  expect(card.hasElement("chat-call-answer")).toBe(false);
+  expect(row().props["aria-expanded"]).toBe(false);
+  card.fire(row(), "onClick");
+  expect(row().props["aria-expanded"]).toBe(true);
+  expect(card.element("chat-call-answer").props.children.key).toBe("answer 0");
+  expect(resized).toHaveBeenCalledTimes(1);
+  card.fire(row(), "onClick");
+  expect(card.hasElement("chat-call-answer")).toBe(false);
+});
+
+const opening = (text: string) => renderToStaticMarkup(<AnswerOpening text={text} />);
+
+test("a closed answer begins with its first words, and shows a sign for links anywhere in it", () => {
+  const plain = opening("## The **tile** museum\n\nIt opens at `ten`.");
+  expect(plain).toContain(">The tile museum</span>");
+  expect(plain).not.toContain("ten");
+  expect(plain).not.toContain("Has links");
+  for (const link of ["[its page](https://example.org)", "https://example.org/hours"]) {
+    const linked = opening(`It opens at ten.\n\nSee ${link}.`);
+    expect(linked).toContain(">It opens at ten.</span>");
+    // It is inside a button, so it only says that there are links.
+    expect(linked).toContain("Has links");
+    expect(linked).not.toContain("<a");
+  }
+});
+
+test("opening an answer keeps it in place, and closing it follows the chat again", async () => {
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    clientHeight: 400,
+    scrollHeight: 1_000,
+    scrollTop: 600,
+  };
+  renderedElements.length = 0;
+  const handle = mountChatTimeline(container as unknown as HTMLElement);
+  await Promise.resolve();
+  const { follower } = (renderedElements.at(-1) as React.ReactElement<{ follower: Follower }>)
+    .props;
+  follower.follow();
+  expect(container.scrollTop).toBe(600);
+
+  container.scrollHeight = 1_300;
+  follower.settle();
+  follower.follow();
+  expect(container.scrollTop).toBe(600);
+  // The brief appears above the open answer.
+  container.scrollHeight = 1_340;
+  follower.shift(40);
+  follower.follow();
+  expect(container.scrollTop).toBe(640);
+
+  container.scrollHeight = 1_040;
+  follower.settle();
+  // At the end the view stays by itself, also when the note above gives way to nothing.
+  container.scrollHeight = 1_000;
+  follower.shift(-40);
+  follower.follow();
+  expect(container.scrollTop).toBe(600);
+
+  // Just short of the end the open answer keeps its place as well, also where the browser had
+  // already moved the view along, until something new arrives.
+  for (const [browser, own] of [
+    [0, 40],
+    [40, 0],
+  ] as const) {
+    container.scrollTop = 580;
+    follower.settle();
+    container.scrollHeight = 1_040;
+    container.scrollTop += browser;
+    follower.shift(own);
+    follower.follow();
+    follower.follow();
+    expect(container.scrollTop).toBe(620);
+    expect(follower.pinned()).toBe(true);
+    container.scrollHeight = 1_100;
+    follower.follow();
+    expect(container.scrollTop).toBe(700);
+    container.scrollHeight = 1_000;
+  }
+
+  // A message that comes along with the brief waits below, and following goes on from there.
+  container.scrollTop = 600;
+  follower.settle();
+  container.scrollHeight = 1_180;
+  follower.shift(40);
+  follower.settle();
+  follower.follow();
+  expect(container.scrollTop).toBe(640);
+  expect(follower.pinned()).toBe(true);
+  container.scrollHeight = 1_300;
+  follower.follow();
+  expect(container.scrollTop).toBe(900);
+
+  // The same when what is above the answer got shorter.
+  container.scrollHeight = 1_310;
+  follower.shift(-40);
+  follower.settle();
+  container.scrollHeight = 1_400;
+  follower.follow();
+  expect(container.scrollTop).toBe(1_000);
+  container.scrollHeight = 1_300;
+  container.scrollTop = 900;
+  follower.settle();
+
+  // A status line that goes and returns ends at the same height, but it is new again.
+  follower.shift(0);
+  container.scrollHeight = 1_270;
+  container.scrollTop = 870;
+  follower.settle();
+  follower.follow();
+  container.scrollHeight = 1_300;
+  follower.follow();
+  expect(container.scrollTop).toBe(900);
+
+  // Scrolling away from the place that was kept still leaves the end.
+  container.scrollHeight = 1_500;
+  follower.shift(0);
+  container.scrollTop = 700;
+  follower.settle();
+  expect(follower.pinned()).toBe(false);
+  container.scrollTop = 1_100;
+  follower.settle();
+  container.scrollHeight = 1_000;
+  container.scrollTop = 600;
+  follower.settle();
+
+  // The button to the latest message leads to the end all the same.
+  container.scrollTop = 580;
+  follower.settle();
+  follower.shift(0);
+  follower.jump();
+  expect(container.scrollTop).toBe(600);
+  handle.destroy();
+});
+
+test("the reader's answer moves along by as much as it moved on the screen", () => {
+  let place = { card: 100, list: 144 };
+  let isRead = true;
+  const at = (key: "card" | "list") => ({ getBoundingClientRect: () => ({ top: place[key] }) });
+  const list = { ...at("list"), parentElement: at("card"), matches: () => isRead };
+  const before = call("c1", local(28, 9));
+  const after = { ...before };
+  /** What the view is told when the card changes like this. */
+  const shifted = (next: typeof place, previous: SessionCall = before) => {
+    const onShifted = mock();
+    const props = { call: after, list: { current: list as never }, onShifted, children: null };
+    const component = new AnswerList(props);
+    place = { card: 100, list: 144 };
+    const seen = component.getSnapshotBeforeUpdate({ ...props, call: previous });
+    place = next;
+    component.componentDidUpdate(props, null, seen);
+    return onShifted.mock.calls;
+  };
+
+  expect(shifted({ card: 100, list: 184 })).toEqual([[40]]);
+  // The browser kept the answers in place, and the view still has to know.
+  expect(shifted({ card: 60, list: 144 })).toEqual([[0]]);
+  // Something above the card changed, which is not the card's to put right.
+  expect(shifted({ card: 20.1, list: 64.1 })).toEqual([]);
+  expect(shifted({ card: 100, list: 184 }, after)).toEqual([]);
+  isRead = false;
+  expect(shifted({ card: 100, list: 184 })).toEqual([]);
 });
 
 test("the timeline keeps one card per call, forgets it on clear and yields to the stage", async () => {

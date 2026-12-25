@@ -28,7 +28,8 @@ import {
   openAiCall,
   taskCommand,
 } from "./runtime-fixture.ts";
-import { recordedSources } from "./source-labels.ts";
+import { linkWork } from "./main-conversation.ts";
+import { recordedSources, recordSources } from "./source-labels.ts";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 const BEES = "They agreed to order the beekeeping suit.";
@@ -144,6 +145,46 @@ test("opening a secret takes the session out of the others' sight", async () => 
   ).toEqual({ withheld: 1 });
 });
 
+test.each(["a tool call", "a reply"])(
+  "a task that draws on the camera in %s takes back what its display had left to be read",
+  async (where) => {
+    const connectionEpoch = await connect("voice-1");
+    startSession(ledger, "friday");
+    sockets[0]!.socket.send(JSON.stringify(taskCommand("voice-1", connectionEpoch, "typed")));
+    await until(() => tools !== undefined);
+    await until(() => recordedSources(ledger.database, "voice-1", "task-1") !== "unknown");
+    const call = saveCall(ledger, "voice-1", "beekeeping");
+    linkWork(ledger.database, { sessionId: "voice-1", kind: "episode", refId: call.refId }, [
+      "task-1",
+    ]);
+    append(ledger, "voice-1", {
+      type: "TaskDisplay",
+      payload: { text: "", assets: [] },
+      taskId: "task-1",
+      ingestionPolicy: "exclude",
+    });
+    const seen = () => ledger.contextPointers.getVisiblePointer("friday", call.pointerId);
+    expect(seen()).toBeDefined();
+
+    if (where === "a tool call")
+      await tools!
+        .invoke("camera", {}, { toolCallId: "look", sources: "kept-out" })
+        .catch(() => undefined);
+    else
+      operator.emit({
+        kind: "assistant-text",
+        threadId: operator.target.threadId,
+        eventId: "reply-1",
+        messageID: "reply-1",
+        finalized: true,
+        text: "A red bicycle stands there.",
+        sources: "kept-out",
+      });
+
+    await until(() => seen() === undefined);
+  },
+);
+
 /** The recap of a call that another session had a minute ago. */
 const recap = (sessionId: string, summary: string) => {
   const at = new Date(Date.now() - 60_000).toISOString();
@@ -226,6 +267,14 @@ test("a recap is told to nobody once a task in it is kept out of memory", async 
     ["paddle", "Compare paddles"],
   ] as const)
     append(ledger, "voice-1", { type: "TaskAccepted", payload: { title }, taskId });
+  // What she shows for a task is hidden by itself, and takes nothing else along.
+  recordSources(ledger.database, "voice-1", "kayak", []);
+  append(ledger, "voice-1", {
+    type: "TaskDisplay",
+    payload: { text: "", assets: [] },
+    taskId: "kayak",
+    ingestionPolicy: "exclude",
+  });
   await openAiCall(runtime, "DELETE", { connectionEpoch });
 
   const briefed = async () => {
@@ -239,6 +288,31 @@ test("a recap is told to nobody once a task in it is kept out of memory", async 
   expect([await briefed(), shared()]).toEqual([true, true]);
   excludeTask(ledger, "voice-1", "kayak");
   expect([await briefed(), shared()]).toEqual([false, false]);
+});
+
+test("the recap of a call leaves out a task that showed what a camera saw", async () => {
+  startSession(ledger, "friday");
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  talk(1_000, "Have a look at the yard.", "I will look right away.");
+  for (const [taskId, title, sources] of [
+    ["camera", "Describe the red bicycle", "kept-out"],
+    ["manual", "Find the beekeeping manual", []],
+  ] as const) {
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title }, taskId });
+    recordSources(ledger.database, "voice-1", taskId, sources);
+    append(ledger, "voice-1", {
+      type: "TaskDisplay",
+      payload: { text: "", assets: [] },
+      taskId,
+      ingestionPolicy: "exclude",
+    });
+  }
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  const recaps = () => JSON.stringify(ledger.contextPointers.listPointers("friday"));
+  await until(() => recaps().includes("beekeeping manual"));
+  expect(recaps()).not.toContain("bicycle");
 });
 
 test("what waits to be said is dropped once its source is hidden, and the index is told again", async () => {

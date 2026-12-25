@@ -56,41 +56,65 @@ const replyFormat = {
   },
 };
 
+/** One structured answer from a text model, or nothing. Its cost is added to `spent`. */
+export async function askModel(
+  apiKey: string,
+  model: string,
+  request: {
+    instructions: string;
+    input: unknown;
+    format: object;
+    maxOutputTokens?: number;
+    timeoutMs?: number;
+  },
+  spent: { usd: number },
+): Promise<string | undefined> {
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      store: false,
+      reasoning: { effort: "low" },
+      max_output_tokens: request.maxOutputTokens ?? 1_500,
+      instructions: request.instructions,
+      input: request.input,
+      text: { format: request.format },
+    }),
+    signal: AbortSignal.timeout(request.timeoutMs ?? 30_000),
+  });
+  if (!response.ok)
+    throw new Error(`The rehearsal model: HTTP ${response.status} ${await response.text()}`);
+  const { output } = (await readMeteredResponse(
+    response,
+    model,
+    new Date().toISOString(),
+    (usage) => {
+      spent.usd += priceLlmUsage(usage).costUsd;
+    },
+  )) as { output: { content?: { type: string; text?: string }[] }[] };
+  return (
+    output
+      .flatMap(({ content }) => content ?? [])
+      // It can think aloud in a message before the answer.
+      .findLast(({ type }) => type === "output_text")?.text
+  );
+}
+
 /** The words come from a text model. Its cost is added up as the calls are made. */
 export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
   const spent = { usd: 0 };
-  const ask = async (instructions: string, history: readonly Message[]) => {
-    const response = await fetch("https://api.openai.com/v1/responses", {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        store: false,
-        reasoning: { effort: "low" },
-        max_output_tokens: 1_500,
+  const ask = (instructions: string, history: readonly Message[]) =>
+    askModel(
+      apiKey,
+      model,
+      {
         instructions,
         input: history.length ? history : [{ role: "developer", content: "The call is up." }],
-        text: { format: replyFormat },
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok)
-      throw new Error(`The rehearsal model: HTTP ${response.status} ${await response.text()}`);
-    const { output } = (await readMeteredResponse(
-      response,
-      model,
-      new Date().toISOString(),
-      (usage) => {
-        spent.usd += priceLlmUsage(usage).costUsd;
+        format: replyFormat,
       },
-    )) as { output: { content?: { type: string; text?: string }[] }[] };
-    return (
-      output
-        .flatMap(({ content }) => content ?? [])
-        // It can think aloud in a message before the answer.
-        .findLast(({ type }) => type === "output_text")?.text
+      spent,
     );
-  };
   const read: Reader = async (...turn) => {
     // Now and then a reply has no message in it. That is no reason to lose the call.
     const text = (await ask(...turn)) || (await ask(...turn));

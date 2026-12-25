@@ -146,10 +146,12 @@ struct OwnerAlertPlanTests {
   static func resultsAndDecisions() {
     var lab = Lab()
     let item = { (id: String, job: String) in "{\"itemId\":\"\(id)\"\(job)}" }
-    let current = ["item:a", "item:b", "card:c:2"]
+    let current = ["item:a", "item:b", "item:d", "card:c:2"]
     for _ in 1...2 {
       lab.sync(
-        items: [item("a", ""), item("b", ",\"job\":\"finished\"")].joined(separator: ","),
+        items: [
+          item("a", ",\"errandId\":\"e\""), item("b", ",\"job\":\"finished\""), item("d", ""),
+        ].joined(separator: ","),
         cards: "{\"cardId\":\"c\",\"revision\":2}", current: current)
       // The receipt was lost, and the owner dismissed one.
       lab.delivered.remove("item:a")
@@ -157,7 +159,7 @@ struct OwnerAlertPlanTests {
     precondition(
       lab.alerted == [
         "A phone errand needs your decision.", "A phone errand has a result for you.",
-        "A job you handed over is finished.",
+        "A job you handed over is finished.", "Open Overseer to review this update.",
       ])
     lab.sync(current: ["card:c:2"])
     precondition(lab.delivered == ["card:c:2"])

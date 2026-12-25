@@ -153,6 +153,35 @@ const failTask = (ledger: Ledger, epoch: number, title: string) =>
     payload: { code: "failed", message: "It did not work.", retryable: false },
   });
 
+/** A written answer that the voice was given on this leg. */
+const giveAnswer = (ledger: Ledger, epoch: number, leg: string) => {
+  const taskId = `asked-on-${leg}`;
+  const text = "The nine o'clock ferry.";
+  const base = { source: "operator", ingestionPolicy: "eligible", taskId } as const;
+  const eventIds = [`${taskId}:answer`, `${taskId}:end`] as const;
+  ledger.appendEvent(SESSION, epoch, {
+    ...base,
+    eventId: eventIds[0],
+    type: "AssistantTurnFinal",
+    payload: { turnId: taskId, text },
+  });
+  const { sequence } = ledger.appendEvent(SESSION, epoch, {
+    ...base,
+    eventId: eventIds[1],
+    type: "TaskCompleted",
+    payload: { summary: text },
+  });
+  // Only the handover matters here, not the command that asked for the work.
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database
+    .query(`
+      INSERT INTO delegations VALUES (?1, ?2, ?1, ?1, ?3, ?1, 'sent', ?4, NULL, ?5, ?5)
+    `)
+    .run(taskId, SESSION, leg, sequence, new Date().toISOString());
+  ledger.database.exec("PRAGMA foreign_keys = ON");
+  return { eventIds: [...eventIds] };
+};
+
 const talk = (host: Daemon) => {
   host.say("user", "Which ferry should I take to Port Ellen?");
   host.say("assistant", "The nine o'clock one leaves you the afternoon.");
@@ -384,6 +413,7 @@ describe("call cards", () => {
       const owner = await host.connect();
       await owner.call("POST", { desktopAttemptId });
       talk(host);
+      const answers = [giveAnswer(host.ledger, owner.epoch, "live_1")];
       await owner.call("DELETE", { desktopAttemptId, reason: "media-recovery" });
       expect(owner.cards().every((card) => card.endedAt === null)).toBe(true);
       expect((await host.connect("resume")).card()?.endedAt).toBeNull();
@@ -393,10 +423,11 @@ describe("call cards", () => {
       host.say("user", "Book the ferry then.");
       host.say("assistant", "Booked for nine.");
       await until(() => back.card()?.legs.length === 2);
+      answers.push(giveAnswer(host.ledger, back.epoch, "live_2"));
       await back.call("DELETE", { desktopAttemptId });
       await until(() => back.card()?.brief.state === "ready");
       expect(new Set(back.cards().map((card) => card.callId))).toEqual(new Set([desktopAttemptId]));
-      expect(back.card()).toMatchObject({ legs: ["live_1", "live_2"] });
+      expect(back.card()).toMatchObject({ legs: ["live_1", "live_2"], answers });
       expect(host.requests.at(-1)).toContain("Which ferry should I take");
       expect(host.requests.at(-1)).toContain("Booked for nine.");
     } finally {
@@ -626,7 +657,12 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     // The oldest calls are also older than the usage table.
     database.exec("DELETE FROM voice_call_usage WHERE provider_session_id = 'live_1'");
 
+    // The ledger recorded what the voice was given long before there were cards.
+    const first = giveAnswer(host.ledger, owner.epoch, "live_1");
+    const second = giveAnswer(host.ledger, owner.epoch, "live_2");
+
     const old = (await host.connect("resume")).cards();
+    expect(old.map((card) => card.answers)).toEqual([[first], [second], undefined]);
     expect(old.map((card) => card.legs)).toEqual([["live_1"], ["live_2"], ["live_3"]]);
     expect(old.map((card) => card.brief)).toEqual([
       { state: "ready", text: RECAP },
@@ -640,7 +676,81 @@ test("calls from before the cards show the recap she wrote, and never the quoted
     purgeCallRecords(database, SESSION);
     calls.saveBrief(SESSION, old[1]!.callId, BRIEF);
     expect(database.query("SELECT * FROM call_records").all()).toEqual([]);
+    database.query("DELETE FROM sessions WHERE session_id = ?").run(SESSION);
+    expect(calls.list(SESSION, now).filter((card) => card.answers)).toEqual([]);
   } finally {
     await stop(host);
+  }
+});
+
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 2, 9, minute)).toISOString();
+
+test("one call reads the same alone as among all of them", () => {
+  const ledger = new Ledger(":memory:");
+  const { database } = ledger;
+  const calls = new CallRecords(database);
+  const now = { liveCallId: "one-c", writing: (id: string) => id === "one-a", canWrite: true };
+  try {
+    const addSession = database.query(`
+      INSERT INTO sessions (session_id, provider, history_generation, created_at, updated_at)
+      VALUES (?, 'openai', 1, '', '')
+    `);
+    const addLeg = database.query(`
+      INSERT INTO voice_call_usage (voice_session_id, provider_session_id, logical_call_id,
+        pricing_version, seconds, first_seen_at, updated_at) VALUES (?, ?, ?, '1', 30, ?, '')
+    `);
+    const addTurn = database.query(`
+      INSERT INTO session_events VALUES (?1, ?2, ?3, 1, 1, 1, 'timeline', ?4, NULL,
+        json_object('ingestionPolicy', 'eligible', 'payload', json_object('text', ?5)), ?6)
+    `);
+    for (const session of ["one", "two"]) {
+      addSession.run(session);
+      // "a" recovered on "a:2". Its first leg is as old as "old" and "older": the usage table came later.
+      for (const [leg, call] of [
+        ["a:2", "a"],
+        ["b", null],
+        ["b2", "b1"],
+        ["c", "c"],
+      ] as const)
+        addLeg.run(session, `${session}-${leg}`, call && `${session}-${call}`, at(leg.length));
+      for (const [index, leg] of [
+        "b:2",
+        "old",
+        "a",
+        "a:2",
+        "older",
+        "b",
+        "b1",
+        "b2",
+        "c",
+      ].entries())
+        for (const [turn, type] of ["UserTurnFinal", "AssistantTurnFinal"].entries()) {
+          const sequence = index * 2 + turn + 1;
+          const id = `voice:${session}-${leg}:${turn ? "assistant" : "user"}:${sequence}`;
+          addTurn.run(
+            session,
+            sequence,
+            id,
+            type,
+            `We talked about the ferry ${index}.`,
+            at(index),
+          );
+        }
+    }
+    const all = calls.list("one", now);
+    expect(all.map(({ legs }) => legs.map((leg) => leg.slice("one-".length)))).toEqual([
+      ["b:2"],
+      ["b"],
+      ["c"],
+      ["old"],
+      ["b2", "b1"],
+      ["a:2", "a"],
+      ["older"],
+    ]);
+    for (const call of all) expect(calls.get("one", call.callId, now)).toEqual(call);
+    expect(calls.get("one", "one-a:2", now)).toBeUndefined();
+    expect(calls.get("one", "two-a", now)).toBeUndefined();
+  } finally {
+    ledger.close();
   }
 });

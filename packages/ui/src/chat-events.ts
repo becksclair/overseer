@@ -179,14 +179,17 @@ export function createChatProjection() {
           summary && !reply?.includes(summary) && summary !== reply?.join("\n\n")
             ? { ...key, role: "assistant", text: summary }
             : activity("Completed");
-        return [...finishTask(event.taskId), completion];
+        return [...finishTask(event.taskId), { ...completion, endsTask: true }];
       }
       case "TaskCancelled":
-        return [...finishTask(event.taskId), activity(event.payload.reason || "Cancelled")];
+        return [
+          ...finishTask(event.taskId),
+          { ...activity(event.payload.reason || "Cancelled"), endsTask: true },
+        ];
       case "TaskFailed":
         return [
           ...finishTask(event.taskId),
-          { ...key, role: "error", text: event.payload.message },
+          { ...key, role: "error", text: event.payload.message, endsTask: true },
         ];
       case "SessionError":
         if (event.taskId) replies.delete(event.taskId);

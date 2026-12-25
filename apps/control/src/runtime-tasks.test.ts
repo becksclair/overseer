@@ -3582,9 +3582,18 @@ describe("sending work back to the operator", () => {
     using timers = stoppedClock();
     const operator = new FakeOperator();
     const manager = managerFor(operator);
+    const reads = fakeBackgroundReads(manager);
+    const signals: AbortSignal[] = [];
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
       operators: manager,
       quietPrepTimeoutMs: 40,
+      backgroundReads: {
+        ...reads,
+        open(read) {
+          signals.push(read.signal);
+          return reads.open(read);
+        },
+      },
     });
     const prepare = (providerCallId: string, instruction: string) =>
       runtime.handleOpenAiFunctionCall({
@@ -3617,6 +3626,8 @@ describe("sending work back to the operator", () => {
       await prepare("prep-b", "Her: Topic B.");
       await timers.pass(40);
       await abortReached.promise;
+      // A plugin's connection has to see that this was a deadline.
+      expect(signals[0]?.reason).toMatchObject({ name: "TimeoutError" });
 
       // Newer C arrives after A timed out while A is still draining: C must clear obsolete B.
       await prepare("prep-c", "Her: Topic C.");
