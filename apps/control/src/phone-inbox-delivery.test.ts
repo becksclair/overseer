@@ -168,19 +168,22 @@ describe("phone inbox delivery to a closed app", () => {
     expect(JSON.stringify(pending)).not.toContain("PRIVATE");
   });
 
-  test("a busy chat cannot push an unread result out of the inbox", () => {
+  test("a busy chat cannot push an unread result or a device alert out of the inbox", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});
     errand(ledger).upsertInboxItem(result("finished", { updatedAt: inHours(-1) }));
+    errand(ledger).upsertInboxItem(
+      result("renewal", { kind: "device_health", errandId: undefined, updatedAt: inHours(-2) }),
+    );
     for (let index = 0; index < 220; index++)
       errand(ledger).upsertInboxItem(
         result(`chat-${index}`, { kind: "whatsapp", errandId: undefined, priority: "normal" }),
       );
-    expect(itemIds(inbox.pending("phone-1"))).toEqual(["finished"]);
+    expect(itemIds(inbox.pending("phone-1")).toSorted()).toEqual(["finished", "renewal"]);
     const { items } = ledger.phoneErrands.getInboxSnapshot();
     expect(items).toHaveLength(200);
     // Still the oldest of them: only the selection changed, not the order.
-    expect(items.at(-1)!.itemId).toBe("finished");
+    expect(items.slice(-2).map(({ itemId }) => itemId)).toEqual(["finished", "renewal"]);
   });
 
   test("lists what may stay on the phone, so a replaced or answered entry is taken down", () => {

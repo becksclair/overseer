@@ -1953,14 +1953,16 @@ export class PhoneErrandStore {
       return rows.map(rowToInboxItem);
     }
     const nowIso = toCanonicalUtcIso(options?.nowIso ?? new Date().toISOString());
-    // A busy chat must not push the unread result of an errand or a job past the limit.
+    // A busy chat must not push past the limit the unread result of an errand or a job, or what only
+    // the owner can fix on a device.
     const rows = this.#database
       .query<PhoneInboxItemRow, [string, string | null, string | null, number]>(
         `
         SELECT * FROM (
           SELECT * FROM phone_inbox_items
           WHERE state <> 'expired' AND expires_at > ? AND (? IS NULL OR kind=?)
-          ORDER BY (errand_id IS NOT NULL OR kind = 'job_result') AND state = 'unread' DESC, updated_at DESC
+          ORDER BY (errand_id IS NOT NULL OR kind IN ('job_result', 'device_health'))
+            AND state = 'unread' DESC, updated_at DESC
           LIMIT ?
         ) ORDER BY updated_at DESC
       `,
