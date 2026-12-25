@@ -272,7 +272,8 @@ try {
     const picture = (what) =>
       place.screenshot({ path: join(output, `${engine.name()}-one-${what}.png`) });
     await prove(place, { served, theme: theme(place), picture, name }).catch(async (error) => {
-      await picture(`${name}-failed`);
+      // Another failure can have closed the browser.
+      await picture(`${name}-failed`).catch(() => {});
       throw error;
     });
     await place.close();
