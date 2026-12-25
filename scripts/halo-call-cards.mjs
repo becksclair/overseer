@@ -398,10 +398,18 @@ export async function proveCallsWithOthers(page, { press, picture, theme, endAcc
   // A message with the outcome leaves the card only what it lacks.
   await setInbox(item("bikes", SESSION));
   await card.getByText("Two bikes for Saturday").waitFor();
-  const [type, payload, extra] = typed("Port Ellen Cycles has two bikes.", 545, "assistant");
+  const [type, payload, extra] = typed(
+    "Outbound call summary — Port Ellen Cycles (Confirmed)\n- Goal: Two bikes for Saturday\n- Price: **thirty pounds** each",
+    545,
+    "assistant",
+  );
   const eventId = "owner-msg:turn:errand-summary:errand-bikes:phone-bikes";
-  await event([type, payload, { ...extra, eventId }]);
+  // As the daemon writes it.
+  const outcome = [type, { ...payload, displayed: true }, { ...extra, eventId }];
+  await event(outcome);
+  await event(outcome);
   await card.getByText("Two bikes for Saturday").waitFor({ state: "detached" });
+  assert.equal(await chat.getByText("- Price: **thirty pounds** each").count(), 1);
   await card.getByText("Port Ellen Cycles — confirmed").waitFor();
   await shot("other-call-told");
 

@@ -28,7 +28,9 @@ export interface ChatTimelineRow {
   assets?: readonly ChatAsset[];
   /** The leg that carried these words, for a turn spoken on a call. */
   voiceLeg?: string;
-  /** Who said this on a call with someone else. The words are shown as they are, never as Markdown. */
+  /** Can hold the words of someone else, so they are shown as they are and never as Markdown. */
+  verbatim?: true;
+  /** Who said this on a call with someone else. */
   speaker?: string;
 }
 

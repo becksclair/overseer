@@ -45,6 +45,49 @@ test("projects Kate's inline display once while preserving the separate spoken f
   expect(events.flatMap(feed.rows)).toEqual(rows);
 });
 
+test("shows a message that the daemon wrote for the owner, without a trace in the task beside it", () => {
+  const notice = event(
+    "AssistantTurnFinal",
+    { turnId: "errand", text: "Taller Norte (Confirmed)", displayed: true },
+    "owner-msg:turn:errand",
+  );
+  const message: EventEnvelope = {
+    ...notice,
+    taskId: undefined,
+    source: "system",
+    ingestionPolicy: "exclude",
+  };
+  const reply = {
+    ...event("AssistantTurnFinal", { text: "First", turnId: "1" }),
+    taskId: undefined,
+  };
+  const events = [
+    event("TaskAccepted", { title: "Investigate" }),
+    reply,
+    message,
+    event("TaskCompleted", { summary: "First" }),
+  ];
+  const feed = createChatProjection();
+  const live = events.flatMap(feed.rows);
+  expect(live.map(({ text }) => text)).toEqual([
+    "Started working",
+    "First",
+    "Taller Norte (Confirmed)",
+    // Its words are none of the task's, or the result would be told again here.
+    "Completed",
+  ]);
+  expect(live[2]).toMatchObject({
+    id: "owner-msg:turn:errand",
+    role: "assistant",
+    // It can tell what a stranger said.
+    verbatim: true,
+  });
+  expect(live[2]!.taskId).toBeUndefined();
+  // Loaded again it has the same ID, which is one row in the chat.
+  feed.clear();
+  expect(events.flatMap(feed.rows)).toEqual(live);
+});
+
 test("preserves independent completion text and suppresses accumulated replies already shown", () => {
   for (const [summary, expected] of [
     ["First\n\nSecond", "Completed"],

@@ -100,8 +100,19 @@ export function createChatProjection() {
           if (parts) parts.push(event.payload.text);
           else replies.set(taskId, [event.payload.text]);
         }
-        if (event.payload.displayed) return [];
-        return [{ ...key, ...spoken, taskId, role: "assistant", text: event.payload.text }];
+        // The daemon wrote it for this screen, or a TaskDisplay showed it.
+        const { text, displayed } = event.payload;
+        if (displayed && event.source !== "system") return [];
+        return [
+          {
+            ...key,
+            ...spoken,
+            taskId,
+            role: "assistant",
+            text,
+            ...(displayed && { verbatim: true }),
+          },
+        ];
       }
       case "TaskDisplay":
         return [

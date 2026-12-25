@@ -230,8 +230,8 @@ export const Message = memo(function Message({
   }
 
   const prose = (
-    <div className="chat-prose" dir="auto">
-      {row.speaker ? row.text : <ChatMarkdown row={row} options={options} />}
+    <div className="chat-prose" dir="auto" data-verbatim={row.verbatim}>
+      {row.verbatim ? row.text : <ChatMarkdown row={row} options={options} />}
     </div>
   );
 

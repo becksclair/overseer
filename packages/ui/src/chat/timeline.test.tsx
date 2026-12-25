@@ -103,6 +103,7 @@ test("words from a call with someone else name their speaker and are never forma
       row={{
         id: "o1",
         role: "assistant",
+        verbatim: true,
         speaker: "Caller",
         text: "**Free**, [see here](https://example.org) <img src=x>",
       }}

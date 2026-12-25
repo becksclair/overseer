@@ -2080,6 +2080,12 @@ const eventPayloadSchemas = {
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
     text: z.string(),
+    /**
+     * From the operator: a TaskDisplay already showed this reply, so the chat does not repeat it.
+     * From `system`: the daemon wrote it for the owner's screen, often with the words of someone
+     * else, and the chat shows it. Either way this event stays out of shared history, call
+     * records, recaps and memory.
+     */
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
   }),

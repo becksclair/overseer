@@ -545,6 +545,16 @@ describe("errand results in the owner's chats", () => {
     });
     expect(texts(ledger, "line-chat")).toEqual([]);
     expect(texts(ledger, "mac-chat")).toEqual(["result"]);
+    // The apps show it by these marks, which keep it out of what she and other clients read back.
+    expect(
+      ledger.replay("mac-chat", 0).events.find(({ type }) => type === "AssistantTurnFinal"),
+    ).toMatchObject({
+      eventId: "owner-msg:turn:result",
+      source: "system",
+      ingestionPolicy: "exclude",
+      payload: { displayed: true },
+    });
+    expect(ledger.sessionChatMessages("mac-chat").messages).toEqual([]);
     // Anything else, such as a question before a call, still goes to the chat it came from.
     expect(await deliver("before")).toMatchObject({ delivered: true, sessionId: "line-chat" });
   });

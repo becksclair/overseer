@@ -962,6 +962,9 @@ button[aria-expanded="true"] .chat-call-asked {
   outline-offset: -2px;
 }
 
+.chat-prose[data-verbatim] {
+  white-space: pre-line;
+}
 .chat-speaker {
   color: var(--t3-foreground-muted);
   font-size: 0.8125rem;

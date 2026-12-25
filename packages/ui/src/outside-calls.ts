@@ -59,6 +59,7 @@ export function outsideCalls(
       turns: entries.map(({ id, role, text, createdAt }) => ({
         id,
         role: "assistant" as const,
+        verbatim: true as const,
         speaker: TRANSCRIPT_ROLE_LABELS[role],
         text,
         createdAt,

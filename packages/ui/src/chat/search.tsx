@@ -74,7 +74,7 @@ function textOf(source: Findable["source"]) {
           : ""
         : "turns" in source
           ? `${source.title}\n${source.outcome}`
-          : source.speaker
+          : source.verbatim
             ? source.text
             : [
                 plainText(
