@@ -385,6 +385,7 @@ test("a server is not switched off by a load that reads its files while they are
 test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequiredError when disconnected, and auto-refreshes expired tokens", async () => {
   let activeAccessToken = "initial-access-token";
   let refreshCount = 0;
+  let refreshToken = "refresh-token-0";
   const codes = new Map<string, string>();
   const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
   let origin = "";
@@ -451,17 +452,23 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
             access_token: activeAccessToken,
             token_type: "Bearer",
             expires_in: 3600,
-            refresh_token: "pool-refresh-token",
+            refresh_token: refreshToken,
           });
         }
         if (form.get("grant_type") === "refresh_token") {
+          // Each refresh token works once. Using one again revokes the whole sign-in.
+          if (form.get("refresh_token") !== refreshToken) {
+            refreshToken = activeAccessToken = "revoked";
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
           refreshCount += 1;
+          refreshToken = `refresh-token-${refreshCount}`;
           activeAccessToken = `refreshed-token-${refreshCount}`;
           return Response.json({
             access_token: activeAccessToken,
             token_type: "Bearer",
             expires_in: 3600,
-            refresh_token: "pool-refresh-token",
+            refresh_token: refreshToken,
           });
         }
         return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
@@ -568,6 +575,14 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     const result2 = await pool.callTool(id, "now_playing", { room: "patio" });
     expect(result2.text).toContain("patio");
     expect(refreshCount).toBe(1);
+
+    // Calls that meet the expired token together share one refresh, so none reuses a spent token.
+    activeAccessToken = "rotated-expired-again";
+    const together = await Promise.all(
+      ["den", "patio", "attic"].map((room) => pool.callTool(id, "now_playing", { room })),
+    );
+    expect(together.map((result) => result.isError ?? false)).toEqual([false, false, false]);
+    expect(refreshCount).toBe(2);
   } finally {
     await pool.close();
     ledger.close();

@@ -8,6 +8,7 @@ import type {
   OAuthClientMetadata,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { isSafePluginAuthorizationUrl } from "@overseer/protocol";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -337,6 +338,37 @@ export function createRuntimeOAuthProvider(options: {
     ...options,
     interactive: false,
   });
+}
+
+const SHARED_REFRESH_MS = 60_000;
+
+/**
+ * Sends each refresh token once. The MCP client starts a refresh for every request that meets an
+ * expired token, and an authorization server that sees a spent refresh token revokes the sign-in.
+ * Requests holding the same token get the first one's answer, also shortly after it arrived,
+ * because one of them may have read the stored token just before the new one was saved.
+ */
+export function shareTokenRefreshes(baseFetch: FetchLike): FetchLike {
+  const refreshes = new Map<string, Promise<Response>>();
+  return async (resource, init) => {
+    const form = init?.body instanceof URLSearchParams ? init.body : undefined;
+    const token =
+      form?.get("grant_type") === "refresh_token" ? form.get("refresh_token") : undefined;
+    if (!token) return baseFetch(resource, init);
+
+    const key = `${String(resource)} ${token}`;
+    let refresh = refreshes.get(key);
+    if (!refresh) {
+      refresh = baseFetch(resource, init);
+      refreshes.set(key, refresh);
+      const forget = () => refreshes.delete(key);
+      refresh.then((response) => {
+        if (response.ok) setTimeout(forget, SHARED_REFRESH_MS).unref();
+        else forget();
+      }, forget);
+    }
+    return (await refresh).clone();
+  };
 }
 
 export type OAuthConnectSession = {

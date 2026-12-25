@@ -2,6 +2,7 @@ import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   ErrorCode,
   McpError,
@@ -59,7 +60,11 @@ import {
   type PortableMcpSubscribeEventResult,
   type PortableMcpUnsubscribeEventParams,
 } from "./portable-mcp-events.ts";
-import { createRuntimeOAuthProvider, PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
+import {
+  createRuntimeOAuthProvider,
+  PortableMcpAuthRequiredError,
+  shareTokenRefreshes,
+} from "./portable-mcp-oauth.ts";
 import {
   fingerprint,
   PortableMcpError,
@@ -364,7 +369,7 @@ export class PortableMcpPool {
   readonly #roots?: readonly string[];
   readonly #idleTtlMs: number;
   readonly #defaultCallTimeoutMs: number;
-  readonly #fetchFn?: typeof fetch;
+  readonly #fetch: FetchLike;
   readonly #secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
   readonly #protectSecret?: (secret: string) => void;
   readonly #eventCache?: PortableMcpEventCache;
@@ -387,7 +392,9 @@ export class PortableMcpPool {
       MAX_CALL_TIMEOUT_MS,
       Math.max(1_000, options.defaultCallTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS),
     );
-    this.#fetchFn = options.fetchFn;
+    this.#fetch = shareTokenRefreshes(
+      options.fetchFn ?? ((resource, init) => fetch(resource, init)),
+    );
     this.#secretPlane = options.secretPlane;
     this.#protectSecret = options.protectSecret;
     this.#eventCache = options.eventCache;
@@ -1467,7 +1474,7 @@ export class PortableMcpPool {
         if (target.oauth && authProvider && !(await authProvider.tokens())) {
           throw new PortableMcpAuthRequiredError(id);
         }
-        const baseFetch = preferLocalCamKontrol(id, target, this.#fetchFn ?? fetch);
+        const baseFetch = preferLocalCamKontrol(id, target, this.#fetch);
         transport = new StreamableHTTPClientTransport(new URL(target.url), {
           requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),
