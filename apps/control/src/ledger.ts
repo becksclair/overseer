@@ -4536,7 +4536,9 @@ export class Ledger {
           ? this.buildTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
-              command.source === "openai",
+              command.source === "openai"
+                ? this.askingCallId(command.sessionId, finalDelegation)
+                : undefined,
             )
           : undefined);
 
@@ -7636,10 +7638,24 @@ export class Ledger {
   /** The call that is up in a session, if any. The runtime says which. */
   liveCallId: (sessionId: string) => string | undefined = () => undefined;
 
+  /**
+   * The call that a spoken request was made on. A request can be finished after the hang-up, when no
+   * call is up or already the next one, so its own connection comes first.
+   */
+  private askingCallId(
+    sessionId: string,
+    delegation?: Pick<DelegationInput, "providerSessionId">,
+  ): string | undefined {
+    if (!delegation) return this.liveCallId(sessionId);
+    const { providerSessionId } = delegation;
+    return this.usage.logicalCallForLeg(sessionId, providerSessionId) ?? providerSessionId;
+  }
+
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
-    isSpoken: boolean,
+    /** The call that asks. After a Reset it keeps what was said in it since. */
+    callId?: string,
   ): TaskSteerTranscriptTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7654,8 +7670,6 @@ export class Ledger {
     if (binding.context_start_sequence > capturedThroughSequence)
       throw new Error("TaskSteer transcript boundary exceeds the committed session timeline");
 
-    // A call that goes on after a Reset keeps what was said in it since.
-    const callId = isSpoken ? this.liveCallId(sessionId) : undefined;
     const candidates = this.newestTurnsInside(
       sessionId,
       binding.context_start_sequence,

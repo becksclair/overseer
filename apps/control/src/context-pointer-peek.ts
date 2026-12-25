@@ -1426,7 +1426,14 @@ export function createSqliteContextPointerResolvers(options: {
 
     // 3. Brain transcript fallback: strictly read rows with non-null capture_role & capture_text;
     // NEVER reconstruct excluded/private messages from raw `payload`!
-    if (turns.length === 0 && !hasProviderScopedEvents && tableExists("brain_transcript_entries")) {
+    // Whoever cleared the call gets none of it from here either.
+    const isPartial = providerSessionId !== undefined && cleared.legs.has(providerSessionId);
+    if (
+      turns.length === 0 &&
+      !hasProviderScopedEvents &&
+      !isPartial &&
+      tableExists("brain_transcript_entries")
+    ) {
       const clauses = [
         "voice_session_id = ?",
         "kind = 'message'",
@@ -1471,7 +1478,6 @@ export function createSqliteContextPointerResolvers(options: {
         .map((taskId) => recordedSources(options.database, sessionId, taskId))
         .filter((recorded) => recorded !== "unknown"),
     );
-    const isPartial = providerSessionId !== undefined && cleared.legs.has(providerSessionId);
     return {
       turns,
       taskOutcomes,

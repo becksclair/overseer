@@ -193,6 +193,7 @@ export function readCleared(
     legs,
     hides({ eventId, sequence }) {
       const leg = voiceTurnLeg(eventId);
+      // What was typed, or said on a connection of which no usage is known, has only its place.
       return sequence <= through || (leg !== undefined && legs.has(leg));
     },
   };

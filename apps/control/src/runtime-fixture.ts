@@ -821,15 +821,15 @@ export const operatorReply = (operator: FakeOperator, eventId: string, text: str
   operator.emit({
     kind: "assistant-text",
     eventId,
-    threadId: "operator-session",
+    threadId: operator.target.threadId,
     messageID: eventId,
     text,
     finalized: true,
   });
 export const operatorFail = (operator: FakeOperator, eventId: string, message = "T3 run failed") =>
-  operator.emit({ kind: "failed", eventId, threadId: "operator-session", message });
+  operator.emit({ kind: "failed", eventId, threadId: operator.target.threadId, message });
 export const operatorFinish = (operator: FakeOperator, eventId: string) =>
-  operator.emit({ kind: "completed", eventId, threadId: "operator-session" });
+  operator.emit({ kind: "completed", eventId, threadId: operator.target.threadId });
 
 /** A voice session with one delegated task running on the fake operator. */
 export async function voiceTask(

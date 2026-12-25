@@ -10695,17 +10695,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             await options.openAiRealtime?.waitForTurnEligibility?.(call, signal);
             if (!stillHere() || signal.aborted || !current() || !whatsappAvailable()) return;
           }
-          const ownerTurns = needsContext
-            ? ledger
-                .replay(voiceSessionId, readCleared(ledger.database, voiceSessionId).through)
-                .events.flatMap((event) =>
-                  event.type === "UserTurnFinal" &&
-                  event.ingestionPolicy !== "exclude" &&
-                  Date.parse(event.createdAt) >= started
-                    ? [event.payload.text]
-                    : [],
-                )
-            : [];
+          // Read for each one: a Reset can come while an earlier one is judged.
+          const ownerTurns = () =>
+            ledger
+              .replay(voiceSessionId, readCleared(ledger.database, voiceSessionId).through)
+              .events.flatMap((event) =>
+                event.type === "UserTurnFinal" &&
+                event.ingestionPolicy !== "exclude" &&
+                Date.parse(event.createdAt) >= started
+                  ? [event.payload.text]
+                  : [],
+              );
           for (const candidate of candidates) {
             if (!stillHere() || signal.aborted || !current()) return;
             if (candidate.failed) {
@@ -10715,7 +10715,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const answer = await options
               .judgeWhatsAppReply?.(
                 {
-                  ownerTurns,
+                  ownerTurns: ownerTurns(),
                   chat: candidate.title,
                   outgoing: candidate.sentText ?? "",
                   incoming: candidate.summary,

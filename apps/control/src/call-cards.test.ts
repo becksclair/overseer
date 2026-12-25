@@ -24,6 +24,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const requests: string[] = [];
   const excluded = new Set<string>();
   let reply: () => Promise<unknown> = written;
+  let opening: Promise<void> | undefined;
   let lastWords: Promise<void> | undefined;
   let observer: MemoryObserver | undefined;
   /** What the call was each time that memory heard of new words. */
@@ -63,6 +64,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
       model: { instanceId: "brain", model: "test", options: [] },
       brain: {
         async createEphemeral() {
+          await opening;
           return {
             async events() {
               return (async function* () {
@@ -129,6 +131,8 @@ async function daemon(ledger = new Ledger(":memory:")) {
     exclude: (sessionId: string) => excluded.add(sessionId),
     lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
     replyWith: (next: () => Promise<unknown>) => (reply = next),
+    /** The Brain takes until then to open the thread for a recap. */
+    opensAfter: (ready: Promise<void>) => (opening = ready),
     say(role: "user" | "assistant", text: string, sessionId = SESSION) {
       runtime.recordVoiceTurn({
         voiceSessionId: sessionId,
@@ -900,6 +904,11 @@ describe("after a Reset", () => {
         gate.resolve();
         await until(() => owner.card()?.brief.state === "ready");
         expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+        // The recap a model wrote is not kept for her once the call is cleared.
+        const kept = host.ledger.database
+          .query<{ summary: string }, []>("SELECT summary FROM call_episode_summaries")
+          .all();
+        expect(kept.map(({ summary }) => summary === RECAP)).toEqual([state === "was written"]);
         const told = await nextCall(host);
         expect(told).not.toMatch(FERRY);
         expect(told).not.toContain(NOTE);
@@ -909,6 +918,25 @@ describe("after a Reset", () => {
       }
     },
   );
+
+  test("a recap is not asked for if the Reset comes while the Brain opens a thread for it", async () => {
+    const host = await daemon();
+    const ready = Promise.withResolvers<void>();
+    host.opensAfter(ready.promise);
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "writing");
+      await clear(host);
+      ready.resolve();
+      await until(() => ended(owner.card()));
+      expect(host.requests).toEqual([]);
+    } finally {
+      await stop(host);
+    }
+  });
 
   test("a missing brief is not offered again, because writing it would read the call", async () => {
     const host = await daemon();

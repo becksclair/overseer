@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ContextSnapshot } from "@overseer/protocol";
 import { readBtwContextSnapshot } from "./btw-mode.ts";
+import { readCleared } from "./call-limits.ts";
 import { fastPeekPointers, recallVoiceTurns } from "./context-pointer-peek.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -111,6 +112,11 @@ describe("what a model is given of a call that had a Reset", () => {
     expect(started("call-2")).toEqual([]);
     expect(started()).toEqual([]);
 
+    connect("greeted", "call-1b");
+    say("greeted", "assistant", "Good morning, sunshine.");
+    // The question before it belongs to the call that had the Reset, so it is not put back in.
+    expect(started("call-3")).toEqual(["Good morning, sunshine."]);
+    await clear();
     connect("third", "call-2");
     say("third", "user", "Good morning");
     expect(started("call-3")).toEqual(["Good morning"]);
@@ -172,6 +178,99 @@ const reached = async (pointerId: string, words: string) => {
   return [found, ((await peek(pointerId)) as { kind: string }).kind];
 };
 
+test("what was typed, or said on a connection without usage, is cleared by its place alone", async () => {
+  say("unmetered", "user", "The surprise is a kayak.");
+  exchange(ledger, HOME, "Hide the kayak", "Hidden.");
+  await clear();
+  say("unmetered", "user", "And now the garden.");
+  exchange(ledger, HOME, "Water the garden", "Watered.");
+  const { hides, legs } = readCleared(ledger.database, HOME);
+  expect(legs.size).toBe(0);
+  const kept = ledger
+    .replay(HOME, 0)
+    .events.filter((event) => !hides(event) && event.type !== "SessionReady");
+  expect(JSON.stringify(kept)).toContain("And now the garden.");
+  expect(JSON.stringify(kept)).toContain("Watered.");
+  expect(JSON.stringify(kept)).not.toContain("kayak");
+});
+
+const handOver = (providerSessionId: string) => {
+  const commandId = crypto.randomUUID();
+  const taskId = `task-${commandId}`;
+  ledger.commitCommand(
+    {
+      protocolVersion: 1,
+      sessionId: HOME,
+      provider: "openai",
+      connectionEpoch: epoch,
+      eventId: `event-${commandId}`,
+      commandId,
+      taskId,
+      source: "openai",
+      ingestionPolicy: "eligible",
+      createdAt: new Date().toISOString(),
+      type: "TaskSteer",
+      payload: { instruction: "Plan the garden", includeTranscriptTail: true },
+    },
+    () => [
+      {
+        eventId: `accepted-${commandId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskAccepted",
+        taskId,
+        payload: { title: "Plan the garden" },
+      },
+    ],
+    undefined,
+    {
+      delegationId: crypto.randomUUID(),
+      sessionId: HOME,
+      taskId,
+      commandId,
+      providerSessionId,
+      providerCallId: commandId,
+    },
+  );
+  const { transcriptTail } = ledger.taskDispatchForCommand(commandId)!;
+  ledger.database.run("DELETE FROM delegations");
+  ledger.database.run("DELETE FROM task_dispatches");
+  return transcriptTail!.items.map(({ text }) => text);
+};
+
+describe("work that was asked for as the call ended", () => {
+  test("it gets what that call said since the Reset, whichever call is up by then", async () => {
+    await interruptedCall();
+    for (const up of [undefined, "call-1", "call-2"]) {
+      ledger.liveCallId = () => up;
+      expect(handOver("second")).toEqual(SINCE);
+      // The next one can be up, and gets nothing of it.
+      expect(handOver("third")).toEqual([]);
+    }
+  });
+});
+
+/** Says something about a topic on a connection, and what a question about it then finds. */
+const quotes = (leg: string, topic: string) => {
+  say(leg, "user", `The ${topic} paint is in locker lilac.`);
+  ledger.contextPointers.upsertPointer({
+    parentSessionId: HOME,
+    kind: "episode",
+    refId: leg,
+    providerSessionId: leg,
+    title: topic,
+    summary: `The ${topic} is ready.`,
+    state: "completed",
+    trust: "owner_memory",
+  });
+  return recallVoiceTurns(
+    ledger.database,
+    ledger.contextPointers,
+    HOME,
+    `Where is the ${topic} paint?`,
+  ).map(({ text }) => text);
+};
+
 describe("pointers of the session that had the Reset", () => {
   test("it does not find what it cleared, and what came later as always", async () => {
     const before = saveCall(ledger, HOME, "kayak");
@@ -225,8 +324,56 @@ describe("pointers of the session that had the Reset", () => {
       expect(opened).toContain("Order the tulips");
       expect(opened).not.toMatch(/kayak|garden/u);
     }
-    expect(
-      recallVoiceTurns(ledger.database, ledger.contextPointers, HOME, "part call garden number"),
-    ).toEqual([]);
   });
+
+  test("no quote comes from a call that had a Reset", async () => {
+    await interruptedCall();
+    expect(quotes("second", "lighthouse mural")).toEqual([]);
+    connect("third", "call-2");
+    expect(quotes("third", "kitchen wall")).toEqual(["The kitchen wall paint is in locker lilac."]);
+  });
+
+  test.each([true, false])(
+    "nor does a recap fall back to what the Brain read (last connection spoke: %p)",
+    async (hasSpoken) => {
+      const { threadGeneration } = ledger.operatorGeneration(HOME)!;
+      const brainRead = (leg: string, text: string, generation: number) => {
+        const createdAt = new Date().toISOString();
+        ledger.database
+          .query(`
+            INSERT INTO brain_transcript_entries (voice_session_id, thread_generation, sequence,
+              kind, payload, capture_role, capture_text, committed_at)
+            VALUES (?, ?, 1, 'message', '{}', 'user', ?, ?)
+          `)
+          .run(HOME, generation, text, new Date().toISOString());
+        return ledger.contextPointers.upsertPointer({
+          parentSessionId: HOME,
+          kind: "episode",
+          refId: `recap-${leg}`,
+          providerSessionId: leg,
+          title: "A call",
+          summary: "A recap.",
+          state: "completed",
+          trust: "owner_memory",
+          createdAt,
+          completedAt: new Date(Date.now() + 1).toISOString(),
+        });
+      };
+      connect("other", "call-0");
+      const plain = brainRead("other", "Feed the goldfish.", threadGeneration);
+      startSession(ledger, "elsewhere");
+      const opened = async (pointerId: string) =>
+        JSON.stringify(await pointerTools(ledger, "elsewhere").peek(pointerId));
+      expect(await opened(plain.pointerId)).toContain("goldfish");
+
+      connect("first", "call-1");
+      say("first", "user", "The surprise is a kayak.");
+      await clear();
+      connect("second", "call-1");
+      if (hasSpoken) say("second", "user", "Thanks for the kayak.");
+      const recap = brainRead("second", "Hide the kayak.", threadGeneration + 1);
+      expect(await opened(recap.pointerId)).toContain("A recap.");
+      expect(await opened(recap.pointerId)).not.toContain("kayak");
+    },
+  );
 });
