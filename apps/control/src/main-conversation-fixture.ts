@@ -51,7 +51,7 @@ export const revokePhone = (ledger: Ledger, deviceId: string) =>
     deviceId,
   ]);
 
-const epochOf = (ledger: Ledger, sessionId: string) =>
+export const epochOf = (ledger: Ledger, sessionId: string) =>
   ledger.database
     .query<{ connection_epoch: number }, [string]>(
       "SELECT connection_epoch FROM sessions WHERE session_id = ?",

@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { brainThreadId } from "./brain-transcript-store.ts";
+import { carryWorkTold } from "./call-reads.ts";
 import { contextPointerToolNames } from "./context-pointer-peek.ts";
 import { pointersToldInIndex } from "./context-pointers.ts";
 import { withdrawPointer } from "./leg-reads.ts";
@@ -24,6 +25,8 @@ export function settleRecapReads(database: Database): void {
   for (const { sessionId, pointerId } of recaps)
     bySession.set(sessionId, (bySession.get(sessionId) ?? new Set()).add(pointerId));
   for (const [sessionId, pointerIds] of bySession) recordOwnReads(database, sessionId, pointerIds);
+  // A call can have been told of them too.
+  carryWorkTold(database);
   for (const { pointerId, isKeptOut } of recaps)
     if (isKeptOut) withdrawPointer(database, pointerId);
 }

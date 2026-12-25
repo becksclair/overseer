@@ -58,7 +58,6 @@ const chat = (rows: readonly Row[], calls: readonly ConversationPage["calls"][nu
         rows,
         calls.map(({ call }) => call).toSorted((a, b) => a.startedAt.localeCompare(b.startedAt)),
       ),
-      new Date("2026-03-09T00:00:00.000Z"),
     ),
   );
 

@@ -209,7 +209,7 @@ rm -rf -- \
 '''
 
 [tasks."desktop:qa"]
-description = "Verify the desktop session library in this worktree's Sky Box guest"
+description = "Verify the desktop app on the one conversation in this worktree's Sky Box guest"
 run = '''
 exec "${SKY_BOX_CLI:-$HOME/.agents/skills/sky-box/scripts/sky-box}" test
 '''

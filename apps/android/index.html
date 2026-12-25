@@ -188,43 +188,6 @@
             Off
           </button>
         </div>
-        <button id="resume-last-thread" class="resume-chip" type="button" hidden>
-          <svg
-            class="resume-chip__icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-            <path d="M3 3v5h5" />
-            <path d="M12 7v5l3 2" />
-          </svg>
-          <span class="resume-chip__action">Resume</span>
-          <span class="resume-chip__title"></span>
-        </button>
-      </section>
-
-      <section id="sessions-panel" class="panel" hidden>
-        <div class="section-heading">
-          <h2>Sessions</h2>
-          <button id="new-session" type="button">New session</button>
-          <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
-            <svg class="panel-close__back" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M19 12H5m7 7-7-7 7-7" />
-            </svg>
-            <svg class="panel-close__close" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m6 6 12 12M18 6 6 18" />
-            </svg>
-          </button>
-        </div>
-        <div id="sessions" class="session-list" role="list"></div>
-        <button id="load-more-sessions" class="button" type="button" hidden>Load more</button>
-        <button id="delete-all-sessions" class="danger" type="button" disabled>Delete all</button>
-        <p id="session-lifecycle-status" class="session-lifecycle-status" aria-live="polite"></p>
       </section>
 
       <section
@@ -407,7 +370,7 @@
       >
         <div class="halo-section-heading">
           <h2 id="settings-section-title">Voice &amp; replies</h2>
-          <span id="settings-scope">New sessions</span>
+          <span id="settings-scope">Next time you talk</span>
           <output id="settings-result"></output>
         </div>
         <div id="chat-preferences" data-settings-page="chat"></div>
@@ -534,6 +497,7 @@
       <button type="button" data-section="access">During calls</button>
       <button type="button" data-section="pairing">Pairing</button>
       <h3>Service</h3>
+      <button type="button" data-section="history" data-open-history>History</button>
       <button type="button" data-section="phone-line">Phone line</button>
       <button type="button" data-section="plugins" data-open-plugins id="plugins-setting">
         Plugins

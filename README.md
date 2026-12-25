@@ -312,7 +312,7 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 The first Brain generation after a T3 migration starts at **High**, including sessions migrated by earlier versions. A level you choose afterward takes precedence. Other Brain chats keep their existing settings.
 
-On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Choose **Read-only history** in the session library to see saved messages and the reason for the block. Other sessions stay available. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
+On upgrade, the daemon preserves old T3 thread references for history and deletion. Settled T3 sessions start fresh Brain conversations. The daemon isolates sessions with unresolved work. Their saved messages stay in the conversation, and the apps go on in another session. Resolve the outstanding work before restarting to retry the migration. Overseer never resends it to Brain. Existing Brain bindings keep their models. The obsolete `OVERSEER_OPERATOR_DRIVER` and `OVERSEER_BACKGROUND_INSTANCE` settings have no effect.
 
 | Variable                      | Effect                                                                                                                                                                                                                |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -673,7 +673,7 @@ OpenAI voice runs on the GPT-Live API with `gpt-live-1.2`, a full-duplex voice a
 
 Desktop and Android pre-negotiate WebRTC data channel 4 when the daemon advertises support. With an older client or daemon, the call opens its data channel in-band. Both updated clients wait for GPT-Live's `session.started` event before sending commands. Electron 45 negotiates DTLS 1.3 by default with a compatible peer. Overseer enables the Chromium trials for DTLS during the ICE handshake (SPED) and SCTP negotiation in SDP (SNAP). Android uses the app's bundled native WebRTC library for GPT-Live, with DTLS 1.3, SPED, and SNAP enabled. The phone's System WebView selection does not affect this connection. See [OpenAI's WebRTC WARP guide](https://developers.openai.com/api/docs/guides/realtime-webrtc-warp).
 
-**Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. To choose a different point in the same conversation, select it in the local desktop session library, click **Browse recorded topics**, and pick a topic before starting voice. Only finalized, eligible owner calls appear. A call that was told about another session, even by its title, does not appear, because OpenAI would keep that after you reset the session. Once your other calls have titles in the index, that is most calls. Zero data retention disables this feature.
+**Returning to a conversation.** Recording is off by default. If you already record OpenAI calls, set `OVERSEER_LIVE_FORKS=1` on the daemon to let a compatible call resume from a stored session. The daemon can also list the recorded topics to go on from, but no app offers that choice. Only finalized, eligible owner calls appear. A call that was told about another session, even by its title, does not appear, because OpenAI would keep that after you reset the session. Once your other calls have titles in the index, that is most calls. Zero data retention disables this feature.
 
 **Face matching on paired devices.** After enrolling on desktop, you can separately allow paired phones and iPads to use the face profile during camera calls. The device matches your face locally, whether you’re alone or in a group, and keeps the profile in memory only. Clear the sharing checkbox to revoke access. Re-enrollment starts with sharing off.
 
@@ -852,7 +852,7 @@ This syncs the web app, builds and verifies a signed debug app, installs it and 
 
 Connect the iPad to Tailscale. On the daemon host, generate a one-use mobile enrollment code with `bun run android:enroll:qr https://host.tailnet.ts.net "My iPad"` using the daemon's actual HTTPS origin. Scan it in Overseer. The device stores its own credential in Keychain.
 
-Use ⌘J for chat, ⌘L for sessions, ⌘, for settings and ⌘Return to send. The app uses native WebRTC for OpenAI voice. Android assistant, screen capture, intents and problem reports are unavailable on iPad.
+Use ⌘J for chat, ⌘, for settings and ⌘Return to send. The app uses native WebRTC for OpenAI voice. Android assistant, screen capture, intents and problem reports are unavailable on iPad.
 
 On iPad, allow location **While Using the App** for local conditions. Approximate access is enough. At GPT-Live call startup the iPad requests one foreground fix and shares the locality, observation time and coordinates rounded to a tenth of a degree with the daemon. The daemon supplies locality and available weather to Kate and the current operator. Turn off **Use my location during calls** in Overseer Settings to stop future requests. The local date and time use the iPad’s time zone independently of location access.
 
@@ -1654,6 +1654,6 @@ The implemented settings ownership, persistence, application, and client contrac
 The persona package, immutable snapshot, prompt projection, and unified spoken-execution contract is recorded in [`docs/architecture/persona-packages.md`](docs/architecture/persona-packages.md).
 Repository-local spike results are recorded in [`docs/spikes`](docs/spikes/README.md).
 The evidence-only OpenCode dispatch probe and its no-auto-replay limit, from before the OpenCode adapter was retired, are recorded in [`docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md`](docs/spikes/opencode-ambiguous-dispatch-reconciliation-2026-07-28.md).
-The desktop session-library lifecycle gate is recorded in [`docs/testing/desktop-session-library.md`](docs/testing/desktop-session-library.md).
+The acceptance check of the one conversation on the desktop is recorded in [`docs/testing/desktop-conversation.md`](docs/testing/desktop-conversation.md).
 The desktop/Android light-theme contract and visual acceptance checks are recorded in [`docs/testing/ui-theme.md`](docs/testing/ui-theme.md).
 The current voice-first interaction, attachment, QR, and device-management contracts are recorded in [`docs/architecture/desktop-interaction-and-enrollment.md`](docs/architecture/desktop-interaction-and-enrollment.md).

@@ -168,12 +168,15 @@ export function Media({
   title,
   kind,
   options,
+  sessionId,
 }: {
   source?: string;
   asset?: ChatAsset;
   title: string;
   kind: ChatAsset["kind"];
   options: ChatTimelineOptions;
+  /** The leg that has the file. */
+  sessionId?: string;
 }) {
   const target = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
@@ -202,7 +205,7 @@ export function Media({
     if (!visible || download) return;
     try {
       const url = asset
-        ? options.resolveAssetUrl?.(asset.id)
+        ? options.resolveAssetUrl?.(asset.id, sessionId)
         : source && /^https:\/\//i.test(source)
           ? source
           : undefined;
@@ -210,7 +213,7 @@ export function Media({
     } catch {
       setResource("failed");
     }
-  }, [asset, source, options, attempt, visible, download]);
+  }, [asset, source, sessionId, options, attempt, visible, download]);
 
   const unavailable = () => setResource("failed");
   const retry = () => {
@@ -220,7 +223,7 @@ export function Media({
   let content: ReactNode;
   if (download && asset)
     content = (
-      <button type="button" className="chat-file" onClick={() => download(asset)}>
+      <button type="button" className="chat-file" onClick={() => download(asset, sessionId)}>
         <File />
         {title}
         <Download />

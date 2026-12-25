@@ -6,7 +6,8 @@ import type {
   SessionCall,
   Sources,
 } from "@overseer/protocol";
-import { limitCall } from "./call-limits.ts";
+import { limitCall, moveLimits } from "./call-limits.ts";
+import { recordCallTold } from "./call-reads.ts";
 import { CallRecords } from "./call-records.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
 import {
@@ -444,6 +445,82 @@ describe("a device that was away", () => {
   });
 });
 
+/** A turn of a call, which other devices see because it has a label. */
+const sayOn = (leg: string, role: "user" | "assistant", at: number) => {
+  const id = `voice:${leg}:${role}:${at}`;
+  ledger.database.transaction(() => {
+    say("desk", id, { type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal" });
+    label("desk", id, []);
+  })();
+  return id;
+};
+
+/** Two connections of one call, in a leg of which other devices see only what has a label. */
+const talk = async (isWithheld = true) => {
+  if (isWithheld) ledger.conversation.withhold("desk");
+  const now = new Date().toISOString();
+  connectCall(ledger, "desk", "first", now, "call");
+  const before = [sayOn("first", "user", 1), sayOn("first", "assistant", 2)];
+  const recap = saveCall(ledger, "tablet", "harbour");
+  recordCallTold(ledger.database, { sessionId: "desk", callId: "call" }, { pieces: [recap] });
+  const since = [sayOn("first", "user", 3), sayOn("first", "assistant", 4)];
+  connectCall(ledger, "desk", "second", now, "call");
+  since.push(sayOn("second", "user", 5), sayOn("second", "assistant", 6));
+  await settle();
+  return { recap, before, since };
+};
+
+describe("a call that was told what is taken back later", () => {
+  const takeBack = {
+    "a late verdict": ({ pointerId }: { pointerId: string }) =>
+      withdrawPointer(ledger.database, pointerId),
+    "a Reset": () => reset(ledger, "tablet"),
+  };
+
+  test.each(Object.entries(takeBack))(
+    "keeps back her replies from there on after %s, and the owner's words stay",
+    async (how, happens) => {
+      const { recap, before, since } = await talk();
+      const [connected, away] = [phone(), phone()];
+      const all = [...before, ...since].toSorted();
+      for (const device of [connected, away])
+        expect([...device.events.keys()].toSorted()).toEqual(all);
+      away.disconnect();
+
+      happens(recap);
+      await settle();
+      // A Reset elsewhere limits the call from then on. What was said before is the owner's to read.
+      const isLate = how === "a late verdict";
+      expect(connected.open()).toEqual(isLate ? ["reload"] : []);
+      away.connect();
+      // The limit is under the ID of the call, so it holds for both of its connections.
+      const stays = isLate ? all.filter((id) => !/assistant:[46]/.test(id)) : all;
+      for (const device of [connected, away])
+        expect([...device.events.keys()].toSorted()).toEqual(stays);
+
+      const [words, reply] = [sayOn("second", "user", 7), sayOn("second", "assistant", 8)];
+      await settle();
+      connected.open();
+      away.disconnect();
+      away.connect();
+      for (const device of [connected, away])
+        expect([device.events.has(words), device.events.has(reply)]).toEqual([true, false]);
+    },
+  );
+
+  test.each(Object.values(takeBack))(
+    "changes nothing where no secret was opened",
+    async (happens) => {
+      const { recap, before, since } = await talk(false);
+      const other = phone();
+      happens(recap);
+      await settle();
+      expect(other.open()).toEqual([]);
+      expect([...other.events.keys()].toSorted()).toEqual([...before, ...since].toSorted());
+    },
+  );
+});
+
 describe("while the ledger cannot be read", () => {
   test("what happens waits, and is told in its order", async () => {
     const other = phone();
@@ -609,7 +686,8 @@ class Account {
  * Whatever happens in whatever order, each device ends up with what somebody sees who reads the
  * conversation for the first time, and that is what the account of the test says.
  */
-test.each([1, 2, 3, 4, 5, 6, 7, 8])(
+// The last one has a Reset that counts from before something a device was already shown.
+test.each([1, 2, 3, 4, 5, 6, 7, 8, 1036])(
   "devices agree with the ledger, whatever happens (%i)",
   async (seed) => {
     const pick = numbers(seed);
@@ -804,6 +882,19 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
             pick(3) ? { turnId } : one(["context", "unrecorded"]),
           );
           limits.push({ sessionId, connection, turnId });
+        },
+      ],
+      [
+        6,
+        () => {
+          // A whole call was told something that is taken back now, some time ago or in its offer.
+          const { sessionId, connection: callId } = one(connections);
+          if (!legs.includes(sessionId)) return;
+          const cause = one(["context", "context", "reset"] as const);
+          const after = pick(ledger.sessionEventSequence(sessionId) + 1);
+          const offer = `offer-${++count}`;
+          limitCall(ledger.database, sessionId, pick(2) ? callId : offer, cause, after);
+          moveLimits(ledger.database, sessionId, offer, callId);
         },
       ],
       [

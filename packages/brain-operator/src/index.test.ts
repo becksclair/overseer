@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
-import { chmod, stat, writeFile, rm } from "node:fs/promises";
+import { chmod, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -13,6 +13,7 @@ import {
   desktopObservation,
   idleAbortEventId,
   operatorModelSelectionSchema,
+  type LateBackground,
   type OperatorAction,
   type OperatorContract,
   type OperatorEvent,
@@ -31,8 +32,10 @@ import {
   BrainOperatorManager,
   OllamaCloudChildManager,
   brainRunReceipt,
+  cutRecords,
   sourcesBeforeLabels,
   helperSources,
+  keepsDelivery,
   legacyBackground,
   type BrainOperatorOptions,
   type BrainTranscriptRecord,
@@ -211,6 +214,55 @@ const historyOf = async (records: BrainTranscriptRecord[], ...prompts: string[])
 };
 const eventEntry = (kind: string, eventId: string, rest: object = {}) =>
   pastRecord("event", { event: { kind, eventId, threadId: "thread", ...rest } });
+
+/** A host with a list that grows. It tells each thread what is new since the marks it gets back. */
+const growingHost = (notes: string[], untrusted?: LateBackground["untrusted"]) => ({
+  background: (told: readonly unknown[]): LateBackground | undefined => {
+    const from = Math.max(0, ...told.map((mark) => (mark as { to: number }).to));
+    const fresh = notes.slice(from);
+    if (fresh.length === 0) return;
+    return { text: fresh.join(), sources: [], told: { to: notes.length }, untrusted };
+  },
+});
+const eligiblePrompt = (commandId: string, more: object = {}) =>
+  ({
+    kind: "prompt",
+    commandId,
+    text: `Request ${commandId}`,
+    ingestionPolicy: "eligible",
+    ...more,
+  }) as const;
+const opened = async (options: Partial<BrainOperatorOptions> = {}) => {
+  const fixture = startCodexSseFixture();
+  const transcripts = memoryTranscripts(fixture);
+  const { operator, manager, credentialsFile } = await setup({
+    fixture,
+    transcripts: transcripts.store,
+    ...options,
+  });
+  const reopen = async () => {
+    const records = structuredClone(transcripts.threads.get(operator.target.threadId)!);
+    await manager.close();
+    transcripts.threads.set(operator.target.threadId, records);
+    const again = await setup({ fixture, transcripts: transcripts.store, ...options });
+    return again.manager.bind(operator.target);
+  };
+  return { fixture, transcripts, operator, reopen, credentialsFile };
+};
+/** Sends a request and waits for its end. Returns the marks that the host was given. */
+const askHost = async (operator: OperatorContract, commandId: string, notes: string[]) => {
+  const events = await subscribe(operator);
+  let marks: readonly unknown[] = [];
+  const host = growingHost(notes);
+  await operator.dispatch(eligiblePrompt(commandId), {
+    background: (told) => {
+      marks = told;
+      return host.background(told);
+    },
+  });
+  await untilTerminal(events);
+  return marks;
+};
 
 describe("brain operator", () => {
   test("admission, turns and reported events are committed before they take effect", async () => {
@@ -566,6 +618,8 @@ describe("brain operator", () => {
       fixture.resume();
       await sent;
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Did it go?", "Not sent"]);
+      // So the host does not say it again.
+      expect(keepsDelivery(transcripts.store.load(operator.target.threadId), "c2")).toBeTrue();
     });
 
     test("recognises only a complete background fence that an earlier runtime appended", () => {
@@ -732,6 +786,180 @@ describe("brain operator", () => {
         ]);
       },
     );
+  });
+
+  describe("what the host told a thread", () => {
+    test("comes back with the next request, also after a restart, and leaves with the thread", async () => {
+      const { fixture, operator, reopen } = await opened();
+      const notes = ["anchor"];
+      expect(await askHost(operator, "c1", notes)).toEqual([]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c1", "anchor"]);
+      expect(await askHost(operator, "c2", notes)).toEqual([{ to: 1 }]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c2"]);
+      notes.push("beacon");
+      const restarted = await reopen();
+      expect(await askHost(restarted, "c3", notes)).toEqual([{ to: 1 }]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c3", "beacon"]);
+      expect(await askHost(restarted, "c4", notes)).toEqual([{ to: 1 }, { to: 2 }]);
+    });
+
+    test.each(["queue", "steer"] as const)(
+      "is told again if a request that waited was dropped: %s",
+      async (delivery) => {
+        const { fixture, operator, reopen } = await opened();
+        const notes = ["anchor"];
+        const events = await subscribe(operator);
+        fixture.pause();
+        const started = fixture.nextRequest();
+        await operator.dispatch(eligiblePrompt("c1"), growingHost(notes));
+        await started;
+        notes.push("beacon");
+        await operator.dispatch(eligiblePrompt("c2", { delivery }), growingHost(notes));
+        await operator.dispatch({ kind: "abort", commandId: "a1" });
+        await untilTerminal(events);
+        fixture.resume();
+        // The first is in the context, though its run was stopped.
+        expect(await askHost(operator, "c3", notes)).toEqual([{ to: 1 }]);
+        expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c3", "beacon"]);
+        notes.push("candle");
+        expect(await askHost(await reopen(), "c4", notes)).toEqual([{ to: 1 }, { to: 2 }]);
+        expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c4", "candle"]);
+      },
+    );
+
+    test("is told again if a request that waited could not start", async () => {
+      const { fixture, operator, reopen, credentialsFile } = await opened();
+      const notes = ["anchor"];
+      const events = await subscribe(operator);
+      fixture.pause();
+      const started = fixture.nextRequest();
+      await operator.dispatch(eligiblePrompt("c1"), growingHost(notes));
+      await started;
+      notes.push("beacon");
+      await operator.dispatch(eligiblePrompt("c2"), growingHost(notes));
+      const credentials = await readFile(credentialsFile, "utf8");
+      await writeFile(credentialsFile, "{}");
+      fixture.resume();
+      await untilTerminal(events);
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+      await writeFile(credentialsFile, credentials);
+
+      expect(await askHost(operator, "c3", notes)).toEqual([{ to: 1 }]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c3", "beacon"]);
+      notes.push("candle");
+      expect(await askHost(await reopen(), "c4", notes)).toEqual([{ to: 1 }, { to: 2 }]);
+    });
+
+    test("can be found again once a summary covers it, however often and after a restart", async () => {
+      const { fixture, transcripts, operator, reopen } = await opened({
+        compaction: { compactAtTokens: 120, backgroundTriggerTokens: 108, keepRecentTokens: 30 },
+        describeTold: (told) =>
+          `Told up to ${told.map((mark) => (mark as { to: number }).to).join(" and ")}.`,
+      });
+      fixture.answer((text) =>
+        text.includes("Conversation turns to summarize:") ? "They talked." : undefined,
+      );
+      const count = () =>
+        transcripts.threads
+          .get(operator.target.threadId)!
+          .filter(({ kind }) => kind === "compaction").length;
+      const fill = async (on: OperatorContract, id: string) => {
+        const before = count();
+        for (let index = 0; count() === before && index < 10; index += 1)
+          await runPrompt(on, `${id}-${index}`, "Filler words ".repeat(60));
+        expect(count()).toBeGreaterThan(before);
+      };
+      const told = () =>
+        fixture.requests
+          .at(-1)!
+          .instructions.flatMap((text) => text.match(/Told up to [^.]*/) ?? []);
+
+      const notes = [`${"The poem goes on. ".repeat(130)}and ends with a heron`];
+      await askHost(operator, "c1", notes);
+      await fill(operator, "first");
+      expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("heron");
+      expect(told()).toEqual(["Told up to 1"]);
+      notes.push("lantern");
+      const restarted = await reopen();
+      expect(await askHost(restarted, "c2", notes)).toEqual([{ to: 1 }]);
+      expect(told()).toEqual(["Told up to 1"]);
+      await fill(restarted, "second");
+      // One note for all of it.
+      expect(told()).toEqual(["Told up to 1 and 2"]);
+      await runPrompt(await reopen(), "last", "Go on");
+      expect(told()).toEqual(["Told up to 1 and 2"]);
+    });
+
+    test("stays with a request that the daemon died on, before or during its run", async () => {
+      const { fixture, operator, reopen } = await opened();
+      const notes = ["anchor"];
+      fixture.pause();
+      const started = fixture.nextRequest();
+      await operator.dispatch(eligiblePrompt("c1"), growingHost(notes));
+      await started;
+      notes.push("beacon");
+      await operator.dispatch(eligiblePrompt("c2"), growingHost(notes));
+      const restarted = await reopen();
+      fixture.resume();
+      await untilTerminal(await subscribe(restarted, { resume: true }));
+      notes.push("candle");
+      expect(await askHost(restarted, "c3", notes)).toEqual([{ to: 1 }, { to: 2 }]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c3", "candle"]);
+      expect(JSON.stringify(fixture.requests.at(-1))).toMatch(/anchor[^]*beacon[^]*candle/u);
+    });
+
+    test("is forgotten from where the records are cut, with what waited to be sent", async () => {
+      const { fixture, transcripts, operator, reopen } = await opened();
+      const notes = ["anchor"];
+      await askHost(operator, "c1", notes);
+      const threadId = operator.target.threadId;
+      const count = transcripts.threads.get(threadId)!.length;
+      notes.push("beacon");
+      await askHost(operator, "c2", notes);
+      fixture.pause();
+      notes.push("candle");
+      const started = fixture.nextRequest();
+      await operator.dispatch(eligiblePrompt("c3"), growingHost(notes));
+      await started;
+      notes.push("dory");
+      await operator.dispatch(eligiblePrompt("c4"), growingHost(notes));
+      const records = transcripts.threads.get(threadId)!;
+      for (const [index, payload] of cutRecords(records, count).changed)
+        records[index] = { kind: records[index]!.kind, payload };
+      const restarted = await reopen();
+      fixture.resume();
+      await untilTerminal(await subscribe(restarted, { resume: true }));
+      expect(await askHost(restarted, "c5", notes)).toEqual([{ to: 1 }]);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Request c5", "beacon,candle,dory"]);
+      // Nothing of what the cut requests were told is kept.
+      const kept = transcripts.threads.get(threadId)!.map(({ payload }) => JSON.parse(payload));
+      const withNote = kept.filter((record) => JSON.stringify(record).includes("beacon"));
+      expect(new Set(withNote.map(({ commandId }) => commandId))).toEqual(new Set(["c5"]));
+    });
+
+    test.each([
+      ["nothing", [], undefined],
+      ["speech", ["transcript"], ["transcript"]],
+      ["material from outside", ["background"], ["background"]],
+    ] as const)("counts as %s, also after a restart", async (_name, untrusted, counted) => {
+      const { operator, reopen } = await opened();
+      const seen: unknown[] = [];
+      const tools = modelTools(async (_tool, _args, call) => {
+        seen.push(call.untrustedSources);
+        return "Looked";
+      });
+      const look = async (on: OperatorContract, commandId: string) => {
+        const events = await subscribe(on);
+        await on.dispatch(modelPrompt(commandId), { tools, ...growingHost(["anchor"], untrusted) });
+        expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      };
+      await look(operator, "c1");
+      await look(await reopen(), "c2");
+      expect(seen[0]).toEqual(counted);
+      const later = new Set(seen[1] as string[] | undefined);
+      for (const source of ["transcript", "background"])
+        expect(later.has(source)).toBe(untrusted.some((each) => each === source));
+    });
   });
 
   test("a turn whose admission cannot be committed is rejected and never sent", async () => {

@@ -1,4 +1,5 @@
 import type { OperatorSubagent, SessionCall } from "@overseer/protocol";
+import type { TableEdits } from "../table-edits.ts";
 
 export function activeSubagent(agent: OperatorSubagent) {
   return agent.status === "pending" || agent.status === "running" || agent.status === "waiting";
@@ -20,6 +21,10 @@ export interface ChatTimelineRow {
   taskId?: string;
   /** The task completed, failed or was cancelled here. A later one can have the same ID. */
   endsTask?: true;
+  /** Never shown: that a request began or ended well, which its live sign and its answer say. */
+  isMark?: true;
+  /** Why a request waits. It goes once there is more of that request. */
+  isWaiting?: true;
   createdAt?: string;
   subagent?: OperatorSubagent;
   parentEnded?: boolean;
@@ -32,6 +37,19 @@ export interface ChatTimelineRow {
   verbatim?: true;
   /** Who said this if it was not the owner or the assistant, or what it is. */
   speaker?: string;
+  /** The leg of the conversation it belongs to, and the event there that it is from. */
+  sessionId?: string;
+  sequence?: number;
+}
+
+/** Something that runs or waits on a leg that another device holds. */
+export interface WorkElsewhere {
+  taskId: string;
+  state: "working" | "queued" | "question" | "approval";
+  /** Where it is, like "on your Mac". */
+  place: string;
+  /** What was asked for, or what waits for an answer. */
+  text?: string;
 }
 
 export interface GithubPreview {
@@ -50,20 +68,39 @@ export interface ChatTimelineOptions {
     signal?: AbortSignal,
   ) => Promise<unknown>;
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
-  resolveAssetUrl?: (id: string) => string;
-  downloadAsset?: (asset: ChatAsset) => void;
+  resolveAssetUrl?: (id: string, sessionId?: string) => string;
+  downloadAsset?: (asset: ChatAsset, sessionId?: string) => void;
   openLink?: (url: string) => void;
   composer?: HTMLElement;
   /** Opens the search. It is hidden while there is nothing to find. */
   searchButton?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;
-  /** Submit an edited `editable-table` card back into the conversation. */
-  onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
+  /** Submit an edited `editable-table` card back into the conversation, to the leg it came from. */
+  onSubmitEditableTable?: (markdown: string, sessionId?: string) => void | Promise<void>;
+  /**
+   * An edited table that the chat cannot show or send any more, with a sentence for the owner. The
+   * app puts it where they can go on with it.
+   */
+  onLostTable?: (markdown: string, because: string) => void;
+  /** What is edited in tables now. The timeline keeps it. */
+  tableEdits?: TableEdits;
   /** Shows what was said without a way to change it or to send it again. */
   readOnly?: boolean;
   assistantName?: string;
   /** Asks for the missing brief of a call. The changed call arrives through `setCall`. */
-  onRetryBrief?: (callId: string) => Promise<void>;
+  onRetryBrief?: (callId: string, sessionId?: string) => Promise<void>;
+  /**
+   * The reader comes close to the oldest row there is, or, with `all`, a search needs what is older.
+   * Asked again as long as `setOlder` says that there is more.
+   */
+  onOlder?: (all: boolean) => void;
+  /**
+   * Whether this device writes to this leg now. Tables of any other can only be read, also of an
+   * earlier one of the same device. The timeline knows it from `setLegs`.
+   */
+  writesTo?: (sessionId: string | undefined) => boolean;
+  /** Says where a leg is if another device holds it, like "on your Mac". */
+  elsewhere?: (sessionId: string | undefined) => string | undefined;
 }
 
 export type IdentifiedRow = ChatTimelineRow & {
@@ -235,7 +272,7 @@ export function withCallCards(
     while (waiting.length && Date.parse(waiting[0]!.call.startedAt) <= time)
       result.push(waiting.shift()!);
   };
-  for (const row of rows) {
+  for (const row of readable(rows)) {
     if ((row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) || taken.has(row.id)) continue;
     const at = rowTime(row) ?? row.seenAt;
     if (at !== undefined) cardsThrough(at);
@@ -245,29 +282,69 @@ export function withCallCards(
   return result;
 }
 
-/** What was said on a call, with its answers and everything that reached the chat while it lasted. */
+/** The rows that there is something to read in. */
+export function readable(rows: readonly IdentifiedRow[]): readonly IdentifiedRow[] {
+  const goesOn = new Set<string | undefined>();
+  return rows
+    .toReversed()
+    .filter(({ taskId, isMark, isWaiting }) => {
+      const isPast = isWaiting && goesOn.has(taskId);
+      goesOn.add(taskId);
+      return !isMark && !isPast;
+    })
+    .toReversed();
+}
+
+/** When an entry took its place in the chat. */
+const entryTime = (entry: IdentifiedRow | CallCard | OutsideCallCard) =>
+  "role" in entry ? (rowTime(entry) ?? entry.seenAt) : Date.parse(entry.call.startedAt);
+
+/** What is said on such a call now is in its card, wherever that is. */
+const lastsBeyond = (entry: IdentifiedRow | CallCard | OutsideCallCard, time: number) =>
+  "kind" in entry &&
+  entry.kind === "call" &&
+  (entry.call.endedAt === null || Date.parse(entry.call.endedAt) > time);
+
+/**
+ * Leaves out what is not later than `since`. A request that began long ago and moved just now is
+ * known from the start, but what happened around its beginning is not loaded yet.
+ */
+export function entriesSince<T extends IdentifiedRow | CallCard | OutsideCallCard>(
+  entries: readonly T[],
+  since: number,
+): readonly T[] {
+  if (since === Number.NEGATIVE_INFINITY) return entries;
+  const first = entries.findIndex((entry) => (entryTime(entry) ?? Infinity) > since);
+  return entries.filter(
+    (entry, index) => (first >= 0 && index >= first) || lastsBeyond(entry, since),
+  );
+}
+
+/**
+ * What was said on a call, with its answers and everything that reached the chat of its leg while it
+ * lasted.
+ */
 export function callTranscript(
   rows: readonly IdentifiedRow[],
   call: SessionCall,
+  sessionId?: string,
 ): readonly IdentifiedRow[] {
   const from = Date.parse(call.startedAt);
   const to = call.endedAt === null ? Number.POSITIVE_INFINITY : Date.parse(call.endedAt);
   const { taken } = callAnswers(rows, [call]);
-  return rows.filter((row) => {
+  return readable(rows).filter((row) => {
     if (taken.has(row.id)) return true;
     if (row.voiceLeg !== undefined) return call.legs.includes(row.voiceLeg);
+    if (sessionId !== undefined && row.sessionId !== undefined && row.sessionId !== sessionId)
+      return false;
     const at = rowTime(row) ?? row.seenAt;
     return at !== undefined && at >= from && at <= to;
   });
 }
 
-/**
- * Places a divider at each new local day and each silence of three hours or more. A first message
- * from an earlier day than `today` also shows its day.
- */
+/** Places a heading over each local day, and a divider at each silence of three hours or more. */
 export function withTimeDividers(
   entries: readonly (IdentifiedRow | CallCard | OutsideCallCard)[],
-  today: Date = new Date(),
 ): FeedEntry[] {
   const result: FeedEntry[] = [];
   let previous: number | undefined;
@@ -276,7 +353,8 @@ export function withTimeDividers(
     if (at !== undefined) {
       const later = previous === undefined || at > previous;
       const newDay =
-        later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous ?? today));
+        previous === undefined ||
+        (later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous)));
       const silence = previous !== undefined && at - previous >= DIVIDER_GAP_MS;
       if (newDay || silence) result.push({ kind: "time", id: `time:${entry.id}`, at, newDay });
       if (later) previous = at;
@@ -333,4 +411,40 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
 
 export function assetId(source: string) {
   return source.startsWith("overseer-asset:") ? source.slice("overseer-asset:".length) : undefined;
+}
+
+/** Names an item for as long as it stands for the same thing. */
+export const itemKey = (item: FeedItem): string =>
+  "id" in item ? item.id : item.kind === "row" ? item.row.id : item.rows[0]!.id;
+
+/** Whether this item shows the row or card. */
+export function showsRow(item: FeedItem, id: string): boolean {
+  if ("id" in item)
+    return (
+      item.id === id ||
+      (item.kind === "call" &&
+        item.answers.some((answer) => answer.rows.some((row) => row.id === id)))
+    );
+  return item.kind === "row" ? item.row.id === id : item.rows.some((row) => row.id === id);
+}
+
+/**
+ * What shows this row: itself, or the card of the call that it was said on or told on. Nothing if it
+ * is not in the chat, for example because it is not loaded that far back.
+ */
+export function shownIn(
+  entries: readonly (IdentifiedRow | CallCard | OutsideCallCard)[],
+  row: IdentifiedRow,
+): string | undefined {
+  for (const entry of entries) {
+    if (entry.id === row.id) return row.id;
+    if (!("role" in entry) && entry.kind === "call") {
+      const { call, answers } = entry;
+      if (row.voiceLeg !== undefined && call.legs.includes(row.voiceLeg)) return entry.id;
+      const told = answers.flatMap((answer) => answer.rows);
+      if (told.some(({ id }) => id === row.id)) return row.id;
+      if (row.role === "activity" && told.some(({ taskId }) => taskId && taskId === row.taskId))
+        return entry.id;
+    }
+  }
 }

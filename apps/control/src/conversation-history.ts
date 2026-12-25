@@ -139,38 +139,70 @@ export function readConversationHistory(
 /** `isHidden`: a reply whose words a model may not be shown. */
 export type SharedMessage = SessionChatMessage & { isHidden?: true };
 
+type SharedEvent = Pick<EventRow, "sequence" | "begun"> & {
+  eventId: string;
+  type: string;
+  taskId: string | null;
+};
+export type SharedTurn = { event: SharedEvent; message: SharedMessage };
+
 /** What one leg shares with the others up to an event, oldest first. A model reads it, so what a
  * Reset cleared is not there. The owner finds it in `readConversationHistory` or the session. */
-export function readSharedMessages(
+export const readSharedMessages = (
   database: Database,
   sessionId: string,
-  through = Number.MAX_SAFE_INTEGER,
-): SharedMessage[] {
+  through?: number,
+): SharedMessage[] =>
+  readSharedTurns(database, sessionId, { through }).turns.map(({ message }) => message);
+
+/**
+ * The same for a part of the leg, with the event behind each message: what came after one event, and
+ * of that only the `newest` events, only what was `spoken` on calls or was not, or only the events
+ * that are named. `isAll` says whether nothing older is left in that part.
+ */
+export function readSharedTurns(
+  database: Database,
+  sessionId: string,
+  {
+    after = 0,
+    through = Number.MAX_SAFE_INTEGER,
+    newest = -1,
+    spoken,
+    sequences,
+  }: {
+    after?: number;
+    through?: number;
+    newest?: number;
+    spoken?: boolean;
+    sequences?: Iterable<number>;
+  },
+): { turns: SharedTurn[]; isAll: boolean } {
   const cleared = readCleared(database, sessionId);
-  const events = database
-    .query<
-      Pick<EventRow, "sequence" | "begun"> & {
-        eventId: string;
-        type: string;
-        taskId: string | null;
-      },
-      [string, number]
-    >(`
+  const found = database
+    .query<SharedEvent, (string | number)[]>(`
       SELECT e.sequence, e.event_id AS eventId, ${BEGUN} AS begun, e.event_type AS type,
         json_extract(e.envelope_json, '$.taskId') AS taskId
       FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
-      WHERE e.session_id = ? AND e.sequence <= ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
+      WHERE e.session_id = ? AND e.sequence > ? AND e.sequence <= ?
+        AND e.event_type IN (${HISTORY_EVENT_TYPES}) ${spoken === undefined ? "" : `AND e.event_id ${spoken ? "" : "NOT"} GLOB 'voice:*'`}
+        ${sequences ? "AND e.sequence IN (SELECT value FROM json_each(?))" : ""}
         AND ${isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden))}
-      ORDER BY e.sequence
+      ORDER BY e.sequence DESC LIMIT ?
     `)
-    .all(sessionId, through)
-    .filter((event) => !cleared.hides(event));
-  if (events.length === 0) return [];
+    .all(sessionId, after, through, ...(sequences ? [JSON.stringify([...sequences])] : []), newest)
+    .toReversed();
+  const isAll = newest < 0 || found.length < newest;
+  const events = found.filter((event) => !cleared.hides(event));
+  if (events.length === 0) return { turns: [], isAll };
   const messages = projectEvents(database, sessionId, events);
   const isHidden = hiddenReplies(database, sessionId);
-  return events.flatMap((event) => {
+  const turns = events.flatMap((event) => {
     const message = messages.get(event.sequence);
     if (!message) return [];
-    return isHidden(event) ? Object.assign(message, { isHidden: true as const }) : message;
+    return {
+      event,
+      message: isHidden(event) ? Object.assign(message, { isHidden: true as const }) : message,
+    };
   });
+  return { turns, isAll };
 }

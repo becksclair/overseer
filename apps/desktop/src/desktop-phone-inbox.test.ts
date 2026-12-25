@@ -199,7 +199,7 @@ describe("Desktop phone inbox UI wiring", () => {
     expect(app).toContain("open: () => setChatDrawer(true)");
     const drawer = app.slice(
       app.indexOf("function setChatDrawer("),
-      app.indexOf("setChatDrawer(false);"),
+      app.indexOf("\nsetChatDrawer(true);"),
     );
     expect(drawer).toContain("phoneInbox.refresh()");
     expect(drawer).toContain("phoneInbox.close()");
@@ -220,7 +220,7 @@ describe("Desktop phone inbox UI wiring", () => {
     );
     const drawerWiring = app.slice(
       app.indexOf("function setChatDrawer"),
-      app.indexOf("setChatDrawer(false);"),
+      app.indexOf("\nsetChatDrawer(true);"),
     );
     expect(adapter).not.toContain("console.");
     expect(phoneInboxWiring).not.toContain("console.");

@@ -199,7 +199,7 @@ test("each control saves on change, and the status follows the write", async () 
   expect(ui.statuses).toEqual(["", "Saving…"]);
   expect(ui.saved().realtime.speech_eagerness).toBeUndefined();
   await ui.defaults.settled();
-  expect(ui.statuses).toEqual(["", "Saving…", "Saved for new sessions"]);
+  expect(ui.statuses).toEqual(["", "Saving…", "Saved for the next time you talk"]);
   expect(ui.saved().realtime.speech_eagerness).toBe("high");
 });
 
@@ -239,7 +239,7 @@ test("a new Brain model saves with its own effort, not the one shown for the las
     reasoningEffort: "high",
     "brainEffort:deepseek": "low",
   });
-  expect(ui.note.textContent).not.toContain("New chats use");
+  expect(ui.note.textContent).not.toContain("Uses ");
 });
 
 test("a failed save is explained beside its own field and can be retried or undone", async () => {

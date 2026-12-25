@@ -10,7 +10,7 @@ import {
   refreshScopedPointers,
 } from "./context-pointer-sources.ts";
 import { createContextPointerToolBinding, fastPeekPointers } from "./context-pointer-peek.ts";
-import { limitCallAtReset } from "./call-limits.ts";
+import { limitCall } from "./call-limits.ts";
 import { recordTaskSources, settleIngestion, writeArchive } from "./conversation-archive.ts";
 import {
   LIVE_POINTER_TITLE_BYTES,
@@ -1253,7 +1253,7 @@ describe("showing something", () => {
       ledger = new Ledger(path);
 
       expect([archive().summary, reads()]).toEqual([expect.not.stringContaining("marzipan"), 0]);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 89 });
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -1296,10 +1296,10 @@ describe("showing something", () => {
         const hidden = await archiveReadElsewhere("monday", "A marzipan submarine.");
         recordSources(ledger.database, "monday", hidden.turnId, "kept-out");
         // The step to 87 writes again the archives of calls that had a Reset.
-        if (version === 86) limitCallAtReset(ledger.database, "monday", "monday-leg");
+        if (version === 86) limitCall(ledger.database, "monday", "monday-leg", "reset");
 
         asAt(version, "DROP TABLE archived_transcripts;");
-        expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
+        expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 89 });
         expect(ledger.database.query("SELECT text FROM archived_transcripts").all()).toEqual([
           { text: expect.stringContaining("You are welcome.") },
         ]);
@@ -1326,7 +1326,7 @@ describe("showing something", () => {
 
       asAt(version);
 
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 89 });
     }),
   );
 

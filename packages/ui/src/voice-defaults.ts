@@ -308,7 +308,7 @@ export type ScopeSession = {
   voice?: string;
 };
 
-/** Labels for "In this call" and "Next session". */
+/** Labels for "In this call" and "Next time you talk". */
 export type SettingsScope = {
   session?: ScopeSession;
   /** Only confirmed settings. `unsaved` lists the fields with a pick that is not in here. */

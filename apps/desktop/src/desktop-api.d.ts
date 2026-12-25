@@ -1,11 +1,3 @@
-type ControlBootstrap = {
-  mode: "start" | "resume";
-  sessionId: string;
-  provider: import("@overseer/protocol").VoiceProvider;
-  clientId: string;
-  afterSequence: number;
-};
-
 type Availability = { available: true } | { available: false; reason: string };
 type SettingsResponse =
   | { available: true; body: unknown }
@@ -17,16 +9,7 @@ type AttachmentMetadata = {
   sizeBytes: number;
   sha256: string;
 };
-type AttachmentUploadUpdate = {
-  requestId: string;
-  uploadId: string;
-  filename: string;
-  sessionId: string;
-  connectionEpoch: number;
-  state: "uploading" | "ready" | "failed";
-  attachment?: AttachmentMetadata;
-  error?: string;
-};
+type PickedFile = import("./picked-files.ts").PickedFile;
 
 interface Window {
   overseer: {
@@ -56,7 +39,6 @@ interface Window {
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
       options?: {
         supportsAnalysisSwap?: boolean;
-        forkPointerId?: string;
         desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
@@ -166,7 +148,11 @@ interface Window {
       ): () => void;
       onStopRequested(listener: (payload: { reason: string }) => void): () => void;
     };
-    service: { health(): Promise<{ online: boolean }> };
+    service: {
+      health(): Promise<{ online: boolean }>;
+      /** The address that the app is pointed at. Undefined if the one in the settings cannot be used. */
+      address(): Promise<string | undefined>;
+    };
     bubble: {
       enter(epoch: number): Promise<Availability>;
       exit(): Promise<Availability>;
@@ -285,12 +271,13 @@ interface Window {
       call(sessionId: string, callId: string): Promise<SettingsResponse>;
       monthly(month?: string): Promise<SettingsResponse>;
     };
+    conversation: {
+      page(options: { limit: number; before?: string }): Promise<SettingsResponse>;
+      updates(after: string): Promise<SettingsResponse>;
+    };
     history: {
-      recordedTopics(sessionId: string): Promise<SettingsResponse>;
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;
-      item(sessionId: string): Promise<SettingsResponse>;
-      messages(sessionId: string, beforeSequence?: number): Promise<SettingsResponse>;
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
@@ -305,12 +292,13 @@ interface Window {
     };
     attachments: {
       pick(request: {
-        requestId: string;
         existingCount: number;
         existingSizeBytes: number;
       }): Promise<{ available: true } | { available: false; reason: string }>;
+      /** Uploads a file again that was picked before, over the connection of now. */
+      upload(uploadId: string): Promise<PickedFile>;
       remove(attachmentId: string): Promise<SettingsResponse>;
-      onUpdate(listener: (update: AttachmentUploadUpdate) => void): () => void;
+      onUpdate(listener: (file: PickedFile) => void): () => void;
     };
     snapshots: {
       captureRegion(): Promise<Availability>;
@@ -367,12 +355,13 @@ interface Window {
       clear(): Promise<SettingsResponse>;
     };
     control: {
-      connect(bootstrap: ControlBootstrap): Promise<Availability>;
+      connect(bootstrap: import("./control-bootstrap.ts").ControlBootstrap): Promise<Availability>;
       send(message: unknown): Promise<{
         sent: boolean;
         duplicate?: boolean;
         uncertain?: boolean;
         reason?: string;
+        code?: string;
         outcome?: unknown;
       }>;
       disconnect(): Promise<{ disconnected: boolean }>;

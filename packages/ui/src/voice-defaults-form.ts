@@ -56,7 +56,7 @@ export function defaultsStatus({ fields, justSaved }: DefaultsView): string {
   const states = Object.values(fields).map(({ state }) => state);
   if (states.includes("saving")) return "Saving…";
   if (states.length) return "Some changes are not saved";
-  return justSaved ? "Saved for new sessions" : "";
+  return justSaved ? "Saved for the next time you talk" : "";
 }
 
 /** Shows the defaults in their controls and saves each change as it is made. */

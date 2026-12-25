@@ -9,6 +9,7 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
+import { withdrawSaid } from "./said-reads.ts";
 import {
   hasSourceLabels,
   labelPointer,
@@ -330,7 +331,7 @@ export function settleWork(database: Database, { sessionId, kind, refId }: Work)
       .all(sessionId, kind, refId);
     for (const { pointer_id, reached } of pointers)
       // Its own session can still open it. A recap that closes to that one too says so by its label.
-      if (reached) withdrawPointer(database, pointer_id, true);
+      if (reached) withdrawPointer(database, pointer_id, { keepsOwn: true });
     labelPointer(database, sessionId, kind, refId);
   });
 }
@@ -389,8 +390,12 @@ export function settleDelivery(
   });
 }
 
-/** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
+/**
+ * Settles all work that a task or turn contributed to, after its ingestion policy changed, and takes
+ * back its words from the threads of other legs that were told of them.
+ */
 export function settleSource(database: Database, sessionId: string, source: string): void {
+  withdrawSaid(database, sessionId, source);
   for (const work of database
     .query<{ kind: WorkKind; refId: string }, [string, string, string]>(
       "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source IN (?, ?)",

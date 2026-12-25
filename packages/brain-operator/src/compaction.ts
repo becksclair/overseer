@@ -35,6 +35,8 @@ export type CompactionRecordPayload = {
   tokensAfter: number;
   compactedAt: string;
   model?: string;
+  /** Where the host finds what it told in the messages that the summary covers. */
+  told?: string;
 };
 
 export const DEFAULT_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {

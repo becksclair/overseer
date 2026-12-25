@@ -149,9 +149,6 @@
 :root[data-call-layout] #analysis-mode-banner {
   grid-area: mode;
 }
-:root[data-call] #resume-last-thread {
-  display: none;
-}
 
 #call-meter:not([hidden]) {
   display: inline-flex;
@@ -435,9 +432,6 @@
 }
 
 /* Between calls the same field waits, with Start voice where the call keys go. */
-:root[data-call-layout="phone"] #resume-last-thread {
-  grid-area: resume;
-}
 :root[data-call-layout="phone"]:not([data-call]) .voice-stage:not([data-halo-layout]) {
   grid-template:
     "camera" auto
@@ -450,7 +444,6 @@
     "mode" auto
     "." minmax(16px, 0.7fr)
     "controls" 68px
-    "resume" 48px
     "." minmax(8px, 0.5fr)
     / minmax(0, 1fr);
 
@@ -531,7 +524,6 @@
     "orb mode" auto
     "orb ." 14px
     "orb controls" 56px
-    "orb resume" 48px
     "orb ." minmax(0, 1fr)
     / 46% 54%;
 }
@@ -579,7 +571,6 @@
     #phone-call-panel-root,
     #analysis-mode-banner,
     #live-camera-bar,
-    #resume-last-thread,
     #report-problem,
     #call-output-picker,
     #live-camera-toggle[aria-pressed="false"]

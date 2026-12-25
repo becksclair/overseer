@@ -88,6 +88,11 @@ enum DeviceAPI {
     var body = call.options as? [String: Any] ?? [:]
     let path: String
     switch call.methodName {
+    case "getConversationPage":
+      let before = try call.getString("before").map { "&before=" + (try component($0)) } ?? ""
+      path = "/v1/conversation?limit=\(call.getInt("limit") ?? 40)" + before
+    case "getConversationUpdates":
+      path = try "/v1/conversation/updates?after=" + key("after")
     case "getSessionCatalogStatus": path = "/v1/sessions/status"
     case "getSessionCatalogPage":
       let cursor = try call.getString("cursor").map { "&cursor=" + (try component($0)) } ?? ""

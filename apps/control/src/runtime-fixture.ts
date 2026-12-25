@@ -78,7 +78,7 @@ export class FakeOperator implements OperatorContract {
     context?: OperatorDispatchContext,
   ): Promise<OperatorResult> {
     await this.signIn?.();
-    const late = context?.background?.();
+    const late = context?.background?.([]);
     this.actions.push(
       late && action.kind === "prompt"
         ? { ...action, background: [action.background, late.text].filter(Boolean).join("\n\n") }
