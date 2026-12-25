@@ -13254,6 +13254,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneTurnQueues.clear();
       activePhoneCalls.clear();
       await service.close();
+      conversationReader.close();
       hasClosed = true;
       if (ownsLedger) ledger.close();
     },
