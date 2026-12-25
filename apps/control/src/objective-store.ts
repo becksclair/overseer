@@ -273,7 +273,7 @@ export class ObjectiveStore {
     });
   }
 
-  /** Moves the work of one objective into another. The first one ends and says where it went. */
+  /** Moves the work of one objective into another. The first one ends and names the other. */
   merge(input: ObjectiveMerge, author: ObjectiveAuthor): ObjectiveResult {
     return this.#change(author, (now) => {
       const { from, into } = objectiveMergeSchema.parse(input);
@@ -284,10 +284,7 @@ export class ObjectiveStore {
       if (isHeld(source) || isHeld(target)) this.#needsOwner(author);
       const by = { updatedAt: now, updatedBy: author.by };
       const objective = this.#save({ ...absorb(target, source), ...by });
-      this.#save({
-        ...this.#ended(source, "stopped", { text: `Merged into “${target.title}”` }, author, now),
-        mergedInto: target.id,
-      });
+      this.#save({ ...ended(source, "stopped", author, now), mergedInto: target.id });
       return { objective };
     });
   }
@@ -322,7 +319,12 @@ export class ObjectiveStore {
     return this.#change(author, (now) => {
       const { expectedRevision, state, result } = objectiveEndSchema.parse(input);
       const current = this.#current(id, expectedRevision);
-      return { objective: this.#save(this.#ended(current, state, result, author, now)) };
+      return {
+        objective: this.#save({
+          ...ended(current, state, author, now),
+          result: learned(result, author, now),
+        }),
+      };
     });
   }
 
@@ -426,24 +428,6 @@ export class ObjectiveStore {
     );
   }
 
-  #ended(
-    current: Objective,
-    state: "done" | "stopped",
-    result: { text: string; evidence?: string[] },
-    author: ObjectiveAuthor,
-    now: string,
-  ): Objective {
-    const { nextWakeAt: _, waitingFor: __, isPaused: ___, ...rest } = current;
-    return {
-      ...rest,
-      state,
-      result: learned(result, author, now),
-      endedAt: now,
-      updatedAt: now,
-      updatedBy: author.by,
-    };
-  }
-
   #createLeg(id: string, now: string): void {
     this.#database
       .query(`
@@ -458,6 +442,16 @@ export class ObjectiveStore {
   #save(objective: Objective): Objective {
     return saveObjective(this.#database, objective);
   }
+}
+
+function ended(
+  current: Objective,
+  state: "done" | "stopped",
+  { by }: ObjectiveAuthor,
+  now: string,
+): Objective {
+  const { nextWakeAt: _, waitingFor: __, isPaused: ___, ...rest } = current;
+  return { ...rest, state, endedAt: now, updatedAt: now, updatedBy: by };
 }
 
 /** Looks once more on the date after which the work has no point, so that nothing stays open past it. */
@@ -492,8 +486,9 @@ function saveObjective(database: Database, changed: Objective): Objective {
 /** The short form that the other legs see. Opening it shows the objective whole. */
 function writePointer(database: Database, objective: Objective): void {
   const { id, state, updatedAt } = objective;
-  const { latest, waitingFor, isResultCorrected } = summarize(objective);
+  const { latest, waitingFor, mergedInto, isResultCorrected } = summarize(objective);
   const summary = [
+    mergedInto && "Another objective has its work now",
     isResultCorrected && RESULT_CORRECTED,
     latest ?? objective.goal,
     waitingFor && `Waiting: ${waitingFor.text}`,

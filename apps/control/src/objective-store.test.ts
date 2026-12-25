@@ -422,8 +422,27 @@ describe("what keeps it going", () => {
     expect(texts.size).toBe(2);
     expect(texts.get(account!.evidence[0]!)).toBe("Refunds take five days");
     expect(tell!.dependsOn).toEqual([account!.id]);
-    expect(world.store.read(from.id)).toMatchObject({ state: "stopped", mergedInto: into.id });
+    const moved = world.store.read(from.id)!;
+    expect(moved).toMatchObject({ state: "stopped", mergedInto: into.id });
+    expect(world.store.list({ isOpen: false })).toMatchObject([{ mergedInto: into.id }]);
     expect(world.store.list({ isOpen: true })).toHaveLength(1);
+  });
+
+  test("the one that was merged says nothing of the other, which may be kept out of memory", () => {
+    const world = open();
+    const into = world.create(
+      { ...world.asked("Follow the return"), sources: "kept-out" },
+      { title: "Return the brass lamp" },
+    );
+    const from = world.create(world.asked("Tell me about the money"));
+    const both = {
+      from: { id: from.id, expectedRevision: 1 },
+      into: { id: into.id, expectedRevision: 1 },
+    };
+    done(world.store.merge(both, kate));
+    expect(JSON.stringify(world.store.read(from.id))).not.toContain("brass");
+    expect(world.pointer(from)).toMatchObject({ sources: [] });
+    expect(world.pointer(from).summary).toStartWith("Another objective has its work now");
   });
 
   test("merging does not let a paused one go on", () => {

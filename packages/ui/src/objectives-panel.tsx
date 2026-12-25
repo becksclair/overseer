@@ -121,6 +121,7 @@ function ObjectiveRows({
                     {waitingFor.text}
                   </span>
                 )}
+                {objective.mergedInto && <span>Another objective has its work now</span>}
                 {objective.isResultCorrected && <span>{RESULT_CORRECTED}</span>}
                 {latest && <span className="objectives__latest">{latest}</span>}
                 <span className="objectives__meta">

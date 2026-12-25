@@ -372,6 +372,7 @@ export function objectiveText(objective: Objective): string {
     `State: ${state}${waitingFor ? `, for ${waitingFor.kind}: ${said(waitingFor)}` : ""}`,
     ...(nextWakeAt ? [`Goes on: ${nextWakeAt}`] : []),
     ...(until ? [`Until: ${until}`] : []),
+    ...(objective.mergedInto ? [`Goes on in objective ${objective.mergedInto}`] : []),
     ...(result ? [`Result: ${said(result)}`] : []),
     ...(isObjectiveResultCorrected(objective) ? [RESULT_CORRECTED] : []),
     ...(latest ? [`Latest, ${latest.at}: ${said(latest)}`] : []),
@@ -411,6 +412,7 @@ export function objectiveText(objective: Objective): string {
 
 export function summarize(objective: Objective): ObjectiveSummary {
   const { id, state, title, isPaused, nextWakeAt, updatedAt, endedAt, steps } = objective;
+  const { mergedInto } = objective;
   const latest = objective.result?.text || objective.latest?.text;
   const { waitingFor } = objective;
   return {
@@ -420,6 +422,7 @@ export function summarize(objective: Objective): ObjectiveSummary {
     ...(latest && { latest }),
     ...(waitingFor && { waitingFor: { kind: waitingFor.kind, text: waitingFor.text } }),
     ...(isPaused && { isPaused }),
+    ...(mergedInto && { mergedInto }),
     ...(isObjectiveResultCorrected(objective) && { isResultCorrected: true }),
     ...(nextWakeAt && { nextWakeAt }),
     progress: { done: steps.filter(({ status }) => status === "done").length, total: steps.length },

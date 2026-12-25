@@ -141,6 +141,7 @@ export const objectiveSchema = z
     isPaused: z.literal(true).optional(),
     nextWakeAt: z.string().optional(),
     result: learnedSchema.optional(),
+    /** The objective that has its work now. It stands for a result. */
     mergedInto: id.optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -150,13 +151,13 @@ export const objectiveSchema = z
   .superRefine((objective, context) => {
     const fail = (message: string) => context.addIssue({ code: "custom", message });
     checkSteps(objective, fail);
-    const { state, waitingFor, nextWakeAt, result } = objective;
+    const { state, waitingFor, nextWakeAt, result, mergedInto } = objective;
     // Otherwise it would silently never continue.
     if (state === "active" && !nextWakeAt)
       fail("An open objective needs a next wake or a reason for waiting");
     if ((state === "waiting") !== (waitingFor !== undefined))
       fail("An objective is waiting exactly when it says what for");
-    if (!isObjectiveOpen(objective) && (!result || nextWakeAt))
+    if (!isObjectiveOpen(objective) && (!(result || mergedInto) || nextWakeAt))
       fail("A finished objective has a result and no next wake");
   });
 export type Objective = z.infer<typeof objectiveSchema>;
@@ -173,6 +174,7 @@ export const objectiveSummarySchema = z.strictObject({
   latest: z.string().optional(),
   waitingFor: z.strictObject({ kind: objectiveWaitKindSchema, text: z.string() }).optional(),
   isPaused: z.literal(true).optional(),
+  mergedInto: id.optional(),
   /** Its result rests on a fact that was corrected later. */
   isResultCorrected: z.literal(true).optional(),
   nextWakeAt: z.string().optional(),
