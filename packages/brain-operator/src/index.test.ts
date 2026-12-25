@@ -2316,6 +2316,8 @@ describe("brain tools", () => {
     await untilTerminal(events);
     expect(started).toEqual([]);
     expect(fixture.requests[1]!.toolOutputs.join()).toContain("Not started");
+    // Work for a phone caller can be added to as well, so it does not say who added it.
+    expect(fixture.requests[1]!.toolOutputs.join()).not.toContain("owner");
     expect(fixture.requests[1]!.lastUserText).toContain("leave it");
   });
 
