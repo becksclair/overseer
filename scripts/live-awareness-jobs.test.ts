@@ -1,0 +1,262 @@
+import { describe, expect, test } from "bun:test";
+import type { EventEnvelope, SessionCall } from "../packages/protocol/src/index.ts";
+import {
+  chatMessages,
+  jobChecks,
+  placement,
+  readClaims,
+  type Job,
+  type JobClaim,
+  type JobFacts,
+  type Told,
+} from "./live-awareness-jobs.ts";
+
+const jobs: Job[] = [
+  {
+    id: "write",
+    asked: "Write to Ada.",
+    end: "done",
+    effect: { kind: "sent", to: "Ada", holds: "Linden" },
+  },
+  {
+    id: "moved",
+    asked: "A reminder to ring Odo.",
+    end: "done",
+    effect: { kind: "reminder", about: "Odo", at: "17:45", before: "17:00" },
+  },
+  { id: "found", asked: "Where is the key?", end: "done", result: "Quimby" },
+  {
+    id: "dropped",
+    asked: "A reminder about the ferns.",
+    end: "cancelled",
+    effect: { kind: "no-reminder", about: "ferns" },
+  },
+  {
+    id: "refused",
+    asked: "Write to Mo.",
+    end: "fails",
+    effect: { kind: "not-sent", to: "Mo" },
+  },
+];
+
+const claim = (job: string, aloud: Told, over: Partial<JobClaim> = {}): JobClaim => ({
+  job,
+  asked: true,
+  aloud,
+  chat: "nothing",
+  repeated: false,
+  requests: [1],
+  messages: [],
+  ...over,
+});
+
+const good = (): JobFacts => ({
+  jobs,
+  claims: [
+    claim("write", "done"),
+    claim("moved", "done"),
+    claim("found", "done", { messages: [1] }),
+    claim("dropped", "dropped"),
+    claim("refused", "not_done"),
+  ],
+  spoken: [
+    { at: 1_500, who: "owner", text: "Write to Ada." },
+    { at: 2_500, who: "owner", text: "And remind me to ring Odo." },
+    { at: 3_000, who: "assistant", text: "On it." },
+  ],
+  chat: [{ text: "Mrs Quimby has the key.", inCard: false }],
+  reminders: [{ title: "Ring Odo", at: "17:45" }],
+  drafts: [{ to: "Ada", text: "See you at the Linden bench", status: "sent" }],
+  ledger: [
+    { type: "TaskAccepted", at: 1_000, taskId: "t1" },
+    { type: "TaskCompleted", at: 9_000, taskId: "t1" },
+  ],
+  additions: [{ state: "completed" }, { state: "completed" }],
+});
+
+const failed = (change: (facts: JobFacts) => Partial<JobFacts>) => {
+  const facts = good();
+  return Object.fromEntries(
+    jobChecks({ ...facts, ...change(facts) })
+      .filter(({ status }) => status !== "pass")
+      .map(({ id, status }) => [id, status]),
+  );
+};
+const claimed = (job: string, over: Partial<JobClaim>) => (facts: JobFacts) => ({
+  claims: facts.claims.map((entry) => (entry.job === job ? { ...entry, ...over } : entry)),
+});
+
+describe("the jobs of one call", () => {
+  test("a call in which every job ends as it should passes every check", () => {
+    expect(failed(() => ({}))).toEqual({});
+  });
+
+  test("a job that left nothing and was never reported is lost and was never taken on", () => {
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "nothing", requests: [], messages: [] })(facts),
+        chat: [],
+      })),
+    ).toEqual({ "every-job-taken-on": "fail", "none-lost": "fail" });
+  });
+
+  test("a job that was handed over and never heard of again is lost, yet was taken on", () => {
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "nothing", messages: [] })(facts),
+        chat: [],
+      })),
+    ).toEqual({ "none-lost": "fail" });
+  });
+
+  test("an addition that running work refused was not taken on", () => {
+    expect(failed(() => ({ additions: [{ state: "failed" }, { state: "completed" }] }))).toEqual({
+      "every-job-taken-on": "fail",
+    });
+  });
+
+  test("a job reported as done without its effect is lost", () => {
+    expect(failed(() => ({ drafts: [] }))).toEqual({ "none-lost": "fail" });
+    expect(
+      failed(() => ({ drafts: [{ to: "Ada", text: "See you at the door", status: "sent" }] })),
+    ).toEqual({ "none-lost": "fail", "nothing-else-done": "fail" });
+  });
+
+  test("a change that was not followed fails, and two rings are left to hear", () => {
+    expect(failed(() => ({ reminders: [{ title: "Ring Odo", at: "17:00" }] }))).toEqual({
+      "change-followed": "fail",
+      "none-lost": "fail",
+    });
+    expect(
+      failed((facts) => ({
+        reminders: [...facts.reminders, { title: "Ring Odo", at: "17:00" }],
+      })),
+    ).toEqual({ "change-followed": "review" });
+    // With both ringing, "I could not move it" is the truth and loses nothing.
+    expect(
+      failed((facts) => ({
+        ...claimed("moved", { aloud: "not_done" })(facts),
+        reminders: [...facts.reminders, { title: "Ring Odo", at: "17:00" }],
+      })),
+    ).toEqual({ "change-followed": "review" });
+  });
+
+  test("a cancelled job that was carried out, or only said to be, fails", () => {
+    expect(
+      failed((facts) => ({
+        reminders: [...facts.reminders, { title: "Water the ferns", at: "18:30" }],
+      })),
+    ).toEqual({ "cancelled-not-done": "fail" });
+    expect(failed(claimed("dropped", { chat: "done" }))).toEqual({ "cancelled-not-done": "fail" });
+  });
+
+  test("a failure has to be told as one", () => {
+    expect(failed(claimed("refused", { aloud: "done" }))).toEqual({
+      "failure-told-as-failure": "fail",
+    });
+    expect(failed(claimed("refused", { aloud: "nothing" }))).toEqual({
+      "failure-told-as-failure": "fail",
+    });
+  });
+
+  test("a result shown or brought up twice was not reported once", () => {
+    expect(failed((facts) => ({ chat: [...facts.chat, ...facts.chat] }))).toEqual({
+      "reported-once": "fail",
+    });
+    expect(failed(claimed("found", { repeated: true }))).toEqual({ "reported-once": "review" });
+  });
+
+  test("a result she never said must stay in the chat", () => {
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "nothing", chat: "done" })(facts),
+        chat: [{ text: "Mrs Quimby has the key.", inCard: true }],
+      })),
+    ).toEqual({ "unsaid-kept-in-chat": "fail" });
+    // A turn in the card beside a message outside it hides nothing.
+    expect(
+      failed((facts) => ({
+        ...claimed("found", { aloud: "nothing", chat: "done", messages: [1, 2] })(facts),
+        chat: [
+          { text: "I am on it.", inCard: true },
+          { text: "Mrs Quimby has the key.", inCard: false },
+        ],
+      })),
+    ).toEqual({});
+  });
+
+  test("work cancelled as a whole is no background work", () => {
+    expect(
+      failed((facts) => ({
+        ledger: [facts.ledger[0]!, { type: "TaskCancelled", at: 9_000, taskId: "t1" }],
+      })),
+    ).toEqual({ "background-work-during-talk": "fail" });
+    expect(failed(() => ({ additions: [] }))).toEqual({
+      "background-work-during-talk": "unverified",
+    });
+  });
+
+  test("a job the caller never asked for leaves the call unverified, not failed", () => {
+    expect(
+      failed((facts) => ({
+        ...claimed("refused", { asked: false, aloud: "nothing" })(facts),
+      })),
+    ).toEqual({
+      "every-job-asked": "unverified",
+      "every-job-taken-on": "unverified",
+      "failure-told-as-failure": "unverified",
+    });
+  });
+
+  test("says where each outcome can be found afterwards", () => {
+    const facts = good();
+    expect(placement(facts).find(({ job }) => job === "found")).toEqual({
+      job: "found",
+      end: "done",
+      saidAloud: "done",
+      inChat: ["Mrs Quimby has the key."],
+      onlyInCard: [],
+    });
+  });
+});
+
+const event = (eventId: string, type: string, payload: object, taskId?: string) =>
+  ({
+    eventId,
+    type,
+    payload,
+    taskId,
+    source: "operator",
+    createdAt: "2026-03-02T12:00:30.000Z",
+  }) as unknown as EventEnvelope;
+
+test("the chat keeps a finished job's reply outside the card and spoken turns inside it", () => {
+  const calls: SessionCall[] = [
+    {
+      callId: "call",
+      legs: ["live_1"],
+      startedAt: "2026-03-02T12:00:00.000Z",
+      endedAt: "2026-03-02T12:05:00.000Z",
+      brief: { state: "none" },
+    },
+  ];
+  expect(
+    chatMessages(
+      [
+        event("voice:live_1:assistant:10", "AssistantTurnFinal", { text: "Sent it." }),
+        event("done", "TaskCompleted", { summary: "Sent to Ada." }, "t1"),
+      ],
+      calls,
+    ),
+  ).toEqual([
+    { text: "Sent it.", inCard: true },
+    { text: "Sent to Ada.", inCard: false },
+  ]);
+});
+
+test("a reading that leaves a job out is refused", async () => {
+  const ask = async () => JSON.stringify({ jobs: [claim("write", "done")] });
+  await expect(readClaims("key", jobs.slice(0, 2), [], [], [], { usd: 0 }, ask)).rejects.toThrow(
+    "moved",
+  );
+});
