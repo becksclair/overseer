@@ -49,7 +49,6 @@ let realtime: FakeOpenAiRealtime;
 let operator: FakeOperator;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
-let captured: (readonly string[])[];
 let memories: HindsightBackgroundItem[];
 const sockets: Inbox[] = [];
 
@@ -58,7 +57,6 @@ beforeEach(async () => {
   ledger.operatorDriver = "brain";
   realtime = Object.assign(new FakeOpenAiRealtime(), { recordCallsEnabled: true });
   tools = undefined;
-  captured = [];
   memories = [];
   const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
@@ -77,7 +75,7 @@ beforeEach(async () => {
     onePassword: secrets,
     hindsight: {
       bind: () => undefined,
-      beginLiveCapture: () => (ids: readonly string[]) => void captured.push(ids),
+      spoke() {},
       recallBackground: async () => memories,
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
@@ -371,16 +369,6 @@ test("a greeting that matches an old session leaves the call an ordinary one", a
       .filter((trust) => trust === "untrusted"),
   ).toEqual([]);
 
-  const { onOrdinaryDialogue } = realtime.created[0] as unknown as {
-    onOrdinaryDialogue: (pair: object) => void;
-  };
-  for (const userStartMs of [1_000, 3_000])
-    onOrdinaryDialogue({
-      providerSessionId: call.providerSessionId,
-      userStartMs,
-      assistantStartMs: userStartMs + 500,
-    });
-  expect(captured.map((ids) => ids.length)).toEqual([2, 2]);
   talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
   await openAiCall(runtime, "DELETE", { connectionEpoch });
   expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.trust).toBe("owner_memory");

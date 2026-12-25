@@ -101,7 +101,7 @@ export function parseThreadId(threadId: string): {
  * number still say it. Only an older daemon left such answers, so the last thread asked for is all
  * that is kept.
  */
-export function readSourcesBeforeLabels(database: Database) {
+function readSourcesBeforeLabels(database: Database) {
   let read: { threadId: string; through: number; sources: (before: number) => Sources } | undefined;
   return ({ voiceSessionId, threadGeneration }: BrainCaptureScope, before: number): Sources => {
     const threadId = brainThreadId(voiceSessionId, threadGeneration);

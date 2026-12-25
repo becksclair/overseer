@@ -35,8 +35,9 @@ import { googleContactsRead, googleContactsReadToolName } from "./google-contact
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
 import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
-import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import { Ledger } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -2048,7 +2049,9 @@ describe("brain driver", () => {
             bank.transport.bind(bank),
           )!
         : undefined;
-      const stopCapture = memory && startLedgerCapture(ledger, memory, error);
+      const stopCapture =
+        memory &&
+        startLedgerCapture(ledger, memory, error, (sessionId) => runtime.openCall(sessionId));
       const t3 = new RecordingT3();
       const fixture = startCompletionsFixture();
       onCleanup(() => fixture.stop());
@@ -2771,13 +2774,18 @@ describe("brain driver", () => {
                         ],
         );
         if (capture) {
+          const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json", "x-client-id": "local-owner" },
+            body: JSON.stringify(identity),
+          });
+          expect(status).toBe(200);
           await timers.until(() => bank.records.length >= 2);
           expect(bank.records.map((r) => r.text)).toEqual([
             "My favourite fruit is a peach.",
             "Synthetic private reply",
           ]);
           expect(errors).toEqual([]);
-          expect(ledger.database.query("select * from hindsight_live_queue").all()).toHaveLength(0);
         }
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);
@@ -2925,14 +2933,11 @@ describe("brain driver", () => {
   });
 
   test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(
-    "ordinary Live capture through a loopback call and durable receipts (%s)",
+    "what is said on a loopback call is saved from the ledger, with durable receipts (%s)",
     async (scenario) => {
       using timers = stoppedClock();
       const sessionId = "synthetic-voice";
       const providerSessionId = "synthetic-provider";
-      const scope = { sessionId, threadGeneration: 1 };
-      const liveId = (turn: string) =>
-        hindsightRequestId(scope, "capture", `voice:${providerSessionId}:${turn}`);
       const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
       const bank = developmentCollective();
       const errors: unknown[] = [];
@@ -2948,9 +2953,9 @@ describe("brain driver", () => {
       const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
       const memory = configure(ledger);
       const receipts = new HindsightReceipts(ledger.database);
-      const stop = startLedgerCapture(ledger, memory, error);
-      const queued = () => ledger.database.query("SELECT * FROM hindsight_live_queue").all();
       let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      const stop = startLedgerCapture(ledger, memory, error, (id) => runtime.openCall(id));
+      const pending = () => new HindsightSpeech(receipts).pending();
       let push!: (frame: Record<string, unknown>) => void;
       let classified = 0;
       let inspected = 0;
@@ -3045,7 +3050,6 @@ describe("brain driver", () => {
           "voice:synthetic-provider:assistant:160",
         ]);
         expect(turns.map((e) => e.ingestionPolicy)).toEqual(["eligible", "eligible"]);
-        expect(queued()).toHaveLength(0);
         expect(texts()).toEqual([]);
         expect(fixture.requests).toHaveLength(0);
         expect(ledger.operatorGeneration(sessionId)?.driver).toBe("brain");
@@ -3096,23 +3100,20 @@ describe("brain driver", () => {
         expect(t3.created).toEqual([]);
         expect(t3.actions).toEqual([]);
         if (scenario === "brain" || scenario === "named") {
-          await timers.until(() => receipts.find(liveId("user:500"))?.status === "completed");
-          expect(texts()).toEqual([
-            "Synthetic question",
-            "Synthetic answer",
-            ...captured(ledger, sessionId).map((row) => row.text),
-            "More caller speech",
-          ]);
-          expect(texts().filter((t) => t === "Run the fixture")).toHaveLength(1);
-          expect(receipts.find(liveId("user:300"))).toBeNull();
-          expect(receipts.find(liveId("assistant:360"))).toBeNull();
-          expect(receipts.find(liveId("assistant:560"))).toBeNull();
-          expect(receipts.find(liveId("user:200"))).toBeNull();
-          expect(receipts.find(liveId("assistant:250"))).toBeNull();
-          expect(queued()).toHaveLength(0);
+          await timers.until(() => pending().length === 0);
+          // The request and its result are saved from the call and from the operator's own record.
+          expect(texts().toSorted()).toEqual(
+            [
+              ...captured(ledger, sessionId).map((row) => row.text),
+              "Synthetic question\nRun the fixture\nMore caller speech",
+              // After she looked at the screen, nothing she says on this call is saved.
+              scenario === "named" ? "Synthetic answer" : "Synthetic answer\nSpoken work result",
+            ].toSorted(),
+          );
+        } else if (scenario === "recovery" || scenario === "owner") {
+          await timers.until(() => pending().length === 0);
+          expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
         } else {
-          expect(queued()).toHaveLength(scenario === "t3" ? 2 : 0);
-          expect(receipts.find(liveId("user:100"))).toBeNull();
           expect(texts()).toEqual([]);
         }
         expect(errors).toEqual([]);
@@ -3132,12 +3133,11 @@ describe("brain driver", () => {
       const stopAgain = startLedgerCapture(restarted, configure(restarted), error);
       try {
         await timers.until(() => completed().length >= 2);
-        if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
-        expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
-        expect(bank.records[1]).toMatchObject({
-          author: "kate-dev",
-          original_id: liveId("assistant:160"),
-        });
+        if (scenario === "t3")
+          expect(bank.records).toMatchObject([
+            { author: "bex", text: "Synthetic question" },
+            { author: "kate-dev", text: "Synthetic answer" },
+          ]);
         expect(new Set(bank.records.map((r) => r.original_id)).size).toBe(bank.records.length);
         expect(completed()).toHaveLength(bank.records.length);
         expect(errors).toEqual([]);

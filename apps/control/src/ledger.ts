@@ -1288,11 +1288,8 @@ export class Ledger {
         migrateBrainEvidence(this.database);
         this.database.exec("PRAGMA user_version = 55");
       });
-    if (version < 56)
-      this.transaction(() => {
-        migrateHindsightLive(this.database);
-        this.database.exec("PRAGMA user_version = 56");
-      });
+    // Version 56 queued spoken turns. Since version 83 a position in the ledger replaces that.
+    if (version < 56) this.database.exec("PRAGMA user_version = 56");
     if (version < 57)
       this.transaction(() => {
         migrateCameraSettings(this.database);
@@ -1503,6 +1500,11 @@ export class Ledger {
       this.transaction(() => {
         createSourceLabels(this.database);
         this.database.exec("PRAGMA user_version = 82");
+      });
+    if (version < 83)
+      this.transaction(() => {
+        migrateHindsightLive(this.database);
+        this.database.exec("PRAGMA user_version = 83");
       });
   }
 

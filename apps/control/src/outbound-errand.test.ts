@@ -3807,7 +3807,7 @@ describe("Wave 4A security and correctness regressions", () => {
           bind: () => {
             throw new Error("unused");
           },
-          beginLiveCapture: () => undefined,
+          spoke() {},
           retainLearnedFact: async (input: OwnerHindsightRetainInput) => {
             retained.push(input);
             return { kind: "retain", documentId: "doc-1", status: "completed" };

@@ -238,7 +238,7 @@ async function startDay(
         tools: [],
         invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
       }),
-      beginLiveCapture: () => () => {},
+      spoke() {},
       savedMemories: 0,
       get recallGrant() {
         return world.reads.refused;

@@ -8,6 +8,7 @@ import {
   type CollectiveFetch,
 } from "./hindsight-collective.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
+import type { OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { HindsightReceipts, type HindsightScope } from "./hindsight-receipts.ts";
@@ -50,11 +51,12 @@ export function configureHindsight(
   if (memory) return new HindsightIntegration(memory, receipts, onError);
 }
 
-/** Brain follows its own transcript. Ordinary Live dialogue belongs to either foreground driver. */
+/** The Brain follows its own transcript. What is said on calls comes from the ledger. */
 export function startLedgerCapture(
   ledger: Ledger,
   hindsight: HindsightIntegration,
   onError: () => void,
+  openCall: (sessionId: string) => OpenCall | undefined = () => undefined,
 ) {
   return startHindsightCapture({
     database: ledger.database,
@@ -64,8 +66,9 @@ export function startLedgerCapture(
       const generation = ledger.operatorGeneration(sessionId);
       return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
     },
-    isLiveCurrent: ({ sessionId, threadGeneration }) =>
-      ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration,
+    // The phone line is no leg, and a session that a phone call used is none any more: others can be
+    // on it, even once the owner is known there.
+    speech: { openCall, maySave: ({ sessionId }) => ledger.conversation.has(sessionId) },
     isKeptOut: (scope) =>
       !mayUsePrivateMemory(ledger, scope.sessionId) || isWithheldFromMemory(ledger, scope),
     onError,
@@ -77,7 +80,7 @@ export function startHindsightCapture({
   feed,
   hindsight,
   isCurrent,
-  isLiveCurrent,
+  speech,
   isKeptOut = () => false,
   onError,
 }: {
@@ -85,7 +88,10 @@ export function startHindsightCapture({
   feed: CaptureFeed;
   hindsight: HindsightIntegration;
   isCurrent: (scope: HindsightScope) => boolean;
-  isLiveCurrent?: (scope: HindsightScope) => boolean;
+  speech?: {
+    openCall: (sessionId: string) => OpenCall | undefined;
+    maySave: (scope: HindsightScope) => boolean;
+  };
   /** The conversation is not for memory. Unlike one that is not current, it loses what waits. */
   isKeptOut?: (scope: HindsightScope) => boolean;
   onError: () => void;
@@ -179,11 +185,15 @@ export function startHindsightCapture({
 
   const unsubscribe = feed.onCommitted(wake);
   for (const scope of pending) wake(scope);
-  const unsubscribeLive =
-    isLiveCurrent &&
-    hindsight.onLiveCommitted((scope) => {
-      schedule("live:" + brainThreadId(scope.sessionId, scope.threadGeneration), scope, () =>
-        hindsight.captureLive(scope, () => maySend(scope) && isLiveCurrent(scope) === true),
+  const unsubscribeSpeech =
+    speech &&
+    hindsight.onSpeech((scope) => {
+      schedule("speech:" + brainThreadId(scope.sessionId, scope.threadGeneration), scope, () =>
+        hindsight.captureSpeech(
+          scope,
+          () => maySend(scope) && speech.maySave(scope),
+          () => speech.openCall(scope.sessionId),
+        ),
       );
     });
 
@@ -191,7 +201,7 @@ export function startHindsightCapture({
     stopped = true;
     clearTimeout(retry);
     unsubscribe();
-    unsubscribeLive?.();
+    unsubscribeSpeech?.();
     queue.clear();
     await Promise.all([hindsight.close(), draining]);
   };

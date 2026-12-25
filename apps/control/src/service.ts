@@ -570,7 +570,7 @@ export type ControlServiceOptions = {
   /** Look up the installed client at request time. It can be installed after the Mac app starts. */
   resolveWindowCapture?: () => CaptureWindow | undefined;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
-  hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture">;
+  hindsight?: Pick<HindsightIntegration, "bind" | "spoke">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;

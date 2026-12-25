@@ -20,6 +20,8 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const excluded = new Set<string>();
   let reply: () => Promise<unknown> = written;
   let lastWords: Promise<void> | undefined;
+  /** What the call was each time that memory heard of new words. */
+  const spoke: ("open" | "closed")[] = [];
   let leg = ledger.database.query("SELECT 1 FROM voice_call_usage").all().length;
   const runtime = await createOperatorRuntime({
     ledger,
@@ -27,6 +29,13 @@ async function daemon(ledger = new Ledger(":memory:")) {
     operators: new IdleOperatorManager(),
     excludeSessionFromHindsight: (sessionId) => Boolean(excluded.add(sessionId)),
     isSessionExcludedFromHindsight: (sessionId) => excluded.has(sessionId),
+    hindsight: {
+      bind: () => ({
+        tools: [],
+        invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
+      }),
+      spoke: (sessionId) => void spoke.push(runtime.openCall(sessionId) ? "open" : "closed"),
+    },
     openAiRealtime: {
       async createCall({ persona }: { persona: { effectiveLiveInstructions: string } }) {
         instructions.push(persona.effectiveLiveInstructions);
@@ -100,6 +109,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
     connect,
     instructions,
     requests,
+    spoke,
     exclude: (sessionId: string) => excluded.add(sessionId),
     lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
     replyWith: (next: () => Promise<unknown>) => (reply = next),
@@ -180,6 +190,28 @@ describe("call cards", () => {
 
       expect(host.requests).toHaveLength(1);
       expect(host.runtime.callEpisodes.listRecent()[0]!.summary).toBe(RECAP);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a call is open for memory until its last words are settled", async () => {
+    const host = await daemon();
+    const settled = Promise.withResolvers<void>();
+    host.lastWordsAfter(settled.promise);
+    const open = () => host.runtime.openCall(SESSION);
+    try {
+      const owner = await host.connect();
+      expect(open()).toBeUndefined();
+      await owner.call("POST");
+      expect(open()).toEqual({ providerSessionId: "live_1", isSettled: true });
+      talk(host);
+      await owner.call("DELETE");
+      expect(open()).toEqual({ providerSessionId: "live_1", isSettled: false });
+      expect(host.spoke).not.toContain("closed");
+      settled.resolve();
+      await until(() => host.spoke.includes("closed"));
+      expect(open()).toBeUndefined();
     } finally {
       await stop(host);
     }

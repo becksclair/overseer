@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { skipSpeech } from "./hindsight-live.ts";
 import { hindsightDocumentId } from "./hindsight-memory.ts";
 
 export type HindsightScope = { sessionId: string; threadGeneration: number };
@@ -104,6 +105,7 @@ export class HindsightReceipts {
     this.database
       .transaction(() => {
         if (this.captureDestination() === destination) return;
+        if (destination !== null) skipSpeech(this.database);
         if (destination !== null)
           this.database.exec(`
           INSERT INTO hindsight_capture_cursors (session_id, thread_generation, sequence)
@@ -147,6 +149,7 @@ export class HindsightReceipts {
         SET sequence = MAX(sequence, excluded.sequence)
     `)
       .run(sessionId, threadGeneration);
+    skipSpeech(this.database, sessionId);
   }
 
   captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {

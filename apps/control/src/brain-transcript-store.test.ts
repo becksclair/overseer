@@ -180,9 +180,10 @@ describe("schema 39", () => {
         created_at, updated_at
       ) VALUES ('voice-2', 2, 2, 'active', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
     `);
-    // Back to schema 38 as it shipped: no driver column and no transcript table.
+    // Back to schema 38 as it shipped: no driver column, no transcript table and no positions.
     ledger.database.exec(`
       DROP TABLE brain_transcript_entries;
+      DROP TABLE hindsight_speech_positions;
       ALTER TABLE operator_thread_bindings DROP COLUMN driver;
       PRAGMA user_version = 38;
     `);
@@ -193,7 +194,9 @@ describe("schema 39", () => {
     expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
       user_version: SCHEMA_VERSION,
     });
-    expect(tables(upgraded)).toEqual([...before.keys(), "brain_transcript_entries"].toSorted());
+    expect(tables(upgraded)).toEqual(
+      [...before.keys(), "brain_transcript_entries", "hindsight_speech_positions"].toSorted(),
+    );
     for (const [table, contents] of before) {
       if (table === "operator_thread_bindings")
         expect(rows(upgraded, table)).toEqual(

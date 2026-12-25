@@ -93,6 +93,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
+import type { OpenCall } from "./hindsight-live.ts";
 import { callLegs, CallRecords } from "./call-records.ts";
 import {
   buildDeterministicCallEpisode,
@@ -160,7 +161,6 @@ import type {
   LiveStandbyChange,
   JobJudge,
   NarrationJudge,
-  OrdinaryDialogue,
   ReplyJudge,
   DesktopHostLabel,
   DesktopHostScope,
@@ -656,7 +656,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
   skyphonePluginRoots?: readonly string[];
   /** Optional Hindsight integration with learned-fact retention and background recall. */
-  hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture"> &
+  hindsight?: Pick<HindsightIntegration, "bind" | "spoke"> &
     Partial<
       Pick<
         HindsightIntegration,
@@ -743,7 +743,6 @@ export type OperatorRuntimeOptions = Omit<
       ownerBriefingCovers?: readonly OwnerBriefingArea[];
       startup?: { sources: Sources };
       priorDialogueAgeMs?: number;
-      onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
     }): Promise<{
       answerSdp: string;
       providerSessionId: string;
@@ -759,6 +758,7 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
     }): Promise<string[] | undefined>;
     isCallActive?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
+    hasUnsettledTurns?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     sendFunctionOutput(input: {
       voiceSessionId: string;
       providerSessionId: string;
@@ -1796,7 +1796,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     pendingMediaReplacement?: boolean;
     /** Runs from when the media dropped until the call ends or can no longer recover. */
     recovery?: ReturnType<typeof setTimeout>;
-    capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
     surroundings?: CallSurroundings;
     screen?: AndroidScreenOffer;
@@ -2536,6 +2535,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   /** Calls that ended while it was still open whether their last words belong in the conversation. */
   const lastWords = new Map<string, Promise<void>>();
+  /** The call a session is on, for as long as its turns can change or more can follow. */
+  const openCall = (sessionId: string): OpenCall | undefined => {
+    const connection = openAiConnections.get(sessionId);
+    if (!connection) return;
+    const { providerSessionId } = connection;
+    if (lastWords.has(sessionId)) return { providerSessionId, isSettled: false };
+    if (connection.state === "closed") return;
+    const call = { voiceSessionId: sessionId, providerSessionId };
+    return { providerSessionId, isSettled: !options.openAiRealtime?.hasUnsettledTurns?.(call) };
+  };
   const closedOpenAiCalls = new Map<
     string,
     { connectionEpoch: number; originEventSequence: number; recoveryIntent?: AndroidCallIntent }
@@ -4057,11 +4066,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     closedOpenAiCalls.set(connection.providerSessionId, closed);
     // Keep the original epoch for result delivery, and flush speech on the current control epoch.
     connection.connectionEpoch = transcriptEpoch;
-    if (recovering) connection.capture = undefined;
     const hungUp = !recovering && !closing && isPrivateConversation(sessionId);
     if (hungUp) keepHungUpCall(connection);
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
-    connection.capture = undefined;
     if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
       if (wasOwnerStandardCall) recordClosedCallEpisode(sessionId, connection, endingRegister);
@@ -4075,9 +4082,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         })
         .finally(() => {
           if (lastWords.get(sessionId) === recorded) lastWords.delete(sessionId);
+          options.hindsight?.spoke(sessionId);
         });
       lastWords.set(sessionId, recorded);
-    } else record();
+    } else {
+      record();
+      options.hindsight?.spoke(sessionId);
+    }
     const endedPhoneErrandSession =
       !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
     const endedInboundCallbackSession =
@@ -6956,21 +6967,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               const recoveringMediaConnection =
                 !analysisSwap && existingConn?.pendingMediaReplacement ? existingConn : undefined;
-              // Freeze consent and the transcript boundary before the sideband can record speech.
-              // Never start owner Hindsight live capture for an external_phone session.
-              const capture = existingConnection
-                ? existingConnection.capture
-                : toolContext &&
-                    isOwnerSession &&
-                    mayUsePrivateMemory(
-                      ledger,
-                      sessionId,
-                      resolvedSessionChannel === "phone_call",
-                    ) &&
-                    !intent?.recovering &&
-                    !recoveringMediaConnection
-                  ? options.hindsight?.beginLiveCapture(sessionId)
-                  : undefined;
               const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
               let ambient = analysisSwap
                 ? existingConnection?.ambient
@@ -7125,31 +7121,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         call.forkedFrom ? (source?.depth ?? 0) + 1 : 0,
                       ),
                   }),
-                ...(capture &&
-                  effectiveToolContext && {
-                    onOrdinaryDialogue({ providerSessionId, userStartMs, assistantStartMs }) {
-                      if (
-                        closing ||
-                        sessionTrustTier(sessionId) !== "owner" ||
-                        !connection?.capture ||
-                        openAiConnections.get(sessionId) !== connection ||
-                        connection.providerSessionId !== providerSessionId ||
-                        !effectiveOwnerEventId ||
-                        latestSessionOwnerEventId(ledger.database, sessionId) !==
-                          effectiveOwnerEventId ||
-                        !service.ownsOpenAiCall(effectiveToolContext)
-                      )
-                        return;
-                      connection.capture([
-                        ...(userStartMs === undefined
-                          ? []
-                          : [voiceTurnId(providerSessionId, "user", userStartMs)]),
-                        ...(assistantStartMs === undefined
-                          ? []
-                          : [voiceTurnId(providerSessionId, "assistant", assistantStartMs)]),
-                      ]);
-                    },
-                  }),
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
@@ -7291,7 +7262,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       surroundings,
                     }
                   : {
-                      capture,
                       callDevice,
                       pointerBinding: binding,
                       connectionEpoch: owner.connectionEpoch,
@@ -11362,6 +11332,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
         label();
       }
+      options.hindsight?.spoke(turn.voiceSessionId);
       return;
     }
     if (!connection || connection.providerSessionId !== turn.providerSessionId) return;
@@ -11379,6 +11350,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     // An excluded turn is never read again, unless it turns out not to be about the screen.
     if (!mustExclude) label();
+    options.hindsight?.spoke(turn.voiceSessionId);
     // Only the judge can decide that an intervening turn moved past an offer.
     // passOffer carries the offer id so an older turn cannot retire a new one.
   };
@@ -12112,6 +12084,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       commitVoiceTurn(turn);
     },
+    openCall,
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
       voiceSessionId: string;

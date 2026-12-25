@@ -5,7 +5,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
-import { OpenAiLiveGateway, type OrdinaryDialogue } from "@overseer/provider-openai";
+import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { onOwnClock, stoppedClock } from "@overseer/test-support/clock";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
 import { Ledger } from "./ledger.ts";
@@ -301,9 +301,9 @@ describe("GPT-Live owner context integration", () => {
     }
   });
 
-  test("OpenAiLiveGateway preserves bidirectional ordinary dialogue capture for owner_memory background while still tainting untrusted briefings", async () => {
+  test("the owner's own memory leaves her replies fit for memory, and an unnamed briefing does not", async () => {
     using timers = stoppedClock();
-    const settled: OrdinaryDialogue[] = [];
+    const turns = new Map<string, unknown>();
     let push!: (frame: Record<string, unknown>) => void;
     const gw = new OpenAiLiveGateway({
       apiKey: "test",
@@ -320,7 +320,7 @@ describe("GPT-Live owner context integration", () => {
       timing: { userTurnGapMs: 15, assistantTurnGapMs: 5, missedDelegationMs: 10 },
       classify: async () => "none",
       onFunctionCall() {},
-      onTurn() {},
+      onTurn: ({ text, sources }) => void turns.set(text, sources),
     });
 
     await gw.createCall({
@@ -359,7 +359,6 @@ describe("GPT-Live owner context integration", () => {
           },
         },
       },
-      onOrdinaryDialogue: (pair) => settled.push(pair),
     });
 
     gw.addBackground({
@@ -383,7 +382,6 @@ describe("GPT-Live owner context integration", () => {
     });
     await timers.pass(60);
 
-    // Next user turn sets the boundary for exchange 1 so it settles before any untrusted briefing arrives.
     push({
       type: "session.input_transcript.delta",
       start_ms: 300,
@@ -407,10 +405,8 @@ describe("GPT-Live owner context integration", () => {
     await timers.pass(60);
     gw.closeCall("cap-1");
 
-    expect(settled).toEqual([
-      { providerSessionId: "live_cap", userStartMs: 100, assistantStartMs: 160 },
-      { providerSessionId: "live_cap", userStartMs: 300 },
-    ]);
+    expect(turns.get("From Lisbon?")).toEqual([]);
+    expect(turns.get("Not much.")).toBe("unknown");
   });
 
   test("only the exact quiet-lookup sentinel counts as no facts", () => {
@@ -572,7 +568,7 @@ describe("GPT-Live owner context integration", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         recallBackground: async () => {
           liveRecallHits += 1;
           return [
@@ -943,7 +939,7 @@ describe("GPT-Live owner context integration", () => {
             tools: [],
             invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
           }),
-          beginLiveCapture: () => () => {},
+          spoke() {},
           recallBackground: async () => {
             callNum += 1;
             if (callNum === 1) await startup.promise;
@@ -1056,7 +1052,7 @@ test.each(["failed", "empty", "found"] as const)(
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         recallBackground: async () => {
           if (++recalls === 1) return [];
           if (status === "failed") throw new Error("CANARY failure");
@@ -1428,7 +1424,7 @@ test("Analysis exit keeps the current owner profile and drops it on revocation",
         tools: [],
         invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
       }),
-      beginLiveCapture: () => () => {},
+      spoke() {},
       ownerCard: { refresh: async () => "fresh", current: () => entries },
     },
   });

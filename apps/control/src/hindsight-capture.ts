@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
-import { HindsightLiveQueue } from "./hindsight-live.ts";
+import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
 import { RecallPages, type RecallPage } from "./hindsight-recall.ts";
@@ -68,7 +68,7 @@ const stale = () => denied("Memory tool binding is no longer active");
 
 export class HindsightIntegration {
   readonly #pendingRetains = new Set<Promise<RetainResult | undefined>>();
-  readonly #live: HindsightLiveQueue;
+  readonly #speech: HindsightSpeech;
   readonly ownerCard;
   /** Memories saved since the daemon started, so that no earlier lookup hides a new one. */
   savedMemories = 0;
@@ -78,7 +78,7 @@ export class HindsightIntegration {
     return this.memory instanceof CollectiveMemory ? this.memory.rejections : 0;
   }
 
-  #wakeLive?: (scope: HindsightScope) => void;
+  #onSpeech?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
 
   constructor(
@@ -86,7 +86,7 @@ export class HindsightIntegration {
     private readonly receipts: HindsightReceipts,
     private readonly onCaptureError?: (message: string) => void,
   ) {
-    this.#live = new HindsightLiveQueue(receipts, memory.destination);
+    this.#speech = new HindsightSpeech(receipts);
     if (memory instanceof CollectiveMemory)
       this.ownerCard = memory.ownerCardCache(receipts.database);
   }
@@ -95,63 +95,56 @@ export class HindsightIntegration {
     return !this.#closing && this.receipts.captureDestination() === this.memory.destination;
   }
 
-  /** Open once at call attach. Only trusted, settled event IDs cross this boundary.
-   * Never wait on the memory service or let a storage error break speech delivery. */
-  beginLiveCapture(sessionId: string): ((eventIds: readonly string[]) => void) | undefined {
-    if (this.#closing) return;
+  /** Something was said on a call of this session, or the call is over. Never waits for memory. */
+  spoke(sessionId: string) {
+    if (!this.#onSpeech) return;
     try {
-      const open = this.#live.boundary(sessionId);
-      if (!open) return;
-      const scope = { sessionId, threadGeneration: open.threadGeneration };
-      return (eventIds) => {
-        if (this.#closing) return;
-        try {
-          if (this.#live.enqueue(open, eventIds)) this.#wakeLive?.(scope);
-        } catch {
-          this.onCaptureError?.("Unable to queue Live capture.");
-        }
-      };
+      for (const scope of this.#speech.pending(sessionId)) this.#onSpeech(scope);
     } catch {
-      this.onCaptureError?.("Unable to begin Live capture.");
+      this.onCaptureError?.("Unable to save what was said.");
     }
   }
 
-  onLiveCommitted(wake: (scope: HindsightScope) => void) {
-    this.#wakeLive = wake;
-    for (const scope of this.#live.pending()) wake(scope);
+  /** Calls `listener` for each conversation with speech to save, first for what is there already. */
+  onSpeech(listener: (scope: HindsightScope) => void) {
+    this.#onSpeech = listener;
+    for (const scope of this.#speech.pending()) listener(scope);
     return () => {
-      this.#wakeLive = undefined;
+      this.#onSpeech = undefined;
     };
   }
 
   /** Drops what waits for a conversation that is kept out of memory. It is never sent later. */
   discardCapture(scope: HindsightScope) {
     this.receipts.skipCapture(scope);
-    this.#live.discardAll(scope);
   }
 
-  async captureLive(scope: HindsightScope, isCurrent: () => boolean) {
-    const current = () => !this.#closing && isCurrent() === true;
+  /** Saves the stretches of speech that are complete. */
+  async captureSpeech(
+    scope: HindsightScope,
+    isCurrent: () => boolean,
+    openCall: () => OpenCall | undefined,
+  ) {
+    const current = () => this.captureEnabled && isCurrent() === true;
     while (current()) {
-      const row = this.#live.next(scope);
-      if (!row) return;
-      const content = row.text;
+      const speech = this.#speech.next(scope, openCall());
+      if (!speech) return;
       const request = hindsightRetainRequest(
         scope,
         "capture",
-        row.eventId,
+        speech.id,
         this.memory.destination,
-        content,
+        speech.text,
         this.memory.documentId,
       );
-      const retained = await this.retain(request, content, current, {
-        role: row.role,
-        sources: row.sources,
-        occurredAt: row.occurredAt,
-        reserve: () => this.#live.reserve(request),
+      const retained = await this.retain(request, speech.text, current, {
+        role: speech.role,
+        sources: speech.sources,
+        occurredAt: speech.occurredAt,
+        reserve: () => this.#speech.reserve(request, speech, openCall()),
       });
-      if (!retained && current() && this.#live.next(scope)?.requestId === row.requestId)
-        return "retry";
+      if (retained || !current()) continue;
+      if (Bun.deepEquals(this.#speech.next(scope, openCall()), speech)) return "retry";
     }
   }
 

@@ -6,6 +6,7 @@ import { until } from "@overseer/test-support";
 import { developmentCollective } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -69,9 +70,8 @@ const askForSecret = (sessionId: string) =>
     }),
   });
 
-/** A settled turn of ordinary Live dialogue. */
+/** The owner says something on a call that is over. */
 function spoken(memory: ReturnType<typeof configure>, sessionId: string, text: string) {
-  const settle = memory.beginLiveCapture(sessionId)!;
   const eventId = `voice:call-${sessionId}:user:${++turns}`;
   append(ledger, sessionId, {
     eventId,
@@ -79,14 +79,12 @@ function spoken(memory: ReturnType<typeof configure>, sessionId: string, text: s
     type: "UserTurnFinal",
     payload: { turnId: eventId, text },
   });
-  settle([eventId]);
+  memory.spoke(sessionId);
 }
 
 /** What still waits to be sent, whatever became of the conversation. */
 const waiting = (sessionId: string) => ({
-  live: ledger.database
-    .query("SELECT 1 FROM hindsight_live_queue WHERE session_id = ?")
-    .all(sessionId).length,
+  live: new HindsightSpeech(new HindsightReceipts(ledger.database)).pending(sessionId).length,
   brain: ledger.brainTranscripts
     .readPage(
       { voiceSessionId: sessionId, threadGeneration: generation(sessionId) },
@@ -120,17 +118,21 @@ test("turns that wait over a restart are sent or dropped by what the ledger reco
   const memory = configure();
   for (const id of ["secret", "deleting", "public", "open", "marta", PHONE_LINE])
     typed(id, `Typed in ${id}`);
-  for (const id of ["secret", "deleting", "public", "open"]) spoken(memory, id, `Said in ${id}`);
+  for (const id of ["secret", "deleting", "public", "open", PHONE_LINE])
+    spoken(memory, id, `Said in ${id}`);
   await memory.close();
   ledger.conversation.withhold("secret");
   beginDeletion(ledger, "open", "deleting");
   for (const id of ["secret", "public", "open"]) expect(waiting(id)).toEqual({ live: 1, brain: 1 });
 
   restart();
-  await until(() =>
-    ["secret", "deleting", "public", "open", "marta", PHONE_LINE].every(
-      (id) => waiting(id).live + waiting(id).brain === 0,
-    ),
+  await until(
+    () =>
+      sent().includes("Said in open") &&
+      ["secret", "public"].every((id) => waiting(id).live === 0) &&
+      ["secret", "deleting", "public", "open", "marta", PHONE_LINE].every(
+        (id) => waiting(id).brain === 0,
+      ),
   );
   await stop?.();
   stop = undefined;

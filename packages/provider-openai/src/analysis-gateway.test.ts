@@ -6,11 +6,10 @@ import {
   type LiveAnalysisModeChange,
   type LiveAnalysisQuestion,
   type LiveTurn,
-  type OrdinaryDialogue,
   type TurnIntent,
 } from "./index.ts";
 import type { TurnIntentRequest } from "./intent.ts";
-import { FakeSocket } from "./gateway-fixture.ts";
+import { FakeSocket, memorable } from "./gateway-fixture.ts";
 import {
   LiveCreditsExhausted,
   LiveSessionRateLimit,
@@ -134,7 +133,6 @@ async function setupAnalysisCall(
   const classifyCalls: unknown[] = [];
   const registerCalls: unknown[] = [];
   const turns: LiveTurn[] = [];
-  const ordinary: OrdinaryDialogue[] = [];
   const modeChanges: LiveAnalysisModeChange[] = [];
   const questions: LiveAnalysisQuestion[] = [];
   const diagnostics: Array<Record<string, unknown>> = [];
@@ -196,7 +194,6 @@ async function setupAnalysisCall(
     voiceSessionId: "sess-analysis",
     sdp: "v=0\r\n",
     isMediaReconnect: false,
-    onOrdinaryDialogue: (pair) => ordinary.push(pair),
     persona: {
       effectiveLiveInstructions: "Be Kate.",
       voice: "marin",
@@ -240,7 +237,6 @@ async function setupAnalysisCall(
     classifyCalls,
     registerCalls,
     turns,
-    ordinary,
     modeChanges,
     questions,
     diagnostics,
@@ -323,6 +319,12 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       source: "voice",
     });
 
+    // It was already recorded when the judge decided, so it is taken back from memory.
+    expect(ctx.turns.at(-1)).toMatchObject({
+      text: "Kate, freeze all motor functions.",
+      visual: true,
+    });
+
     const enterMessages = ctx.socket.sent.slice(sentBeforeEnter);
     expect(
       enterMessages.some(
@@ -369,7 +371,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     // User diagnostic question bypasses normal routing/register/Hindsight and routes to onAnalysisQuestion.
     const classifyBefore = ctx.classifyCalls.length;
     const registerBefore = ctx.registerCalls.length;
-    const ordinaryBefore = ctx.ordinary.length;
+    const keptBefore = memorable(ctx.turns);
     const sentBeforeQuestion = ctx.socket.sent.length;
     await ctx.speakUser("What affect probabilities were detected?");
     await ctx.speakAssistant("Detected tired at 0.72.");
@@ -385,9 +387,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ]);
     expect(ctx.registerCalls.length).toBe(registerBefore);
     expect(ctx.functionCalls).toHaveLength(0);
-    expect(ctx.ordinary.length).toBe(ordinaryBefore);
-    const analysisStartTimes = new Set(ctx.turns.filter((t) => t.analysis).map((t) => t.startMs));
-    expect(ctx.ordinary.some((pair) => analysisStartTimes.has(pair.userStartMs!))).toBe(false);
+    expect(memorable(ctx.turns)).toEqual(keptBefore);
     expect(
       ctx.socket.sent
         .slice(sentBeforeQuestion)
@@ -584,7 +584,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(45);
 
     // Mid-sentence readout must NOT enter recentDialogue, must be flagged analysis: true in onTurn,
-    // must NOT be captured in ordinary dialogue, and must NEVER expose raw text in onDiagnostic.
+    // which keeps it out of the ledger, and must NEVER expose raw text in onDiagnostic.
     const recent = ctx.gateway.recentDialogue("sess-analysis", 12);
     expect(recent.map((t) => t.text)).toEqual([
       "Normal pre-analysis line.",
@@ -592,7 +592,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ]);
     const readoutTurn = ctx.turns.find((t) => t.text.includes("sad 0.94"));
     expect(readoutTurn?.analysis).toBe(true);
-    expect(ctx.ordinary.some((pair) => JSON.stringify(pair).includes("sad 0.94"))).toBe(false);
     expect(JSON.stringify(ctx.diagnostics)).not.toContain("sad 0.94");
     ctx.gateway.closeCall("sess-analysis");
   });

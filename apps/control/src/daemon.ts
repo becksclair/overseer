@@ -1056,6 +1056,7 @@ async function startDaemon(
         | "handleSilentVisualDelegation"
         | "activeOpenAiProviderSessionId"
         | "hasActiveCall"
+        | "openCall"
         | "singleActiveOpenAiSessionId"
         | "broadcastCallCostUpdated"
         | "foregroundTaskSnapshot"
@@ -1969,7 +1970,12 @@ async function startDaemon(
       .catch(() => undefined),
   ]);
   const stopHindsight = hindsight?.captureEnabled
-    ? startLedgerCapture(ledger, hindsight, () => console.error("Hindsight capture failed"))
+    ? startLedgerCapture(
+        ledger,
+        hindsight,
+        () => console.error("Hindsight capture failed"),
+        (sessionId) => voice?.openCall(sessionId),
+      )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   if (cameraEnabledByEnv)

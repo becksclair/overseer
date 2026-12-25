@@ -1,17 +1,15 @@
-import { expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Sources } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import type { CollectiveFetch } from "./hindsight-collective.ts";
-import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
-import { HindsightLiveQueue } from "./hindsight-live.ts";
-import {
-  HindsightReceipts,
-  hindsightRequestId,
-  hindsightRetainRequest,
-} from "./hindsight-receipts.ts";
+import type { HindsightIntegration } from "./hindsight-capture.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightSpeech, type OpenCall } from "./hindsight-live.ts";
+import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger, SCHEMA_VERSION, type EventDraft } from "./ledger.ts";
 import { recordSources } from "./source-labels.ts";
 
@@ -20,6 +18,10 @@ const scope = { sessionId, threadGeneration: 1 };
 const stamp = "2026-03-04T10:11:12.000Z";
 const current = () => true;
 const bank = "synthetic";
+const open = (isSettled = true): OpenCall => ({ providerSessionId: "synthetic-call", isSettled });
+/** Saves what is complete, as the daemon does when someone spoke. */
+const save = (memory: HindsightIntegration, call?: OpenCall, threadGeneration = 1) =>
+  memory.captureSpeech({ sessionId, threadGeneration }, current, () => call);
 function fail() {
   throw new Error("Unexpected capture error");
 }
@@ -90,8 +92,15 @@ function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
     get receipts() {
       return new HindsightReceipts(ledger.database);
     },
-    get queued() {
-      return ledger.database.query("SELECT * FROM hindsight_live_queue").all();
+    /** What was saved, without the line that names the sources. */
+    get saved() {
+      return records.map(({ author, text }) => [
+        author === "bex" ? "user" : "assistant",
+        text!.replace(/^OVERSEER SOURCES .*\n/u, ""),
+      ]);
+    },
+    get waits() {
+      return new HindsightSpeech(new HindsightReceipts(ledger.database)).pending().length > 0;
     },
     records,
     hooks,
@@ -99,8 +108,17 @@ function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
     turn(
       role: "user" | "assistant",
       text: string,
-      extra: Partial<Pick<EventDraft, "source" | "ingestionPolicy" | "taskId">> = {},
-      call = "synthetic-call",
+      {
+        call = "synthetic-call",
+        sources = [],
+        displayed,
+        ...extra
+      }: Partial<Pick<EventDraft, "source" | "ingestionPolicy" | "taskId">> & {
+        call?: string;
+        /** Null leaves the turn without a record of them. */
+        sources?: Sources | null;
+        displayed?: true;
+      } = {},
     ) {
       const eventId = `voice:${call}:${role}:${++time}`;
       ledger.appendEvent(sessionId, connectionEpoch, {
@@ -109,9 +127,11 @@ function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
         ingestionPolicy: "eligible",
         createdAt: stamp,
         type: role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { turnId: eventId, text },
+        payload: { turnId: eventId, text, ...(displayed && { displayed }) },
         ...extra,
       });
+      if (role === "assistant" && sources)
+        recordSources(ledger.database, sessionId, eventId, sources);
       return eventId;
     },
     restart() {
@@ -153,468 +173,457 @@ function disk() {
 }
 
 test.each(["brain", "t3"] as const)(
-  "Live wakes capture without an operator thread or Brain transcript (%s)",
+  "a call is saved once it is over, as one record for each speaker (%s)",
   async (driver) => {
     using f = fixture(driver);
     const memory = f.configure();
-    const settle = memory.beginLiveCapture(sessionId)!;
-    const done = Promise.withResolvers<void>();
-    f.hooks.retain = () => {
-      if (f.records.length === 2) done.resolve();
-    };
-    const stop = startHindsightCapture({
-      database: f.ledger.database,
-      feed: f.ledger.brainTranscripts,
-      hindsight: memory,
-      isCurrent: () => false,
-      isLiveCurrent: (s) => s.sessionId === sessionId && s.threadGeneration === 1,
-      onError: fail,
+    let call: OpenCall | undefined = open();
+    const asked: string[] = [];
+    const stop = startLedgerCapture(f.ledger, memory, fail, (id) => {
+      asked.push(id);
+      return call;
     });
     try {
-      const answer = f.turn("assistant", "Synthetic answer");
-      const question = f.turn("user", "Synthetic question");
-      settle([question, answer]);
-      settle([question, answer]);
+      f.turn("user", "Is the fair on?");
+      f.turn("assistant", "It opens at ten.");
+      f.turn("user", "Mm-hm");
+      memory.spoke(sessionId);
+      await until(() => asked.length > 0);
       expect(f.records).toHaveLength(0);
-      expect(f.queued).toHaveLength(2);
-      expect(JSON.stringify(f.queued)).not.toContain("Synthetic");
-      await done.promise;
+
+      call = undefined;
+      memory.spoke(sessionId);
+      await until(() => !f.waits);
       expect(f.records).toMatchObject([
         {
-          text: "Synthetic question",
+          text: "Is the fair on?\nMm-hm",
           author: "bex",
           owner: "kate-dev",
           event_time: stamp,
           scope: "agent_private",
-          original_id: hindsightRequestId(scope, "capture", question),
         },
         {
-          text: "Synthetic answer",
+          text: "It opens at ten.",
           author: "kate-dev",
           recipient: "bex",
           event_time: stamp,
-          original_id: hindsightRequestId(scope, "capture", answer),
         },
       ]);
       expect(f.records[0]!.session).toEqual(f.records[1]!.session);
-      expect(JSON.stringify(f.records)).not.toContain("synthetic-live");
+      expect(JSON.stringify(f.records)).not.toContain(sessionId);
+      // The Brain follows its own transcript, with a position of its own.
       expect(f.receipts.cursor(scope)).toBe(0);
-      expect(f.queued).toHaveLength(0);
-      settle([question, answer]);
-      expect(f.queued).toHaveLength(0);
     } finally {
       await stop();
     }
   },
 );
 
-test("Live checks both duplicate sources with each event and loads the queue head once per check", async () => {
+test("speech that overlaps, and a sound in the middle of an answer, are saved in their order", async () => {
   using f = fixture();
   const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const ids = [f.turn("user", "First"), f.turn("assistant", "Second")];
-  const queue = new HindsightLiveQueue(f.receipts, f.receipts.captureDestination()!);
-  using queries = spyOn(f.ledger.database, "query");
-  settle(ids);
-  const reads = () => queries.mock.calls.filter(([sql]) => sql.trimStart().startsWith("SELECT"));
-  expect(reads()).toHaveLength(2);
-  expect(queue.next(scope)?.eventId).toBe(ids[0]!);
-  expect(reads()).toHaveLength(3);
+  f.turn("user", "So the fair");
+  f.turn("assistant", "It opens at");
+  f.turn("user", "Mm-hm");
+  f.turn("assistant", "ten, and—");
+  f.turn("user", "Oh, sorry");
+  f.turn("assistant", "No, go on.");
+  await save(memory);
+  expect(f.saved).toEqual([
+    ["user", "So the fair\nMm-hm\nOh, sorry"],
+    ["assistant", "It opens at\nten, and—\nNo, go on."],
+  ]);
   await memory.close();
 });
 
-test("ineligible, missing, mixed, repeated and overlapping IDs reject the entire exchange", async () => {
+test("the assistant's record names the sources of all its turns, and the owner's names none", async () => {
   using f = fixture();
   const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const clean = f.turn("user", "Ordinary");
-  for (const id of [
-    "absent",
-    clean,
-    f.turn("assistant", "Visual", { ingestionPolicy: "exclude" }),
-    f.turn("assistant", "Operator", { source: "operator" }),
-    f.turn("assistant", "Task", { taskId: "synthetic-task" }),
-    f.turn("assistant", "Another call", {}, "other-call"),
-    f.turn("assistant", "  "),
-    f.turn(
-      "user",
-      "Private\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: untrusted\nsecret\n--- END UNTRUSTED BACKGROUND ---",
-    ),
-  ])
-    settle([clean, id]);
-  expect(f.queued).toHaveLength(0);
-  const safe = f.turn("assistant", "Ordinary reply");
-  settle([clean, safe]);
-  const overlap = f.turn("assistant", "Overlapping reply");
-  settle([clean, overlap]);
-  await memory.captureLive(scope, current);
-  settle([clean, overlap]);
-  await memory.captureLive(scope, current);
-  expect(f.records.map((r) => r.text)).toEqual(["Ordinary", "Ordinary reply"]);
-  await memory.close();
-});
-
-test("settlements may arrive out of sequence and never advance the Brain cursor", async () => {
-  using f = fixture();
-  const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const first = f.turn("user", "First");
-  const second = f.turn("user", "Second");
-  settle([second]);
-  await memory.captureLive(scope, current);
-  settle([first]);
-  await Promise.all([memory.captureLive(scope, current), memory.captureLive(scope, current)]);
-  expect(f.receipts.cursor(scope)).toBe(0);
-  const feed = f.ledger.brainTranscripts;
-  feed.transcripts.commit(brainThreadId(sessionId, 1), {
-    kind: "message",
-    payload: "{}",
-    capture: { role: "user", text: "Brain", sources: [] },
+  f.turn("user", "What is on today?");
+  f.turn("assistant", "Lunch at two.", { sources: [{ kind: "calendar" }] });
+  f.turn("user", "Did Ada write?");
+  f.turn("assistant", "She moved it to three.", {
+    sources: [{ kind: "calendar" }, { kind: "whatsapp" }],
   });
-  await memory.capture(
-    scope,
-    (_, after, limit) =>
-      feed.readPage({ voiceSessionId: sessionId, threadGeneration: 1 }, after, limit),
-    current,
-  );
-  expect(f.receipts.cursor(scope)).toBe(1);
-  expect(f.records.map((r) => r.text)).toEqual(["Second", "First", "Brain"]);
-  expect(new Set(f.records.map((r) => r.original_id)).size).toBe(3);
+  await save(memory);
+  const [owner, assistant] = f.records.map(({ text }) => text!);
+  expect(owner).toBe("What is on today?\nDid Ada write?");
+  expect(assistant).toMatch(/^OVERSEER SOURCES .*"calendar".*"whatsapp".*\nLunch at two\.\n/u);
   await memory.close();
 });
 
-test("a policy change fences queued and late settlements, even on return to the same destination", async () => {
+test("a turn that must stay out is left out of its stretch, and the others are saved", async () => {
   using f = fixture();
-  const before = f.turn("user", "Before enable");
-  const initial = f.configure();
-  const stale = initial.beginLiveCapture(sessionId)!;
-  stale([before]);
-  expect(f.queued).toHaveLength(0);
-  stale([f.turn("user", "Queued before revoke")]);
-  const disabled = f.configure(false);
-  expect(f.queued).toHaveLength(0);
-  expect(disabled.beginLiveCapture(sessionId)).toBeUndefined();
-  const gap = f.turn("user", "While disabled");
-  const dev = f.configure();
-  expect(initial.beginLiveCapture(sessionId)).toBeUndefined();
-  expect(disabled.beginLiveCapture(sessionId)).toBeUndefined();
-  const settle = dev.beginLiveCapture(sessionId)!;
-  stale([gap]);
-  settle([gap]);
-  stale([f.turn("user", "Old call after re-enable")]);
-  expect(f.queued).toHaveLength(0);
-  settle([f.turn("user", "Development only")]);
-  const prod = f.configure(true, "production");
-  expect(f.queued).toHaveLength(0);
-  const live = prod.beginLiveCapture(sessionId)!;
-  live([f.turn("user", "Production only")]);
-  await dev.captureLive(scope, current);
-  await prod.captureLive(scope, current);
-  expect(f.records).toMatchObject([{ text: "Production only", owner: "kate" }]);
-  await Promise.all([initial.close(), disabled.close(), dev.close(), prod.close()]);
+  const memory = f.configure();
+  f.turn("user", "Before");
+  f.turn("assistant", "Yes?");
+  f.turn("user", "What is on my screen?", { ingestionPolicy: "exclude" });
+  f.turn("assistant", "A letter", { ingestionPolicy: "exclude" });
+  f.turn("assistant", "Read out", { source: "operator" });
+  f.turn("assistant", "For a task", { taskId: "synthetic-task" });
+  f.turn("assistant", "Shown", { displayed: true });
+  f.turn("assistant", "Kept out", { sources: "kept-out" });
+  f.turn("assistant", "Unknown", { sources: "unknown" });
+  f.turn("assistant", "Without a record", { sources: null });
+  f.turn("assistant", "  ");
+  f.turn(
+    "user",
+    "Private\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: untrusted\nsecret\n--- END UNTRUSTED BACKGROUND ---",
+  );
+  f.turn("user", "After");
+  f.turn("assistant", "Still here");
+  await save(memory);
+  expect(f.saved).toEqual([
+    ["user", "Before\nAfter"],
+    ["assistant", "Yes?\nStill here"],
+  ]);
+  expect(f.waits).toBe(false);
+  await memory.close();
 });
 
-test.each(["exclude", "delete", "disable", "reset"] as const)(
-  "revalidate siblings during identity verification on %s",
-  async (change) => {
+test("a call with nothing to keep is passed once and saves nothing", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  f.turn("user", "What is on my screen?", { ingestionPolicy: "exclude" });
+  f.turn("assistant", "A letter", { ingestionPolicy: "exclude" });
+  await save(memory);
+  f.turn("user", "Hello", { call: "next-call" });
+  await save(memory);
+  expect(f.saved).toEqual([["user", "Hello"]]);
+  await memory.close();
+});
+
+const long = (name: string) => `${name} ${"word ".repeat(150)}end`;
+
+describe("the end of a stretch", () => {
+  test("is where a record is full, also while the call goes on", async () => {
     using f = fixture();
     const memory = f.configure();
-    const settle = memory.beginLiveCapture(sessionId)!;
-    const answer = f.turn("assistant", "Now private");
-    settle([f.turn("user", "Ordinary"), answer]);
-    f.hooks.identity = () => {
-      if (change === "exclude") f.ledger.excludeEvent(answer);
-      if (change === "delete")
-        f.ledger.database.query("DELETE FROM session_events WHERE event_id = ?").run(answer);
-      if (change === "disable") f.receipts.disableCapture(f.receipts.captureDestination()!);
-      if (change === "reset") f.reset();
-    };
-    await memory.captureLive(scope, current);
+    f.turn("user", long("First"));
+    f.turn("assistant", "Mm-hm", { sources: [{ kind: "calendar" }, { kind: "whatsapp" }] });
+    f.turn("user", "And");
+    await save(memory, open());
     expect(f.records).toHaveLength(0);
-    expect(f.ledger.database.query("SELECT * FROM hindsight_retain_receipts").all()).toHaveLength(
-      0,
-    );
+
+    f.turn("user", long("Second"));
+    await save(memory, open(false));
+    expect(f.records).toHaveLength(0);
+    await save(memory, open());
+    expect(f.saved).toEqual([
+      ["user", `${long("First")}\nAnd`],
+      ["assistant", "Mm-hm"],
+    ]);
+
+    f.turn("assistant", "Go on");
+    await save(memory);
+    expect(f.saved.slice(2)).toEqual([
+      ["user", long("Second")],
+      ["assistant", "Go on"],
+    ]);
+    for (const { parts } of f.records) expect(parts).toBeUndefined();
     await memory.close();
-  },
-);
+  });
 
-test("a revocation after one dispatch stops the reply", async () => {
-  using f = fixture();
-  const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const user = f.turn("user", "Sent");
-  settle([user, f.turn("assistant", "Revoked")]);
-  f.hooks.retain = () => f.ledger.excludeEvent(user);
-  await memory.captureLive(scope, current);
-  expect(f.records.map((r) => r.text)).toEqual(["Sent"]);
-  expect(f.queued).toHaveLength(0);
-  await memory.close();
+  test("is where another call begins", async () => {
+    using f = fixture();
+    const memory = f.configure();
+    f.turn("user", "Bye", { call: "lost-call" });
+    f.turn("user", "Hello again");
+    await save(memory, open());
+    expect(f.saved).toEqual([["user", "Bye"]]);
+    await save(memory);
+    expect(f.saved).toEqual([
+      ["user", "Bye"],
+      ["user", "Hello again"],
+    ]);
+    await memory.close();
+  });
+
+  test("a turn that is longer than a document is saved whole, in parts", async () => {
+    using f = fixture();
+    const memory = f.configure();
+    const text = "歌".repeat(10922) + "🌺 final correction";
+    f.turn("user", text);
+    await save(memory);
+    expect(f.records.map((record) => record.text).join("") === text).toBe(true);
+    expect(f.records.length).toBeGreaterThan(1);
+    const { length } = f.records;
+    await save(memory);
+    expect(f.records).toHaveLength(length);
+    await memory.close();
+  });
 });
 
-test("reconnect and reset invalidate old closures and prevent replay", async () => {
-  using f = fixture();
-  const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const first = f.turn("user", "Earlier connection");
-  memory.beginLiveCapture(sessionId)!([first]);
-  expect(f.queued).toHaveLength(0);
-  f.reconnect();
-  const resumed = memory.beginLiveCapture(sessionId)!;
-  settle([first]);
-  resumed([first]);
-  expect(f.queued).toHaveLength(0);
-  resumed([f.turn("user", "Pending at reset")]);
-  f.reset();
-  expect(f.queued).toHaveLength(0);
-  const fresh = memory.beginLiveCapture(sessionId)!;
-  const latest = f.turn("user", "New generation");
-  resumed([latest]);
-  fresh([latest]);
-  await memory.captureLive(scope, current);
-  await memory.captureLive({ sessionId, threadGeneration: 2 }, current);
-  expect(f.records.map((r) => r.text)).toEqual(["New generation"]);
-  await memory.close();
+describe("a crash", () => {
+  test.each(["in the middle of a call", "right after the hangup"])(
+    "%s loses nothing, and the next start saves it once",
+    async (when) => {
+      using tmp = disk();
+      using f = fixture("brain", tmp.path);
+      let memory = f.configure();
+      f.turn("user", "Is the fair on?");
+      f.turn("assistant", "It opens at ten.");
+      if (when === "in the middle of a call") await save(memory, open());
+      expect(f.records).toHaveLength(0);
+
+      for (let start = 0; start < 2; start++) {
+        await memory.close();
+        f.restart();
+        memory = f.configure();
+        const stop = startLedgerCapture(f.ledger, memory, fail);
+        await until(() => !f.waits);
+        await stop();
+        expect(f.saved).toEqual([
+          ["user", "Is the fair on?"],
+          ["assistant", "It opens at ten."],
+        ]);
+      }
+    },
+  );
+
+  test("between the two records of a stretch keeps its end, whatever is said later", async () => {
+    using tmp = disk();
+    using f = fixture("brain", tmp.path);
+    const memory = f.configure();
+    f.turn("user", "First");
+    f.turn("assistant", "Answer");
+    await memory.captureSpeech(
+      scope,
+      () => f.records.length === 0,
+      () => undefined,
+    );
+    expect(f.saved).toEqual([["user", "First"]]);
+    await memory.close();
+
+    f.restart();
+    f.turn("user", "Second");
+    f.turn("assistant", "Another answer");
+    const restarted = f.configure();
+    await save(restarted);
+    expect(f.saved).toEqual([
+      ["user", "First"],
+      ["assistant", "Answer"],
+      ["user", "Second"],
+      ["assistant", "Another answer"],
+    ]);
+    await restarted.close();
+  });
+
+  test("after the receipt never sends a record twice", async () => {
+    using tmp = disk();
+    using f = fixture("brain", tmp.path);
+    const memory = f.configure();
+    f.turn("user", "Reserved");
+    f.turn("assistant", "Still unsent");
+    const speech = new HindsightSpeech(f.receipts);
+    const next = speech.next(scope)!;
+    const request = hindsightRetainRequest(
+      scope,
+      "capture",
+      next.id,
+      f.receipts.captureDestination()!,
+      next.text,
+    );
+    expect(speech.reserve(request, next)).toBe(true);
+    expect(speech.reserve(request, next)).toBe(false);
+    await memory.close();
+    f.restart();
+    const restarted = f.configure();
+    await save(restarted);
+    expect(f.saved).toEqual([["assistant", "Still unsent"]]);
+    expect(f.receipts.find(request.id)?.status).toBe("reserved");
+    await restarted.close();
+  });
 });
 
-test("a crash after reservation cannot replay the write or lose its sibling", async () => {
-  using tmp = disk();
-  using f = fixture("brain", tmp.path);
-  const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const first = f.turn("user", "Pending at crash");
-  settle([first, f.turn("assistant", "Still unsent")]);
-  const destination = f.receipts.captureDestination()!;
-  const queue = new HindsightLiveQueue(f.receipts, destination);
-  const request = hindsightRetainRequest(scope, "capture", first, destination, "Pending at crash");
-  expect(queue.reserve({ ...request, destination: "other" })).toBe(false);
-  expect(queue.reserve(request)).toBe(true);
-  expect(f.queued).toHaveLength(2);
-  await memory.close();
-  f.restart();
-  const restarted = f.configure();
-  await restarted.captureLive(scope, current);
-  expect(f.records.map((r) => r.text)).toEqual(["Still unsent"]);
-  expect(f.receipts.find(request.id)?.status).toBe("reserved");
-  expect(f.queued).toHaveLength(0);
-  await restarted.close();
-});
-
-test("pre-dispatch outages survive restart, a lost confirmation never replays, and a pending sibling drains", async () => {
+test("speech waits while the service is away, and a lost confirmation is never sent again", async () => {
   using tmp = disk();
   using f = fixture("t3", tmp.path);
   const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const user = f.turn("user", "Synthetic first");
-  const reply = f.turn("assistant", "Synthetic second");
-  settle([user, reply]);
+  f.turn("user", "Synthetic first");
+  f.turn("assistant", "Synthetic second");
   f.hooks.offline = true;
-  expect(await memory.captureLive(scope, current)).toBe("retry");
+  expect(await save(memory)).toBe("retry");
   expect(f.records).toHaveLength(0);
-  expect(f.queued).toHaveLength(2);
+  expect(f.waits).toBe(true);
   f.hooks.offline = false;
   f.hooks.uncertain = true;
-  await memory.captureLive(scope, () => f.records.length === 0);
-  expect(f.receipts.find(hindsightRequestId(scope, "capture", user))?.status).toBe(
-    "retain-unconfirmed",
-  );
+  await save(memory);
   await memory.close();
 
   f.restart();
   f.hooks.uncertain = false;
   const restarted = f.configure();
-  const sent = Promise.withResolvers<void>();
-  f.hooks.retain = sent.resolve;
-  const stop = startHindsightCapture({
-    database: f.ledger.database,
-    feed: f.ledger.brainTranscripts,
-    hindsight: restarted,
-    isCurrent: () => false,
-    isLiveCurrent: current,
-    onError: fail,
-  });
-  try {
-    await sent.promise;
-    expect(f.queued).toHaveLength(0);
-  } finally {
-    await stop();
-  }
-
-  f.restart();
-  const final = f.configure();
-  final.beginLiveCapture(sessionId)!([user, reply]);
-  await final.captureLive(scope, current);
-  expect(f.records.map((r) => r.text)).toEqual(["Synthetic first", "Synthetic second"]);
-  expect(f.ledger.database.query("SELECT * FROM hindsight_retain_receipts").all()).toHaveLength(2);
-  await final.close();
+  await save(restarted);
+  expect(f.saved).toEqual([
+    ["user", "Synthetic first"],
+    ["assistant", "Synthetic second"],
+  ]);
+  expect(f.ledger.database.query("SELECT status FROM hindsight_retain_receipts").all()).toEqual([
+    { status: "retain-unconfirmed" },
+    { status: "retain-unconfirmed" },
+  ]);
+  await restarted.close();
 });
 
-test("schema 55 upgrades without enqueuing old speech or disturbing enabled Brain capture", async () => {
-  using tmp = disk();
-  using f = fixture("brain", tmp.path);
-  const old = f.configure();
-  const before = f.turn("user", "Pre-migration");
-  const destination = f.receipts.captureDestination();
-  f.receipts.accountCapture(scope, 0, 1);
-  await old.close();
-  f.ledger.database.exec(`
-    DROP TRIGGER hindsight_live_revoke;
-    DROP TRIGGER hindsight_live_reset;
-    DROP TABLE hindsight_live_queue;
-    ALTER TABLE hindsight_capture_policy DROP COLUMN epoch;
-    PRAGMA user_version = 55;
-  `);
-  f.restart();
-  expect(f.ledger.database.query("PRAGMA user_version").get()).toEqual({
-    user_version: SCHEMA_VERSION,
-  });
-  expect(f.receipts.captureDestination()).toBe(destination);
-  expect(f.receipts.cursor(scope)).toBe(1);
-  expect(f.ledger.hasEvent(before)).toBe(true);
-  expect(f.queued).toHaveLength(0);
-  const upgraded = f.configure();
-  const settle = upgraded.beginLiveCapture(sessionId)!;
-  settle([before]);
-  settle([f.turn("user", "Post-migration")]);
-  await upgraded.captureLive(scope, current);
-  expect(f.records.map((r) => r.text)).toEqual(["Post-migration"]);
-  settle([f.turn("assistant", "Pending deletion")]);
-  expect(f.queued).toHaveLength(1);
-  f.ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
-  expect(f.queued).toHaveLength(0);
-  expect(f.ledger.database.query("PRAGMA foreign_key_check").all()).toHaveLength(0);
-  await upgraded.close();
+test("nothing is saved from the time before saving was on, or for another destination", async () => {
+  using f = fixture();
+  f.turn("user", "Before enable");
+  const initial = f.configure();
+  f.turn("user", "Not sent before it was off");
+  const disabled = f.configure(false);
+  f.turn("user", "While disabled");
+  await save(initial);
+  await save(disabled);
+  const dev = f.configure();
+  f.turn("user", "Development only");
+  const prod = f.configure(true, "production");
+  f.turn("user", "Production only");
+  await save(dev);
+  expect(f.records).toHaveLength(0);
+  await save(prod);
+  expect(f.records).toMatchObject([{ text: "Production only", owner: "kate" }]);
+  await Promise.all([initial.close(), disabled.close(), dev.close(), prod.close()]);
 });
 
 test.each([
-  { kind: "message", payload: { message: { role: "toolResult", details: "exclude-from-memory" } } },
-  {
-    kind: "interrupted",
-    payload: {
-      messages: [
-        {
-          message: {
-            role: "user",
-            content:
-              "Prompt\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: untrusted\nsecret\n--- END UNTRUSTED BACKGROUND ---",
-          },
-        },
-      ],
-    },
-  },
-  { kind: "admission", payload: { commandId: "c1", eligible: true, background: true } },
-  { kind: "admission", payload: { commandId: "c1", eligible: false } },
-])(
-  "Brain privacy at settlement survives a restart and clears only on reset (%#)",
-  async ({ kind, payload }) => {
-    using tmp = disk();
-    using f = fixture("brain", tmp.path);
-    const memory = f.configure();
-    const settle = memory.beginLiveCapture(sessionId)!;
-    const commit = (recordKind: string, value: unknown) =>
-      f.ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, 1), {
-        kind: recordKind,
-        payload: JSON.stringify(value),
-      });
-    commit("admission", { commandId: "ordinary", eligible: true });
-    commit("message", { commandId: "ordinary", message: { role: "user", content: "Ordinary" } });
-    settle([f.turn("user", "Safe"), f.turn("assistant", "Before")]);
-    commit(kind, payload);
-    settle([f.turn("user", "After"), f.turn("assistant", "Potentially private")]);
-    await memory.close();
-    f.restart();
-    const resumed = f.configure();
-    await resumed.captureLive(scope, current);
-    expect(f.records.map((r) => r.text)).toEqual(["Safe", "Before", "After"]);
-    expect(f.queued).toHaveLength(0);
-    f.reset();
-    resumed.beginLiveCapture(sessionId)!([
-      f.turn("user", "Fresh"),
-      f.turn("assistant", "After reset"),
-    ]);
-    await resumed.captureLive({ sessionId, threadGeneration: 2 }, current);
-    expect(f.records.map((r) => r.text)).toEqual([
-      "Safe",
-      "Before",
-      "After",
-      "Fresh",
-      "After reset",
-    ]);
-    await resumed.close();
-  },
-);
-
-test("Live retains a long eligible turn once and leaves delegated turns to Brain", async () => {
+  ["exclude", [["user", "Ordinary"]]],
+  ["delete", [["user", "Ordinary"]]],
+  ["disable", []],
+  ["reset", []],
+] as const)("the ledger is read again right before a record is sent: %s", async (change, saved) => {
   using f = fixture();
   const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  const text = "歌".repeat(10922) + "🌺 final correction";
-  const user = f.turn("user", text);
-  settle([user]);
-  settle([user]);
-  settle([f.turn("user", text, { taskId: "delegated" })]);
-  await memory.captureLive(scope, current);
-  settle([user]);
-  await memory.captureLive(scope, current);
-  expect(f.records.map((r) => r.text).join("") === text).toBe(true);
-  expect(f.records).toHaveLength(2);
-  expect(f.queued).toHaveLength(0);
-  expect(f.receipts.find(hindsightRequestId(scope, "capture", user))?.status).toBe("completed");
+  f.turn("user", "Ordinary");
+  const taken = f.turn("user", "Now private");
+  const answer = f.turn("assistant", "Now private too");
+  let isFirst = true;
+  f.hooks.identity = () => {
+    if (!isFirst) return;
+    isFirst = false;
+    if (change === "exclude") for (const id of [taken, answer]) f.ledger.excludeEvent(id);
+    if (change === "delete")
+      f.ledger.database
+        .query("DELETE FROM session_events WHERE event_id IN (?, ?)")
+        .run(taken, answer);
+    if (change === "disable") f.receipts.disableCapture(f.receipts.captureDestination()!);
+    if (change === "reset") f.reset();
+  };
+  await save(memory);
+  expect(f.saved).toEqual(saved.map((turn) => [...turn]));
+  expect(f.ledger.database.query("SELECT * FROM hindsight_retain_receipts").all()).toHaveLength(
+    saved.length,
+  );
   await memory.close();
 });
 
-test("a spoken reply that waits from before labels is saved with what the Brain had read", async () => {
+test("a reply that is taken back after the owner's words were sent stays out", async () => {
   using f = fixture();
   const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
-  settle([f.turn("user", "Hello"), f.turn("assistant", "Good morning")]);
-  const tag = `untrusted_data_${"a".repeat(32)}`;
-  f.ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, 1), {
-    kind: "message",
-    payload: JSON.stringify({
-      message: {
-        role: "toolResult",
-        content: [{ type: "text", text: `<${tag} source="public_web">"At ten"</${tag}>` }],
-      },
-    }),
-  });
-  settle([f.turn("user", "And the fair?"), f.turn("assistant", "It opens at ten")]);
-  await memory.captureLive(scope, current);
-  expect(f.records.map(({ text }) => text!.replace(/^OVERSEER .*"web".*\n/u, "web: "))).toEqual([
-    "Hello",
-    "Good morning",
-    "And the fair?",
-    "web: It opens at ten",
+  f.turn("user", "Sent");
+  const reply = f.turn("assistant", "Taken back");
+  f.turn("assistant", "Kept");
+  f.hooks.retain = () => f.ledger.excludeEvent(reply);
+  await save(memory);
+  expect(f.saved).toEqual([
+    ["user", "Sent"],
+    ["assistant", "Kept"],
   ]);
   await memory.close();
+});
+
+test("a Reset ends what waits, and a call that goes on after it stays out", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  f.turn("user", "Pending at reset");
+  f.reset();
+  // This call still knows what was cleared.
+  f.turn("user", "Still on the old call");
+  f.turn("assistant", "As I said");
+  await save(memory);
+  await save(memory, undefined, 2);
+  expect(f.records).toHaveLength(0);
+
+  f.reconnect();
+  f.turn("user", "New call", { call: "next-call" });
+  await save(memory);
+  await save(memory, undefined, 2);
+  expect(f.saved).toEqual([["user", "New call"]]);
+  await memory.close();
+});
+
+describe("an upgrade", () => {
+  const before = {
+    /** The queue of version 56, which knew single turns. */
+    82: `
+      DROP TABLE hindsight_speech_positions;
+      ALTER TABLE hindsight_capture_policy ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+      CREATE TABLE hindsight_live_queue (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+        thread_generation INTEGER NOT NULL,
+        request_id TEXT NOT NULL UNIQUE
+      ) STRICT;
+      INSERT INTO hindsight_live_queue VALUES ('${sessionId}', 1, 'waiting');
+      CREATE TRIGGER hindsight_live_revoke
+      AFTER UPDATE OF destination ON hindsight_capture_policy
+      BEGIN
+        UPDATE hindsight_capture_policy SET epoch = epoch + 1 WHERE singleton = 1;
+        DELETE FROM hindsight_live_queue;
+      END;
+      CREATE TRIGGER hindsight_live_reset
+      AFTER UPDATE OF status ON operator_thread_bindings
+      BEGIN
+        DELETE FROM hindsight_live_queue WHERE session_id = OLD.voice_session_id;
+      END;
+    `,
+    55: "DROP TABLE hindsight_speech_positions;",
+  };
+
+  test.each([82, 55] as const)("from version %i saves only what is said after it", async (from) => {
+    using tmp = disk();
+    using f = fixture("brain", tmp.path);
+    const old = f.configure();
+    f.turn("user", "Said long ago");
+    f.receipts.accountCapture(scope, 0, 1);
+    const destination = f.receipts.captureDestination();
+    await old.close();
+    f.ledger.database.exec(`${before[from]} PRAGMA user_version = ${from};`);
+
+    f.restart();
+    const { database } = f.ledger;
+    expect(database.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
+    expect(
+      database.query("SELECT name FROM sqlite_schema WHERE name LIKE 'hindsight_live%'").all(),
+    ).toEqual([]);
+    expect(f.receipts.captureDestination()).toBe(destination);
+    expect(f.receipts.cursor(scope)).toBe(1);
+    expect(f.waits).toBe(false);
+
+    const upgraded = f.configure();
+    f.turn("user", "Said today");
+    await save(upgraded);
+    expect(f.saved).toEqual([["user", "Said today"]]);
+    f.reset();
+    database.query("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
+    expect(database.query("SELECT * FROM hindsight_speech_positions").all()).toEqual([]);
+    expect(database.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    await upgraded.close();
+  });
 });
 
 test("what a reply drew on decides, not what the Brain read before the call", async () => {
   using f = fixture();
   const memory = f.configure();
-  const settle = memory.beginLiveCapture(sessionId)!;
   f.ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, 1), {
     kind: "message",
     payload: JSON.stringify({ message: { role: "toolResult", details: "exclude-from-memory" } }),
   });
-  const reply = (text: string, sources?: { sources: Sources }) => {
-    const id = f.turn("assistant", text);
-    if (sources) recordSources(f.ledger.database, sessionId, id, sources.sources);
-    return id;
-  };
-  settle([f.turn("user", "Hello"), reply("From a new call", { sources: [] })]);
-  settle([f.turn("user", "And the club?"), reply("On Tuesday", { sources: [{ kind: "mail" }] })]);
-  settle([f.turn("user", "What is on screen?"), reply("Kept out", { sources: "kept-out" })]);
-  settle([f.turn("user", "And before?"), reply("Without a label")]);
-  await memory.captureLive(scope, current);
-  expect(
-    f.records.map(({ text }) => text!.replace(/^OVERSEER SOURCES .*"mail".*\n/u, "mail: ")),
-  ).toEqual([
-    "Hello",
-    "From a new call",
-    "And the club?",
-    "mail: On Tuesday",
-    "What is on screen?",
-    "And before?",
+  f.turn("user", "Hello");
+  f.turn("assistant", "From a new call");
+  await save(memory);
+  expect(f.saved).toEqual([
+    ["user", "Hello"],
+    ["assistant", "From a new call"],
   ]);
   await memory.close();
 });

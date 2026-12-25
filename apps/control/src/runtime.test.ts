@@ -1353,7 +1353,7 @@ describe("local context at call startup", () => {
           tools: [],
           invoke: async () => ({ kind: "unavailable" as const, reason: "test" }),
         }),
-        beginLiveCapture: () => () => {},
+        spoke() {},
         ownerCard: { refresh: () => delayed.promise, current: () => entries },
       },
     });
