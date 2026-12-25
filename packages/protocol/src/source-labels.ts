@@ -68,17 +68,20 @@ const aged = ({ kind, ref }: SourceLabel): SourceLabel => ({
 /** The sources that a context holds something of, for as long as it holds it. */
 export class ContextSources {
   readonly #labels = new Map<string, SourceLabel>();
+  readonly #onUnnamed?: () => void;
   #unnamed?: Exclude<Sources, readonly SourceLabel[]>;
 
   /** `onUnnamed` is told once, when the first source without a name comes in. */
-  constructor(private readonly onUnnamed?: () => void) {}
+  constructor(onUnnamed?: () => void) {
+    this.#onUnnamed = onUnnamed;
+  }
 
   /** Of the states without names `kept-out` is the stronger. Neither ever ends. */
   add(sources: Sources): void {
     if (!areNamed(sources)) {
       const isFirst = this.#unnamed === undefined;
       if (this.#unnamed !== "kept-out") this.#unnamed = sources;
-      if (isFirst) this.onUnnamed?.();
+      if (isFirst) this.#onUnnamed?.();
       return;
     }
     for (const label of sources) {

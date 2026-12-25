@@ -11,22 +11,65 @@ import com.getcapacitor.PluginCall;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import org.json.JSONObject;
 import org.junit.Test;
 
 public class SecureCredentialPluginTest {
     @Test
-    public void historyCursorAcceptsBothJsonIntegerWidths() throws Exception {
+    public void conversationPathsKeepPositionsApartFromTheRestOfTheQuery() {
         var data = new JSObject();
-        var call = new PluginCall(null, "test", "1", "getSessionMessages", data);
-        assertNull(SecureCredentialPlugin.historyCursor(call));
-        data.put("beforeSequence", 42);
-        assertEquals(Long.valueOf(42), SecureCredentialPlugin.historyCursor(call));
-        data.put("beforeSequence", 3000000000L);
-        assertEquals(Long.valueOf(3000000000L), SecureCredentialPlugin.historyCursor(call));
+        var call = new PluginCall(null, "test", "1", "getConversationPage", data);
+        assertNull(SecureCredentialPlugin.conversationPagePath(call));
+        data.put("limit", 40);
+        assertEquals("/v1/conversation?limit=40", SecureCredentialPlugin.conversationPagePath(call));
+        data.put("before", "a+b/1&view=all");
+        assertEquals("/v1/conversation?limit=40&before=a%2Bb%2F1%26view%3Dall",
+            SecureCredentialPlugin.conversationPagePath(call));
+        data.put("before", "");
+        assertNull(SecureCredentialPlugin.conversationPagePath(call));
+        data.remove("before");
+        data.put("limit", 101);
+        assertNull(SecureCredentialPlugin.conversationPagePath(call));
+
+        assertNull(SecureCredentialPlugin.conversationUpdatesPath(call));
+        data.put("after", "7:42 ");
+        assertEquals("/v1/conversation/updates?after=7%3A42%20", SecureCredentialPlugin.conversationUpdatesPath(call));
+    }
+
+    @Test
+    public void aRefusedPageKeepsTheStatusThatTheChatDecidesBy() {
+        var config = new SecureCredentialPlugin.DeviceConfig("https://overseer.invalid", "device", "Phone", "credential");
+        for (int status : new int[] {401, 404, 409}) {
+            var client = new OkHttpClient.Builder().addInterceptor(chain -> new Response.Builder()
+                .request(chain.request()).protocol(Protocol.HTTP_1_1).code(status).message("Refused")
+                .body(ResponseBody.create("{\"error\":{\"code\":\"reload\"}}", null)).build()).build();
+            var refusal = assertThrows(IOException.class, () -> SecureCredentialPlugin.executeRequest(
+                client, config, "/v1/conversation?limit=40&before=gone", "GET", null, null));
+            assertEquals("HTTP_" + status, SecureCredentialPlugin.safeCode(refusal));
+        }
+    }
+
+    @Test
+    public void anEnrollmentIsForgottenToTheEndAlsoIfAStepFails() {
+        var done = new ArrayList<String>();
+        var failure = assertThrows(IllegalStateException.class, () -> SecureCredentialPlugin.runAll(
+            () -> { throw new IllegalStateException("Notifications"); },
+            () -> done.add("credential"),
+            () -> { throw new IOException("Watch"); },
+            () -> done.add("key")
+        ));
+        assertEquals(List.of("credential", "key"), done);
+        assertEquals("Notifications", failure.getMessage());
+        assertEquals(1, failure.getSuppressed().length);
     }
 
     @Test

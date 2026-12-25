@@ -54,7 +54,6 @@ import {
 } from "./device-management.ts";
 
 type Panel =
-  | "sessions"
   | "settings"
   | "phone-line"
   | "devices"
@@ -62,6 +61,7 @@ type Panel =
   | "plugins"
   | "onepassword"
   | "standing"
+  | "history"
   | "workers"
   | "usage";
 
@@ -791,6 +791,7 @@ document.addEventListener("click", (event) => {
   else if (target.closest("[data-open-plugins]")) setPanel("plugins");
   else if (target.closest("[data-open-onepassword]")) setPanel("onepassword");
   else if (target.closest("[data-open-standing]")) setPanel("standing");
+  else if (target.closest("[data-open-history]")) setPanel("history");
   else if (target.closest("[data-open-workers]")) setPanel("workers");
   else if (target.closest("[data-open-usage]")) setPanel("usage");
 });

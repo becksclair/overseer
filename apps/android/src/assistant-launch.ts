@@ -105,8 +105,12 @@ export async function coordinateStartupAssistantLaunch(options: {
   onEnrolledReady: () => void;
   offerLocation: () => Promise<void>;
   readLocation: () => void;
-  loadBackgroundReads: (includeCatalog: boolean) => Promise<void>;
-  startBackgroundReads: (includeCatalog: boolean) => void;
+  /** Shows the conversation, unless the assistant gesture starts a call instead. */
+  openChat: () => void;
+  /** What the owner sees first is there now. The app stays covered until then. */
+  showFirstScreen: () => void;
+  loadBackgroundReads: () => Promise<void>;
+  startBackgroundReads: () => void;
   offerNotifications: () => Promise<void>;
   startAssistantVoice: (captureId?: string) => boolean;
   discardCapture?: (id: string) => void;
@@ -116,6 +120,7 @@ export async function coordinateStartupAssistantLaunch(options: {
     .catch((): AssistantLaunchConsumption => ({ invoked: false, launch: false }));
   options.markAppReady();
   if (!options.enrolled) {
+    options.showFirstScreen();
     if (captureId) options.discardCapture?.(captureId);
     if (!invoked) await options.offerLocation();
     options.onUnenrolled();
@@ -123,18 +128,19 @@ export async function coordinateStartupAssistantLaunch(options: {
   }
   options.onEnrolledReady();
   if (invoked) {
-    if (launch) {
-      const started = options.startAssistantVoice(captureId);
-      if (!started && captureId) options.discardCapture?.(captureId);
-      options.readLocation();
-      options.startBackgroundReads(!started);
-    } else {
-      options.readLocation();
-      options.startBackgroundReads(true);
+    const started = launch && options.startAssistantVoice(captureId);
+    if (!started) {
+      if (launch && captureId) options.discardCapture?.(captureId);
+      options.openChat();
     }
+    options.showFirstScreen();
+    options.readLocation();
+    options.startBackgroundReads();
     return;
   }
+  options.openChat();
+  options.showFirstScreen();
   await options.offerLocation();
-  await options.loadBackgroundReads(true);
+  await options.loadBackgroundReads();
   if (options.voicePhase() === "idle") await options.offerNotifications();
 }

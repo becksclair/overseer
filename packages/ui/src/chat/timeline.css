@@ -21,7 +21,69 @@
   align-items: stretch;
   gap: 0.8rem;
 }
+/* The chat keeps what is read in place by itself, in every browser and also at the very top. */
+.chat-timeline:not(.chat-call-view) {
+  overflow-anchor: none;
+}
+.chat-older,
+.chat-notice {
+  margin: 0;
+  text-align: center;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.85rem;
+}
+.chat-older {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0 0.5rem;
+  min-height: 2.75rem;
+}
+.chat-older[hidden] {
+  display: none;
+}
+.chat-timeline .chat-older button {
+  min-height: 2.75rem;
+  padding-inline: 0.75rem;
+  color: var(--t3-primary-text);
+  font-weight: 600;
+}
+.chat-elsewhere {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.chat-elsewhere li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.8rem;
+  background: var(--t3-card);
+  color: var(--t3-foreground-secondary);
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+.chat-elsewhere strong {
+  color: var(--t3-foreground);
+  font-weight: 600;
+}
+.chat-elsewhere span {
+  overflow-wrap: anywhere;
+}
+.chat-table-place {
+  display: block;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
 .chat-empty {
+  max-width: 22rem;
   margin: auto;
   text-align: center;
   color: var(--t3-foreground-secondary);
@@ -37,7 +99,7 @@
 .chat-row--assistant {
   padding: 0.25rem 0 0.25rem 0.125rem;
 }
-.chat-row[data-copyable]:not(.chat-row--user) {
+.chat-row[data-meta]:not(.chat-row--user) {
   max-width: min(90%, calc(100% - 2.25rem));
 }
 .chat-row--user {
@@ -667,6 +729,27 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
 .chat-row--user .chat-message-meta {
   inset-inline: auto 100%;
 }
+/* Beside a message there is only room for one narrow column, and below the last one for nothing. */
+.chat-row .chat-message-meta {
+  flex-direction: column;
+  width: 2.75rem;
+  gap: 0;
+}
+.chat-message-meta time {
+  padding-block-start: 0.5rem;
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.chat-message-meta button + time {
+  margin-block-start: -0.875rem;
+  padding: 0;
+  pointer-events: none;
+}
+.chat-row .chat-message-meta button:not(:last-child) {
+  padding-block-end: 0.75rem;
+}
 
 @media (any-hover: hover) and (any-pointer: fine) {
   .chat-row:hover .chat-message-meta {
@@ -975,6 +1058,7 @@ button[aria-expanded="true"] .chat-call-asked {
 
 /* What a search found. A bubble has a shape of its own. */
 .chat-call[data-found],
+.chat-work[data-found],
 .chat-row[data-found]:not(.chat-row--user),
 .chat-row[data-found] > .chat-bubble {
   outline: 2px solid var(--t3-focus);
@@ -1771,42 +1855,4 @@ summary.chat-agent-heading::-webkit-details-marker {
 }
 .chat-scene [role="status"]:empty {
   display: none;
-}
-
-dialog.read-only-history {
-  color: var(--t3-foreground);
-  background: var(--t3-sheet-solid);
-  border: 1px solid var(--t3-border);
-  border-radius: 1.2rem;
-  width: min(34rem, 85vw);
-  max-height: 85dvh;
-  padding: 1rem;
-  text-align: start;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-.read-only-history::backdrop {
-  background: rgb(0 0 0 / 45%);
-}
-.read-only-history button {
-  background: var(--t3-grouped-card);
-  color: inherit;
-  padding: 0.5rem 0.85rem;
-  border-radius: 1rem;
-}
-.read-only-history button:first-of-type {
-  float: right;
-}
-.read-only-history section {
-  max-height: 52dvh;
-  overflow: auto;
-  white-space: pre-wrap;
-  user-select: text;
-}
-.read-only-history p {
-  margin: 1rem 0;
-}
-.read-only-history section strong {
-  display: block;
-  color: var(--t3-foreground-secondary);
 }

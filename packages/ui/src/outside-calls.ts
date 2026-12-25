@@ -24,15 +24,15 @@ const outcomeMessage = ({ kind, errandId }: PhoneInboxItem, callSessionId: strin
     callOutcomeTurnId(kind === "callback_update" ? "callback" : "summary", errandId, callSessionId),
   );
 
-/** The calls with other people that belong to this conversation, as the phone inbox shows them. */
+/** The calls with other people that belong to what this chat shows, as the phone inbox has them. */
 export function outsideCalls(
   { items }: PhoneInboxSnapshot,
-  sessionId: string | undefined,
+  belongs: (sessionId: string) => boolean,
   now = Date.now(),
 ): OutsideCall[] {
   return items.flatMap((item) => {
     const { callSessionId, scrubbedTranscript: entries, summary, openItems = [] } = item;
-    if (!callSessionId || !entries || !sessionId || item.sessionId !== sessionId) return [];
+    if (!callSessionId || !entries || !item.sessionId || !belongs(item.sessionId)) return [];
     if (item.state === "expired" || Date.parse(item.expiresAt) <= now) return [];
     return {
       callId: item.itemId,
@@ -64,14 +64,14 @@ const LONGEST_TIMER_MS = 2 ** 31 - 1;
  * there are none, and one that expires goes even when no newer snapshot arrives.
  */
 export function showOutsideCalls(
-  sessionId: () => string | undefined,
+  belongs: (sessionId: string) => boolean,
   show: (calls: readonly OutsideCall[]) => void,
 ): (snapshot: PhoneInboxSnapshot | null) => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return function update(snapshot) {
     clearTimeout(timer);
     const now = Date.now();
-    show(snapshot ? outsideCalls(snapshot, sessionId(), now) : []);
+    show(snapshot ? outsideCalls(snapshot, belongs, now) : []);
     const left = (snapshot?.items ?? [])
       .map(({ expiresAt }) => Date.parse(expiresAt) - now)
       .filter((ms) => ms > 0);

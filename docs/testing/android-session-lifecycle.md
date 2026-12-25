@@ -1,17 +1,19 @@
 # Android session lifecycle acceptance
 
-Android mirrors the committed desktop Session Library & Lifecycle contract for sessions owned by the authenticated enrolled device. It does not expose or mutate another Android device's or desktop client's sessions.
+The phone shows the owner's one conversation, in which every device has sessions of its own ([ADR 0005](../adr/0005-one-continuous-conversation.md)). Reset and deletion are under **History** in Settings and cover the sessions of this phone. It reads what other devices added, and never resumes, resets or deletes their sessions.
 
 ## User contract
 
-- Selecting a saved thread or **Resume last thread** opens the exact T3 binding silently and replays its history. A first typed submission can create a thread. The microphone is requested only when starting voice. Ending voice returns to the open text thread.
-- Confirmed Reset rotates an idle session to a verified empty generation, advances its context boundary, and clears that session's local replay state only after the new binding is published.
+- Opening the app shows the newest message and connects silently to the session that the daemon names. Nobody chooses, resumes or starts one. The microphone is requested only when starting voice. Ending voice returns to the conversation.
+- What is typed without a connection waits on the phone, also through a restart, and is sent once the connection is back.
+- After a Reset or a deletion the chat goes on by itself.
+- Confirmed Reset rotates an idle session to a verified empty generation, advances its context boundary, and shows success only after the new binding is published.
 - Confirmed Delete and Delete all freeze every current/prior Reset generation in scope. Success is shown only after every backend generation is verified absent and daemon plus local finalization complete.
 - Failed and indeterminate deletion remain visible and retryable. A transport timeout or disconnect never becomes local success.
 - Durable outstanding work owned by the device disables Reset, Delete, and Delete all in the UI; the ledger independently fences races.
-- Revocation returns the app to enrollment and prevents the credential from resuming or mutating sessions.
+- Revocation returns the app to enrollment and prevents the credential from resuming or mutating sessions. A phone that finds itself removed clears the chat, waiting messages and drafts at once.
 
-The default catalog and lifecycle status carry content-free metadata. The authenticated Android library explicitly requests `view=library` to display the first accepted task title and latest task state in the active generation. Reset clears that label. There is no cross-device history, offline queue, background lifecycle work, or automatic deletion retry.
+The default catalog and lifecycle status carry content-free metadata. The authenticated Android library explicitly requests `view=library` to display the first accepted task title and latest task state in the active generation. Reset clears that label. There is no background lifecycle work or automatic deletion retry.
 
 ## Deterministic and device verification
 
@@ -30,7 +32,7 @@ OVERSEER_ANDROID_DEVICE=<adb-serial> \
 bun run spike:android-lifecycle
 ```
 
-The gate uses an opt-in instrumentation seeder to place one disposable encrypted enrollment in Android Keystore, ADB reverse to a disposable in-memory daemon, and the real native/WebView client. It proves exact Resume; confirmed Reset to generation 2 with an empty backend thread; owning-device outstanding-work blocking; revocation blocking during both initial lifecycle work and retry; an injected indeterminate delete-one with visible Retry; backend-verified and locally finalized delete-one/delete-all; and revocation afterward. Its `finally` cleanup force-stops and clears the app, removes only its allocated ADB forward/reverse mappings, and closes the disposable service and ledger.
+The gate uses an opt-in instrumentation seeder to place one disposable encrypted enrollment in Android Keystore, ADB reverse to a disposable in-memory daemon, and the real native/WebView client. It proves that the phone connects by itself to the named session; confirmed Reset to generation 2 with an empty backend thread; owning-device outstanding-work blocking; revocation blocking during both initial lifecycle work and retry; an injected indeterminate delete-one with visible Retry; backend-verified and locally finalized delete-one/delete-all; and revocation afterward. Its `finally` cleanup force-stops and clears the app, removes only its allocated ADB forward/reverse mappings, and closes the disposable service and ledger.
 
 The 2026-07-30 physical run passed all semantic assertions with four observed confirmations and zero backend generations remaining. Retained output contains booleans and counts only; no credential, session content, provider payload, transcript, audio, or device identifier is retained.
 

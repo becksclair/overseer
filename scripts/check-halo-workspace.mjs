@@ -9,13 +9,34 @@ import {
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
 } from "../packages/protocol/src/index.ts";
+import {
+  installDesktop,
+  proveCallElsewhere,
+  proveJobOpensInChat,
+  proveLegs,
+  provePatience,
+  proveTakeover,
+  proveUnsent,
+} from "./halo-desktop-conversation.mjs";
+import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
+import { proveNothingIsLost } from "./halo-nothing-is-lost.mjs";
 import {
   proveCallCards,
-  proveCallsStayInTheirConversation,
   proveCallsWithOthers,
   proveChatSearch,
+  proveDesktopKeysAndBriefs,
 } from "./halo-call-cards.mjs";
+import {
+  installAndroid,
+  MAC,
+  OWN,
+  PHONE,
+  proveOneConversation,
+  proveRemoval,
+  sampleConversation,
+  serveConversation,
+} from "./halo-one-conversation.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -42,7 +63,7 @@ const responses = {
   getSessionCatalogPage: {
     sessions: [
       {
-        sessionId: "sample",
+        sessionId: OWN,
         provider: "openai",
         persona: kate,
         createdAt: at,
@@ -112,114 +133,16 @@ function installBridge(data) {
   };
 }
 
-/** Everything the page asks for beyond these records is unavailable, as when the service is offline. */
-function installDesktop(data) {
-  const available = {
-    "settings.capabilities": data.getSettingsCapabilities,
-    "settings.defaults": data.getDefaultSettings,
-    "settings.phoneLine": data.getPhoneLineSettings,
-    "history.page": data.getSessionCatalogPage,
-    "history.status": data.getSessionCatalogStatus,
-  };
-  let receive;
-  let dropped;
-  let sequence = 10;
-  let epoch = 0;
-  const session = data.getSessionCatalogPage.sessions[0];
-  const qa = (window.qaCall = {
-    sessions: data.getSessionCatalogPage.sessions,
-    history: [],
-    sent: [],
-    connects: [],
-    hold: undefined,
-    refuse: undefined,
-    /** What the phone inbox has from now on. */
-    setInbox(snapshot) {
-      qa.inbox = snapshot;
-      qa.receive({ type: "phone_inbox.changed" });
-    },
-    drop: () => dropped(JSON.stringify({ connected: false })),
-    receive: (message) => receive(JSON.stringify(message)),
-    event: (type, payload, extra) =>
-      qa.receive({
-        type: "event",
-        event: {
-          protocolVersion: 1,
-          sessionId: session.sessionId,
-          provider: session.provider,
-          connectionEpoch: epoch,
-          eventId: "qa-" + ++sequence,
-          sequence,
-          createdAt: new Date().toISOString(),
-          source: "system",
-          ingestionPolicy: "exclude",
-          type,
-          payload,
-          ...extra,
-        },
-      }),
-  });
-  const control = {
-    onMessage: (listener) => {
-      receive = listener;
-      return () => {};
-    },
-    onStatus: (listener) => {
-      dropped = listener;
-      return () => {};
-    },
-    async connect({ sessionId, provider, afterSequence }) {
-      qa.connects.push({ sessionId, afterSequence });
-      await qa.hold;
-      if (qa.refuse) throw new Error(qa.refuse);
-      qa.receive({
-        type: "session",
-        sessionId,
-        provider,
-        connectionEpoch: ++epoch,
-        recipientId: "desktop",
-        owner: "desktop",
-        threadGeneration: 1,
-        contextEpoch: 1,
-        persona: session.persona,
-        livePersona: { provider: "openai", voice: "marin" },
-      });
-      for (const item of qa.history) {
-        if (item.call) qa.receive(item);
-        else qa.event(...item);
-      }
-      qa.event("SessionReady", { owner: "desktop", resumed: true });
-      return { available: true };
-    },
-    async send(message) {
-      qa.sent.push(message);
-      return { sent: true };
-    },
-  };
-  const bridge = (path) =>
-    new Proxy(() => {}, {
-      get: (_target, key) =>
-        typeof key === "symbol" || key === "then" ? undefined : bridge([...path, key]),
-      apply: (_target, _self, [value]) => {
-        const name = path.join(".");
-        if (name === "app.version") return Promise.resolve("1.2.3");
-        if (name === "service.health") return Promise.resolve({ online: true });
-        if (name === "appearance.set") return void (window.chosenAppearance = value);
-        if (path[0] === "control" && control[path[1]]) return control[path[1]](value);
-        if (/^on[A-Z]/.test(path.at(-1))) return () => {};
-        const body = name === "phoneInbox.getSnapshot" ? qa.inbox : available[name];
-        return Promise.resolve(
-          body
-            ? { available: true, body: structuredClone(body) }
-            : { available: false, reason: "Unavailable in this check" },
-        );
-      },
-    });
-  window.overseer = bridge([]);
-}
-
 const theme = (target) => (name) =>
   target.evaluate((value) => (document.documentElement.dataset.appearance = value), name);
+
+/** The built pages, and nothing from the network. */
+function serveBuilt(route) {
+  const url = new URL(route.request().url());
+  if (url.protocol === "blob:") return route.continue();
+  const files = pages[url.host];
+  return files ? route.fulfill({ path: join(files, url.pathname) }) : route.abort();
+}
 
 /** Visible header buttons, in reading order. */
 const headerControls = (target) =>
@@ -229,280 +152,362 @@ const headerControls = (target) =>
       buttons.map((button) => button.getAttribute("aria-label") ?? button.textContent.trim()),
     );
 
+/** The way back to the chat, which a narrow window has beside the section. */
+const closeSettings = (target) =>
+  target
+    .locator("button:visible")
+    .and(target.getByRole("button", { name: /^(Call|Close settings)$/ }))
+    .first()
+    .click();
+
+/** Opens the app again on a conversation that has only this. */
+async function openWith(target, served, history) {
+  const daemon = createFakeConversation({ leg: { sessionId: OWN } });
+  for (const item of history) {
+    if (item.call) daemon.call(OWN, item.call);
+    else daemon.add(OWN, ...item);
+  }
+  served.serve(daemon);
+  await target.reload();
+}
+
+async function proveWithRemoval(place, check) {
+  await proveOneConversation(place, check);
+  await proveRemoval(place, check);
+}
+
 await mkdir(output, { recursive: true });
 const browser = await engine.launch({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH });
 try {
-  const page = await browser.newPage({
-    viewport: { width: 1194, height: 834 },
-    colorScheme: "light",
-    hasTouch: true,
-    isMobile: true,
-    reducedMotion: "reduce",
-  });
-  page.setDefaultTimeout(7500);
   const errors = [];
   const previews = [];
-  await page.exposeFunction("recordPreview", (request) => previews.push(request));
-  page.on("pageerror", (e) => errors.push(e.message));
-  await page.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (url.protocol === "blob:") return route.continue();
-    const files = pages[url.host];
-    return files ? route.fulfill({ path: join(files, url.pathname) }) : route.abort();
-  });
-  await page.addInitScript(installBridge, responses);
-  await page.addInitScript(installCalls, responses.getSessionCatalogPage.sessions[0]);
-  await page.goto("https://mobile.invalid/index.html");
-  const shot = (name) =>
-    page.screenshot({ path: join(output, engine.name() + "-" + name + ".png") });
-  const button = (name) => page.getByRole("button", { name, exact: true });
-  const box = async (selector) => {
-    const element = page.locator(selector);
-    await element.waitFor();
-    return element.evaluate((el) => {
-      const { x, y, width, height } = el.getBoundingClientRect();
-      if (!el.contains(document.elementFromPoint(x + width / 2, y + height / 2)))
-        throw new Error("Unreachable element " + (el.id || el.className));
-      return { x, y, width, height };
+  const openMobile = async (viewport) => {
+    const mobile = await browser.newPage({
+      viewport,
+      colorScheme: "light",
+      hasTouch: true,
+      isMobile: true,
+      reducedMotion: "reduce",
     });
+    mobile.setDefaultTimeout(7500);
+    await mobile.exposeFunction("recordPreview", (request) => previews.push(request));
+    mobile.on("pageerror", (e) => errors.push(e.message));
+    await mobile.route("**/*", serveBuilt);
+    await mobile.addInitScript(installBridge, responses);
+    await mobile.addInitScript(installCalls, responses.getSessionCatalogPage.sessions[0]);
+    return mobile;
   };
+  const provePlace = async (prove, name, viewport, install) => {
+    const place = await openMobile(viewport);
+    if (install) await place.addInitScript(install);
+    const served = await serveConversation(place, sampleConversation());
+    await place.goto("https://mobile.invalid/index.html");
+    const picture = (what) =>
+      place.screenshot({ path: join(output, `${engine.name()}-one-${what}.png`) });
+    await prove(place, { served, theme: theme(place), picture, name }).catch(async (error) => {
+      // Another failure can have closed the browser.
+      await picture(`${name}-failed`).catch(() => {});
+      throw error;
+    });
+    await place.close();
+  };
+  const openDesktop = async (viewport, daemon, options) => {
+    const desktop = await browser.newPage({
+      ...options,
+      viewport,
+      colorScheme: "dark",
+      reducedMotion: "reduce",
+    });
+    desktop.setDefaultTimeout(7500);
+    desktop.on("pageerror", (e) => errors.push(e.message));
+    await desktop.route("**/*", serveBuilt);
+    await desktop.addInitScript(installDesktop, responses);
+    const its = await serveConversation(desktop, daemon);
+    await desktop.goto("https://desktop.invalid/renderer.html");
+    return [desktop, its];
+  };
+  const proveDesktopPlace = async (name, viewport) => {
+    const [place, its] = await openDesktop(viewport, sampleConversation(MAC, PHONE));
+    const picture = (what) =>
+      place.screenshot({ path: join(output, `${engine.name()}-one-${what}.png`) });
+    const connection = "#connection-status";
+    const check = {
+      served: its,
+      theme: theme(place),
+      own: MAC,
+      elsewhere: PHONE,
+      connection,
+      name,
+    };
+    await proveOneConversation(place, { ...check, picture });
+    const own = { ...check, picture: (what) => picture(`${name}-${what}`) };
+    await closeSettings(place);
+    await proveTakeover(place, own);
+    its.serve(sampleConversation(MAC, PHONE));
+    await proveJobOpensInChat(place, own);
+    await proveCallElsewhere(place, own);
+    await place.close();
+  };
+  const proveOnDesktop = async (prove, name, viewport) => {
+    // The stand-in hands the audio code over in another way than the app does.
+    const options = { bypassCSP: true };
+    const [place, served] = await openDesktop(viewport, sampleConversation(MAC, PHONE), options);
+    await prove(place, {
+      served,
+      theme: theme(place),
+      picture: (what) =>
+        place.screenshot({ path: join(output, `${engine.name()}-one-${name}-${what}.png`) }),
+      closeSettings: () => closeSettings(place),
+    });
+    await place.close();
+  };
+  await Promise.all([
+    proveOnDesktop(proveLegs, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
+    proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(provePatience, "desktop", { width: 1194, height: 834 }),
+    proveDesktopPlace("desktop", { width: 1194, height: 834 }),
+    proveDesktopPlace("desktop-narrow", { width: 420, height: 640 }),
+    ...[proveWithRemoval, proveNothingIsLost].flatMap((prove) => [
+      provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
+      provePlace(prove, "ipad", { width: 1194, height: 834 }),
+    ]),
+  ]);
 
-  await page.locator("#resume-last-thread").waitFor();
-  await page.locator('#voice[data-persona="sky"]').waitFor();
-  await page.evaluate(() => document.fonts.ready.then(() => undefined));
-  const field = await box("#voice");
-  const conversation = await box("#conversation-panel");
-  assert.equal(field.x, 0);
-  assert(Math.abs(field.width - 1194 * 0.4) < 1);
-  assert.equal(field.width, conversation.x);
-  assert.equal(conversation.x + conversation.width, 1194);
-  assert.equal(field.y, 55);
-  assert.equal(field.y + field.height, 834);
-  assert.equal(await page.locator("html").getAttribute("data-appearance"), "dark");
-  assert.equal(await page.evaluate(() => window.lastBarStyle), "DARK");
-  const background = (selector) =>
-    page.locator(selector).evaluate((element) => getComputedStyle(element).backgroundColor);
-  assert.equal(await background(".page-header"), "rgb(18, 17, 26)");
-  assert.equal(await background("#voice-toggle"), "rgb(246, 182, 210)");
-  const ipadHeader = await headerControls(page);
-  assert(ipadHeader.includes("Analysis"), "Analysis can start a call");
-  assert(await page.locator("#call-meter").isHidden());
-  assert((await box("#task-form textarea")).x > field.width);
-  assert((await box("#resume-last-thread")).x > field.width);
-  assert((await box("#voice-toggle")).x < field.width);
-  await shot("home");
-  await button("Sessions").tap();
-  assert((await box("#sessions-panel")).x >= field.width);
-  await button("Settings").tap();
-  const summary = await box(".settings-summary");
-  assert.equal(summary.x + summary.width, 1194);
-  assert.equal(await page.locator(".settings-summary h3").innerText(), "Kate");
-  assert.equal(await page.locator("#settings-version").innerText(), "v1.2.3");
-  const version = await box("#settings-version");
-  assert(version.y + version.height < 834, "The app version is on screen in Settings");
-  await shot("settings");
-  await button("Play Marin sample").tap();
-  await button("Stop Marin sample").waitFor();
-  assert.equal(await page.locator(".ui-voice-dialog").count(), 0);
-  await button("Stop Marin sample").tap();
-  const voices = page.locator("#settings-voice-trigger");
-  const gleam = page.locator(".ui-voice-row").filter({ hasText: "Gleam" });
-  const waveform = gleam.locator(".ui-voice-bars path").first();
-  await voices.tap();
-  assert.equal(await waveform.count(), 0);
-  assert.deepEqual(previews, []);
-  await page.evaluate(
-    () =>
-      new Promise((done, reject) => {
-        const reset = indexedDB.deleteDatabase("overseer-voice-previews");
-        reset.addEventListener("blocked", () =>
-          reject(new Error("Picker held the preview cache open")),
-        );
-        reset.addEventListener("error", () => reject(reset.error));
-        reset.addEventListener("success", () => done());
-      }),
-  );
-  await button("Play Gleam sample").tap();
-  await page.waitForFunction(
-    () =>
-      parseFloat(document.querySelector(".ui-voice-panel").style.getPropertyValue("--played")) > 0,
-  );
-  const shape = await waveform.getAttribute("d");
-  assert(shape);
-  assert.deepEqual(previews, [{ provider: "openai", personaId: "sky", voice: "gleam" }]);
-  assert.equal(await button("Select Marin").getAttribute("aria-pressed"), "true");
-  await page.keyboard.press("Escape");
-  await button("Switch to light mode").tap();
-  assert.equal(await page.evaluate(() => window.lastBarStyle), "LIGHT");
-  assert.equal(
-    await page.locator("#settings-panel").evaluate((el) => getComputedStyle(el).colorScheme),
-    "light",
-  );
-  await shot("light");
-  await page.reload();
-  await button("Switch to dark mode").waitFor();
-  assert.equal(await page.locator("html").getAttribute("data-appearance"), "light");
-  assert.equal(await background(".page-header"), "rgb(251, 246, 240)");
-  await button("Switch to dark mode").tap();
-  await button("Settings").tap();
-  await voices.tap();
-  assert.equal(await waveform.getAttribute("d"), shape);
-  await button("Play Gleam sample").tap();
-  await button("Stop Gleam sample").waitFor();
-  assert.equal(previews.length, 1, "The cached recording should play after reload");
-  await page.keyboard.press("Escape");
-  await page.setViewportSize({ width: 1000, height: 653 });
-  await page.locator("#settings-panel").evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
-  });
-  await box(".settings-portrait");
-  await page.setViewportSize({ width: 834, height: 1194 });
-  await button("Call").tap();
-  assert((await box("#conversation-panel")).y >= (await box("#voice")).height);
-  await shot("portrait");
+  const headerOfIpad = Promise.withResolvers();
+  const walkMobile = async () => {
+    const page = await openMobile({ width: 1194, height: 834 });
+    const served = await serveConversation(page, sampleConversation());
+    await page.goto("https://mobile.invalid/index.html");
+    const shot = (name) =>
+      page.screenshot({ path: join(output, engine.name() + "-" + name + ".png") });
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    const box = async (selector) => {
+      const element = page.locator(selector);
+      await element.waitFor();
+      return element.evaluate((el) => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        if (!el.contains(document.elementFromPoint(x + width / 2, y + height / 2)))
+          throw new Error("Unreachable element " + (el.id || el.className));
+        return { x, y, width, height };
+      });
+    };
 
-  await page.evaluate(() => {
-    const moves = (window.moves = []);
-    function watch() {
-      for (const effect of document.getAnimations()) {
-        if (effect.id !== "workspace-motion" || effect.playState !== "running") continue;
-        const element = effect.effect.target;
-        if (element?.id && !moves.includes(element.id)) moves.push(element.id);
+    await page.locator("#task-form textarea").waitFor();
+    await page.locator('#voice[data-persona="sky"]').waitFor();
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const field = await box("#voice");
+    const conversation = await box("#conversation-panel");
+    assert.equal(field.x, 0);
+    assert(Math.abs(field.width - 1194 * 0.4) < 1);
+    assert.equal(field.width, conversation.x);
+    assert.equal(conversation.x + conversation.width, 1194);
+    assert.equal(field.y, 55);
+    assert.equal(field.y + field.height, 834);
+    assert.equal(await page.locator("html").getAttribute("data-appearance"), "dark");
+    assert.equal(await page.evaluate(() => window.lastBarStyle), "DARK");
+    const background = (selector) =>
+      page.locator(selector).evaluate((element) => getComputedStyle(element).backgroundColor);
+    assert.equal(await background(".page-header"), "rgb(18, 17, 26)");
+    assert.equal(await background("#voice-toggle"), "rgb(246, 182, 210)");
+    const ipadHeader = await headerControls(page);
+    headerOfIpad.resolve(ipadHeader);
+    assert(ipadHeader.includes("Analysis"), "Analysis can start a call");
+    assert(await page.locator("#call-meter").isHidden());
+    assert((await box("#task-form textarea")).x > field.width);
+    assert((await box("#voice-toggle")).x < field.width);
+    await shot("home");
+    await button("Settings").tap();
+    const summary = await box(".settings-summary");
+    assert.equal(summary.x + summary.width, 1194);
+    assert.equal(await page.locator(".settings-summary h3").innerText(), "Kate");
+    assert.equal(await page.locator("#settings-version").innerText(), "v1.2.3");
+    const version = await box("#settings-version");
+    assert(version.y + version.height < 834, "The app version is on screen in Settings");
+    await shot("settings");
+    await button("Play Marin sample").tap();
+    await button("Stop Marin sample").waitFor();
+    assert.equal(await page.locator(".ui-voice-dialog").count(), 0);
+    await button("Stop Marin sample").tap();
+    const voices = page.locator("#settings-voice-trigger");
+    const gleam = page.locator(".ui-voice-row").filter({ hasText: "Gleam" });
+    const waveform = gleam.locator(".ui-voice-bars path").first();
+    await voices.tap();
+    assert.equal(await waveform.count(), 0);
+    assert.deepEqual(previews, []);
+    await page.evaluate(
+      () =>
+        new Promise((done, reject) => {
+          const reset = indexedDB.deleteDatabase("overseer-voice-previews");
+          reset.addEventListener("blocked", () =>
+            reject(new Error("Picker held the preview cache open")),
+          );
+          reset.addEventListener("error", () => reject(reset.error));
+          reset.addEventListener("success", () => done());
+        }),
+    );
+    await button("Play Gleam sample").tap();
+    await page.waitForFunction(
+      () =>
+        parseFloat(document.querySelector(".ui-voice-panel").style.getPropertyValue("--played")) >
+        0,
+    );
+    const shape = await waveform.getAttribute("d");
+    assert(shape);
+    assert.deepEqual(previews, [{ provider: "openai", personaId: "sky", voice: "gleam" }]);
+    assert.equal(await button("Select Marin").getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Escape");
+    await button("Switch to light mode").tap();
+    assert.equal(await page.evaluate(() => window.lastBarStyle), "LIGHT");
+    assert.equal(
+      await page.locator("#settings-panel").evaluate((el) => getComputedStyle(el).colorScheme),
+      "light",
+    );
+    await shot("light");
+    await page.reload();
+    await button("Switch to dark mode").waitFor();
+    assert.equal(await page.locator("html").getAttribute("data-appearance"), "light");
+    assert.equal(await background(".page-header"), "rgb(251, 246, 240)");
+    await button("Switch to dark mode").tap();
+    await button("Settings").tap();
+    await voices.tap();
+    assert.equal(await waveform.getAttribute("d"), shape);
+    await button("Play Gleam sample").tap();
+    await button("Stop Gleam sample").waitFor();
+    assert.equal(previews.length, 1, "The cached recording should play after reload");
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1000, height: 653 });
+    await page.locator("#settings-panel").evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    await box(".settings-portrait");
+    await page.setViewportSize({ width: 834, height: 1194 });
+    await button("Call").tap();
+    assert((await box("#conversation-panel")).y >= (await box("#voice")).height);
+    await shot("portrait");
+
+    await page.evaluate(() => {
+      const moves = (window.moves = []);
+      function watch() {
+        for (const effect of document.getAnimations()) {
+          if (effect.id !== "workspace-motion" || effect.playState !== "running") continue;
+          const element = effect.effect.target;
+          if (element?.id && !moves.includes(element.id)) moves.push(element.id);
+        }
+        requestAnimationFrame(watch);
       }
-      requestAnimationFrame(watch);
-    }
-    watch();
-  });
-  await button("Settings").tap();
-  await box(".settings-portrait");
-  await button("Call").tap();
-  await box("#voice-toggle");
-  assert.deepEqual(await page.evaluate(() => window.moves), []);
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  await button("Settings").tap();
-  await page.waitForFunction(() => window.moves.includes("settings-rail"));
-  await button("Call").tap();
-  await page.waitForFunction(
-    () => window.moves.includes("voice") && window.moves.includes("conversation-panel"),
-  );
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.waitForFunction(
-    () => !document.getAnimations().some((a) => a.id === "workspace-motion"),
-  );
-  await page.setViewportSize({ width: 1194, height: 834 });
-  await proveAnalysisStart(page, { shot });
-  await page.reload();
-  await page.setViewportSize({ width: 393, height: 852 });
-  await page.waitForFunction(() => document.documentElement.dataset.shell === "phone");
-  assert.equal(await page.locator("#conversation-panel").getAttribute("data-mode"), "sheet");
-  assert(await page.locator("#voice #resume-last-thread").isVisible());
-  assert.deepEqual(await headerControls(page), ["Settings", "Sessions"]);
-  assert.equal(await background("#voice"), "rgb(0, 0, 0)");
-  assert((await box("#android-orb-host")).width > 250, "The portrait fills a phone before a call");
-  await shot("phone");
-  await button("Open conversation").tap();
-  assert((await box("#task-form textarea")).y > 700);
-  await shot("phone-conversation");
-  await button("Close conversation").tap();
-  await button("Sessions").tap();
-  assert.equal((await box("#sessions-panel h2")).y < 60, true, "Sessions is a full page");
-  await shot("phone-sessions");
-  await button("Close sessions").tap();
-  await button("Settings").tap();
-  const picker = page.getByRole("button", { name: /^Settings section, / });
-  await picker.waitFor();
-  await page.locator("#feedback").evaluate((message) => {
-    message.querySelector("#result").textContent = "Request failed";
-    message.hidden = false;
-  });
-  assert(
-    await picker.evaluate((node) => {
-      const { x, y, width, height } = node.getBoundingClientRect();
-      return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
-    }),
-    "A message must not cover the section picker",
-  );
-  await page.evaluate(() => localStorage.clear());
-  await page.reload();
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  const phone = { press: (item) => item.tap(), theme: theme(page), picture: shot };
-  await proveCallCards(page, {
-    open: () => page.locator("#resume-last-thread").tap(),
-    ...phone,
-  });
-  await proveChatSearch(page, phone);
-  await proveCallsWithOthers(page, { ...phone, endAccess: true });
+      watch();
+    });
+    await button("Settings").tap();
+    await box(".settings-portrait");
+    await button("Call").tap();
+    await box("#voice-toggle");
+    assert.deepEqual(await page.evaluate(() => window.moves), []);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await button("Settings").tap();
+    await page.waitForFunction(() => window.moves.includes("settings-rail"));
+    await button("Call").tap();
+    await page.waitForFunction(
+      () => window.moves.includes("voice") && window.moves.includes("conversation-panel"),
+    );
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.waitForFunction(
+      () => !document.getAnimations().some((a) => a.id === "workspace-motion"),
+    );
+    await page.setViewportSize({ width: 1194, height: 834 });
+    await proveAnalysisStart(page, { shot });
+    await page.reload();
+    await page.setViewportSize({ width: 393, height: 852 });
+    await page.waitForFunction(() => document.documentElement.dataset.shell === "phone");
+    assert.equal(await page.locator("#conversation-panel").getAttribute("data-mode"), "sheet");
+    assert.deepEqual(await headerControls(page), ["Settings"]);
+    assert((await box("#task-form textarea")).y > 700, "A phone opens on the conversation");
+    await button("Close conversation").tap();
+    assert.equal(await background("#voice"), "rgb(0, 0, 0)");
+    assert(
+      (await box("#android-orb-host")).width > 250,
+      "The portrait fills a phone before a call",
+    );
+    await shot("phone");
+    await button("Open conversation").tap();
+    assert((await box("#task-form textarea")).y > 700);
+    await shot("phone-conversation");
+    await button("Close conversation").tap();
+    await button("Settings").tap();
+    const picker = page.getByRole("button", { name: /^Settings section, / });
+    await picker.waitFor();
+    await page.locator("#feedback").evaluate((message) => {
+      message.querySelector("#result").textContent = "Request failed";
+      message.hidden = false;
+    });
+    assert(
+      await picker.evaluate((node) => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      }),
+      "A message must not cover the section picker",
+    );
+    await page.evaluate(() => localStorage.clear());
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const phone = { press: (item) => item.tap(), theme: theme(page), picture: shot };
+    await proveCallCards(page, {
+      open: (history) => openWith(page, served, history),
+      ...phone,
+    });
+    await proveChatSearch(page, phone);
+    await proveCallsWithOthers(page, { ...phone, endAccess: true, isOneConversation: true });
+  };
+  const walkDesktop = async () => {
+    const [desktop, its] = await openDesktop(
+      { width: 1194, height: 834 },
+      sampleConversation(MAC, PHONE),
+    );
+    const press = (name) => desktop.getByRole("button", { name, exact: true }).click();
+    const place = (selector) => desktop.locator(selector).boundingBox();
+    const picture = (name) =>
+      desktop.screenshot({ path: join(output, engine.name() + "-desktop-" + name + ".png") });
+    await desktop.getByText("Nine o'clock from Kennacraig").waitFor();
+    assert.deepEqual(
+      await headerControls(desktop),
+      await headerOfIpad.promise,
+      "Desktop and iPad share one header",
+    );
+    const stage = await place(".voice-stage");
+    assert(Math.abs(stage.width - 1194 * 0.4) < 1);
+    assert((await place("#task-form textarea")).x > stage.width);
+    assert((await place("#start-session")).x < stage.width);
+    await picture("home");
+    await press("Settings");
+    assert.equal(await desktop.locator(".settings-summary h3").innerText(), "Kate");
+    assert.equal(await desktop.locator("#app-version").innerText(), "v1.2.3");
+    await picture("settings");
+    await press("Switch to light mode");
+    assert.equal(await desktop.evaluate(() => window.chosenAppearance), "light");
+    await press("Call");
+    await desktop.setViewportSize({ width: 420, height: 600 });
+    await desktop.locator('html[data-shell="phone"]').waitFor();
+    assert.deepEqual(await headerControls(desktop), ["Settings"]);
+    await picture("narrow");
+    await desktop.setViewportSize({ width: 800, height: 640 });
+    assert(!(await headerControls(desktop)).some((name) => name.startsWith("Switch to")));
+    await press("Settings");
+    assert(
+      await desktop.getByRole("button", { name: /^Switch to (light|dark) mode$/ }).isVisible(),
+    );
+    await picture("compact-settings");
 
-  const desktop = await browser.newPage({
-    viewport: { width: 1194, height: 834 },
-    colorScheme: "dark",
-    reducedMotion: "reduce",
-  });
-  desktop.setDefaultTimeout(7500);
-  desktop.on("pageerror", (e) => errors.push(e.message));
-  await desktop.route("https://**/*", (route) => {
-    const url = new URL(route.request().url());
-    const files = pages[url.host];
-    return files ? route.fulfill({ path: join(files, url.pathname) }) : route.abort();
-  });
-  await desktop.addInitScript(installDesktop, responses);
-  await desktop.goto("https://desktop.invalid/renderer.html");
-  const press = (name) => desktop.getByRole("button", { name, exact: true }).click();
-  const place = (selector) => desktop.locator(selector).boundingBox();
-  const picture = (name) =>
-    desktop.screenshot({ path: join(output, engine.name() + "-desktop-" + name + ".png") });
-  await desktop.locator("#resume-last-thread").waitFor();
-  assert.deepEqual(await headerControls(desktop), ipadHeader, "Desktop and iPad share one header");
-  const stage = await place(".voice-stage");
-  assert(Math.abs(stage.width - 1194 * 0.4) < 1);
-  assert((await place("#resume-last-thread")).x > stage.width);
-  assert((await place("#start-session")).x < stage.width);
-  await picture("home");
-  await press("Sessions");
-  assert((await place("#sessions-panel")).x >= stage.width - 1);
-  assert(await desktop.locator("#start-session").isVisible());
-  await desktop.locator(".session-row").first().click();
-  assert(!(await desktop.locator("#sessions-panel").isVisible()));
-  assert(await desktop.locator("#chat-drawer").isVisible(), "A session opens its conversation");
-  await press("Sessions");
-  assert.deepEqual(
-    await desktop
-      .locator(".session-item")
-      .first()
-      .locator(".session-actions button")
-      .allInnerTexts(),
-    ["Check results", "Reset", "Delete"],
-  );
-  await desktop.keyboard.press("Escape");
-  assert(!(await desktop.locator("#sessions-panel").isVisible()));
-  await press("Settings");
-  assert.equal(await desktop.locator(".settings-summary h3").innerText(), "Kate");
-  assert.equal(await desktop.locator("#app-version").innerText(), "v1.2.3");
-  await picture("settings");
-  await press("Switch to light mode");
-  assert.equal(await desktop.evaluate(() => window.chosenAppearance), "light");
-  await press("Call");
-  await desktop.setViewportSize({ width: 420, height: 600 });
-  await desktop.locator('html[data-shell="phone"]').waitFor();
-  assert.deepEqual(await headerControls(desktop), ["Settings", "Sessions"]);
-  await picture("narrow");
-  await desktop.setViewportSize({ width: 800, height: 640 });
-  assert(!(await headerControls(desktop)).some((name) => name.startsWith("Switch to")));
-  await press("Settings");
-  assert(await desktop.getByRole("button", { name: /^Switch to (light|dark) mode$/ }).isVisible());
-  await picture("compact-settings");
-
-  await desktop.reload();
-  await desktop.setViewportSize({ width: 1194, height: 834 });
-  await desktop.emulateMedia({ reducedMotion: "no-preference" });
-  const window = { press: (item) => item.click(), theme: theme(desktop), picture };
-  await proveCallCards(desktop, {
-    open: () => desktop.locator("#resume-last-thread").click(),
-    ...window,
-  });
-  await proveChatSearch(desktop, window);
-  await proveCallsWithOthers(desktop, window);
-  await proveCallsStayInTheirConversation(desktop);
+    await desktop.setViewportSize({ width: 1194, height: 834 });
+    await desktop.emulateMedia({ reducedMotion: "no-preference" });
+    const window = { press: (item) => item.click(), theme: theme(desktop), picture };
+    await proveCallCards(desktop, {
+      open: (history) => openWith(desktop, its, history),
+      ...window,
+    });
+    await proveChatSearch(desktop, window);
+    await proveCallsWithOthers(desktop, { ...window, isOneConversation: true });
+    await proveDesktopKeysAndBriefs(desktop);
+  };
+  await Promise.all([walkMobile(), walkDesktop()]);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "phone, iPad and desktop passed. Screenshots in", output);
 } finally {

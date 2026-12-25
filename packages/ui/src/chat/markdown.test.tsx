@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { mountComponent, type RenderedElement } from "../component-fixture.ts";
 import { ChatMarkdown } from "./markdown.tsx";
-import { groupRows, type ChatAsset } from "./model.ts";
+import { groupRows, type ChatAsset, type ChatTimelineRow } from "./model.ts";
 
 function render(text: string, assets: ChatAsset[] = []) {
   return renderToStaticMarkup(
@@ -223,4 +224,38 @@ test("only live assistant prose embeds an Apparition UUID, leaving code and link
   expect(render("Picks " + marker)).not.toContain(marker);
   expect(render(text)).toContain("<code>" + marker + "</code>");
   expect(show("user")).toContain(marker);
+});
+
+test("a table of another leg can only be read, and says where it can be edited, if anywhere", () => {
+  const text = "```editable-table\n| Day | Plan |\n|---|---|\n| Mon | Ferry |\n```";
+  const table = (sessionId: string) =>
+    renderToStaticMarkup(
+      <ChatMarkdown
+        row={{ role: "assistant", text, sessionId }}
+        options={{
+          onSubmitEditableTable() {},
+          writesTo: (leg) => leg === "phone",
+          elsewhere: (leg) => (leg === "mac" ? "on Studio" : undefined),
+        }}
+      />,
+    );
+  expect(table("mac")).toContain("You can edit this table on Studio.");
+  expect(table("mac")).not.toContain("<input");
+  // An earlier leg of this device is on no other one, and its table is still not this leg's.
+  expect(table("earlier")).not.toContain("You can edit");
+  expect(table("earlier")).not.toContain("<input");
+  expect(table("phone")).toContain("<input");
+});
+
+test("a message keeps its parts when what it is shown with changes", () => {
+  const text = "```editable-table\n| Day |\n|---|\n| Mon |\n```";
+  const row: ChatTimelineRow = { id: "row", role: "assistant", text, sessionId: "phone" };
+  const shown = mountComponent(ChatMarkdown, { row, options: {} });
+  const parts = () => (shown.tree() as RenderedElement).props.components;
+  const before = parts();
+  shown.setProps({ row: { ...row, assets: [] }, options: { assistantName: "Kate" } });
+  // Another component in its place would begin anew, for example with the table as it was.
+  expect(parts().pre).toBe(before.pre);
+  const fence = parts().pre({}) as RenderedElement;
+  expect(fence.props.options).toEqual({ assistantName: "Kate" });
 });

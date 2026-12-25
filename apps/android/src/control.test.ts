@@ -3,13 +3,9 @@ import { ownClock } from "@overseer/test-support/clock";
 import {
   createAndroidCommand,
   AndroidCommandReceipts,
-  clearSessionCursor,
   PendingCleanup,
-  readSessionCursor,
   VoiceStartupFence,
-  writeSessionCursor,
 } from "./control.ts";
-import { MemoryStorage } from "@overseer/test-support";
 
 ownClock();
 
@@ -31,16 +27,6 @@ describe("Android control", () => {
     expect(JSON.stringify(value)).not.toContain("credential");
   });
 
-  test("advances but never regresses a per-session replay cursor", () => {
-    const storage = new MemoryStorage() as unknown as Storage;
-    writeSessionCursor(storage, "voice-a", 4);
-    writeSessionCursor(storage, "voice-a", 2);
-    expect(readSessionCursor(storage, "voice-a")).toBe(4);
-    expect(readSessionCursor(storage, "voice-b")).toBe(0);
-    clearSessionCursor(storage, "voice-a");
-    expect(readSessionCursor(storage, "voice-a")).toBe(0);
-  });
-
   test("settles lifecycle commands only from their exact server receipt", async () => {
     const receipts = new AndroidCommandReceipts();
     const first = receipts.wait("command-a");
@@ -53,9 +39,9 @@ describe("Android control", () => {
     });
 
     const failed = receipts.wait("command-b");
-    expect(receipts.reject("other-command", "Unrelated request failed")).toBeFalse();
+    expect(receipts.reject("other-command", new Error("Unrelated request failed"))).toBeFalse();
     expect(
-      receipts.reject("command-b", "Reset is blocked by outstanding operator work"),
+      receipts.reject("command-b", new Error("Reset is blocked by outstanding operator work")),
     ).toBeTrue();
     await expect(failed).rejects.toThrow("outstanding operator work");
   });

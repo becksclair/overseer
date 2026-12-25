@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import { openConversation } from "./conversation.mjs";
 
 function installPageStandIns() {
   class Channel extends EventTarget {
@@ -76,7 +77,8 @@ function installMainStandIns({ ipcMain }, fixtures) {
             connectionEpoch: request.connectionEpoch,
             taskId: "caption-test",
             eventId: "caption-" + sequence,
-            sequence,
+            // After everything that the daemon sent itself.
+            sequence: 1_000 + sequence,
             createdAt: new Date().toISOString(),
             source: "operator",
             type,
@@ -142,22 +144,16 @@ function installMainStandIns({ ipcMain }, fixtures) {
   });
 }
 
-export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }) {
+export async function proveAnalysisMode({ app, page, useTheme }) {
   await mkdir("test-results", { recursive: true });
   const fixtures = JSON.parse(await readFile("dist/desktop-qa/analysis-fixtures.json", "utf8"));
   await app.evaluate(installMainStandIns, fixtures);
   await page.addInitScript(installPageStandIns);
   await page.reload();
-  await page.waitForSelector("#start-session");
-
-  const browse = page.getByRole("button", { name: "Sessions", exact: true });
-  if (await browse.isVisible()) {
-    await browse.click();
-    await selectQaSession(page, true);
-    // Opening a session shows its conversation. The caption checks need the full stage.
-    await page.locator("#chat-drawer-toggle").click();
-    await page.locator('.voice-stage[data-halo-layout="full"]').waitFor();
-  }
+  await openConversation(page);
+  // The caption checks need the full stage.
+  await page.locator("#chat-drawer-toggle").click();
+  await page.locator('.voice-stage[data-halo-layout="full"]').waitFor();
 
   // A narrow window keeps its header clear until a call runs.
   assert.equal(await page.locator("#analysis-mode-toggle").isVisible(), false);
@@ -484,6 +480,9 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   });
   assert.equal(await app.evaluate(() => globalThis.swapAttempts), 2);
 
+  // The window goes on after the captions, which the daemon never had. A new one forgets them.
+  await page.reload();
+  await openConversation(page);
   await proveAnalysisStart({ app, page, useTheme });
   await writeFile(
     "test-results/analysis-mode.json",

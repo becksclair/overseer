@@ -131,14 +131,14 @@ export function bindBrainDefaults(
     const label = (choice ?? brain)?.model_label;
     fields.note.textContent = [
       choice
-        ? "Applies to new chats."
+        ? "Applies the next time you talk."
         : label
-          ? `New chats use ${label}.`
-          : "Applies to new sessions.",
+          ? `Uses ${label} the next time you talk.`
+          : "Applies the next time you talk.",
       choice?.note,
       speed?.note,
-      speed && "A new speed also applies to open chats on this model.",
-      label && "To change an existing chat’s effort, use the badge beside the message box.",
+      speed && "A new speed also applies to work that is going on with this model.",
+      label && "To change the effort only for now, use the badge beside the message box.",
     ]
       .filter(Boolean)
       .join(" ");
@@ -215,8 +215,8 @@ export function mountBrainModel(
     button.setAttribute("aria-description", title.textContent);
     button.hidden = false;
     note.textContent = adaptive
-      ? "Typed tasks can choose effort automatically. Pick a level to keep it fixed until Reset."
-      : "Reasoning effort for this chat until Reset.";
+      ? "Typed tasks can choose effort automatically. Pick a level to keep it fixed for now."
+      : "Reasoning effort for now. Your settings apply the next time you talk.";
     choices.replaceChildren();
     note.hidden = !efforts?.length || threadGeneration === undefined;
     if (threadGeneration === undefined) return;
@@ -248,7 +248,7 @@ export function mountBrainModel(
       const result = await model(sessionId, change);
       if (current !== request) return;
       show(result);
-      status.textContent = change ? "Saved for this chat." : "";
+      status.textContent = change ? "Saved." : "";
     } catch (error) {
       if (current !== request) return;
       if (!change) {

@@ -81,6 +81,21 @@ export function mountComponent<P extends object>(
       if (!(slot in cells)) cells[slot] = { current: initial };
       return cells[slot] as { current: T };
     },
+    useMemo<T>(make: () => T, deps: unknown[]): T {
+      const slot = cursor++;
+      const last = cells[slot] as { deps: unknown[]; value: T } | undefined;
+      if (last && deps.every((value, index) => Object.is(value, last.deps[index])))
+        return last.value;
+      const value = make();
+      cells[slot] = { deps, value };
+      return value;
+    },
+    useCallback: <T>(handler: T, deps: unknown[]): T => dispatcher.useMemo(() => handler, deps),
+    useSyncExternalStore<T>(watch: (changed: () => void) => () => void, read: () => T): T {
+      const slot = cursor++;
+      if (!(slot in cells)) cells[slot] = watch(() => {});
+      return read();
+    },
     useId: () => "component-under-test",
     useEffectEvent: <T>(handler: T) => handler,
     useLayoutEffect(run: () => unknown, deps?: unknown[]) {
@@ -138,6 +153,7 @@ export function mountComponent<P extends object>(
   render();
 
   return {
+    tree: () => tree,
     markup: () => renderToStaticMarkup(tree),
     element: (className: string) => findElement(tree, className),
     elements: (className: string) => findElements(tree, className),

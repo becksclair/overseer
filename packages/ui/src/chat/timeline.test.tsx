@@ -17,7 +17,7 @@ import {
   type FeedEntry,
   type IdentifiedRow,
 } from "./model.ts";
-import { formatDividerLabel } from "./parts.tsx";
+import { formatDividerLabel, OpenElsewhere } from "./parts.tsx";
 import { ChatSample } from "./preferences.tsx";
 
 const renderedElements: unknown[] = [];
@@ -33,6 +33,41 @@ mock.module("react-dom/client", () => ({
 }));
 const { CompactionDivider, Message, mountChatTimeline, splitCompactionText } =
   await import("./timeline.tsx");
+
+const workAt = (place: string) => (state: "queued" | "approval", text: string) => ({
+  taskId: text,
+  state,
+  place,
+  text,
+});
+
+test("work elsewhere names its place, and all that waits its turn there shares one card", () => {
+  const mac = workAt("on Studio Mac");
+  const html = renderToStaticMarkup(
+    <OpenElsewhere
+      work={[
+        mac("queued", "One"),
+        mac("approval", "Pay?"),
+        mac("queued", "Two"),
+        workAt("on your iPad")("queued", "Alone"),
+        mac("queued", "Three"),
+        mac("approval", "Send?"),
+      ]}
+    />,
+  );
+  const cards = html
+    .split("<li")
+    .slice(1)
+    .map((card) => card.replace(/^[^>]*>/, "").split(/<[^>]+>/))
+    .map((parts) => parts.filter(Boolean).join("|"));
+  expect(cards).toEqual([
+    "Waiting their turn on Studio Mac|One|Two|and 1 more",
+    "Waiting for your approval on Studio Mac|Pay?",
+    "Waiting its turn on your iPad|Alone",
+    "Waiting for your approval on Studio Mac|Send?",
+  ]);
+  expect(html).not.toContain("<button");
+});
 
 test("a compaction row stands alone and renders as a labelled divider with split detail", () => {
   const row = { id: "c1", role: "compaction" as const, text: "Context compacted 91% → 34%" };
@@ -60,12 +95,13 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
     text: "> Quoted line\n\nYeah, lets do that.",
     createdAt: "2026-11-27T19:04:00.000Z",
   };
-  const message = (copy: boolean) =>
+  const message = (copy: boolean, timed = false) =>
     renderToStaticMarkup(
       <Message
         row={row}
         options={{}}
         copy={copy}
+        timed={timed}
         entering={false}
         actionsVisible={false}
         onRevealActions={() => {}}
@@ -76,10 +112,12 @@ test("a message shows no speaker or time, and keeps its speaker and copy action"
   expect(html).toContain('aria-label="You"');
   expect(html).not.toContain("<time");
   expect(html).not.toContain(">You<");
-  expect(html).toContain('data-copyable="true"');
+  expect(html).toContain('data-meta="true"');
   expect(html).toContain('</div></div><div class="chat-message-meta"><button');
   expect(message(false)).not.toContain("<button");
   expect(message(false)).not.toContain("chat-message-meta");
+  expect(message(false, true)).toContain('<time dateTime="2026-11-27T19:04:00.000Z"');
+  expect(message(false, true)).toContain('data-meta="true"');
 });
 
 test("assistant messages use the configured assistant name", () => {
@@ -126,6 +164,8 @@ test("mountChatTimeline updates the assistant author label live without remounti
     classList: { add() {}, remove() {} },
     addEventListener() {},
     removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
     clientHeight: 0,
     scrollHeight: 0,
     scrollTop: 0,
@@ -157,7 +197,6 @@ const say = (id: string, createdAt?: string): IdentifiedRow => ({
   text: id,
   createdAt,
 });
-const today = new Date(2026, 10, 28, 23, 0);
 const shape = (entries: FeedEntry[]) =>
   entries.map((entry) =>
     "role" in entry
@@ -175,7 +214,8 @@ test("dividers mark new days and silences of three hours or more", () => {
     say("untimed"),
     say("d", local(29, 0, 1)),
   ];
-  expect(shape(withTimeDividers(rows, today))).toEqual([
+  expect(shape(withTimeDividers(rows))).toEqual([
+    "time:a day",
     "a",
     "b",
     "time:c",
@@ -183,10 +223,6 @@ test("dividers mark new days and silences of three hours or more", () => {
     "untimed",
     "time:d day",
     "d",
-  ]);
-  expect(shape(withTimeDividers([say("old", local(20, 9))], today))).toEqual([
-    "time:old day",
-    "old",
   ]);
 });
 
@@ -235,6 +271,9 @@ test("a call is one card in place of its spoken turns, and everything else stays
   ]);
   const live = callTranscript(rows, { ...reconnected, endedAt: null });
   expect(live.at(-1)?.id).toBe("after");
+  // What reached the chat from another device at that time was not part of the call.
+  const other = rows.with(3, { ...rows[3]!, sessionId: "mac" });
+  expect(callTranscript(other, reconnected, "phone").map(({ id }) => id)).not.toContain("result");
 });
 
 type StoredEvent = readonly [id: string, type: EventEnvelope["type"], payload: unknown];
@@ -283,11 +322,11 @@ const placed = (rows: readonly IdentifiedRow[], known: SessionCall) => {
 
 test("an answer she told is a row of its card, with its work, and a message until that is known", () => {
   const all = [starts("ferry"), step("ferry"), answers("ferry"), ends("ferry")] as const;
-  const ids = ["ferry starts", "ferry step", "ferry answer", "ferry ends"];
+  const ids = ["ferry step", "ferry answer"];
   const known = given(["ferry answer", "ferry ends"]);
 
   // The chat shows it while it runs, until the brief is written, and with an older daemon.
-  expect(placed(stored(...all.slice(0, 2)), given()).chat).toEqual(ids.slice(0, 2));
+  expect(placed(stored(...all.slice(0, 2)), given()).chat).toEqual(ids.slice(0, 1));
   expect(placed(stored(...all), given())).toEqual({ chat: ids, card: [] });
   expect(placed(stored(...all), call("call", local(28, 9, 10))).chat).toEqual(ids);
   expect(placed(stored(...all), known)).toEqual({ chat: [], card: [["ferry answer"]] });
@@ -324,7 +363,7 @@ test("what an answer has beside its words stays in the chat with the work around
   ] as const) {
     const trip = stored(starts("trip"), kept, answers("trip"), ends("trip"));
     expect(placed(trip, known)).toEqual({
-      chat: ["trip starts", kept[0], "trip ends"],
+      chat: [kept[0]],
       card: [["trip answer"]],
     });
   }
@@ -354,7 +393,7 @@ test("a task that failed, was cancelled or runs again under the same ID shows it
   const cancelled = ["ferry stops", "TaskCancelled", {}] as const;
   for (const end of [failed, cancelled]) {
     const rows = stored(starts("ferry"), answers("ferry"), end);
-    expect(placed(rows, given()).chat).toEqual(["ferry starts", "ferry answer", end[0]]);
+    expect(placed(rows, given()).chat).toEqual(["ferry answer", end[0]]);
   }
   const again = stored(
     ["ferry first", "TaskAccepted", { title: "ferry" }],
@@ -363,16 +402,23 @@ test("a task that failed, was cancelled or runs again under the same ID shows it
     answers("ferry"),
     ends("ferry"),
     ["ferry again", "TaskAccepted", { title: "ferry" }],
+    step("ferry"),
   );
-  expect(placed(again, known).chat).toEqual(["ferry first", "ferry fails", "ferry again"]);
+  expect(placed(again, known).chat).toEqual(["ferry fails", "ferry step"]);
 
   // A subagent that still works after the answer is work that still goes on.
   const child = { id: "child", title: "Fares", provider: "p", model: "m", status: "running" };
   const working = stored(starts("ferry"), answers("ferry"), ends("ferry"));
-  const agent = { ...working[0]!, id: "child", subagent: child as IdentifiedRow["subagent"] };
-  const running = placed(working.toSpliced(1, 0, agent), known);
-  expect(running.chat).toEqual(["ferry starts", "child", "ferry ends"]);
-  const over = placed(working.toSpliced(1, 0, { ...agent, parentEnded: true }), known);
+  const agent = {
+    ...working.at(-1)!,
+    endsTask: undefined,
+    isMark: undefined,
+    id: "child",
+    subagent: child as IdentifiedRow["subagent"],
+  };
+  const running = placed(working.toSpliced(0, 0, agent), known);
+  expect(running.chat).toEqual(["child"]);
+  const over = placed(working.toSpliced(0, 0, { ...agent, parentEnded: true }), known);
   expect(over.chat).toEqual([]);
 });
 
@@ -402,8 +448,8 @@ test("cards are placed by time, also between and after rows without a time", () 
 
 test("a silence is measured from the end of a call, and a card divides grouped work", () => {
   const long = call("long", local(28, 9), { endedAt: local(28, 13) });
-  const entries = withTimeDividers(withCallCards([say("next", local(28, 14))], [long]), today);
-  expect(shape(entries)).toEqual(["call:long", "next"]);
+  const entries = withTimeDividers(withCallCards([say("next", local(28, 14))], [long]));
+  expect(shape(entries)).toEqual(["time:call:long day", "call:long", "next"]);
   const split = groupRows(
     withCallCards(
       [work("w1", local(28, 9)), work("w2", local(28, 9, 20))],
@@ -419,7 +465,7 @@ test("a row updated hours later keeps its first place in time", () => {
     { ...say("work", local(28, 18)), firstCreatedAt: local(28, 9, 1) },
     say("b", local(28, 9, 2)),
   ];
-  expect(shape(withTimeDividers(rows, today))).toEqual(["a", "work", "b"]);
+  expect(shape(withTimeDividers(rows))).toEqual(["time:a day", "a", "work", "b"]);
 });
 
 const work = (id: string, createdAt: string): IdentifiedRow => ({
@@ -435,24 +481,24 @@ const agent = (id: string, createdAt: string): IdentifiedRow => ({
 });
 
 test("a divider splits grouped work, and never dangles after a joined subagent card", () => {
-  const split = groupRows(
-    withTimeDividers([work("w1", local(28, 9)), work("w2", local(28, 13))], today),
-  );
-  expect(split.map((item) => item.kind)).toEqual(["work", "time", "work"]);
+  const split = groupRows(withTimeDividers([work("w1", local(28, 9)), work("w2", local(28, 13))]));
+  expect(split.map((item) => item.kind)).toEqual(["time", "work", "time", "work"]);
   const joined = groupRows(
-    withTimeDividers([agent("s1", local(28, 9)), agent("s2", local(28, 13))], today),
+    withTimeDividers([agent("s1", local(28, 9)), agent("s2", local(28, 13))]),
   );
-  expect(joined.map((item) => item.kind)).toEqual(["agents"]);
+  expect(joined.map((item) => item.kind)).toEqual(["time", "agents"]);
 });
 
-test("divider labels name the day and the time", () => {
-  const at = new Date(2026, 10, 28, 19, 8).getTime();
-  const time = new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  const base = { kind: "time" as const, id: "d", at };
-  const now = new Date(2026, 10, 28);
-  expect(formatDividerLabel({ ...base, newDay: false }, now)).toBe(time);
-  expect(formatDividerLabel({ ...base, newDay: true }, now)).toContain("28");
-  expect(formatDividerLabel({ ...base, newDay: true }, new Date(2027, 0, 2))).toContain("2026");
+test("a heading names the day in the language of the owner", () => {
+  const at = new Date(2026, 10, 28, 19, 5).getTime();
+  const label = (now: Date, language: string, newDay = true) =>
+    formatDividerLabel({ at, newDay }, now, language);
+  expect(label(new Date(2026, 10, 28, 23, 59), "en-GB")).toBe("Today · 19:05");
+  expect(label(new Date(2026, 10, 29, 0, 1), "en-GB")).toBe("Yesterday · 19:05");
+  expect(label(new Date(2026, 10, 29, 0, 1), "de")).toBe("Gestern · 19:05");
+  expect(label(new Date(2026, 10, 30), "en-GB")).toBe("Sat 28 Nov · 19:05");
+  expect(label(new Date(2027, 0, 2), "en-GB")).toBe("Sat, 28 Nov 2026 · 19:05");
+  expect(label(new Date(2026, 10, 30), "en-GB", false)).toBe("19:05");
 });
 
 const inFeed = {
@@ -614,12 +660,54 @@ test("a closed answer begins with its first words, and shows a sign for links an
   }
 });
 
+test("a window that gets smaller stays at the end, and only the reader leaves it", async () => {
+  const listeners = new Set<() => void>();
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener: (type: string, listener: () => void) =>
+      type === "scroll" && listeners.add(listener),
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
+    clientHeight: 400,
+    scrollHeight: 1_000,
+    scrollTop: 0,
+  };
+  const scrolled = () => listeners.forEach((listener) => listener());
+  renderedElements.length = 0;
+  const handle = mountChatTimeline(container as unknown as HTMLElement);
+  await Promise.resolve();
+  const { follower } = (renderedElements.at(-1) as React.ReactElement<{ follower: Follower }>)
+    .props;
+  follower.follow();
+  expect(container.scrollTop).toBe(600);
+
+  // The browser tells about that move only once the window is smaller again.
+  container.clientHeight = 300;
+  scrolled();
+  expect(follower.pinned()).toBe(true);
+  follower.follow();
+  expect(container.scrollTop).toBe(700);
+
+  container.scrollTop = 500;
+  scrolled();
+  expect(follower.pinned()).toBe(false);
+  container.scrollTop = 700;
+  scrolled();
+  expect(follower.pinned()).toBe(true);
+  handle.destroy();
+});
+
 test("opening an answer keeps it in place, and closing it follows the chat again", async () => {
   const container = {
     textContent: "",
     classList: { add() {}, remove() {} },
     addEventListener() {},
     removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
     clientHeight: 400,
     scrollHeight: 1_000,
     scrollTop: 600,
@@ -761,6 +849,8 @@ test("the timeline keeps one card per call, forgets it on clear and yields to th
     classList: { add() {}, remove() {} },
     addEventListener() {},
     removeEventListener() {},
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
     clientHeight: 0,
     scrollHeight: 0,
     scrollTop: 0,
