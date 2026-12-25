@@ -259,11 +259,11 @@ const asking =
     text: say(en, es),
   });
 
-/** A thing to ask about what is on the screen. The answer takes a moment to come. */
+/** A thing to ask about what is on the screen. The question, the reading and the answer take a while. */
 const askOfScreen = (screen: string, text: string): Step => ({
   do: "cue",
   now: true,
-  seconds: 25,
+  seconds: 35,
   text,
   screen,
 });

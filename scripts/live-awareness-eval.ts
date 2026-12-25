@@ -153,7 +153,7 @@ async function answered(call: LabCall, since: number, times: number, seconds: nu
   }).catch(() => undefined);
 }
 
-async function converse(
+export async function converse(
   lab: Lab,
   call: LabCall,
   steps: Scenario["calls"][number]["steps"],
@@ -202,9 +202,12 @@ async function converse(
               "the caller to start asking",
               60_000,
               async () =>
-                (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked) ||
-                undefined,
-            ).then(() => lab.showScreen(step.screen!));
+                (await call.evidence()).callerSpeech.find(({ startAt }) => startAt > asked)
+                  ?.startAt,
+            ).then(async (opened) => {
+              await lab.showScreen(step.screen!);
+              return opened;
+            });
       // On a live call she is given only the motive. A line to repeat would make her read it out.
       if (rehearsal && words) {
         await call.tellCaller("instructions", text);
@@ -218,10 +221,12 @@ async function converse(
           (await call.evidence()).callerSpeech.some(({ startAt }) => startAt > asked + 1_000) ||
           undefined,
       ).catch(() => call.tellCaller("commentary", text));
-      await shared;
+      // The caller first lets her finish, however long that takes. A question about the screen
+      // gives her the time to answer from when it is asked.
+      const answerFrom = (await shared) ?? asked;
       // A goodbye, or a request to wait, is settled by one answer. A subject takes a little more.
       const brief = step.now || steps[steps.indexOf(step) + 1]?.do === "quiet";
-      await answered(call, asked, brief ? 1 : 2, step.seconds);
+      await answered(call, answerFrom, brief ? 1 : 2, step.seconds);
     }
   }
   await pause(call, 2_500);
