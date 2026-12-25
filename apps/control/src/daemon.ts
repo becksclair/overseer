@@ -129,7 +129,7 @@ import {
   OperatorDrivers,
   ollamaCloudFromEnvironment,
 } from "./operator-drivers.ts";
-import { brainPointerIndex } from "./context-pointer-sources.ts";
+import { brainPointerIndex, refreshOpenPointers } from "./context-pointer-sources.ts";
 import { fcmHandoffPush, fcmPhoneInboxPush, fcmPhoneLineWakePush } from "./handoff-push.ts";
 import { resolveControlToken } from "./control-token.ts";
 import {
@@ -813,6 +813,7 @@ async function startDaemon(
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
   ledger.subagents.abandonUnsettled();
+  refreshOpenPointers(ledger);
   const hindsightExcludedScopes = new Set<string>();
   const onePassword = new OnePasswordSecretPlane({
     configPath: join(dirname(ledgerPath), "onepassword.json"),

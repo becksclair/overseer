@@ -417,6 +417,7 @@ export type OwnerBriefingSources = {
   listRecentEpisodes?: (options?: {
     nowMs?: number;
     limit?: number;
+    sessionId?: string;
   }) => readonly CallEpisodeSummary[];
   /** Rejects when the lookup failed, so an empty answer means that nothing was found. */
   recallHindsight?: (
@@ -1371,7 +1372,7 @@ export class LiveContextBriefingBuilder {
     const { locale = "en" } = call;
     const isEs = locale === "es-ES";
     const clock = this.#clock(call);
-    const latestEpisode = this.#recentEpisodes()[0];
+    const latestEpisode = this.#recentEpisodes(call.sessionId)[0];
     if (!latestEpisode) {
       if (!hasContext) return;
       return isEs
@@ -1400,9 +1401,9 @@ export class LiveContextBriefingBuilder {
     return `It is ${clock.formatted}. Your last call with Bex was ${age}.${toneNote}${loopHint} She has not spoken yet—do not comment on how she sounds right now; keep your opening brief and warm and leave space for her, without reciting an agenda or listing tasks.`;
   }
 
-  #recentEpisodes(): readonly CallEpisodeSummary[] {
+  #recentEpisodes(sessionId: string): readonly CallEpisodeSummary[] {
     const { fixture, listRecentEpisodes } = this.sources;
-    const stored = listRecentEpisodes?.({ nowMs: this.#now(), limit: 5 }) ?? [];
+    const stored = listRecentEpisodes?.({ nowMs: this.#now(), limit: 5, sessionId }) ?? [];
     if (!fixture) return stored;
     const byId = new Map(
       [...fixture.seededEpisodes, ...stored].map((episode) => [episode.episodeId, episode]),
@@ -1412,10 +1413,10 @@ export class LiveContextBriefingBuilder {
       .slice(0, 5);
   }
 
-  #episodes({ nowMs, locale }: Read): Loaded {
+  #episodes({ sessionId, nowMs, locale }: Read): Loaded {
     if (!this.sources.listRecentEpisodes && !this.sources.fixture) return disabled;
     return found(
-      this.#recentEpisodes().flatMap((episode) =>
+      this.#recentEpisodes(sessionId).flatMap((episode) =>
         formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
           key: episode.episodeId,
           text: line.replace(/^- /u, ""),

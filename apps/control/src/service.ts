@@ -5254,6 +5254,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             mark("session-prepare-done");
             if (data.principal.kind === "device" && !prepared)
               throw new Error("Android session preparation is unavailable");
+            const phoneCall =
+              init.sessionChannel === "phone_call" ||
+              options.isPhoneCallSession?.(init.sessionId) === true;
             let epoch: number;
             try {
               // Reject a future cursor before the new epoch can supersede an active call.
@@ -5272,6 +5275,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                         init.owner,
                         undefined,
                         data.principal.kind === "device" ? data.principal.deviceId : undefined,
+                        { phoneCall },
                       )
                     : ledger.resumeSessionConnection(
                         init.sessionId,
@@ -5282,7 +5286,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 await prepared.commit();
                 mark("session-commit-done");
               } else {
-                epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner);
+                epoch = ledger.beginConnection(init.sessionId, init.provider, init.owner, {
+                  phoneCall,
+                });
                 mark("session-commit-done");
               }
             } catch (error) {

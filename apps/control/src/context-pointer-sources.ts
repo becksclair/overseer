@@ -1,10 +1,12 @@
 import { parseThreadId } from "./brain-transcript-store.ts";
 import {
   PointerDeltaTracker,
+  pointerHandle,
   type ContextPointerState,
   type UpsertContextPointerInput,
 } from "./context-pointers.ts";
 import type { Ledger } from "./ledger.ts";
+import { keepOutPrivateWork } from "./main-conversation.ts";
 
 const agentStates = {
   idle: "parked",
@@ -28,8 +30,11 @@ const workerStates = {
 export function refreshScopedPointers(ledger: Ledger, sessionId: string, generation: number) {
   const db = ledger.database;
   const store = ledger.contextPointers;
+  let began: string | undefined;
   const project = (
-    input: Pick<UpsertContextPointerInput, "kind" | "refId" | "title" | "summary" | "createdAt">,
+    input: Pick<UpsertContextPointerInput, "kind" | "refId" | "title" | "summary"> & {
+      createdAt: string;
+    },
     state: ContextPointerState,
     changedAt?: string,
   ) => {
@@ -46,6 +51,7 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
       now,
       completedAt: ["completed", "failed", "cancelled"].includes(state) ? now : null,
     });
+    if (!old && (!began || input.createdAt < began)) began = input.createdAt;
   };
   for (const row of db
     .query<
@@ -116,6 +122,15 @@ export function refreshScopedPointers(ledger: Ledger, sessionId: string, generat
       new Date(row.completed_at ?? row.claimed_at).toISOString(),
     );
   }
+  if (began && ledger.conversation.has(sessionId)) keepOutPrivateWork(db, sessionId, began);
+}
+
+/** Work that stopped with the last daemon would still look open to the other legs. */
+export function refreshOpenPointers(ledger: Ledger) {
+  for (const sessionId of ledger.conversation.legsWithOpenWork()) {
+    const generation = ledger.operatorGeneration(sessionId);
+    if (generation) refreshScopedPointers(ledger, sessionId, generation.threadGeneration);
+  }
 }
 
 /** A fresh tracker per open operator: never reuse a snapshot after a rebind or a failed write. */
@@ -136,14 +151,11 @@ export function brainPointerIndex(
       refreshScopedPointers(ledger, id, threadGeneration);
       // Raw untrusted text belongs only in an explicit nonce-fenced, capture-excluding peek.
       const pointers = ledger.contextPointers.listPointers(id);
-      for (const p of pointers)
-        if (p.trust !== "owner_memory") {
-          p.title = p.kind;
-          p.summary = "Read with peek_context";
-          p.openLoops = [];
-          p.topics = [];
-        }
-      return tracker.consumePointerDeltaCue(threadId, pointers);
+      return tracker.consumePointerDeltaCue(
+        threadId,
+        pointers.map((p) => (p.trust === "owner_memory" ? p : pointerHandle(p))),
+        { viewerSessionId: id },
+      );
     },
   };
 }

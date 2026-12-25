@@ -2034,7 +2034,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const recallGrant = () => options.hindsight?.recallGrant ?? 0;
   const ownerBriefingBuilder = new LiveContextBriefingBuilder({
     ownerCard,
-    listRecentEpisodes: (opts) => callEpisodes.listRecent(opts),
+    listRecentEpisodes: ({ sessionId, ...opts } = {}) =>
+      callEpisodes.listRecent({
+        ...opts,
+        isShown: (episode) =>
+          episode.voiceSessionId === sessionId ||
+          !ledger.conversation.hides(episode.voiceSessionId, episode.startedAt),
+      }),
     ...(options.hindsight?.recallBackground && {
       recallHindsight: (query, opts) => options.hindsight!.recallBackground!(query, opts),
       recallRevision: () => options.hindsight!.savedMemories ?? 0,
@@ -2322,6 +2328,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
   const phoneCallSessions = new Set<string>();
+  const markPhoneCall = (sessionId: string) => {
+    phoneCallSessions.add(sessionId);
+    ledger.conversation.leave(sessionId);
+  };
   const activePhoneCalls = new Map<string, ActivePhoneCallRuntimeRecord>();
   const isPhoneCallSessionId = (sessionId: string): boolean => {
     const connection = openAiConnections.get(sessionId);
@@ -3408,7 +3418,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined;
       return {
         commit() {
-          phoneCallSessions.add(session.sessionId);
+          markPhoneCall(session.sessionId);
           mergePhoneCallMeta(session.sessionId, meta);
           if (preparedGate) installAutoPhoneTrustGate(session.sessionId, preparedGate, meta);
         },
@@ -5853,6 +5863,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         options.excludeSessionFromHindsight &&
         ((sessionId, threadGeneration) => {
           callRecords.exclude(sessionId);
+          if (ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration)
+            ledger.conversation.withhold(sessionId);
           return options.excludeSessionFromHindsight!(sessionId, threadGeneration);
         }),
       ledger,
@@ -6638,7 +6650,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               let skyphoneSkills: LoadedSkyphoneSkill[] = [];
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
-                  phoneCallSessions.add(sessionId);
+                  markPhoneCall(sessionId);
                   const existingMeta = phoneCallMeta.get(sessionId);
                   const bridge = options.phoneLineControl ?? service?.phoneLineControl;
                   const resolvedPhoneLineDeviceId =
@@ -7234,7 +7246,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
-                  phoneCallSessions.add(sessionId);
+                  markPhoneCall(sessionId);
                   const existingRecord = activePhoneCalls.get(sessionId);
                   if (
                     !currentPhoneMeta?.rehearsal &&
@@ -7575,7 +7587,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // A request may be waiting for this owner.
         drainSoon();
         if (session.sessionChannel === "phone_call") {
-          phoneCallSessions.add(session.sessionId);
+          markPhoneCall(session.sessionId);
           const bridge = options.phoneLineControl ?? service?.phoneLineControl;
           const resolvedPhoneLineDeviceId =
             session.phoneLineDeviceId ?? bridge?.fullLineDeviceId() ?? undefined;
@@ -8004,6 +8016,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     ledger.phoneErrands.onErrandChange((id) => options.workGraph?.markDirty(id));
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
+    refreshLegPointers(snapshot.sessionId);
     updatePointerIndex(snapshot.sessionId);
   });
   const notedBriefs = {
@@ -9771,6 +9784,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     askWhatsAppAgain(call.voiceSessionId, connection);
     ambient.askedAtMs = Date.now();
   };
+  /** The other legs read these pointers as they are, so work is recorded where it happens. */
+  function refreshLegPointers(sessionId: string) {
+    try {
+      const generation = ledger.operatorGeneration(sessionId);
+      if (generation && ledger.conversation.has(sessionId) && canPeekContext(sessionId))
+        refreshScopedPointers(ledger, sessionId, generation.threadGeneration);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  }
   function updatePointerIndex(voiceSessionId: string) {
     const connection = openAiConnections.get(voiceSessionId);
     if (connection?.state === "ready" && connection.sessionChannel !== "phone_call")
@@ -11454,6 +11477,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         allowOwnerEscalation?: boolean;
       },
     ) {
+      ledger.conversation.leave(sessionId);
       phoneTrustSessions.set(sessionId, {
         gate,
         ...(config?.phoneBindings ? { phoneBindings: config.phoneBindings } : {}),

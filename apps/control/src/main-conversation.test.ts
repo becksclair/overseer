@@ -1,0 +1,533 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  brainPointerIndex,
+  refreshOpenPointers,
+  refreshScopedPointers,
+} from "./context-pointer-sources.ts";
+import { fastPeekPointers } from "./context-pointer-peek.ts";
+import { renderLivePointerIndex } from "./context-pointers.ts";
+import { Ledger, SessionAuthorizationError } from "./ledger.ts";
+import {
+  append,
+  beginDeletion,
+  enrollPhone,
+  exchange,
+  pointerTools,
+  reset,
+  revokePhone,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
+
+let ledger: Ledger;
+beforeEach(() => {
+  ledger = new Ledger(":memory:");
+});
+afterEach(() => ledger.close());
+
+/** Every way a session reaches a pointer. */
+async function reach(sessionId: string, pointerId: string, words: string) {
+  const { peek, search } = pointerTools(ledger, sessionId);
+  const store = ledger.contextPointers;
+  const automatic = fastPeekPointers({ store, parentSessionId: sessionId, utterance: words });
+  const guessed = fastPeekPointers({ store, parentSessionId: sessionId, utterance: pointerId });
+  return {
+    listed: store.listPointers(sessionId).some((pointer) => pointer.pointerId === pointerId),
+    searched: JSON.stringify(await search(words)).includes(pointerId),
+    searchedById: JSON.stringify(await search(pointerId)).includes(`"pointerId":"${pointerId}"`),
+    peeked: [...automatic.hits, ...guessed.hits].some((hit) => hit.pointer.pointerId === pointerId),
+    opened: ((await peek(pointerId)) as { kind: string }).kind !== "denied",
+  };
+}
+const everywhere = {
+  listed: true,
+  searched: true,
+  searchedById: true,
+  peeked: true,
+  opened: true,
+};
+const nowhere = {
+  listed: false,
+  searched: false,
+  searchedById: false,
+  peeked: false,
+  opened: false,
+};
+
+const historyText = (options: { limit?: number } = {}) =>
+  ledger
+    .conversationHistory({ kind: "admin" }, { limit: 200, ...options })
+    .messages.map((message) => message.text);
+
+const index = (sessionId: string, nowMs = Date.now()) =>
+  renderLivePointerIndex(ledger.contextPointers.listPointers(sessionId), {
+    viewerSessionId: sessionId,
+    nowMs,
+  });
+
+const days = (count: number) => Date.now() + count * 86_400_000;
+const minute = (count: number) => new Date(Date.UTC(2026, 10, 3, 9, count)).toISOString();
+
+/** Inside an open transaction, for speed. */
+function startSessionInside(sessionId: string) {
+  const now = new Date().toISOString();
+  ledger.database.run(
+    `INSERT INTO sessions (session_id, provider, history_generation, created_at, updated_at)
+     VALUES (?, 'openai', 1, ?, ?)`,
+    [sessionId, now, now],
+  );
+  ledger.conversation.join(sessionId, "session", now);
+}
+
+describe("membership", () => {
+  test("the database keeps exactly one main conversation", () => {
+    const { database } = ledger;
+    expect(database.query("SELECT kind FROM conversations").all()).toEqual([{ kind: "main" }]);
+    for (const change of [
+      "INSERT INTO conversations VALUES ('second', 'main', 'now')",
+      "DELETE FROM conversations",
+      "UPDATE conversations SET kind = 'objective'",
+      "UPDATE conversations SET conversation_id = 'other'",
+    ])
+      expect(() => database.exec(change)).toThrow();
+    database.exec("INSERT INTO conversations VALUES ('later', 'objective', 'now')");
+    expect(database.query("SELECT count(*) AS n FROM conversations").get()).toEqual({ n: 2 });
+  });
+
+  test("a private session joins when it is created. Phone calls and public personas never do", () => {
+    startSession(ledger, "kate");
+    startSession(ledger, "marta", { persona: "marta" });
+    startSession(ledger, "public", { persona: "kate-public" });
+    startSession(ledger, "line", { phoneCall: true });
+    ledger.beginConnection("direct", "openai", "desktop");
+    ledger.beginConnection("direct-line", "openai", "desktop", { phoneCall: true });
+    expect(
+      ledger.database
+        .query("SELECT session_id, kind FROM conversation_legs ORDER BY session_id")
+        .all(),
+    ).toEqual(["direct", "kate", "marta"].map((session_id) => ({ session_id, kind: "session" })));
+  });
+});
+
+describe("pointers across legs", () => {
+  test("a leg finds and opens what another one learned, and keeps its fence", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday", { persona: "marta" });
+    const trusted = saveCall(ledger, "monday", "beekeeping");
+    const fenced = saveCall(ledger, "monday", "glassblowing", { trusted: false });
+
+    expect(await reach("friday", trusted.pointerId, "beekeeping")).toEqual(everywhere);
+    expect(await reach("friday", fenced.pointerId, "glassblowing")).toEqual(everywhere);
+    const { peek } = pointerTools(ledger, "friday");
+    expect(await peek(trusted.pointerId)).toMatchObject({ kind: "ok", preserveCapture: true });
+    expect(await peek(fenced.pointerId)).toMatchObject({
+      kind: "untrusted",
+      preserveCapture: false,
+      data: { excerpt: expect.stringMatching(/^<<<untrusted_pointer_/) },
+    });
+  });
+
+  test("a phone line and a public persona reach nothing of the conversation, and lend it nothing", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "public", { persona: "kate-public" });
+    startSession(ledger, "line", { phoneCall: true });
+    const inside = saveCall(ledger, "monday", "beekeeping");
+    for (const outsider of ["public", "line"]) {
+      const own = saveCall(ledger, outsider, "marquetry");
+      expect(await reach(outsider, inside.pointerId, "beekeeping")).toEqual(nowhere);
+      expect(await reach(outsider, own.pointerId, "marquetry")).toEqual(everywhere);
+      expect(await reach("monday", own.pointerId, "marquetry")).toEqual(nowhere);
+    }
+    expect(await pointerTools(ledger, "line", true).peek(inside.pointerId)).toMatchObject({
+      kind: "denied",
+    });
+  });
+
+  test("a session that turns out to be the phone line leaves for good", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "ringing");
+    const inside = saveCall(ledger, "monday", "beekeeping");
+    const said = saveCall(ledger, "ringing", "marquetry");
+    exchange(ledger, "ringing", "Is this the marquetry shop?", "Speaking.");
+    ledger.conversation.leave("ringing");
+
+    expect(await reach("ringing", inside.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(await reach("monday", said.pointerId, "marquetry")).toEqual(nowhere);
+    expect(historyText()).toEqual([]);
+  });
+
+  test("Reset hides the past from the other legs, and what comes after is shared again", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const before = saveCall(ledger, "monday", "beekeeping");
+    exchange(ledger, "monday", "The surprise is a beekeeping suit", "Noted.");
+    await Bun.sleep(2);
+    reset(ledger, "monday");
+    expect(await reach("friday", before.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(await reach("monday", before.pointerId, "beekeeping")).toEqual(everywhere);
+    // The recap of a call that began before the Reset may be written after it.
+    const late = saveCall(ledger, "monday", "honey", { at: before.createdAt });
+    expect(await reach("friday", late.pointerId, "honey")).toEqual(nowhere);
+
+    await Bun.sleep(2);
+    const after = saveCall(ledger, "monday", "glassblowing");
+    exchange(ledger, "monday", "Book the glassblowing class", "Booked.");
+    expect(await reach("friday", after.pointerId, "glassblowing")).toEqual(everywhere);
+    expect(historyText()).toEqual(["Book the glassblowing class", "Booked."]);
+  });
+
+  test("a session that left memory lends nothing until its next Reset", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const secret = saveCall(ledger, "monday", "beekeeping");
+    const other = saveCall(ledger, "friday", "marquetry");
+    exchange(ledger, "monday", "Open the beekeeping safe", "It is open.");
+    ledger.conversation.withhold("monday");
+
+    expect(await reach("friday", secret.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(await reach("monday", secret.pointerId, "beekeeping")).toEqual(everywhere);
+    expect(await reach("monday", other.pointerId, "marquetry")).toEqual(everywhere);
+    expect(historyText()).toEqual([]);
+
+    await Bun.sleep(2);
+    reset(ledger, "monday");
+    const later = saveCall(ledger, "monday", "glassblowing", {
+      at: new Date(Date.now() + 5).toISOString(),
+    });
+    expect(await reach("friday", secret.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(await reach("friday", later.pointerId, "glassblowing")).toEqual(everywhere);
+  });
+
+  test("work started by a turn that is kept out of memory stays in its session", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const helper = (agentId: string, taskName: string) =>
+      ledger.subagents.create({
+        agentId,
+        voiceSessionId: "monday",
+        threadGeneration: 1,
+        agentType: "general",
+        taskName,
+        plugins: [],
+        model: { instanceId: "brain", model: "test", options: [] },
+      });
+    const task = (taskId: string, type: "TaskAccepted" | "TaskCompleted", hidden = false) =>
+      append(ledger, "monday", {
+        type,
+        payload: type === "TaskAccepted" ? { title: "Job" } : { summary: "Done" },
+        taskId,
+        ingestionPolicy: hidden ? "exclude" : "eligible",
+      } as Parameters<typeof append>[2]);
+    const pointerOf = (agentId: string) =>
+      ledger.contextPointers.getByRef("monday", "subagent", agentId)!.pointerId;
+
+    task("open", "TaskAccepted");
+    helper("shared", "Compare beekeeping suits");
+    task("open", "TaskCompleted");
+    await Bun.sleep(2);
+    task("private", "TaskAccepted");
+    helper("early", "Read marzipan messages");
+    refreshScopedPointers(ledger, "monday", 1);
+    // The turn is found to be private only after its helper was already recorded.
+    task("private", "TaskCompleted", true);
+    helper("late", "Sort marzipan messages");
+    ledger.database.run(
+      `UPDATE brain_subagents SET created_at = (SELECT created_at FROM brain_subagents
+        WHERE agent_id = 'early') WHERE agent_id = 'late'`,
+    );
+    refreshScopedPointers(ledger, "monday", 1);
+
+    expect(await reach("friday", pointerOf("shared"), "beekeeping suits")).toEqual(everywhere);
+    for (const agent of ["early", "late"]) {
+      expect(await reach("friday", pointerOf(agent), "marzipan messages")).toEqual(nowhere);
+      expect(await reach("monday", pointerOf(agent), "marzipan messages")).toEqual(everywhere);
+    }
+  });
+
+  test("a call opened from another leg leaves out the whole task of an excluded turn", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const from = new Date(Date.now() - 1_000).toISOString();
+    exchange(ledger, "monday", "Order the beekeeping suit", "Ordered the suit.");
+    exchange(ledger, "monday", "What is this?", "Marzipan submarines.", { privateReply: true });
+    const hidden = append(ledger, "monday", {
+      type: "TaskAccepted",
+      payload: { title: "Look" },
+      taskId: "look",
+    });
+    append(ledger, "monday", {
+      type: "AssistantTurnFinal",
+      payload: { turnId: "look-turn", text: "A drawing of marzipan." },
+      taskId: "look",
+    });
+    ledger.excludeEvent(hidden.eventId);
+    const call = saveCall(ledger, "monday", "beekeeping", { at: from });
+    ledger.database.run("UPDATE context_pointers SET completed_at = ? WHERE pointer_id = ?", [
+      new Date(Date.now() + 1_000).toISOString(),
+      call.pointerId,
+    ]);
+
+    const { excerpt } = (await pointerTools(ledger, "friday").peek(call.pointerId)) as {
+      excerpt: string;
+    };
+    expect(excerpt).toContain("Ordered the suit.");
+    expect(excerpt.toLowerCase()).not.toContain("marzipan");
+    expect(historyText().join(" ").toLowerCase()).not.toContain("marzipan");
+  });
+
+  test("a deleted session is gone from the other legs at once, and a new one with its ID is empty", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const gone = saveCall(ledger, "monday", "beekeeping");
+    const kept = saveCall(ledger, "friday", "marquetry");
+    exchange(ledger, "monday", "Order the beekeeping suit", "Ordered.");
+    const finish = beginDeletion(ledger, "friday", "monday");
+    expect(await reach("friday", gone.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(historyText()).toEqual([]);
+
+    finish();
+    expect(ledger.conversation.has("monday")).toBe(false);
+    expect(ledger.contextPointers.getPointer(gone.pointerId)).toBeUndefined();
+    expect(() => startSession(ledger, "monday")).toThrow("cannot be reused");
+
+    // The refusal is one guard. Without it, nothing of the old session is left to inherit either.
+    ledger.database.run("DELETE FROM deletion_tombstones");
+    startSession(ledger, "monday");
+    expect(ledger.contextPointers.listPointers("monday").map((p) => p.pointerId)).toEqual([
+      kept.pointerId,
+    ]);
+    expect(await reach("friday", gone.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(historyText()).toEqual([]);
+  });
+
+  test("deleting all history empties the conversation and keeps it", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const gone = saveCall(ledger, "monday", "beekeeping");
+    exchange(ledger, "monday", "Order the beekeeping suit", "Ordered.");
+    beginDeletion(ledger, "friday")();
+    startSession(ledger, "saturday");
+    expect(await reach("saturday", gone.pointerId, "beekeeping")).toEqual(nowhere);
+    expect(historyText()).toEqual([]);
+    expect(ledger.conversation.has("saturday")).toBe(true);
+  });
+
+  test("a revoked phone loses the other legs at once, also while it reads one", async () => {
+    enrollPhone(ledger, "phone");
+    startSession(ledger, "desk");
+    startSession(ledger, "pocket", { device: "phone" });
+    const call = saveCall(ledger, "desk", "beekeeping");
+    expect(await reach("pocket", call.pointerId, "beekeeping")).toEqual(everywhere);
+
+    const opening = pointerTools(ledger, "pocket").peek(call.pointerId);
+    revokePhone(ledger, "phone");
+    expect(await opening).toMatchObject({ kind: "denied" });
+    expect(await reach("pocket", call.pointerId, "beekeeping")).toEqual(nowhere);
+  });
+
+  test("reading another leg gives no authority over it", async () => {
+    enrollPhone(ledger, "phone");
+    startSession(ledger, "desk");
+    startSession(ledger, "pocket", { device: "phone" });
+    const call = saveCall(ledger, "desk", "beekeeping");
+    ledger.database.run(
+      "UPDATE context_pointers SET forkable = 1, provider_session_id = 'leg' WHERE pointer_id = ?",
+      [call.pointerId],
+    );
+    await pointerTools(ledger, "pocket").peek(call.pointerId);
+    ledger.conversationHistory({ kind: "device", deviceId: "phone" });
+
+    expect(() => ledger.assertSessionAuthorized("desk", "phone")).toThrow(
+      SessionAuthorizationError,
+    );
+    expect(() => ledger.resumeSessionConnection("desk", "openai", "android", "phone")).toThrow(
+      SessionAuthorizationError,
+    );
+    expect(ledger.contextPointers.getLatestForkableEpisode("pocket")).toBeUndefined();
+    const shown = renderLivePointerIndex(ledger.contextPointers.listPointers("pocket"), {
+      viewerSessionId: "pocket",
+    });
+    expect(shown.text).toContain(call.pointerId);
+    expect(shown.text).not.toContain("forkable");
+  });
+});
+
+describe("the prompt index", () => {
+  test("fenced calls of another leg are bare handles, and do not make this call private", () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const fenced = saveCall(ledger, "monday", "beekeeping", { trusted: false });
+    expect(index("friday").text).toContain(fenced.pointerId);
+    expect(index("friday").text).not.toContain("beekeeping");
+    expect(index("friday").hasUntrusted).toBe(false);
+    expect(index("monday").text).toContain("beekeeping");
+    expect(index("monday").hasUntrusted).toBe(true);
+
+    const brain = brainPointerIndex(ledger, "friday/1", () => true).consume();
+    expect(brain).toContain(fenced.pointerId);
+    expect(brain).not.toContain("beekeeping");
+  });
+
+  test("old open work of another leg fades, and the session's own stays pinned", () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const job = ledger.contextPointers.upsertPointer({
+      parentSessionId: "monday",
+      kind: "t3_thread",
+      refId: "thread",
+      title: "Beekeeping job",
+      summary: "Compare suits",
+      state: "active",
+    });
+    expect(index("friday").hot.map((p) => p.pointerId)).toEqual([job.pointerId]);
+    expect(index("friday", days(1)).warm.map((p) => p.pointerId)).toEqual([job.pointerId]);
+    expect(index("friday", days(8)).text).toBe("");
+    expect(index("monday", days(8)).hot.map((p) => p.pointerId)).toEqual([job.pointerId]);
+  });
+
+  test("many old sessions never push out the session's own pointers", async () => {
+    startSession(ledger, "friday");
+    const own = saveCall(ledger, "friday", "beekeeping", { at: "2026-01-01T00:00:00.000Z" });
+    ledger.database.exec("BEGIN");
+    for (let count = 0; count < 300; count += 1) {
+      const id = `old-${count}`;
+      startSessionInside(id);
+      saveCall(ledger, id, "beekeeping");
+    }
+    ledger.database.exec("COMMIT");
+    expect(ledger.contextPointers.listPointers("friday")[0]?.pointerId).toBe(own.pointerId);
+    const { candidates } = ledger.contextPointers.retrieveSearchCandidates("friday", {
+      query: "beekeeping",
+    });
+    expect(candidates.map((pointer) => pointer.pointerId)).toContain(own.pointerId);
+  });
+
+  test("work that stopped with the last daemon no longer looks open from another leg", () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    ledger.subagents.create({
+      agentId: "helper",
+      voiceSessionId: "monday",
+      threadGeneration: 1,
+      agentType: "general",
+      taskName: "Compare suits",
+      plugins: [],
+      model: { instanceId: "brain", model: "test", options: [] },
+    });
+    ledger.subagents.updateStatus("helper", "running");
+    refreshScopedPointers(ledger, "monday", 1);
+    expect(ledger.contextPointers.listPointers("friday")[0]?.state).toBe("active");
+    ledger.subagents.abandonUnsettled();
+    refreshOpenPointers(ledger);
+    expect(ledger.contextPointers.listPointers("friday")[0]?.state).toBe("failed");
+  });
+});
+
+describe("shared history", () => {
+  test("pages run in time order across legs, and positions survive restarts and new messages", () => {
+    const directory = mkdtempSync(join(tmpdir(), "overseer-conversation-history-"));
+    const path = join(directory, "ledger.sqlite");
+    ledger.close();
+    ledger = new Ledger(path);
+    try {
+      for (const id of ["desk", "car", "sofa"]) startSession(ledger, id);
+      const expected: string[] = [];
+      for (let count = 0; count < 30; count += 1) {
+        const id = ["desk", "car", "sofa"][count % 3]!;
+        // Pairs share a time, so the order of equal times is tested too.
+        exchange(ledger, id, `question ${count}`, `answer ${count}`, {
+          at: minute(Math.floor(count / 2)),
+        });
+      }
+      const all = ledger.conversationHistory({ kind: "admin" }, { limit: 200 });
+      expected.push(...all.messages.map((message) => message.text));
+      expect(all.before).toBeNull();
+      expect(all.messages).toHaveLength(60);
+      const times = all.messages.map((message) => message.createdAt);
+      expect(times).toEqual(times.toSorted());
+      expect(new Set(all.messages.slice(0, 8).map((message) => message.sessionId)).size).toBe(3);
+
+      const paged: string[] = [];
+      let before: string | null = null;
+      do {
+        const page = ledger.conversationHistory({ kind: "admin" }, { limit: 7, before });
+        paged.unshift(...page.messages.map((message) => message.text));
+        before = page.before;
+        // Between two pages the daemon restarts and the conversation goes on.
+        ledger.close();
+        ledger = new Ledger(path);
+        exchange(ledger, "car", "one more", "of course");
+      } while (before);
+      expect(paged).toEqual(expected);
+    } finally {
+      ledger.close();
+      rmSync(directory, { recursive: true });
+      ledger = new Ledger(":memory:");
+    }
+  });
+
+  test("a result is shown once, also when its page begins after the task did", () => {
+    startSession(ledger, "desk");
+    exchange(ledger, "desk", "Order the suit", "Ordered.", { at: minute(1) });
+    append(ledger, "desk", {
+      type: "TaskAccepted",
+      payload: { title: "Quiet job" },
+      taskId: "quiet",
+      createdAt: minute(2),
+    });
+    append(ledger, "desk", {
+      type: "TaskCompleted",
+      payload: { summary: "Found two suits." },
+      taskId: "quiet",
+      createdAt: minute(3),
+    });
+    expect(historyText()).toEqual(["Order the suit", "Ordered.", "Found two suits."]);
+
+    const single: string[] = [];
+    let before: string | null = null;
+    do {
+      const page = ledger.conversationHistory({ kind: "admin" }, { limit: 1, before });
+      single.unshift(...page.messages.map((message) => message.text));
+      before = page.before;
+    } while (before);
+    expect(single).toEqual(["Order the suit", "Ordered.", "Found two suits."]);
+    expect(ledger.sessionChatMessages("desk").messages.map((message) => message.text)).toEqual(
+      single,
+    );
+  });
+
+  test("public personas and the phone line are not in it", () => {
+    startSession(ledger, "desk");
+    startSession(ledger, "public", { persona: "kate-public" });
+    startSession(ledger, "line", { phoneCall: true });
+    for (const id of ["desk", "public", "line"]) exchange(ledger, id, `from ${id}`, `to ${id}`);
+    expect(historyText()).toEqual(["from desk", "to desk"]);
+  });
+
+  test("an enrolled phone reads it, and loses it the moment it is revoked", () => {
+    startSession(ledger, "desk");
+    exchange(ledger, "desk", "Order the suit", "Ordered.");
+    enrollPhone(ledger, "phone");
+    const reader = { kind: "device", deviceId: "phone" } as const;
+    const page = ledger.conversationHistory(reader, { limit: 1 });
+    expect(page.messages.map((message) => message.text)).toEqual(["Ordered."]);
+
+    revokePhone(ledger, "phone");
+    expect(() => ledger.conversationHistory(reader, { before: page.before })).toThrow(
+      SessionAuthorizationError,
+    );
+    expect(() => ledger.conversationHistory({ kind: "device", deviceId: "stranger" })).toThrow(
+      SessionAuthorizationError,
+    );
+  });
+
+  test("a position or limit it did not hand out is refused", () => {
+    for (const before of ["nonsense", Buffer.from('["x"]').toString("base64url")])
+      expect(() => ledger.conversationHistory({ kind: "admin" }, { before })).toThrow("position");
+    for (const limit of [0, 201, 1.5])
+      expect(() => ledger.conversationHistory({ kind: "admin" }, { limit })).toThrow("limit");
+  });
+});
