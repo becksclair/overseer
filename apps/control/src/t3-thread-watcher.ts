@@ -21,6 +21,8 @@ export interface T3WatchEntry {
 export interface T3WatchEvent {
   eventId: string;
   threadId: string;
+  /** Alerts about one subject coalesce, keeping the first. */
+  subjectId: string;
   title: string;
   runId: string;
   kind: T3WatchEventKind;
@@ -286,7 +288,7 @@ export class T3ThreadWatcher {
   private async recordIfNew(
     entry: T3WatchEntry,
     key: string,
-    draft: Omit<T3WatchEvent, "eventId" | "threadId">,
+    draft: Omit<T3WatchEvent, "eventId" | "threadId" | "subjectId">,
   ): Promise<T3WatchEvent | undefined> {
     if (this.emittedKeys.has(key)) return undefined;
     this.emittedKeys.add(key);
@@ -294,7 +296,13 @@ export class T3ThreadWatcher {
       const oldest = this.emittedKeys.values().next().value;
       if (oldest) this.emittedKeys.delete(oldest);
     }
-    const event: T3WatchEvent = { eventId: key, threadId: entry.threadId, ...draft };
+    const event: T3WatchEvent = {
+      eventId: key,
+      threadId: entry.threadId,
+      // A move often follows the end of a run and is never reported again, so it stands alone.
+      subjectId: draft.kind === "moved" ? `${entry.threadId}:moved` : entry.threadId,
+      ...draft,
+    };
     this.events.push(event);
     while (this.events.length > this.maxEvents) this.events.shift();
     await this.deliver(entry, event, false);

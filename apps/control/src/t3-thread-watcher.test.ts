@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWatchTriage } from "@overseer/provider-openai";
-import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
+import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { Ledger } from "./ledger.ts";
 import { T3ThreadWatcher, type T3WatchEvent } from "./t3-thread-watcher.ts";
 import { WatchRuleStore } from "./watch-rule-store.ts";
@@ -78,7 +78,7 @@ describe("T3 watch delivery under SQLite contention", () => {
             ? inspector.readThreadActivity(threadId, limit)
             : { thread: { threadId, title: "Test", status, latestRunId: "run" }, items: [] },
       },
-      onEvent: (event) => broker.ingest({ ...event, source: "t3", subjectId: event.threadId }),
+      onEvent: (event) => broker.ingest({ ...event, source: "t3" }),
       onError: (error) => errors.push(error),
     });
     watcher.watch("terminal");
@@ -263,6 +263,41 @@ describe("T3ThreadWatcher (Phase 2)", () => {
       "waiting_question",
       "completed",
     ]);
+  });
+
+  test("a move right after a finished run still alerts, since nothing else will", async () => {
+    let status = "running";
+    let movedTo: T3MovedTo | undefined;
+    const nudged: string[] = [];
+    const broker = new WatchRulesBroker({
+      triageAmbiguous: async () => "nudge",
+      deliverNudge: (event) => nudged.push(event.kind) > 0,
+      now: () => 0,
+    });
+    const watcher = new T3ThreadWatcher({
+      inspector: {
+        ...approvalInspector(),
+        readThreadActivity: async (threadId) => ({
+          thread: {
+            threadId,
+            title: "Test",
+            status,
+            latestRunId: "run",
+            ...(movedTo && { movedTo }),
+          },
+          items: [],
+        }),
+      },
+      onEvent: (event) => broker.ingest({ ...event, source: "t3" }),
+    });
+    watcher.watch("t-moving");
+    await watcher.pollOnce();
+    // T3 moves a thread only once its run has ended.
+    status = "completed";
+    await watcher.pollOnce();
+    movedTo = { environmentId: "asgard", label: "Asgard", threadId: "t-continued" };
+    await watcher.pollOnce();
+    expect(nudged).toEqual(["completed", "moved"]);
   });
 
   test("reports a move once and nothing from the copy it leaves behind", async () => {

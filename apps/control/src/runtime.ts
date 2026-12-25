@@ -5628,7 +5628,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             watchRules.ingest({
               eventId: event.eventId,
               source: "t3",
-              subjectId: event.threadId,
+              subjectId: event.subjectId,
               kind: event.kind,
               title: event.title,
               summary: event.summary,
