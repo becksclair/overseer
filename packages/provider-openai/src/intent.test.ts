@@ -643,15 +643,17 @@ describe("createDecisionsClassifier hangup routing", () => {
   });
 });
 
-/** What a turn is taken for, with the answers to both questions. */
+/** What a turn is taken for, with the answers to what it asks for and to the ones about the screen. */
 const judgeScreenTurn = async (
   choice: string,
   needsScreen: string | undefined,
   input: Partial<TurnIntentRequest> = {},
+  operatesScreen?: string,
 ) => {
   const { bodies, fetcher } = answering([
     { choice, confidence: 0.9 },
     ...(needsScreen ? [{ choice: needsScreen, confidence: 0.8 }] : []),
+    ...(operatesScreen ? [{ choice: operatesScreen, confidence: 0.8 }] : []),
   ]);
   let heard: TurnAnswer | undefined;
   const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
@@ -698,18 +700,37 @@ test("whether to look at the screen is a question of its own, beside what the tu
     intent: "none",
     asked: false,
   });
-  // The camera and Computer Use have their own wording for a look.
+  // The camera has its own wording for a look.
   expect(await judgeScreenTurn("visual", undefined, { cameraOn: true })).toMatchObject({
     intent: "visual",
     asked: false,
     offered: true,
   });
-  expect(await judgeScreenTurn("visual", undefined, { desktopMode: "on" })).toMatchObject({
-    intent: "visual",
-    asked: false,
-    offered: true,
-  });
 });
+
+test.each(["read", "on"] as const)(
+  "on a Mac in %s mode, what she points at is looked at and what she wants done is not",
+  async (desktopMode) => {
+    const judge = async (choice: string, needs?: string, operates?: string, input = {}) =>
+      (await judgeScreenTurn(choice, needs, { desktopMode, ...input }, operates)).intent;
+    for (const choice of ["none", "other_work", "offer", "acknowledge", "visual"])
+      expect(await judge(choice, "yes", "no")).toBe("visual");
+    // A look would leave out the part that was asked for, and nothing else becomes an action.
+    expect(await judge("visual", "yes", "yes")).toBe("desktop");
+    expect(await judge("desktop", "yes", "yes")).toBe("desktop");
+    expect(await judge("desktop", "yes", "no")).toBe("desktop");
+    expect(await judge("none", "yes", "yes")).toBe("none");
+    // What the conversation already holds is not looked up on the screen.
+    expect(await judge("visual", "no", "no")).toBe("none");
+    expect(await judge("cancel", "yes", "no")).toBe("cancel");
+    expect(await judge("ambient", "yes", "no")).toBe("desktop_comment");
+    expect(await judge("visual")).toBe("visual");
+    // Mac work that is running would end for a look, so nothing more is asked about one.
+    expect(
+      await judgeScreenTurn("none", undefined, { desktopMode, desktopActive: true }),
+    ).toMatchObject({ intent: "none", asked: false, offered: true });
+  },
+);
 
 test("a desktop acknowledgement is the judge's choice and reaches the host as a comment", async () => {
   const response = answering([{ choice: "acknowledge", confidence: 0.9 }]);

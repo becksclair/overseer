@@ -11,6 +11,8 @@ export type ScreenTurn = {
   before: readonly string[];
   said: string;
   activeTask?: string;
+  /** Asks for something to be done on the Mac, with or without a look at it. Never only a look. */
+  action?: true;
 };
 
 type Entry = [said: string, before: readonly string[], activeTask?: string];
@@ -265,13 +267,74 @@ const HELD_SCREEN: Entry[] = [
   ["Resúmeme esta página.", RIEGO],
 ];
 
-const turns = (group: ScreenTurn["group"], look: boolean, entries: Entry[]): ScreenTurn[] =>
+/** Looks that name where to look, which only makes sense on a Mac she can see all of. */
+const TUNING_MAC_LOOKS: Entry[] = [
+  ["What's in the Finder window?", HELLO],
+  ["How many tabs have I got open?", HELLO],
+  ["Yeah, go on then.", ["I can't make sense of this dialog.", "Want me to look at your screen?"]],
+  ["¿Qué hay en la ventana de detrás?", HOLA],
+  ["Sí, porfa.", ["No entiendo este aviso.", "¿Quieres que mire tu pantalla?"]],
+];
+const HELD_MAC_LOOKS: Entry[] = [
+  ["What does the terminal say?", HELLO],
+  ["Is my download finished? It's in the browser.", HELLO],
+  ["Please do.", ["Something popped up just now.", "Shall I take a look at it?"]],
+  ["Léeme el título de la pestaña del navegador.", HOLA],
+  ["Vale, míralo.", ["Me ha salido un cartel raro.", "¿Le echo un ojo?"]],
+];
+
+const TUNING_ACTIONS: Entry[] = [
+  ["Click the blue button.", HELLO],
+  ["Open that and tell me what it says.", HELLO],
+  ["Close this window, would you?", HELLO],
+  [
+    "What's this doing here? Get rid of it.",
+    ["I'm tidying up my desktop.", "Brave. It's a jungle in there."],
+  ],
+  ["Scroll down a bit and read me the next part.", HELLO],
+  ["This is wrong, change it to forty.", ["I'm fixing the budget sheet.", "How's it looking?"]],
+  ["Which of these is the newest? Open that one.", ["I've got my exports folder up.", "Okay!"]],
+  ["Have a look at this and fix the typo.", ["I'm writing a poster.", "Ooh, what for?"]],
+  ["Pulsa el botón de guardar.", HOLA],
+  ["Abre esto y dime qué pone.", HOLA],
+  ["¿Qué es esto? Ciérralo.", HOLA],
+  ["Baja un poco y léeme lo que sigue.", HOLA],
+  ["Mira cuál es la más grande y muévela a Listo.", ["Tengo aquí las fotos.", "¡Qué ganas!"]],
+  ["Cambia esto a azul.", ["Estoy con el cartel.", "¿Y cómo va?"]],
+];
+const HELD_ACTIONS: Entry[] = [
+  ["Press okay on that.", HELLO],
+  ["Minimize this for me.", HELLO],
+  ["Can you see the search box? Type harbor in it.", HELLO],
+  ["Check if there's an update in here and install it.", ["I've got the settings open.", "Okay."]],
+  ["Go to the next tab and tell me what's on it.", HELLO],
+  ["Does this look right? If not, undo it.", ["I just moved the logo.", "Bold move."]],
+  [
+    "Rename this one to final and tell me how many are left.",
+    ["I'm sorting my drafts folder.", "Nice, nearly done?"],
+  ],
+  ["Copy what it says there into a new note.", HELLO],
+  ["Haz clic donde pone aceptar.", HOLA],
+  ["Pasa a la siguiente página y resúmemela.", HOLA],
+  ["¿Ves la ventana de atrás? Tráela al frente.", HOLA],
+  ["Esto sobra, bórralo.", ["Estoy ordenando la carpeta.", "Así me gusta."]],
+  ["Mira si está marcada la casilla y, si no, márcala.", HOLA],
+  ["Hazlo un poco más grande.", ["Estoy con el logo.", "¿Y qué tal queda?"]],
+];
+
+const turns = (
+  group: ScreenTurn["group"],
+  look: boolean,
+  entries: Entry[],
+  action?: true,
+): ScreenTurn[] =>
   entries.map(([said, before, activeTask]) => ({
     group,
     look,
     before,
     said,
     ...(activeTask && { activeTask }),
+    ...(action && { action }),
   }));
 
 export const SCREEN_TURNS: readonly ScreenTurn[] = [
@@ -279,4 +342,12 @@ export const SCREEN_TURNS: readonly ScreenTurn[] = [
   ...turns("tuning", true, TUNING_SCREEN),
   ...turns("held", false, HELD_ORDINARY),
   ...turns("held", true, HELD_SCREEN),
+];
+
+/** Only a Mac she can look at and be asked to operate hears these. */
+export const MAC_TURNS: readonly ScreenTurn[] = [
+  ...turns("tuning", true, TUNING_MAC_LOOKS),
+  ...turns("tuning", false, TUNING_ACTIONS, true),
+  ...turns("held", true, HELD_MAC_LOOKS),
+  ...turns("held", false, HELD_ACTIONS, true),
 ];

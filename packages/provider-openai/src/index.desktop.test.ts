@@ -969,10 +969,10 @@ test("the turn judge distinguishes UI interaction from inspection and rejects an
     "interaction is requested before inspection",
   );
   // Keep the addressee and boundary rules in the same judgment, including with a task running.
-  for (const body of bodies.slice(0, 2)) {
-    expect(body.questions).toHaveLength(1);
+  for (const body of bodies.slice(0, 2))
     expect(JSON.stringify(body)).toContain("describing what they are looking at");
-  }
+  // Beside running Mac work there is no second opinion on whether to look.
+  expect(bodies.map((body) => body.questions.length)).toEqual([3, 1, 2]);
   expect(JSON.stringify(bodies[0])).toContain("Filler alone means none");
   expect(JSON.stringify(bodies[1])).toContain("leave something as it is cancels");
   expect(JSON.stringify(bodies[1])).toContain("separate goal independently");
@@ -2531,8 +2531,11 @@ test("off-mode window questions route once with their native handoff and no comp
       requests.push(JSON.parse(String(init?.body)));
       return Response.json({
         answers: [
-          { choice: "visual", confidence: 0.93 },
+          // What is only pointed at reads as conversation, and is looked at all the same.
+          { choice: requests.length === 4 ? "none" : "visual", confidence: 0.93 },
           { choice: "fresh", confidence: 0.98 },
+          { choice: "yes", confidence: 0.9 },
+          { choice: "no", confidence: 0.9 },
         ],
       });
     }) as typeof fetch,
@@ -2541,6 +2544,7 @@ test("off-mode window questions route once with their native handoff and no comp
     "Could you glance at my Finder window and describe its contents?",
     "Oh, I was— sorry, would you describe what's displayed in that Finder window?",
     "Quelles colonnes sont visibles dans la fenêtre du tableur ?",
+    "Why's it red?",
   ];
   for (const [i, words] of utterances.entries()) {
     f.speak(words, "native_" + i);
@@ -2553,15 +2557,15 @@ test("off-mode window questions route once with their native handoff and no comp
     });
     f.result(f.reads.at(-1)!, "private window contents");
   }
-  expect(requests).toHaveLength(3);
+  expect(requests).toHaveLength(4);
   for (const { questions } of requests) {
-    expect(questions).toHaveLength(2);
+    expect(questions).toHaveLength(4);
     expect(questions[1]?.choices.map((c) => c.value)).toEqual(["ordinary", "fresh", "poll"]);
     expect(questions[0]?.instructions).not.toContain("handoff");
     expect(questions[0]?.choices.map((c) => c.value)).not.toContain("delegate");
   }
   expect(JSON.stringify(requests)).not.toContain("private window contents");
-  expect(f.routes).toEqual(["read", "read", "read"]);
+  expect(f.routes).toEqual(["read", "read", "read", "read"]);
   expect(f.work).toEqual([]);
   expect(f.turns).toEqual([]);
 });
