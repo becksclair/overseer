@@ -24,6 +24,7 @@ import {
   callConnectSurfaceSchema,
   analysisCompanionRequestSchema,
   type AnalysisActionClientMessage,
+  CONTROL_TAKEN_OVER,
   computerUseControlSchema,
   desktopSpeechSchema,
   ownerMessageEventId,
@@ -2296,6 +2297,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
     notifyDaemonToolApprovalsChanged(ledger.database);
     notifyDaemonDraftsChanged(ledger.database);
   };
+
+  /**
+   * Whether a desktop gave up this connection while its session was still being prepared. Starting
+   * it now would displace the connection that the same app has made since.
+   */
+  function isOutrun(socket: ServerWebSocket<SocketData>, sessionId: string): boolean {
+    const { clientId } = socket.data;
+    if (socket.data.principal.kind !== "admin") return false;
+    if (!clients.has(socket)) return true;
+    // In the order in which they were opened.
+    const opened = [...clients];
+    return opened
+      .slice(opened.findIndex(([other]) => other === socket) + 1)
+      .some(([, later]) => later.clientId === clientId && later.sessionId === sessionId);
+  }
 
   /** The device behind a socket, if the session it is connected to opens the shared history to it. */
   const conversationReader = (data: SocketData) =>
@@ -5367,6 +5383,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               options.isPhoneCallSession?.(init.sessionId) === true;
             let epoch: number;
             try {
+              if (isOutrun(socket, init.sessionId))
+                throw new Error("This app has connected again in the meantime");
               // Reject a future cursor before the new epoch can supersede an active call.
               // Read the actual replay after commit so it includes events arriving during setup.
               if (init.mode === "resume" && init.afterSequence > 0) {
@@ -5484,6 +5502,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 }
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
+                // Older apps of enrolled devices do not know the code and could connect in a loop.
+                if (data.principal.kind === "admin" && prior.principal.kind === "admin")
+                  try {
+                    previous.close(CONTROL_TAKEN_OVER.code, CONTROL_TAKEN_OVER.reason);
+                  } catch {
+                    /* closed concurrently */
+                  }
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
             notifyDecisionWaiters();
