@@ -15,7 +15,13 @@ import { refreshScopedPointers } from "./context-pointer-sources.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
-import { onLegReadsWithdrawn, recordLegReads } from "./leg-reads.ts";
+import {
+  lendLegReads,
+  onLegReadsWithdrawn,
+  recordLegReads,
+  settleLentReads,
+  type InstructedWork,
+} from "./leg-reads.ts";
 import {
   append,
   excludeTask,
@@ -1502,7 +1508,7 @@ async function readJob(local: ReturnType<typeof fixture>) {
   const shown = () => ledger.contextPointers.listPointers("friday", { kinds: ["t3_thread"] });
   const read = (sessionId: string, pointers: ReturnType<typeof shown>) =>
     recordLegReads(ledger.database, { sessionId, threadId: `${sessionId}/1` }, pointers);
-  const open = () => read("friday", shown());
+  const open = (sessionId = "friday") => read(sessionId, shown());
   open();
 
   return {
@@ -1517,7 +1523,8 @@ async function readJob(local: ReturnType<typeof fixture>) {
       during("status", from).invoke("coding_status", { jobId }, call("status")),
     stop: () => during("stop").invoke("coding_cancel", { jobId }, call("stop")),
     /** The session of the job reads something that another session can take back. */
-    readSource: () => read("voice-1", [saveCall(ledger, "source", "a surprise")]),
+    readSource: (sessionId = "source") =>
+      read("voice-1", [saveCall(ledger, sessionId, "a surprise")]),
     traces: () =>
       ledger.database
         .query(`
@@ -1612,4 +1619,66 @@ test("an instruction that may have arrived is not sent again once its source is 
     data: { job: "open", earlierInstruction: "unknown" },
   });
   expect(sent()).toBe(before);
+});
+
+test("whoever read a coding thread while its instruction was uncertain keeps that only if it arrived", async () => {
+  for (const settled of ["arrived", "refused", "never known"] as const) {
+    using local = fixture();
+    const job = await readJob(local);
+    startSession(local.ledger, "third");
+    startSession(local.ledger, "saturday");
+    job.readSource("third");
+    await job.steer("certain");
+    job.readSource();
+    local.fail.send = "ambiguous";
+    await job.steer("uncertain");
+    job.open("saturday");
+    job.open();
+
+    if (settled === "refused") local.fail.send = "definite";
+    else delete local.fail.send;
+    if (settled === "never known") await job.stop();
+    else {
+      job.lane[Symbol.dispose]();
+      await local.lane();
+    }
+    clearSession(local.ledger, "source");
+    const cut = () => job.withdrawn.filter((thread) => /day/.test(thread)).toSorted();
+    expect([settled, cut()]).toEqual([
+      settled,
+      settled === "refused" ? [] : ["friday/1", "saturday/1"],
+    ]);
+
+    // What the thread certainly was told of another session is not forgotten with it.
+    job.withdrawn.length = 0;
+    clearSession(local.ledger, "third");
+    if (settled === "refused") expect(cut()).toEqual(["friday/1", "saturday/1"]);
+  }
+});
+
+test("a reader stays uncertain while one of two coding threads may have the source", async () => {
+  using local = fixture();
+  const { database } = local.ledger;
+  const job = await readJob(local);
+  job.readSource();
+  const uncertain = () =>
+    database
+      .query("SELECT thread_id FROM leg_reads WHERE uncertain = 1 ORDER BY thread_id")
+      .all()
+      .map((row) => (row as { thread_id: string }).thread_id);
+  const thread = { sessionId: "voice-1", threadId: "voice-1/1" };
+  const [first, second] = ["worker-thread", "other-thread"].map((refId) => ({
+    kind: "t3_thread" as const,
+    refId,
+  })) as [InstructedWork, InstructedWork];
+  lendLegReads(database, thread, first, true);
+  lendLegReads(database, thread, second, true);
+  job.open();
+  expect(uncertain()).toEqual(["friday/1", "t3_thread:other-thread", "t3_thread:worker-thread"]);
+  settleLentReads(database, first, false);
+  expect(uncertain()).toEqual(["friday/1", "t3_thread:other-thread"]);
+  settleLentReads(database, second, false);
+  expect(uncertain()).toEqual([]);
+  clearSession(local.ledger, "source");
+  expect(job.withdrawn).toEqual(["voice-1/1"]);
 });

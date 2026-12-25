@@ -45,6 +45,7 @@ export type WithdrawnRead = Thread & { helper?: string };
 
 const workThread = ({ kind, refId }: { kind: string; refId: string }) => `${kind}:${refId}`;
 const isWorkThread = /^(subagent|t3_thread):(.+)$/s;
+const IS_WORK = "(thread_id GLOB 'subagent:*' OR thread_id GLOB 't3_thread:*')";
 
 const listeners = new WeakMap<Database, Set<(withdrawn: WithdrawnRead) => void>>();
 /** What the open transaction withdrew, by thread. */
@@ -87,7 +88,7 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
 
 /**
  * Records what a thread is about to open, together with what that work was given by others. What is
- * the session's own is not recorded.
+ * the session's own is not recorded, and what the work may never have been given stays uncertain.
  */
 export function recordLegReads(
   database: Database,
@@ -101,12 +102,13 @@ export function recordLegReads(
       WHERE voice_session_id = ? AND thread_generation = ?
     `)
     .get(threadId.slice(0, slash), Number(threadId.slice(slash + 1)))!;
-  // The first read counts, so a later one changes nothing.
+  // The first read counts, so a later one changes nothing but what was uncertain.
   const record = database.query(`
-    INSERT OR IGNORE INTO leg_reads
+    INSERT INTO leg_reads
     SELECT ?1, ?2, ?3, ?4, ?5, 0 WHERE ?4 <> ?1
-    UNION SELECT ?1, ?2, ?3, source_session_id, pointer_id, 0 FROM leg_reads
+    UNION SELECT ?1, ?2, ?3, source_session_id, pointer_id, uncertain FROM leg_reads
       WHERE thread_id = ?6 AND source_session_id <> ?1
+    ON CONFLICT DO UPDATE SET uncertain = min(uncertain, excluded.uncertain)
   `);
   database.transaction(() => {
     for (const { pointerId, parentSessionId, ...work } of opened)
@@ -131,15 +133,25 @@ export function lendLegReads(
     .run(sessionId, workThread(work), Number(uncertain), threadId);
 }
 
-/** Settles what `lendLegReads` recorded as uncertain. */
+/** Settles what `lendLegReads` recorded as uncertain, also for those who read the work meanwhile. */
 export function settleLentReads(database: Database, work: InstructedWork, arrived: boolean): void {
-  database
-    .query(
-      arrived
-        ? "UPDATE leg_reads SET uncertain = 0 WHERE thread_id = ? AND uncertain = 1"
-        : "DELETE FROM leg_reads WHERE thread_id = ? AND uncertain = 1",
+  const threadId = workThread(work);
+  const unsure = database
+    .query<{ pointer_id: string }, [string]>(
+      "SELECT pointer_id FROM leg_reads WHERE thread_id = ? AND uncertain = 1",
     )
-    .run(workThread(work));
+    .all(threadId);
+  // A reader may have it of other work too, whose own instruction is still uncertain.
+  const settle = database.query(
+    arrived
+      ? `UPDATE leg_reads SET uncertain = 0 WHERE pointer_id = ?1 AND uncertain = 1
+           AND (thread_id = ?2 OR NOT ${IS_WORK})`
+      : `DELETE FROM leg_reads WHERE pointer_id = ?1 AND uncertain = 1
+           AND (thread_id = ?2 OR NOT ${IS_WORK} AND NOT EXISTS (
+             SELECT 1 FROM leg_reads
+             WHERE pointer_id = ?1 AND uncertain = 1 AND thread_id <> ?2 AND ${IS_WORK}))`,
+  );
+  for (const { pointer_id } of unsure) settle.run(pointer_id, threadId);
 }
 
 /** What a thread opened or was given names every source, so nothing has to be followed further. */
