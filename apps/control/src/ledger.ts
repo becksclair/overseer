@@ -1051,6 +1051,9 @@ export const endedBeforeSend = ({
         },
 });
 
+/** What a late delivery carries, and the candidate that it was made from if it says. */
+export type LateResult = { candidateId?: string | undefined; information: string };
+
 export class Ledger {
   readonly database: Database;
   readonly #initialSettings: VoiceSettings;
@@ -6514,16 +6517,19 @@ export class Ledger {
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "explicitly_retrieved");
       if (!claimed) return null;
       this.recordLateOutcomeDecisionInside("explicitly_retrieved");
-      return this.enqueueClientDeliveryInside({
-        deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        expectedThreadGeneration: request.expectedThreadGeneration,
-        expectedContextEpoch: request.expectedContextEpoch,
-        payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
-      });
+      return this.enqueueClientDeliveryInside(
+        {
+          deliveryId,
+          voiceSessionId: request.voiceSessionId,
+          recipientId: request.recipientId,
+          owner: request.owner,
+          connectionEpoch: request.connectionEpoch,
+          expectedThreadGeneration: request.expectedThreadGeneration,
+          expectedContextEpoch: request.expectedContextEpoch,
+          payload: { kind: "late_outcome", outcome: this.lateOutcomeMaterialization(claimed) },
+        },
+        claimed.candidateId,
+      );
     });
   }
 
@@ -6587,22 +6593,25 @@ export class Ledger {
       const claimed = this.claimLateOutcomeInside(row.candidate_id, "presented");
       if (!claimed) return null;
       this.recordLateOutcomeDecisionInside("eligible");
-      return this.enqueueClientDeliveryInside({
-        deliveryId,
-        voiceSessionId: request.voiceSessionId,
-        recipientId: request.recipientId,
-        owner: request.owner,
-        connectionEpoch: request.connectionEpoch,
-        expectedThreadGeneration: request.expectedThreadGeneration,
-        expectedContextEpoch: request.expectedContextEpoch,
-        payload: {
-          kind: "late_outcome",
-          outcome: {
-            ...this.lateOutcomeMaterialization(claimed),
-            presentation: "automatic_reentry",
+      return this.enqueueClientDeliveryInside(
+        {
+          deliveryId,
+          voiceSessionId: request.voiceSessionId,
+          recipientId: request.recipientId,
+          owner: request.owner,
+          connectionEpoch: request.connectionEpoch,
+          expectedThreadGeneration: request.expectedThreadGeneration,
+          expectedContextEpoch: request.expectedContextEpoch,
+          payload: {
+            kind: "late_outcome",
+            outcome: {
+              ...this.lateOutcomeMaterialization(claimed),
+              presentation: "automatic_reentry",
+            },
           },
         },
-      });
+        claimed.candidateId,
+      );
     });
   }
 
@@ -8271,7 +8280,14 @@ export class Ledger {
     return this.transaction(() => this.enqueueClientDeliveryInside(request));
   }
 
-  private enqueueClientDeliveryInside(request: ClientDeliveryEnqueue): {
+  /**
+   * `candidateId` names what a late delivery carries. It is stored with the payload, which a client
+   * gets without it.
+   */
+  private enqueueClientDeliveryInside(
+    request: ClientDeliveryEnqueue,
+    candidateId?: string,
+  ): {
     duplicate: boolean;
     delivery: ClientDelivery;
   } {
@@ -8342,10 +8358,10 @@ export class Ledger {
         delivery.contextEpoch,
         delivery.cursor,
         delivery.payload.kind,
-        JSON.stringify(delivery.payload),
+        JSON.stringify({ ...delivery.payload, ...(candidateId && { candidateId }) }),
         delivery.createdAt,
       );
-    return { duplicate: false, delivery: this.handOut(delivery) };
+    return { duplicate: false, delivery: this.handOut(delivery, candidateId) };
   }
 
   recoverPendingLateOutcomeDeliveries(input: unknown): ClientDelivery[] {
@@ -8611,31 +8627,37 @@ export class Ledger {
    * Told of a late result as it is handed out to a client, before the client has it. The runtime
    * limits the call that hears it.
    */
-  onLateResult: (sessionId: string, information: string) => void = () => {};
+  onLateResult: (sessionId: string, result: LateResult) => void = () => {};
 
   /**
-   * The tasks whose result a late delivery carries. It names none, so its words find them. One from
-   * before a Reset is not among them: it can limit nothing that was said since.
+   * The tasks whose result a late delivery carries. A delivery stored by an earlier version, or
+   * enqueued by another route, names no candidate, so there its words find every task that it can
+   * be of. One from before a Reset is not among them: it can limit nothing that was said since.
    */
-  lateResultTasks(sessionId: string, information: string): string[] {
+  lateResultTasks(sessionId: string, { candidateId, information }: LateResult): string[] {
     const { through } = readCleared(this.database, sessionId);
     return this.database
       .query<{ taskId: string }, [string, string, number]>(`
         SELECT task_id AS taskId FROM late_outcome_candidates
-        WHERE session_id = ? AND information = ? AND terminal_event_sequence > ?
+        WHERE session_id = ? AND ${candidateId ? "candidate_id" : "information"} = ?
+          AND terminal_event_sequence > ?
       `)
-      .all(sessionId, information, through)
+      .all(sessionId, candidateId ?? information, through)
       .map(({ taskId }) => taskId);
   }
 
   /** Every delivery that a client is given passes here. */
-  private handOut(delivery: ClientDelivery): ClientDelivery {
+  private handOut(delivery: ClientDelivery, candidateId?: string): ClientDelivery {
     if (delivery.payload.kind === "late_outcome")
-      this.onLateResult(delivery.voiceSessionId, delivery.payload.outcome.information);
+      this.onLateResult(delivery.voiceSessionId, {
+        candidateId,
+        information: delivery.payload.outcome.information,
+      });
     return delivery;
   }
 
   private mapClientDelivery(row: ClientDeliveryRow): ClientDelivery {
+    const { candidateId, ...payload } = JSON.parse(row.payload_json) as { candidateId?: string };
     return this.handOut(
       clientDeliverySchema.parse({
         schemaVersion: CLIENT_DELIVERY_SCHEMA_VERSION,
@@ -8647,9 +8669,10 @@ export class Ledger {
         threadGeneration: row.thread_generation,
         contextEpoch: row.context_epoch,
         cursor: row.cursor,
-        payload: JSON.parse(row.payload_json),
+        payload,
         createdAt: row.created_at,
       }),
+      candidateId,
     );
   }
 

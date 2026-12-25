@@ -2058,6 +2058,49 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test("a late delivery says which task its result is of, also when another reads the same", () => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startCoordinatorParent(ledger);
+    const originEventSequence = ledger.sessionEventSequence("session-1");
+    const terminal = ledger.appendTaskEvent("command-1", {
+      eventId: "terminal",
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskCompleted",
+      payload: { summary: "Done." },
+    });
+    ledger.recoverEligibleDelegations();
+    ledger.createLateOutcomeCandidate(
+      lateOutcomeRequest(terminal.sequence, { originEventSequence }),
+    );
+    ledger.database.run(`
+      INSERT INTO late_outcome_candidates
+      SELECT 'another', session_id, delegation_id, 'another-task', terminal_event_sequence,
+        origin_event_sequence, policy_version, thread_generation, context_epoch, outcome_kind,
+        terminal_kind, information, information_utf8_bytes, state, created_at, updated_at,
+        claimed_at
+      FROM late_outcome_candidates
+    `);
+    const told: string[][] = [];
+    ledger.onLateResult = (sessionId, result) =>
+      told.push(ledger.lateResultTasks(sessionId, result));
+    const request = {
+      ...clientDeliveryFence(epoch),
+      requestId: "00000000-0000-4000-8000-000000000001",
+      candidateId: "candidate-1",
+      delegationId: "delegation-1",
+      taskId: "task-1",
+      terminalEventSequence: terminal.sequence,
+    };
+    const { delivery } = ledger.claimLatestLateOutcomeReentry(request, "command-1")!;
+    // It is read again from the ledger, as after a restart, and the client is told no more for it.
+    const again = ledger.clientDeliveries({ ...clientDeliveryFence(epoch), afterCursor: 0 });
+    expect(again.deliveries).toEqual([delivery]);
+    expect(told).toEqual([["task-1"], ["task-1"]]);
+    expect(JSON.stringify(delivery.payload)).not.toContain("candidate");
+    ledger.close();
+  });
+
   test("what was handed out before a Reset is not told after it, and limits no call", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startCoordinatorParent(ledger);
@@ -2081,7 +2124,8 @@ describe("SQLite ledger", () => {
       taskId: "task-1",
       terminalEventSequence: terminal.sequence,
     };
-    const limiting = () => ledger.lateResultTasks("session-1", "The kayak is ordered.");
+    const limiting = () =>
+      ledger.lateResultTasks("session-1", { information: "The kayak is ordered." });
     const { delivery } = ledger.claimLatestLateOutcomeReentry(request, "command-1")!;
     expect(limiting()).toEqual(["task-1"]);
     ledger.acknowledgeClientDelivery({

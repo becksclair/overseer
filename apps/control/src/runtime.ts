@@ -1984,10 +1984,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, cause));
     lateResults.delete(sessionId);
   };
-  ledger.onLateResult = (sessionId, information) => {
+  ledger.onLateResult = (sessionId, result) => {
     const sources = joinSources(
       ledger
-        .lateResultTasks(sessionId, information)
+        .lateResultTasks(sessionId, result)
         .map((id) => recordedSources(ledger.database, sessionId, id)),
     );
     if (areNamed(sources)) return;
