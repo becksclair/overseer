@@ -1248,6 +1248,8 @@ try {
     await closeApp();
   } else if (whatsapp) {
     await mkdir("test-results", { recursive: true });
+    // The preview of the message lies over the grip.
+    await page.locator("#chat-drawer-toggle").press("Enter");
     const arrival = page.locator(".phone-inbox-arrival");
     await arrival.waitFor({ timeout: 6000 });
     await arrival.click();
