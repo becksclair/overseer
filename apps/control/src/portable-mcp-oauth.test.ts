@@ -1,3 +1,4 @@
+import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -9,6 +10,7 @@ import {
   getPortableMcpOAuthStatus,
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
+  renewExpiredSignIn,
   requestedScopesForAuth,
   shareTokenRefreshes,
   startPortableMcpOAuthConnect,
@@ -487,4 +489,55 @@ test("a spent refresh token keeps its answer, and one that still works is sent a
   ]);
   expect(await refresh("lasting")).toBe("access-3");
   expect(sent).toEqual(["one-time", "lasting", "lasting"]);
+});
+
+test("a request that hears of its expired token during a renewal does not start another", async () => {
+  const mcp = "https://plugin.example.test/mcp";
+  const authorizationServer = "https://auth.example.test";
+  // The second request hears at every step of the first one's renewal.
+  for (let late = 0; late < 100; late++) {
+    let renewals = 0;
+    const issue = () => ({
+      access_token: `access-${renewals}`,
+      refresh_token: `refresh-${renewals}`,
+      token_type: "Bearer",
+      issuer: authorizationServer,
+    });
+    let tokens = issue();
+    const provider = {
+      redirectUrl: "https://overseer.example.test/callback",
+      clientMetadata: { redirect_uris: [] },
+      clientInformation: async () => ({ client_id: "client", issuer: authorizationServer }),
+      discoveryState: async () => ({
+        authorizationServerUrl: authorizationServer,
+        resourceMetadata: { resource: mcp },
+        authorizationServerMetadata: {
+          issuer: authorizationServer,
+          authorization_endpoint: `${authorizationServer}/authorize`,
+          token_endpoint: `${authorizationServer}/token`,
+          response_types_supported: ["code"],
+        },
+      }),
+      tokens: async () => tokens,
+      saveTokens: async (saved: typeof tokens) => void (tokens = saved),
+    } as unknown as OAuthClientProvider;
+    const request = renewExpiredSignIn(provider, mcp, async (resource, init) => {
+      if (String(resource) !== mcp) {
+        renewals += 1;
+        return Response.json(issue());
+      }
+      const sent = new Headers(init?.headers).get("authorization");
+      if (sent === "Bearer access-0" && init?.body === "late")
+        for (let step = 0; step < late; step++) await Promise.resolve();
+      return new Response(null, {
+        status: sent === `Bearer access-${Math.max(renewals, 1)}` ? 200 : 401,
+      });
+    });
+    const answers = await Promise.all(
+      ["first", "late"].map((body) =>
+        request(mcp, { method: "POST", body, headers: { authorization: "Bearer access-0" } }),
+      ),
+    );
+    expect([late, renewals, ...answers.map(({ status }) => status)]).toEqual([late, 1, 200, 200]);
+  }
 });

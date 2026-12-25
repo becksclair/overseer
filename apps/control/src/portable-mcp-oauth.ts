@@ -401,6 +401,13 @@ export function renewExpiredSignIn(
   serverUrl: string,
   baseFetch: FetchLike,
 ): FetchLike {
+  let last: Promise<unknown> = Promise.resolve();
+  /** One after another, so that each renewal sees what the one before it saved. */
+  const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    const turn = last.then(work, work);
+    last = turn;
+    return turn;
+  };
   return async (resource, init) => {
     // Closing a connection is not worth a renewal that a shutdown could cut off before it is saved.
     if (init?.method === "DELETE") return baseFetch(resource, init);
@@ -412,9 +419,12 @@ export function renewExpiredSignIn(
       const sent = headers.get("authorization");
       if (response.status !== 401 || !sent) return response;
 
-      let tokens = await provider.tokens();
-      if (sent === `Bearer ${tokens?.access_token}`) {
-        if (!tokens?.refresh_token) return response;
+      const tokens = await inTurn(async () => {
+        init?.signal?.throwIfAborted();
+        const saved = await provider.tokens();
+        // Another request has renewed it.
+        if (sent !== `Bearer ${saved?.access_token}`) return saved;
+        if (!saved?.refresh_token) return undefined;
         if (renewed) {
           throw new StreamableHTTPError(401, "Server returned 401 after successful authentication");
         }
@@ -424,8 +434,8 @@ export function renewExpiredSignIn(
           fetchFn: baseFetch,
         });
         renewed = true;
-        tokens = await provider.tokens();
-      }
+        return provider.tokens();
+      });
       if (!tokens) return response;
 
       await response.body?.cancel();
