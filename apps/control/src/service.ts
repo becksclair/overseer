@@ -353,6 +353,7 @@ import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
+import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -673,6 +674,8 @@ export type ControlServiceOptions = {
   onApprovalScreen?: (sessionId: string) => void;
   /** The sessions with a call that is up, starting or reconnecting. */
   callsUp?: () => readonly string[];
+  /** The calls that a restart would end. One whose hang-up the provider has yet to confirm is none. */
+  liveCalls?: () => readonly LiveCall[];
   cardAlertTiming?: CardAlertTiming;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
@@ -1999,7 +2002,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     currentDispatchScope(expected) !== undefined;
   /**
    * Whether the app that asked was also the last to have the conversation. What a request may read
-   * and do by itself needs this: a reconnect of that app keeps it, and a takeover ends it.
+   * and do by itself needs this: a reconnect of that app keeps it, and a takeover by another one
+   * suspends it.
    */
   const heldByAsker = (expected: DaemonToolScope) =>
     currentDispatchScope(expected)?.ownerId === expected.ownerId;
@@ -4169,7 +4173,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
             });
           }
         }
-        return json({ nowMs, devices: [...byId.values()] });
+        const losesWork =
+          !!options.btw?.isActive?.() ||
+          restartEndsWork(ledger.database, nowMs, options.liveCalls?.() ?? [], (sessionId) =>
+            // A question does not expire, so it holds nothing up by itself.
+            openCards(sessionId).some(({ card }) => "expiresAt" in card),
+          );
+        return json({ nowMs, devices: [...byId.values()], losesWork });
       }
       const handoffMatch =
         /^\/v1\/android\/devices\/self\/handoffs(?:\/([a-f0-9-]{36})(\/ack)?)?$/.exec(url.pathname);
@@ -7424,6 +7434,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
           ? createReminderTool
           : undefined;
+      // A coding call without a card needs the app that asked too, which may be away.
+      const codesAlone = () => cardsContinue() && stillBound();
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
       const coding =
@@ -7439,7 +7451,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   !pluginApprovals.currentCard(expected) &&
                   daemonTools.currentCard(expected, expected)?.state !== "pending",
                 refreshCards,
+                codesAlone,
               ),
+              codesAlone,
             )
           : undefined;
       const desktopBrainTools = desktopBrain

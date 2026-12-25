@@ -408,6 +408,8 @@ export function createCodingWorkerLane(options: {
       expected: DaemonToolScope,
       isCurrentRun: () => boolean,
       consent?: CodingConsent,
+      /** What a call without an approved card needs too. */
+      mayActAlone = isCurrentRun,
     ): OperatorToolBinding | undefined {
       if (!offered) return;
       if (
@@ -474,16 +476,14 @@ export function createCodingWorkerLane(options: {
               if (typeof current === "string") return { kind: "result", status: current };
               const mayClassify = firstAction;
               firstAction = false;
-              if (
-                !(await consent(action.data, current, {
-                  sources,
-                  mayClassify,
-                  signal: call.signal,
-                }))
-              )
-                return denied("Coding action was not authorized");
+              const given = await consent(action.data, current, {
+                sources,
+                mayClassify,
+                signal: call.signal,
+              });
+              if (!given) return denied("Coding action was not authorized");
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
-              return await serial(() => run(name, action.data.args, call));
+              return await serial(() => run(name, action.data.args, call, given === "approved"));
             });
           } catch (error) {
             if (error instanceof LaneClosed) return denied("Coding workers have shut down");
@@ -495,9 +495,11 @@ export function createCodingWorkerLane(options: {
         name: string,
         args: unknown,
         { toolCallId, signal, untrustedSources }: Parameters<OperatorToolBinding["invoke"]>[2],
+        isApproved = false,
       ) {
         const active = () => !disposed && !signal?.aborted && isCurrentRun();
-        if (!active() || !available.some((tool) => tool.name === name))
+        const mayAct = () => active() && (isApproved || mayActAlone());
+        if (!mayAct() || !available.some((tool) => tool.name === name))
           return denied("Tool binding is no longer active");
         // Consent can take minutes. Refuse a stale destination before a steer or
         // stop can change the stored job, including any pending instruction.
@@ -509,7 +511,7 @@ export function createCodingWorkerLane(options: {
             current === "rejected" ||
             !sameTarget(target, current) ||
             (name === "coding_steer" && !current.canSend) ||
-            !active()
+            !mayAct()
           )
             return denied("Coding action is no longer available");
           verified = current;
@@ -524,7 +526,7 @@ export function createCodingWorkerLane(options: {
               current === "rejected" ||
               !current.canSend ||
               !sameTarget(target, current) ||
-              !active()
+              !mayAct()
             )
               return denied("Coding workers are unavailable");
             const jobId = randomUUID();
@@ -570,7 +572,7 @@ export function createCodingWorkerLane(options: {
               text: input.data.task,
               taskId: expected.taskId,
               dispatchId: expected.dispatchId,
-              authorized: active,
+              authorized: mayAct,
             });
             if (delivered === "stale") {
               // Never submitted, so the idle thread needs no stop.
@@ -612,15 +614,15 @@ export function createCodingWorkerLane(options: {
             // Each operation checks its own binding. A normal status read needs just one check.
             if (job.stock_full_access && job.state === "open" && job.send_id) await deliver(job);
             if (job.stock_full_access && job.state === "cancelling") await stop(job);
-            if (!active()) return denied("Tool binding is no longer active");
+            if (!mayAct()) return denied("Tool binding is no longer active");
             job = row(job.job_id)!;
             const worker =
               job.stock_full_access && job.state !== "manual"
-                ? await readBound(job, active).catch((error: unknown) => {
+                ? await readBound(job, mayAct).catch((error: unknown) => {
                     if (error instanceof LaneClosed) throw error;
                   })
                 : undefined;
-            if (!active()) return denied("Tool binding is no longer active");
+            if (!mayAct()) return denied("Tool binding is no longer active");
             job = row(job.job_id)!;
             return {
               kind: "untrusted",
@@ -645,7 +647,7 @@ export function createCodingWorkerLane(options: {
               text: input.data.message,
               taskId: expected.taskId,
               dispatchId: expected.dispatchId,
-              authorized: active,
+              authorized: mayAct,
             });
             if (delivered === "refused" || delivered === "stale" || delivered === "unknown")
               return denied("The coding worker did not receive it");
