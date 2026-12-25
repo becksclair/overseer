@@ -135,6 +135,12 @@ import {
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
+import {
+  drawsOnOutside,
+  joinLate,
+  readSaidElsewhere,
+  readTypedElsewhere,
+} from "./said-elsewhere.ts";
 import { SessionPlanStore } from "./session-plan-store.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -1985,6 +1991,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     !liveCallId(task.sessionId) &&
     !task.transcriptTail &&
     !ledger.delegationForTask(task.sessionId, task.taskId);
+  /** For a request that the owner typed: what was said on other devices and on calls meanwhile. */
+  const saidElsewhere = ({ sessionId, taskId: asked }: TaskDispatch, threadGeneration: number) => {
+    if (ledger.delegationForTask(sessionId, asked) || !canPeekContext(sessionId)) return;
+    return (told: readonly unknown[]) => {
+      try {
+        return readSaidElsewhere(
+          ledger.database,
+          {
+            sessionId,
+            threadId: `${sessionId}/${threadGeneration}`,
+            // The request brings what is said on a call that is up here.
+            withoutOwnCalls: liveCallId(sessionId) !== undefined,
+            timeZone: options.ownerClock?.timeZone,
+          },
+          told,
+        );
+      } catch (error) {
+        // It is not noted as told, so the next request tells it.
+        options.onError?.(error);
+      }
+    };
+  };
   /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
   const mayBriefSession = (sessionId: string) => {
     const generation = ledger.operatorGeneration(sessionId);
@@ -4856,6 +4884,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   return workerResults;
                 }
               : undefined;
+          const readSaid =
+            driverOf(operator.target) === "brain" &&
+            currentTrustTier === "owner" &&
+            !lookup &&
+            generation
+              ? saidElsewhere(claimed, generation)
+              : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline
@@ -4958,7 +4993,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ]);
               result = await operator.dispatch(cued, {
                 ...taskContext(claimed, operator, currentTrustTier),
-                ...(readResults && { background: readResults }),
+                background: (told) => joinLate(readSaid?.(told), readResults?.()),
                 ...(currentTrustTier === "owner" &&
                   foregroundTools &&
                   !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
@@ -7429,6 +7464,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (ownerBriefing?.diagnosticSummary) {
                 console.log(`Owner briefing attached: ${ownerBriefing.diagnosticSummary}`);
               }
+              const readTyped = (allowOutside: boolean) => {
+                if (!ambient || analysisSwap || !canPeekContext(sessionId)) return;
+                try {
+                  return readTypedElsewhere(ledger.database, {
+                    sessionId,
+                    locale: personaLanguage(persona),
+                    timeZone: callDevice?.timeZone ?? options.ownerClock?.timeZone,
+                    allowOutside,
+                  });
+                } catch (error) {
+                  // The call starts without it.
+                  options.onError?.(error);
+                }
+              };
+              let typed = readTyped(true);
               // The gateway may wait before it sends, so `current` below takes this again right
               // then, with what is recorded for it.
               let captured = {
@@ -7450,6 +7500,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const privateStartup = Boolean(
                 surroundings.location ||
                 ownerBriefing?.hasUntrustedExternal ||
+                (typed && drawsOnOutside(typed.sources)) ||
                 existingConnection?.privateStartup ||
                 recoveringMediaConnection?.privateStartup ||
                 analysisSwap !== undefined,
@@ -7510,9 +7561,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const locale = personaLanguage(persona);
                 const contracts = personaContracts(locale);
                 const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
-                const briefing = ownerBriefing?.instructionsBlock;
-                return briefing ? `${base}\n\n${briefing}` : base;
+                return [base, ...startBriefing()].join("\n\n");
               };
+              const startBriefing = () =>
+                [ownerBriefing?.instructionsBlock, typed?.text].filter(
+                  (part) => part !== undefined,
+                );
               /** An earlier connection of this call held what may not be named, or was Reset. */
               const isLimited = () =>
                 later.callId !== undefined &&
@@ -7532,6 +7586,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
                     ambientSources(ledger.database, sessionId, about, items),
                   ),
+                  typed?.sources ?? [],
                 ];
                 isUnrecorded ||= parts.includes("unknown");
                 return asCarried(joinSources(parts.filter((sources) => sources !== "unknown")));
@@ -7565,9 +7620,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     ownerBriefing,
                     ambient.slots.states(),
                   );
+                typed = readTyped(privateStartup);
                 return {
                   effectiveLiveInstructions: ownerInstructions(),
-                  briefing: ownerBriefing?.instructionsBlock ?? "",
+                  briefing: startBriefing().join("\n\n"),
                   ...startContext(),
                   contextSnapshot: captured.snapshot,
                   ...priorDialogueAge(),
@@ -7794,7 +7850,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   voiceSessionId: sessionId,
                   providerSessionId: call.providerSessionId,
                 };
-                if (!noteTold(told, recapsOf(ownerBriefing?.included.get("episodes")), briefedAt))
+                const heard = [
+                  ...recapsOf(ownerBriefing?.included.get("episodes")),
+                  ...(typed?.sessions ?? []),
+                ];
+                if (typed) nextConnection.heardOthers = true;
+                if (!noteTold(told, heard, briefedAt))
                   throw new Error("What the call was told could not be recorded");
                 connection = nextConnection;
                 if (!analysisSwap && settings.state !== "applied")

@@ -29,7 +29,7 @@ const ready = new WeakSet<Database>();
 export const createLegReads = (database: Database) => void database.exec(TABLE);
 
 /** Without the main conversation there is no table, and nothing of another leg to be read. */
-function hasLegReads(database: Database): boolean {
+export function hasLegReads(database: Database): boolean {
   if (ready.has(database)) return true;
   const isThere =
     database.query("SELECT 1 FROM sqlite_master WHERE name = 'leg_reads'").get() !== null;

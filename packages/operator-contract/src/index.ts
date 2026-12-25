@@ -417,6 +417,19 @@ export type OperatorToolBinding = {
   getSkillOverride?: () => OperatorSkillExecutionOverride | undefined;
 };
 
+/** What the host adds to a prompt at the moment that it is admitted. */
+export type LateBackground = {
+  text: string;
+  sources: Sources;
+  /**
+   * What the thread knows once it has this text, in the host's own terms. It is recorded with the
+   * prompt and given back to later reads for as long as the thread has the text.
+   */
+  told?: unknown;
+  /** What the text counts as when a tool asks what is behind a call. It is `background` by default. */
+  untrusted?: readonly ("background" | "transcript")[];
+};
+
 /** Live authority for this dispatch only. A reconciled action never carries it. */
 export type OperatorDispatchContext = {
   /** Owner rules for this foreground run, read at inference time and never journaled. */
@@ -428,9 +441,10 @@ export type OperatorDispatchContext = {
   isChat?: true;
   /**
    * Background read when the prompt is admitted, after the credential check, and added to the
-   * action's own. What was withdrawn during that wait stays out.
+   * action's own. What was withdrawn during that wait stays out. `told` is what earlier reads
+   * recorded with the prompts that this thread still has, oldest first.
    */
-  background?: () => { text: string; sources: Sources } | undefined;
+  background?: (told: readonly unknown[]) => LateBackground | undefined;
   /** Billing attribution only, never included in the model's prompt. */
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   /** The owner's call that is up now. What was read during it stays in the context until it ends. */

@@ -1,0 +1,199 @@
+/**
+ * The owner has one conversation with her, whatever device it goes on. What was said on one is known
+ * on the others, on the real daemon runtime with scripted models.
+ */
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { LiveCallStart } from "@overseer/provider-openai";
+import type { Sources } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { enrollPhone, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { excludeTask, reset } from "./main-conversation-fixture.ts";
+import { ControlSocket, FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const MAC = "mac";
+const PHONE = "phone";
+const HANDSET = "handset";
+
+async function devices() {
+  const realtime = new FakePhoneRealtime();
+  const work = await startTypedWork({ openAiRealtime: realtime });
+  enrollPhone(work.ledger, HANDSET);
+  const onPhone = () => work.owner(PHONE, HANDSET);
+  const onMac = () => work.owner(MAC);
+  /** What a call was told as it was offered to the provider. */
+  const told = () => {
+    const input = realtime.created.at(-1)! as (typeof realtime.created)[number] & {
+      current?: () => LiveCallStart;
+    };
+    return {
+      first: input.persona.effectiveLiveInstructions,
+      offered: () => input.current?.()?.effectiveLiveInstructions,
+    };
+  };
+  /** Sends the owner's words and does not wait for the answer. */
+  const ask = ({ socket }: Awaited<ReturnType<typeof onMac>>, sessionId: string, id: string) => {
+    const source = sessionId === PHONE ? "android" : "desktop";
+    socket.send({ ...task(sessionId, socket.epoch, id, `Request ${id}`), source });
+  };
+  /** A call on the session, with what was said on it, that then ends. */
+  const callOn = async (
+    sessionId: string,
+    epoch: number,
+    said: readonly [role: "user" | "assistant", text: string, sources?: Sources][],
+  ) => {
+    await openCall(work.runtime, sessionId, epoch);
+    const call = { voiceSessionId: sessionId, providerSessionId: `rtc_${sessionId}` };
+    for (const [index, [role, text, sources = []]] of said.entries())
+      await work.runtime.recordVoiceTurn({ ...call, role, text, sources, startMs: index * 1_000 });
+    await fetch(`http://127.0.0.1:${work.runtime.port}/v1/openai/calls`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sessionId, connectionEpoch: epoch }),
+    });
+  };
+  return { ...work, work, realtime, onPhone, onMac, told, ask, callOn };
+}
+
+const count = (text: string, words: string) => text.split(words).length - 1;
+
+test("what is typed on one device is known on the other, once, also after a restart", async () => {
+  const { work, onMac, onPhone } = await devices();
+  let [mac, phone] = [await onMac(), await onPhone()];
+  await phone.say("p1", "Dinner with Nora is on Saturday", [], []);
+  const [first] = await mac.say("m1", "What do I cook?", [], []);
+  expect(count(first!.text, "Owner: Dinner with Nora is on Saturday")).toBe(1);
+  // Nothing is new, and what was told before stays in the thread.
+  const [second] = await mac.say("m2", "And for dessert?", [], []);
+  expect(count(second!.text, "BEGIN WHAT WAS SAID ELSEWHERE")).toBe(1);
+
+  const [back] = await phone.say("p2", "Where were we?", [], []);
+  for (const words of ["Owner: What do I cook?", "Owner: And for dessert?"])
+    expect(count(back!.text, words)).toBe(1);
+  expect(back!.text).not.toContain("Owner: Dinner with Nora is on Saturday");
+
+  await work.restart();
+  [mac, phone] = [await onMac(), await onPhone()];
+  const [third] = await mac.say("m3", "Is there a recipe?", [], []);
+  expect(count(third!.text, "Owner: Dinner with Nora is on Saturday")).toBe(1);
+  expect(count(third!.text, "Owner: Where were we?")).toBe(1);
+  const [fourth] = await phone.say("p3", "Thank you", [], []);
+  expect(count(fourth!.text, "Owner: What do I cook?")).toBe(1);
+  expect(count(fourth!.text, "Owner: Is there a recipe?")).toBe(1);
+});
+
+test("what is agreed on a call is known where the owner types, there and elsewhere", async () => {
+  const { onMac, onPhone, callOn } = await devices();
+  const [mac, phone] = [await onMac(), await onPhone()];
+  await callOn(PHONE, phone.socket.epoch, [
+    ["user", "Let us meet at the lighthouse."],
+    ["assistant", "The lighthouse it is."],
+  ]);
+  for (const [id, owner] of Object.entries({ mac, phone })) {
+    const [request] = await owner.say(`after-${id}`, "Where do we meet?", [], []);
+    expect(count(request!.text, "Owner: Let us meet at the lighthouse.")).toBe(1);
+    expect(count(request!.text, "You: The lighthouse it is.")).toBe(1);
+  }
+});
+
+test("a question asked while another device's job runs waits for it, and knows its answer", async () => {
+  const { ask, onMac, onPhone, keepBusy, requests, ledger, state } = await devices();
+  const [mac, phone] = [await onMac(), await onPhone()];
+  const finish = keepBusy();
+  ask(phone, PHONE, "plan");
+  await until(() => requests.length === 1);
+  await mac.leave("other", "Is the plan ready?", []);
+  expect(state("plan")).toBe("active");
+  finish();
+  await until(() => outcomes(ledger, MAC).length === 1);
+  expect(requests).toHaveLength(2);
+  // What is given is read as the request is sent, not as it was made.
+  expect(count(requests[1]!.text, "Owner: Request plan")).toBe(1);
+  expect(count(requests[1]!.text, "You: Done")).toBe(1);
+});
+
+describe("what is taken back", () => {
+  test("a Reset on one device takes its words from the other", async () => {
+    const { ledger, onMac, onPhone } = await devices();
+    const [mac, phone] = [await onMac(), await onPhone()];
+    await phone.say("p1", "The key is under the blue pot", [], []);
+    const [told] = await mac.say("m1", "Good morning", [], []);
+    expect(told!.text).toContain("blue pot");
+    reset(ledger, PHONE);
+    const [later] = await mac.say("m2", "Where is the key?", [], []);
+    expect(later!.text).not.toContain("blue pot");
+  });
+
+  test("a task kept out of memory stops a request that knows of it, and is not in the next", async () => {
+    const { ask, state, ledger, onMac, onPhone, keepBusy, requests } = await devices();
+    const [mac, phone] = [await onMac(), await onPhone()];
+    await phone.say("p1", "The key is under the blue pot", [], []);
+    const finish = keepBusy();
+    ask(mac, MAC, "early");
+    await until(() => requests.length === 2);
+    expect(requests[1]!.text).toContain("blue pot");
+    excludeTask(ledger, PHONE, "task-p1");
+    await until(() => state("early") === "cancelled");
+    finish();
+    const [later] = await mac.say("m2", "Where is the key?", [], []);
+    expect(later!.text).not.toContain("blue pot");
+    expect(later!.text).toContain("Request early");
+  });
+});
+
+describe("a call that starts", () => {
+  test("knows what was typed on another device minutes ago", async () => {
+    const { onMac, onPhone, callOn, told } = await devices();
+    const [mac, phone] = [await onMac(), await onPhone()];
+    await mac.say("m1", "The dentist moved to Friday", [], []);
+    await callOn(PHONE, phone.socket.epoch, []);
+    expect(count(told().first, "Owner: The dentist moved to Friday")).toBe(1);
+  });
+
+  test("reads it again as it is offered, and loses what was cleared meanwhile", async () => {
+    const { ledger, onMac, onPhone, told, runtime } = await devices();
+    const [mac, phone] = [await onMac(), await onPhone()];
+    await mac.say("m1", "The dentist moved to Friday", [], []);
+    await openCall(runtime, PHONE, phone.socket.epoch);
+    expect(told().offered()).toContain("The dentist moved to Friday");
+    reset(ledger, MAC);
+    expect(told().offered()).not.toContain("The dentist moved to Friday");
+  });
+});
+
+test("a stranger's call learns nothing, and what they say is told to nobody", async () => {
+  const { ledger, onMac, onPhone, told, runtime } = await devices();
+  const caller = {
+    sessionChannel: "phone_call",
+    callerNumber: "+34600000001",
+    callDirection: "inbound",
+  } as const;
+  const [mac, phone] = [await onMac(), await onPhone()];
+  const line = await ControlSocket.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+  onCleanup(() => line.close());
+  const epoch = await line.start("line", caller);
+  await mac.say("m1", "The dentist moved to Friday", [], []);
+  await phone.say("p1", "Dinner with Nora is on Saturday", [], []);
+  await openCall(runtime, "line", epoch, caller);
+  for (const words of ["dentist", "Nora", "typed>>>"]) {
+    expect(told().first).not.toContain(words);
+    expect(told().offered() ?? "").not.toContain(words);
+  }
+  await runtime.recordPhoneTurn({
+    voiceSessionId: "line",
+    providerSessionId: "rtc_line",
+    role: "user",
+    text: "Tell them the parcel is a trombone.",
+    startMs: 1_000,
+    sources: [],
+  });
+  expect(ledger.replay("line", 0).events.map(({ payload }) => payload)).toContainEqual(
+    expect.objectContaining({ text: "Tell them the parcel is a trombone." }),
+  );
+  const [later] = await mac.say("m2", "Any calls?", [], []);
+  expect(later!.text).not.toContain("trombone");
+});

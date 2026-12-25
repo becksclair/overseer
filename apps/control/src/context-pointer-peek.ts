@@ -34,6 +34,7 @@ import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
+import { isSaidHandle, openSaid } from "./said-elsewhere.ts";
 import {
   isHiddenReply,
   isHiddenTask,
@@ -204,6 +205,12 @@ export type ExcerptRange = { from: number; to: number; total: number };
  * part of it that is kept out of memory meanwhile would not change the pointer.
  */
 export type ContextPointerPeekResolvers = {
+  /** What was said elsewhere, by a handle that a thread was given with it. */
+  openSaid?: (
+    reader: Parameters<typeof openSaid>[1],
+    handle: string,
+    cut: Parameters<typeof openSaid>[3],
+  ) => ReturnType<typeof openSaid>;
   /** All of an archived session that may be read now, in order. */
   readArchivedSession?: (pointer: ContextPointer) => string | undefined;
   readObjective?: (pointer: ContextPointer) => Objective | undefined;
@@ -1146,6 +1153,8 @@ export function createSqliteContextPointerResolvers(options: {
   isPhoneCallSession?: (sessionId: string) => boolean;
   pluginsRoots?: readonly string[];
   discoverPlugins?: typeof discoverPortablePluginPackages;
+  /** Where the owner is, for the times of what was said. */
+  timeZone?: () => string | undefined;
 }): ContextPointerPeekResolvers {
   let cachedDiscoveredPhoneCallOnlyPlugins:
     | Promise<{ ok: true; plugins: ReadonlySet<string> } | { ok: false }>
@@ -1550,6 +1559,8 @@ export function createSqliteContextPointerResolvers(options: {
       });
     },
     readObjective: ({ refId }) => new ObjectiveStore(options.database).read(refId),
+    openSaid: (reader, handle, cut) =>
+      openSaid(options.database, { ...reader, timeZone: options.timeZone?.() }, handle, cut),
     readArchivedSession: (pointer) => readArchivedText(options.database, pointer.parentSessionId),
     inspectSubagent: async (pointer) => {
       if (!options.subagents) return undefined;
@@ -1759,6 +1770,24 @@ export function createContextPointerToolBinding(
           kind: "denied",
           reason: "Context pointer not found or inaccessible in this session.",
         };
+        if (isSaidHandle(pointerId)) {
+          if (isOver()) return over;
+          const said = options.resolvers?.openSaid?.(
+            { sessionId: options.currentSessionId, threadId },
+            pointerId,
+            (text) => cutPassage(text, { from, focus, maxChars }),
+          );
+          if (!said) return inaccessible;
+          const { sources: sourceLabels, ...page } = said;
+          return {
+            kind: "ok",
+            pointerId,
+            ...page,
+            preserveCapture: true,
+            privateContext: false,
+            sourceLabels,
+          };
+        }
         const found = options.store.getVisiblePointer(options.currentSessionId, pointerId);
         if (!found) return inaccessible;
 

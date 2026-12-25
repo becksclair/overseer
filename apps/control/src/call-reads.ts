@@ -3,6 +3,7 @@ import { limitCallAtReset } from "./call-limits.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { withdrawPointer } from "./leg-reads.ts";
 import { tableExists } from "./main-conversation.ts";
+import { withdrawSaidOnCall } from "./said-reads.ts";
 
 /**
  * Schema 87. Which other sessions each call was told something of. What a call knows cannot be taken
@@ -139,6 +140,7 @@ export function limitCallsThatHeard(database: Database, sourceSessionId: string)
   const pointers = new ContextPointerStore(database, { ensureSchema: false });
   for (const { sessionId, providerSessionId } of calls) {
     limitCallAtReset(database, sessionId, providerSessionId);
+    withdrawSaidOnCall(database, sessionId, providerSessionId);
     // Written when its connection dropped. The recap at the end of the call replaces it.
     for (const { id } of database
       .query<{ id: string }, [string, string]>(`
