@@ -168,17 +168,15 @@ describe("a call that goes on", () => {
       heard.push(...host.remember());
       const saved: readonly string[] = outcome(lost, what);
       expect(heard.toSorted()).toEqual(saved.toSorted());
-      // The history that a later call starts with has the labels of the replies in it.
-      // After a Reset it is given none of them.
-      const isClean =
-        what.endsWith("reset") || saved.includes(after[1]) || !host.kept().includes(after[1]);
-
+      // A later call is not given the replies that memory does not keep, so it draws on none.
       await call("POST", { desktopAttemptId: crypto.randomUUID() });
       if (what.endsWith("reset"))
         for (const text of [...before, ...after]) expect(host.created.at(-1)).not.toContain(text);
+      for (const [, reply] of [look, after])
+        if (!saved.includes(reply)) expect(host.created.at(-1)).not.toContain(reply);
       await speak(next);
       await call("DELETE", {});
-      expect(host.remember()).toEqual(isClean ? [...next] : [next[0]]);
+      expect(host.remember()).toEqual([...next]);
       expect(host.remember()).toEqual([]);
     } finally {
       await host.close();

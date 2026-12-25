@@ -2534,6 +2534,7 @@ describe("operator runtime", () => {
         providerSessionId: "rtc_voice_1",
         role: "assistant",
         text: "You're on your Galaxy Watch.",
+        sources: [],
         startMs: 1000,
       });
       await runtime.handleOpenAiFunctionCall({
@@ -4436,7 +4437,8 @@ describe("operator runtime", () => {
           output: { status: "completed", summary: "Everything is ready" },
           responseInstructions:
             "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
-          sources: "unknown",
+          // A T3 worker repeats only what it was told, and this call held nothing from a source.
+          sources: [],
         },
       ]);
       expect(runtime.ledger.delegationForTask("voice-1", dispatch.taskId)?.callbackState).toBe(

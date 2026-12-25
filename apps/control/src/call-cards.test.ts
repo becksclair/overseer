@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
-import type { EventEnvelope, SessionCall } from "@overseer/protocol";
+import type { EventEnvelope, SessionCall, Sources } from "@overseer/protocol";
 import type { MemoryObserver } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { CallRecords, purgeCallRecords } from "./call-records.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
 import { Ledger } from "./ledger.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { append, reset, tick } from "./main-conversation-fixture.ts";
@@ -25,7 +26,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const histories: string[][] = [];
   const requests: string[] = [];
   const excluded = new Set<string>();
-  let reply: () => Promise<unknown> = written;
+  let reply: (request: string) => Promise<unknown> = written;
   /** What the owner heard, by a piece of the answer she told. */
   let heard: readonly string[] = [];
   const judged: string[] = [];
@@ -69,17 +70,17 @@ async function daemon(ledger = new Ledger(":memory:")) {
       model: { instanceId: "brain", model: "test", options: [] },
       brain: {
         async createEphemeral(childId: string) {
+          let asked = "";
           await opening;
           const judges = childId.startsWith("told-");
           const verdict = () => {
             const [, answer = ""] = asked.split("\nAnswer: ");
             return { missing: "", told: heard.some((part) => answer.includes(part)) };
           };
-          let asked = "";
           return {
             async events() {
               return (async function* () {
-                const text = JSON.stringify(judges ? verdict() : await reply());
+                const text = JSON.stringify(judges ? verdict() : await reply(asked));
                 yield { kind: "assistant-text", text };
                 yield { kind: "completed" };
               })();
@@ -147,16 +148,17 @@ async function daemon(ledger = new Ledger(":memory:")) {
       observer!.turnsSettled({ voiceSessionId: SESSION, providerSessionId: `live_${leg}` }),
     exclude: (sessionId: string) => excluded.add(sessionId),
     lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
-    replyWith: (next: () => Promise<unknown>) => (reply = next),
+    replyWith: (next: (request: string) => Promise<unknown>) => (reply = next),
     /** The Brain takes until then to open the thread for a recap. */
     opensAfter: (ready: Promise<void>) => (opening = ready),
-    say(role: "user" | "assistant", text: string, sessionId = SESSION) {
+    say(role: "user" | "assistant", text: string, sessionId = SESSION, sources: Sources = []) {
       runtime.recordVoiceTurn({
         voiceSessionId: sessionId,
         providerSessionId: `live_${leg}`,
         role,
         text,
         startMs: (spokenAt += 100),
+        sources,
       });
     },
   };
@@ -347,6 +349,59 @@ describe("call cards", () => {
     }
   });
 
+  test("the owner's brief is written from the whole call, and her recap from what may be read later", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      host.say("user", "And what does the camera show?");
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+      const [recap, brief] = host.requests.toSorted(
+        (a, b) => Number(a.includes("marzipan")) - Number(b.includes("marzipan")),
+      );
+      expect(host.requests).toHaveLength(2);
+      expect(recap).toContain("(This reply is not shown here.)");
+      expect(recap).not.toContain("marzipan");
+      expect(brief).toContain("A marzipan submarine.");
+      expect(host.runtime.callEpisodes.listRecent()[0]!.summary).toBe(
+        `${RECAP} Part of this call is not shown here.`,
+      );
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a partial call whose brief fails shows it as missing, never the partial recap", async () => {
+    const host = await daemon();
+    // Only the request for the owner's brief, which has the whole call, fails.
+    host.replyWith(async (request) => {
+      if (request.includes("marzipan")) throw new Error("offline");
+      return { summary: RECAP, ownerBrief: "Written from part of the call." };
+    });
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+      expect(host.runtime.callEpisodes.listRecent()[0]!.summary).toContain(RECAP);
+
+      host.replyWith(async () => ({ summary: RECAP, ownerBrief: BRIEF }));
+      owner.send({ type: "session.call.brief", sessionId: SESSION, callId: owner.card()!.callId });
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+      expect(host.requests.at(-1)).toContain("marzipan");
+    } finally {
+      await stop(host);
+    }
+  });
+
   test("a failed brief can be retried, and a retry never changes her recap", async () => {
     const host = await daemon();
     host.replyWith(async () => ({ summary: RECAP, ownerBrief: "" }));
@@ -490,6 +545,62 @@ describe("call cards", () => {
       ledger.close();
     }
   });
+
+  test.each(["at the hang-up", "when a failed brief is retried"])(
+    "after a camera look, what she told moves into the card and the rest stays in the chat, %s",
+    async (when) => {
+      const isRetried = when !== "at the hang-up";
+      const host = await daemon();
+      host.told("nine o'clock");
+      if (isRetried) host.replyWith(async () => Promise.reject(new Error("offline")));
+      try {
+        const owner = await host.connect();
+        await owner.call("POST");
+        host.say("user", "What does the camera show, and which ferry should I take?");
+        const [told, unsaid] = ["The nine o'clock ferry.", PRICE].map((text) => {
+          const answer = giveAnswer(host.ledger, owner.epoch, "live_1", text);
+          const [reply] = answer.eventIds;
+          const { taskId } = host.ledger
+            .replay(SESSION, 0)
+            .events.find(({ eventId }) => eventId === reply)!;
+          recordTaskSources(host.ledger.database, SESSION, taskId!, "kept-out");
+          return answer;
+        });
+        const spoken = "A marzipan submarine. And take the nine o'clock one.";
+        host.say("assistant", spoken, SESSION, "kept-out");
+        await owner.call("DELETE");
+        if (isRetried) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          expect(owner.card()!.answers).toBeUndefined();
+          host.judged.length = 0;
+          host.replyWith(written);
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => owner.card()?.brief.state === "ready");
+        expect(owner.card()!.answers).toEqual([told!]);
+
+        // Only the owner sees the verdict, so it rests on the words that her recap must not have.
+        expect(host.judged).toHaveLength(2);
+        for (const request of host.judged) expect(request).toContain(`Kate: ${spoken}`);
+        const recap = host.requests.find((request) => !request.includes("marzipan"))!;
+        expect(recap).toContain("(This reply is not shown here.)");
+        expect(recap).not.toContain(PRICE);
+
+        const elsewhere = await host.connect("resume");
+        expect(elsewhere.card()).toEqual(owner.card()!);
+        const chat = elsewhere.messages.flatMap(({ event }) => {
+          const { eventId, type, payload } = (event ?? {}) as EventEnvelope;
+          return type === "AssistantTurnFinal" && eventId === unsaid!.eventIds[0]
+            ? [payload.text]
+            : [];
+        });
+        expect(chat).toEqual([PRICE]);
+      } finally {
+        await stop(host);
+      }
+    },
+  );
 
   test("a verdict stands when the brief is asked for again, and none hides nothing", async () => {
     const host = await daemon();
