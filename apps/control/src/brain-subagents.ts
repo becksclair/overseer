@@ -6,6 +6,7 @@ import type {
   OperatorToolBinding,
   TrustTier,
 } from "@overseer/operator-contract";
+import { OWNER_NAME } from "@overseer/personas";
 import { joinSources, type BrainChoice, type Sources } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
@@ -614,7 +615,7 @@ export class BrainSubagentCoordinator {
   /** What a worker of the owner's private session is told on top of its own prompt. */
   #ownerRules(agentType: BrainSubagentType) {
     const reads = agentType === "general" ? [workerFilesRule(this.#options.notesFolder)] : [];
-    return ["", ...reads, WORKER_REPORT_RULE].join("\n\n");
+    return ["", OWNER_NAME, ...reads, WORKER_REPORT_RULE].join("\n\n");
   }
 
   /** A general worker of the owner's private session reads files. A plugin worker has its plugins. */

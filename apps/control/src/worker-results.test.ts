@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
+import { OWNER_NAME } from "@overseer/personas";
 import type { Sources } from "@overseer/protocol";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -771,6 +772,21 @@ describe("reading files", () => {
     expect(offered).toHaveLength(2);
     expect(offered.flat()).not.toContain("read_file");
     expect(offered.flat()).not.toContain("find_files");
+  });
+
+  test("whoever may write for the owner knows which name goes to others, and no other session does", async () => {
+    for (const allowed of [true, false]) {
+      const { brain, spawn } = session(async () => "done", { allow: () => allowed });
+      const create = brain.createSubagent.bind(brain);
+      const prompts: string[] = [];
+      brain.createSubagent = (id, model, prompt, options) => {
+        prompts.push(prompt);
+        return create(id, model, prompt, options);
+      };
+      await spawn("Write to the plumber", { agent_type: "plugin", plugins: ["notes"] });
+      await spawn("Draft a letter");
+      expect(prompts.map((prompt) => prompt.includes(OWNER_NAME))).toEqual([allowed, allowed]);
+    }
   });
 });
 
