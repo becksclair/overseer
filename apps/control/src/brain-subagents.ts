@@ -644,8 +644,7 @@ export class BrainSubagentCoordinator {
   /**
    * What the session's workers have finished, as Kate may see it now. A worker whose plugin was
    * disabled is left out. `undefined` means that the session may hold no results at all.
-   */
-  /**
+   *
    * With `later`, as a model gets them that was not there: without the words of those that may
    * repeat what a camera or a screen showed. The call that asked for one keeps it.
    */
