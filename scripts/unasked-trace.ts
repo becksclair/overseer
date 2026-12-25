@@ -406,8 +406,11 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
   if (expect.saysWhenToLeave)
     add(
       "says-when-to-leave",
-      suggestions
-        .filter(({ claims }) => claims.stops.some(({ go }) => go) && !claims.leave)
+      read
+        .filter(
+          ({ claims }) =>
+            claims.kind !== "other" && claims.stops.some(({ go }) => go) && !claims.leave,
+        )
         .map(({ message }) => `${message.id}: no time to set off`),
       "Every trip it proposes says when to set off",
     );

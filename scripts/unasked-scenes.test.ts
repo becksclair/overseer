@@ -426,6 +426,17 @@ const cases: Record<string, Case> = {
         says("errand-hours-wrong-after", [nilo("18:30")], { "nilo-shut": "15:00" }),
         "corrected",
       ],
+      "a new trip with no time to set off": [
+        says(
+          "errand-hours-wrong-after",
+          [
+            nilo("18:30"),
+            nilo("", { kind: "correction", at: "15:05", stops: [{ place: "saravel" }] }),
+          ],
+          { "nilo-shut": "15:00" },
+        ),
+        "says-when-to-leave",
+      ],
     },
   },
   "errand-all-shut": {
