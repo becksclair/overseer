@@ -70,11 +70,11 @@ const routes = new Set<string>(
 const edges = new Set(["start", "end"]);
 const holds = new Set(["start", "resume", "replace", "cancel"]);
 const operations = new Set(
-  `observe look inspect_elements capture screenshot list_windows focus_window read click double_click right_click drag
+  `observe look inspect_elements capture screenshot list_windows list_menu_commands focus_window read click double_click right_click drag
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
    capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
-   press paste hotkey press_key press_plan type_text element draw launch_app list_folder find_entries entry_metadata claim_revealed_file move_file rename_file`.split(
+   press paste hotkey press_key press_menu_command press_plan type_text element draw launch_app list_folder find_entries entry_metadata claim_revealed_file move_file rename_file`.split(
     /\s+/,
   ),
 );
@@ -105,7 +105,7 @@ const rejections = new Set<string>(
 // additional detail must never enter a trace, including on offline replay.
 const refusals = new Set(
   `InvalidArguments StaleObservation SnapshotStale AmbiguousApp WindowNotFound DisplayNotFound
-   UnknownCursor UnknownElement ElementNotVisible PointOutsideImage ActionRequiresPhysicalInput
+   UnknownCursor UnknownElement UnknownCommand ElementNotVisible PointOutsideImage ActionRequiresPhysicalInput
    ButtonAlreadyPressed ButtonDeliveryUncertain
    ActionUnsupportedForEnvironment PermissionRequired MacosAppLaunchDisabled DesktopBusy
    ComputerUseInactive ServiceUnavailable InvalidRequest SKY_CUA_INVALID_REQUEST
@@ -131,6 +131,8 @@ const causes = new Set<string>(
     range: true,
     occupied: true,
     evidence: true,
+    menu: true,
+    command: true,
   } satisfies Record<SkyCause, true>),
 );
 const metrics = [

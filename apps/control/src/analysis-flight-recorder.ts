@@ -77,7 +77,7 @@ export function categorizeFlightEvent(type: string): FlightRecorderCategory {
     type.startsWith("brain.") ||
     type === "report.withheld" ||
     type === "report.allowed" ||
-    type === "proposal.rejected"
+    type.startsWith("proposal.")
   )
     return "brain";
   if (

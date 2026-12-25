@@ -116,6 +116,7 @@ function fakeMac() {
       return [{ ...mac.window }];
     },
     screen: () => Promise.reject(new Error("A phrase never looks at the whole display")),
+    menu: () => Promise.reject(new Error("A phrase never reads the menu bar")),
     async capture() {
       mac.captures++;
       await mac.onCapture?.();

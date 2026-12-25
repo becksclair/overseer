@@ -4130,6 +4130,203 @@ describe("Fireworks foreground Brain", () => {
     expect(wire[2]).not.toMatch(/7318204|9450117/u);
   });
 
+  test("desktop remembers a pressed menu command by its title", async () => {
+    const menu = {
+      kind: "menu",
+      observationId: "private-token",
+      commands: [{ id: 31, command: "File > Export as PDF…" }],
+      remaining: 0,
+    };
+    const { history } = await actionSequence([
+      ["observe", {}, observedView("Draft")],
+      ["list_menu_commands", { observation: "private-token", find: "private-find" }, menu],
+      ["press_menu_command", { observation: "private-token", command: 31 }],
+      ["observe", {}, observedView("Draft")],
+    ]);
+    expect(history.at(-1)).toMatchObject([
+      { input: "observe" },
+      { input: "list_menu_commands", matches: 1, menuCommands: ["Export as PDF"] },
+      { input: "press_menu_command", effect: "changed", target: "menu", control: "Export as PDF" },
+    ]);
+  });
+
+  test("desktop remembers what a search and an open menu offered", async () => {
+    const menu = { kind: "menu", observationId: "o1", commands: [] as object[], remaining: 0 };
+    const popup = observedView("Untitled");
+    popup.observation.elements.push(
+      ...["Rich Text Document", "Web Page (.html)"].map((label, i) => ({
+        id: 60 + i,
+        role: "menu_item",
+        layer: "menu",
+        states: [],
+        label,
+        box: [10, 20 * i, 100, 18],
+      })),
+    );
+    const { history } = await actionSequence([
+      ["observe", {}, observedView("Untitled")],
+      ["list_menu_commands", { observation: "o1", find: "Plain" }, menu],
+      [
+        "list_menu_commands",
+        { observation: "o1", find: "Make" },
+        {
+          ...menu,
+          commands: [
+            { id: 1, command: "Format > Make Rich Text", shortcut: "Shift+Cmd+T" },
+            { id: 2, command: "Format > Make Layout Orientation Vertical", disabled: true },
+          ],
+        },
+      ],
+      [
+        "inspect_elements",
+        { observation: "o1", find: "Plain" },
+        { kind: "elements", elements: [] },
+      ],
+      ["click", { x: 20, y: 20 }, popup],
+      ["observe", {}, observedView("Untitled")],
+    ]);
+    expect(history.at(-1)).toMatchObject([
+      { input: "observe" },
+      { input: "list_menu_commands", searchedFor: "Plain", matches: 0 },
+      {
+        searchedFor: "Make",
+        matches: 2,
+        menuCommands: ["Make Rich Text"],
+        unavailableMenuCommands: ["Make Layout Orientation Vertical"],
+      },
+      { input: "inspect_elements", searchedFor: "Plain", matches: 0 },
+      { input: "click", choiceCount: 2, offeredChoices: ["Rich Text Document", "Web Page"] },
+    ]);
+  });
+
+  test("desktop offers the listed menu commands instead of another look", async () => {
+    const menu = { kind: "menu", observationId: "o1", commands: [] as object[], remaining: 0 };
+    const { wire } = await actionSequence([
+      ["observe", {}, observedView("Draft")],
+      ["list_menu_commands", { observation: "o1", find: "Send" }, menu],
+      [
+        "list_menu_commands",
+        { observation: "o1", find: "PDF" },
+        { ...menu, commands: [{ id: 31, command: "File > Export as PDF…" }] },
+      ],
+      ["press_menu_command", { observation: "o1", command: 31 }],
+    ]);
+    const note = (at: number) => {
+      const last = JSON.parse(wire[at]!).at(-1);
+      return last.role === "system" ? last.content : "";
+    };
+    expect(note(2)).toContain("No menu command matched");
+    expect(note(3)).toContain("A listed menu command can be pressed now");
+    expect(note(3)).not.toContain("Answer now");
+  });
+
+  /** The system note after these results of one reply. */
+  async function noteAfter(...results: object[]) {
+    const { fixture, tools, run } = await desktopSetup();
+    const names = ["desktop_list_menu_commands", "desktop_click"];
+    tools.tools = names.map((name) => ({ ...tools.tools[0]!, name }));
+    const left = [...results];
+    tools.invoke = async () => desktopObservation({ isCurrent: () => true, data: left.shift() });
+    let content = "";
+    fixture.inspect((messages) => {
+      if (fixture.requests.length === 1)
+        return desktopProposal(
+          ...results.map((result, at): [string, string, string] => [
+            "call-" + at,
+            names["commands" in result ? 0 : 1]!,
+            "{}",
+          ]),
+        );
+      const last = messages.at(-1);
+      if (last?.role === "system") content = String(last.content);
+      fixture.answer(() => "Done.");
+    });
+    await run();
+    expect(left).toEqual([]);
+    return content;
+  }
+
+  test("desktop says only what holds for the menu lists of one reply", async () => {
+    const menu = { kind: "menu", observationId: "o1", commands: [] as object[], remaining: 0 };
+    const pdf = { ...menu, commands: [{ id: 31, command: "File > Export as PDF…" }] };
+    const off = { ...menu, commands: [{ id: 5, command: "Edit > Paste", disabled: true }] };
+    expect(await noteAfter(off)).toContain("Every listed menu command is disabled");
+    const mixed = await noteAfter(pdf, menu);
+    expect(mixed).toContain("can be pressed now");
+    expect(mixed).not.toContain("No menu command matched");
+    const clicked = {
+      kind: "action",
+      completed: true,
+      effect: "changed",
+      ...observedView("Draft"),
+    };
+    expect(await noteAfter(pdf, clicked)).not.toContain("can be pressed now");
+  });
+
+  test("desktop keeps a search for typed text and a window's own menu bar out of the history", async () => {
+    const page = observedView("Letter");
+    page.observation.elements.push(
+      ...["File", "Edit"].map((label, i) => ({
+        id: 60 + i,
+        role: "menu_item",
+        states: [],
+        label,
+        box: [10, 20 * i, 100, 18],
+      })),
+    );
+    const { history, wire } = await actionSequence([
+      ["observe", {}, page],
+      ["inspect_elements", { observation: "o1", find: "came" }, { kind: "elements", elements: [] }],
+      ["type", { text: "Dear Mum the results came back" }, page],
+      [
+        "inspect_elements",
+        { observation: "o1", find: "results came back" },
+        { kind: "elements", elements: [] },
+      ],
+      ["observe", {}, page],
+    ]);
+    expect(JSON.stringify(history.at(-1))).not.toMatch(/came|searchedFor|offeredChoices/u);
+    expect(wire.join()).not.toContain("An open list shows");
+  });
+
+  test("desktop calls an open list whole only when the look was not a search", async () => {
+    const popup = observedView("Untitled");
+    popup.observation.elements.push({
+      id: 60,
+      role: "menu_item",
+      layer: "menu",
+      states: [],
+      label: "Rich Text Document",
+      box: [10, 20, 100, 18],
+    } as (typeof popup.observation.elements)[number]);
+    const { wire } = await actionSequence([
+      ["click", { x: 20, y: 20 }, popup],
+      ["observe", { find: "Rich" }, popup],
+    ]);
+    const note = (at: number) => JSON.parse(wire[at]!).at(-1).content;
+    expect(note(1)).toContain("An open list shows every choice");
+    expect(note(2)).not.toContain("An open list shows every choice");
+  });
+
+  test("desktop remembers the title of a command pressed from another look", async () => {
+    const again = {
+      ...observedView("Draft"),
+      menuCommands: [{ id: 31, command: "File > Export as PDF…" }],
+    };
+    const { history } = await actionSequence([
+      ["observe", {}, again],
+      ["press_menu_command", { observation: again.observation.id, command: 31 }, again],
+      ["press_menu_command", { observation: again.observation.id, command: 31 }],
+      ["observe", {}, observedView("Draft")],
+    ]);
+    const pressed = { input: "press_menu_command", control: "Export as PDF" };
+    expect(history.at(-1)).toMatchObject([
+      { input: "observe", menuCommands: ["Export as PDF"] },
+      { ...pressed, menuCommands: ["Export as PDF"] },
+      pressed,
+    ]);
+  });
+
   test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {
     const selected = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
@@ -4598,7 +4795,13 @@ describe("Fireworks foreground Brain", () => {
   test("desktop remembers earlier choices and readbacks only on this dispatch's wire", async () => {
     const source = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
-    const menu = { id: 88, role: "menu_item", label: "Open Folder", box: [25, 30, 70, 25] };
+    const menu = {
+      id: 88,
+      role: "menu_item",
+      layer: "menu",
+      label: "Open Folder",
+      box: [25, 30, 70, 25],
+    };
     const { wire, history, events, transcripts, manager, operator, tools, open } =
       await actionSequence([
         ["observe", {}, source],
@@ -4643,7 +4846,13 @@ describe("Fireworks foreground Brain", () => {
         selected: ["North"],
         observedSelectedCount: 1,
       },
-      { input: "observe", captured: true, windowTitle: "Projects" },
+      {
+        input: "observe",
+        captured: true,
+        windowTitle: "Projects",
+        choiceCount: 1,
+        offeredChoices: ["Open Folder"],
+      },
       {
         input: "element",
         operation: "activate",
@@ -6166,6 +6375,43 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
       /private-|proposalCorrection/u,
     );
+  });
+
+  test("desktop names every argument that did not fit, and never the value sent", async () => {
+    const { fixture, run, calls, desktop, rejections } = await desktopSetup();
+    const corrected: unknown[][] = [];
+    desktop.onCorrected = (...args) => {
+      corrected.push(args);
+      throw new Error("private-diagnostic");
+    };
+    const wire: string[] = [];
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      if (wire.length === 1)
+        return desktopProposal(
+          ["private-a", "desktop_list_windows", '{"app":4711}'],
+          ["private-b", "desktop_list_windows", '{"private-field":"private-value"}'],
+        );
+      if (wire.length === 2)
+        return desktopProposal(["private-fixed", "desktop_list_windows", '{"app":"Selected"}']);
+      fixture.answer(() => "Done.");
+    });
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    expect(calls).toHaveLength(1);
+    const note = JSON.parse(wire[1]!).at(-1).content;
+    expect(note).toContain("desktop_list_windows: app: Invalid input: expected string");
+    expect(note).toContain("desktop_list_windows: takes only app");
+    expect(note).not.toMatch(/4711|private-/u);
+    expect(corrected).toEqual([
+      [
+        "raw_arguments",
+        [
+          { tool: "desktop_list_windows", arguments: ["app"] },
+          { tool: "desktop_list_windows", arguments: [] },
+        ],
+      ],
+    ]);
+    expect(rejections).toEqual([]);
   });
 
   test("desktop gives the host ordered action siblings, carries partial proof once and never repeats a refused effect during correction", async () => {
@@ -11453,6 +11699,7 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  const wrongCursor = [{ tool: "desktop_list_folder", arguments: ["cursor"] }];
   const invalidList: Proposal = ["private-bad-list", fileList[1], '{"cursor":"null"}'];
   const badAgain: Proposal = ["private-last-list", fileList[1], '{"cursor":"private-bad-cursor"}'];
 
@@ -11618,7 +11865,7 @@ describe("Fireworks foreground Brain", () => {
         { tools: h.tools },
       );
       expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
-      expect(h.rejections).toEqual([["raw_arguments"]]);
+      expect(h.rejections).toEqual([["raw_arguments", wrongCursor]]);
       expect(h.fixture.requests.every((r) => r.tools > 0)).toBe(true);
     }
   });
@@ -11633,7 +11880,7 @@ describe("Fireworks foreground Brain", () => {
       ],
     );
     expect((await h.run()).at(-1)?.kind).toBe("failed");
-    expect(h.rejections).toEqual([["raw_arguments"]]);
+    expect(h.rejections).toEqual([["raw_arguments", wrongCursor]]);
     expect(h.decisions).not.toContain(true);
   });
 
@@ -12455,7 +12702,8 @@ describe("Fireworks foreground Brain", () => {
     );
     expect(fixture.requests).toHaveLength(2);
     expect(usage).toHaveLength(2);
-    expect(rejections).toEqual(valid ? [] : [["raw_arguments"]]);
+    const wrong = [{ tool: "desktop_list_windows", arguments: ["app"] }];
+    expect(rejections).toEqual(valid ? [] : [["raw_arguments", wrong]]);
     if (valid)
       expect(calls).toEqual([
         {
@@ -12511,7 +12759,8 @@ describe("Fireworks foreground Brain", () => {
       };
       const events = await run();
       expect(events.at(-1)?.kind).toBe("failed");
-      expect(rejections).toEqual([[stage]]);
+      const wrong = [{ tool: "desktop_list_windows", arguments: [] }];
+      expect(rejections).toEqual([stage === "pi_validation" ? [stage, wrong] : [stage]]);
       expect(fixture.requests).toHaveLength(stage === "pi_validation" ? 2 : 1);
       expect(calls).toHaveLength(0);
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
