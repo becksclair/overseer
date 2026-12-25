@@ -29,6 +29,7 @@ import {
   OWN,
   PHONE,
   proveOneConversation,
+  proveRemoval,
   sampleConversation,
   serveConversation,
 } from "./halo-one-conversation.mjs";
@@ -194,7 +195,9 @@ try {
     await place.goto("https://mobile.invalid/index.html");
     const picture = (what) =>
       place.screenshot({ path: join(output, `${engine.name()}-one-${what}.png`) });
-    await proveOneConversation(place, { served, theme: theme(place), picture, name });
+    const check = { served, theme: theme(place), picture, name };
+    await proveOneConversation(place, check);
+    await proveRemoval(place, check);
     await place.close();
   };
   const openDesktop = async (viewport, daemon) => {

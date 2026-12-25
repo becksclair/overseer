@@ -84,6 +84,15 @@ export async function serveConversation(page, daemon) {
   return served;
 }
 
+const inBothModes = (page, { theme, picture, name }) =>
+  async function shot(what) {
+    for (const mode of ["light", "dark"]) {
+      await theme(mode);
+      await page.waitForTimeout(500);
+      await picture(`${name}-${what}-${mode}`);
+    }
+  };
+
 /** One conversation: at its newest message, without a choice, on a good and on a bad connection. */
 export async function proveOneConversation(
   page,
@@ -95,13 +104,7 @@ export async function proveOneConversation(
   const set = (values) => page.evaluate((next) => Object.assign(window.qaCall, next), values);
   const connects = () => page.evaluate(() => window.qaCall.connects);
   const says = (text) => chat.getByText(text).last().waitFor();
-  const shot = async (what) => {
-    for (const mode of ["light", "dark"]) {
-      await theme(mode);
-      await page.waitForTimeout(500);
-      await picture(`${name}-${what}-${mode}`);
-    }
-  };
+  const shot = inBothModes(page, { theme, picture, name });
   const sentTasks = () =>
     page.evaluate(() =>
       window.qaCall.sent
@@ -198,12 +201,16 @@ export async function proveOneConversation(
   }
   await page.locator(".history-panel").waitFor();
   await shot("history");
+}
+
+/** A removed device keeps nothing, neither what waits nor what was typed. */
+export async function proveRemoval(page, look) {
+  const input = page.locator("#task-form textarea");
   await page
     .getByRole("button", { name: /^(?:Back|Call)$/ })
     .first()
     .click();
 
-  // The device is removed. It keeps nothing, neither what waits nor what was typed.
   const queued = { title: "Private and waiting", queued: true };
   await page.evaluate(
     (payload) => window.qaCall.event("TaskAccepted", payload, { taskId: "queued" }),
@@ -211,8 +218,8 @@ export async function proveOneConversation(
   );
   await page.locator(".waiting-message, .waiting-messages li").first().waitFor();
   await input.fill("Private and typed");
-  await set({ revoked: true });
   await page.evaluate(() => {
+    window.qaCall.revoked = true;
     window.qaCall.background();
     window.qaCall.foreground();
   });
@@ -222,5 +229,5 @@ export async function proveOneConversation(
   assert.equal(await page.getByText("Kennacraig").count(), 0);
   const stored = await page.evaluate(() => JSON.stringify([{ ...localStorage }]));
   assert(!stored.includes("Private and"), "Nothing private is stored");
-  await shot("removed");
+  await inBothModes(page, look)("removed");
 }
