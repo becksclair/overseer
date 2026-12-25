@@ -1,0 +1,343 @@
+import {
+  isObjectiveOpen,
+  isObjectiveResultCorrected,
+  type Objective,
+  type ObjectiveDetail,
+  type ObjectiveEvidence,
+  type ObjectiveOrigin,
+  type ObjectiveResult,
+  type ObjectiveUpdate,
+} from "@overseer/protocol";
+import { CirclePause, CirclePlay, Flag, Hand, TriangleAlert } from "lucide-react";
+import { useState, type FormEvent, type ReactNode } from "react";
+import { Learned } from "./objective-learned.tsx";
+import { ObjectiveSteps } from "./objective-steps.tsx";
+import {
+  counted,
+  everyText,
+  MERGED,
+  nextCheckText,
+  RESULT_CORRECTED,
+  sourcesText,
+  stateText,
+  when,
+} from "./objective-words.ts";
+import type { ObjectivesPanelApi } from "./objectives-api.ts";
+
+/** From this many steps and facts on, what is finished or in the background starts folded away. */
+const LONG_PAGE = 9;
+
+const Section = ({ title, children }: { title: ReactNode; children: ReactNode }) => (
+  <section className="objectives__section">
+    <h3>{title}</h3>
+    {children}
+  </section>
+);
+
+/** What only the owner can settle, so it comes before everything else. */
+function NeedsYou({
+  objective: { isPaused, waitingFor },
+  busy,
+  onGoOn,
+}: {
+  objective: Objective;
+  busy: boolean;
+  onGoOn: () => void;
+}) {
+  const waits = waitingFor && <Learned text={waitingFor} />;
+  return (
+    <section className="objectives__needs-you" data-paused={isPaused}>
+      <h3>
+        {isPaused ? (
+          <CirclePause aria-hidden="true" size={20} />
+        ) : (
+          <Hand aria-hidden="true" size={20} />
+        )}
+        {isPaused ? "Paused" : "Needs you"}
+      </h3>
+      {isPaused ? (
+        <>
+          <p>Nothing happens until you let it go on.</p>
+          {waitingFor && (
+            <p>
+              {waitingFor.kind !== "owner" && "Before that it was waiting: "}
+              {waits}
+            </p>
+          )}
+        </>
+      ) : (
+        <p>{waits}</p>
+      )}
+      <div className="objectives__actions">
+        <button type="button" data-primary disabled={busy} onClick={onGoOn}>
+          <CirclePlay aria-hidden="true" size={18} /> Go on
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** The last check comes first if it failed, so that nobody takes it for a "no". */
+function Next({ objective }: { objective: Objective }) {
+  const { isPaused, waitingFor, nextWakeAt, every, until, lastCheck, failedChecks = 0 } = objective;
+  const isFailed = lastCheck?.outcome === "failed";
+  const plan = [every && everyText(every), until && `Ends ${when(until)}`].filter(Boolean);
+  return (
+    <Section title="What happens next">
+      {lastCheck && isFailed && (
+        <p className="objectives__failed">
+          <TriangleAlert aria-hidden="true" size={18} />
+          <span>
+            Last check failed {when(lastCheck.at)}: <Learned text={lastCheck} />
+            {failedChecks > 1 && ` (${failedChecks} times in a row)`}
+          </span>
+        </p>
+      )}
+      {waitingFor && waitingFor.kind !== "owner" && !isPaused && (
+        <p>
+          {stateText(objective)}: <Learned text={waitingFor} />
+        </p>
+      )}
+      {nextWakeAt ? (
+        <p>
+          <strong>{nextCheckText(nextWakeAt)}</strong>
+        </p>
+      ) : (
+        <p>
+          {isPaused
+            ? "No check until you let it go on"
+            : waitingFor?.kind === "owner"
+              ? "No check until this is settled"
+              : "No check is planned"}
+        </p>
+      )}
+      {plan.length > 0 && <p className="objectives__quiet">{plan.join(" · ")}</p>}
+      {lastCheck && !isFailed && (
+        <p className="objectives__quiet">
+          Last check {when(lastCheck.at)}: <Learned text={lastCheck} />
+        </p>
+      )}
+    </Section>
+  );
+}
+
+const Origin = ({ origin }: { origin: ObjectiveOrigin | null }) => (
+  <Section title="How it started">
+    {origin ? (
+      <blockquote className="objectives__origin">
+        <p>{origin.text}</p>
+        <footer>
+          You {origin.isSpoken ? "said" : "wrote"} this · {when(origin.at)}
+        </footer>
+      </blockquote>
+    ) : (
+      <p className="objectives__removed">What started this was removed</p>
+    )}
+  </Section>
+);
+
+function BasedOn({
+  evidence,
+  isLong,
+}: {
+  evidence: readonly ObjectiveEvidence[];
+  isLong: boolean;
+}) {
+  const corrected = evidence.filter(({ correctedBy }) => correctedBy).length;
+  const list = (
+    <ul className="objectives__evidence">
+      {evidence.map((fact) => {
+        const right = evidence.find(({ id }) => id === fact.correctedBy);
+        return (
+          <li key={fact.id} data-wrong={!!fact.correctedBy || undefined}>
+            <span className="objectives__fact">{fact.text}</span>
+            {fact.correctedBy && (
+              <span>{right ? `Corrected: ${right.text}` : "This turned out wrong"}</span>
+            )}
+            <span className="objectives__quiet">
+              {sourcesText(fact)} · <time dateTime={fact.at}>{when(fact.at)}</time>
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+  return (
+    <Section title="Based on">
+      {isLong ? (
+        <details>
+          <summary>
+            {counted(evidence.length, "fact")}
+            {corrected > 0 && `, ${corrected} corrected since`}
+          </summary>
+          {list}
+        </details>
+      ) : (
+        list
+      )}
+    </Section>
+  );
+}
+
+function EndForm({
+  busy,
+  onEnd,
+  onCancel,
+}: {
+  busy: boolean;
+  onEnd: (state: "done" | "stopped", text: string) => void;
+  onCancel: () => void;
+}) {
+  const [text, setText] = useState("");
+  const result = text.trim();
+  return (
+    <form
+      className="objectives__edit"
+      aria-label="End this objective"
+      onSubmit={(event: FormEvent) => {
+        event.preventDefault();
+        if (result) onEnd("done", result);
+      }}
+    >
+      <label>
+        What came of it?
+        <textarea
+          rows={2}
+          value={text}
+          disabled={busy}
+          onChange={(event) => setText(event.target.value)}
+        />
+      </label>
+      <div className="objectives__actions">
+        <button type="submit" data-primary disabled={busy || !result}>
+          It is done
+        </button>
+        <button type="button" disabled={busy || !result} onClick={() => onEnd("stopped", result)}>
+          Stop without it
+        </button>
+        <button type="button" disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** One objective: what it is, how far it is, what happens next and what it needs from the owner. */
+export function ObjectiveView({
+  detail: { objective, origin },
+  busy,
+  api,
+  onChange,
+}: {
+  detail: ObjectiveDetail;
+  busy: boolean;
+  api: ObjectivesPanelApi;
+  /** Whether the change was made. */
+  onChange: (action: () => Promise<ObjectiveResult>) => Promise<boolean>;
+}) {
+  const [isEnding, setIsEnding] = useState(false);
+  const { id, revision: expectedRevision, waitingFor, limits, steps, evidence } = objective;
+  const { latest, result, endedAt } = objective;
+  const isOpen = isObjectiveOpen(objective);
+  // The daemon only lets the owner go on in each of these.
+  const needsOwner =
+    isOpen && (objective.isPaused || objective.isUnconfirmed || waitingFor?.kind === "owner");
+  const isLong = steps.length + evidence.length >= LONG_PAGE;
+  const done = steps.filter(({ status }) => status === "done").length;
+  const update = (changes: Omit<ObjectiveUpdate, "expectedRevision">) =>
+    onChange(() => api.update(id, { expectedRevision, ...changes }));
+
+  return (
+    <article className="objectives__detail">
+      <header>
+        <h2>{objective.title}</h2>
+        <p className="objectives__goal">{objective.goal}</p>
+        <p
+          className="objectives__state"
+          data-state={objective.isPaused ? "paused" : objective.state}
+        >
+          {stateText(objective)}
+          {steps.length > 0 && ` · ${done} of ${counted(steps.length, "step")} done`}
+          {endedAt && ` · Ended ${when(endedAt)}`}
+        </p>
+      </header>
+
+      {needsOwner && (
+        <NeedsYou
+          objective={objective}
+          busy={busy}
+          onGoOn={() => void update({ next: { kind: "wake" } })}
+        />
+      )}
+      {isOpen && <Next objective={objective} />}
+      {result && (
+        <Section title="Result">
+          <p>
+            <Learned text={result} />
+          </p>
+          {isObjectiveResultCorrected(objective) && (
+            <p className="objectives__quiet">{RESULT_CORRECTED}</p>
+          )}
+        </Section>
+      )}
+      {objective.mergedInto && (
+        <Section title="Result">
+          <p>{MERGED}</p>
+        </Section>
+      )}
+      {latest && (
+        <Section title={`Latest · ${when(latest.at)}`}>
+          <p>
+            <Learned text={latest} />
+          </p>
+        </Section>
+      )}
+      {steps.length > 0 && (
+        <ObjectiveSteps
+          objective={objective}
+          isLong={isLong}
+          busy={busy}
+          onSave={isOpen ? (ops) => update({ steps: ops }) : undefined}
+        />
+      )}
+      {limits.length > 0 && (
+        <Section title="Your limits">
+          <ul className="objectives__limits">
+            {limits.map((limit) => (
+              <li key={limit.id}>{limit.text}</li>
+            ))}
+          </ul>
+        </Section>
+      )}
+      <Origin origin={origin} />
+      {evidence.length > 0 && <BasedOn evidence={evidence} isLong={isLong} />}
+
+      {isOpen && isEnding && (
+        <EndForm
+          busy={busy}
+          onCancel={() => setIsEnding(false)}
+          onEnd={(state, text) =>
+            void onChange(() => api.end(id, { expectedRevision, state, result: { text } }))
+          }
+        />
+      )}
+      {isOpen && !isEnding && (
+        <div className="objectives__actions">
+          {!needsOwner && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void onChange(() => api.pause(id, { expectedRevision }))}
+            >
+              <CirclePause aria-hidden="true" size={18} /> Pause
+            </button>
+          )}
+          <button type="button" disabled={busy} onClick={() => setIsEnding(true)}>
+            <Flag aria-hidden="true" size={18} /> End
+          </button>
+        </div>
+      )}
+    </article>
+  );
+}

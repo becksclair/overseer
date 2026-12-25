@@ -116,12 +116,14 @@ export { EditableTableCard, type EditableTableCardProps } from "./editable-table
 export {
   formatPlanConflictNotice,
   mountPlanChecklistPanel,
+  nextStatusForToggle,
   PlanChecklistPanel,
   planProgress,
   type PlanChecklistPanelApi,
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
-export { ObjectivesPanel, type ObjectivesPanelApi } from "./objectives-panel.tsx";
+export type { ObjectivesPanelApi } from "./objectives-api.ts";
+export { ObjectivesPanel } from "./objectives-panel.tsx";
 export { callCostReceipt, dismissCallReceipt } from "./call-cost.ts";
 export {
   UsagePanel,

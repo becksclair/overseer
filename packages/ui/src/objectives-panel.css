@@ -12,7 +12,7 @@
   margin: 0;
 }
 
-.objectives :is(button, input, textarea):focus-visible {
+.objectives :is(button, input, textarea, summary, h3):focus-visible {
   outline: 2px solid var(--t3-focus);
   outline-offset: 1px;
 }
@@ -25,7 +25,7 @@
 }
 
 .objectives__detail {
-  gap: 1rem;
+  gap: 1.25rem;
 }
 
 .objectives h2 {
@@ -72,8 +72,13 @@
   background: var(--t3-row-hover);
 }
 
-.objectives__row-head,
 .objectives__detail > header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.objectives__row-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -88,12 +93,22 @@
   font-weight: 600;
 }
 
-.objectives__state[data-state="active"] {
+.objectives__state[data-state="active"],
+.objectives__state[data-needs-you] {
   color: var(--t3-primary-text);
 }
 
 .objectives__latest {
   color: var(--t3-foreground-secondary);
+}
+
+.objectives__quiet,
+.objectives__notes {
+  color: var(--t3-foreground-secondary);
+}
+
+.objectives__quiet {
+  font-size: 0.8125rem;
 }
 
 .objectives__meta,
@@ -125,17 +140,183 @@
   font-style: italic;
 }
 
+.objectives__failed {
+  color: var(--t3-danger-foreground);
+}
+
+.objectives__detail .objectives__failed {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--t3-danger-border);
+  border-radius: 0.75rem;
+  background: var(--t3-danger);
+}
+
+.objectives__failed svg {
+  flex: none;
+  margin-top: 0.15rem;
+}
+
+/* It answers a change that can be far down the page. */
+.objectives__message {
+  position: sticky;
+  top: 0.5rem;
+  z-index: 1;
+}
+
+.objectives__needs-you {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.85rem;
+  border: 1px solid var(--t3-primary);
+  border-radius: 0.75rem;
+  background: var(--t3-row-hover);
+}
+
+.objectives__needs-you[data-paused] {
+  border-color: var(--t3-border);
+  background: var(--t3-card);
+}
+
+.objectives .objectives__needs-you h3 {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--t3-foreground);
+  font-size: 1rem;
+}
+
+.objectives summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--t3-primary-text);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.objectives summary::before {
+  content: "";
+  flex: none;
+  width: 0.4rem;
+  height: 0.4rem;
+  margin: 0 0.6rem 0 0.2rem;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+
+.objectives summary:focus-visible {
+  border-radius: 0.4rem;
+  outline-offset: -2px;
+}
+
+.objectives details[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.objectives__steps {
+  padding: 0;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.75rem;
+  background: var(--t3-card);
+  list-style: none;
+}
+
+.objectives__steps > li + li {
+  border-top: 1px solid var(--t3-border);
+}
+
+.objectives__step {
+  display: flex;
+  gap: 0.6rem;
+  padding-inline-start: 0.75rem;
+}
+
+.objectives__step-icon {
+  display: flex;
+  flex: none;
+  height: 44px;
+  align-items: center;
+  color: var(--t3-foreground-muted);
+}
+
+.objectives__step[data-status="in_progress"] .objectives__step-icon {
+  color: var(--t3-primary-text);
+}
+
+.objectives__step[data-status="blocked"] :is(.objectives__step-icon, .objectives__state) {
+  color: var(--t3-danger-foreground);
+}
+
+.objectives__step-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+  padding-block: 0.65rem;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.875rem;
+}
+
+.objectives__step-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.6rem;
+  color: var(--t3-foreground);
+  font-size: 0.9375rem;
+}
+
+.objectives__step-body:last-child {
+  padding-inline-end: 0.75rem;
+}
+
+.objectives__step-body summary {
+  font-size: 0.8125rem;
+}
+
+.objectives__step-body details:not([open]) {
+  margin-block-end: -0.65rem;
+}
+
+.objectives__step-edit {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 0.6rem;
+  background: transparent;
+  color: var(--t3-foreground-muted);
+  cursor: pointer;
+}
+
+.objectives__step-edit:hover {
+  color: var(--t3-foreground);
+}
+
+.objectives__steps .objectives__edit {
+  padding: 0.75rem;
+}
+
+.objectives__edit-state {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
 .objectives [data-wrong] {
   color: var(--t3-foreground-muted);
 }
 
 .objectives__evidence [data-wrong] .objectives__fact {
   text-decoration: line-through;
-}
-
-/* The page scrolls, not the steps. */
-.objectives .plan-checklist__items {
-  max-height: none;
 }
 
 .objectives__actions {
@@ -172,6 +353,19 @@
   background: var(--t3-row-hover);
 }
 
+.objectives__actions button[data-primary],
+.objectives__actions button[data-primary]:hover:not(:disabled) {
+  border-color: var(--t3-prominent-action);
+  background: var(--t3-prominent-action);
+  color: var(--t3-prominent-action-foreground);
+}
+
+.objectives__actions button[data-danger] {
+  margin-inline-start: auto;
+  border-color: var(--t3-danger-border);
+  color: var(--t3-danger-foreground);
+}
+
 .objectives button:disabled,
 .objectives input:disabled,
 .objectives textarea:disabled {
@@ -179,19 +373,19 @@
   cursor: default;
 }
 
-.objectives__end {
+.objectives__edit {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
 }
 
-.objectives__end label {
+.objectives__edit label {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
 }
 
-.objectives__end textarea {
+.objectives__edit textarea {
   padding: 0.5rem 0.6rem;
   border: 1px solid var(--t3-input-border);
   border-radius: 0.5rem;

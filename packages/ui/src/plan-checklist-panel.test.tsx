@@ -3,12 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { SessionPlan } from "@overseer/protocol";
 import {
   formatPlanConflictNotice,
+  nextStatusForToggle,
   PlanChecklistPanel,
   planProgress,
   shouldApplyPlanUpdate,
   type PlanChecklistPanelApi,
 } from "./plan-checklist-panel.tsx";
-import { nextStatusForToggle } from "./plan-items.tsx";
 
 const plan: SessionPlan = {
   sessionId: "session-1",
