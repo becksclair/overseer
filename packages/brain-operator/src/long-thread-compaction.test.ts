@@ -182,6 +182,20 @@ describe("a model that does not answer", () => {
     expect(summaries()).toEqual(["A summary."]);
   });
 
+  test("once for each part is asked again each time", async () => {
+    const { fixture, turn, asked, summaries } = await thread();
+    fixture.answer((text) => {
+      if (!isSummary(text)) return "Noted.";
+      return asked().length % 2 ? "" : `Summary ${asked().length / 2}.`;
+    });
+
+    await turn(filler(1_400_000));
+    await turn(LONG);
+
+    expect(asked()).toHaveLength(4);
+    expect(summaries()).toEqual(["Summary 2."]);
+  });
+
   test("for the second part leaves the summary of the first and the newest words", async () => {
     const { fixture, turn, summaries } = await thread();
     fixture.answer((text) => {

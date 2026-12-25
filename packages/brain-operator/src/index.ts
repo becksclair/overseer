@@ -3102,7 +3102,8 @@ class BrainOperator implements OperatorContract {
     let place = { index: 0, offset: 0 };
     let share = 1;
     // The background tries again by itself, and until then the messages are all still there.
-    let canRetry = extractTokens !== undefined;
+    const canRetry = extractTokens !== undefined;
+    let isRetry = false;
     while (place.index < lines.length) {
       const room =
         contextWindow -
@@ -3118,11 +3119,12 @@ class BrainOperator implements OperatorContract {
             share /= 2;
             continue;
           }
-          if (!canRetry) return extract(messages.slice(place.index), summary);
-          canRetry = false;
+          if (!canRetry || isRetry) return extract(messages.slice(place.index), summary);
+          isRetry = true;
           continue;
         }
         summary = answer.text;
+        isRetry = false;
       }
       place = next;
     }
