@@ -10,6 +10,7 @@ export * from "./objective.ts";
 export const OPENAI_OUT_OF_CREDITS =
   "Your OpenAI account is out of credits. Voice calls will work again once you top it up.";
 import { sourcesSchema } from "./source-labels.ts";
+import { sessionCallSchema } from "./call-card.ts";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
   apparitionMarker,
@@ -3044,3 +3045,84 @@ export {
   type OwningClientDeliveryControllerOptions,
 } from "./client-delivery-controller.ts";
 export * from "./call-latency.ts";
+
+/**
+ * The owner's one conversation as every device shows it (ADR 0005). Sessions are its legs. A device
+ * writes to its own leg only, and reads all of them.
+ */
+
+/** Opaque to clients. It outlives a restart of the daemon. */
+const positionSchema = z.string().min(1);
+
+/**
+ * The leg that this device goes on with. The daemon chooses it, so no client ever asks the owner to
+ * pick or begin one. A `start` leg does not exist yet: it begins with its first connection, and
+ * until then the daemon names the same one again.
+ */
+export const conversationLegSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: voiceProviderSchema,
+  mode: z.enum(["start", "resume"]),
+  /**
+   * What the newest page already holds of this leg. Connecting with it as the replay cursor misses
+   * nothing and repeats nothing.
+   */
+  afterSequence: z.number().int().nonnegative(),
+});
+export type ConversationLeg = z.infer<typeof conversationLegSchema>;
+
+/** The calls of a leg, each as its card shows it. */
+export const conversationCallSchema = z.object({
+  sessionId: z.string().min(1),
+  call: sessionCallSchema,
+});
+export type ConversationCall = z.infer<typeof conversationCallSchema>;
+
+/**
+ * One page of the conversation, in time order across its legs. It holds events, not messages, so
+ * that files, charts, approvals and cards look as they did when they arrived. A request, all that
+ * belongs to it, and a call are never split between two pages.
+ */
+export const conversationPageSchema = z.object({
+  leg: conversationLegSchema,
+  /** Oldest first. Each names its own session. */
+  events: z.array(eventEnvelopeSchema),
+  /** Every call that has a turn in `events`, and calls of this time in which nothing was said. */
+  calls: z.array(conversationCallSchema),
+  /** For the page before this one. Null once nothing older is left. */
+  before: positionSchema.nullable(),
+  /** Where this read ended, for asking later what came after it. */
+  through: positionSchema,
+});
+export type ConversationPage = z.infer<typeof conversationPageSchema>;
+
+/** What came after a `through`, for a device that was away. */
+export const conversationUpdatesSchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("current"),
+    events: z.array(eventEnvelopeSchema),
+    calls: z.array(conversationCallSchema),
+    /** More is waiting. Ask again with the new `through`. */
+    hasMore: z.boolean(),
+    through: positionSchema,
+  }),
+  /** Something that was shown may be gone, or the position is too old. Read the newest page again. */
+  z.object({ state: z.literal("reload") }),
+]);
+export type ConversationUpdates = z.infer<typeof conversationUpdatesSchema>;
+
+/**
+ * Sent on the control connection of each of the owner's devices when another leg changes. Its own
+ * leg keeps arriving as `event` and `session.call`.
+ */
+export const conversationControlMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("conversation.event"), event: eventEnvelopeSchema }),
+  conversationCallSchema.extend({ type: z.literal("conversation.call") }),
+  /** Something that was shown was deleted, cleared or taken out of the history. */
+  z.object({ type: z.literal("conversation.reload") }),
+]);
+export type ConversationControlMessage = z.infer<typeof conversationControlMessageSchema>;
+
+/** Counts requests, single messages and calls, not events. */
+export const CONVERSATION_PAGE_DEFAULT_LIMIT = 40;
+export const CONVERSATION_PAGE_MAX_LIMIT = 100;
