@@ -160,6 +160,8 @@ export type OperatorEvent =
       message: string;
       verbatim?: unknown;
       lastPromptId?: string;
+      /** The prompts it closed never reached the model, so work that goes on does not cover them. */
+      unstarted?: true;
     }
   | {
       kind: "cancelled";

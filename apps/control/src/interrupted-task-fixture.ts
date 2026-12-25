@@ -44,11 +44,13 @@ export const cancel = (epoch: number, taskId: string) => ({
  * `answered` can hold back, or lose, what the Brain answered.
  */
 export async function runningTask({
+  first = FIRST,
   sendAddition,
   answered,
   beforeFirst,
   options,
 }: {
+  first?: string;
   sendAddition?: (text: string) => unknown;
   answered?: () => unknown;
   beforeFirst?: (ledger: Ledger) => unknown;
@@ -98,7 +100,7 @@ export async function runningTask({
   fixture.callToolFor(FIRST, "peek_context", { pointerId });
   fixture.pause({ after: 1 });
   beforeFirst?.(ledger);
-  await call("first", "delegate_to_operator", FIRST);
+  await call("first", "delegate_to_operator", first);
   await fixture.paused();
   return {
     ...parts,

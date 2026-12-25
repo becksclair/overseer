@@ -389,7 +389,7 @@ type ActiveTask = TaskDispatch & {
   hasAnswered?: boolean;
   /** Counts the attempts, so a reply judged late can be told apart from the next attempt's. */
   attempt?: number;
-  /** Something the owner added was lost in a restart, and she has yet to hear of it. */
+  /** Something the owner added was not taken up after all, and she has yet to hear of it. */
   hasLostAddition?: boolean;
   /** The operator has finished this round; its replies are now the result, not partials. */
   finishing?: boolean;
@@ -5013,6 +5013,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
     let result: OperatorResult;
+    /** Holds back an ending of the task until a refused addition no longer counts. */
+    let answered: (() => void) | undefined;
     if (!operator) result = { ...NOT_SENT, commandId: claimed.steerId };
     else
       try {
@@ -5032,6 +5034,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
+          answered = slot.beginSend(currentTask);
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
             text: claimed.instruction,
@@ -5048,9 +5051,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           reason: "Operator steer dispatch threw after the attempt began",
         };
       }
-    // After a restart nobody waits for this answer. The addition stays open until its task ends,
-    // so the notice that it was lost outlives another restart.
-    if (!acknowledge && operator?.durableReceipts && result.kind !== "accepted" && isActive(task)) {
+    // After a restart nobody waits for this answer. An addition that was not taken up stays open
+    // until its task ends, so the notice that it was lost outlives another restart.
+    const isUnheard = !acknowledge && operator?.durableReceipts && isActive(task);
+    if (result.kind === "rejected" && !isUnheard && slot.task === task) {
+      task.round = (task.round ?? 1) - 1;
+      task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
+    }
+    answered?.();
+    if (isUnheard && result.kind !== "accepted") {
       ledger.transitionDelegationSteer(
         claimed.steerId,
         "dispatching",
@@ -5080,14 +5089,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Start the receipt before releasing any held completion, so Live knows
       // which part was refused. Never block settlement on a reconnect.
       const notice = task.cancelledBy ? undefined : notify("steer_refused");
-      if (slot.task === task) {
-        task.round = (task.round ?? 1) - 1;
-        task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
-        const held = task.heldCompletion;
-        if (held?.round === task.round) {
-          task.heldCompletion = undefined;
-          completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
-        }
+      const held = slot.task === task ? task.heldCompletion : undefined;
+      if (held && held.round === task.round) {
+        task.heldCompletion = undefined;
+        completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
       }
       await notice;
       return;
@@ -8632,6 +8637,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : isAnswered)
     ) {
       if (event.kind === "cancelled" && !alreadyRecorded) stopFirstPart(task, eventId);
+      // The task goes on with what was added later, so its result has to tell of this one.
+      if (
+        event.kind === "failed" &&
+        event.unstarted &&
+        additionsTo(task).some(({ steerId }) => steerId === event.lastPromptId)
+      )
+        task.hasLostAddition = true;
       return;
     }
     if (slot.state === "sending" && terminal) {
@@ -8834,17 +8846,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }
 
   /** What the owner added to the task, as the ledger has it now. */
-  const additionsTo = (task: TaskDispatch) =>
-    ledger
+  const additionsTo = (task: TaskDispatch) => {
+    const delegation = ledger.delegationForTask(task.sessionId, task.taskId);
+    // An earlier task of the conversation may have had the same ID.
+    if (delegation?.commandId !== task.commandId) return [];
+    return ledger
       .delegationSteers()
-      .filter((steer) => steer.sessionId === task.sessionId && steer.taskId === task.taskId);
+      .filter(({ delegationId }) => delegationId === delegation.delegationId);
+  };
 
   /** Rebuild the reply so far, and what has already happened to the task: each happens once. */
   const restoreProgress = (task: ActiveTask) => {
     // Once more was sent, its replies add up.
     task.accumulate = additionsTo(task).some(({ state }) => state !== "pending");
-    for (const event of ledger.replay(task.sessionId, 0).events) {
-      if (event.taskId !== task.taskId) continue;
+    // An earlier task of the conversation may have had the same ID.
+    const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
+    for (const event of events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1)) {
       if (event.type === "AssistantTurnFinal") takeReply(task, event.payload.text);
       else if (event.type === "TaskDisplay") {
         (task.publishedDisplayEvents ??= new Set()).add(event.eventId);

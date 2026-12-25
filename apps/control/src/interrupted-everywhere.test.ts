@@ -161,15 +161,18 @@ function check(ledger: Ledger) {
     expect(count(text, firstPartWithdrawn)).toBe(1);
 
   if (ended!.type !== "TaskCompleted") return;
-  const replies = ledger
-    .replay(SESSION, 0)
-    .events.flatMap((event) =>
-      event.type === "AssistantTurnFinal" && event.taskId === ended!.taskId
-        ? [event.payload.text]
-        : [],
-    );
-  for (const reply of replies)
-    if (retries) expect(count(text, reply)).toBeLessThan(2);
+  const events = ledger.replay(SESSION, 0).events.filter(({ taskId }) => taskId === ended!.taskId);
+  // Where the failure was recorded that was tried again.
+  const retriedAt = events.findIndex(
+    (event) => event.type === "TaskProgress" && event.eventId.endsWith(":failed"),
+  );
+  const replies = events.flatMap((event, index) =>
+    event.type === "AssistantTurnFinal" ? [{ reply: event.payload.text, index }] : [],
+  );
+  expect(new Set(replies.map(({ reply }) => reply)).size).toBe(replies.length);
+  // A retry answers the whole request again, so only what was said before it may be left out.
+  for (const { reply, index } of replies)
+    if (index < retriedAt) expect(count(text, reply)).toBeLessThan(2);
     else expect(count(text, reply)).toBe(1);
 }
 

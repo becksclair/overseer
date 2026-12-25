@@ -1,5 +1,7 @@
 /** What a restart does with a task whose additions, withdrawal or Cancel were not settled yet. */
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
@@ -18,6 +20,7 @@ import type { Ledger } from "./ledger.ts";
 import { reset as resetSource } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 
 const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
 const SECOND = "And feed the cat";
@@ -59,6 +62,24 @@ function afterRecord(
     return saved;
   };
 }
+/** Another process holds the database while the Brain saves the first record that `matches`. */
+function busyFor(ledger: Ledger, directory: string, matches: (record: Commit) => boolean) {
+  ledger.database.run("PRAGMA busy_timeout = 1");
+  const { transcripts } = ledger.brainTranscripts;
+  const commit = transcripts.commit.bind(transcripts);
+  let isDone = false;
+  transcripts.commit = (thread, record) => {
+    if (isDone || !matches(record)) return commit(thread, record);
+    isDone = true;
+    const other = new Database(`${directory}/ledger.sqlite`);
+    other.run("BEGIN IMMEDIATE");
+    try {
+      return commit(thread, record);
+    } finally {
+      other.close();
+    }
+  };
+}
 const isAdmissionOf = (text: string) => (record: Commit) =>
   record.kind === "admission" && record.payload.includes(text);
 
@@ -66,10 +87,11 @@ const isAdmissionOf = (text: string) => (record: Commit) =>
 async function restarted(
   { openLedger, start, fixture }: Pick<Running, "openLedger" | "start" | "fixture">,
   path: string,
+  options?: Partial<OperatorRuntimeOptions>,
 ) {
   const sent = fixture.requests.length;
   const ledger = openLedger("brain", path);
-  const { runtime } = await start(ledger);
+  const { runtime } = await start(ledger, undefined, true, undefined, undefined, options);
   const owner = await connect(runtime.port!, SESSION);
   return {
     ledger,
@@ -540,5 +562,118 @@ test("an addition that fails after a voice Cancel is not announced", async () =>
     expect(told).not.toContain("steer_unconfirmed");
   } finally {
     await running.close();
+  }
+});
+
+describe("an addition that the Brain cannot save", () => {
+  test("leaves the finished task to end, although its reply was not judged yet", async () => {
+    const asked: string[][] = [];
+    const running = await runningTask({
+      options: {
+        judgeNarration: async () => false,
+        judgeReply: async (reply) => {
+          asked.push([...reply.asked]);
+          return "complete";
+        },
+      },
+    });
+    const { ledger, directory, fixture } = running;
+    const credentials = holdCredentialRead("openai-codex", 1);
+    try {
+      busyFor(ledger, directory, isAdmissionOf(ADDITION));
+      const finished = Promise.withResolvers<void>();
+      afterRecord(ledger, isEnd, finished.resolve);
+      const adding = running.add();
+      await credentials.reached;
+      fixture.resume();
+      await finished.promise;
+      credentials.release();
+      await adding;
+      await until(() => endings(ledger).length > 0);
+      expect(endings(ledger)).toMatchObject([
+        { type: "TaskCompleted", payload: { summary: "Looked at it." } },
+      ]);
+      // What was refused is not held against the reply.
+      expect(asked).toEqual([[FIRST]]);
+    } finally {
+      credentials.restore();
+      await running.close();
+    }
+  });
+
+  test.each([false, true])(
+    "after it was accepted is reported with the answer to the next one (after a restart: %p)",
+    async (isRestarted) => {
+      const running = await runningTask({ first: "(no reply)" });
+      const { ledger, directory, fixture, owner } = running;
+      let path: string;
+      try {
+        // Additions wait behind a retry that has no tools, and then start one by one.
+        await running.add();
+        await running.add(SECOND);
+        busyFor(ledger, directory, ({ kind }) => kind === "run");
+        afterRecord(
+          ledger,
+          ({ kind, payload }) => kind === "event" && JSON.parse(payload).commandIds,
+          () => (path = running.crash()),
+        );
+        fixture.resume();
+        fixture.pause();
+        await fixture.paused();
+        // The second addition still runs, so the next request waits for its own answer.
+        owner.send(task(SESSION, owner.epoch, "next", NEXT));
+        await until(() => states(ledger).length === 2);
+        fixture.resume();
+        await until(() => endings(ledger).length === 2);
+        const [first, second] = endings(ledger).map(({ payload }) => payload);
+        expect(first).toEqual({
+          summary: expect.stringMatching(`Echo: ${SECOND}\n\n${additionUnconfirmed}$`),
+        });
+        expect(second).toEqual({ summary: `Echo: ${NEXT}` });
+      } finally {
+        await running.close();
+      }
+      if (!isRestarted) return;
+      const next = await restarted(running, path!);
+      try {
+        const { text } = await next.ending();
+        expect(text?.split(additionUnconfirmed)).toHaveLength(2);
+        await next.goesOn();
+      } finally {
+        await next.close();
+      }
+    },
+  );
+});
+
+test("a task does not get the replies of an earlier one that had the same ID", async () => {
+  const parts = await daemonParts();
+  const ledger = parts.openLedger("brain");
+  // Replies that are judged add up.
+  const options = { judgeNarration: async () => false };
+  const { runtime } = await parts.start(ledger, undefined, true, undefined, undefined, options);
+  const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
+  const path = `${parts.directory}/crashed.sqlite`;
+  owner.send(task(SESSION, owner.epoch, "earlier", "An earlier question"));
+  await until(() => endings(ledger).length === 1);
+  owner.send(reset(SESSION, owner.epoch, "reset", 1));
+  await until(() => ledger.operatorGeneration(SESSION)?.threadGeneration === 2);
+  afterRecord(ledger, isEnd, () => ledger.database.run("VACUUM INTO ?", [path]));
+  const { taskId } = task(SESSION, owner.epoch, "earlier", "");
+  owner.send({ ...task(SESSION, owner.epoch, "later", "A later question"), taskId });
+  await until(() => endings(ledger).length === 2);
+  owner.close();
+  await runtime.close();
+  ledger.close();
+
+  const next = await restarted(parts, path, options);
+  try {
+    await until(() => endings(next.ledger).length === 2);
+    expect(endings(next.ledger)[1]).toMatchObject({
+      type: "TaskCompleted",
+      payload: { summary: "Echo: A later question" },
+    });
+  } finally {
+    await next.close();
   }
 });

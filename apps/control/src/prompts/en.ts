@@ -69,7 +69,7 @@ export interface ControlPrompts {
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
-  /** Said with a request's result: a restart lost something that was added to it. */
+  /** Said with a request's result: something that was added to it got lost on the way. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
   readonly visualNoScreenText: string;

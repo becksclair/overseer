@@ -2523,11 +2523,20 @@ class BrainOperator implements OperatorContract {
       if (!next || this.#closed) break;
       if (!unavailable && this.#start(next)) return;
       // Each accepted batch gets its own outcome; later ones check the credential again.
-      const reason = unavailable ? `brain unavailable (${unavailable})` : "brain transcript failed";
+      const message = unavailable
+        ? `brain unavailable (${unavailable})`
+        : "brain transcript failed";
+      const commandIds = this.#commandIds(next);
       // Its commands are resolved by this failure, so a restart does not close them again.
       this.#emit(
-        { kind: "failed", ...this.#ids(), message: reason },
-        { commandIds: this.#commandIds(next) },
+        {
+          kind: "failed",
+          ...this.#ids(),
+          message,
+          lastPromptId: commandIds.at(-1),
+          unstarted: true,
+        },
+        { commandIds },
       );
     }
     if (this.#storageLost) {
