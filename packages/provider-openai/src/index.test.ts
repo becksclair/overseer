@@ -1880,6 +1880,22 @@ describe("OpenAiLiveGateway", () => {
       expect(live.notes()).toHaveLength(1);
     });
 
+    test("is noted in full, also the answer to another request at its end", async () => {
+      const live = await conversation();
+      live.speak("user", 1_000, 1_400, "And while ");
+      const both = `The thyme is ordered. ${"It comes with the rest. ".repeat(30)}${summary}`;
+      await live.outcome(1_500, { status: "completed", summary: both });
+      const before = live.appends("thinking").length;
+      live.speak("user", 1_600, 3_000, "you are there, look at the mint.");
+      await pastTurnGap();
+      const parts = live
+        .appends("thinking")
+        .slice(before)
+        .map((frame) => String(frame.content));
+      expect(parts.join("")).toContain(both);
+      expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
+    });
+
     test("is let go when Live refuses it", async () => {
       const live = await conversation();
       live.speak("user", 1_000, 1_400, "And while ");

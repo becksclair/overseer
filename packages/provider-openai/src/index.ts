@@ -3874,8 +3874,10 @@ export class OpenAiLiveGateway {
       if (atMs === undefined || atMs >= turn.endMs) continue;
       call.sentResults.delete(id);
       if (atMs <= turn.startMs || saidInAGap(call.heardMeanwhile, atMs, turn.endMs)) continue;
+      // In full: one result can hold the answers to several requests.
       const note = prompts.functionOutput.cameWhileTalking(about);
-      this.append(call, "thinking", undefined, note, sources);
+      for (const part of splitText(note, APPEND_TOKENS))
+        this.append(call, "thinking", undefined, part, sources);
     }
     if (!call.sentResults.size) call.heardMeanwhile = [];
   }
@@ -8670,7 +8672,7 @@ export class OpenAiLiveGateway {
       );
       const about = spoken(output.summary ?? output.message ?? output.prompt ?? output.reason);
       call.sentResults.set(appendId("commentary", call.appends), {
-        about: clip(about || summary, 100, prompts.cutShort),
+        about: about || summary,
         sources,
       });
     };
