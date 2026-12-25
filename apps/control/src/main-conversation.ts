@@ -360,6 +360,17 @@ export class MainConversation {
     );
   }
 
+  /** Whether a leg is kept out of memory and from the others. Undefined for any other session. */
+  isWithheld(sessionId: string): boolean | undefined {
+    if (!this.id) return undefined;
+    const leg = this.#database
+      .query<{ withheld: number }, [string]>(
+        "SELECT withheld FROM conversation_legs WHERE session_id = ?",
+      )
+      .get(sessionId);
+    return leg ? leg.withheld === 1 : undefined;
+  }
+
   /** Belongs in the transaction that commits Reset. */
   clear(sessionId: string, throughSequence: number, now: string): void {
     if (!this.has(sessionId)) return;

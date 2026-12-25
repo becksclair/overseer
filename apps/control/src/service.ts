@@ -125,6 +125,7 @@ import {
   isPhoneLineLiveWsMessage,
   type PhoneLineLiveEndpoint,
 } from "./phone-line-live-routes.ts";
+import { mayUsePrivateMemory } from "./private-memory.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore, UnsupportedAttachmentError } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -6982,12 +6983,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
             },
           }
         : rawBinding;
-      const memory = options.hindsight?.bind({
-        scope: { sessionId, threadGeneration: expected.threadGeneration },
-        trigger: "read-only",
-        isCurrent: stillBound,
-        claimRetain: () => false,
-      });
+      const memory = mayUsePrivateMemory(ledger, sessionId, effectivePhoneTrust !== undefined)
+        ? options.hindsight?.bind({
+            scope: { sessionId, threadGeneration: expected.threadGeneration },
+            trigger: "read-only",
+            isCurrent: stillBound,
+            claimRetain: () => false,
+          })
+        : undefined;
       // A draft must be shown to be approved, so only an owner client that renders cards gets it.
       const ownerShowsDrafts = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.draftCards === true;

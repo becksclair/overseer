@@ -104,6 +104,7 @@ import { createVisionLane } from "./vision-lane.ts";
 import { CameraSessions, createCameraExaminer } from "./camera-sessions.ts";
 import { LookRayPlacesResolver } from "./look-ray-places.ts";
 import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
+import { isWithheldFromMemory } from "./private-memory.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
@@ -814,7 +815,6 @@ async function startDaemon(
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
   ledger.subagents.abandonUnsettled();
   refreshOpenPointers(ledger);
-  const hindsightExcludedScopes = new Set<string>();
   const onePassword = new OnePasswordSecretPlane({
     configPath: join(dirname(ledgerPath), "onepassword.json"),
     defaultTokenPath: join(dirname(ledgerPath), "1password-sa.token"),
@@ -1793,12 +1793,11 @@ async function startDaemon(
       await pluginMcpPool.evictAll();
       await pluginManager.notifyChanged().catch(() => undefined);
     },
-    excludeSessionFromHindsight: (sessionId, threadGeneration) => {
-      hindsightExcludedScopes.add(`${sessionId}/${threadGeneration}`);
-      return true;
-    },
+    // The runtime has withheld the conversation. A secret is read only if that is on record.
+    excludeSessionFromHindsight: (sessionId, threadGeneration) =>
+      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
-      hindsightExcludedScopes.has(`${sessionId}/${threadGeneration}`),
+      isWithheldFromMemory(ledger, { sessionId, threadGeneration }),
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
@@ -1968,13 +1967,7 @@ async function startDaemon(
       .catch(() => undefined),
   ]);
   const stopHindsight = hindsight?.captureEnabled
-    ? startLedgerCapture(
-        ledger,
-        hindsight,
-        () => console.error("Hindsight capture failed"),
-        ({ sessionId, threadGeneration }) =>
-          hindsightExcludedScopes.has(`${sessionId}/${threadGeneration}`),
-      )
+    ? startLedgerCapture(ledger, hindsight, () => console.error("Hindsight capture failed"))
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   if (cameraEnabledByEnv)

@@ -970,8 +970,7 @@ describe("through the runtime", () => {
     excluded = true;
     expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
     excluded = false;
-    const snapshot = ledger.personaSnapshot(SESSION);
-    ledger.personaSnapshot = () => ({ ...snapshot, audience: "public" });
+    ledger.database.run("UPDATE session_persona_snapshots SET persona_id = 'kate-public'");
     expect(voice.canHoldWorkerResults(SESSION)).toBe(false);
     voice.workerResultsChanged(SESSION);
     expect(heard.at(-1)).not.toContain("€342.60");

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
-import { PHONE_INBOX_SUMMARY_MAX, type PhoneInboxItem } from "@overseer/protocol";
+import {
+  DEFAULT_VOICE_SETTINGS,
+  PHONE_INBOX_SUMMARY_MAX,
+  type PhoneInboxItem,
+} from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { JobAlerts, type JobWorkers } from "./job-alerts.ts";
 import { Ledger } from "./ledger.ts";
@@ -375,10 +379,9 @@ describe("a delegated job", () => {
   });
 
   test("is not followed while someone else may be using a public persona", async () => {
-    const job = await voiceTask(new FakeOperator(), {}, ({ ledger }) => {
-      const snapshot = ledger.personaSnapshot.bind(ledger);
-      ledger.personaSnapshot = (sessionId) => ({ ...snapshot(sessionId), audience: "public" });
-    });
+    const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: "kate-public" });
+    ledger.operatorDriver = "t3";
+    const job = await voiceTask(new FakeOperator(), { ledger });
     cleanups.push(job.close);
     expect(open(job.runtime.ledger)).toBe(0);
   });
