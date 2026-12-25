@@ -47,6 +47,7 @@
  *   --dtmf-partner-bridge  forward `dtmf_sent` telemetry digits to the partner as system cues
  *   --hold-resume-after-ms <ms> wake the partner once it has said nothing for this long
  *   --persona <id>         persona to select on the disposable daemon before calling (e.g. marta)
+ *                          (kate-public and marta-public need --session-channel phone_call)
  *   --persona-voice <voice> optional OpenAI voice override for the selected persona
  *   --voice <name|id>      voice for the user's lines: a `say -v` name; a voice identifier for
  *                          voices `say` cannot select, such as Siri voices
@@ -112,6 +113,7 @@ import {
   type BrainCapabilities,
   type OpenAiSpeechEagerness,
   type OperatorSettings,
+  type PersonaAudience,
   type PersonaVoiceOption,
   type PhoneCallDirection,
   type PhoneLineSettings,
@@ -2678,6 +2680,7 @@ export async function placeCall(
         id: string;
         displayName: string;
         language?: VoiceLocale;
+        audience?: PersonaAudience;
         voices?: PersonaVoiceOption[];
       }>;
       brain?: BrainCapabilities;
@@ -2705,9 +2708,12 @@ export async function placeCall(
     const personaMeta = capabilities.personas.find((persona) => persona.id === targetPersonaId);
     if (!personaMeta) throw new Error(`Unknown persona "${targetPersonaId}"`);
     const personaLocale = resolveVoiceLocale(personaMeta.language);
+    // A public persona speaks only on the phone line, which chooses its own.
+    const phonePersona = personaMeta.audience === "public";
+    if (phonePersona && selected.sessionChannel !== "phone_call")
+      throw new Error(`"${targetPersonaId}" needs --session-channel phone_call`);
     if (
-      selected.persona !== undefined ||
-      selected.personaVoice !== undefined ||
+      (!phonePersona && (selected.persona !== undefined || selected.personaVoice !== undefined)) ||
       selected.speechEagerness !== undefined ||
       selected.brainEffort !== undefined
     ) {
@@ -2719,10 +2725,10 @@ export async function placeCall(
           expectedRevision: defaults.revision,
           settings: {
             ...defaults.settings,
-            persona_id: targetPersonaId,
+            ...(!phonePersona && { persona_id: targetPersonaId }),
             realtime: {
               ...restRealtime,
-              ...(selected.personaVoice ? { voice: selected.personaVoice } : {}),
+              ...(selected.personaVoice && !phonePersona ? { voice: selected.personaVoice } : {}),
               ...(selected.speechEagerness ? { speech_eagerness: selected.speechEagerness } : {}),
             },
             ...(selected.brainEffort && {
@@ -2776,7 +2782,7 @@ export async function placeCall(
     }
 
     const enrollCallerAsOwner = Boolean(selected.ownerPassphrase && selected.callerNumber);
-    if (selected.ownerBypass || enrollCallerAsOwner) {
+    if (selected.ownerBypass || enrollCallerAsOwner || phonePersona) {
       const phoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
         headers: controlHeaders,
       });
@@ -2797,6 +2803,12 @@ export async function placeCall(
           ...restPhone,
           ownerPhoneNumbers,
           ...(selected.ownerBypass ? { ownerNumberTestBypass: true } : {}),
+          ...(phonePersona && {
+            inboundPersonaId: targetPersonaId,
+            inboundVoice: selected.personaVoice ?? null,
+            outboundPersonaId: targetPersonaId,
+            outboundVoice: selected.personaVoice ?? null,
+          }),
         }),
       });
       if (!putPhoneRes.ok) {

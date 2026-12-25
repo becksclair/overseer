@@ -6,6 +6,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   isPrivatePersona,
+  isPublicPersona,
   loadBundledPersonas,
   resolvePersonaVoice,
   type PersonaRegistry,
@@ -26,6 +27,7 @@ import {
   LATE_OUTCOME_POLICY_VERSION,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  OWNER_PERSONA_FOR,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
   VOICE_UPDATE_LIMITS,
   VOICE_UPDATE_POLICY_VERSION,
@@ -2818,7 +2820,26 @@ export class Ledger {
     if (row === null) throw new Error("Missing voice settings defaults");
     return {
       revision: row.revision,
-      settings: voiceSettingsSchema.parse(JSON.parse(row.settings_json)),
+      settings: this.#ownersOwn(voiceSettingsSchema.parse(JSON.parse(row.settings_json))),
+    };
+  }
+
+  /** Reads a public persona, saved while it could still be chosen, as the owner's own. */
+  #ownersOwn(settings: VoiceSettings): VoiceSettings {
+    const own = OWNER_PERSONA_FOR[settings.persona_id];
+    if (!own) return settings;
+    const { voice, ...realtime } = settings.realtime;
+    return {
+      ...settings,
+      persona_id: own.id,
+      realtime: {
+        ...realtime,
+        ...(voice && {
+          voice: resolvePersonaVoice(this.#personas.get(own.id), "openai", voice, {
+            fallbackToDefault: true,
+          }),
+        }),
+      },
     };
   }
 
@@ -2869,6 +2890,8 @@ export class Ledger {
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
     const persona = this.#personas.get(settings.persona_id);
+    if (isPublicPersona(persona))
+      throw new Error(`${persona.displayName} is only for phone calls with other people`);
     if (settings.realtime.voice !== undefined) {
       resolvePersonaVoice(persona, "openai", settings.realtime.voice);
     }

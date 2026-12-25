@@ -96,6 +96,7 @@ const capabilities = {
       ],
     },
     { id: "base", revision: 1, displayName: "Base" },
+    { id: "kate-public", revision: 2, displayName: "Kate (Public)", audience: "public" },
   ],
   realtime: {
     models: [
@@ -162,7 +163,6 @@ async function form() {
   const bound = bindVoiceDefaults({
     defaults,
     elements: elements as never,
-    personas: (all) => all,
     status: (text) => void (statuses.at(-1) !== text && statuses.push(text)),
     refreshSelect: (select) => refreshed.push(select as unknown as ElementStub),
   });
@@ -201,6 +201,11 @@ test("each control saves on change, and the status follows the write", async () 
   await ui.defaults.settled();
   expect(ui.statuses).toEqual(["", "Saving…", "Saved for new sessions"]);
   expect(ui.saved().realtime.speech_eagerness).toBe("high");
+});
+
+test("personas for phone calls with other people are not offered", async () => {
+  const ui = await form();
+  expect(ui.persona.options.map(({ value }) => value)).toEqual(["sky", "marta", "base"]);
 });
 
 test("a new persona offers and saves its own voices, or none when it has no choice", async () => {

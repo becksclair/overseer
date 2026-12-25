@@ -379,9 +379,13 @@ describe("a delegated job", () => {
   });
 
   test("is not followed while someone else may be using a public persona", async () => {
-    const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: "kate-public" });
+    const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
-    const job = await voiceTask(new FakeOperator(), { ledger });
+    ledger.startSessionConnection("voice-1", "openai", "desktop", {
+      ...DEFAULT_VOICE_SETTINGS,
+      persona_id: "kate-public",
+    });
+    const job = await voiceTask(new FakeOperator(), { ledger }, undefined, { type: "resume" });
     cleanups.push(job.close);
     expect(open(job.runtime.ledger)).toBe(0);
   });

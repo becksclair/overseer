@@ -19,6 +19,7 @@ import {
   resolvePersonaVoice,
   resolvePersonaVoiceOutputGainDb,
 } from "./index.ts";
+import { OWNER_PERSONA_FOR } from "@overseer/protocol";
 import { legacyBaseV1Snapshot } from "./migration.ts";
 
 const roots: string[] = [];
@@ -76,6 +77,21 @@ describe("persona packages", () => {
         persona.hashes.package,
         `Bump the persona revision before recording a new package hash for ${key}`,
       ).toBe(released[key]!);
+    }
+  });
+
+  test("the owner has a persona of their own in the language of every public one", () => {
+    const registry = loadBundledPersonas();
+    const publicOnes = registry.all().filter(isPublicPersona);
+    expect(publicOnes.map(({ id }) => id).toSorted()).toEqual(
+      Object.keys(OWNER_PERSONA_FOR).toSorted(),
+    );
+    for (const persona of publicOnes) {
+      const { id, name } = OWNER_PERSONA_FOR[persona.id]!;
+      const own = registry.get(id);
+      expect(isPublicPersona(own)).toBe(false);
+      expect(personaLanguage(own)).toBe(personaLanguage(persona));
+      expect(own.displayName).toBe(name);
     }
   });
 

@@ -393,6 +393,29 @@ describe("control service", () => {
     }
   });
 
+  test("refuses a public persona for the owner's own conversations", async () => {
+    const ledger = t3Ledger();
+    const service = createControlService({ ledger });
+    try {
+      const refused = await fetch(`http://127.0.0.1:${service.port}/v1/settings/defaults`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expectedRevision: 1,
+          settings: { ...DEFAULT_VOICE_SETTINGS, persona_id: "kate-public" },
+        }),
+      });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({
+        error: { message: "Kate (Public) is only for phone calls with other people" },
+      });
+      expect(ledger.defaultSettings()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test("validates Marta's persona voices on PATCH /v1/settings/defaults", async () => {
     const ledger = t3Ledger();
     const service = createControlService({

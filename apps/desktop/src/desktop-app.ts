@@ -189,7 +189,6 @@ import { cameraSettingsForm } from "./camera-settings-form.ts";
 import {
   phoneLinePersonasForPicker,
   phoneLineSettingsForm,
-  privatePersonasForPicker,
   resolvePhoneLinePickerSelection,
   validateNewOwnerPhoneNumber,
   type PhoneLineDraft,
@@ -1252,7 +1251,6 @@ const voiceDefaultsForm = bindVoiceDefaults({
     effort: element("#settings-effort"),
     note: element("#defaults-settings-form .settings-note"),
   },
-  personas: privatePersonasForPicker,
   status: setSettingsStatus,
   refreshSelect: refreshEnhancedSelect,
 });
