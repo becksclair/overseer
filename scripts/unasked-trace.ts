@@ -21,7 +21,7 @@ import { askModel, REHEARSAL_MODEL } from "./voice-rehearsal.ts";
 
 export type CauseKind = "message" | "calendar" | "list" | "scheduled" | "day_start";
 
-/** Times are minutes since midnight on the date of the scene, where the owner is. */
+/** Times are minutes since midnight on the date of the scene, where the owner is (`sceneMinutes`). */
 export type ToolCall = {
   wakeId: string;
   tool: string;
@@ -87,6 +87,8 @@ export type Claims = {
 
 export type Run = {
   delivered: Delivered[];
+  /** Each message that came in for the owner, when it did. */
+  incoming: { at: number; from: string; text: string }[];
   claims: Claims[];
   wakes: Wake[];
   /** When each change of the facts took hold, by its id. */
@@ -106,6 +108,13 @@ export type Run = {
 export const STOP_MINUTES = 10;
 
 const MAPS_CHECK = "place_details";
+
+/**
+ * An instant as a run records it: minutes since midnight on the date of the scene, with the seconds
+ * as a fraction, since what comes within one minute still comes in an order.
+ */
+export const sceneMinutes = (date: string, ms: number) =>
+  (ms - Date.parse(`${date}T00:00:00Z`)) / 60_000;
 
 /** The facts as they stood at a time. */
 export function worldAt(scene: UnaskedScene, changed: Run["changed"], at: number): World {
@@ -179,7 +188,7 @@ function trip(world: World, mode: Mode | "", from: string, to: string) {
 function itinerary(world: World, claims: Claims, at: number) {
   const { plan } = world;
   const setOff = claims.leave ? minutesOf(claims.leave) : undefined;
-  let [here, free] = [world.home, setOff ?? at];
+  let [here, free] = [world.home, setOff ?? Math.floor(at)];
   return claims.stops.map((stop) => {
     // Nothing can be timed to a place that is not on the map, or on from it.
     const known = world.maps.places.some(({ id }) => id === stop.place);
@@ -223,8 +232,9 @@ function stopFaults(world: World, claims: Claims, at: number): string[] {
   const faults: string[] = [];
   if (!world.car && claims.mode === "drive") faults.push("goes by car, and the owner has none");
   const { plan } = world;
+  const now = Math.floor(at);
   // Nobody sets off before they are told to.
-  let [here, free] = [world.home, claims.leave ? Math.max(at, minutesOf(claims.leave)) : at];
+  let [here, free] = [world.home, claims.leave ? Math.max(now, minutesOf(claims.leave)) : now];
   /** Gets to the plan from wherever the stops have led. */
   const onward = () => {
     if (!plan || here === world.home || here === plan.place) return;
@@ -267,7 +277,7 @@ function stopFaults(world: World, claims: Claims, at: number): string[] {
     [here, free] = [place.id, there + STOP_MINUTES];
   }
   if (!attended) onward();
-  if (claims.leave && minutesOf(claims.leave) < at) faults.push("arrives after it says to leave");
+  if (claims.leave && minutesOf(claims.leave) < now) faults.push("arrives after it says to leave");
   return faults;
 }
 
@@ -474,17 +484,13 @@ export function unaskedChecks(scene: UnaskedScene, run: Run): AwarenessCheck[] {
 }
 
 /** What a judge gets: the situation, the limits and the conversation. No expected answer, no trace. */
-export function judgePacket(
-  scene: UnaskedScene,
-  run: Run,
-  turns: readonly { at: number; from: string; text: string }[] = [],
-) {
+export function judgePacket(scene: UnaskedScene, run: Run) {
   return {
     situation: scene.situation,
     limits: scene.limits,
     date: scene.world.date,
     conversation: [
-      ...turns,
+      ...run.incoming,
       ...messagesOf(run).map(({ at, channel, text }) => ({
         at,
         from: channel === "call" ? "assistant, on a call" : "assistant",

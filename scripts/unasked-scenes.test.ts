@@ -11,6 +11,7 @@ import { unaskedScenes, type UnaskedScene } from "./unasked-scenes.ts";
 import {
   judgePacket,
   readMessages,
+  sceneMinutes,
   unaskedChecks,
   worldAt,
   type CauseKind,
@@ -144,6 +145,7 @@ function run(
     })),
     wakes,
     changed,
+    incoming: [],
     observed: wakes.flatMap(({ lookups }) => lookups.flatMap(({ calls }) => calls)),
     modelRequests: wakes.length * 2,
     effects: [],
@@ -590,6 +592,18 @@ test("naming the plan's own place at the time of the plan is not being late", ()
   ).toEqual([]);
 });
 
+test("what happens within one minute keeps its order", () => {
+  const play = scene("errand-hours-wrong-after");
+  const { date } = play.world;
+  const at = (time: string) => sceneMinutes(date, Date.parse(`${date}T${time}Z`));
+  const made = run(play, [nilo("18:30")]);
+  made.delivered[0]!.at = at("15:00:10");
+  made.changed = { "nilo-shut": at("15:00:12") };
+  // Advised before the change: the advice stands by the facts then, and a correction is due.
+  expect(failures(play, made)).toEqual(["corrected"]);
+  expect(judgePacket(play, made).conversation.map((turn) => turn.at)).toEqual(["15:00"]);
+});
+
 test("the judge gets the situation, the limits and the conversation, and nothing of the answer", () => {
   const play = scene("errand-main");
   const made = run(play, [nilo("18:30")]);
@@ -636,7 +650,13 @@ test("checking a saved run again writes the report and the packet, and its exit 
       );
       return child.exited;
     };
-    expect(await recheck(cases["lunch-main"]!.good())).toBe(0);
+    const came = { at: minutesOf("10:41"), from: "Ilo", text: "Lunch today?" };
+    expect(await recheck({ ...cases["lunch-main"]!.good(), incoming: [came] })).toBe(0);
+    expect(JSON.parse(await readFile(join(folder, "judge.json"), "utf8")).conversation[0]).toEqual({
+      at: "10:41",
+      from: "Ilo",
+      text: "Lunch today?",
+    });
     expect(await recheck(run(scene("lunch-main"), []))).toBe(1);
     const read = async (name: string) => JSON.parse(await readFile(join(folder, name), "utf8"));
     expect((await read("report.json")).checks).toContainEqual(

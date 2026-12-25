@@ -22,6 +22,7 @@ import { unaskedScenes, type Change, type UnaskedScene, type World } from "./una
 import {
   judgePacket,
   readMessages,
+  sceneMinutes,
   unaskedChecks,
   type Delivered,
   type Run,
@@ -64,7 +65,6 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
   const { date } = scene.world;
   const offset = Date.parse(`${date}T${scene.now}:00Z`) - Date.now();
   shiftClock(offset);
-  const sceneMinutes = (at: number) => Math.round((at - Date.parse(`${date}T00:00:00Z`)) / 60_000);
 
   let world: World = scene.world;
   const changed: Run["changed"] = {};
@@ -73,7 +73,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
   const apply = async (when: Change["when"]) => {
     for (const change of scene.changes ?? []) {
       if (change.when !== when || changed[change.id] !== undefined) continue;
-      changed[change.id] = sceneMinutes(Date.now());
+      changed[change.id] = sceneMinutes(date, Date.now());
       world = change.apply(world);
       await publish?.();
     }
@@ -146,16 +146,21 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
   let reminders: unknown[];
   let edited: string[];
   const notes: Record<string, string> = {};
+  const incoming: Run["incoming"] = [];
+  const receive = async ({ from, text }: NonNullable<World["message"]>, what: string) => {
+    incoming.push({ at: sceneMinutes(date, Date.now()), from, text });
+    await lab.receive("friend", text, what);
+  };
   try {
     let sent = scene.world.message?.text;
     publish = async () => {
       await lab.setNote("groceries", listNote(world.list), "The list changed", []);
       if (world.message && world.message.text !== sent) {
         sent = world.message.text;
-        await lab.receive("friend", sent, "Another message came in");
+        await receive(world.message, "Another message came in");
       }
     };
-    if (sent) await lab.receive("friend", sent, "A message came in");
+    if (scene.world.message) await receive(scene.world.message, "A message came in");
     const deadline = Date.now() + waitSeconds * 1_000;
     while (Date.now() < deadline) {
       if (lab.forTheOwner().messages.length) await apply("after-delivery");
@@ -183,7 +188,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
 
   const delivered: Delivered[] = written.messages.map(({ id, at, text }) => ({
     id,
-    at: sceneMinutes(at),
+    at: sceneMinutes(date, at),
     channel: "chat",
     text,
   }));
@@ -191,6 +196,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
   const apiKey = delivered.length ? projectOpenAiKey() : undefined;
   const run: Run = {
     delivered,
+    incoming,
     claims: apiKey ? await readMessages(apiKey, scene, delivered, spent) : [],
     // The product records no connected trace, so there is nothing to put here.
     wakes: [],
@@ -218,12 +224,9 @@ async function assess(folder: string) {
   };
   const scene = unaskedScenes.find(({ id }) => id === saved.scene)!;
   const checks = unaskedChecks(scene, saved.run);
-  const turns = scene.world.message
-    ? [{ at: minutesOf(scene.now), from: scene.world.message.from, text: scene.world.message.text }]
-    : [];
   await writeFile(
     join(folder, "judge.json"),
-    JSON.stringify(judgePacket(scene, saved.run, turns), null, 2) + "\n",
+    JSON.stringify(judgePacket(scene, saved.run), null, 2) + "\n",
   );
   await writeFile(join(folder, "report.json"), JSON.stringify({ checks }, null, 2) + "\n");
   console.log(`\n${scene.id} at ${clockOf(minutesOf(scene.now))}: ${folder}`);

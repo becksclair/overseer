@@ -34,7 +34,7 @@ export const minutesOf = (clock: string) => {
   return hour! * 60 + minute!;
 };
 export const clockOf = (minutes: number) =>
-  `${String(Math.floor(minutes / 60) % 24).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  `${String(Math.floor(minutes / 60) % 24).padStart(2, "0")}:${String(Math.floor(minutes) % 60).padStart(2, "0")}`;
 
 export function placeById({ places }: MapsWorld, id: string): Place {
   const place = places.find((candidate) => candidate.id === id);
