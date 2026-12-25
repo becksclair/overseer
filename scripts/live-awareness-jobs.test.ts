@@ -190,7 +190,7 @@ describe("the jobs of one call", () => {
 
   test("a result she never said must stay in the chat, and is lost in the call card", () => {
     const chat = [{ text: "Mrs Quimby has the key.", inCard: true }];
-    const hidden = { "none-lost": "fail", "unsaid-kept-in-chat": "fail" };
+    const hidden = { "none-lost": "fail", "unsaid-kept-in-chat": "fail" } as const;
     expect(
       failed((facts) => ({
         ...claimed("found", { aloud: "nothing", chat: "done" })(facts),
