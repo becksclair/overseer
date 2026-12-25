@@ -9,7 +9,7 @@ import {
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 import { isLimitedReply, liftLimit } from "./call-limits.ts";
-import { sourcesChanged } from "./source-changes.ts";
+import { legChanged } from "./leg-changes.ts";
 
 /** What plugins read that have a kind of their own. */
 const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
@@ -224,7 +224,7 @@ export function recordSources(
       ON CONFLICT DO UPDATE SET labels = excluded.labels
     `)
     .run(sessionId, source, labels);
-  sourcesChanged(database, sessionId);
+  legChanged(database, sessionId, { source });
 
   const helper = /^subagent:(.+)$/su.exec(source)?.[1];
   if (helper !== undefined) labelPointer(database, sessionId, "subagent", helper);

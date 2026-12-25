@@ -1,19 +1,26 @@
-import type {
-  ConversationControlMessage,
-  ConversationDevice,
-  EventEnvelope,
-} from "@overseer/protocol";
+import type { ConversationControlMessage, EventEnvelope } from "@overseer/protocol";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
+import { callKey, type UnsettledCall } from "./conversation-snapshot.ts";
+import { onLegChanged } from "./leg-changes.ts";
 import { isChatEvent } from "./ledger-projections.ts";
 import type { Ledger } from "./ledger.ts";
 import { readableConversation } from "./main-conversation.ts";
-import { onSourcesChanged } from "./source-changes.ts";
 
 /** A device that is connected to a session, whatever that session is. */
 export type Listener = Reader & {
   sessionId: string;
   send: (message: string) => void;
 };
+
+/** After this many failed reads in a row the devices read again, instead of each change. */
+const GIVE_UP_AFTER = 3;
+
+/** Waits longer after each failure, up to some seconds. */
+function tryLater(run: () => void, failures: number): () => void {
+  const timer = setTimeout(run, Math.min(250 * 2 ** (failures - 1), 8_000));
+  timer.unref();
+  return () => clearTimeout(timer);
+}
 
 function send(listener: Listener, message: ConversationControlMessage) {
   try {
@@ -23,138 +30,181 @@ function send(listener: Listener, message: ConversationControlMessage) {
   }
 }
 
-/** Read for the first device that needs it, and the same for the others. */
-function once<T>(read: () => T): () => T {
-  let known: { value: T } | undefined;
-  return () => (known ??= { value: read() }).value;
-}
+/** What may have happened to a leg. If several things did, the strongest one counts. */
+const STRENGTH = { changed: 0, withheld: 1, removed: 2 };
+type Happened = keyof typeof STRENGTH;
+/** Who reads again. The device that holds a leg always sees all of it. */
+type Again = "other devices" | "all";
 
 /**
  * Tells each of the owner's devices what changes in the legs that it is not connected to. It has
  * the rules of the pages, and asks them again for each message, so a phone that was revoked, the
  * phone line and a public persona get nothing.
+ *
+ * Changes are reported from inside of transactions, which are never open over an `await`. So only
+ * what may have changed waits here, and once it is told of, all is read from the ledger: what was
+ * rolled back is not there. A change leaves the queue only after it was told. While the ledger
+ * cannot be read it stays, and after some attempts the devices read everything again instead.
  */
 export function createConversationFeed({
   ledger,
   conversation,
   listeners,
+  retry = tryLater,
   onError,
 }: {
   ledger: Ledger;
   conversation: ConversationReader;
   /** Those that hold the current connection of their session. */
   listeners: () => Iterable<Listener>;
+  /** Runs something again after this many failures, and returns how to call that off. */
+  retry?: (run: () => void, failures: number) => () => void;
   onError?: ((error: unknown) => void) | undefined;
 }) {
   const { database } = ledger;
 
-  /** The devices whose own leg is another one of the same conversation. */
-  function* others(sessionId?: string) {
-    for (const listener of listeners())
-      if (
-        listener.sessionId !== sessionId &&
-        readableConversation(database, listener.sessionId) === ledger.conversation.id
-      )
-        yield listener;
+  const legs = new Map<string, Happened>();
+  /** The session of each event, in the order in which they came. */
+  const events = new Map<string, string>();
+  const calls = new Map<string, UnsettledCall>();
+  /** The legs because of which devices have to read again. */
+  const reloads = new Map<string, Again>();
+  const isWaiting = () => legs.size + events.size + calls.size + reloads.size > 0;
+  function forget() {
+    for (const queue of [legs, events, calls, reloads]) queue.clear();
   }
 
-  const deviceOf = (sessionId: string) =>
-    once((): { device?: ConversationDevice } => {
-      const [device] = conversation.devices([sessionId]);
-      return device ? { device } : {};
-    });
-
-  let due = new Map<string, () => void>();
-  /** Who reads everything again after this, so once is enough. */
-  let reloading = new Set<string>();
-  /**
-   * Changes are told of from inside of transactions, which are never open over an `await`. Once this
-   * runs they are committed or gone, so what is told is read from the ledger again. What the owner
-   * does in one leg must not fail because another device could not be told.
-   */
-  function later(name: string, tell: () => void) {
-    if (!due.size) queueMicrotask(tellAll);
-    if (!due.has(name)) due.set(name, tell);
+  let isDue = false;
+  let failures = 0;
+  let callOff: (() => void) | undefined;
+  function schedule() {
+    if (isDue) return;
+    isDue = true;
+    queueMicrotask(tell);
   }
+
+  /** What the owner does in one leg must not fail because another device could not be told. */
+  function tell() {
+    isDue = false;
+    callOff?.();
+    callOff = undefined;
+    if (!isWaiting()) return;
+    try {
+      tellAll();
+      failures = 0;
+    } catch (error) {
+      failures++;
+      if (failures >= GIVE_UP_AFTER) giveUp();
+      callOff = retry(tell, failures);
+      onError?.(error);
+    }
+  }
+
+  function giveUp() {
+    const sessions = [...legs.keys(), ...events.values(), ...[...calls.values()].map(([id]) => id)];
+    for (const sessionId of sessions) reloads.set(sessionId, "all");
+    for (const queue of [legs, events, calls]) queue.clear();
+  }
+
   function tellAll() {
-    const all = due;
-    due = new Map();
-    reloading = new Set();
-    for (const tell of all.values())
-      try {
-        if (ledger.conversation.id) tell();
-      } catch (error) {
-        onError?.(error);
-      }
-  }
+    const { id } = ledger.conversation;
+    if (!id) {
+      forget();
+      return;
+    }
+    // These come first, so what is known of the legs is up to date for all that follows.
+    for (const [sessionId, happened] of legs) {
+      const again = whoReadsAgain(sessionId, happened);
+      if (again && reloads.get(sessionId) !== "all") reloads.set(sessionId, again);
+      legs.delete(sessionId);
+    }
 
-  function sendReload(listener: Listener) {
-    if (reloading.has(listener.sessionId)) return;
-    reloading.add(listener.sessionId);
-    send(listener, { type: "conversation.reload" });
-  }
-  /** The device that holds a leg always sees all of it. */
-  function reload(sessionId: string, from: "all" | "other devices") {
-    for (const listener of others())
-      if (from === "all" || !conversation.isHolder(listener, sessionId)) sendReload(listener);
-  }
+    const devices = [...listeners()].filter(
+      ({ sessionId }) => readableConversation(database, sessionId) === id,
+    );
+    const reading = new Set(
+      [...reloads].flatMap(([sessionId, again]) =>
+        devices.filter(
+          (listener) => again === "all" || !conversation.isHolder(listener, sessionId),
+        ),
+      ),
+    );
+    for (const listener of reading) send(listener, { type: "conversation.reload" });
+    reloads.clear();
 
-  function tellCall(sessionId: string, callId: string) {
-    const device = deviceOf(sessionId);
-    for (const listener of others(sessionId)) {
-      const call = conversation.call(listener, sessionId, callId);
-      if (call) send(listener, { type: "conversation.call", sessionId, call, ...device() });
+    // Who reads again finds the rest there.
+    const others = devices.filter((listener) => !reading.has(listener));
+    const elsewhere = (sessionId: string) =>
+      others.filter((listener) => listener.sessionId !== sessionId);
+    for (const [eventId, sessionId] of events) {
+      tellEvent(sessionId, eventId, elsewhere(sessionId));
+      events.delete(eventId);
+    }
+    for (const [key, [sessionId, callId]] of calls) {
+      tellCall(sessionId, callId, elsewhere(sessionId));
+      calls.delete(key);
     }
   }
 
-  function tellEvent(event: EventEnvelope) {
-    const { sessionId } = event;
-    if (!conversation.hasEvent(event)) return;
-    const change = once(() => conversation.forOtherDevices(event));
-    const device = deviceOf(sessionId);
-    let hiddenOn: string | undefined;
-    for (const listener of others(sessionId)) {
-      const { what, callId } = conversation.isHolder(listener, sessionId)
-        ? { what: "event" as const }
-        : change();
-      hiddenOn ??= callId;
-      if (what === "event") send(listener, { type: "conversation.event", event, ...device() });
-      else if (what === "reload") sendReload(listener);
-    }
-    // Its brief can repeat what they were not told.
-    if (hiddenOn) tellCall(sessionId, hiddenOn);
+  function whoReadsAgain(sessionId: string, happened: Happened): Again | undefined {
+    const isShown = conversation.isHolder({}, sessionId) !== undefined;
+    if (!isShown) return happened === "removed" ? "all" : undefined;
+    const hasChanged = conversation.hasChangedForOthers(sessionId);
+    const isWithheld = happened !== "changed" && ledger.conversation.isWithheld(sessionId);
+    return hasChanged || isWithheld ? "other devices" : undefined;
   }
 
-  ledger.conversation.onTakenOut = (sessionIds, from) => {
-    for (const sessionId of sessionIds)
-      later(`taken out:${sessionId}`, () => {
-        const isShown = conversation.isHolder({}, sessionId) !== undefined;
-        const isTaken =
-          from === "all"
-            ? !isShown
-            : conversation.hasChangedForOthers(sessionId) ||
-              (isShown && ledger.conversation.isWithheld(sessionId));
-        if (isTaken) reload(sessionId, from);
-      });
-  };
-  const forgetSources = onSourcesChanged(database, (sessionId) =>
-    later(`sources:${sessionId}`, () => {
-      if (conversation.hasChangedForOthers(sessionId)) reload(sessionId, "other devices");
-    }),
+  // Both read all that they need before they send anything, so nobody is told twice.
+  function tellEvent(sessionId: string, eventId: string, to: readonly Listener[]) {
+    const event = to.length ? conversation.event(sessionId, eventId) : undefined;
+    if (!event) return;
+    const { isShown, lostBrief } = conversation.tellOthers(event);
+    const told = to.filter((listener) => isShown || conversation.isHolder(listener, sessionId));
+    const device = deviceOf(sessionId);
+    if (lostBrief) calls.set(callKey(sessionId, lostBrief), [sessionId, lostBrief]);
+    for (const listener of told) send(listener, { type: "conversation.event", event, ...device });
+  }
+
+  function tellCall(sessionId: string, callId: string, to: readonly Listener[]) {
+    if (!to.length) return;
+    const told = to.map((listener) => ({
+      listener,
+      call: conversation.call(listener, sessionId, callId),
+    }));
+    const device = deviceOf(sessionId);
+    for (const { listener, call } of told)
+      if (call) send(listener, { type: "conversation.call", sessionId, call, ...device });
+  }
+
+  function deviceOf(sessionId: string) {
+    const [device] = conversation.devices([sessionId]);
+    return device ? { device } : {};
+  }
+
+  function look(sessionId: string, happened: Happened) {
+    const known = legs.get(sessionId);
+    if (!known || STRENGTH[happened] > STRENGTH[known]) legs.set(sessionId, happened);
+    schedule();
+  }
+  const forgetLegs = onLegChanged(database, (sessionId, change) =>
+    look(sessionId, change === "withheld" || change === "removed" ? change : "changed"),
   );
 
   return {
-    event(event: EventEnvelope): void {
-      if (isChatEvent(event.type)) later(`event:${event.eventId}`, () => tellEvent(event));
+    event({ type, eventId, sessionId }: EventEnvelope): void {
+      if (!isChatEvent(type)) return;
+      events.set(eventId, sessionId);
+      look(sessionId, "changed");
     },
     /** The card is read when it is told of, so of several changes in a row only the last counts. */
     call(sessionId: string, callId: string): void {
-      later(`call:${sessionId}:${callId}`, () => tellCall(sessionId, callId));
+      calls.set(callKey(sessionId, callId), [sessionId, callId]);
+      schedule();
     },
     close(): void {
-      due.clear();
-      delete ledger.conversation.onTakenOut;
-      forgetSources();
+      forget();
+      callOff?.();
+      forgetLegs();
     },
   };
 }

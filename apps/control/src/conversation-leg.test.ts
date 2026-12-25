@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isPrivatePersona } from "@overseer/personas";
 import type { VoiceSettings } from "@overseer/protocol";
 import { temporaryDirectories } from "@overseer/test-support";
-import { PHONE } from "./conversation-fixture.ts";
+import { delegate, PHONE } from "./conversation-fixture.ts";
 import { chooseLeg, type BrainSelection } from "./conversation-leg.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -214,6 +214,29 @@ test("a call comes before what runs, and that before what waits its turn", () =>
   inCall = "calling";
   expect(choose().sessionId).toBe("calling");
   inCall = undefined;
+  ledger.database.run("UPDATE task_dispatches SET state = 'completed' WHERE state = 'active'");
+  expect(choose().sessionId).toBe("waiting");
+});
+
+test("a call that waits for a queued request does not make that request run", () => {
+  begin("running");
+  begin("waiting");
+  dispatch("running", "active");
+  dispatch("waiting", "queued");
+  const [{ task }] = ledger.database
+    .query("SELECT task_id AS task FROM task_dispatches WHERE state = 'queued'")
+    .all() as [{ task: string }];
+  delegate(ledger, "waiting", "call", task);
+  ledger.database.run("UPDATE delegations SET callback_state = 'waiting_terminal'");
+  expect(choose().sessionId).toBe("running");
+  // Neither does what the owner did to it meanwhile.
+  ledger.database.exec("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO operator_actions (command_id, session_id, task_id, kind, state, created_at,
+       updated_at) VALUES ('stop', 'waiting', ?, 'abort', 'pending', '', '')`,
+    [task],
+  );
+  expect(choose().sessionId).toBe("running");
   ledger.database.run("UPDATE task_dispatches SET state = 'completed' WHERE state = 'active'");
   expect(choose().sessionId).toBe("waiting");
 });
