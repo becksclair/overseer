@@ -13,6 +13,7 @@ function setup() {
     isAllowed: true,
     current: undefined as string | undefined,
     connection: undefined as object | undefined,
+    held: undefined as string | undefined,
     connected: [] as string[],
     asked: 0,
     onAsked: () => {},
@@ -33,7 +34,7 @@ function setup() {
     current: () => phone.current,
     connection: () => phone.connection,
     named: () => phone.named,
-    held: () => undefined,
+    held: () => phone.held,
     isAllowed: () => phone.isAllowed,
   });
   return { phone, connection };
@@ -103,6 +104,23 @@ test("nothing connects during a call or in the background", async () => {
   connection.wake();
   await connecting;
   expect(phone.connected).toEqual([]);
+});
+
+test("a check says whether the leg is certain, also when a call ends the wait", async () => {
+  const { phone, connection } = setup();
+  expect(await connection.check()).toBe(true);
+
+  // The daemon names another leg meanwhile, and nobody could ask it.
+  phone.named = "two";
+  phone.isReachable = false;
+  const waiting = connection.check();
+  await Bun.sleep(10);
+  phone.isAllowed = false;
+  connection.wake();
+  expect(await waiting).toBe(false);
+
+  phone.held = "two";
+  expect(await connection.check()).toBe(true);
 });
 
 test("a visit waits for the message that is on its way, and new ones wait for the visit", async () => {

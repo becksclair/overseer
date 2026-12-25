@@ -210,10 +210,13 @@ async function started(store?: UnsentStore, texts?: Texts) {
 
 test("a message goes at once, and what is written without a connection goes in order later", async () => {
   const { phone, outbox, waiting } = await started();
+  expect(outbox.isEmpty()).toBe(true);
   outbox.add("Now", []);
   expect(waiting()).toEqual([]);
+  expect(outbox.isEmpty()).toBe(false);
   await Bun.sleep(200);
   expect(phone.settled).toEqual(["Now"]);
+  expect(outbox.isEmpty()).toBe(true);
 
   phone.isConnected = false;
   const one = outbox.add("One", [new File(["x"], "photo.jpg")]);

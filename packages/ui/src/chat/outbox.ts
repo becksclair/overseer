@@ -495,6 +495,8 @@ export function createOutbox(options: {
     },
     has: (taskId: string) => messages.some((message) => message.taskId === taskId),
     unstored,
+    /** Nothing waits, and nothing is on its way. */
+    isEmpty: () => messages.length === 0,
     waiting: (): HeldTask[] =>
       messages
         .filter((message) => waited.has(message) && !arrived(message))
