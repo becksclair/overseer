@@ -8,7 +8,14 @@ import { brainThreadId } from "./brain-transcript-store.ts";
 import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
-import { append, beginDeletion, reset, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  beginDeletion,
+  exchange,
+  excludeTask,
+  reset,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { OP_RESOLVE_SECRET_TOOL_NAME } from "./onepassword-secrets.ts";
 import { isWithheldFromMemory } from "./private-memory.ts";
 
@@ -130,6 +137,35 @@ test("turns that wait over a restart are sent or dropped by what the ledger reco
   expect(sent()).toEqual(
     ["Said in open", "Typed in marta", "Typed in open", `Typed in ${PHONE_LINE}`].toSorted(),
   );
+  expect(errors).toEqual([]);
+});
+
+test("a turn that does not name its request is only saved where no task was excluded", async () => {
+  for (const id of ["clean", "excluded", "shown", "reset"]) startSession(ledger, id);
+  await configure().close();
+  const [, excluded, shown, earlier] = ["clean", "excluded", "shown", "reset"].map((id) =>
+    exchange(ledger, id, "Look at the garden", "It is green"),
+  );
+  excludeTask(ledger, "excluded", excluded!);
+  append(ledger, "shown", {
+    type: "TaskDisplay",
+    payload: { text: "The garden", assets: [] },
+    taskId: shown!,
+    ingestionPolicy: "exclude",
+  });
+  excludeTask(ledger, "reset", earlier!);
+  reset(ledger, "reset");
+  const sessions = ["clean", "excluded", "shown", "reset"];
+  // These records do not say which request they belong to.
+  for (const id of sessions) typed(id, `Typed in ${id}`);
+
+  restart();
+  const { length } = sessions;
+  const isRead = (id: string) => new HindsightReceipts(ledger.database).cursor(scopeOf(id)) > 0;
+  await until(() => sessions.filter(isRead).length === length || errors.length > 0);
+  await stop?.();
+  stop = undefined;
+  expect(sent()).toEqual(["Typed in clean", "Typed in reset", "Typed in shown"]);
   expect(errors).toEqual([]);
 });
 

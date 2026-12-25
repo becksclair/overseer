@@ -121,15 +121,22 @@ export function readSourcesBeforeLabels(database: Database) {
 
 /**
  * Whether the owner has kept out of memory a task that a message belongs to, or anything of it. What
- * a task shows is always marked, for itself alone.
+ * a task shows is always marked, for itself alone. A message from before they named their requests
+ * could belong to any task since the last Reset.
  */
-const IS_KEPT_OUT = `EXISTS (
-  SELECT 1 FROM json_each(payload, '$.requests') request
-  JOIN task_dispatches task ON task.command_id = request.value AND task.session_id = voice_session_id
-  JOIN session_events hidden INDEXED BY session_events_kept_out
-    ON hidden.session_id = voice_session_id AND ${EXCLUDED("hidden")}
-      AND hidden.event_type <> 'TaskDisplay'
-      AND ${EVENT_TASK("hidden")} = task.task_id)`;
+const IS_KEPT_OUT = `capture_role IS NOT NULL AND EXISTS (
+  SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+  WHERE hidden.session_id = voice_session_id AND ${EXCLUDED("hidden")}
+    AND hidden.event_type <> 'TaskDisplay'
+    AND CASE WHEN json_type(payload, '$.requests') IS NULL
+      THEN ${EVENT_TASK("hidden")} IS NOT NULL AND hidden.sequence > (
+        SELECT coalesce(max(context_start_sequence), 0) FROM operator_thread_bindings binding
+        WHERE binding.voice_session_id = brain_transcript_entries.voice_session_id
+          AND binding.thread_generation = brain_transcript_entries.thread_generation)
+      ELSE ${EVENT_TASK("hidden")} IN (
+        SELECT task.task_id FROM json_each(payload, '$.requests') request
+        JOIN task_dispatches task
+          ON task.command_id = request.value AND task.session_id = voice_session_id) END)`;
 
 export class BrainTranscriptStore {
   readonly #database: Database;
