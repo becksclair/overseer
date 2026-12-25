@@ -4531,3 +4531,40 @@ test("her answer goes with words that a change of Computer Use throws away", asy
   await Bun.sleep(80);
   expect(f.turns.filter(({ visual }) => !visual)).toEqual([]);
 });
+
+test("a reply to an ordinary question is kept after she asks what was meant", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 40);
+  f.state.intent = "unsure";
+  f.state.answer = "unsure";
+  f.state.screen = "ordinary";
+  f.speak("My sister lands on Friday.");
+  await Bun.sleep(60);
+  f.emit({
+    type: "session.output_transcript.delta",
+    delta: "Oh, lovely. Did you want something on the Mac?",
+    start_ms: 300,
+    end_ms: 400,
+  });
+  await Bun.sleep(80);
+  const kept = f.turns.filter(({ visual }) => !visual).map(({ text }) => text);
+  expect(kept).toEqual([
+    "My sister lands on Friday.",
+    "Oh, lovely. Did you want something on the Mac?",
+  ]);
+});
+
+test("a Mac request still being judged as the owner hangs up is never recorded or sent as work", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 40);
+  const first = Promise.withResolvers<TurnIntent>();
+  let judged = 0;
+  f.state.classify = () => (judged++ ? Promise.resolve("delegate") : first.promise);
+  f.speak("Open the COBALT file");
+  await Bun.sleep(90);
+  expect(judged).toBe(1);
+  const settled = f.gateway.closeCall(session.voiceSessionId, { hungUp: true });
+  await Bun.sleep(10);
+  first.resolve("desktop");
+  await settled;
+  expect(f.turns.filter(({ visual }) => !visual)).toEqual([]);
+  expect(f.work).toEqual([]);
+});

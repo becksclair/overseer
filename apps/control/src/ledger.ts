@@ -7658,18 +7658,20 @@ export class Ledger {
     return { session, boundary: row.context_start_sequence };
   }
 
-  private hasUserTurnBetween(sessionId: string, after: number, before: number): boolean {
-    return (
-      this.database
-        .query<{ found: number }, [string, number, number]>(`
-          SELECT 1 AS found FROM session_events
-          WHERE session_id = ? AND sequence > ? AND sequence < ?
-            AND event_type = 'UserTurnFinal'
-            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
-          LIMIT 1
-        `)
-        .get(sessionId, after, before) !== null
-    );
+  /** The latest turn of the caller's that is part of the conversation between two events. */
+  private userTurnBetween(sessionId: string, after: number, before: number) {
+    const row = this.database
+      .query<DialogueSnapshotRow, [string, number, number]>(`
+        SELECT envelope_json FROM session_events
+        WHERE session_id = ? AND sequence > ? AND sequence < ?
+          AND event_type = 'UserTurnFinal'
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        ORDER BY sequence DESC
+        LIMIT 1
+      `)
+      .get(sessionId, after, before);
+    const event = row && parseEventEnvelope(JSON.parse(row.envelope_json));
+    return event?.type === "UserTurnFinal" ? event : undefined;
   }
 
   private buildContextSnapshot(
@@ -7687,31 +7689,56 @@ export class Ledger {
     );
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
-    let shortened: ContextSnapshot["dialogue"][number] | undefined;
+    const shortened = new Set<ContextSnapshot["dialogue"][number]>();
     for (const event of dialogueCandidates.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
       const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
       if (remaining <= 0) break;
       const text = truncateUtf8(event.payload.text, remaining);
+      if (!text && event.payload.text) break;
       const item = {
         sequence: event.sequence,
         role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
         text,
       };
-      if (text !== event.payload.text) shortened = item;
+      if (text !== event.payload.text) shortened.add(item);
       dialogue.push(item);
       dialogueBytes += utf8Bytes(text);
     }
-    // The budget can cut between a question and its answer. Leave the answer out with it.
+    // The budget can cut between a question and its answer. Leave the answer out with it, or make
+    // room for the question if everything here answers it.
     const oldest = dialogue.at(-1);
-    const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
-    if (
+    const question =
       oldest?.role === "assistant" &&
-      oldestUser >= 0 &&
-      this.hasUserTurnBetween(request.voiceSessionId, boundary, oldest.sequence)
-    )
-      for (const { text } of dialogue.splice(oldestUser + 1)) dialogueBytes -= utf8Bytes(text);
+      this.userTurnBetween(request.voiceSessionId, boundary, oldest.sequence);
+    if (question) {
+      const { maxItems, maxUtf8Bytes } = CONTEXT_SNAPSHOT_LIMITS.dialogue;
+      const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
+      if (oldestUser >= 0) dialogue.length = oldestUser + 1;
+      else {
+        const text = truncateUtf8(question.payload.text, maxUtf8Bytes / 2);
+        const asked = { sequence: question.sequence, role: "user" as const, text };
+        if (text !== question.payload.text) shortened.add(asked);
+        dialogue.length = Math.min(dialogue.length, maxItems - 1);
+        let room = dialogue.reduce(
+          (left, item) => left - utf8Bytes(item.text),
+          maxUtf8Bytes - utf8Bytes(text),
+        );
+        while (room < 0) {
+          const answer = dialogue.pop()!;
+          room += utf8Bytes(answer.text);
+          const start = truncateUtf8(answer.text, room);
+          if (!start) continue;
+          const item = { ...answer, text: start };
+          shortened.add(item);
+          dialogue.push(item);
+          room -= utf8Bytes(start);
+        }
+        dialogue.push(asked);
+      }
+      dialogueBytes = dialogue.reduce((total, { text }) => total + utf8Bytes(text), 0);
+    }
     const dialogueTruncated =
-      dialogueCount - dialogue.length + (shortened && dialogue.includes(shortened) ? 1 : 0);
+      dialogueCount - dialogue.length + dialogue.filter((item) => shortened.has(item)).length;
 
     const tasks: ContextSnapshot["tasks"] = [];
     let taskBytes = 0;

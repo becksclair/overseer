@@ -1981,6 +1981,225 @@ describe("ordinary speech on a call that can see the screen", () => {
     gateway.closeAll();
   });
 
+  test.each([
+    { late: "none", camera: true, first: "the screen judge" },
+    { late: "none", camera: true, first: "the late verdict" },
+    { late: "delegate", camera: true, first: "the screen judge" },
+    { late: "delegate", camera: true, first: "the late verdict" },
+    { late: "none", camera: false, first: "the screen judge" },
+    { late: "delegate", camera: false, first: "the screen judge" },
+    { late: "delegate", camera: false, first: "the late verdict" },
+  ] as const)(
+    "words judged to be about the screen stay out when a late handoff is judged $late (camera: $camera, $first first)",
+    async ({ late, camera, first }) => {
+      const screen = Promise.withResolvers<"screen">();
+      const verdict = Promise.withResolvers<"none" | "delegate">();
+      let judged = 0;
+      let screened = 0;
+      const { gateway, socket, turns, functionCalls } = await setupCall({
+        cameraOn: () => camera,
+        classify: async () => (judged++ ? verdict.promise : "unsure"),
+        judgeScreen: () => {
+          screened++;
+          return screen.promise;
+        },
+        timing: { missedDelegationMs: 500, assistantTurnGapMs: 5 },
+      });
+      say(socket, "input", "What does COBALT mean there?", 100);
+      say(socket, "output", "COBALT is the blue one.", 200);
+      await until(() => screened === 1);
+      if (first === "the screen judge") screen.resolve("screen");
+      await Bun.sleep(5);
+      handOff(socket, "del_late");
+      await until(() => judged === 2 || !camera);
+      verdict.resolve(late);
+      await Bun.sleep(20);
+      expect(turns.every(({ visual }) => visual)).toBe(true);
+      expect(functionCalls).toEqual([]);
+      screen.resolve("screen");
+      await Bun.sleep(40);
+      expect(turns.every(({ visual }) => visual)).toBe(true);
+      expect(functionCalls).toEqual([]);
+      gateway.closeAll();
+    },
+  );
+
+  test.each(["ordinary", "visual"] as const)(
+    "a hang-up after the provider has closed is judged with what was under way (%s first)",
+    async (first) => {
+      const screen = Promise.withResolvers<"ordinary">();
+      const hangUp = Promise.withResolvers<"visual">();
+      const never = Promise.withResolvers<"unsure">();
+      let judged = 0;
+      let screened = 0;
+      const { gateway, socket, turns, functionCalls } = await setupCall({
+        classify: () => (judged++ ? hangUp.promise : never.promise),
+        judgeScreen: () => {
+          screened++;
+          return screen.promise;
+        },
+      });
+      say(socket, "input", "What does COBALT mean there?", 100);
+      say(socket, "output", "COBALT is the blue one.", 200);
+      await until(() => judged === 1);
+      socket.emit({ type: "session.closed", event_id: "closed", session_id: "live_vis_1" });
+      never.resolve("unsure");
+      await until(() => screened === 1);
+      const settled = gateway.closeCall("sess-vis", { hungUp: true });
+      await until(() => judged === 2);
+      if (first === "ordinary") screen.resolve("ordinary");
+      else hangUp.resolve("visual");
+      await Bun.sleep(10);
+      expect(turns.every(({ visual }) => visual)).toBe(true);
+      screen.resolve("ordinary");
+      hangUp.resolve("visual");
+      await settled;
+      expect(turns.every(({ visual }) => visual)).toBe(true);
+      expect(functionCalls).toEqual([]);
+    },
+  );
+
+  test("an answer about the screen is not kept with the greeting she ran on from", async () => {
+    const { gateway, socket, turns } = await setupCall({
+      classify: async () => "visual",
+      timing: { assistantTurnGapMs: 60 },
+    });
+    say(socket, "output", "Hi there!", 50);
+    say(socket, "input", "What does that say?", 100);
+    await Bun.sleep(30);
+    say(socket, "output", " COBALT.", 200);
+    await until(() => turns.filter(({ role }) => role === "assistant").length === 2);
+    expect(
+      turns.filter(({ role }) => role === "assistant").map(({ text, visual }) => [text, !!visual]),
+    ).toEqual([
+      ["Hi there!", false],
+      ["COBALT.", true],
+    ]);
+    gateway.closeAll();
+  });
+
+  test("what she runs on with is recorded after the words it can answer", async () => {
+    const { gateway, socket, turns } = await setupCall({
+      classify: async () => "none",
+      timing: { assistantTurnGapMs: 15, userTurnGapMs: 60 },
+    });
+    say(socket, "input", "When does she land?", 100);
+    await until(() => keptOut(turns)[100] === false);
+    say(socket, "output", "At nine.", 200);
+    say(socket, "input", "Is that local?", 300);
+    say(socket, "output", " Yes.", 400);
+    await until(() => turns.some(({ text }) => text.includes("Yes.")));
+    await Bun.sleep(60);
+    const order = [...new Set(turns.map(({ text }) => text))];
+    expect(order).toEqual(["When does she land?", "At nine.", "Is that local?", "Yes."]);
+    expect(Object.values(keptOut(turns))).toEqual([false, false, false, false]);
+    gateway.closeAll();
+  });
+
+  test("an unfinished answer that is kept out reaches neither the next judge nor a lookup", async () => {
+    const heard: string[] = [];
+    const { gateway, socket, turns, functionCalls, visualQuestions } = await setupCall({
+      cameraOn: () => true,
+      classify: async ({ dialogue }) => {
+        heard.push(...dialogue.map(({ text }) => text));
+        const text = dialogue.at(-1)?.text;
+        return text === "What does that say?" ? "unsure" : text === "Look." ? "visual" : "none";
+      },
+      judgeScreen: async () => "screen",
+      timing: { assistantTurnGapMs: 100 },
+    });
+    say(socket, "input", "What does that say?", 100);
+    await until(() => turns.length === 1);
+    await Bun.sleep(30);
+    say(socket, "output", "It says COBALT.", 200);
+    say(socket, "input", "My sister lands on Friday.", 300);
+    await until(() => functionCalls.some(({ name }) => name === "prepare_context"));
+    expect(heard).toContain("My sister lands on Friday.");
+    await until(() => turns.some(({ text }) => text.includes("COBALT")));
+    say(socket, "input", "Look.", 600);
+    await until(() => visualQuestions.length === 1);
+    expect(heard.join(" ")).not.toContain("COBALT");
+    expect(JSON.stringify(functionCalls)).not.toContain("COBALT");
+    expect(JSON.stringify(visualQuestions)).not.toContain("COBALT");
+    gateway.closeAll();
+  });
+
+  test.each(["eligibility", "the end of the call"])(
+    "a second try at the screen judge holds up %s",
+    async (what) => {
+      const second = Promise.withResolvers<"ordinary">();
+      let attempts = 0;
+      const { gateway, socket, turns } = await setupCall({
+        cameraOn: () => true,
+        classify: async () => "unsure",
+        judgeScreen: async () => {
+          if (++attempts === 1) throw new Error("Decisions is down");
+          return second.promise;
+        },
+        timing: { screenRetryMs: [40] },
+      });
+      say(socket, "input", "I slept so well.", 100);
+      await until(() => attempts === 2);
+      let done = false;
+      if (what !== "eligibility")
+        socket.emit({ type: "session.closed", event_id: "closed", session_id: "live_vis_1" });
+      const settled = (
+        what === "eligibility"
+          ? gateway.waitForTurnEligibility(
+              { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" },
+              AbortSignal.timeout(1_000),
+            )
+          : gateway.closeCall("sess-vis", { hungUp: false })!
+      ).then(() => (done = true));
+      await Bun.sleep(20);
+      expect(done).toBe(false);
+      second.resolve("ordinary");
+      await settled;
+      expect(keptOut(turns)).toEqual({ 100: false });
+      gateway.closeAll();
+    },
+  );
+
+  test("a call that ends before the second try judges at once", async () => {
+    let attempts = 0;
+    const { gateway, socket, turns } = await setupCall({
+      classify: async () => "unsure",
+      judgeScreen: async () => {
+        if (++attempts === 1) throw new Error("Decisions is down");
+        return "ordinary";
+      },
+      timing: { screenRetryMs: [60_000] },
+    });
+    say(socket, "input", "I slept so well.", 100);
+    await until(() => attempts === 1);
+    await Bun.sleep(10);
+    await gateway.closeCall("sess-vis", { hungUp: true });
+    expect(attempts).toBe(2);
+    expect(keptOut(turns)).toEqual({ 100: false });
+  });
+
+  test("a hang-up during the second verdict still settles words whose first one is done", async () => {
+    const first = Promise.withResolvers<"unsure">();
+    const second = Promise.withResolvers<"unsure">();
+    let judged = 0;
+    const { gateway, socket, turns } = await setupCall({
+      cameraOn: () => true,
+      classify: () => [first.promise, second.promise][judged++] ?? Promise.resolve("none" as const),
+      judgeScreen: async () => "ordinary",
+      timing: { missedDelegationMs: 500 },
+    });
+    say(socket, "input", "My sister lands on Friday.", 100);
+    await until(() => judged === 1);
+    handOff(socket, "del_late");
+    await until(() => judged === 2);
+    first.resolve("unsure");
+    await Bun.sleep(10);
+    const settled = gateway.closeCall("sess-vis", { hungUp: true });
+    second.resolve("unsure");
+    await settled;
+    expect(keptOut(turns)).toEqual({ 100: false });
+  });
+
   test("a call reports what became of its turns, without a word of them", async () => {
     const log: Record<string, unknown>[] = [];
     const { gateway, socket, turns } = await setupCall({
