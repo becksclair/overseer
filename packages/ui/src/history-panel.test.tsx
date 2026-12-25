@@ -147,10 +147,14 @@ test("everything can be deleted only when nothing goes on, and the owner reads w
 
 test("a computer that deletes everything of all devices does not say that the others keep it", async () => {
   const phone = await mount([part("boats")]);
+  expect(phone.panel.markup()).toContain("delete those from this device.");
   await phone.press("Delete everything from this device");
   expect(phone.panel.markup()).toContain("What you said on your other devices stays.");
 
   const computer = await mount([part("boats")], { deletesAllDevices: true });
+  // The list has the parts of all computers, and everything is more than that.
+  expect(computer.panel.markup()).toContain("delete those from your computers.");
+  expect(computer.panel.markup()).toContain("also takes what was said on your other devices.");
   await computer.press("Delete everything from all your devices");
   expect(computer.panel.markup()).toContain("everything from all your devices, 1 part?");
   expect(computer.panel.markup()).not.toContain("stays");

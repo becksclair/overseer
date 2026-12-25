@@ -248,7 +248,10 @@ export function HistoryPanel({
         <h2 id="history-title">History</h2>
       </div>
       <p>
-        Your conversation is kept in parts. Here you can reset or delete those from this device.
+        Your conversation is kept in parts. Here you can reset or delete those from{" "}
+        {api.deletesAllDevices
+          ? "your computers. Deleting everything also takes what was said on your other devices."
+          : "this device."}
       </p>
       {offline && <p role="status">Your history is out of reach right now. Trying again…</p>}
       {error && <p role="alert">{error}</p>}
