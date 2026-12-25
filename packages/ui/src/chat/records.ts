@@ -85,12 +85,15 @@ export function createRecords() {
       return rows;
     },
     /** The row that an event of a leg made, or else the one closest to that time. */
-    at(place: { sessionId: string; at: number; sequence?: number }) {
+    at(
+      place: { sessionId: string; at: number; sequence?: number },
+      isReadable: (id: string) => boolean = () => true,
+    ) {
       const { sessionId, sequence } = place;
       let exact: Entry | undefined;
       let closest: Entry | undefined;
       for (const entry of entries.values()) {
-        if (entry.row.sessionId !== sessionId) continue;
+        if (entry.row.sessionId !== sessionId || !isReadable(entry.row.id)) continue;
         const covers = sequence !== undefined && entry.first <= sequence && sequence <= entry.last;
         // A row of work can span many events, among them some that made a row of their own.
         if (covers && (!exact || entry.last - entry.first < exact.last - exact.first))

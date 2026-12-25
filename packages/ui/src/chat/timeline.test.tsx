@@ -323,11 +323,11 @@ const placed = (rows: readonly IdentifiedRow[], known: SessionCall) => {
 
 test("an answer the call was given is a row of its card, with its work, live and after a reload", () => {
   const all = [starts("ferry"), step("ferry"), answers("ferry"), ends("ferry")] as const;
-  const ids = ["ferry starts", "ferry step", "ferry answer", "ferry ends"];
+  const ids = ["ferry step", "ferry answer"];
   const known = given(["ferry answer", "ferry ends"]);
 
   // The chat shows it while it runs, until the ledger has the handover, and with an older daemon.
-  expect(placed(stored(...all.slice(0, 2)), given()).chat).toEqual(ids.slice(0, 2));
+  expect(placed(stored(...all.slice(0, 2)), given()).chat).toEqual(ids.slice(0, 1));
   expect(placed(stored(...all), given())).toEqual({ chat: ids, card: [] });
   expect(placed(stored(...all), call("call", local(28, 9, 10))).chat).toEqual(ids);
   expect(placed(stored(...all), known)).toEqual({ chat: [], card: [["ferry answer"]] });
@@ -347,7 +347,7 @@ test("what an answer has beside its words stays in the chat with the work around
   ] as const) {
     const trip = stored(starts("trip"), kept, answers("trip"), ends("trip"));
     expect(placed(trip, known)).toEqual({
-      chat: ["trip starts", kept[0], "trip ends"],
+      chat: [kept[0]],
       card: [["trip answer"]],
     });
   }
@@ -377,7 +377,7 @@ test("a task that failed, was cancelled or runs again under the same ID shows it
   const cancelled = ["ferry stops", "TaskCancelled", {}] as const;
   for (const end of [failed, cancelled]) {
     const rows = stored(starts("ferry"), answers("ferry"), end);
-    expect(placed(rows, given()).chat).toEqual(["ferry starts", "ferry answer", end[0]]);
+    expect(placed(rows, given()).chat).toEqual(["ferry answer", end[0]]);
   }
   const again = stored(
     ["ferry first", "TaskAccepted", { title: "ferry" }],
@@ -386,16 +386,23 @@ test("a task that failed, was cancelled or runs again under the same ID shows it
     answers("ferry"),
     ends("ferry"),
     ["ferry again", "TaskAccepted", { title: "ferry" }],
+    step("ferry"),
   );
-  expect(placed(again, known).chat).toEqual(["ferry first", "ferry fails", "ferry again"]);
+  expect(placed(again, known).chat).toEqual(["ferry fails", "ferry step"]);
 
   // A subagent that still works after the answer is work that still goes on.
   const child = { id: "child", title: "Fares", provider: "p", model: "m", status: "running" };
   const working = stored(starts("ferry"), answers("ferry"), ends("ferry"));
-  const agent = { ...working[0]!, id: "child", subagent: child as IdentifiedRow["subagent"] };
-  const running = placed(working.toSpliced(1, 0, agent), known);
-  expect(running.chat).toEqual(["ferry starts", "child", "ferry ends"]);
-  const over = placed(working.toSpliced(1, 0, { ...agent, parentEnded: true }), known);
+  const agent = {
+    ...working.at(-1)!,
+    endsTask: undefined,
+    isMark: undefined,
+    id: "child",
+    subagent: child as IdentifiedRow["subagent"],
+  };
+  const running = placed(working.toSpliced(0, 0, agent), known);
+  expect(running.chat).toEqual(["child"]);
+  const over = placed(working.toSpliced(0, 0, { ...agent, parentEnded: true }), known);
   expect(over.chat).toEqual([]);
 });
 

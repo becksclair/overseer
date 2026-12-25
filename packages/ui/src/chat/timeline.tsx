@@ -27,6 +27,7 @@ import {
   foldText,
   groupRows,
   itemKey,
+  readable,
   shownIn,
   showsRow,
   withCallCards,
@@ -1267,7 +1268,10 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       return true;
     },
     /** The row that an event of a leg made, or else the one closest to that time. */
-    rowAt: records.at,
+    rowAt(said: Parameters<typeof records.at>[0]) {
+      const ids = new Set(readable(records.rows()).map(({ id }) => id));
+      return records.at(said, (id) => ids.has(id));
+    },
     /**
      * Shows a voice call as one card in place of its spoken turns, or updates that card. Call it
      * after any `clear()` for that conversation, which forgets its calls.

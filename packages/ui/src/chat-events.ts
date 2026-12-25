@@ -82,6 +82,9 @@ export function createChatProjection() {
   const captions = new Map<string, string>();
   let review: string | undefined;
   const replies = new Map<string, string[]>();
+  /** The tasks that showed the owner something, and those that still wait to start. */
+  const answered = new Set<string>();
+  const waiting = new Set<string>();
   const activeChildren = new Map<string, Map<string, ChatTimelineRow>>();
   function finishTask(taskId?: string): ChatTimelineRow[] {
     if (!taskId) return [];
@@ -91,6 +94,8 @@ export function createChatProjection() {
       review = undefined;
     }
     replies.delete(taskId);
+    answered.delete(taskId);
+    waiting.delete(taskId);
     const children = activeChildren.get(taskId);
     activeChildren.delete(taskId);
     const final: ChatTimelineRow[] = [];
@@ -117,6 +122,7 @@ export function createChatProjection() {
         if (!event.payload.text) return [];
         const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
         if (taskId) {
+          answered.add(taskId);
           const parts = replies.get(taskId);
           if (parts) parts.push(event.payload.text);
           else replies.set(taskId, [event.payload.text]);
@@ -136,14 +142,15 @@ export function createChatProjection() {
         ];
       }
       case "TaskDisplay":
+        if (event.taskId) answered.add(event.taskId);
         return [
           { ...key, role: "assistant", text: event.payload.text, assets: event.payload.assets },
         ];
       case "TaskAccepted": {
-        const submission = event.payload.submission;
-        // A held request says why it waits, and that it started, as progress.
-        const accepted = event.payload.queued ? [] : [activity("Started working")];
-        if (!submission || (!submission.text && !submission.attachments.length)) return accepted;
+        const { submission, queued } = event.payload;
+        // That it runs is not said here. The chat shows it while it lasts.
+        if (queued && event.taskId) waiting.add(event.taskId);
+        if (!submission || (!submission.text && !submission.attachments.length)) return [];
         return [
           {
             ...key,
@@ -163,7 +170,6 @@ export function createChatProjection() {
                     : "file",
             })),
           },
-          ...accepted,
         ];
       }
       case "TaskProgress": {
@@ -191,9 +197,15 @@ export function createChatProjection() {
           } else children?.delete(child.id);
           return [row];
         }
+        const wasWaiting = event.taskId !== undefined && waiting.has(event.taskId);
+        if (event.payload.started && event.taskId) waiting.delete(event.taskId);
         return [
           {
             ...activity(event.payload.message),
+            // A held request was sent. If that is uncertain, the event has another ID and says so.
+            ...(event.eventId.startsWith("started:")
+              ? { isMark: true as const }
+              : wasWaiting && !event.payload.started && { isWaiting: true as const }),
             ...(event.payload.itemId ? { id: `${event.taskId}:work:${event.payload.itemId}` } : {}),
             detail: event.payload.detail,
           },
@@ -205,10 +217,11 @@ export function createChatProjection() {
       case "TaskCompleted": {
         const reply = event.taskId ? replies.get(event.taskId) : undefined;
         const summary = event.payload.summary;
-        const completion: ChatTimelineRow =
-          summary && !reply?.includes(summary) && summary !== reply?.join("\n\n")
-            ? { ...key, role: "assistant", text: summary }
-            : activity("Completed");
+        const isNew = summary && !reply?.includes(summary) && summary !== reply?.join("\n\n");
+        const wasAnswered = event.taskId !== undefined && answered.has(event.taskId);
+        const completion: ChatTimelineRow = isNew
+          ? { ...key, role: "assistant", text: summary }
+          : { ...activity("Completed"), ...(wasAnswered && { isMark: true }) };
         return [...finishTask(event.taskId), { ...completion, endsTask: true }];
       }
       case "TaskCancelled":
@@ -240,6 +253,8 @@ export function createChatProjection() {
       review = undefined;
       activeTaskId = undefined;
       replies.clear();
+      answered.clear();
+      waiting.clear();
       activeChildren.clear();
     },
   };

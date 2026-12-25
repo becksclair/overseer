@@ -20,6 +20,10 @@ export interface ChatTimelineRow {
   taskId?: string;
   /** The task completed, failed or was cancelled here. A later one can have the same ID. */
   endsTask?: true;
+  /** Never shown: that a request began or ended well, which its live sign and its answer say. */
+  isMark?: true;
+  /** Why a request waits. It goes once there is more of that request. */
+  isWaiting?: true;
   createdAt?: string;
   subagent?: OperatorSubagent;
   parentEnded?: boolean;
@@ -257,7 +261,7 @@ export function withCallCards(
     while (waiting.length && Date.parse(waiting[0]!.call.startedAt) <= time)
       result.push(waiting.shift()!);
   };
-  for (const row of rows) {
+  for (const row of readable(rows)) {
     if ((row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) || taken.has(row.id)) continue;
     const at = rowTime(row) ?? row.seenAt;
     if (at !== undefined) cardsThrough(at);
@@ -265,6 +269,19 @@ export function withCallCards(
   }
   cardsThrough(Number.POSITIVE_INFINITY);
   return result;
+}
+
+/** The rows that there is something to read in. */
+export function readable(rows: readonly IdentifiedRow[]): readonly IdentifiedRow[] {
+  const goesOn = new Set<string | undefined>();
+  return rows
+    .toReversed()
+    .filter(({ taskId, isMark, isWaiting }) => {
+      const isPast = isWaiting && goesOn.has(taskId);
+      goesOn.add(taskId);
+      return !isMark && !isPast;
+    })
+    .toReversed();
 }
 
 /** When an entry took its place in the chat. */
@@ -296,7 +313,7 @@ export function callTranscript(
   const from = Date.parse(call.startedAt);
   const to = call.endedAt === null ? Number.POSITIVE_INFINITY : Date.parse(call.endedAt);
   const { taken } = callAnswers(rows, [call]);
-  return rows.filter((row) => {
+  return readable(rows).filter((row) => {
     if (taken.has(row.id)) return true;
     if (row.voiceLeg !== undefined) return call.legs.includes(row.voiceLeg);
     if (sessionId !== undefined && row.sessionId !== undefined && row.sessionId !== sessionId)
