@@ -829,6 +829,59 @@ describe("how it goes on", () => {
   });
 
   const question = { kind: "waiting" as const, for: "owner" as const, text: "Which size?" };
+  const shop = { kind: "waiting" as const, for: "person" as const, text: "The shop answers" };
+  const over = "Its date has passed, and the last check did not end it";
+  test.each<[string, Partial<ObjectiveCreate>, ObjectiveUpdate["next"], string]>([
+    ["asks something, with an interval", hourly, question, question.text],
+    ["asks something", {}, question, question.text],
+    ["chooses a later time", {}, { kind: "wake", at: iso(500) }, over],
+    ["waits for someone, with an interval", hourly, shop, over],
+    ["waits for someone", {}, shop, over],
+    ["waits for someone until a later time", {}, { ...shop, at: iso(500) }, over],
+  ])("the look on its date is the last one, also if it %s", async (_, how, next, text) => {
+    const { create, runs, at, read } = world();
+    const wake = { kind: "wake" as const, at: iso(300) };
+    const id = await create({ ...how, until: iso(300), next: wake });
+    await at(300);
+    const { revision: expectedRevision } = read(id);
+    expect(runs[0]!.update({ expectedRevision, next }, { sources: [] })).toMatchObject({
+      ok: true,
+    });
+    await runs[0]!.finish(saw("Members only"));
+    expect(read(id)).toMatchObject({
+      state: "waiting",
+      waitingFor: { kind: "owner", text },
+      lastCheck: { text: "Members only" },
+    });
+    expect(read(id).nextWakeAt).toBeUndefined();
+    await at(5000);
+    expect(runs).toHaveLength(1);
+  });
+
+  test("what the owner decides during the last look stands", async () => {
+    const { create, runs, at, read, update } = world();
+    const id = await create({ until: iso(300), next: { kind: "wake", at: iso(300) } });
+    await at(300);
+    await update(id, { next: { kind: "wake", at: iso(500) } });
+    await runs[0]!.finish(saw("Members only"));
+    expect(read(id)).toMatchObject({ state: "active", nextWakeAt: iso(500) });
+    await at(500);
+    expect(runs).toHaveLength(2);
+    await runs[1]!.finish(saw("Members only"));
+    expect(read(id)).toMatchObject({ waitingFor: { text: over } });
+  });
+
+  test("one that is paused during its last look still says what it waited for", async () => {
+    const { create, runs, at, read, store } = world();
+    const id = await create({ until: iso(300), next: { kind: "wake", at: iso(300) } });
+    await at(300);
+    runs[0]!.update({ expectedRevision: 1, next: shop }, { sources: [] });
+    store.pause(id, { expectedRevision: 2 }, owner);
+    await settle();
+    await runs[0]!.finish(saw("Asked the shop"));
+    expect(read(id)).toMatchObject({ isPaused: true, waitingFor: { text: shop.text } });
+  });
+
   test("a paused question goes on at the time that the owner chose", async () => {
     const { create, store, update, read } = world();
     const id = await create({ ...hourly, next: question });

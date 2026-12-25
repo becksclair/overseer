@@ -379,6 +379,7 @@ export class ObjectiveStore {
         updatedAt: now,
         updatedBy: "overseer",
       };
+      if (isLastCheck(checked, check)) return this.#save(afterLastCheck(checked, now));
       if (!isDue(checked, check.dueAt)) return this.#save(checked);
       // The clock can have been set back since the claim. That does not bring back what was due.
       const from = now > check.claimedAt ? now : check.claimedAt;
@@ -568,6 +569,8 @@ export type CheckRecord = {
   author: ObjectiveAuthor;
   /** It was cut off rather than tried, so the first time it is made up for at once. */
   isInterrupted?: boolean;
+  /** The wakes that this run decided on, with undefined for one that it left out. */
+  chosen?: readonly (string | undefined)[];
 };
 
 /** Whether the wake that a run was claimed for still stands. Any later decision has another time. */
@@ -577,37 +580,49 @@ export const isDue = (objective: Objective, dueAt: string): boolean =>
 const FIRST_RETRY_MS = 15 * 60_000;
 const LAST_RETRY_MS = 24 * 60 * 60_000;
 
+/**
+ * Whether the look on its end date has taken place. After that the work has no point, so neither an
+ * interval nor what this run chose goes on. What someone else decided meanwhile stands.
+ */
+const isLastCheck = (
+  objective: Objective,
+  { dueAt, claimedAt, outcome, chosen = [] }: CheckRecord,
+): boolean =>
+  outcome === "completed" &&
+  isObjectiveOpen(objective) &&
+  !isHeld(objective) &&
+  !!objective.until &&
+  objective.until <= claimedAt &&
+  [dueAt, ...chosen].includes(objective.nextWakeAt);
+
+function afterLastCheck(objective: Objective, now: string): Objective {
+  const { nextWakeAt: _, ...checked } = objective;
+  if (needsOwnerWords(checked)) return checked;
+  const waitingFor = askToGoOn("Its date has passed, and the last check did not end it", now);
+  return { ...checked, state: "waiting", waitingFor };
+}
+
 function afterCheck(
   objective: Objective,
   { claimedAt, outcome, isInterrupted }: CheckRecord,
   now: string,
 ): Objective {
   const { nextWakeAt: _, ...checked } = objective;
-  const { every, until, failedChecks = 0 } = checked;
-  /** The last look has taken place. After its date the work has no point, so no interval goes on. */
-  const isOver = outcome === "completed" && !!until && until <= claimedAt;
+  const { every, failedChecks = 0 } = checked;
   const inMs = (delay: number) => new Date(Date.parse(now) + delay).toISOString();
   const nextWakeAt =
     isInterrupted && failedChecks === 1
       ? inMs(0)
-      : every && !isOver
+      : every
         ? // One that came due during this run is made up for by the next, together with any after it.
           nextCheck(every, claimedAt)
         : outcome === "failed"
           ? inMs(Math.min(FIRST_RETRY_MS * 2 ** (failedChecks - 1), LAST_RETRY_MS))
           : undefined;
-  if (nextWakeAt || (checked.state === "waiting" && !isOver))
-    return { ...checked, ...(nextWakeAt && { nextWakeAt }) };
-  return {
-    ...checked,
-    state: "waiting",
-    waitingFor: askToGoOn(
-      isOver
-        ? "Its date has passed, and the last check did not end it"
-        : "The last check ended without saying what happens next",
-      now,
-    ),
-  };
+  if (nextWakeAt) return { ...checked, nextWakeAt };
+  if (checked.state === "waiting") return checked;
+  const waitingFor = askToGoOn("The last check ended without saying what happens next", now);
+  return { ...checked, state: "waiting", waitingFor };
 }
 
 function intervalOf(every: ObjectiveEvery, firstCheck: string, now: string): ObjectiveInterval {

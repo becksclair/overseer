@@ -75,6 +75,8 @@ type OpenRun = {
   abort: AbortController;
   /** The objective, in each version that the run was given. */
   seen: Objective[];
+  /** The wakes that it decided on. */
+  chosen: (string | undefined)[];
   /** It ended the objective itself, and may still have to say so. */
   hasEndedIt?: true;
   isInterrupted?: true;
@@ -285,7 +287,7 @@ export class ObjectiveWakes {
     // The owner paused, moved or ended it after this was claimed. Then nothing is left to do.
     if (!objective || !isDue(objective, dueAt)) return { status: "completed" };
 
-    const run: OpenRun = { claim, abort: new AbortController(), seen: [objective] };
+    const run: OpenRun = { claim, abort: new AbortController(), seen: [objective], chosen: [] };
     this.#open.set(id, run);
     let result: ObjectiveRunResult;
     try {
@@ -309,6 +311,7 @@ export class ObjectiveWakes {
       claimedAt,
       at: this.#isoNow(),
       author: authorOf(run, result),
+      chosen: run.chosen,
       ...(outcome === "completed"
         ? { outcome, text: result.saw, evidence: result.evidence }
         : { outcome, text: result.reason }),
@@ -350,7 +353,11 @@ export class ObjectiveWakes {
         if (current) run.seen.push(current);
         return current;
       },
-      update: (input, drawnOn) => answered(this.#store.update(id, input, by(drawnOn))),
+      update: (input, drawnOn) => {
+        const result = answered(this.#store.update(id, input, by(drawnOn)));
+        if (result.ok && input.next) run.chosen.push(result.objective.nextWakeAt);
+        return result;
+      },
       correct: (input, drawnOn) => answered(this.#store.correct(id, input, by(drawnOn))),
       end: (input, drawnOn) => {
         const result = answered(this.#store.end(id, input, by(drawnOn)));
