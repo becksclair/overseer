@@ -328,6 +328,7 @@ import {
 import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
+import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -2417,6 +2418,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           readBody: readBoundedRequestBody,
         });
       }
+      const objectiveRoute = matchObjectiveRoute(url.pathname);
+      if (objectiveRoute)
+        return await handleObjectiveRoute({
+          request,
+          match: objectiveRoute,
+          store: ledger.objectives,
+          readBody: readBoundedRequestBody,
+        });
       const assetMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/assets\/([a-zA-Z0-9-]+)$/);
       if (assetMatch && request.method === "GET") {
         try {

@@ -4,6 +4,7 @@ export * from "./worker-profiles.ts";
 export * from "./call-card.ts";
 export * from "./media-address.ts";
 export * from "./source-labels.ts";
+export * from "./objective.ts";
 
 /** Said when OpenAI refuses a call because the account has no credits left. */
 export const OPENAI_OUT_OF_CREDITS =
