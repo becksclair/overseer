@@ -827,9 +827,8 @@ export class ConnectorEventManager {
     this.#assertOpen();
     const signal = this.#combineSignal(options?.signal);
     // A replacement skips subscriptions with an operation in flight, so none may start during one.
-    const { plugin } = this.#store.getSubscription(id) ?? {};
-    for (let swap; plugin && (swap = this.#pool.replacementOf([plugin]));)
-      await awaitWithAbort(swap, signal);
+    const plugins = [this.#store.getSubscription(id)?.plugin ?? []].flat();
+    for (let swap; (swap = this.#pool.replacementOf(plugins));) await awaitWithAbort(swap, signal);
     this.#assertOpen();
     const existing = this.#store.getSubscription(id);
     if (!existing || existing.state === "revoking") {
