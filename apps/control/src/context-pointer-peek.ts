@@ -138,7 +138,6 @@ export type PeekSubagentSlice = {
   status: string;
   agentType?: "plugin" | "general";
   plugins?: readonly string[];
-  isPhoneCallOnly?: boolean;
   summary?: string | null;
   lastError?: string | null;
   turns?: readonly { role: "user" | "assistant"; text: string; committedAt?: string }[];
@@ -179,17 +178,18 @@ export type PeekReadOptions = {
 /** The part of the whole text that an excerpt shows. */
 export type ExcerptRange = { from: number; to: number; total: number };
 
+/**
+ * What is stored here is read without waiting, once the pointer was checked for the last time. A
+ * part of it that is kept out of memory meanwhile would not change the pointer.
+ */
 export type ContextPointerPeekResolvers = {
   /** All of an archived session that may be read now, in order. */
-  readArchivedSession?: (pointer: ContextPointer) => Promise<string> | string;
-  readEpisode?: (
-    pointer: ContextPointer,
-    options: PeekReadOptions,
-  ) => Promise<PeekEpisodeSlice | undefined> | PeekEpisodeSlice | undefined;
+  readArchivedSession?: (pointer: ContextPointer) => string;
+  readEpisode?: (pointer: ContextPointer, options: PeekReadOptions) => PeekEpisodeSlice | undefined;
   readSubagent?: (
     pointer: ContextPointer,
     options: PeekReadOptions,
-  ) => Promise<PeekSubagentSlice | undefined> | PeekSubagentSlice | undefined;
+  ) => PeekSubagentSlice | undefined;
   inspectSubagent?: (
     pointer: ContextPointer,
   ) => Promise<PeekSubagentMetadata | undefined> | PeekSubagentMetadata | undefined;
@@ -198,11 +198,11 @@ export type ContextPointerPeekResolvers = {
   readPhoneCall?: (
     pointer: ContextPointer,
     options: PeekReadOptions,
-  ) => Promise<PeekPhoneCallSlice | undefined> | PeekPhoneCallSlice | undefined;
+  ) => PeekPhoneCallSlice | undefined;
   readRoutineRun?: (
     pointer: ContextPointer,
     options: PeekReadOptions,
-  ) => Promise<PeekRoutineRunSlice | undefined> | PeekRoutineRunSlice | undefined;
+  ) => PeekRoutineRunSlice | undefined;
 };
 
 export type PhoneCallOnlyPluginsSource =
@@ -941,16 +941,18 @@ function cutPassage(
 ): { excerpt: string; truncated: boolean; range: ExcerptRange } {
   const total = text.length;
   const isLowSurrogate = (at: number) => /[\uDC00-\uDFFF]/.test(text.charAt(at));
-  if (from === undefined && total <= maxChars)
-    return { excerpt: text, truncated: false, range: { from: 0, to: total, total } };
+  if (from !== undefined && from >= total)
+    return { excerpt: "", truncated: false, range: { from: total, to: total, total } };
 
-  // An ellipsis on each side.
-  const room = maxChars - 2;
-  let start = Math.min(from ?? findFocus(text, focus ?? "", room) ?? 0, total);
-  if (from === undefined) start = Math.min(start, Math.max(0, total - room));
+  let start = from ?? 0;
+  if (from === undefined && total > maxChars)
+    // Room for an ellipsis on each side, or only in front of the end.
+    start = Math.min(findFocus(text, focus ?? "", maxChars - 2) ?? 0, total - maxChars + 1);
   if (isLowSurrogate(start)) start -= 1;
-  let end = Math.min(total, start + room);
-  if (end < total) {
+  const room = start > 0 ? maxChars - 1 : maxChars;
+  let end = total;
+  if (total - start > room) {
+    end = start + room - 1;
     if (isLowSurrogate(end)) end -= 1;
     const space = text.lastIndexOf(" ", end);
     if (space > start + room / 2) end = space;
@@ -993,6 +995,20 @@ function extractTextFromPiPayload(
     // Ignore malformed transcript payloads.
   }
   return undefined;
+}
+
+/** Reads rows from the newest on until `limit` of them hold something. Returns those, oldest first. */
+function readNewest<Row, Item>(
+  rows: Iterable<Row>,
+  limit: number,
+  read: (row: Row) => Item | undefined,
+): Item[] {
+  const items: Item[] = [];
+  for (const row of rows) {
+    const item = read(row);
+    if (item !== undefined && items.push(item) >= limit) break;
+  }
+  return items.toReversed();
 }
 
 function escapeLike(value: string): string {
@@ -1169,10 +1185,10 @@ export function createSqliteContextPointerResolvers(options: {
     omitted: boolean;
   } => {
     let turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
-    const taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
+    let taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
     const focus = readOptions?.focus?.trim() || undefined;
-    // One row past the limit tells that there are more. A focus may be anywhere, so it reads all.
-    const rowsFor = (limit: number) => (focus || readOptions?.whole ? -1 : limit + 1);
+    // One past the limit tells that there are more. A focus may be anywhere, so it reads all.
+    const enough = (limit: number) => (focus || readOptions?.whole ? Infinity : limit + 1);
     const most = (limit: number) => (readOptions?.whole ? Infinity : limit);
     let omitted = false;
     const providerSessionId = readOptions?.providerSessionId?.trim() || undefined;
@@ -1240,25 +1256,15 @@ export function createSqliteContextPointerResolvers(options: {
       }
 
       const turnRows = options.database
-        .query<
-          { event_type: string; envelope_json: string; created_at: string },
-          (string | number)[]
-        >(
+        .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
           `SELECT event_type, envelope_json, created_at
            FROM session_events
            WHERE ${turnClauses.join(" AND ")}
-           ORDER BY sequence DESC
-           LIMIT ?`,
+           ORDER BY sequence DESC`,
         )
-        .all(...turnParams, rowsFor(40))
-        .toReversed();
+        .iterate(...turnParams);
 
-      const allEligibleTurns: Array<{
-        role: "user" | "assistant";
-        text: string;
-        createdAt?: string;
-      }> = [];
-      for (const row of turnRows) {
+      const allEligibleTurns = readNewest(turnRows, enough(40), (row) => {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
             type?: string;
@@ -1266,22 +1272,21 @@ export function createSqliteContextPointerResolvers(options: {
             ingestionPolicy?: string;
             payload?: Record<string, unknown>;
           };
-          if (envelope.ingestionPolicy === "exclude") continue;
+          if (envelope.ingestionPolicy === "exclude") return;
           if (readOptions?.shared && envelope.taskId && excludedTaskIds.has(envelope.taskId))
-            continue;
-          const payload = envelope.payload;
-          if (!payload || typeof payload !== "object") continue;
-          if (typeof payload.text === "string" && payload.text.trim()) {
-            allEligibleTurns.push({
-              role: row.event_type === "UserTurnFinal" ? "user" : "assistant",
-              text: payload.text.trim(),
-              createdAt: row.created_at,
-            });
-          }
+            return;
+          const text = envelope.payload?.text;
+          if (typeof text !== "string" || !text.trim()) return;
+          const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
+          return {
+            role: role as "user" | "assistant",
+            text: text.trim(),
+            createdAt: row.created_at,
+          };
         } catch {
           // Skip unparseable event payloads.
         }
-      }
+      });
       turns = selectFocusedTurns(allEligibleTurns, focus, most(40));
       omitted = turns.length < allEligibleTurns.length;
 
@@ -1308,20 +1313,15 @@ export function createSqliteContextPointerResolvers(options: {
         taskParams.push(window.endedAt);
       }
       const taskRows = options.database
-        .query<
-          { event_type: string; envelope_json: string; created_at: string },
-          (string | number)[]
-        >(
+        .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
           `SELECT event_type, envelope_json, created_at
            FROM session_events
            WHERE ${taskClauses.join(" AND ")}
-           ORDER BY sequence DESC
-           LIMIT ?`,
+           ORDER BY sequence DESC`,
         )
-        .all(...taskParams, rowsFor(40))
-        .toReversed();
+        .iterate(...taskParams);
 
-      for (const row of taskRows) {
+      taskOutcomes = readNewest(taskRows, enough(40), (row) => {
         try {
           const envelope = JSON.parse(row.envelope_json) as {
             type?: string;
@@ -1329,11 +1329,11 @@ export function createSqliteContextPointerResolvers(options: {
             ingestionPolicy?: string;
             payload?: Record<string, unknown>;
           };
-          if (envelope.ingestionPolicy === "exclude") continue;
-          if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) continue;
+          if (envelope.ingestionPolicy === "exclude") return;
+          if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
-          if (!payload || typeof payload !== "object") continue;
-          taskOutcomes.push({
+          if (!payload || typeof payload !== "object") return;
+          return {
             status:
               row.event_type === "TaskCompleted"
                 ? "completed"
@@ -1348,11 +1348,11 @@ export function createSqliteContextPointerResolvers(options: {
               : typeof payload.message === "string"
                 ? { summary: payload.message }
                 : {}),
-          });
+          };
         } catch {
           // Skip unparseable event payloads.
         }
-      }
+      });
     }
 
     if (!focus && taskOutcomes.length > most(40)) {
@@ -1381,28 +1381,19 @@ export function createSqliteContextPointerResolvers(options: {
       const rows = options.database
         .query<
           { capture_role: "user" | "assistant"; capture_text: string; committed_at: string },
-          (string | number)[]
+          string[]
         >(
           `SELECT capture_role, capture_text, committed_at
            FROM brain_transcript_entries
            WHERE ${clauses.join(" AND ")}
-           ORDER BY thread_generation DESC, sequence DESC
-           LIMIT ?`,
+           ORDER BY thread_generation DESC, sequence DESC`,
         )
-        .all(...params, rowsFor(30))
-        .toReversed();
+        .iterate(...params);
 
-      const brainTurns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> =
-        [];
-      for (const row of rows) {
-        if (row.capture_role && row.capture_text && row.capture_text.trim()) {
-          brainTurns.push({
-            role: row.capture_role,
-            text: row.capture_text.trim(),
-            createdAt: row.committed_at,
-          });
-        }
-      }
+      const brainTurns = readNewest(rows, enough(30), (row) => {
+        const text = row.capture_text.trim();
+        return text ? { role: row.capture_role, text, createdAt: row.committed_at } : undefined;
+      });
       turns = selectFocusedTurns(brainTurns, focus, most(30));
       omitted ||= turns.length < brainTurns.length;
     }
@@ -1468,13 +1459,11 @@ export function createSqliteContextPointerResolvers(options: {
         isPhoneCallOnly,
       };
     },
-    readSubagent: async (pointer, peekOptions) => {
+    readSubagent: (pointer, peekOptions) => {
       if (!options.subagents) return undefined;
       const record = options.subagents.get(pointer.refId);
       if (!record) return undefined;
-      const isPhoneCallOnly = await classifySubagentIsPhoneCallOnly(record);
-      // The transcript itself reads no more than 100 at once.
-      const newest = peekOptions?.whole ? 99 : 20;
+      const newest = peekOptions?.whole ? Infinity : 20;
       const turns = options.subagents.readTranscriptTurns(record.agentId, newest + 1);
       // Explicitly allow reading across threadGeneration boundaries, while still pinning voiceSessionId.
       return {
@@ -1485,7 +1474,6 @@ export function createSqliteContextPointerResolvers(options: {
         status: record.status,
         agentType: record.agentType,
         plugins: record.plugins,
-        isPhoneCallOnly,
         summary: record.summary,
         lastError: record.lastError,
         turns: turns.slice(-newest),
@@ -1560,6 +1548,31 @@ export function createContextPointerToolBinding(
       : options.extraSecrets;
   };
 
+  /** How far a pointer is trusted, or why it is not read here. A helper's plugins may take a while. */
+  const judge = async (
+    pointer: ContextPointer,
+  ): Promise<ContextPointerTrust | "foreign" | "phone-call-only"> => {
+    const trust = effectiveTrustOf(pointer);
+    if (pointer.kind !== "subagent") return trust;
+    const meta = await options.resolvers?.inspectSubagent?.(pointer);
+    // Without its record nothing tells where it read, so it counts as an outside source.
+    if (!meta) return isUntrustedPointerTrust(trust) ? trust : "untrusted_external";
+    if (meta.voiceSessionId !== pointer.parentSessionId) return "foreign";
+
+    const plugins = meta.plugins ?? [];
+    let isPhoneCallOnly =
+      meta.isPhoneCallOnly === true ||
+      plugins.some((plugin) => BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(plugin));
+    if (!isPhoneCallOnly && plugins.length > 0) {
+      const phoneOnly = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
+      isPhoneCallOnly = !phoneOnly.ok || plugins.some((plugin) => phoneOnly.plugins.has(plugin));
+    }
+    if (isPhoneCallOnly) return "phone-call-only";
+
+    const readOutside = plugins.length > 0 || meta.agentType === "plugin";
+    return readOutside && !isUntrustedPointerTrust(trust) ? "untrusted_external" : trust;
+  };
+
   return {
     tools: [
       {
@@ -1568,7 +1581,8 @@ export function createContextPointerToolBinding(
           "Read bounded details from a context pointer (`ptr_...`) of this session or of an earlier " +
           "one with the owner, including past call episodes, archived sessions, live forks, prior-generation subagents, T3 threads, " +
           "fenced phone calls, or routine runs. Re-warms the pointer on hit. If the result is `truncated`, " +
-          "`from: 0` reads it from the start, and `from: range.to` goes on after an excerpt.",
+          "`from: 0` reads it from the start, and `from: range.to` goes on after an excerpt. " +
+          "Nothing is left once `range.to` equals `range.total`.",
         inputSchema: peekContextArgsSchema,
         validateRawArguments: true,
       },
@@ -1610,6 +1624,33 @@ export function createContextPointerToolBinding(
           kind: "denied",
           reason: "Context pointer not found or inaccessible in this session.",
         };
+        const found = options.store.getVisiblePointer(options.currentSessionId, pointerId);
+        if (!found) return inaccessible;
+
+        const effectiveTrust = await judge(found);
+        if (effectiveTrust === "foreign") return inaccessible;
+        // External phone-call sessions are already fenced above (their own phone-only subagents
+        // remain accessible via `read_agent`); owner sessions can never peek them.
+        if (effectiveTrust === "phone-call-only")
+          return {
+            kind: "denied",
+            reason: `Subagent "${found.refId}" is only available in phone-call sessions.`,
+          } satisfies ContextPointerDeniedResult;
+        const resolvers = options.resolvers;
+        let activity: Awaited<ReturnType<T3ReadOnlyInspector["readThreadActivity"]>> | undefined;
+        let pendingQuestionIds: readonly string[] = [];
+        const newestActivity = from === undefined ? 20 : 100;
+        if (found.kind === "t3_thread" && resolvers?.t3Inspector) {
+          const { t3Inspector } = resolvers;
+          activity = await t3Inspector
+            .readThreadActivity(found.refId, newestActivity)
+            .catch(() => undefined);
+          const pending = await t3Inspector.listPendingQuestions?.(found.refId).catch(() => null);
+          pendingQuestionIds = pending?.requestIds ?? [];
+        }
+
+        // Nothing is awaited from here on. A Reset, a deletion, an exclusion or a revoked phone may
+        // have come before, so the pointer and what it opens to are read as they are now.
         const pointer = options.store.getVisiblePointer(options.currentSessionId, pointerId);
         if (!pointer) return inaccessible;
         const read = {
@@ -1619,108 +1660,47 @@ export function createContextPointerToolBinding(
           whole: from !== undefined,
         };
 
-        let effectiveTrust = effectiveTrustOf(pointer);
-        const resolvers = options.resolvers;
         let opened: PeekText;
 
         switch (pointer.kind) {
           case "episode":
           case "live_fork": {
-            const slice = await resolvers?.readEpisode?.(pointer, read);
+            const slice = resolvers?.readEpisode?.(pointer, read);
             opened = composeEpisode(pointer, slice, focus);
             break;
           }
           case "subagent": {
-            const slice = await resolvers?.readSubagent?.(pointer, read);
-            if (slice && slice.voiceSessionId !== pointer.parentSessionId) return inaccessible;
-            if (slice) {
-              let sliceIsPhoneCallOnly = slice.isPhoneCallOnly === true;
-              if (!sliceIsPhoneCallOnly && slice.plugins && slice.plugins.length > 0) {
-                if (
-                  slice.plugins.some((pluginName) =>
-                    BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(pluginName),
-                  )
-                ) {
-                  sliceIsPhoneCallOnly = true;
-                } else {
-                  const phoneOnlyPlugins = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
-                  sliceIsPhoneCallOnly =
-                    !phoneOnlyPlugins.ok ||
-                    slice.plugins.some((pluginName) => phoneOnlyPlugins.plugins.has(pluginName));
-                }
-              }
-              // External phone-call sessions are already fenced above (their own phone-only
-              // subagents remain accessible via `read_agent`); owner sessions can never peek
-              // phone-call-only subagents.
-              if (sliceIsPhoneCallOnly) {
-                return {
-                  kind: "denied",
-                  reason: `Subagent "${slice.agentId}" is only available in phone-call sessions.`,
-                } satisfies ContextPointerDeniedResult;
-              }
-              if (
-                ((slice.plugins && slice.plugins.length > 0) || slice.agentType === "plugin") &&
-                !isUntrustedPointerTrust(effectiveTrust)
-              ) {
-                effectiveTrust = "untrusted_external";
-              }
-            } else if (!isUntrustedPointerTrust(effectiveTrust)) {
-              // Fail closed when subagent metadata cannot be verified: fence summary & disable capture.
-              effectiveTrust = "untrusted_external";
-            }
+            const slice = resolvers?.readSubagent?.(pointer, read);
             opened = composeSubagent(pointer, slice, focus);
             break;
           }
           case "t3_thread": {
-            let activity:
-              | Awaited<ReturnType<T3ReadOnlyInspector["readThreadActivity"]>>
-              | undefined;
-            let pendingQuestionIds: string[] = [];
-            const newest = read.whole ? 100 : 20;
-            if (resolvers?.t3Inspector) {
-              try {
-                activity = await resolvers.t3Inspector.readThreadActivity(pointer.refId, newest);
-              } catch {
-                activity = undefined;
-              }
-              if (resolvers.t3Inspector.listPendingQuestions) {
-                try {
-                  const q = await resolvers.t3Inspector.listPendingQuestions(pointer.refId);
-                  pendingQuestionIds = q.requestIds;
-                } catch {
-                  pendingQuestionIds = [];
-                }
-              }
-            }
             opened = composeT3Thread(
               pointer,
               activity,
               pendingQuestionIds,
               focus,
-              (activity?.items.length ?? 0) >= newest,
+              (activity?.items.length ?? 0) >= newestActivity,
             );
             break;
           }
           case "archived_session": {
-            const text = await resolvers?.readArchivedSession?.(pointer);
+            const text = resolvers?.readArchivedSession?.(pointer);
             opened = { text: text ?? pointer.summary, omitted: false };
             break;
           }
           case "phone_call": {
-            const slice = await resolvers?.readPhoneCall?.(pointer, read);
+            const slice = resolvers?.readPhoneCall?.(pointer, read);
             opened = composePhoneCall(pointer, slice, focus);
             break;
           }
           case "routine_run": {
-            const slice = await resolvers?.readRoutineRun?.(pointer, read);
+            const slice = resolvers?.readRoutineRun?.(pointer, read);
             opened = composeRoutineRun(pointer, slice, focus);
             break;
           }
         }
 
-        // A Reset, a deletion or a revoked phone may have come while the details were read.
-        if (!options.store.getVisiblePointer(options.currentSessionId, pointerId))
-          return inaccessible;
         const touched = options.store.touchPointer(pointer.pointerId, nowMs) ?? pointer;
 
         // Secrets go first, so that no cut can leave half of one, and the length is the final one.
@@ -1818,38 +1798,8 @@ export function createContextPointerToolBinding(
 
         const checked: { match: (typeof matches)[number]; trust: ContextPointerTrust }[] = [];
         for (const match of matches) {
-          let trust = effectiveTrustOf(match.pointer);
-          if (match.pointer.kind === "subagent") {
-            const meta =
-              (await options.resolvers?.inspectSubagent?.(match.pointer)) ??
-              (await options.resolvers?.readSubagent?.(match.pointer, { maxChars: 0 }));
-            if (meta) {
-              if (meta.voiceSessionId !== match.pointer.parentSessionId) continue;
-              let metaIsPhoneCallOnly = meta.isPhoneCallOnly === true;
-              if (!metaIsPhoneCallOnly && meta.plugins && meta.plugins.length > 0) {
-                if (
-                  meta.plugins.some((pluginName) => BUILTIN_PHONE_CALL_ONLY_PLUGINS.has(pluginName))
-                ) {
-                  metaIsPhoneCallOnly = true;
-                } else {
-                  const phoneOnlyPlugins = await resolvePluginNameSet(options.phoneCallOnlyPlugins);
-                  metaIsPhoneCallOnly =
-                    !phoneOnlyPlugins.ok ||
-                    meta.plugins.some((pluginName) => phoneOnlyPlugins.plugins.has(pluginName));
-                }
-              }
-              if (metaIsPhoneCallOnly) continue;
-              if (
-                ((meta.plugins && meta.plugins.length > 0) || meta.agentType === "plugin") &&
-                !isUntrustedPointerTrust(trust)
-              ) {
-                trust = "untrusted_external";
-              }
-            } else if (!isUntrustedPointerTrust(trust)) {
-              // Fail closed when subagent metadata is unavailable: fence summary & disable capture.
-              trust = "untrusted_external";
-            }
-          }
+          const trust = await judge(match.pointer);
+          if (trust === "foreign" || trust === "phone-call-only") continue;
           checked.push({ match, trust });
         }
 

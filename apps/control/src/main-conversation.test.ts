@@ -7,7 +7,7 @@ import {
   refreshOpenPointers,
   refreshScopedPointers,
 } from "./context-pointer-sources.ts";
-import { fastPeekPointers } from "./context-pointer-peek.ts";
+import { createContextPointerToolBinding, fastPeekPointers } from "./context-pointer-peek.ts";
 import { renderLivePointerIndex } from "./context-pointers.ts";
 import { Ledger, SessionAuthorizationError } from "./ledger.ts";
 import {
@@ -372,6 +372,95 @@ describe("pointers across legs", () => {
     refreshOpenPointers(ledger);
     expect(ledger.contextPointers.listPointers("monday")).toHaveLength(3);
     expect(ledger.contextPointers.listPointers("friday")).toEqual([]);
+  });
+
+  test("opening tells when turns are left out, however many tool calls lie between them", async () => {
+    startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    helper("monday", "helper");
+    const say = (role: "user" | "assistant" | "toolResult", content: object[]) =>
+      ledger.subagents.transcripts.commit("subagent:helper", {
+        kind: "message",
+        payload: JSON.stringify({ message: { role, content } }),
+      });
+    say("user", [{ type: "text", text: "Compare the beekeeping suits" }]);
+    for (let call = 0; call < 31; call += 1) {
+      say("assistant", [{ type: "toolCall", id: `call-${call}`, name: "read", arguments: {} }]);
+      say("toolResult", [{ type: "text", text: "A page" }]);
+    }
+    say("assistant", [{ type: "text", text: "The white suit is lighter" }]);
+    refreshScopedPointers(ledger, "monday", 1);
+    const open = async (kind: "subagent" | "episode", refId: string) => {
+      const { pointerId } = ledger.contextPointers.getByRef("monday", kind, refId)!;
+      const answer = (await pointerTools(ledger, "friday").peek(pointerId)) as Record<string, any>;
+      return (answer.data ?? answer) as { excerpt: string; truncated: boolean };
+    };
+    expect(await open("subagent", "helper")).toMatchObject({
+      excerpt: expect.stringMatching(/Compare the beekeeping suits[^]*lighter/),
+      truncated: false,
+    });
+
+    // One of the turns belongs to a task that was partly kept out, so it does not count.
+    const from = new Date(Date.now() - 1_000).toISOString();
+    for (let turn = 1; turn <= 42; turn += 1)
+      append(ledger, "monday", {
+        type: "AssistantTurnFinal",
+        payload: { turnId: `turn-${turn}`, text: `Turn ${turn}.` },
+        ...(turn === 30 && { taskId: "partly-private" }),
+      });
+    excludeTask(ledger, "monday", "partly-private");
+    const episode = saveCall(ledger, "monday", "beekeeping", { at: from });
+    ledger.contextPointers.upsertPointer({
+      ...episode,
+      completedAt: new Date(Date.now() + 1_000).toISOString(),
+    });
+    const call = await open("episode", episode.refId);
+    expect(call.excerpt).toContain("Turn 3.");
+    expect(call.excerpt).not.toContain("Turn 1.");
+    expect(call.truncated).toBe(true);
+  });
+
+  test("a range ends where the text ends", async () => {
+    startSession(ledger, "monday");
+    const { pointerId } = saveCall(ledger, "monday", "beekeeping");
+    const peek = async (text: string, from: number, maxChars: number) => {
+      const binding = createContextPointerToolBinding({
+        store: ledger.contextPointers,
+        currentSessionId: "monday",
+        resolvers: { readEpisode: () => ({ note: text }) },
+      });
+      const args = { pointerId, from, maxChars };
+      return (await binding.invoke("peek_context", args, { toolCallId: "peek" })) as {
+        excerpt: string;
+        truncated: boolean;
+        range: { from: number; to: number; total: number };
+      };
+    };
+    const { total } = (await peek("", 0, 6_000)).range;
+    const label = "\nNote: ".length;
+    const text = "a".repeat(1_000 - total - label);
+    const whole = await peek(text, 0, 1_000);
+    expect(whole.excerpt).toHaveLength(1_000);
+    expect(whole).toMatchObject({ truncated: false, range: { from: 0, to: 1_000, total: 1_000 } });
+
+    // Read in parts, every character comes once, and each part is as long as it may be.
+    const parts: string[] = [];
+    let next = 0;
+    while (next < 1_000) {
+      const part = await peek(text, next, 300);
+      expect(part.range.from).toBe(next);
+      expect(part.excerpt.length).toBeLessThanOrEqual(300);
+      parts.push(part.excerpt.replace(/^…|…$/g, ""));
+      next = part.range.to;
+    }
+    expect(parts.join("")).toBe(whole.excerpt);
+    expect((await peek(text, 701, 300)).range).toEqual({ from: 701, to: 1_000, total: 1_000 });
+    for (const past of [1_000, 5_000])
+      expect(await peek(text, past, 300)).toMatchObject({
+        excerpt: "",
+        truncated: false,
+        range: { from: 1_000, to: 1_000, total: 1_000 },
+      });
   });
 
   test("a search checks its results again after it last waited", async () => {

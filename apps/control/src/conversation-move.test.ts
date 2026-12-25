@@ -274,6 +274,27 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     }
   });
 
+  test("a task that is kept out while its archive is opened is not in the answer", async () => {
+    const { path } = oldLedger();
+    const ledger = new Ledger(path);
+    try {
+      startSession(ledger, "today");
+      const { peek } = pointerTools(ledger, "today");
+      const archive = ledger.contextPointers.getByRef(
+        "kate-queued",
+        "archived_session",
+        "kate-queued",
+      )!;
+      const opening = peek(archive.pointerId);
+      excludeTask(ledger, "kate-queued", "task-trampoline");
+      const answer = JSON.stringify(await opening);
+      expect(answer).toContain("bakery");
+      expect(answer).not.toContain("trampoline");
+    } finally {
+      ledger.close();
+    }
+  });
+
   test("a recap is as private as every leg of its call", () => {
     const { path } = oldLedger();
     {

@@ -558,23 +558,20 @@ export class BrainSubagentStore {
       }));
   }
 
+  /** The newest turns, oldest first. Tool calls and results lie between them and do not count. */
   readTranscriptTurns(agentId: string, limit = 20): BrainSubagentTranscriptTurn[] {
-    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
     const rows = this.#ready()
-      .query<EntryRow, [string, number]>(
+      .query<EntryRow, [string]>(
         `SELECT sequence, kind, payload, capture_role, capture_text, committed_at
-         FROM (
-           SELECT sequence, kind, payload, capture_role, capture_text, committed_at
-           FROM brain_subagent_entries
-           WHERE agent_id = ? AND kind = 'message'
-           ORDER BY sequence DESC
-           LIMIT ?
-         ) ORDER BY sequence ASC`,
+         FROM brain_subagent_entries
+         WHERE agent_id = ? AND kind = 'message'
+         ORDER BY sequence DESC`,
       )
-      .all(agentId, bounded * 3);
+      .iterate(agentId);
 
     const turns: BrainSubagentTranscriptTurn[] = [];
     for (const row of rows) {
+      if (turns.length >= limit) break;
       if (row.capture_role && row.capture_text) {
         turns.push({
           sequence: row.sequence,
@@ -595,7 +592,7 @@ export class BrainSubagentStore {
         });
       }
     }
-    return turns.slice(-bounded);
+    return turns.toReversed();
   }
 }
 
