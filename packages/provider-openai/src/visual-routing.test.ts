@@ -2200,6 +2200,113 @@ describe("ordinary speech on a call that can see the screen", () => {
     expect(keptOut(turns)).toEqual({ 100: false });
   });
 
+  test("Analysis Mode does not bring an answer that was kept out back to the judge", async () => {
+    const heard: string[] = [];
+    let judged = 0;
+    const { gateway, sockets, turns } = await setupCall({
+      classify: async ({ dialogue }) => {
+        heard.push(...dialogue.map(({ text }) => text));
+        return judged++ ? "none" : "unsure";
+      },
+      judgeScreen: async () => "screen",
+    });
+    const swap = (analysisSwap: "enter" | "exit", swapGeneration: number) =>
+      gateway.createCall({
+        voiceSessionId: "sess-vis",
+        sdp: "v=0\r\n",
+        persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+        supportsAnalysisSwap: true,
+        analysisSwap,
+        swapGeneration,
+      });
+    say(sockets.at(-1)!, "input", "What does that say?", 100);
+    say(sockets.at(-1)!, "output", "It says COBALT.", 200);
+    await until(() => keptOut(turns)[200] === true);
+    await Bun.sleep(30);
+    gateway.setAnalysisMode("sess-vis", true);
+    await swap("enter", 1);
+    gateway.setAnalysisMode("sess-vis", false, { forget: true });
+    await swap("exit", 2);
+    say(sockets.at(-1)!, "input", "My sister lands on Friday.", 400);
+    await until(() => heard.includes("My sister lands on Friday."));
+    expect(heard).not.toContain("It says COBALT.");
+    gateway.closeAll();
+  });
+
+  test("a hang-up after the provider has closed takes over every turn still being judged", async () => {
+    const verdicts = Array.from({ length: 3 }, () => Promise.withResolvers<"unsure" | "none">());
+    let judged = 0;
+    const { gateway, socket, turns, functionCalls } = await setupCall({
+      classify: async ({ allowVisual }) =>
+        verdicts[judged++]?.promise ?? (allowVisual ? "visual" : "delegate"),
+      judgeScreen: async () => "ordinary",
+    });
+    say(socket, "input", "My sister lands on Friday.", 100);
+    await until(() => judged === 1);
+    say(socket, "input", "What does COBALT mean there?", 300);
+    say(socket, "output", "COBALT is the blue one.", 400);
+    await until(() => judged === 2);
+    socket.emit({ type: "session.closed", event_id: "closed", session_id: "live_vis_1" });
+    const settled = gateway.closeCall("sess-vis", { hungUp: true });
+    await until(() => judged === 3);
+    verdicts[1]!.resolve("unsure");
+    await Bun.sleep(10);
+    expect(keptOut(turns)).toMatchObject({ 300: true, 400: true });
+    verdicts[0]!.resolve("unsure");
+    verdicts[2]!.resolve("none");
+    await settled;
+    expect(keptOut(turns)).toEqual({ 100: false, 300: true, 400: true });
+    expect(JSON.stringify(functionCalls)).not.toContain("COBALT");
+  });
+
+  test("a screen judge that fails as the call ends is asked again before the call is settled", async () => {
+    const first = Promise.withResolvers<"ordinary">();
+    let attempts = 0;
+    const { gateway, socket, turns } = await setupCall({
+      classify: async () => "unsure",
+      judgeScreen: async () => (attempts++ ? "ordinary" : first.promise),
+      timing: { screenRetryMs: [60_000] },
+    });
+    say(socket, "input", "I slept so well.", 100);
+    say(socket, "output", "You sound like it.", 200);
+    await until(() => attempts === 1);
+    const settled = gateway.closeCall("sess-vis", { hungUp: true });
+    first.reject(new Error("Decisions is down"));
+    await settled;
+    expect(attempts).toBe(2);
+    expect(keptOut(turns)).toEqual({ 100: false, 200: false });
+  });
+
+  test.each([
+    { verdict: "visual", kept: false },
+    { verdict: "none", kept: true },
+  ] as const)(
+    "a sound without words does not part an answer from its question ($verdict)",
+    async ({ verdict, kept }) => {
+      const heard: string[] = [];
+      const { gateway, socket, turns } = await setupCall({
+        classify: async ({ dialogue }) => {
+          heard.push(...dialogue.map(({ text }) => text));
+          return dialogue.at(-1)?.text === "What does that say?" ? verdict : "none";
+        },
+      });
+      say(socket, "input", "What does that say?", 100);
+      await until(() => turns.length > 0);
+      await Bun.sleep(30);
+      say(socket, "input", " ", 200);
+      say(socket, "output", "It says COBALT.", 300);
+      await until(() => turns.some(({ startMs }) => startMs === 300));
+      await Bun.sleep(30);
+      say(socket, "output", "In blue.", 400);
+      await until(() => turns.some(({ startMs }) => startMs === 400));
+      say(socket, "input", "My sister lands on Friday.", 600);
+      await until(() => heard.includes("My sister lands on Friday."));
+      expect(keptOut(turns)).toMatchObject({ 100: !kept, 300: !kept, 400: !kept });
+      expect(heard.includes("It says COBALT.")).toBe(kept);
+      gateway.closeAll();
+    },
+  );
+
   test("a call reports what became of its turns, without a word of them", async () => {
     const log: Record<string, unknown>[] = [];
     const { gateway, socket, turns } = await setupCall({

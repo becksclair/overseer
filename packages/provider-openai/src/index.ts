@@ -812,6 +812,8 @@ type Dialogue = DialogueTurn[];
 type Exchange = {
   question?: DialogueTurn;
   without?: "empty" | "dropped";
+  /** The one before, while these words may still turn out to be none. */
+  after?: Exchange;
   answers: DialogueTurn[];
 };
 /** Something has placed these words on the screen. That is final. */
@@ -3512,7 +3514,8 @@ export class OpenAiLiveGateway {
               ? held.reply
               : (call.open.user?.reply ?? call.reply);
       }
-      if (role === "user") turn.exchanges = [(call.exchange = { answers: [] })];
+      if (role === "user")
+        turn.exchanges = [(call.exchange = { after: call.exchange, answers: [] })];
       else turn.exchanges = answering ? [answering] : [];
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
@@ -3632,7 +3635,7 @@ export class OpenAiLiveGateway {
     for (const entry of call.dialogue) {
       if (entry.visual || entry.analysis) continue;
       const exchanges = this.exchanges.get(entry);
-      if (entry.withheld && !isHeard(exchanges)) continue;
+      if (entry.withheld && !(exchanges && isHeard(exchanges))) continue;
       if (entry.wholeText && before.at(-1)?.role === "assistant")
         before.splice(-1, 1, answer(entry.wholeText, exchanges));
       else before.push(entry);
@@ -3816,7 +3819,11 @@ export class OpenAiLiveGateway {
         ? (turn.exchanges ?? [])
         : [];
     this.exchanges.set(finished, exchanges);
-    if (role === "user") for (const exchange of exchanges) exchange.question = finished;
+    if (role === "user")
+      for (const exchange of exchanges) {
+        exchange.question = finished;
+        exchange.after = undefined;
+      }
     const answers =
       role === "assistant" && exchanges.length ? this.splitAnswer(call, turn, finished) : [];
     // Bind at transcript onset, not timer expiry: either speaker's turn can settle first.
@@ -4847,17 +4854,23 @@ export class OpenAiLiveGateway {
   /** Judge what a call left unsettled when it ended, then count what became of its turns. */
   private async settleLastWords(call: ActiveCall, unrouted: readonly UnroutedTurn[]) {
     const { endings } = call;
-    await Promise.all([
-      ...[...call.screenRetries.values()].map(({ again }) => again()),
-      ...unrouted.map(async (request) => {
+    // The owner's hang-up can come after the provider's, and then finishes this instead.
+    const isReplaced = () => endings !== call.endings;
+    await Promise.all(
+      unrouted.map(async (request) => {
         // A verdict on its way when the call ended may be that these words are about the screen.
         await Promise.all(this.judging(request.turn));
-        if (this.needsScreenJudge(request.turn)) await this.settleScreen(call, request);
+        if (!isReplaced() && this.needsScreenJudge(request.turn))
+          await this.settleScreen(call, request);
       }),
-    ]);
-    while (call.settling.size) await Promise.all(call.settling);
-    // The owner's hang-up came after the provider's, and finishes this instead.
-    if (endings !== call.endings) return;
+    );
+    // A judgment that fails now can still ask for another try. There are only so many of those.
+    while (!isReplaced() && (call.settling.size || call.screenRetries.size))
+      await Promise.all([
+        ...call.settling,
+        ...[...call.screenRetries.values()].map(({ again }) => again()),
+      ]);
+    if (isReplaced()) return;
     // Nothing more can settle the words these answered.
     for (const answer of call.heldAnswers) this.recordAnswer(call, answer, true);
     if (!call.provisional.length) return;
@@ -4939,10 +4952,25 @@ export class OpenAiLiveGateway {
       for (const answer of answers) this.recordAnswer(call, answer);
   }
 
-  /** Words that never became a turn: whatever she said to them stands alone, or goes with them. */
+  /**
+   * Words that never became a turn. If they were none, whatever she said since still belongs to the
+   * ones before. If they were dropped, it goes with them.
+   */
   private closeExchange(call: ActiveCall, turn: OpenTurn, without: Exchange["without"]): void {
     for (const exchange of turn.exchanges ?? []) {
+      const { after } = exchange;
       exchange.without = without;
+      exchange.after = undefined;
+      if (without === "empty" && after) {
+        const joined = (exchanges: readonly Exchange[] = []) => [
+          ...new Set(exchanges.map((entry) => (entry === exchange ? after : entry))),
+        ];
+        if (call.exchange === exchange) call.exchange = after;
+        const { assistant } = call.open;
+        if (assistant) assistant.exchanges = joined(assistant.exchanges);
+        for (const answer of exchange.answers)
+          this.exchanges.set(answer, joined(this.exchanges.get(answer)));
+      }
       for (const answer of exchange.answers) this.recordAnswer(call, answer);
     }
   }
@@ -9121,7 +9149,12 @@ export class OpenAiLiveGateway {
         const held = offered
           ? { offerId: waitingTask.offerId }
           : waitingTask && { taskId: waitingTask.taskId };
-        if (isDesktopAction(intent) || intent === "visual" || intent === "desktop_incomplete") {
+        if (
+          isDesktopAction(intent) ||
+          intent === "visual" ||
+          intent === "desktop_incomplete" ||
+          (intent === "unsure" && isPlaced(turn))
+        ) {
           // Sight and control of the screen end with the call.
           this.recordRoute(turn, intent, "dropped");
           const providerCallId = newProviderCallId();

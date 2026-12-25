@@ -4553,18 +4553,25 @@ test("a reply to an ordinary question is kept after she asks what was meant", as
   ]);
 });
 
-test("a Mac request still being judged as the owner hangs up is never recorded or sent as work", async () => {
-  const f = await fixture("on", "desktop", 15, 12, 120_000, 40);
-  const first = Promise.withResolvers<TurnIntent>();
-  let judged = 0;
-  f.state.classify = () => (judged++ ? Promise.resolve("delegate") : first.promise);
-  f.speak("Open the COBALT file");
-  await Bun.sleep(90);
-  expect(judged).toBe(1);
-  const settled = f.gateway.closeCall(session.voiceSessionId, { hungUp: true });
-  await Bun.sleep(10);
-  first.resolve("desktop");
-  await settled;
-  expect(f.turns.filter(({ visual }) => !visual)).toEqual([]);
-  expect(f.work).toEqual([]);
-});
+test.each([
+  { atHangUp: "delegate", handedOff: false },
+  { atHangUp: "delegate", handedOff: true },
+  { atHangUp: "unsure", handedOff: true },
+] as const)(
+  "a Mac request still being judged as the owner hangs up is never recorded or sent as work (then $atHangUp, handed off: $handedOff)",
+  async ({ atHangUp, handedOff }) => {
+    const f = await fixture("on", "desktop", 15, 12, 120_000, 40);
+    const first = Promise.withResolvers<TurnIntent>();
+    let judged = 0;
+    f.state.classify = () => (judged++ ? Promise.resolve(atHangUp) : first.promise);
+    f.speak("Open the COBALT file", handedOff ? "del-1" : undefined);
+    await Bun.sleep(90);
+    expect(judged).toBe(1);
+    const settled = f.gateway.closeCall(session.voiceSessionId, { hungUp: true });
+    await Bun.sleep(10);
+    first.resolve("desktop");
+    await settled;
+    expect(f.turns.filter(({ visual }) => !visual)).toEqual([]);
+    expect(f.work).toEqual([]);
+  },
+);
