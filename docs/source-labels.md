@@ -12,7 +12,7 @@ Design for the rest of the Foundation stage of [ADR 0005](adr/0005-one-continuou
 
 The code that reads a source attaches the label: the fence name on every tool result gives the kind, and the tool adds the rest. No text is inspected.
 
-**Three states.** What is known of a text is a list of labels, `kept-out` or `unknown`, and the type has no other way to say it. An empty list means that there is no outside source. `kept-out` means that memory must not keep the text. `unknown` means that nobody recorded its sources. Joined with others, `kept-out` wins over `unknown`, and `unknown` over any list. Only a text with a list is kept in memory. A place where labels can be missing, such as an old record, reads them as `unknown`.
+**Three states.** What is known of a text is a list of labels, `kept-out` or `unknown`, and the type has no other way to say it. An empty list means that there is no outside source. `kept-out` means that memory must not keep the text. `unknown` means that nobody recorded its sources. Joined with others, `kept-out` wins over `unknown`, and `unknown` over any list. Only a text with a list is kept in memory. `private-memory.ts` holds both decisions: whether a conversation may use memory at all, and whether memory may keep a single turn of it. A place where labels can be missing, such as an old record, reads them as `unknown`.
 
 **Saved together.** A text and its sources are written in one step, so nobody can read the one without the other. A helper's report is stored with what the helper had read by then and what its instruction drew on. Its status and summary change together with its labels. A reply comes back from a restart with the labels it was given with.
 
