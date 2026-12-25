@@ -327,13 +327,27 @@ describe("changes", () => {
       "invalid",
     );
 
-    // Kate wrote on what was there. The owner's own words stand alone.
+    // A text that was corrected still rests on what it corrected, whoever does it.
     const text = "Send the lamp";
-    const again = world.update(next, { steps: [{ op: "update", id: "send", text }] });
-    expect(again.steps[0]).toMatchObject({ by: "kate", from: [later.turn, start.turn] });
     const op = { op: "update" as const, id: "send", text, evidence: [] };
-    const own = world.update(again, { steps: [op] }, owner);
-    expect(own.steps[0]).toMatchObject({ by: "user", from: [], sources: [] });
+    for (const author of [kate, owner]) {
+      const again = world.update(world.store.read(next.id)!, { steps: [op] }, author);
+      expect(again.steps[0]).toMatchObject({
+        by: author.by,
+        from: [later.turn, start.turn],
+        sources: [mail],
+      });
+    }
+  });
+
+  test("a limit that is added rests only on the turn that added it", () => {
+    const world = open();
+    const start = world.asked("Find a gift for under €50");
+    const first = world.create(start, { limits: [{ op: "add", id: "price", text: "Under €50" }] });
+    const more = world.asked("And nothing with wool");
+    const limits = [{ op: "add" as const, id: "wool", text: "Nothing with wool" }];
+    const next = world.update(first, { limits }, more);
+    expect(next.limits.map(({ from }) => from)).toEqual([[start.turn], [more.turn]]);
   });
 
   test("steps cannot depend on each other in a circle, or cite evidence that is not there", () => {
@@ -717,6 +731,12 @@ const heard = ({ id: sessionId }: Objective): ObjectiveAuthor => ({
   turn: { sessionId, id: "check-1" },
 });
 
+type Changed = Omit<ObjectiveUpdate, "expectedRevision">;
+const brass = "Pack the bras lamp";
+const corrected = "Pack the brass lamp";
+const step = (fields: object) => ({ steps: [{ op: "update" as const, id: "send", ...fields }] });
+const limit = (text: string) => ({ op: "add" as const, id: "lamp", text });
+
 describe("forgetting", () => {
   test("a message kept out of memory takes the evidence and texts with it, not the plan", () => {
     const { world, start, later, objective } = withTwoTurns();
@@ -841,6 +861,57 @@ describe("forgetting", () => {
       expect(await elsewhere()).toContain(pointerId);
     },
   );
+
+  test.each<[string, Changed, Changed]>([
+    ["text of a step", step({ text: brass }), step({ text: corrected })],
+    ["note", step({ notes: brass }), step({ notes: corrected })],
+    ["latest state", { latest: { text: brass } }, { latest: { text: corrected } }],
+    [
+      "limit",
+      { limits: [limit(brass)] },
+      { limits: [{ op: "remove", id: "lamp" }, limit(corrected)] },
+    ],
+    [
+      "reason to wait",
+      { next: { kind: "waiting", for: "person", text: brass } },
+      { next: { kind: "waiting", for: "person", text: corrected } },
+    ],
+  ])("the owner corrects a %s, and it still goes with its source", async (_, wrong, right) => {
+    const world = open();
+    startSession(world.ledger, "tomorrow");
+    const first = world.create(world.asked("Follow the return of my lamp"), {
+      steps: [{ op: "add", id: "send", text: "Send the parcel" }],
+    });
+    const later = world.asked("It is the brass one");
+    const changed = world.update(world.update(first, wrong, later), right, owner);
+    const { pointerId } = world.pointer(changed);
+    const elsewhere = async () =>
+      JSON.stringify([
+        world.pointer(changed),
+        await pointerTools(world.ledger, "tomorrow").peek(pointerId),
+      ]);
+    expect(await elsewhere()).toContain(corrected);
+
+    excludeTask(world.ledger, "today", later.turn.id);
+    expect(await elsewhere()).not.toContain(corrected);
+  });
+
+  test("a fact that the owner corrects goes with the source of the wrong one", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return of my lamp"));
+    const later = world.asked("The brass one went back on Mondy");
+    const fact = { id: "sent", text: "The brass one left on Mondy", sources: [mail] };
+    const second = world.update(first, { evidence: [fact] }, later);
+    const evidence = { id: "right", text: "The brass one left on Monday", sources: [] };
+    const input = { expectedRevision: second.revision, evidenceId: "sent", evidence };
+    expect(done(world.store.correct(first.id, input, owner)).evidence[1]).toMatchObject({
+      by: "user",
+      from: [later.turn],
+      sources: [mail],
+    });
+    excludeTask(world.ledger, "today", later.turn.id);
+    expect(world.store.read(first.id)!.evidence).toEqual([]);
+  });
 
   test("a finished one is hidden too once a message behind its plan is taken back", () => {
     const { world, start, objective } = withTwoTurns();

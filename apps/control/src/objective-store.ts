@@ -261,7 +261,7 @@ export class ObjectiveStore {
       if (wrong.correctedBy)
         throw new InvalidObjectiveChange(`It was corrected already, by ${wrong.correctedBy}`);
 
-      const right = newEvidence(evidence, stamper(author, now));
+      const right = addedTo(wrong, newEvidence(evidence, stamper(author, now)));
       const objective = this.#save({
         ...current,
         evidence: [...current.evidence.with(index, { ...wrong, correctedBy: right.id }), right],
@@ -399,7 +399,9 @@ export class ObjectiveStore {
       limits: applyLimitOps(current.limits, limits ?? [], stamp),
       evidence: known,
       steps: applyStepOps(current.steps, steps ?? [], stamp),
-      ...(latest && { latest: learned(latest, stamp) }),
+      ...(latest && {
+        latest: addedTo(shownInApp(author, current)?.latest, learned(latest, stamp)),
+      }),
       updatedAt: now,
       updatedBy: author.by,
     };
@@ -433,7 +435,10 @@ export class ObjectiveStore {
         ...rest,
         state: "waiting",
         waitingFor: {
-          ...learned(next, stamper(author, now, current.evidence)),
+          ...addedTo(
+            shownInApp(author, current)?.waitingFor,
+            learned(next, stamper(author, now, current.evidence)),
+          ),
           kind: next.for,
         },
         ...(next.at && { nextWakeAt: next.at }),
@@ -457,6 +462,10 @@ export class ObjectiveStore {
     return saveObjective(this.#database, objective);
   }
 }
+
+/** In the app the owner writes over what is there, and nobody says what that draws on. */
+const shownInApp = ({ by }: ObjectiveAuthor, objective: Objective) =>
+  by === "user" ? objective : undefined;
 
 function ended(
   current: Objective,

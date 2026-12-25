@@ -69,14 +69,9 @@ export function stamper(
   };
 }
 
-/** For a change that keeps some of what was there. */
-export const addedTo = (before: ObjectiveStamp, now: ObjectiveStamp): ObjectiveStamp => ({
-  ...now,
-  ...joined([before, now]),
-});
-/** Kate has read what she writes again, so what was behind it stays. The owner's words replace it. */
-const rewritten = (before: ObjectiveStamp | undefined, now: ObjectiveStamp) =>
-  before && now.by !== "user" ? addedTo(before, now) : now;
+/** Whoever writes a text again has the old one before them, so what was behind that stays. */
+export const addedTo = <T extends ObjectiveStamp>(before: ObjectiveStamp | undefined, now: T): T =>
+  before ? { ...now, ...joined([before, now]) } : now;
 
 export const learned = (
   { text, evidence = [] }: { text: string; evidence?: string[] },
@@ -163,11 +158,10 @@ export function applyStepOps(
     const { op: _, id: __, text, notes, ...fields } = op;
     const { notes: noted, ...kept } = { ...step, ...fields };
     const written = stamp(kept.evidence);
-    const note =
-      notes === undefined ? noted : notes && { text: notes, ...rewritten(noted, written) };
+    const note = notes === undefined ? noted : notes && { text: notes, ...addedTo(noted, written) };
     result[index] = {
       ...kept,
-      ...(text !== undefined && { text, ...rewritten(step, written) }),
+      ...(text !== undefined && { text, ...addedTo(step, written) }),
       ...(note && { notes: note }),
       updatedAt: written.at,
     };
@@ -184,7 +178,9 @@ export function applyLimitOps(
   for (const { op, id = newId("limit"), ...limit } of ops) {
     if (result.has(id) === (op === "add"))
       throw new InvalidObjectiveChange(`There is ${op === "add" ? "already a" : "no"} limit ${id}`);
-    if ("text" in limit) result.set(id, { id, ...limit, ...stamp() });
+    // Under the ID of one that goes in the same change, it is that one with other words.
+    const before = limits.find((known) => known.id === id);
+    if ("text" in limit) result.set(id, { id, ...limit, ...addedTo(before, stamp()) });
     else result.delete(id);
   }
   return [...result.values()];
