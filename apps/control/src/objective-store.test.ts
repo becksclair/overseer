@@ -511,6 +511,12 @@ function withTwoTurns(world = open()) {
   return { world, start, later, objective: second };
 }
 
+/** Kate, who works in the leg of this objective. */
+const heard = ({ id: sessionId }: Objective): ObjectiveAuthor => ({
+  ...kate,
+  turn: { sessionId, id: "check-1" },
+});
+
 describe("forgetting", () => {
   test("a message kept out of memory takes the evidence and texts with it, not the plan", () => {
     const { world, start, later, objective } = withTwoTurns();
@@ -619,11 +625,25 @@ describe("forgetting", () => {
     const cited = world.update(
       other,
       { evidence: [{ text: "The old lamp is lost", sources: [] }] },
-      { by: "kate", turn: { sessionId: objective.id, id: "check-1" } },
+      heard(objective),
     );
     expect(cited.evidence).toHaveLength(1);
     excludeTask(world.ledger, "today", later.turn.id);
     expect(world.store.read(other.id)!.evidence).toEqual([]);
+  });
+
+  test("one message goes from two objectives that also learned from each other", () => {
+    const world = open();
+    const later = world.asked("The parcel is lost");
+    const lost = { evidence: [{ text: "The parcel is lost", sources: [] }] };
+    const [first, second] = ["Follow the return", "Buy a new lamp"].map((text) =>
+      world.update(world.create(world.asked(text)), lost, later),
+    );
+    world.update(first!, lost, heard(second!));
+    world.update(second!, lost, heard(first!));
+
+    excludeTask(world.ledger, "today", later.turn.id);
+    for (const { id } of [first!, second!]) expect(world.store.read(id)!.evidence).toEqual([]);
   });
 
   test("the threads that read it lose what they read", async () => {

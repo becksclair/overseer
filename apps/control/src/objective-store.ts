@@ -144,6 +144,13 @@ type Row = { body: string };
 type Next = z.output<typeof objectiveCreateSchema>["next"];
 type Changes = Omit<z.output<typeof objectiveUpdateSchema>, "expectedRevision">;
 
+function readObjective(database: Database, id: string): Objective | undefined {
+  const row = database
+    .query<Row, [string]>("SELECT body FROM objectives WHERE objective_id = ?")
+    .get(id);
+  return row ? objectiveSchema.parse(JSON.parse(row.body)) : undefined;
+}
+
 export class ObjectiveStore {
   readonly #database: Database;
   readonly #now: () => Date;
@@ -159,10 +166,7 @@ export class ObjectiveStore {
   }
 
   read(id: string): Objective | undefined {
-    const row = this.#database
-      .query<Row, [string]>("SELECT body FROM objectives WHERE objective_id = ?")
-      .get(id);
-    return row ? objectiveSchema.parse(JSON.parse(row.body)) : undefined;
+    return readObjective(this.#database, id);
   }
 
   /** Those that go on soonest come first, then those that wait, then the finished ones. */
@@ -519,19 +523,20 @@ export function forgetInObjectives(database: Database, sessionId: string): void 
 
 function forget(database: Database, sessionId: string, isGone: (turn: TurnRef) => boolean): void {
   const now = new Date().toISOString();
-  for (const { body } of database
-    .query<Row, [string]>(`
-      SELECT body FROM objectives JOIN objective_sources USING (objective_id) WHERE session_id = ?
-    `)
+  for (const { id } of database
+    .query<{ id: string }, [string]>(
+      "SELECT objective_id AS id FROM objective_sources WHERE session_id = ?",
+    )
     .all(sessionId)) {
-    const objective = objectiveSchema.parse(JSON.parse(body));
+    // Another one of them may have changed it by now.
+    const objective = readObjective(database, id)!;
     const cleaned = withoutTurns(
       objective,
       (turn) => turn.sessionId === sessionId && isGone(turn),
       now,
     );
     if (cleaned === objective) continue;
-    const { id } = saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
+    saveObjective(database, { ...cleaned, updatedAt: now, updatedBy: "overseer" });
     const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
       id,
       "objective",
