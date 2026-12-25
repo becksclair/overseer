@@ -232,8 +232,14 @@ export class ObjectiveWakes {
 
   /** Nothing that a run had read of this objective may come back through what it still writes. */
   #forget(id: string): void {
+    // Saving looks up again every turn behind a result. What another objective lost shows in none.
+    const isObjective = this.#store.read(id) !== undefined;
     for (const [runId, { id: written, record }] of this.#unsaved)
-      if (written === id || authorTurns(record.author).some(({ sessionId }) => sessionId === id))
+      if (
+        isObjective &&
+        written !== id &&
+        authorTurns(record.author).some(({ sessionId }) => sessionId === id)
+      )
         this.#unsaved.set(runId, { id: written, record: withoutWords(record) });
     for (const [reading, { seen }] of this.#open)
       if (seen.some((objective) => objective.id === id))

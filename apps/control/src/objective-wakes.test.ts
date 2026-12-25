@@ -943,6 +943,28 @@ describe("an interruption", () => {
     }
   });
 
+  test("an unsaved result stays when something is removed that its run never saw", async () => {
+    const { create, runs, ledger, asked, update, read, refuseWrites, reconcile } = world();
+    const id = await create({ ...hourly, ...fact("The page was empty at nine") });
+    // It worked something out in its own leg, which the run reads.
+    const own = { ...kate, turn: { sessionId: id, id: "check-1" } };
+    await update(id, fact("The shop opens at ten"), own);
+    runs[0]!.read();
+    const later = asked("The page needs a login");
+    await update(id, fact("It needs a login"), later);
+    const writeAgain = refuseWrites("objectives");
+    await runs[0]!.finish(saw("The page is still empty"));
+    writeAgain();
+
+    excludeTask(ledger, "today", later.turn.id);
+    await settle();
+    await reconcile();
+    expect(read(id)).toMatchObject({
+      evidence: [{ text: "The page was empty at nine" }, { text: "The shop opens at ten" }],
+      lastCheck: { outcome: "completed", text: "The page is still empty" },
+    });
+  });
+
   test("a run reads nothing of an unconfirmed plan of another objective", async () => {
     const { create, runs, ledger, store, read } = world();
     const other = await create({ next: { kind: "wake", at: iso(900) } });
