@@ -85,12 +85,21 @@ export class LegView {
     return this.#hiddenOf.get(callId)?.[0];
   }
 
-  /** Whether something of the whole leg goes by the call that one of these connections had. */
-  isOutdatedBy({ connections }: Reported): boolean {
-    return [...connections].some(
-      (connection) =>
-        this.#events.hasMet(connection) ||
-        isLimitedConnection(this.#database, this.#sessionId, connection),
+  /**
+   * Whether something of the whole leg goes by the call that one of these connections had, or by a
+   * Reset that counts for a call from before what was judged already.
+   */
+  isOutdatedBy({ connections, limitedAfter }: Reported): boolean {
+    return (
+      [...connections].some(
+        (connection) =>
+          this.#events.hasMet(connection) ||
+          isLimitedConnection(this.#database, this.#sessionId, connection),
+      ) ||
+      (limitedAfter < this.#through &&
+        [...resetCalls(this.#database, this.#sessionId).values()].some(
+          (after) => after >= limitedAfter && after < this.#through,
+        ))
     );
   }
 

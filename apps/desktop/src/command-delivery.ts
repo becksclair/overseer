@@ -67,11 +67,13 @@ export function createCommandDelivery(options: {
     },
     /**
      * Sends a message of the outbox, for the first time or again, as `send` of `createOutbox` says.
-     * `epoch` is that of the connection of now, which has to be one to the leg of the command.
+     * `epoch` is that of the connection of now, which has to be one to the leg of the command. If
+     * `begin` throws, the message does not go. Nothing may come between that and the sending.
      */
-    async deliverMessage(command: MessageCommand, epoch: number): Promise<void> {
+    async deliverMessage(command: MessageCommand, epoch: number, begin: () => void): Promise<void> {
       // What the daemon can have from an earlier connection, it only looks up.
       const isEarlier = command.connectionEpoch < epoch;
+      begin();
       const result = await send(isEarlier ? { type: "client.command.lookup", command } : command);
       // Each message has a command ID of its own, so a command that has it already is this message.
       if (result.sent || result.code === "command_id_reuse") return;

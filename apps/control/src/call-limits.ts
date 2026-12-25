@@ -12,7 +12,7 @@ export function createCallLimits(database: Database): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS ${LIMITS} (
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      -- The connection on which it came up. It holds for the whole call.
+      -- The connection on which it came up, or the ID of the call. It holds for the whole call.
       provider_session_id TEXT NOT NULL,
       -- 'context': the call was given something that may not be named. 'unrecorded': it was given
       -- something from before sources were recorded, which only memory has to leave out. 'reset': it
@@ -50,29 +50,57 @@ function hasLimits(database: Database): boolean {
   return isThere;
 }
 
-/** Says from where on replies are limited now. One that was already there changes nothing. */
+/** Says from where on replies are limited now. Without a limit that is new nothing changed. */
 function reportLimits(database: Database, sessionId: string, added: readonly [number][]): void {
   if (added.length) legChanged(database, sessionId, { limitedAfter: Math.min(...added.flat()) });
 }
 
-/** What is said on the call from here on is limited, for what its context got or for one turn. */
+/**
+ * What is said on a call is limited from here on, or after an earlier event: for what its context
+ * got, for one turn, or since it knows what was cleared. It is named by a connection or its own ID.
+ * Returns whether that limits it more than before.
+ */
 export function limitCall(
   database: Database,
   sessionId: string,
-  providerSessionId: string,
-  cause: "context" | "unrecorded" | { turnId: string },
-): void {
-  if (!hasLimits(database)) return;
+  callOrLeg: string,
+  cause: "context" | "unrecorded" | "reset" | { turnId: string },
+  after?: number,
+): boolean {
+  if (!hasLimits(database)) return false;
   const added = database
     .query(`
-      INSERT OR IGNORE INTO ${LIMITS}
-      SELECT session_id, ?, ?, last_event_sequence FROM sessions WHERE session_id = ?
+      INSERT INTO ${LIMITS}
+      SELECT session_id, ?, ?, coalesce(?, last_event_sequence) FROM sessions WHERE session_id = ?
+      ON CONFLICT DO UPDATE SET after_sequence = excluded.after_sequence
+        WHERE excluded.after_sequence < after_sequence
       RETURNING after_sequence
     `)
-    .values(providerSessionId, typeof cause === "string" ? cause : cause.turnId, sessionId) as [
-    number,
-  ][];
+    .values(
+      callOrLeg,
+      typeof cause === "string" ? cause : cause.turnId,
+      after ?? null,
+      sessionId,
+    ) as [number][];
   reportLimits(database, sessionId, added);
+  return added.length > 0;
+}
+
+/** What limited a call before it had its ID limits it under that. Without an ID it came to nothing. */
+export function moveLimits(
+  database: Database,
+  sessionId: string,
+  from: string,
+  callId?: string,
+): void {
+  if (!hasLimits(database)) return;
+  for (const { cause, after } of database
+    .query<{ cause: "context" | "reset"; after: number }, [string, string]>(`
+      DELETE FROM ${LIMITS} WHERE session_id = ? AND provider_session_id = ?
+      RETURNING cause, after_sequence AS after
+    `)
+    .all(sessionId, from))
+    if (callId !== undefined) limitCall(database, sessionId, callId, cause, after);
 }
 
 /** A Reset: a call that goes on still knows what was cleared, so memory keeps nothing more of it. */
@@ -87,23 +115,6 @@ export function limitCallsAtReset(database: Database, sessionId: string): void {
       RETURNING after_sequence
     `)
     .values(sessionId) as [number][];
-  reportLimits(database, sessionId, added);
-}
-
-/** The same for one connection, whose call was told what another session has now cleared. */
-export function limitCallAtReset(
-  database: Database,
-  sessionId: string,
-  providerSessionId: string,
-): void {
-  if (!hasLimits(database)) return;
-  const added = database
-    .query(`
-      INSERT OR IGNORE INTO ${LIMITS}
-      SELECT session_id, ?, 'reset', last_event_sequence FROM sessions WHERE session_id = ?
-      RETURNING after_sequence
-    `)
-    .values(providerSessionId, sessionId) as [number][];
   reportLimits(database, sessionId, added);
 }
 
@@ -178,8 +189,15 @@ export function callLimit(database: Database, sessionId: string, callId: string)
   };
 }
 
-/** For every limited call of a session at once: up to where her replies may be told later. */
-export function keptOutLimits(database: Database, sessionId: string): Map<string, number> {
+/**
+ * For every limited call of a session at once: up to where her replies may be told later. With
+ * `forGood`, only by the limits that no verdict on a turn can lift.
+ */
+export function keptOutLimits(
+  database: Database,
+  sessionId: string,
+  forGood = false,
+): Map<string, number> {
   if (!hasLimits(database)) return new Map();
   return new Map(
     database
@@ -188,7 +206,7 @@ export function keptOutLimits(database: Database, sessionId: string): Map<string
           min(l.after_sequence) AS keptOut
         FROM ${LIMITS} l LEFT JOIN voice_call_usage u
           ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
-        WHERE l.session_id = ? AND l.cause <> 'unrecorded'
+        WHERE l.session_id = ? AND l.cause ${forGood ? "IN ('context', 'reset')" : "<> 'unrecorded'"}
         GROUP BY 1
       `)
       .all(sessionId)
@@ -269,7 +287,7 @@ export function readCleared(
           ON u.voice_session_id = l.session_id AND u.provider_session_id = l.provider_session_id
         LEFT JOIN voice_call_usage other ON other.voice_session_id = l.session_id
           AND COALESCE(other.logical_call_id, other.provider_session_id)
-            = COALESCE(u.logical_call_id, u.provider_session_id)
+            = COALESCE(u.logical_call_id, l.provider_session_id)
         WHERE l.session_id = ? AND l.cause = 'reset'
           AND COALESCE(u.logical_call_id, l.provider_session_id) IS NOT ?
       `)

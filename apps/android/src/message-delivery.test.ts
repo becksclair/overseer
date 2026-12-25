@@ -239,3 +239,27 @@ test("a refused message is handed back at once", async () => {
   await Bun.sleep(1_000);
   expect(app.settled).toEqual(["A novel: Error: Too long"]);
 });
+
+test("the last check of a message runs in its turn, after the commands before it", async () => {
+  const connection = { sessionId: "phone", connectionEpoch: 1, provider: "openai" as const };
+  const sent: string[] = [];
+  const sender = createCommandSender({
+    connection: () => connection,
+    async send(message) {
+      sent.push(message.type);
+      return { sent: true };
+    },
+  });
+  const stopped = sender.send("TaskCancel", { reason: "Stopped from chat" }, "task");
+  await Bun.sleep(1);
+  let isOpen = true;
+  const message = createAndroidCommand(connection, "TaskSteer", { instruction: "Hello" }, "next");
+  const delivered = sender.deliver(message, () => {
+    if (!isOpen) throw new Error("The conversation goes on elsewhere");
+  });
+  isOpen = false;
+  sender.rejectAll("The Stop is over");
+  await expect(stopped).rejects.toThrow("The Stop is over");
+  await expect(delivered).rejects.toThrow(Interrupted);
+  expect(sent).toEqual(["TaskCancel"]);
+});

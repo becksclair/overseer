@@ -46,6 +46,32 @@ async function reachReceipt(ledger: string, session: string, destination: string
   throw new Error("No completed capture");
 }
 
+/**
+ * Clears a session, so that the conversation no longer tells the others what was said in it. Memory
+ * keeps it, which is then the only way to know it.
+ */
+async function clearSession(ledger: string, socket: WebSocket, session: string, epoch: number) {
+  using db = new Database(ledger, { readonly: true });
+  db.exec("PRAGMA busy_timeout = 5000");
+  const thread = db.query<
+    { expectedThreadGeneration: number; expectedContextEpoch: number },
+    [string]
+  >(`
+    SELECT thread_generation AS expectedThreadGeneration, context_epoch AS expectedContextEpoch
+    FROM operator_thread_bindings WHERE voice_session_id = ? ORDER BY thread_generation DESC LIMIT 1
+  `);
+  const payload = thread.get(session);
+  check(payload);
+  socket.send(
+    JSON.stringify({ ...command(session, epoch, "clear"), type: "SessionReset", payload }),
+  );
+  const deadline = Date.now() + 10_000;
+  while (thread.get(session)?.expectedThreadGeneration === payload.expectedThreadGeneration) {
+    check(Date.now() < deadline);
+    await Bun.sleep(50);
+  }
+}
+
 async function probeDevelopmentMemory(
   executable: string[],
   environment: NodeJS.ProcessEnv,
@@ -115,6 +141,15 @@ async function probeDevelopmentMemory(
           }),
         );
         const token = await publishedToken(join(home, ".overseer", `control-token-${port}`));
+        if (recall) {
+          progress("reset");
+          await openVoiceSession(
+            port,
+            token,
+            { type: "resume", sessionId: firstSession },
+            { recall: (socket, id, epoch) => clearSession(ledger, socket, id, epoch) },
+          );
+        }
         progress(recall ? "recall" : "capture");
         await openVoiceSession(
           port,

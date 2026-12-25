@@ -205,7 +205,7 @@ export function recapLinks(
 export const REPLY_NOT_SHOWN = "(This reply is not shown here.)";
 
 /** The call that a connection belongs to. One from before logical calls is its own. */
-const callOf = (database: Database, sessionId: string, leg: string): string =>
+export const callOf = (database: Database, sessionId: string, leg: string): string =>
   new UsageStore(database).logicalCallForLeg(sessionId, leg) ?? leg;
 
 /*
@@ -298,9 +298,10 @@ export function isHiddenReply(
 
 /**
  * `isHiddenReply` for the many events of one session that nobody goes on with. Its labels, limits
- * and call IDs are read here once, so it is good for one synchronous read.
+ * and call IDs are read here once, so it is good for one synchronous read. With `forGood`, it names
+ * only those that no verdict on a turn can show again.
  */
-export function hiddenReplies(database: Database, sessionId: string) {
+export function hiddenReplies(database: Database, sessionId: string, forGood = false) {
   const parsed = new Map<string, boolean>();
   const isKeptOut = (labels: string) => {
     let known = parsed.get(labels);
@@ -317,7 +318,7 @@ export function hiddenReplies(database: Database, sessionId: string) {
           .flatMap(({ source, labels }) => (isKeptOut(labels) ? source : []))
       : [],
   );
-  const limits = keptOutLimits(database, sessionId);
+  const limits = keptOutLimits(database, sessionId, forGood);
   const calls = new Map(
     limits.size === 0
       ? []
@@ -498,15 +499,20 @@ export function clearTurn(
 ): void {
   database.transaction(() => {
     const after = liftLimit(database, sessionId, providerSessionId, turnId);
-    if (after === undefined) return;
-    for (const { kind, refId } of database
-      .query<{ kind: string; refId: string }, [string, number]>(`
-        SELECT DISTINCT w.kind, w.ref_id AS refId
-        FROM session_events e CROSS JOIN work_sources w
-          ON w.session_id = e.session_id AND w.source = e.event_id
-        WHERE e.session_id = ? AND e.sequence > ?
-      `)
-      .all(sessionId, after))
-      labelPointer(database, sessionId, kind, refId);
+    if (after !== undefined) relabelSince(database, sessionId, after);
   })();
+}
+
+/** Labels again what was made from anything said after an event, once a limit there has changed. */
+export function relabelSince(database: Database, sessionId: string, after: number): void {
+  if (!hasSourceLabels(database)) return;
+  for (const { kind, refId } of database
+    .query<{ kind: string; refId: string }, [string, number]>(`
+      SELECT DISTINCT w.kind, w.ref_id AS refId
+      FROM session_events e CROSS JOIN work_sources w
+        ON w.session_id = e.session_id AND w.source = e.event_id
+      WHERE e.session_id = ? AND e.sequence > ?
+    `)
+    .all(sessionId, after))
+    labelPointer(database, sessionId, kind, refId);
 }

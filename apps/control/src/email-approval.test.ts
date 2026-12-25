@@ -1109,8 +1109,8 @@ test.each([
 
   expect(mail.news()?.text).toEqual(isToldAgain ? news.text : undefined);
   if (place === "in a prompt that was still waiting") {
-    // It is recorded as it runs, with what it says of the card.
-    record("message", promptWith("command-1", news.text));
+    // It is recorded as it runs, with what it says of the card and without the rest it was given.
+    record("message", { ...promptWith("command-1", news.text), untold: true });
     expect(mail.news()).toBeUndefined();
   }
 });

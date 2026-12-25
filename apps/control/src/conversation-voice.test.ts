@@ -1,29 +1,34 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { conversationPageSchema } from "@overseer/protocol";
-import { arrival, roundTrip } from "@overseer/test-support";
+import { arrival, roundTrip, until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { enrollPhone } from "./main-conversation-fixture.ts";
+import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import {
   FakeOpenAiRealtime,
   FakeOperator,
   Inbox,
   managerFor,
   openAiCall,
+  operatorReply,
 } from "./runtime-fixture.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 
 let ledger: Ledger;
 let realtime: FakeOpenAiRealtime;
+let operator: FakeOperator;
 let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
 let inboxes: Inbox[];
 beforeEach(async () => {
   ledger = new Ledger(":memory:");
   enrollPhone(ledger, "phone");
   realtime = new FakeOpenAiRealtime();
+  operator = new FakeOperator();
+  operator.target.projectId = BRAIN_PROJECT_ID;
   inboxes = [];
   runtime = await createOperatorRuntime({
     ledger,
-    operators: managerFor(new FakeOperator()),
+    operators: managerFor(operator),
     openAiRealtime: realtime,
     authenticate(request) {
       const deviceId = request.headers.get("x-device");
@@ -82,6 +87,32 @@ test("a spoken turn reaches the other devices with what is known of its sources"
       .drain()
       .filter(({ type }) => type === "conversation.event" || type === "conversation.reload"),
   ).toMatchObject([{ event: { payload: { text: "Good morning" } } }]);
+});
+
+test("an answer that comes after the call hung up reaches the other devices", async () => {
+  const { connectionEpoch } = await connect("voice-1");
+  const { inbox: phone } = await connect("phone-leg", "phone");
+  expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
+  await runtime.handleOpenAiFunctionCall({
+    voiceSessionId: "voice-1",
+    providerSessionId: realtime.providerSessionId,
+    providerCallId: "ask",
+    name: "delegate_to_operator",
+    instruction: "Count the files",
+  });
+  await until(() => operator.actions.length === 1);
+  expect((await openAiCall(runtime, "DELETE", { connectionEpoch })).ok).toBe(true);
+  await roundTrip(phone.socket);
+  phone.drain();
+
+  operatorReply(operator, "answer", "Two hundred files");
+  await until(() =>
+    ledger.replay("voice-1", 0).events.some(({ type }) => type === "AssistantTurnFinal"),
+  );
+  await roundTrip(phone.socket);
+  expect(phone.drain().filter(({ type }) => type === "conversation.event")).toMatchObject([
+    { event: { type: "AssistantTurnFinal", payload: { text: "Two hundred files" } } },
+  ]);
 });
 
 test("a device goes on with the leg whose call is still being connected", async () => {

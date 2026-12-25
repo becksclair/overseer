@@ -121,7 +121,7 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { createCallReads, limitCallsThatHeard } from "./call-reads.ts";
+import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
   rewriteClearedArchives,
@@ -129,7 +129,7 @@ import {
   settleIngestion,
 } from "./conversation-archive.ts";
 import { connectionTime } from "./conversation-leg.ts";
-import { inOneTransaction, onLegWithdrawn } from "./leg-reads.ts";
+import { inOneTransaction, onWithdrawn } from "./leg-reads.ts";
 import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import { settleRecapReads } from "./kept-out-recaps.ts";
 import {
@@ -1106,10 +1106,14 @@ export class Ledger {
     this.contextPointers = new ContextPointerStore(this.database, { ensureSchema: false });
     this.phoneErrands = new PhoneErrandStore(this.database);
     this.configure();
+    // An upgrade can take something back too.
+    onWithdrawn(this.database, {
+      leg: (sessionId) => forgetInObjectives(this.database, sessionId),
+      calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
+    });
     this.migrate(path);
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
-    onLegWithdrawn(this.database, (sessionId) => forgetInObjectives(this.database, sessionId));
     this.standingInstructions = new StandingInstructionStore(this.database);
     this.assertPersonaRevisions();
   }
@@ -1631,12 +1635,14 @@ export class Ledger {
       });
     if (version < 84) this.database.exec("PRAGMA user_version = 84");
     // Steps 85, 87 and 88 write archives, so what that takes is there first: the columns that have
-    // been added since, and a search table that a later start would otherwise restore.
-    if (version < 88)
+    // been added since, and a search table that a later start would otherwise restore. That can take
+    // something back, so step 89 comes before them: it records what calls were told.
+    if (version < 89)
       this.transaction(() => {
-        if (tableExists(this.database, "archived_transcripts"))
-          createConversationTables(this.database);
-        else restoreArchiveSearch(this.database);
+        const hasSearch = tableExists(this.database, "archived_transcripts");
+        createConversationTables(this.database);
+        createCallTold(this.database);
+        if (version < 88 && !hasSearch) restoreArchiveSearch(this.database);
       });
     if (version < 85)
       this.transaction(() => {
@@ -1651,7 +1657,6 @@ export class Ledger {
     if (version < 87)
       this.transaction(() => {
         rewriteClearedArchives(this.database);
-        createCallReads(this.database);
         this.database.exec("PRAGMA user_version = 87");
       });
     if (version < 88)
@@ -1660,6 +1665,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
+    if (version < 89) this.database.exec("PRAGMA user_version = 89");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -4295,9 +4301,7 @@ export class Ledger {
         this.session(command.sessionId).last_event_sequence,
         now,
       );
-      // Before `clear`, which forgets who read of the session.
       limitCallsAtReset(this.database, command.sessionId);
-      limitCallsThatHeard(this.database, command.sessionId);
       this.conversation.clear(
         command.sessionId,
         this.session(command.sessionId).last_event_sequence,
@@ -5286,6 +5290,9 @@ export class Ledger {
         commandId,
       );
       this.projectVoiceEventInside(event);
+      // The call can be told of it, or what was left for the voice, long before the work ends.
+      if (event.type === "AssistantTurnFinal")
+        recordWorkTold(this.database, dispatch.sessionId, dispatch.taskId);
       const state =
         terminalState ??
         (event.type === "TaskCompleted"
@@ -5322,6 +5329,9 @@ export class Ledger {
           `)
           .run(now, now, dispatch.sessionId, dispatch.taskId);
         this.settleOpenSteersInside();
+        // The call that asked is told how it ended.
+        if (state === "completed")
+          recordWorkTold(this.database, dispatch.sessionId, dispatch.taskId);
         if (["TaskCompleted", "TaskFailed", "TaskCancelled"].includes(event.type)) {
           this.database
             .query(`

@@ -2,7 +2,6 @@
 // serves as the contract says.
 import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
-import { cardLine, cardFrom, purchase } from "./halo-owner-cards.mjs";
 
 export const OWN = "sample";
 const OTHER = "other";
@@ -112,20 +111,6 @@ export async function serveConversation(page, daemon) {
   await page.exposeFunction("followLeg", (sessionId) => {
     served.daemon.leg = { sessionId };
   });
-  /** What of this leg still waits for the owner, which the daemon says with each connection. */
-  await page.exposeFunction("openPrompt", (sessionId) => {
-    const events = served.daemon.eventsOf(sessionId, 0);
-    const asked = events.findLast(({ type }) =>
-      ["TaskQuestion", "TaskApprovalRequired"].includes(type),
-    );
-    const isOver = events.some(
-      ({ type, taskId, sequence }) =>
-        taskId === asked?.taskId &&
-        sequence > asked?.sequence &&
-        ["TaskAccepted", "TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type),
-    );
-    return asked && !isOver ? asked : null;
-  });
   // Takes each command once, and knows it again only over its own leg and as it was.
   await page.exposeFunction("takeCommand", (command, sessionId, isLookup) => {
     const { commands } = served;
@@ -195,9 +180,7 @@ export async function proveOneConversation(
   await headerSays("Online");
   await page.waitForFunction(() => window.qaCall.connects.length === 1);
   // Everything but the event that says that the connection is ready.
-  const { sequence: afterSequence } = daemon
-    .eventsOf(OWN, 0)
-    .findLast(({ type }) => type !== "SessionReady");
+  const afterSequence = daemon.lastSequence(OWN) - 1;
   assert.deepEqual(await connects(), [{ sessionId: OWN, mode: "resume", afterSequence }]);
   for (const gone of ["New", "Resume", "Sessions"])
     assert.equal(await page.getByRole("button", { name: gone }).count(), 0, `${gone} is gone`);
@@ -247,7 +230,7 @@ export async function proveOneConversation(
   assert.equal(await live.count(), 0);
   assert(!(await page.locator("#cancel").isVisible()), "Nothing is left to stop");
 
-  // What the other device adds comes in, and what waits there can be answered here.
+  // What the other device adds comes in, and what waits there has no buttons here.
   daemon.ask(OTHER, "Book the car on the nine o'clock", undefined);
   daemon.add(
     OTHER,
@@ -261,15 +244,8 @@ export async function proveOneConversation(
   );
   await says("Pay 38 pounds for the car");
   await page.getByText(`on ${elsewhere.name}`).first().waitFor();
+  assert(!(await page.locator("#approve").isVisible()), "The other device has the buttons");
   await shot("elsewhere");
-  const cards = cardLine(page);
-  const paying = cardFrom({ ...elsewhere, sessionId: OTHER }, purchase());
-  await cards.show([{ ...paying, taskId: "Book the car on the nine o'clock" }]);
-  await page.getByRole("button", { name: "Allow once" }).waitFor();
-  const waits = page.getByText(`Waiting for your approval on ${elsewhere.name}`);
-  await waits.waitFor({ state: "detached" });
-  await cards.show([]);
-  await waits.waitFor();
 
   // Reading further back.
   await page.waitForFunction(() => {
@@ -474,19 +450,24 @@ export async function proveRemoval(page, look) {
     for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
       await hidden.waitFor({ state: "hidden" });
     assert.equal(await input.inputValue(), "");
-    for (const gone of ["Private and", "The road follows"])
-      await page.getByText(gone).first().waitFor({ state: "detached" });
+    // The rows go with the next drawing, and do not come back.
+    const gone = page.getByText(/Private and|The road follows/u);
+    await gone.first().waitFor({ state: "detached" });
     const stored = await page.evaluate(async () => {
-      const databases = await new Promise((resolve) => {
+      const databases = await new Promise((resolve, reject) => {
         const open = indexedDB.open("overseer-unsent", 1);
+        open.addEventListener("error", () => reject(open.error));
         open.addEventListener("success", () => {
           const all = open.result.transaction("unsent").objectStore("unsent").getAll();
+          all.addEventListener("error", () => reject(all.error));
           all.addEventListener("success", () => resolve(all.result));
         });
       });
       return JSON.stringify([{ ...localStorage }, databases]);
     });
     assert(!stored.includes("Private and"), "Nothing private is stored");
+    await page.waitForTimeout(500);
+    assert.equal(await gone.count(), 0);
   };
   const writePrivately = async () => {
     await page.evaluate(() => window.qaCall.drop());

@@ -189,11 +189,15 @@ export function createCommandSender(options: {
     },
     /**
      * Sends a message of the outbox, for the first time or again, as `send` of `createOutbox`
-     * says. The connection has to be one to the leg of the command.
+     * says. The connection has to be one to the leg of the command. `begin` runs in its turn, after
+     * the commands before it, and can still stop it.
      */
-    async deliver(command: AndroidCommand) {
+    async deliver(command: AndroidCommand, begin = () => {}) {
       try {
-        return await next(() => exchange(command));
+        return await next(async () => {
+          begin();
+          return exchange(command);
+        });
       } catch (error) {
         if (!(error instanceof CommandRefused))
           throw new Interrupted("The connection was lost. Try again in a moment.", {

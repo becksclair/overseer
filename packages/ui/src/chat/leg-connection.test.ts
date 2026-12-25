@@ -142,3 +142,37 @@ test("a call gives up when nobody says where it belongs, and no visit begins mea
   await connection.call(15_000, async ({ sessionId }) => void connected.push(sessionId));
   expect(connected).toEqual(["one"]);
 });
+
+test("a call has one limit for the answer and the connection, and asks no more after it", async () => {
+  const { phone, connection } = setup();
+  phone.isReachable = false;
+  const from = Date.now();
+  await expect(connection.call(15_000, async () => {})).rejects.toThrow("out of reach");
+  const { asked } = phone;
+  await Bun.sleep(100_000);
+  expect(phone.asked).toBe(asked);
+
+  phone.isReachable = true;
+  const again = Date.now();
+  const silent = new Promise<void>(() => {});
+  await expect(connection.call(15_000, () => silent)).rejects.toThrow("out of reach");
+  expect(Date.now() - again).toBeLessThan(15_100);
+  expect(again - from).toBeGreaterThan(100_000);
+});
+
+test("a visit that waited does not begin after the device was signed out", async () => {
+  const { connection } = setup();
+  let finish!: () => void;
+  const message = connection.send(() => new Promise<void>((resolve) => (finish = resolve)));
+  await Bun.sleep(10);
+  let hasBegun = false;
+  const visit = connection.visit(async () => void (hasBegun = true));
+  connection.forget();
+  await expect(visit).rejects.toThrow("signed out");
+  // The next enrolment does not wait for the last one.
+  await expect(connection.send(async () => "sent")).resolves.toBe("sent");
+  finish();
+  await message;
+  await Bun.sleep(10);
+  expect(hasBegun).toBe(false);
+});

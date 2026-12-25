@@ -1071,7 +1071,7 @@ async function callFriday() {
 const toldOf = (sessionId: string) =>
   ledger.database
     .query<{ source: string }, [string]>(
-      "SELECT source_session_id AS source FROM call_reads WHERE session_id = ?",
+      "SELECT DISTINCT source_session_id AS source FROM call_told WHERE session_id = ?",
     )
     .all(sessionId)
     .map(({ source }) => source);

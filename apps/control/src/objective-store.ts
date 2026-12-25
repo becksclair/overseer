@@ -37,7 +37,7 @@ import {
   ContextPointerStore,
   type ContextPointerState,
 } from "./context-pointers.ts";
-import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
+import { inOneTransaction, type Withdrawal, withdrawPointer } from "./leg-reads.ts";
 import {
   EVENT_TASK,
   isSharedEvent,
@@ -798,13 +798,19 @@ export function forgetInObjectives(database: Database, sessionId: string, turnId
   if (turnId && isReadable(database, { sessionId, id: turnId })) return;
   // It can be the session of an objective that is about to be deleted.
   announce(database, sessionId, true);
-  forget(database, sessionId, (turn) => !isReadable(database, turn));
+  forget(
+    database,
+    sessionId,
+    (turn) => !isReadable(database, turn),
+    turnId ? "kept-out" : "cleared",
+  );
 }
 
 function forget(
   database: Database,
   sessionId: string,
   isGone: (turn: TurnRef, objectiveId: string) => boolean,
+  why: Withdrawal,
 ): void {
   const now = new Date().toISOString();
   for (const { id } of database
@@ -826,10 +832,10 @@ function forget(
       "objective",
       id,
     );
-    if (pointer) withdrawPointer(database, pointer.pointerId);
+    if (pointer) withdrawPointer(database, pointer.pointerId, { why });
     announce(database, id, true);
     // Another objective may have learned it from this one. Nothing says which part. What this one
     // worked out in its own leg says itself what it rests on.
-    if (id !== sessionId) forget(database, id, (_, learner) => learner !== id);
+    if (id !== sessionId) forget(database, id, (_, learner) => learner !== id, why);
   }
 }

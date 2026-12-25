@@ -7659,6 +7659,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 subagents: ledger.subagents,
                 routineTranscripts: ledger.routineTranscripts,
                 ...(options.pointerInspector && { t3Inspector: options.pointerInspector }),
+                timeZone: () => ownerClock.timeZone,
               }),
             })
           : undefined;

@@ -19,8 +19,15 @@ import type {
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import type { OperatorModelChoice, Sources } from "@overseer/protocol";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { callLimit } from "./call-limits.ts";
 import { Ledger } from "./ledger.ts";
-import { excludeTask } from "./main-conversation-fixture.ts";
+import { recordLegReads } from "./leg-reads.ts";
+import {
+  excludeTask,
+  reset,
+  saveCall,
+  startSession as startMainSession,
+} from "./main-conversation-fixture.ts";
 import type { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
@@ -32,7 +39,7 @@ import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
-import { recordedSources, recordSources } from "./source-labels.ts";
+import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { encodeCoordinatorWorkerReport } from "./coordinator-worker-report.ts";
@@ -316,6 +323,113 @@ test.each([
     }
   },
 );
+
+/** Work that a call asked for, whose thread has read the recap of another device. */
+const workThatRead = async (options: Parameters<typeof voiceTask>[1] = {}) => {
+  const operator = new FakeOperator();
+  const job = await voiceTask(operator, options);
+  const { ledger } = job.runtime;
+  startMainSession(ledger, "phone");
+  const recap = saveCall(ledger, "phone", "kayak", { sources: [] });
+  recordLegReads(ledger.database, { sessionId: "voice-1", threadId: "voice-1/1" }, [recap]);
+  return {
+    ...job,
+    ledger,
+    operator,
+    limit: () => callLimit(ledger.database, "voice-1", "rtc_voice_1").keptOut,
+  };
+};
+
+describe("a call is told what its work had read", () => {
+  test("also if that is cleared while its answer is judged", async () => {
+    let onJudge: (() => void) | undefined;
+    const { ledger, operator, openAiRealtime, limit, close } = await workThatRead({
+      judgeReply: async () => (onJudge?.(), "complete"),
+    });
+    onJudge = () => reset(ledger, "phone");
+    try {
+      operatorReply(operator, "answer", "Under the blue tarp");
+      operatorFinish(operator, "done");
+      await until(() => openAiRealtime.outputs.length === 1);
+      expect(openAiRealtime.outputs[0]).toMatchObject({ output: { status: "completed" } });
+      expect(limit()).toBeLessThan(Infinity);
+    } finally {
+      await close();
+    }
+  });
+
+  test("also if that is cleared and stops it after it left a note for the voice", async () => {
+    const { ledger, operator, openAiRealtime, limit, types, close } = await workThatRead({
+      partialReplyDelayMs: 600_000,
+    });
+    try {
+      const tag = voiceNoteTag("voice-1");
+      operatorReply(operator, "note", `<${tag}>It is under the blue tarp</${tag}>`);
+      await until(() => types().includes("AssistantTurnFinal"));
+      reset(ledger, "phone");
+      operator.emit({
+        kind: "cancelled",
+        eventId: "stopped",
+        threadId: operator.target.threadId,
+        reason: "source-withdrawn",
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      expect(JSON.stringify(openAiRealtime.outputs)).toContain("blue tarp");
+      expect(limit()).toBeLessThan(Infinity);
+    } finally {
+      await close();
+    }
+  });
+
+  const RECORD = "call_told";
+  const LIMIT = "hindsight_call_limits";
+  test.each<{ from: string; broken: string[]; repaired: string[]; isTold: boolean }>([
+    { from: "its reply", broken: [RECORD], repaired: [RECORD], isTold: true },
+    { from: "its reply", broken: [RECORD, LIMIT], repaired: [RECORD, LIMIT], isTold: true },
+    { from: "its reply", broken: [RECORD, LIMIT], repaired: [RECORD], isTold: false },
+    { from: "its end", broken: [RECORD], repaired: [], isTold: false },
+    { from: "its end", broken: [RECORD, LIMIT], repaired: [], isTold: false },
+  ])(
+    "work completes if $broken cannot be written from $from on, and the call is told: $isTold",
+    async ({ from, broken, repaired, isTold }) => {
+      const logged = spyOn(console, "error").mockImplementation(() => {});
+      let onJudge: (() => void) | undefined;
+      const errors: string[] = [];
+      const { ledger, operator, openAiRealtime, limit, types, close } = await workThatRead({
+        judgeReply: async () => (onJudge?.(), "complete"),
+        onError: (error) => errors.push(String(error)),
+      });
+      const breakTables = () => {
+        for (const table of broken)
+          ledger.database.exec(`
+            CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
+            BEGIN SELECT RAISE(ABORT, 'full'); END
+          `);
+      };
+      if (from === "its reply") breakTables();
+      onJudge = () => {
+        if (from === "its end") breakTables();
+        for (const table of repaired) ledger.database.exec(`DROP TRIGGER full_${table}`);
+      };
+      try {
+        operatorReply(operator, "answer", "Under the blue tarp");
+        operatorFinish(operator, "done");
+        await until(() => types().includes("TaskCompleted"));
+        await until(() => openAiRealtime.outputs.length > 0 || errors.length > 0);
+        expect(logged).toHaveBeenCalled();
+        expect(openAiRealtime.outputs).toHaveLength(isTold ? 1 : 0);
+        expect(errors.length > 0).toBe(!isTold);
+        // Told nothing, it needs no limit where none can be written.
+        if (isTold || !broken.includes(LIMIT)) expect(limit()).toBeLessThan(Infinity);
+        const { commandId } = operator.actions[0]!;
+        expect(ledger.taskDispatchForCommand(commandId)?.state).toBe("completed");
+      } finally {
+        logged.mockRestore();
+        await close();
+      }
+    },
+  );
+});
 
 test("a late result that no call was up for limits none after a Reset", async () => {
   const operator = new FakeOperator();
@@ -722,6 +836,8 @@ describe("sending work back to the operator", () => {
               }),
             });
             expect(dropped.ok).toBeTrue();
+            // Only what is noted between the two connections counts below.
+            ledger.database.exec("DELETE FROM call_told");
           }
           cameTo.resolve("not_run");
           await until(() => openAiRealtime.watched.length === 3);
@@ -730,8 +846,19 @@ describe("sending work back to the operator", () => {
           expect(brief).toStartWith("Not sent, although the owner approved it");
           expect(brief).toContain('"mara@example.com"');
           expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
-          // The call still waits for new media, and the news is for the connection that follows.
-          if (ending.endsWith("new media")) return;
+          if (ending.endsWith("new media")) {
+            // The connection that follows is told, so it counts as told to the call as a whole.
+            const before = openAiRealtime.providerSessionId;
+            openAiRealtime.providerSessionId = "rtc_next";
+            const { connectionEpoch } = session;
+            expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBeTrue();
+            const call = callOf(ledger.database, "voice-1", "rtc_next");
+            expect(call).toBe(callOf(ledger.database, "voice-1", before));
+            expect(callLimit(ledger.database, "voice-1", call).keptOut).toBe(Infinity);
+            recordTaskSources(ledger.database, "voice-1", shown.taskId, "kept-out");
+            expect(callLimit(ledger.database, "voice-1", call).keptOut).toBeLessThan(Infinity);
+            return;
+          }
 
           if (ending !== "approved in vain" && !isKeptOut) {
             // Its answer says what was true before the tap, and she is to say that answer.

@@ -663,11 +663,12 @@ export function createConversation(options: ConversationOptions) {
     if (applied === undefined || (loading && applied < afterSequence)) return leg;
     return { ...leg, afterSequence: applied };
   }
-  async function nextLeg(): Promise<ConversationLeg> {
+  async function nextLeg(signal?: AbortSignal): Promise<ConversationLeg> {
     const life = lives;
     if (through === undefined && !loading) void load();
     let failures = 0;
     do {
+      signal?.throwIfAborted();
       const current = loading;
       try {
         await askNewest(1);
@@ -694,11 +695,11 @@ export function createConversation(options: ConversationOptions) {
     elsewhere,
     /**
      * The leg to go on with, and where to connect to it. Ask when the app comes back or something
-     * changed that the daemon chooses the leg by.
+     * changed that the daemon chooses the leg by. Stops asking once the signal says so.
      */
-    next: (): Promise<ConversationLeg> =>
+    next: (signal?: AbortSignal): Promise<ConversationLeg> =>
       // The answer to a question from before can take long, and nobody waits for it any more.
-      Promise.race([nextLeg(), signedOut.promise]),
+      Promise.race([nextLeg(signal), signedOut.promise]),
     /** The leg that the daemon named last, unless it has to be asked again. */
     named: () => (newest?.isDisputed ? undefined : newest?.leg.sessionId),
     /** The connection to this leg is ready. */

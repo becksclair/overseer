@@ -17,7 +17,7 @@ A lane has one thread per session and one unfinished task. **No thread ever serv
 
 **Both lanes share the session's one count of generations.** Transcripts, plans, capture positions, effort and helper results name a thread by session and generation, so they and the thread ID stay as they are. Only the binding gets the lane, with one active row for each. A new thread takes the session's highest generation plus one. The binding also names the thread it replaces, because `conversation-move.ts` and the session list now assume that this is `generation - 1`.
 
-**Knowing what the other lane did.** Before each run, a lane gets what happened in the session since its last one: what was said, finished or is still running. It is fenced as data with its source labels, and recent calls come word for word. What does not fit is named, with its pointer.
+**Knowing what the other lane did.** What was said in other sessions and on calls already reaches a typed request this way: see [Said on other devices](source-labels.md#said-on-other-devices). Before each run, a lane gets what happened in the session since its last one: what was said, finished or is still running. It is fenced as data with its source labels, and recent calls come word for word. What does not fit is named, with its pointer.
 
 **A long job of her own.** She hands it to a helper, which already runs outside the slot, and ends her turn. When to do that is her judgment. A message typed while she still works joins that run at its next step, as an addition from a call does today.
 
