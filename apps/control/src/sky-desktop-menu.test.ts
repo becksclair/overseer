@@ -265,13 +265,17 @@ test("a TextEdit window comes with the kind of its document, whatever a dialog i
   const window = add("window", null);
   add("text", window, { description: "ax_role=AXTextArea identifier=First Text View" });
   const sheet = add("dialog", window);
-  add("combo_box", sheet);
+  for (let at = 0; at < 4; at++) add("combo_box", sheet);
+  // The title's popover.
+  add("combo_box", add("popover", window));
   service.elements = elements;
 
   expect(await note()).not.toContain("kind");
   service.windows[0]!.app_id = "com.apple.TextEdit";
   expect(await note()).toContain("plain text now unless it is read-only");
-  add("combo_box", window);
+  service.complete = false;
+  expect(await note()).toContain("could not be read here");
+  for (let at = 0; at < 4; at++) add("combo_box", window);
   expect(await note()).toContain("This one is rich text now");
   elements.splice(1, 1, element("text", window, { element_index: 1 }));
   expect(await note()).not.toContain("kind");

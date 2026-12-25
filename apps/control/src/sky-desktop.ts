@@ -2677,7 +2677,7 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
  * TextEdit offers only formats of the document's kind to save in. The title of the menu command
  * that switches it can lag behind, but only an editable rich text window has font controls.
  */
-function textKind({ appId }: SkyWindow, { elements }: Observed["shot"]) {
+function textKind({ appId }: SkyWindow, { elements, accessibility }: Observed["shot"]) {
   if (
     appId.toLowerCase() !== "com.apple.textedit" ||
     !elements.some((element) =>
@@ -2686,13 +2686,14 @@ function textKind({ appId }: SkyWindow, { elements }: Observed["shot"]) {
   )
     return;
   const sheets = nativeSheets(elements);
-  const rich = elements.some(({ role }, index) => role === "combo_box" && sheets[index] === -1);
-  return (
-    "TextEdit saves a document only in formats of its current kind. " +
-    (rich
-      ? "This one is rich text now: it has font controls. Make Plain Text in the Format menu (Shift+Cmd+T) switches it while no dialog is open."
-      : "This one has no font controls, so it is plain text now unless it is read-only.")
-  );
+  // Typeface, style, size and line spacing. The popover of the window's title adds one or two.
+  const boxes = elements.filter(({ role }, at) => role === "combo_box" && sheets[at] === -1);
+  let kind = "This one has no font controls, so it is plain text now unless it is read-only.";
+  if (boxes.length > 2)
+    kind =
+      "This one is rich text now: it has font controls. Make Plain Text in the Format menu (Shift+Cmd+T) switches it while no dialog is open.";
+  else if (accessibility !== "complete") kind = "The kind of this one could not be read here.";
+  return "TextEdit saves a document only in formats of its current kind. " + kind;
 }
 
 function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
