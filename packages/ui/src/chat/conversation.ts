@@ -663,6 +663,7 @@ export function createConversation(options: ConversationOptions) {
     if (through === undefined && !loading) void load();
     let failures = 0;
     do {
+      signal?.throwIfAborted();
       const current = loading;
       try {
         await askNewest(1);
@@ -674,7 +675,6 @@ export function createConversation(options: ConversationOptions) {
         }
         // While the chat is read, that says what is wrong and tries until it works.
         await Promise.race([current, sleep(retryAfter(++failures))]);
-        signal?.throwIfAborted();
       }
       if (life !== lives) throw new Error("This device was signed out");
     } while (failures || newest!.isDisputed);

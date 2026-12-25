@@ -145,6 +145,12 @@ export function createOutbox(options: {
   /** Had to wait, so its row stays until it arrived. */
   const waited = new Set<UnsentMessage>();
   let hasWarned = false;
+  /** The message that was tried last, and how often in a row. */
+  let tried: UnsentMessage | undefined;
+  let attempts = 0;
+  /** The app says that it can go now, which it may do before the last attempt has failed. */
+  let isCalled = false;
+  let wake: (() => void) | undefined;
 
   /** All that still has to go. */
   const due = () => messages.filter((message) => !cancelled.has(message));
@@ -300,20 +306,42 @@ export function createOutbox(options: {
     drop(message);
     return true;
   }
+  /** Waits longer after each attempt, unless the app calls or the message is taken back. */
+  async function pause() {
+    // The app may hear only now that the connection is gone.
+    await sleep(RETRY_MS);
+    if (isCalled) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(done, retryAfter(attempts) - RETRY_MS);
+      function done() {
+        clearTimeout(timer);
+        wake = undefined;
+        resolve();
+      }
+      wake = done;
+    });
+  }
+  function call() {
+    isCalled = true;
+    wake?.();
+  }
   async function flush() {
-    if (isFlushing || !mayGo) return;
+    if (isFlushing) return call();
+    if (!mayGo) return;
     const began = life;
     isFlushing = true;
     try {
       for (;;) {
         const message = due().find(isComplete);
         if (!message || !quietly(() => options.canSend(message), false)) break;
+        attempts = message === tried ? attempts + 1 : 1;
+        tried = message;
+        isCalled = false;
         const isSettled = await deliver(message);
         if (began !== life) break;
         if (isSettled) continue;
         changed();
-        // The app may hear only now that the connection is gone.
-        await sleep(RETRY_MS);
+        await pause();
         if (began !== life) break;
       }
     } finally {
@@ -335,7 +363,7 @@ export function createOutbox(options: {
         if (!message) return found;
         if (message.lostFiles?.length) {
           message.files = found.files;
-          message.lostFiles = undefined;
+          message.lostFiles = found.lostFiles;
         }
         message.command ??= found.command;
         return message;
@@ -354,8 +382,9 @@ export function createOutbox(options: {
     stored = new Map();
     dropped = new Set();
     noted = new Set();
-    going = sending = owner = undefined;
+    going = sending = tried = owner = undefined;
     failures = 0;
+    wake?.();
     isFlushing = isRead = mayGo = hasWarned = false;
   }
 
@@ -438,6 +467,7 @@ export function createOutbox(options: {
         dropped.add(taskId);
         refresh();
         void save();
+        call();
       }
       return ending.promise;
     },
@@ -464,46 +494,109 @@ export function createOutbox(options: {
 }
 type AddOptions = { sessionId?: string; ids?: MessageIds };
 
-const openDatabase = () =>
-  new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("overseer-unsent", 1);
-    request.addEventListener("upgradeneeded", () => request.result.createObjectStore("unsent"));
-    request.addEventListener("success", () => resolve(request.result));
-    request.addEventListener("error", () => reject(request.error));
+/** The storage has failed if it does not answer for so long. */
+const ANSWER_MS = 5_000;
+async function inTime<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("The storage does not answer")), ANSWER_MS);
   });
-
-async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>) {
-  const database = await openDatabase();
   try {
-    return await new Promise<T>((resolve, reject) => {
-      const transaction = database.transaction("unsent", mode);
-      const request = work(transaction.objectStore("unsent"));
-      transaction.addEventListener("complete", () => resolve(request.result));
-      transaction.addEventListener("abort", () => reject(transaction.error));
-    });
+    return await Promise.race([work, late]);
   } finally {
-    database.close();
+    clearTimeout(timer);
   }
 }
+
+/**
+ * Does one thing with the database. The connection is always closed at the end: a transaction that
+ * failed can stay open in WebKit without a word, and would keep everybody else waiting.
+ */
+async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>) {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  let isOver = false;
+  let database: IDBDatabase | undefined;
+  const opening = indexedDB.open("overseer-unsent", 1);
+  opening.addEventListener("upgradeneeded", () => opening.result.createObjectStore("unsent"));
+  opening.addEventListener("error", () => reject(opening.error));
+  opening.addEventListener("success", () => {
+    database = opening.result;
+    if (isOver) return database.close();
+    try {
+      const transaction = database.transaction("unsent", mode);
+      const request = work(transaction.objectStore("unsent"));
+      request.addEventListener("error", () => reject(request.error));
+      transaction.addEventListener("complete", () => resolve(request.result));
+      for (const failed of ["error", "abort"])
+        transaction.addEventListener(failed, () => reject(transaction.error));
+    } catch (error) {
+      reject(error);
+    }
+  });
+  try {
+    return await inTime(promise);
+  } finally {
+    isOver = true;
+    database?.close();
+  }
+}
+
+/** Not every WebKit can store a `File`, and all can store its bytes. */
+type StoredFile = { name: string; type: string; lastModified: number; data: ArrayBuffer };
+type StoredMessage = Omit<UnsentMessage, "files"> & { files: StoredFile[] };
+const fileOf = ({ data, name, type, lastModified }: StoredFile) =>
+  new File([data], name, { type, lastModified });
 
 /** Keeps the messages with their files in this app's own storage. */
 export function deviceUnsentStore(): UnsentStore {
   let saved: Promise<unknown> = Promise.resolve();
+  /** The bytes of each file, which is read only once, or nothing if it cannot be read. */
+  const read = new WeakMap<File, Promise<StoredFile | undefined>>();
+  function bytesOf(file: File) {
+    let stored = read.get(file);
+    if (!stored) {
+      const { name, type, lastModified } = file;
+      stored = file.arrayBuffer().then(
+        (data) => ({ name, type, lastModified, data }),
+        () => undefined,
+      );
+      read.set(file, stored);
+    }
+    return stored;
+  }
+  async function storedForm(message: UnsentMessage): Promise<StoredMessage> {
+    const found = await Promise.all(message.files.map(bytesOf));
+    const lost = message.files.filter((_, at) => !found[at]).map(({ name }) => name);
+    return {
+      ...message,
+      files: found.filter((file) => file !== undefined),
+      lostFiles: [...(message.lostFiles ?? []), ...lost],
+    };
+  }
   // In order, so that an earlier state never replaces a later one.
-  function write<T>(work: (store: IDBObjectStore) => IDBRequest<T>) {
-    const result = saved.then(() => run("readwrite", work));
+  function inOrder<T>(work: () => Promise<T>) {
+    const result = saved.then(work);
     saved = result.catch(() => {});
     return result;
   }
   return {
-    load: async (owner) => (await run("readonly", (store) => store.get(owner))) ?? [],
+    async load(owner) {
+      const messages: StoredMessage[] = (await run("readonly", (store) => store.get(owner))) ?? [];
+      return messages.map((message) =>
+        Object.assign(message, { files: message.files.map(fileOf) }),
+      );
+    },
     save(owner, messages) {
-      const copy = messages.map((message) => ({ ...message }));
-      return write((store) => {
-        store.clear();
-        return store.put(copy, owner);
+      // As they are now. A transaction ends while anything else is awaited, so the files come first.
+      const copy = Promise.all(messages.map(storedForm));
+      return inOrder(async () => {
+        const stored = await inTime(copy);
+        return run("readwrite", (store) => {
+          store.clear();
+          return store.put(stored, owner);
+        });
       });
     },
-    clear: () => write((store) => store.clear()),
+    clear: () => inOrder(() => run("readwrite", (store) => store.clear())),
   };
 }
