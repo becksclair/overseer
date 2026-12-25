@@ -37,7 +37,7 @@ import {
   sampleConversation,
   serveConversation,
 } from "./halo-one-conversation.mjs";
-import { proveCardAlert, proveCardsAnywhere } from "./halo-owner-cards.mjs";
+import { proveCardAlert, proveCardsAnywhere, proveCardsInView } from "./halo-owner-cards.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -270,6 +270,7 @@ try {
     proveOnDesktop(provePatience, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsAnywhere, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardAlert, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveCardsInView, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(proveCardsAnywhere, "desktop-narrow", { width: 420, height: 640 }),
     proveDesktopPlace("desktop", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop-narrow", { width: 420, height: 640 }),

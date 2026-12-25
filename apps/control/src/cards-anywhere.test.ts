@@ -945,6 +945,25 @@ describe("the owner's phones", () => {
     expect(await alerts("phone")).toMatchObject({ current: ["item:ferns"] });
   });
 
+  test("a phone that a notification opens has the card before the inbox says what it was about", async () => {
+    const { work, mac, tablet, pushes, canBeWoken, inbox } = await phones();
+    await canBeWoken("tablet");
+    const { approvalId } = await ask(work, await mac());
+    await until(() => pushes.length > 0, "a push to the phone");
+    const opened = await tablet();
+    expect(await inbox(opened)).toContain(approvalId);
+    const at = (isIt: (message: Record<string, unknown>) => boolean) =>
+      opened.socket.messages.findIndex(isIt);
+    const order = [
+      at(({ type }) => type === "session"),
+      at(({ event }) => (event as { type?: string })?.type === "SessionReady"),
+      at((one) => one.type === "conversation.cards" && JSON.stringify(one).includes(approvalId)),
+      at(({ type }) => type === "phone_inbox.response"),
+    ];
+    expect(order).not.toContain(-1);
+    expect(order).toEqual(order.toSorted((a, b) => a - b));
+  });
+
   test("do not alert them if one carries the assistant's line, cannot be woken or was removed", async () => {
     const { work, mac, phone, pushes, alerts, canBeWoken, setRoles } = await phones();
     expect(await alerts("tablet")).toBe(403);

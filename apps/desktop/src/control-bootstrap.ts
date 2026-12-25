@@ -16,9 +16,26 @@ export function readBootstrap(request: unknown): ControlBootstrap | undefined {
   return { ...leg.data, clientId, ...(visit ? { visit } : {}) };
 }
 
+/** What the window can show. The daemon sends nothing that is not in here. */
+const SHOWS = {
+  actionApprovalCards: 1,
+  codingApprovalCards: 1,
+  pluginApprovalCards: 1,
+  messageApprovalCards: 1,
+  chatApprovalCards: 1,
+  approvalFilePreviews: 2,
+  draftCards: 1,
+  reminderPauseCards: 1,
+  reminderCreateCards: 1,
+  reminderMoveCards: 1,
+  // Those of the owner's other devices.
+  conversationCards: 1,
+} as const;
+
 /** The first message of the connection, apart from what this computer can do. */
 export const bootstrapFrame = ({ mode, clientId: _clientId, ...leg }: ControlBootstrap) => ({
   type: mode,
   owner: "desktop" as const,
   ...leg,
+  ...SHOWS,
 });

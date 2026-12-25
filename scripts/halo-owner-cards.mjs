@@ -268,3 +268,109 @@ export async function proveCardAlert(page, { elsewhere }) {
     ),
   );
 }
+
+/**
+ * What a computer counts as seen, and what holds an update back: only cards that the owner can
+ * have in front of them there, and only as long as they can answer them there.
+ */
+export async function proveCardsInView(page, { elsewhere, closeSettings }) {
+  const line = cardLine(page);
+  const root = page.locator("#owner-cards-root");
+  const lamps = cardFrom(elsewhere, purchase());
+  const attends = (here, ...cards) =>
+    page.waitForFunction(
+      (wanted) => {
+        const last = window.qaCall.sent.findLast(({ type }) => type === "conversation.attention");
+        return last && JSON.stringify([last.here, last.cards]) === wanted;
+      },
+      JSON.stringify([here, cards]),
+    );
+  const isBusy = (reason) =>
+    page.waitForFunction(
+      (wanted) => window.qaCall.idle && window.qaCall.idle.busyReason === wanted,
+      reason,
+    );
+  const isOnline = () =>
+    page.locator('#connection-status[data-online="true"]').waitFor({ state: "attached" });
+  await page.clock.install();
+  await page.reload();
+  await isOnline();
+  await isBusy(undefined);
+
+  // Settings and dialogs lie over the cards.
+  await line.show([lamps]);
+  await attends(true, lamps.cardId);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await attends(true);
+  await closeSettings();
+  await attends(true, lamps.cardId);
+  const contacts = page.locator("#contact-dialog");
+  await contacts.evaluate((dialog) => dialog.showModal());
+  await attends(true);
+  await contacts.evaluate((dialog) => dialog.close());
+  await attends(true, lamps.cardId);
+
+  // Nobody touches the computer.
+  await page.clock.fastForward(61_000);
+  await attends(false);
+  await page.mouse.move(300, 300);
+  await page.mouse.move(320, 320);
+  await attends(true, lamps.cardId);
+
+  // Without a connection nobody can answer here, and the card says so until there is one.
+  await isBusy("operator-task");
+  const away = root.getByText("Not connected right now.");
+  await page.evaluate(() => window.qaCall.drop());
+  await away.waitFor();
+  await isBusy(undefined);
+  await page.evaluate(() => window.qaCall.restore());
+  await away.waitFor({ state: "detached" });
+  await isBusy("operator-task");
+
+  // It was answered elsewhere, and nobody is here to close it.
+  await line.show([], { decided: [decided(lamps, "approved", elsewhere)] });
+  await root.getByText(`Approved on ${elsewhere.name}.`).waitFor();
+  await isBusy(undefined);
+  await root.getByRole("button", { name: "Close", exact: true }).click();
+
+  // This computer's own card, which the phone answers.
+  const own = await page.evaluate(() => {
+    const { sessionId } = window.qaCall.connects.at(-1);
+    return { sessionId, connectionEpoch: window.qaCall.connects.length };
+  });
+  const { card } = purchase("2");
+  const ownRoot = page.locator("#action-approval-root");
+  await page.evaluate((message) => window.qaCall.receive(message), {
+    type: "action.approval",
+    ...own,
+    approval: card,
+  });
+  await ownRoot.getByRole("button", { name: "Allow once" }).waitFor();
+  await attends(true, card.approvalId);
+  await line.show([], {
+    decided: [
+      decided({ sessionId: own.sessionId, cardId: card.approvalId }, "approved", elsewhere),
+    ],
+  });
+  await ownRoot.waitFor({ state: "hidden" });
+  await root.getByText(`Approved on ${elsewhere.name}.`).waitFor();
+  await root.getByRole("button", { name: "Close", exact: true }).click();
+
+  // The daemon sends its own approvals as cards, so the prompt of the request shows none.
+  const ask = (approvalId, taskId) =>
+    page.evaluate(
+      ([payload, extra]) => window.qaCall.event("TaskApprovalRequired", payload, extra),
+      [{ approvalId, prompt: "Order two desk lamps?" }, { taskId }],
+    );
+  const prompt = page.locator('#approval[data-visible="true"]');
+  await ask(card.approvalId, "own-errand");
+  assert.equal(await prompt.count(), 0);
+  await ask("lamps", "older-errand");
+  await prompt.waitFor();
+  await attends(true, "lamps");
+
+  // Another computer has the conversation now, and can answer that.
+  await isBusy("operator-task");
+  await page.evaluate(() => window.qaCall.drop(4009));
+  await isBusy(undefined);
+}

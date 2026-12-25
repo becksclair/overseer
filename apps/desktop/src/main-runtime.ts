@@ -18,7 +18,7 @@ import {
   type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
-import { createConversationIpc } from "./conversation-ipc.ts";
+import { createConversationIpc, takenCommand } from "./conversation-ipc.ts";
 import { connectorEventSubscriptionPath } from "./plugin-events-ipc.ts";
 import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
 import { handleOnnxAssetRequest, resolveOnnxWasmDirs } from "./onnx-assets.ts";
@@ -116,8 +116,6 @@ import {
 } from "./main-runtime-computer-use.ts";
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
-  approvalFileRequestSchema,
-  conversationAttentionSchema,
   btwAskCommandSchema,
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
@@ -1920,12 +1918,7 @@ ipcMain.handle("control-connect", async (event, request) => {
       void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
-    if (
-      message?.type === "conversation.event" ||
-      message?.type === "conversation.call" ||
-      message?.type === "conversation.cards"
-    )
-      conversationIpc.received(message);
+    if (message) conversationIpc.received(message);
     if (message?.type === "computer-use.state") {
       const compact = resolveBubbleCompactFromControlMessage(message, {
         platform: process.platform,
@@ -1941,15 +1934,12 @@ ipcMain.handle("control-connect", async (event, request) => {
     ) {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
-    // An answer that came too late was taken by another device before, and is as good as received.
-    if (
-      (message?.type === "command" || message?.type === "conversation.decided") &&
-      typeof message.commandId === "string"
-    ) {
-      const pending = record.pending.get(message.commandId);
+    const taken = message && takenCommand(message);
+    if (taken !== undefined) {
+      const pending = record.pending.get(taken);
       if (pending) {
         clearTimeout(pending.timer);
-        record.pending.delete(message.commandId);
+        record.pending.delete(taken);
         pending.resolve({
           sent: true,
           duplicate: message.duplicate === true,
@@ -2013,17 +2003,6 @@ ipcMain.handle("control-connect", async (event, request) => {
           ...bootstrapFrame(bootstrap),
           callDevice: device,
           ...selftestPhoneCallMetadata(),
-          actionApprovalCards: 1,
-          codingApprovalCards: 1,
-          pluginApprovalCards: 1,
-          messageApprovalCards: 1,
-          chatApprovalCards: 1,
-          approvalFilePreviews: 2,
-          draftCards: 1,
-          reminderPauseCards: 1,
-          reminderCreateCards: 1,
-          reminderMoveCards: 1,
-          conversationCards: 1,
           ...(isSupportedDesktop
             ? {
                 desktopMapActions: 1,
@@ -2078,32 +2057,11 @@ ipcMain.handle("control-send", (event, message) => {
       return { sent: false, reason: "side question session is stale" };
     return sendControlFrame(record.socket, parsed.data);
   }
-  if (message?.type === "approval.file.request") {
-    const parsed = approvalFileRequestSchema.safeParse(message);
-    if (!parsed.success || !conversationIpc.has(parsed.data.sessionId))
-      return { sent: false, reason: "The approval is no longer on screen." };
-    return sendControlFrame(record.socket, parsed.data);
-  }
-  if (message?.type === "session.call.brief") {
-    const brief = conversationIpc.brief(message);
-    if (!brief) return { sent: false, reason: "The call is not in this conversation." };
-    return sendControlFrame(record.socket, brief);
-  }
-  if (message?.type === "conversation.seen") {
-    const seen = conversationIpc.seen(message, record.identity?.sessionId);
-    if (!seen) return { sent: false, reason: "invalid report of what was read" };
-    return sendControlFrame(record.socket, seen);
-  }
-  if (message?.type === "conversation.answer") {
-    const answer = conversationIpc.answer(message);
-    if (!answer) return { sent: false, reason: "The card is no longer on screen." };
-    return sendControlFrame(record.socket, answer);
-  }
-  if (message?.type === "conversation.attention") {
-    const attention = conversationAttentionSchema.safeParse(message);
-    if (!attention.success) return { sent: false, reason: "invalid report of what is on screen" };
-    return sendControlFrame(record.socket, attention.data);
-  }
+  const forwarded = conversationIpc.forward(message, record.identity?.sessionId);
+  if (forwarded)
+    return "frame" in forwarded
+      ? sendControlFrame(record.socket, forwarded.frame)
+      : { sent: false, reason: forwarded.reason };
   if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };

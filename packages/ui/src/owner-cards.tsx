@@ -34,6 +34,8 @@ const UNCERTAIN =
   "Overseer has not confirmed your answer. You can answer again. Only the first answer counts.";
 /** How long an answer may take before this asks what became of it. */
 const REPLY_MS = 10_000;
+/** As long as an approval waits for its answer. */
+const APPROVAL_MS = 60 * 60_000;
 
 /** What the owner decided and, if it was not here, where. */
 function decisionText({ outcome, device }: CardDecision, isHere: boolean): string {
@@ -138,7 +140,7 @@ export function mountOwnerCards(
     /** An answer that was not sent for certain says so with `uncertain`. */
     send(
       message: ConversationAnswer,
-    ): Promise<{ sent: boolean; reason?: string; uncertain?: boolean }>;
+    ): Promise<{ sent: boolean; reason?: string; code?: string; uncertain?: boolean }>;
     /** Another card waits for the owner. */
     onNew?: () => void;
     /** A card of this device's own leg was answered on another one, and this says so. */
@@ -154,6 +156,8 @@ export function mountOwnerCards(
   let parts: Snapshot[] = [];
   let open: ConversationCard[] = [];
   let withheld: WithheldCard[] = [];
+  /** Since when each of them is here. */
+  let withheldSince = new Map<string, number>();
   /** Cards that were on the screen and closed, with what is said instead of the buttons. */
   let closed = new Map<string, { card: ConversationCard; decision?: CardDecision }>();
   /** What the app itself shows. */
@@ -176,6 +180,8 @@ export function mountOwnerCards(
       timer?: ReturnType<typeof setTimeout>;
     }
   >();
+  /** Answers whose card said that nothing is known of them. */
+  const unconfirmed = new Set<string>();
 
   /** The reply can be lost although the connection stays. */
   function expectReply(commandId: string) {
@@ -185,8 +191,9 @@ export function mountOwnerCards(
     waiting.timer = setTimeout(() => {
       // The next connection asks.
       if (isAway) return;
-      if (waiting.isLookup) waiting.settle(new Error(UNCERTAIN));
-      else askWhatBecame(commandId);
+      if (!waiting.isLookup) return askWhatBecame(commandId);
+      unconfirmed.add(commandId);
+      waiting.settle(new Error(UNCERTAIN));
     }, REPLY_MS);
   }
   function askWhatBecame(commandId: string) {
@@ -206,7 +213,8 @@ export function mountOwnerCards(
     answered.has(cardId) || (device !== undefined && device.sessionId === own);
 
   const answer: AnswerCard = async (card, type, payload) => {
-    if (isAway) throw new Error(AWAY);
+    // The card says so above, until there is a connection.
+    if (isAway) throw new Error("");
     const commandId = crypto.randomUUID();
     const command = parseCommandEnvelope({
       protocolVersion: 1,
@@ -236,13 +244,15 @@ export function mountOwnerCards(
     });
     expectReply(commandId);
     void options.send(message).then(
-      ({ sent, reason, uncertain }) => {
+      ({ sent, reason, code, uncertain }) => {
         // It can have arrived. The next connection asks what became of it.
         if (sent || uncertain) return;
-        awaited.get(commandId)?.settle(new Error(reason ?? AWAY));
+        // The connection can be back before the owner reads this.
+        const problem = code === "disconnected" ? undefined : reason;
+        awaited.get(commandId)?.settle(new Error(problem ?? NOT_ARRIVED));
       },
       (error: unknown) =>
-        awaited.get(commandId)?.settle(error instanceof Error ? error : new Error(AWAY)),
+        awaited.get(commandId)?.settle(error instanceof Error ? error : new Error(NOT_ARRIVED)),
     );
     await reply.promise;
     if (type !== "DraftEdit") answered.add(card.cardId);
@@ -358,6 +368,9 @@ export function mountOwnerCards(
       }
     open = next;
     withheld = frames.flatMap((frame) => frame.withheld);
+    withheldSince = new Map(
+      withheld.map(({ cardId }) => [cardId, withheldSince.get(cardId) ?? Date.now()]),
+    );
     render();
     if (next.some(({ cardId }) => !wasOpen.has(cardId))) options.onNew?.();
   }
@@ -397,6 +410,7 @@ export function mountOwnerCards(
         return true;
       }
       const waiting = typeof raw.commandId === "string" && awaited.get(raw.commandId);
+      if (!waiting && raw.type === "error" && unconfirmed.has(String(raw.commandId))) return true;
       if (!waiting || (raw.type !== "command" && raw.type !== "error")) return false;
       if (raw.type === "command") waiting.settle();
       else {
@@ -436,10 +450,21 @@ export function mountOwnerCards(
       tasks: open.map(({ taskId }) => taskId),
       withheldLegs: withheld.map(({ sessionId }) => sessionId),
     }),
+    /**
+     * Whether the owner would miss something if the app restarted now: a card that they can answer
+     * here, or text that is nowhere else. One that is answered elsewhere counts for as long as an
+     * approval waits, because the daemon can restart with the app.
+     */
+    holdsApp: () =>
+      unsaved.size > 0 ||
+      (!isAway &&
+        (open.length > 0 ||
+          [...withheldSince.values()].some((since) => Date.now() - since < APPROVAL_MS))),
     /** This app belongs to nobody or to another Overseer now. */
     reset() {
       for (const { settle } of awaited.values()) settle(new Error(AWAY));
       ({ open, withheld, parts } = { open: [], withheld: [], parts: [] });
+      withheldSince = new Map();
       closed = new Map();
       ownCards = new Map();
       unsaved = new Set();

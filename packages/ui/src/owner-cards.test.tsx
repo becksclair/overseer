@@ -286,7 +286,7 @@ test("after a lost connection it asks what became of the same answer, and says i
 
 test("without a reply on a good connection it asks what became of the answer, and then says that it does not know", async () => {
   jest.useFakeTimers();
-  const { snapshot, press, html, sent, button } = app();
+  const { snapshot, press, html, sent, button, cards } = app();
   snapshot([purchase]);
   press("Allow once");
   jest.advanceTimersByTime(9_999);
@@ -303,6 +303,12 @@ test("without a reply on a good connection it asks what became of the answer, an
   press("Allow once");
   expect(sent[2]!.command.commandId).not.toBe(sent[0]!.command.commandId);
   expect(sent[2]!.lookup).toBeUndefined();
+
+  // The daemon refuses the first after all. Its card has said what matters.
+  const late = (commandId: string) =>
+    cards.handleMessage({ type: "error", commandId, error: { message: "Too late" } });
+  expect(late(sent[0]!.command.commandId)).toBe(true);
+  expect(late("another-command")).toBe(false);
 });
 
 test("an answer that was surely not sent can be given again", async () => {
@@ -310,7 +316,7 @@ test("an answer that was surely not sent can be given again", async () => {
   snapshot([purchase]);
   press("Allow once");
   await settle();
-  expect(html()).toContain('role="alert"');
+  expect(html()).toContain('<p role="alert">Your answer did not arrive.');
   expect(button("Allow once")!.props.disabled).toBe(false);
 });
 
@@ -323,9 +329,10 @@ test("without a connection nothing is sent, and what is typed stays", async () =
   press("Save edits");
   await settle();
   expect(sent).toEqual([]);
-  expect(html()).toContain('<p role="alert">Not connected right now.');
+  expect(html().split("Not connected right now.")).toHaveLength(2);
   cards.connected("phone");
   snapshot([draft]);
+  expect(html()).not.toContain("Not connected right now.");
   expect(html()).toContain("Lunch at one, my place?");
   press("Save edits");
   await settle();
@@ -499,4 +506,34 @@ test("Send takes the revision that is on this screen", async () => {
     type: "DraftRespond",
     payload: { revision: 1, revisionHash: "a".repeat(64), action: "send" },
   });
+});
+
+test("an app may restart unless the owner can answer here or has typed something", () => {
+  jest.useFakeTimers();
+  const { snapshot, press, type, cards } = app();
+  expect(cards.holdsApp()).toBe(false);
+  snapshot([purchase]);
+  expect(cards.holdsApp()).toBe(true);
+  // Another computer has the conversation now, and the card with it.
+  cards.disconnected();
+  expect(cards.holdsApp()).toBe(false);
+  cards.connected("phone");
+  expect(cards.holdsApp()).toBe(true);
+  // What was decided stays to be read, and asks for nothing.
+  snapshot([], [decision(purchase, "approved", place.device)]);
+  expect(cards.holdsApp()).toBe(false);
+
+  const bank = { sessionId: "ipad", cardId: "bank", isConnected: true };
+  snapshot([], [], [bank]);
+  jest.advanceTimersByTime(59 * 60_000);
+  snapshot([], [], [{ ...bank, isConnected: false }]);
+  expect(cards.holdsApp()).toBe(true);
+  jest.advanceTimersByTime(60_000);
+  expect(cards.holdsApp()).toBe(false);
+
+  snapshot([draft]);
+  press("Edit");
+  type(6, "Lunch at one, my place?");
+  cards.disconnected();
+  expect(cards.holdsApp()).toBe(true);
 });

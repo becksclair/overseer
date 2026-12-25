@@ -1183,9 +1183,13 @@ const seenReporter = createSeenReporter({
 const attention = createAttentionReporter({
   isHere: () => document.visibilityState === "visible",
   cards: () =>
-    chatDrawer.dataset.open === "true" ? [...ownCards(), ...ownerCards.shown().cards] : [],
+    chatDrawer.dataset.open === "true" && !document.documentElement.dataset.panel
+      ? [...ownCards(), ...ownerCards.shown().cards]
+      : [],
   send: sendControl,
 });
+// Settings covers the cards.
+document.addEventListener("overseer-panel-change", () => attention.check());
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,

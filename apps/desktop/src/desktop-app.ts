@@ -715,8 +715,8 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     busyReason = "phone-call";
   } else if (
     stopTarget() !== undefined ||
-    pendingApproval !== undefined ||
-    pendingQuestion !== undefined ||
+    // Another computer that took over can answer them.
+    ((pendingApproval ?? pendingQuestion) !== undefined && !otherComputer.isResting) ||
     stagedActionApproval !== undefined ||
     stagedDraftCard !== undefined ||
     stagedReminderPause !== undefined ||
@@ -724,7 +724,7 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     stagedReminderMove !== undefined ||
     !actionApprovalRoot.hidden ||
     !draftCardRoot.hidden ||
-    !ownerCardsRoot.hidden ||
+    ownerCards.holdsApp() ||
     !reminderPauseRoot.hidden ||
     !reminderCreateRoot.hidden ||
     !reminderMoveRoot.hidden ||
@@ -1567,9 +1567,17 @@ const attention = createAttentionReporter({
     desktopWindowFocused &&
     !document.hidden &&
     (running || Date.now() - lastInputAt < AT_COMPUTER_MS),
-  cards: () => (chatDrawer.dataset.open === "true" ? cardsInView() : []),
+  cards: () =>
+    chatDrawer.dataset.open === "true" &&
+    !document.documentElement.dataset.panel &&
+    !document.querySelector("dialog[open]")
+      ? cardsInView()
+      : [],
   send: (message) => window.overseer.control.send(message),
 });
+// Settings and dialogs cover the cards. `toggle` does not bubble.
+document.addEventListener("overseer-panel-change", () => attention.check());
+document.addEventListener("toggle", () => attention.check(), true);
 function noteInput() {
   const wasAway = Date.now() - lastInputAt >= AT_COMPUTER_MS;
   lastInputAt = Date.now();
