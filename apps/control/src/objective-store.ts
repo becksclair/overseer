@@ -94,20 +94,28 @@ const POINTER_STATES: Record<ObjectiveState, ContextPointerState> = {
   stopped: "cancelled",
 };
 
-/** Whether the other legs may still read a turn, or what an objective worked out in its own leg. */
+/**
+ * Whether the other legs may still read a turn. An objective also works in its own leg without one,
+ * so there everything counts that was not kept out.
+ */
 function isReadable(database: Database, { sessionId, id }: TurnRef): boolean {
   const keepsOut = (hidden: string) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden);
   return (
     database
       .query(`
         SELECT 1 FROM conversation_legs leg WHERE leg.session_id = ?1 AND leg.withheld = 0 AND (
-          leg.kind = 'objective' OR EXISTS (
+          EXISTS (
             SELECT 1 FROM session_events e WHERE e.event_id = ?2 AND e.session_id = ?1
               AND ${isSharedEvent("e", "leg", keepsOut)}
           ) OR EXISTS (
             SELECT 1 FROM session_events e INDEXED BY session_events_task_projection
             WHERE e.session_id = ?1 AND e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?2
-              AND ${isSharedEvent("e", "leg", keepsOut)}))
+              AND ${isSharedEvent("e", "leg", keepsOut)}
+          ) OR leg.kind = 'objective' AND NOT EXISTS (
+            SELECT 1 FROM session_events e WHERE e.event_id = ?2 AND e.session_id = ?1
+          ) AND NOT EXISTS (
+            SELECT 1 FROM session_events e INDEXED BY session_events_kept_out
+            WHERE e.session_id = ?1 AND ${keepsOut("e")} AND ${EVENT_TASK("e")} = ?2))
       `)
       .get(sessionId, id) !== null
   );

@@ -671,6 +671,33 @@ describe("forgetting", () => {
     for (const { id } of [first!, second!]) expect(world.store.read(id)!.evidence).toEqual([]);
   });
 
+  test("a turn in its own leg can be taken back too", () => {
+    const world = open();
+    const first = world.create(world.asked("Follow the return"));
+    const turn = { sessionId: first.id, id: exchange(world.ledger, first.id, "Look", "I did.") };
+    const check = { sessionId: first.id, id: "check-1" };
+    const learnedIn = (objective: Objective, id: string, from: ObjectiveAuthor["turn"]) =>
+      world.update(
+        objective,
+        { evidence: [{ id, text: id, sources: [] }] },
+        { ...kate, turn: from },
+      );
+    learnedIn(learnedIn(first, "from the turn", turn), "from a check", check);
+
+    excludeTask(world.ledger, first.id, turn.id);
+    expect(world.store.read(first.id)!.evidence).toMatchObject([{ id: "from a check" }]);
+    append(world.ledger, first.id, {
+      type: "UserTurnFinal",
+      eventId: "spoken-1",
+      ingestionPolicy: "exclude",
+      payload: { turnId: "item-1", text: "Not for later" },
+    } as Parameters<typeof append>[2]);
+    for (const gone of [turn, { sessionId: first.id, id: "spoken-1" }]) {
+      const late = world.store.update(first.id, { expectedRevision: 4 }, { ...kate, turn: gone });
+      expect(refused(late)).toBe("source_unavailable");
+    }
+  });
+
   test("the threads that read it lose what they read", async () => {
     const { world, later, objective } = withTwoTurns();
     startSession(world.ledger, "tomorrow");
