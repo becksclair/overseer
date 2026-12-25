@@ -52,6 +52,14 @@ export function installCalls(catalogItem) {
     if (!qa.losesAnswers) control({ type: "event", event: { ...added, connectionEpoch: epoch } });
   };
   qa.event = event;
+  /** What the daemon answers, or the code of its refusal. */
+  const read = async (kind, request) => {
+    reach();
+    if (qa.outdated) throw Object.assign(new Error("Not found"), { code: "HTTP_404" });
+    const { code, answer } = await window.readConversation(kind, request);
+    if (code) throw Object.assign(new Error("Refused"), { code });
+    return answer;
+  };
   const reach = () => {
     if (qa.offline) throw Object.assign(new Error("Overseer is unreachable."), { code: "OFFLINE" });
     if (qa.revoked) throw Object.assign(new Error("Unauthorized"), { code: "HTTP_403" });
@@ -78,14 +86,8 @@ export function installCalls(catalogItem) {
       reach();
       return fixed("CapacitorHttp", "get", options);
     },
-    getConversationPage(request) {
-      reach();
-      return window.readConversation("page", request);
-    },
-    getConversationUpdates({ after }) {
-      reach();
-      return window.readConversation("updates", after);
-    },
+    getConversationPage: (request) => read("page", request),
+    getConversationUpdates: ({ after }) => read("updates", after),
     checkPermissions: () => ({ microphone: qa.microphone }),
     requestPermissions: () => ({ microphone: qa.microphone }),
     async connectControl({ sessionId, provider, mode, afterSequence }) {

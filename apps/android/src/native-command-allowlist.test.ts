@@ -27,3 +27,12 @@ test("revoking tells the daemon, unless it does not know this device any more", 
   );
   expect(source).toContain('execute(device, "/v1/android/devices/self", "DELETE", null)');
 });
+
+test("the iPadOS bridge keeps the status of a refused page, which the chat decides by", async () => {
+  const source = await read("../ios/App/App/DeviceAPI.swift");
+  expect(source).toContain('"HTTP_\\(http.statusCode)"');
+  // Only a plan that changed meanwhile passes with 409, as an answer of its own.
+  expect(source.match(/statusCode == 409\s*&& \(([^)]*)\)/u)![1]).toBe(
+    'operation == "replaceSessionPlan" || operation == "patchSessionPlanItem"',
+  );
+});

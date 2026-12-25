@@ -507,7 +507,7 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    private static String safeCode(Exception error) {
+    static String safeCode(Exception error) {
         String value = error.getMessage();
         return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
     }

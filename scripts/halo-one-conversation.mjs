@@ -42,8 +42,16 @@ export function installAndroid() {
   window.androidBridge = {};
   const native = {
     SecureCredential: {
-      firstScreenReady: {},
-      consumeAssistantLaunch: { invoked: false, launch: false },
+      /** What is uncovered first has to be the conversation, also after a slow start. */
+      firstScreenReady() {
+        window.qaCall.opensOnChat =
+          document.querySelector("#conversation-panel").dataset.open === "true";
+        return {};
+      },
+      async consumeAssistantLaunch() {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        return { invoked: false, launch: false };
+      },
       callMotion: { enabled: false, permission: "off" },
       musicPlaybackAccess: { enabled: false },
       defaultAssistantAccess: { available: false, enabled: false },
@@ -66,8 +74,11 @@ export function installAndroid() {
     })),
   ];
   const shared = bridge.nativePromise;
-  bridge.nativePromise = async (plugin, method, options) =>
-    native[plugin]?.[method] ?? shared(plugin, method, options);
+  bridge.nativePromise = async (plugin, method, options) => {
+    const answer = native[plugin]?.[method];
+    if (typeof answer === "function") return answer(options);
+    return answer ?? shared(plugin, method, options);
+  };
 }
 
 const refuse = (message) => ({ error: { message } });
@@ -80,12 +91,18 @@ export async function serveConversation(page, daemon) {
     stop?.();
     served.daemon = next;
     stop = next.listen((message) => {
-      void page.evaluate((item) => window.qaCall?.receive(item), message);
+      // A page that is loading has no connection, and asks for it afterwards.
+      page.evaluate((item) => window.qaCall?.receive(item), message).catch(() => {});
     });
   };
   served.serve = serve;
   serve(daemon);
-  await page.exposeFunction("readConversation", (kind, request) => served.daemon[kind](request));
+  await page.exposeFunction("readConversation", (kind, request) =>
+    served.daemon[kind](request).then(
+      (answer) => ({ answer }),
+      ({ code }) => ({ code: code ?? "FAILED" }),
+    ),
+  );
   await page.exposeFunction("addToConversation", (sessionId, type, payload, extra) =>
     served.daemon.add(sessionId, type, payload, { source: "system", ...extra }),
   );
@@ -110,6 +127,9 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   const set = (values) => page.evaluate((next) => Object.assign(window.qaCall, next), values);
   const connects = () => page.evaluate(() => window.qaCall.connects);
   const says = (text) => chat.getByText(text).last().waitFor();
+  /** The open chat covers it on a phone. */
+  const headerSays = (text) =>
+    page.locator("#connection").filter({ hasText: text }).waitFor({ state: "attached" });
   const shot = async (what) => {
     for (const mode of ["light", "dark"]) {
       await theme(mode);
@@ -126,6 +146,8 @@ export async function proveOneConversation(page, { served, theme, picture, name 
 
   await says("Nine o'clock from Kennacraig");
   assert(await input.isVisible(), "The app opens on the conversation");
+  if (name.endsWith("phone")) await page.waitForFunction(() => window.qaCall.opensOnChat === true);
+  await headerSays("Online");
   await page.waitForFunction(() => window.qaCall.connects.length === 1);
   // Everything but the event that says that the connection is ready.
   const afterSequence = daemon.lastSequence(OWN) - 1;
@@ -166,6 +188,18 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await live.waitFor({ state: "detached" });
   assert.equal(await chat.getByText(/^(?:Started working|Completed)$/u).count(), 0);
 
+  // What ended while the app was away is over here, too.
+  await event("TaskAccepted", { title: asked, submission: { text: asked, attachments: [] } });
+  await live.waitFor();
+  await page.evaluate(() => window.qaCall.background());
+  daemon.add(OWN, "TaskCompleted", {}, { taskId: "tide" });
+  await page.evaluate(() => window.qaCall.foreground());
+  await page.waitForFunction(() => window.qaCall.connects.length === 2);
+  await headerSays("Online");
+  await page.waitForTimeout(300);
+  assert.equal(await live.count(), 0);
+  assert(!(await page.locator("#cancel").isVisible()), "Nothing is left to stop");
+
   // What the computer adds comes in, and what waits there has no buttons here.
   daemon.ask(MAC, "Book the car on the nine o'clock", undefined);
   daemon.add(
@@ -196,6 +230,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   // Written without a connection, it waits in sight, and goes once by itself.
   await page.evaluate(() => window.qaCall.drop());
   await says("Offline. New messages appear");
+  await headerSays("Offline");
   await input.fill("Does the dog need a ticket?");
   await input.press("Control+Enter");
   await page.getByText("Does the dog need a ticket?").waitFor();
@@ -206,6 +241,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   daemon.ask(MAC, "Said while the phone was away", "And answered there.");
   await page.evaluate(() => window.qaCall.restore());
   await says("And answered there.");
+  await headerSays("Online");
   await page.getByRole("button", { name: "Cancel" }).waitFor({ state: "detached" });
   assert.deepEqual(await sentTasks(), ["Does the dog need a ticket?"]);
 
@@ -216,6 +252,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await page.evaluate(() => localStorage.setItem("qa-offline", "1"));
   await page.reload();
   await says("Overseer is out of reach right now.");
+  await headerSays("Offline");
   assert.equal(await input.inputValue(), "Half a thou");
   await input.fill("Half a thought, now whole");
   await input.press("Control+Enter");
@@ -227,8 +264,34 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await says("Half a thought, now whole");
   assert.deepEqual(await sentTasks(), ["Half a thought, now whole"]);
 
-  // A leg is deleted elsewhere. The chat goes on without it.
+  // The computer has an Overseer from before the shared conversation, until it is updated.
+  await page.addInitScript(() => {
+    if (localStorage.getItem("qa-outdated")) window.qaCall.outdated = true;
+  });
+  await page.evaluate(() => localStorage.setItem("qa-outdated", "1"));
+  await page.reload();
+  await says("needs an update before your conversation");
+  await headerSays("Needs update");
+  await input.fill("Written before the update");
+  await input.press("Control+Enter");
+  await page.locator("#waiting-messages").getByText("Written before the update").waitFor();
+  await shot("outdated");
+  await page.evaluate(() => localStorage.removeItem("qa-outdated"));
+  await set({ outdated: false });
+  await says("Written before the update");
+  assert.deepEqual(await sentTasks(), ["Written before the update"]);
+  await headerSays("Online");
+
+  // A leg is deleted elsewhere while the transcript of its call is read. The chat goes on.
+  const startedAt = new Date(daemon.clock + 1_000).toISOString();
+  const endedAt = new Date(daemon.clock + 120_000).toISOString();
+  const brief = { state: "ready", text: "The harbour office was asked about the tide." };
+  daemon.call(MAC, { callId: "tide-call", legs: ["tide-voice"], startedAt, endedAt, brief });
+  await chat.locator('[data-call-id="tide-call"] .chat-call-open').click();
+  await page.locator(".chat-call-view").waitFor();
   daemon.delete(MAC);
+  await page.locator(".chat-call-view").waitFor({ state: "detached" });
+  assert.equal(await chat.evaluate((element) => element.inert), false);
   await chat.getByText("And answered there.").waitFor({ state: "detached" });
   await says("Nine o'clock from Kennacraig");
 
@@ -309,6 +372,47 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await page.locator("#waiting-messages").getByText(once).waitFor({ state: "detached" });
   assert.equal(worked().length, 1);
 
+  // What the reader sees stays where it is when the app comes back to many long messages.
+  const long = (from, to) => {
+    for (let part = from; part <= to; part++)
+      daemon.ask(
+        "tablet",
+        `Part ${part}?`,
+        `Part ${part}. ${"The road follows the shore. ".repeat(90)}`,
+      );
+  };
+  long(1, 45);
+  await page.reload();
+  await says("Part 45.");
+  await page.waitForFunction(() => window.qaCall.connects.length > 0);
+  const placeOf = (id) =>
+    chat.evaluate((element, wanted) => {
+      const { top } = element.getBoundingClientRect();
+      const rows = Array.from(element.querySelectorAll("[data-row-id]"));
+      const row = wanted
+        ? rows.find(({ dataset }) => dataset.rowId === wanted)
+        : rows.find((candidate) => candidate.getBoundingClientRect().bottom > top);
+      return row && { id: row.dataset.rowId, top: row.getBoundingClientRect().top - top };
+    }, id);
+  await chat.evaluate((element) => {
+    element.scrollTop -= 1.5 * element.clientHeight;
+  });
+  await page.locator("#jump-latest").waitFor();
+  await page.waitForTimeout(300);
+  const seen = await placeOf();
+  await page.evaluate(() => window.qaCall.background());
+  long(46, 90);
+  await page.evaluate(() => window.qaCall.foreground());
+  await page.waitForFunction(() => window.qaCall.connects.length > 1);
+  await page.waitForTimeout(500);
+  const now = await placeOf(seen.id);
+  assert(
+    now && Math.abs(now.top - seen.top) < 3,
+    `The reader stays: ${JSON.stringify([seen, now])}`,
+  );
+  await page.locator("#jump-latest").click();
+  await says("Part 90.");
+
   // The history section, which has no way back into an old conversation.
   const openHistory = async () => {
     await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -339,7 +443,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     for (const hidden of [input, page.locator(".history-panel"), page.locator("#search-chat")])
       assert(!(await hidden.isVisible()));
     assert.equal(await input.inputValue(), "");
-    for (const gone of ["Private and", "When does bus"])
+    for (const gone of ["Private and", "The road follows"])
       assert.equal(await page.getByText(gone).count(), 0);
     const stored = await page.evaluate(async () => {
       const databases = await new Promise((resolve) => {
@@ -373,7 +477,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await page.locator("#scan").waitFor();
 
   await page.locator("#scan").click();
-  await says("When does bus 60 go?");
+  await says("Part 90.");
   assert.equal(await input.inputValue(), "");
   await writePrivately();
   await page.evaluate(() => window.qaCall.revoke());

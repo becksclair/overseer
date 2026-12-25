@@ -65,13 +65,14 @@ import {
   type AcceptanceTaskEvent,
 } from "./acceptance-task-events.ts";
 import { mountChatPreferences, mountChatTimeline } from "@overseer/ui/chat";
-import { createConversation } from "@overseer/ui/conversation";
+import { createConversation, type Reach } from "@overseer/ui/conversation";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
 import { mountCallShell } from "./call-shell.ts";
 import { mountChatDrawer } from "./chat-drawer.ts";
+import { connectionLabel } from "./connection-label.ts";
 import { mountComposerAttachments, uploadProblem } from "./composer-attachments.ts";
 import { createCaptionPresenter, mountWorkStatus } from "@overseer/ui/chat-events";
 import { createWaitingMessages } from "@overseer/ui/waiting-messages";
@@ -473,6 +474,7 @@ let serviceOrigin: string | undefined;
 let serviceOnline: boolean | undefined;
 let stopHealthPolling: (() => void) | undefined;
 let sessionConnectionLabel: string | undefined;
+let chatReach: Reach = "fine";
 const CONTROL_RECOVERY = "Voice connected · Reconnecting control";
 
 const unlockPhoneButton = $<HTMLButtonElement>("#unlock-phone-call");
@@ -567,14 +569,18 @@ async function openPhoneInboxAction(): Promise<void> {
 
 function renderConnectionBadge() {
   connection.hidden = !enrolled;
-  connection.textContent =
-    sessionConnectionLabel ??
-    (serviceOnline === undefined ? "Checking…" : serviceOnline ? "Online" : "Offline");
-  connection.dataset.online = String(!sessionConnectionLabel && serviceOnline === true);
+  const label = connectionLabel({
+    session: sessionConnectionLabel,
+    reach: chatReach,
+    isReady: thread.ready,
+    isServiceUp: serviceOnline,
+  });
+  connection.textContent = label;
+  connection.dataset.online = String(!sessionConnectionLabel && label === "Online");
   connection.dataset.healthy = String(
     sessionConnectionLabel
       ? sessionConnectionLabel === "Connected" || voiceCall?.phase === "connecting"
-      : serviceOnline !== false,
+      : label === "Online" || label === "Checking…",
   );
   connection.dataset.short =
     sessionConnectionLabel === CONTROL_RECOVERY ? "Reconnecting" : (connection.textContent ?? "");
@@ -1213,6 +1219,11 @@ const chat = createConversation({
     updateComposer();
   },
   onReceived: (sessionId, sequence) => seenReporter.received(sessionId, sequence),
+  onMissed: applyToOwnWork,
+  onReach(reach) {
+    chatReach = reach;
+    renderConnectionBadge();
+  },
 });
 const legConnection = createLegConnection({
   next: () => chat.next(),
@@ -1563,6 +1574,20 @@ function showPendingPrompt(
   updateComposer();
 }
 
+/** Also for what came while there was no connection, which the connection does not send again. */
+function applyToOwnWork(event: EventEnvelope) {
+  ownWork.apply(event);
+  switch (event.type) {
+    case "TaskCompleted":
+    case "TaskFailed":
+    case "TaskCancelled":
+      return clearTask(event.taskId);
+    case "TaskProgress":
+    case "TaskAccepted":
+      updateComposer();
+  }
+}
+
 function handleEvent(event: EventEnvelope, replay: boolean) {
   if (visiting) return;
   if (import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_AUDIO === "1") {
@@ -1571,7 +1596,7 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
   }
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => undefined);
   chat.event(event);
-  ownWork.apply(event);
+  applyToOwnWork(event);
   switch (event.type) {
     case "VoiceAnalysisModeChanged": {
       if (
@@ -1619,10 +1644,6 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       analysisAudioGate.setActive(nextActive);
       return;
     }
-    case "TaskProgress":
-    case "TaskAccepted":
-      updateComposer();
-      break;
     case "TaskDisplay":
       // Something she was asked to show, so a call does not leave it behind the closed drawer.
       if (!replay && event.payload.assets.length) chatDrawerController.open();
@@ -1630,11 +1651,6 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     case "TaskQuestion":
     case "TaskApprovalRequired":
       if (!replay) showPendingPrompt(event);
-      break;
-    case "TaskCompleted":
-    case "TaskFailed":
-    case "TaskCancelled":
-      clearTask(event.taskId);
       break;
   }
 }
@@ -3131,8 +3147,10 @@ async function displayApp(status: EnrollmentStatus) {
     restoreDraft();
     void outbox.restore();
   }
-  if (isIPad && enrolled) openChat();
-  finishInitialScreen();
+  if (isIPad) {
+    if (enrolled) openChat();
+    finishInitialScreen();
+  }
   if (enrolled) void configureCalendar().catch(showError);
   if (isIPad) {
     appReady = true;
@@ -3162,6 +3180,7 @@ async function displayApp(status: EnrollmentStatus) {
       renderConnectionBadge();
     },
     openChat,
+    showFirstScreen: finishInitialScreen,
     offerLocation: async () => {
       await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
       await Native.callMotion?.({ offer: true }).then(renderCallMotion).catch(showError);
@@ -3401,11 +3420,15 @@ const outbox = createOutbox({
   },
 });
 
+const OTHER_LEG =
+  "This table is from an earlier part of your conversation, so it cannot be changed any more. Say what should be different instead.";
+
 /** Files belong to one connection, so each new command brings them again. */
-async function prepareMessage({ taskId, text, files }: UnsentMessage) {
+async function prepareMessage({ taskId, text, files, sessionId }: UnsentMessage) {
   const session = thread.identity;
   try {
     if (!session) throw new Error("Not connected");
+    if (sessionId !== undefined && sessionId !== session.sessionId) throw new Error(OTHER_LEG);
     const attachmentIds = [];
     for (const file of files) attachmentIds.push(await uploadFile(file, session));
     if (thread.identity !== session) throw new Error("The connection changed");
@@ -3439,11 +3462,12 @@ async function submitTypedTask() {
   outbox.add(instruction, files);
   renderSelectedFiles();
 }
-async function submitEditedTable(markdown: string) {
+async function submitEditedTable(markdown: string, sessionId?: string) {
   if (!thread.ready)
     throw new Error("Not connected right now. Your changes stay here, so try again in a moment.");
+  if (sessionId !== thread.identity?.sessionId) throw new Error(OTHER_LEG);
   if (ownWork.running) throw new Error("The operator is already handling a task.");
-  const { taskId } = outbox.add(markdown, []);
+  const { taskId } = outbox.add(markdown, [], sessionId);
   await new Promise<void>((resolve, reject) => sentTables.set(taskId, { resolve, reject }));
 }
 taskInput.addEventListener("input", () => {
