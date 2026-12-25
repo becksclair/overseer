@@ -3109,6 +3109,12 @@ export const conversationPageSchema = z.object({
    * loaded, so it can arrive twice. Empty on older pages.
    */
   open: z.array(eventEnvelopeSchema),
+  /**
+   * Pages go by when a request, message or call last moved. This is when the one on this page that
+   * rested longest did. All that is later is on this page or a newer one, so the chat is complete
+   * down to here. Earlier events of a long request wait until the chat is loaded that far.
+   */
+  since: z.iso.datetime(),
   /** For the page before this one. Null once nothing older is left. */
   before: positionSchema.nullable(),
   /** Where this read ended, for asking later what came after it. */
