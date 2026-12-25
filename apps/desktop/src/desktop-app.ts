@@ -154,6 +154,7 @@ import {
   liveErrorText,
 } from "@overseer/provider-openai";
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
+import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
 import { openPrompt, type OpenPrompt } from "./open-prompt.ts";
 import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
@@ -1529,7 +1530,11 @@ const chatTimeline = mountChatTimeline(timeline, {
   onSubmitEditableTable: async (markdown) => {
     setChatDrawer(true);
     await ensureComposerControl();
-    await sendMessage({ taskId: crypto.randomUUID(), text: markdown, files: [] });
+    await sendCommand(
+      "TaskSteer",
+      { instruction: markdown, attachmentIds: [] },
+      crypto.randomUUID(),
+    );
   },
   openLink: (url) => {
     void window.overseer.openLink(url);
@@ -2601,7 +2606,8 @@ function updateComposerAvailability() {
       : undefined;
   presentCaption(active, thinking, running);
   sendTaskButton.hidden = !!active && !canBtw && !(canCompose && hasText);
-  cancelButton.disabled = stopTarget() === undefined;
+  // Without a connection it is not known whether the work still goes on.
+  cancelButton.disabled = !identity || stopTarget() === undefined;
   commandButton.disabled = !commandScope();
   computerUse.setSessionBlocked(isConnectionBusy && !running);
   chooser.current();
@@ -2810,91 +2816,63 @@ async function dropConnection() {
 
 /** Where a command went that got no answer. Only that leg can say what became of it. */
 let receiptLeg: ConversationLeg | undefined;
-async function reconnectControlForCommand() {
-  const { sessionId, provider } = identity ?? lastIdentity!;
-  receiptLeg = {
-    sessionId,
-    provider,
-    mode: "resume",
-    afterSequence: handled.get(sessionId) ?? 0,
-  };
-  try {
-    await dropConnection();
-    return await ensureControl();
-  } finally {
-    receiptLeg = undefined;
-  }
-}
+const { deliver, deliverOnce } = createCommandDelivery({
+  send: (message) => window.overseer.control.send(message),
+  async reconnect({ sessionId, provider }) {
+    const afterSequence = handled.get(sessionId) ?? 0;
+    receiptLeg = { sessionId, provider, mode: "resume", afterSequence };
+    try {
+      await dropConnection();
+      return await ensureControl();
+    } finally {
+      receiptLeg = undefined;
+    }
+  },
+});
 
-async function sendCommandNow(
-  type: Parameters<typeof createDesktopCommand>[1],
-  payload: Parameters<typeof createDesktopCommand>[2],
-  taskId?: string,
-) {
-  if (!identity) throw new Error("Control session is not ready");
-  let command = createDesktopCommand(identity, type, payload, taskId);
-  let result = await window.overseer.control.send(command);
-  if (result.sent || type === "ClientAck") return result;
-  if (!result.uncertain) throw new Error(result.reason ?? "Control command was not sent");
-
-  if (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId)) {
-    const owner = await reconnectControlForCommand();
-    if (owner.sessionId !== command.sessionId) throw new Error("The connection changed");
-    const receipt = await window.overseer.control.send({
-      type: "client.command.lookup",
-      command,
-    });
-    if (receipt.sent) return receipt;
-    const { approvalId } = command.payload;
-    const [, subject, unverified] = DAEMON_LOOKUP_COPY.find(([prefix]) =>
-      approvalId.startsWith(prefix),
-    ) ?? [
-      "",
-      "Tool approval",
-      "Could not verify the approval decision. Check the watch rule before trying again.",
-    ];
-    throw new Error(
-      receipt.reason === `${subject} has no committed receipt` ||
-        receipt.reason === `${subject} is stale or unavailable`
-        ? "No approval decision was recorded. Ask for a fresh approval."
-        : unverified,
-    );
-  }
-  if (command.type === "DraftRespond" || command.type === "DraftEdit") {
-    // A draft is never resent blindly: recover the committed answer or report it unknown.
-    const owner = await reconnectControlForCommand();
-    if (owner.sessionId !== command.sessionId) throw new Error("The connection changed");
-    const receipt = await window.overseer.control.send({
-      type: "client.command.lookup",
-      command,
-    });
-    if (receipt.sent) return receipt;
-    throw new Error(
-      receipt.reason === "Draft has no committed receipt"
-        ? "Nothing was recorded for this draft. Review it again before sending."
-        : "Could not verify the draft. Check the conversation before sending again.",
-    );
-  }
-  const reconnectedIdentity = await reconnectControlForCommand();
-  result = await window.overseer.control.send(command);
-  if (result.sent) return result;
-  if (!result.reason?.includes("Stale connection epoch"))
-    throw new Error(result.reason ?? "Unable to reconcile control command");
-  command = {
-    ...command,
-    connectionEpoch: reconnectedIdentity.connectionEpoch,
-  };
-  result = await window.overseer.control.send(command);
-  if (!result.sent) throw new Error(result.reason ?? "Control command retry failed");
-  return result;
+/** Why it is not known what became of an answer that is never sent again. */
+function unclearApproval(approvalId: string, reason?: string) {
+  const [, subject, unverified] = DAEMON_LOOKUP_COPY.find(([prefix]) =>
+    approvalId.startsWith(prefix),
+  ) ?? [
+    "",
+    "Tool approval",
+    "Could not verify the approval decision. Check the watch rule before trying again.",
+  ];
+  return new Error(
+    reason === `${subject} has no committed receipt` ||
+      reason === `${subject} is stale or unavailable`
+      ? "No approval decision was recorded. Ask for a fresh approval."
+      : unverified,
+  );
 }
+const unclearDraft = (reason?: string) =>
+  new Error(
+    reason === "Draft has no committed receipt"
+      ? "Nothing was recorded for this draft. Review it again before sending."
+      : "Could not verify the draft. Check the conversation before sending again.",
+  );
 
 function sendCommand(
   type: Parameters<typeof createDesktopCommand>[1],
   payload: Parameters<typeof createDesktopCommand>[2],
   taskId?: string,
-): ReturnType<typeof sendCommandNow> {
-  return queueCommand(() => sendCommandNow(type, payload, taskId));
+) {
+  const from = identity?.sessionId;
+  return queueCommand(async (): Promise<SendResult> => {
+    if (!identity) throw new Error("Not connected right now. Try again in a moment.");
+    // An answer is for the leg that asked.
+    if (identity.sessionId !== from) throw new Error("The connection changed");
+    const command = createDesktopCommand(identity, type, payload, taskId);
+    if (command.type === "ClientAck") return window.overseer.control.send(command);
+    if (command.type === "ApprovalRespond" && isDaemonApprovalId(command.payload.approvalId)) {
+      const { approvalId } = command.payload;
+      return deliverOnce(command, (reason) => unclearApproval(approvalId, reason));
+    }
+    if (command.type === "DraftRespond" || command.type === "DraftEdit")
+      return deliverOnce(command, unclearDraft);
+    return deliver(command);
+  });
 }
 
 function queueCommand<T>(send: () => Promise<T>) {
@@ -3371,8 +3349,11 @@ async function connectControl({ sessionId, provider, mode, afterSequence }: Conv
       sessionId,
       provider,
       clientId: desktopClientId,
-      // Without this, what the chat read by itself would never reach the rest of the app.
-      afterSequence: visiting ? afterSequence : (handled.get(sessionId) ?? afterSequence),
+      // Without this, what the chat read by itself would never reach the rest of the app. A daemon
+      // that was restored from a backup has less than the app.
+      afterSequence: visiting
+        ? afterSequence
+        : Math.min(handled.get(sessionId) ?? afterSequence, afterSequence),
     });
     await Promise.all([
       ready,
@@ -3963,7 +3944,7 @@ async function startMedia(
   { nativeAccess, capture }: ReturnType<typeof prepareOpenAiMicrophone>,
   tapAtMs: number,
 ) {
-  if (!identity) throw new Error("Control session is not ready");
+  if (!identity) throw new Error("Not connected right now. Try again in a moment.");
   const currentSessionId = identity.sessionId;
   const desktopAttemptId = crypto.randomUUID();
   analysisSwapQueue.reset();
