@@ -160,6 +160,11 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
       `);
       return () => daemon.ledger.database.run("DROP TRIGGER refuse");
     },
+    /** Asks again what became of the runs that are open, as the daemon does every minute. */
+    async reconcile() {
+      await daemon.routines.reconcile();
+      await settle();
+    },
     async at(minutes: number) {
       time.now = START + minutes * MINUTE;
       daemon.clock.changed();
@@ -506,6 +511,72 @@ describe("a look that fails", () => {
     const [execution] = ledger.reminders.routineRunner({}).executions();
     expect(execution).toMatchObject({ state: "failed", title: "Objective" });
     expect(JSON.stringify(execution)).not.toContain("Private");
+  });
+});
+
+describe("a result that cannot be written", () => {
+  test("is kept and written later, and the look is not repeated", async () => {
+    const { create, runs, read, reconcile, refuseWrites, errors, at } = world();
+    const id = await create(hourly);
+    const writeAgain = refuseWrites("objectives");
+    await runs[0]!.finish(saw("Members only"));
+    await reconcile();
+    expect(errors).not.toHaveLength(0);
+    expect(read(id).lastCheck).toBeUndefined();
+
+    writeAgain();
+    await reconcile();
+    expect(read(id)).toMatchObject({
+      lastCheck: { outcome: "completed", text: "Members only" },
+      nextWakeAt: iso(60),
+    });
+    expect(read(id).failedChecks).toBeUndefined();
+    expect(runs).toHaveLength(1);
+    await at(60);
+    expect(runs).toHaveLength(2);
+  });
+
+  test("is written while the daemon stops", async () => {
+    const { create, runs, read, refuseWrites, restart } = world();
+    const id = await create(hourly);
+    const writeAgain = refuseWrites("objectives");
+    await runs[0]!.finish(saw("Members only"));
+    writeAgain();
+    await restart(5);
+    expect(read(id).lastCheck).toMatchObject({ outcome: "completed", text: "Members only" });
+    expect(runs).toHaveLength(1);
+  });
+
+  test("is not said to be a stop of the daemon after a crash", async () => {
+    const { create, runs, read, refuseWrites, crash } = world();
+    const id = await create(hourly);
+    const writeAgain = refuseWrites("objectives");
+    await runs[0]!.finish(saw("Members only"));
+    writeAgain();
+    await crash(5);
+    expect(read(id).lastCheck).toMatchObject({
+      by: "overseer",
+      outcome: "failed",
+      text: "It was cut off before its result was saved",
+    });
+  });
+
+  test("does not lose the wake when the look was cut off as well", async () => {
+    const { create, runs, read, asked, ledger, reconcile, refuseWrites, update, at } = world();
+    const id = await create({ next: { kind: "wake", at: iso(10) } });
+    const later = asked("The page needs a login");
+    const evidence = [{ text: "It needs a login", sources: [] }];
+    await update(id, { evidence, next: { kind: "wake" } }, later);
+    excludeTask(ledger, "today", later.turn.id);
+    const writeAgain = refuseWrites("objectives");
+    await settle();
+    expect(runs[0]!.signal.aborted).toBe(true);
+    await runs[0]!.finish(saw("Still needs a login"));
+    writeAgain();
+    await reconcile();
+    expect(read(id).lastCheck).toMatchObject({ outcome: "failed" });
+    await at(1);
+    expect(runs).toHaveLength(2);
   });
 });
 

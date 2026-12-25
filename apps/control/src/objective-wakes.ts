@@ -107,6 +107,8 @@ export class ObjectiveWakes {
   readonly #onArmed: () => void;
   readonly #onError?: (error: unknown) => void;
   readonly #open = new Map<string, OpenRun>();
+  /** What became of runs, by their ID, while it could not be written. */
+  readonly #unsaved = new Map<string, { id: string; record: CheckRecord }>();
   #unsubscribe: (() => void) | undefined;
   #isStopped = false;
 
@@ -148,6 +150,7 @@ export class ObjectiveWakes {
     this.#isStopped = true;
     for (const id of this.#open.keys())
       this.#attempt(() => this.#interrupt(id, "Overseer stopped during this check"));
+    for (const runId of this.#unsaved.keys()) this.#attempt(() => this.#saveAgain(runId));
     this.#unsubscribe?.();
   }
 
@@ -179,7 +182,7 @@ export class ObjectiveWakes {
   }
 
   #recordInterruption(id: string, { runId, dueAt, claimedAt }: RunTimes, text: string): void {
-    this.#store.recordCheck(id, {
+    this.#record(id, {
       runId,
       dueAt,
       claimedAt,
@@ -188,6 +191,18 @@ export class ObjectiveWakes {
       author: { by: "overseer" },
       isInterrupted: true,
     });
+  }
+
+  /** Without this the wake would never come again. If it fails, the run stays open for another try. */
+  #record(id: string, record: CheckRecord): void {
+    this.#unsaved.set(record.runId, { id, record });
+    this.#store.recordCheck(id, record);
+    this.#unsaved.delete(record.runId);
+  }
+
+  #saveAgain(runId: string): void {
+    const unsaved = this.#unsaved.get(runId);
+    if (unsaved) this.#record(unsaved.id, unsaved.record);
   }
 
   /** Lets the one-time routine of an objective follow its next wake. */
@@ -260,9 +275,10 @@ export class ObjectiveWakes {
 
     const isUnwanted = run.abort.signal.aborted;
     run.abort.abort();
+    if (run.isInterrupted) this.#saveAgain(runId);
     if (run.isInterrupted || (isUnwanted && result.outcome === "failed")) return FAILED;
     const { outcome, sources, read } = result;
-    this.#store.recordCheck(id, {
+    this.#record(id, {
       runId,
       dueAt,
       claimedAt,
@@ -317,8 +333,9 @@ export class ObjectiveWakes {
     const id = objectiveIdOf(claim);
     if (this.#open.get(id)?.claim.runId === claim.runId) return { status: "running" };
     if (owner && !ownerLost(owner, this.#owner)) return { status: "unknown" };
-    // Without a record it was cut off. It can only read and write to the owner, so it can go again.
-    this.#recordInterruption(id, claim, "Overseer stopped during this check");
+    if (this.#unsaved.has(claim.runId)) this.#saveAgain(claim.runId);
+    // It can only read and write to the owner, so it can go again.
+    else this.#recordInterruption(id, claim, "It was cut off before its result was saved");
     return this.#store.read(id)?.lastCheck?.outcome === "completed"
       ? { status: "completed" }
       : FAILED;
