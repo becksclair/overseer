@@ -406,6 +406,12 @@ function scoreUtteranceAgainstPointer(
   };
 }
 
+const FAST_PEEK_HEADER = "[Silent context pointer peek — background reference only:]";
+
+/** What a call is told about these hits. */
+export const fastPeekText = (hits: readonly FastPeekHit[]) =>
+  [FAST_PEEK_HEADER, ...hits.map(({ excerpt }) => excerpt)].join("\n");
+
 /**
  * Speed 1 — Fast Silent Local SQLite Peek (<5 ms, pure local scoring, ZERO `OperatorSlot` claim).
  *
@@ -592,7 +598,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
   const lines: Array<{ text: string; hitIndex?: number }> = [];
 
   if (selected.length > 0) {
-    lines.push({ text: "[Silent context pointer peek — background reference only:]" });
+    lines.push({ text: FAST_PEEK_HEADER });
   }
 
   for (const item of selected) {
@@ -646,8 +652,7 @@ export function fastPeekPointers(input: FastPeekInput): FastPeekResult {
     hit.pointer = input.store.touchPointer(hit.pointer.pointerId, nowMs) ?? hit.pointer;
   }
   const keptHasUntrusted = keptHits.some((hit) => hit.privateContext);
-  const thinkingAppendText =
-    keptHits.length > 0 ? packed.map((entry) => entry.text).join("\n") : undefined;
+  const thinkingAppendText = keptHits.length > 0 ? fastPeekText(keptHits) : undefined;
 
   return {
     hits: keptHits,

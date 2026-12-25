@@ -5,6 +5,7 @@ import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import {
   callEpisodeSummarySchema,
+  describeEpisodeCall,
   formatEpisodesForBriefing,
   formatRelativeAge,
   type CallEpisodeSummary,
@@ -1244,6 +1245,11 @@ export class LiveContextBriefingBuilder {
           ]
         : []),
     ]);
+    // A recap can be hidden while a slower source is read. The others still belong in the briefing.
+    if (slots.outdated("episodes"))
+      await Promise.all(
+        this.read({ ...input, sources: ["episodes"] }, (state) => slots.update(state)).values(),
+      );
     return this.compose(input, slots.states());
   }
 
@@ -1425,6 +1431,9 @@ export class LiveContextBriefingBuilder {
           formatEpisodesForBriefing([episode], nowMs, locale).map((line) => ({
             key: episode.episodeId,
             text: line.replace(/^- /u, ""),
+            label:
+              (locale === "es-ES" ? "la llamada de " : "the call from ") +
+              describeEpisodeCall(episode, nowMs, locale),
             // Its age is part of the line and changes by itself.
             version: "episode:" + episode.episodeId,
           })),

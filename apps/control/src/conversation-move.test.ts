@@ -285,8 +285,12 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
         "archived_session",
         "kate-queued",
       )!;
+      const tellable = () => ledger.contextPointers.tellableIds("today", [archive]).size;
+      expect(tellable()).toBe(1);
       const opening = peek(archive.pointerId);
       excludeTask(ledger, "kate-queued", "task-trampoline");
+      // Its opening words were about that task, and they may still wait to be said.
+      expect(tellable()).toBe(0);
       const answer = JSON.stringify(await opening);
       expect(answer).toContain("bakery");
       expect(answer).not.toContain("trampoline");

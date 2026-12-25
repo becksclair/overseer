@@ -102,7 +102,7 @@ import {
   type CallEpisodeTurnInput,
   type EpisodeRefinerBrain,
 } from "./call-episodes.ts";
-import { fastPeekPointers } from "./context-pointer-peek.ts";
+import { fastPeekPointers, fastPeekText, type FastPeekHit } from "./context-pointer-peek.ts";
 import {
   computePointerIndexDelta,
   renderLivePointerIndex,
@@ -9371,7 +9371,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       recalled.push(...remote);
     }
     if (!current()) return;
-    if (failed) openAiConnections.get(call.voiceSessionId)?.ambient?.slots.prune();
+    const { ambient } = openAiConnections.get(call.voiceSessionId) ?? {};
+    if (failed && ambient) pruneAmbient(ambient);
     const isAllowed = () => recallGrant() === grant;
     if (!isAllowed()) return;
     if (!recalled.length) {
@@ -9465,11 +9466,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const brief = delta && !delta.truncated ? delta.text : index.text;
       if (brief) {
         if (index.hasUntrusted) connection.privateStartup = true;
-        const named = [...index.snapshot.entries.keys()];
+        const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         options.openAiRealtime.addBackground({
           isCurrent() {
             if (closing || pointerConnection(call) !== connection) return false;
-            if (ledger.contextPointers.areVisible(call.voiceSessionId, named)) return true;
+            const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, named);
+            if (tellable.size === named.length) return true;
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
               delete connection.pointerSnapshot;
@@ -9543,7 +9545,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           withdraws,
           isCurrent: () => {
             const active = openAiConnections.get(sessionId);
-            return (
+            const mayTell =
               !closing &&
               active?.ambient?.slots === slots &&
               active.state === "ready" &&
@@ -9552,9 +9554,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               !isPhoneCallSessionId(sessionId) &&
               sessionTrustTier(sessionId) === "owner" &&
               ownsSessionSince(ledger.database, sessionId, active.ownerEventId) &&
-              (!restores || canPeekContext(sessionId)) &&
-              isCurrent()
-            );
+              (!restores || canPeekContext(sessionId));
+            if (!mayTell || isCurrent()) return mayTell;
+            // What it was made from is outdated, perhaps only in part.
+            queueMicrotask(() => pruneAmbient(ambient));
+            return false;
           },
           onPartial: message.onPartial,
           onSent: message.onSent,
@@ -9577,6 +9581,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     noteWorkerResults(ambient);
     return ambient;
+  }
+
+  /** Takes back what its source no longer stands behind. Recaps that are still shown are told again. */
+  function pruneAmbient(ambient: CallAmbient) {
+    ambient.slots.prune();
+    if (ambient.slots.withdrawn("episodes")) readAmbient(ambient, { sources: ["episodes"] });
   }
 
   /** What she knew about Bex's day when they hung up, so the next call can tell what changed. */
@@ -9639,7 +9649,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (options.backgroundChecksEnabled === false) return;
     if (!ownsSessionSince(ledger.database, sessionId, connection.ownerEventId)) return;
     const now = Date.now();
-    ambient.slots.prune();
+    pruneAmbient(ambient);
     const timeZone = connection.callDevice?.timeZone;
     // She has no clock, so she is told the time, and at once when a new day began.
     if (
@@ -9692,6 +9702,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
     const { ambient } = connection;
     ambient?.slots.started(included, speaking);
+    if (ambient) pruneAmbient(ambient);
     // The startup context has the time, but not how long is left until each plan.
     if (ambient && androidCallIntents.get(ambient.sessionId)?.calendar) ambient.clockAtMs = 0;
     publishCoverage(connection);
@@ -9842,30 +9853,46 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         parentSessionId: call.voiceSessionId,
         utterance,
       });
-      if (!peek.thinkingAppendText) return;
-      const key = JSON.stringify(
-        peek.hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]),
-      );
-      if (connection.deliveredPeeks?.has(key)) return;
-      if (!peek.preserveCapture) connection.privateStartup = true;
-      const found = peek.hits.map(({ pointer }) => pointer.pointerId);
-      options.openAiRealtime.addBackground({
-        isCurrent() {
-          if (closing || pointerConnection(call) !== connection) return false;
-          if (ledger.contextPointers.areVisible(call.voiceSessionId, found)) return true;
-          connection.deliveredPeeks?.delete(key);
-          return false;
-        },
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        brief: peek.thinkingAppendText,
-        volatile: true,
-        trust: peek.preserveCapture ? "owner_memory" : "untrusted",
-      });
-      (connection.deliveredPeeks ??= new Set()).add(key);
+      tellHits(call, connection, peek.hits);
     } catch (error) {
       options.onError?.(error);
     }
+  };
+  /** Tells a call what was found for it. If part of that is hidden while it waits, the rest goes. */
+  const tellHits = (
+    call: CallIdentity,
+    connection: OpenAiConnection,
+    hits: readonly FastPeekHit[],
+  ) => {
+    if (hits.length === 0) return;
+    const key = JSON.stringify(hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]));
+    if (connection.deliveredPeeks?.has(key)) return;
+    const isPrivate = hits.some((hit) => hit.privateContext);
+    if (isPrivate) connection.privateStartup = true;
+    const found = hits.map(({ pointer }) => pointer);
+    options.openAiRealtime?.addBackground?.({
+      isCurrent() {
+        if (closing || pointerConnection(call) !== connection) return false;
+        const tellable = ledger.contextPointers.tellableIds(call.voiceSessionId, found);
+        if (tellable.size === found.length) return true;
+        // Asked again before it is dropped, it must not send the rest twice.
+        if (connection.deliveredPeeks?.delete(key))
+          queueMicrotask(() =>
+            tellHits(
+              call,
+              connection,
+              hits.filter(({ pointer }) => tellable.has(pointer.pointerId)),
+            ),
+          );
+        return false;
+      },
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      brief: fastPeekText(hits),
+      volatile: true,
+      trust: isPrivate ? "untrusted" : "owner_memory",
+    });
+    (connection.deliveredPeeks ??= new Set()).add(key);
   };
 
   const handleOpenAiMemoryRecall = (input: {

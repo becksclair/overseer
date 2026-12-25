@@ -175,6 +175,46 @@ test("a new call hears about earlier ones, except what was cleared, left memory 
   expect(instructions).not.toContain("harpsichord");
 });
 
+test("a recap that is hidden before or during a call takes no other one along", async () => {
+  const recap = (sessionId: string, summary: string) => {
+    startSession(ledger, sessionId);
+    const at = new Date(Date.now() - 60_000).toISOString();
+    runtime.callEpisodes.save({
+      episodeId: `episode-${sessionId}`,
+      voiceSessionId: sessionId,
+      providerSessionId: `leg-${sessionId}`,
+      startedAt: at,
+      endedAt: at,
+      registerArc: "friendly",
+      summary,
+      openLoops: [],
+      topics: [],
+      turnCount: 2,
+      source: "synthesized",
+    });
+  };
+  recap("monday", BEES);
+  recap("tuesday", "The surprise is a marzipan submarine.");
+  const connectionEpoch = await connect("voice-1");
+  expect((await openAiCall(runtime, "POST", { connectionEpoch })).ok).toBe(true);
+  const instructions = realtime.created[0]!.persona.effectiveLiveInstructions;
+  expect(instructions).toContain(BEES);
+  expect(instructions).toContain("marzipan");
+
+  const { backgrounds } = realtime;
+  const before = backgrounds.length;
+  reset(ledger, "tuesday");
+  runtime.sceneSpeechStarted({ ...call, basis: "voice" });
+  const waiting = () => backgrounds.slice(before).filter(({ isCurrent }) => isCurrent!());
+  await until(() => waiting().some(({ brief }) => brief.includes("- No longer")));
+  // What waits says that one recap is gone and nothing else.
+  expect(waiting()).toHaveLength(1);
+  expect(waiting()[0]!.brief).toContain(
+    "The rest still holds.\n- No longer current: the call from",
+  );
+  expect(JSON.stringify(backgrounds.slice(before))).not.toContain("marzipan");
+});
+
 const call = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
 const talk = (startMs: number, user: string, reply: string) => {
   runtime.recordVoiceTurn({ ...call, role: "user", text: user, startMs });
@@ -234,6 +274,32 @@ test("what waits to be said is dropped once its source is hidden, and the index 
   expect(again.brief).toContain(own.pointerId);
   expect(again.brief).not.toContain(old.pointerId);
   expect(again.isCurrent!()).toBe(true);
+});
+
+test("what was found for a call goes on without the part that is hidden while it waits", async () => {
+  startSession(ledger, "monday");
+  const old = saveCall(ledger, "monday", "beekeeping");
+  const connectionEpoch = await connect("voice-1");
+  const own = saveCall(ledger, "voice-1", "beekeeping");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const { backgrounds } = realtime;
+  hear("What did we say about beekeeping?");
+  const both = backgrounds.at(-1)!;
+  expect(both.brief).toContain(own.pointerId);
+  expect(both.brief).toContain(old.pointerId);
+
+  await Bun.sleep(2);
+  const before = backgrounds.length;
+  reset(ledger, "monday");
+  expect(both.isCurrent!()).toBe(false);
+  expect(both.isCurrent!()).toBe(false);
+  await until(() => backgrounds.length > before);
+  expect(backgrounds).toHaveLength(before + 1);
+  const rest = backgrounds.at(-1)!;
+  expect(rest.brief).toContain("Silent context pointer peek");
+  expect(rest.brief).toContain(own.pointerId);
+  expect(rest.brief).not.toContain(old.pointerId);
+  expect(rest.isCurrent!()).toBe(true);
 });
 
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {

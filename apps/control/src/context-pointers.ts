@@ -1816,13 +1816,22 @@ export class ContextPointerStore {
     return undefined;
   }
 
-  /** Whether this session may see every one of these now. Ask before saying what waited to be said. */
-  areVisible(sessionId: string, pointerIds: readonly string[]): boolean {
-    const ids = [...new Set(pointerIds)];
+  /**
+   * The IDs of those that this session may still be told as they were read. Ask before saying what
+   * waited to be said. An archive is written again without a task that was kept out later.
+   */
+  tellableIds(sessionId: string, read: readonly ContextPointer[]): Set<string> {
+    const ids = read.map(({ pointerId }) => pointerId);
     const seen = this.#scopes(sessionId).flatMap((scope) =>
       this.#select(scope, { where: [`cp.pointer_id IN (${marks(ids)})`], params: ids }),
     );
-    return seen.length === ids.length;
+    const now = new Map(seen.map((pointer) => [pointer.pointerId, pointer]));
+    const isSame = (was: ContextPointer) => {
+      const is = now.get(was.pointerId);
+      if (is?.kind !== "archived_session") return is !== undefined;
+      return is.title === was.title && is.summary === was.summary;
+    };
+    return new Set(read.filter(isSame).map(({ pointerId }) => pointerId));
   }
 
   upsertPointer(rawInput: UpsertContextPointerInput): ContextPointer {

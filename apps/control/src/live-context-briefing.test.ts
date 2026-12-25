@@ -105,6 +105,20 @@ async function arrivals(sources: OwnerBriefingSources, texts: string[], compacte
   }
 }
 
+const recapOf = (episodeId: string, summary: string) => ({
+  episodeId,
+  voiceSessionId: episodeId,
+  providerSessionId: `leg-${episodeId}`,
+  startedAt: "2026-12-18T22:40:00.000Z",
+  endedAt: "2026-12-18T23:10:00.000Z",
+  registerArc: "friendly" as const,
+  summary,
+  openLoops: [],
+  topics: [],
+  turnCount: 2,
+  source: "synthesized" as const,
+});
+
 describe("no source waits for another", () => {
   test("a cached card opens the call while its unchanged refresh takes 950 ms", async () => {
     const seen = await arrivals(
@@ -575,6 +589,27 @@ profile>>>`,
     const over = (text: string) => lines[lines.indexOf(text) - 1];
     expect(over("- [Needs review] Check the release notes")).toStartWith("Waiting on Bex");
     expect(over("- [Waiting] The framer, to name a pickup day")).toBe("Active work in flight:");
+  });
+
+  test("a recap hidden during a slower read leaves the others in the briefing", async () => {
+    const shown = new Map([
+      ["bees", recapOf("bees", "The bees moved into the shed.")],
+      ["cake", recapOf("cake", "The surprise is a marzipan submarine.")],
+    ]);
+    const recall = Promise.withResolvers<[]>();
+    const builder = new LiveContextBriefingBuilder({
+      listRecentEpisodes: () => [...shown.values()],
+      isEpisodeShown: (_, { episodeId }) => shown.has(episodeId),
+      recallHindsight: () => recall.promise,
+    });
+    const starting = startCall(builder);
+    await settled();
+    shown.delete("cake");
+    recall.resolve([]);
+    const { briefing } = await starting;
+    expect(briefing.instructionsBlock).toContain("bees moved");
+    expect(briefing.instructionsBlock).not.toContain("marzipan");
+    expect(briefing.included.get("episodes")).toHaveLength(1);
   });
 
   test("does not block startup on slow async sources and delivers them later with owner_memory trust", async () => {
