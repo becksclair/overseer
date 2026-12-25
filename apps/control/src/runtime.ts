@@ -1920,6 +1920,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const callIdForUsage = (connection: OpenAiConnection) =>
     knownCallId(connection) ?? connection.providerSessionId;
 
+  /**
+   * Whether a new connection goes on with the call of one whose media is being replaced. It has to
+   * name the same call. One that names none goes on only if nobody else took the session meanwhile.
+   * Anything else is a new call.
+   */
+  const continuesCall = (
+    sessionId: string,
+    previous: OpenAiConnection,
+    next: Pick<OpenAiConnection, "voiceCallId" | "desktopAttemptId">,
+  ) =>
+    previous.pendingMediaReplacement === true &&
+    previous.voiceCallId === next.voiceCallId &&
+    previous.desktopAttemptId === next.desktopAttemptId &&
+    ((next.voiceCallId ?? next.desktopAttemptId) !== undefined ||
+      ownsSessionSince(ledger.database, sessionId, previous.ownerEventId ?? null));
+
   const registerCallLeg = (sessionId: string, connection: OpenAiConnection) => {
     try {
       ledger.usage.upsertVoiceUsage({
@@ -7168,21 +7184,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               expectedThreadGeneration: binding.threadGeneration,
               expectedContextEpoch: binding.contextEpoch,
             };
-            // A call that goes on keeps what it said from a camera or screen. A new one does not get
-            // it from earlier calls. A connection that replaces the media of a call goes on with it
-            // only if nothing names another call.
+            // Decided once: whatever a call keeps over new media goes by this, from what it may
+            // read of its own words to what it was already told.
             const continued = openAiConnections.get(sessionId);
+            const recoveringMediaConnection =
+              !analysisSwap &&
+              continued &&
+              continuesCall(sessionId, continued, { voiceCallId, desktopAttemptId })
+                ? continued
+                : undefined;
+            // The call that waited for new media is over once another one takes its place.
+            if (!analysisSwap && continued?.pendingMediaReplacement && !recoveringMediaConnection)
+              closeOpenAiConnection(sessionId, continued, false);
+            // A call that goes on keeps what it said from a camera or screen. A new one does not get
+            // it from earlier calls.
             const later: LaterCall = {
               callId:
                 continued && analysisSwap
                   ? knownCallId(continued)
-                  : knownCallId({
-                      voiceCallId,
-                      desktopAttemptId,
-                      providerSessionIds: continued?.pendingMediaReplacement
-                        ? continued.providerSessionIds
-                        : undefined,
-                    }),
+                  : recoveringMediaConnection
+                    ? callIdForUsage(recoveringMediaConnection)
+                    : knownCallId({ voiceCallId, desktopAttemptId }),
             };
             const settings = ledger.sessionSettings(sessionId);
             const persona = ledger.personaSnapshot(sessionId);
@@ -7401,8 +7423,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   }
                 }
               }
-              const recoveringMediaConnection =
-                !analysisSwap && existingConn?.pendingMediaReplacement ? existingConn : undefined;
               const effectiveOwnerEventId = existingConnection?.ownerEventId ?? ownerEventId;
               let ambient = analysisSwap
                 ? existingConnection?.ambient

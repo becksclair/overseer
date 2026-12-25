@@ -1176,3 +1176,27 @@ test.each(["brain", "t3"] as const)(
     expect(JSON.stringify(operator.actions[0])).not.toContain("submarine");
   },
 );
+
+test("a call that takes the place of another is a new one, also for the media it replaces", async () => {
+  const connectionEpoch = await lookAtTheCamera();
+  const replace = () =>
+    openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" });
+  await replace();
+  realtime.providerSessionId = "rtc_voice_2";
+  await openAiCall(runtime, "POST", { connectionEpoch, desktopAttemptId: crypto.randomUUID() });
+  expect(dialogueOf(1)).toContain(NOT_SHOWN);
+  expect(dialogueOf(1)).not.toContain("A marzipan submarine.");
+  // The call it replaced is over, so it has its recap.
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")).toBeDefined();
+
+  // One that does not say which call it is does not go on with a call that did.
+  await replace();
+  realtime.providerSessionId = "rtc_voice_3";
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(dialogueOf(2)).not.toContain("A marzipan submarine.");
+  expect(
+    ledger.database
+      .query("SELECT logical_call_id AS id FROM voice_call_usage WHERE provider_session_id = ?")
+      .get("rtc_voice_3"),
+  ).toEqual({ id: "rtc_voice_3" });
+});
