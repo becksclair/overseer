@@ -1,4 +1,4 @@
-import type { Sources } from "@overseer/protocol";
+import { areNamed, type Sources } from "@overseer/protocol";
 
 /**
  * References to speech reported through onTurn, in conversation order. Either is missing if memory
@@ -214,7 +214,7 @@ export class OrdinaryDialogueTracker {
   answered(startMs: number, sources: Sources) {
     if (this.answer?.start !== startMs) return;
     this.answer.final = true;
-    this.answer.isKeptOut = this.callerOnly || !sources;
+    this.answer.isKeptOut = this.callerOnly || !areNamed(sources);
     this.release();
   }
 

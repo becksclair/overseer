@@ -7,13 +7,7 @@ import type { AmbientSource } from "./ambient-context.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
-import {
-  ambientSources,
-  helperSource,
-  pluginSources,
-  recordedSources,
-  recordSources,
-} from "./source-labels.ts";
+import { ambientSources, pluginSources, recordedSources, recordSources } from "./source-labels.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -64,7 +58,7 @@ test("a recap has the sources of everything it was written from, also of what is
   ) as [string, string, string];
   recordSources(database, "today", plain, []);
   const recap = recapOf(ledger, "today", "climbing", [plain, club]);
-  expect(recap.sources).toBeUndefined();
+  expect(recap.sources).toBe("unknown");
 
   recordSources(database, "today", club, [chat]);
   expect(recap.sources).toEqual([chat]);
@@ -72,14 +66,14 @@ test("a recap has the sources of everything it was written from, also of what is
   expect(recap.sources).toHaveLength(2);
 
   // One source that is kept out keeps out the whole recap, and later ones do not bring it back.
-  recordSources(database, "today", plain, undefined);
+  recordSources(database, "today", plain, "kept-out");
   recordSources(database, "today", plain, []);
-  expect(recordedSources(database, "today", plain)).toEqual({ sources: undefined });
-  expect(recap.sources).toBeNull();
+  expect(recordedSources(database, "today", plain)).toBe("kept-out");
+  expect(recap.sources).toBe("kept-out");
   const other = recapOf(ledger, "today", "passwords", [secret, club]);
-  expect(other.sources).toBeUndefined();
-  recordSources(database, "today", club, undefined);
-  expect(other.sources).toBeNull();
+  expect(other.sources).toBe("unknown");
+  recordSources(database, "today", club, "kept-out");
+  expect(other.sources).toBe("kept-out");
 });
 
 test("what a pointer opens to brings its labels, and another session's only their kinds", async () => {
@@ -91,15 +85,14 @@ test("what a pointer opens to brings its labels, and another session's only thei
   recordSources(database, "earlier", club, [chat]);
   const labelled = recapOf(ledger, "earlier", "climbing", [club]);
   const secret = exchange(ledger, "earlier", "Open the vault", "Done");
-  recordSources(database, "earlier", secret, undefined);
+  recordSources(database, "earlier", secret, "kept-out");
   const keptOut = recapOf(ledger, "earlier", "vault", [secret]);
   const old = saveCall(ledger, "earlier", "kites");
 
   const own = pointerTools(ledger, "earlier");
   expect(await own.peek(labelled.pointerId)).toMatchObject({ sourceLabels: [chat] });
-  expect(await own.peek(keptOut.pointerId)).toMatchObject({ privateContext: true });
-  expect(await own.peek(keptOut.pointerId)).not.toHaveProperty("sourceLabels");
-  expect(await own.peek(old.pointerId)).toMatchObject({ privateContext: false, sourceLabels: [] });
+  expect(await own.peek(keptOut.pointerId)).toMatchObject({ sourceLabels: "kept-out" });
+  expect(await own.peek(old.pointerId)).toMatchObject({ sourceLabels: [] });
 
   // The other session can take its call back. A label of it that stayed must not say whose chat.
   const other = pointerTools(ledger, "today");
@@ -128,8 +121,7 @@ test("without a labelled past, an outside pointer keeps today's restrictions", a
     trust: "untrusted_external",
   });
   const peeked = await pointerTools(ledger, "today").peek(pointerId);
-  expect(peeked).toMatchObject({ kind: "untrusted", privateContext: true });
-  expect(peeked).not.toHaveProperty("sourceLabels");
+  expect(peeked).toMatchObject({ kind: "untrusted", sourceLabels: "unknown" });
 });
 
 test("a ledger from before labels keeps everything, and nothing in it gets one", () => {
@@ -144,7 +136,7 @@ test("a ledger from before labels keeps everything, and nothing in it gets one",
     PRAGMA user_version = 81;
   `);
   expect(ledger.contextPointers.getPointer(pointerId)).toEqual(before);
-  expect(recordedSources(ledger.database, "today", task)).toBeUndefined();
+  expect(recordedSources(ledger.database, "today", task)).toBe("unknown");
 
   recordSources(ledger.database, "today", task, [chat]);
   expect(ledger.contextPointers.getPointer(pointerId)?.sources).toEqual([chat]);
@@ -160,18 +152,18 @@ test("a ledger that cannot hold labels never offers a labelled answer to memory"
     ALTER TABLE context_pointers DROP COLUMN sources;
   `);
   const { transcripts } = ledger.brainTranscripts;
-  const say = (text: string, sources?: SourceLabel[]) =>
+  const say = (text: string, sources: SourceLabel[] = []) =>
     transcripts.commit("today/1", {
       kind: "message",
       payload: JSON.stringify({ message: { role: "assistant", content: text } }),
-      capture: { role: "assistant", text, ...(sources && { sources }) },
+      capture: { role: "assistant", text, sources },
     });
   say("Hello");
   say("The club meets on Tuesday", [chat]);
   expect(
     ledger.brainTranscripts.readPage({ voiceSessionId: "today", threadGeneration: 1 }, 0, 9),
   ).toEqual([
-    { sequence: 1, capture: { role: "assistant", text: "Hello" } },
+    { sequence: 1, capture: { role: "assistant", text: "Hello", sources: [] } },
     { sequence: 2, capture: null },
   ]);
 });
@@ -179,7 +171,7 @@ test("a ledger that cannot hold labels never offers a labelled answer to memory"
 test("a plugin is known by its name, and one that shows a camera or a secret stays out", () => {
   expect(pluginSources("whatsapp-mcp")).toEqual([{ kind: "whatsapp", ref: "whatsapp-mcp" }]);
   expect(pluginSources("tide-tables")).toEqual([{ kind: "connector", ref: "tide-tables" }]);
-  expect(pluginSources("cam-kontrol")).toBeUndefined();
+  expect(pluginSources("cam-kontrol")).toBe("kept-out");
 });
 
 test("what a call is told of its own accord brings the labels of what it was made from", () => {
@@ -202,9 +194,9 @@ test("what a call is told of its own accord brings the labels of what it was mad
   expect(told("episodes", labelled, old)).toEqual([chat]);
   expect(told("episodes", old)).toEqual([]);
 
-  // A result counts with what its helper read. Without a record nobody knows what that was.
-  recordSources(database, "today", helperSource("helper-1"), [{ kind: "mail" }]);
-  expect(told("results", "helper-1")).toEqual([{ kind: "mail" }]);
-  expect(told("results", "helper-1", "helper-2")).toBeUndefined();
+  // Each report brings what its helper had read. One without that does not count as clean.
+  const mail = { key: "helper-1", sources: [{ kind: "mail" as const }] };
+  expect(ambientSources(database, "today", "results", [mail])).toEqual([{ kind: "mail" }]);
+  expect(ambientSources(database, "today", "results", [mail, { key: "helper-2" }])).toBe("unknown");
   expect(told("calendar", "event")).toEqual([{ kind: "calendar" }]);
 });

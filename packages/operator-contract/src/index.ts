@@ -7,17 +7,18 @@ import {
   type OperatorModelChoice,
   type OperatorSettings,
   type OperatorSubagent,
-  type SourceLabel,
   type Sources,
   type TaskSteerTranscriptTail,
   type TrustTier,
 } from "@overseer/protocol";
 export { REDACTED_PASSPHRASE_MARKER, type TrustTier };
 export {
+  areNamed,
   asCarried,
   ContextSources,
   joinSources,
   sourceLabelsSchema,
+  sourcesSchema,
   type SourceKind,
   type SourceLabel,
   type Sources,
@@ -86,7 +87,7 @@ export type OperatorAction =
        * never this.
        */
       background?: string;
-      /** What the background drew on. Without it, no later answer that could use it is kept either. */
+      /** What the background drew on. Unknown if left out. */
       backgroundSources?: Sources;
       commandId: string;
       /** Policy on the task's original receipt, including for steers and retries. */
@@ -194,8 +195,8 @@ export type OperatorEvent =
       text: string;
       finalized: true;
       displayed?: true;
-      /** What it may draw on. Missing if that is unknown or memory must not keep it. */
-      sources?: readonly SourceLabel[];
+      /** What it may draw on, from an operator that knows. */
+      sources?: Sources;
       /** A generic spoken summary depends on at least one of these displays reaching the chat. */
       displayEventIds?: string[];
     };
@@ -388,8 +389,8 @@ export type OperatorToolBinding = {
       readonly calendarStillAuthorized?: () => boolean;
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
-      /** Host-only: what the arguments may draw on. Missing if memory must not keep it. */
-      readonly sources?: readonly SourceLabel[];
+      /** Host-only: what the arguments may draw on, from an operator that knows. */
+      readonly sources?: Sources;
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
       readonly desktopBatch?: {
         readonly index: number;

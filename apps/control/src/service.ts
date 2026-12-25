@@ -334,7 +334,7 @@ import {
   parseSessionChannel,
   type SessionChannel,
 } from "./session-channel.ts";
-import { pluginSources, resultLabel } from "./source-labels.ts";
+import { pluginSources } from "./source-labels.ts";
 import {
   bindPhoneCallTools,
   type PhoneCallControlAdapter,
@@ -7695,7 +7695,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return {
                 kind: "untrusted",
                 source: "portable-mcp",
-                ...resultLabel(pluginSources(plugin)),
+                sourceLabels: pluginSources(plugin),
                 data,
               };
             }

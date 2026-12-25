@@ -269,7 +269,7 @@ test("settlements may arrive out of sequence and never advance the Brain cursor"
   feed.transcripts.commit(brainThreadId(sessionId, 1), {
     kind: "message",
     payload: "{}",
-    capture: { role: "user", text: "Brain" },
+    capture: { role: "user", text: "Brain", sources: [] },
   });
   await memory.capture(
     scope,
@@ -562,6 +562,32 @@ test("Live retains a long eligible turn once and leaves delegated turns to Brain
   await memory.close();
 });
 
+test("a spoken reply that waits from before labels is saved with what the Brain had read", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  const settle = memory.beginLiveCapture(sessionId)!;
+  settle([f.turn("user", "Hello"), f.turn("assistant", "Good morning")]);
+  const tag = `untrusted_data_${"a".repeat(32)}`;
+  f.ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, 1), {
+    kind: "message",
+    payload: JSON.stringify({
+      message: {
+        role: "toolResult",
+        content: [{ type: "text", text: `<${tag} source="public_web">"At ten"</${tag}>` }],
+      },
+    }),
+  });
+  settle([f.turn("user", "And the fair?"), f.turn("assistant", "It opens at ten")]);
+  await memory.captureLive(scope, current);
+  expect(f.records.map(({ text }) => text!.replace(/^OVERSEER .*"web".*\n/u, "web: "))).toEqual([
+    "Hello",
+    "Good morning",
+    "And the fair?",
+    "web: It opens at ten",
+  ]);
+  await memory.close();
+});
+
 test("what a reply drew on decides, not what the Brain read before the call", async () => {
   using f = fixture();
   const memory = f.configure();
@@ -577,7 +603,7 @@ test("what a reply drew on decides, not what the Brain read before the call", as
   };
   settle([f.turn("user", "Hello"), reply("From a new call", { sources: [] })]);
   settle([f.turn("user", "And the club?"), reply("On Tuesday", { sources: [{ kind: "mail" }] })]);
-  settle([f.turn("user", "What is on screen?"), reply("Kept out", { sources: undefined })]);
+  settle([f.turn("user", "What is on screen?"), reply("Kept out", { sources: "kept-out" })]);
   settle([f.turn("user", "And before?"), reply("Without a label")]);
   await memory.captureLive(scope, current);
   expect(

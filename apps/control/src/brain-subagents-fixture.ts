@@ -95,7 +95,7 @@ export function makeFakeBrainFactory(
               options?.transcripts?.commit(threadId, {
                 kind: "message",
                 payload: JSON.stringify({ message: { role: "assistant", content: reply } }),
-                capture: { role: "assistant", text: reply },
+                capture: { role: "assistant", text: reply, sources: [] },
               });
               emit({
                 kind: "assistant-text",

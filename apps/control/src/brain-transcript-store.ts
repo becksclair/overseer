@@ -1,7 +1,12 @@
 import type { Database } from "bun:sqlite";
-import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
+import {
+  sourcesBeforeLabels,
+  type BrainTranscriptRecord,
+  type BrainTranscripts,
+} from "@overseer/brain-operator";
 import type { Sources } from "@overseer/protocol";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
+import { EVENT_TASK, EXCLUDED } from "./main-conversation.ts";
 import {
   brainMessageSource,
   hasSourceLabels,
@@ -21,8 +26,7 @@ export type BrainCaptureScope = { voiceSessionId: string; threadGeneration: numb
 export type BrainCaptureRow = {
   /** Order within the generation, from 1, without gaps. */
   sequence: number;
-  /** Without `sources` it is from before labels, so what it drew on has to be looked up. */
-  capture: { role: "user" | "assistant"; text: string; sources?: Sources } | null;
+  capture: { role: "user" | "assistant"; text: string; sources: Sources } | null;
 };
 
 /** A committed turn that memory may keep, announced once its row commits. */
@@ -92,14 +96,47 @@ export function parseThreadId(threadId: string): {
   return { voiceSessionId: threadId.slice(0, slash), threadGeneration };
 }
 
+/**
+ * What an answer of a thread that has no labels drew on: the records of the thread before the given
+ * number still say it. Only an older daemon left such answers, so the last thread asked for is all
+ * that is kept.
+ */
+export function readSourcesBeforeLabels(database: Database) {
+  let read: { threadId: string; through: number; sources: (before: number) => Sources } | undefined;
+  return ({ voiceSessionId, threadGeneration }: BrainCaptureScope, before: number): Sources => {
+    const threadId = brainThreadId(voiceSessionId, threadGeneration);
+    if (read?.threadId !== threadId || before > read.through) {
+      const records = database
+        .query<Pick<Row, "sequence" | "kind" | "payload">, [string, number]>(`
+          SELECT sequence, kind, payload FROM brain_transcript_entries
+          WHERE voice_session_id = ? AND thread_generation = ? ORDER BY sequence
+        `)
+        .all(voiceSessionId, threadGeneration);
+      const through = records.at(-1)?.sequence ?? 0;
+      read = { threadId, through, sources: sourcesBeforeLabels(records) };
+    }
+    return read.sources(before);
+  };
+}
+
+/** Whether the owner has kept out of memory a task that a message belongs to, or anything of it. */
+const IS_KEPT_OUT = `EXISTS (
+  SELECT 1 FROM json_each(payload, '$.requests') request
+  JOIN task_dispatches task ON task.command_id = request.value AND task.session_id = voice_session_id
+  JOIN session_events hidden INDEXED BY session_events_kept_out
+    ON hidden.session_id = voice_session_id AND ${EXCLUDED("hidden")}
+      AND ${EVENT_TASK("hidden")} = task.task_id)`;
+
 export class BrainTranscriptStore {
   readonly #database: Database;
   readonly #transaction: Transaction;
   readonly #listeners = new Set<(turn: BrainTurn) => void>();
+  readonly #sourcesBeforeLabels: ReturnType<typeof readSourcesBeforeLabels>;
 
   constructor(database: Database, transaction: Transaction) {
     this.#database = database;
     this.#transaction = transaction;
+    this.#sourcesBeforeLabels = readSourcesBeforeLabels(database);
   }
 
   /** The brain operator's view: entries keyed by its thread ID. */
@@ -118,54 +155,56 @@ export class BrainTranscriptStore {
     return () => this.#listeners.delete(listener);
   }
 
-  /** Up to `limit` rows of one generation after `afterSequence`, in sequence order. */
+  /**
+   * Up to `limit` rows of one generation after `afterSequence`, in sequence order, by what the owner
+   * wants kept out of memory now.
+   */
   readPage(scope: BrainCaptureScope, afterSequence: number, limit: number): BrainCaptureRow[] {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error(`Invalid page limit ${limit}`);
-    const labels = hasSourceLabels(this.#database)
-      ? `(SELECT labels FROM source_labels WHERE session_id = voice_session_id
-          AND source = 'brain:' || thread_generation || ':' || sequence)`
-      : "NULL";
+    const [labels, isKeptOut] = hasSourceLabels(this.#database)
+      ? [
+          `(SELECT labels FROM source_labels WHERE session_id = voice_session_id
+            AND source = 'brain:' || thread_generation || ':' || sequence)`,
+          IS_KEPT_OUT,
+        ]
+      : ["NULL", "0"];
     return this.#database
       .query<
-        Pick<Row, "sequence" | "capture_role" | "capture_text"> & { labels: string | null },
+        Pick<Row, "sequence" | "capture_role" | "capture_text"> & {
+          labels: string | null;
+          isKeptOut: number;
+        },
         [string, number, number, number]
       >(`
-        SELECT sequence, capture_role, capture_text, ${labels} AS labels
+        SELECT sequence, capture_role, capture_text, ${labels} AS labels, ${isKeptOut} AS isKeptOut
         FROM brain_transcript_entries
         WHERE voice_session_id = ? AND thread_generation = ? AND sequence > ?
         ORDER BY sequence
         LIMIT ?
       `)
       .all(scope.voiceSessionId, scope.threadGeneration, afterSequence, limit)
-      .map((row) => ({
-        sequence: row.sequence,
-        capture:
-          row.capture_role === null || row.capture_text === null
-            ? null
-            : {
-                role: row.capture_role,
-                text: row.capture_text,
-                ...(row.labels !== null && { sources: parseSources(row.labels) }),
-              },
-      }));
+      .map(({ sequence, capture_role: role, capture_text: text, ...row }) => {
+        if (role === null || text === null || row.isKeptOut) return { sequence, capture: null };
+        const recorded = parseSources(row.labels);
+        const sources =
+          recorded !== "unknown"
+            ? recorded
+            : role === "user"
+              ? []
+              : this.#sourcesBeforeLabels(scope, sequence);
+        return { sequence, capture: { role, text, sources } };
+      });
   }
 
   #load(threadId: string): BrainTranscriptRecord[] {
     const { voiceSessionId, threadGeneration } = parseThreadId(threadId);
     return this.#database
-      .query<Row, [string, number]>(`
-        SELECT thread_generation, sequence, kind, payload, capture_role, capture_text
-        FROM brain_transcript_entries
+      .query<Pick<Row, "kind" | "payload">, [string, number]>(`
+        SELECT kind, payload FROM brain_transcript_entries
         WHERE voice_session_id = ? AND thread_generation = ?
         ORDER BY sequence
       `)
-      .all(voiceSessionId, threadGeneration)
-      .map((row) => {
-        const record: BrainTranscriptRecord = { kind: row.kind, payload: row.payload };
-        if (row.capture_role !== null && row.capture_text !== null)
-          record.capture = { role: row.capture_role, text: row.capture_text };
-        return record;
-      });
+      .all(voiceSessionId, threadGeneration);
   }
 
   #commit(threadId: string, record: BrainTranscriptRecord): void {

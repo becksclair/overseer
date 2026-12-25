@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ContextSources, joinSources, type SourceLabel } from "./source-labels.ts";
+import { asCarried, ContextSources, joinSources, type SourceLabel } from "./source-labels.ts";
 
 const chat: SourceLabel = { kind: "whatsapp", ref: "chat-1", name: "Climbing club" };
 const mail: SourceLabel = { kind: "mail" };
@@ -17,7 +17,7 @@ test("a source read for an earlier turn stays, marked as carried, until it is re
   // Something drawn from it later does not make it older.
   context.add([{ ...chat, isCarried: true }]);
   expect(context.current).toHaveLength(2);
-  expect(context.current?.some((label) => label.isCarried)).toBe(false);
+  expect(context.current).not.toContainEqual(expect.objectContaining({ isCarried: true }));
 });
 
 test("of what an earlier turn read only the kind stays, apart from the turn just before", () => {
@@ -25,7 +25,7 @@ test("of what an earlier turn read only the kind stays, apart from the turn just
   context.add([chat, { ...chat, ref: "chat-2" }, { kind: "connector", ref: "orchard" }]);
   context.carry();
   expect(context.current).toHaveLength(3);
-  expect(context.current?.every((label) => label.isCarried)).toBe(true);
+  expect(context.current).toEqual(Array(3).fill(expect.objectContaining({ isCarried: true })));
   context.carry();
   expect(context.current).toEqual([
     { kind: "whatsapp", isCarried: true },
@@ -44,8 +44,12 @@ test("chats are told apart by their ID, and by name only without one", () => {
   ).toHaveLength(2);
 });
 
-test("one text that must be kept out keeps out everything written from it", () => {
+test("no text without named sources can pass for one that has none", () => {
   expect(joinSources([])).toEqual([]);
   expect(joinSources([[], [mail]])).toEqual([mail]);
-  expect(joinSources([[mail], undefined, []])).toBeUndefined();
+  expect(joinSources([[mail], "unknown", []])).toBe("unknown");
+  expect(joinSources([[mail], "kept-out", "unknown", []])).toBe("kept-out");
+  expect(joinSources(["unknown", "kept-out"])).toBe("kept-out");
+  expect(asCarried("kept-out")).toBe("kept-out");
+  expect(asCarried("unknown")).toBe("unknown");
 });

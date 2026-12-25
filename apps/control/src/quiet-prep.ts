@@ -133,7 +133,7 @@ export type QuietPrepExcerpt =
 export type QuietPrepResult = {
   completed: boolean;
   brief?: string;
-  /** What the brief drew on besides the conversation. Missing if memory must not keep it. */
+  /** What the brief drew on besides the conversation. */
   sources?: Sources;
   unsent?: true;
   incomplete?: true;
@@ -421,10 +421,10 @@ async function attemptChild(
     }
     hooks.accepted?.();
     let reply: string | undefined;
-    let sources: Sources;
+    let sources: Sources = "unknown";
     let outcome: OperatorEvent["kind"] | undefined;
     for await (const event of events) {
-      if (event.kind === "assistant-text") ({ text: reply, sources } = event);
+      if (event.kind === "assistant-text") ({ text: reply, sources = "unknown" } = event);
       if (TERMINAL.has(event.kind)) {
         outcome = event.kind;
         break;

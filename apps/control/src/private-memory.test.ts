@@ -47,7 +47,7 @@ const typed = (sessionId: string, text: string) =>
   ledger.brainTranscripts.transcripts.commit(brainThreadId(sessionId, generation(sessionId)), {
     kind: "message",
     payload: JSON.stringify({ message: { role: "user", content: text } }),
-    capture: { role: "user", text },
+    capture: { role: "user", text, sources: [] },
   });
 
 /** Her request for a secret, which is stored before the tool runs. */

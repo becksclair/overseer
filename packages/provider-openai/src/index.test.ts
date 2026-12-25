@@ -165,7 +165,7 @@ function harness(
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
-    activeStep: () => state.activeStep,
+    activeStep: () => state.activeStep && { ...state.activeStep, sources: [] },
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
     onDecisionUsage: options.onDecisionUsage,
@@ -748,7 +748,7 @@ describe("ordinary Live dialogue settlement", () => {
       ["user", []],
       ["assistant", [{ ...calendar, isCarried: true }, { kind: "whatsapp" }]],
       ["user", []],
-      ["assistant", undefined],
+      ["assistant", "unknown"],
     ]);
     expect(r.settled.map(({ assistantStartMs }) => assistantStartMs)).toEqual([
       155,

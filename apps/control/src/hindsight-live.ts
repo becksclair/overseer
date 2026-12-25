@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
-import { eventEnvelopeSchema, REDACTED_PASSPHRASE_MARKER, type Sources } from "@overseer/protocol";
+import { legacyBackground } from "@overseer/brain-operator";
+import {
+  areNamed,
+  eventEnvelopeSchema,
+  REDACTED_PASSPHRASE_MARKER,
+  type Sources,
+} from "@overseer/protocol";
+import { readSourcesBeforeLabels } from "./brain-transcript-store.ts";
 import {
   hindsightRequestId,
   type HindsightReceipts,
@@ -68,12 +74,13 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 
 export class HindsightLiveQueue {
   readonly #epoch: number | null;
-  #checked?: HindsightScope & { through: number };
+  readonly #sourcesBeforeLabels: ReturnType<typeof readSourcesBeforeLabels>;
 
   constructor(
     private readonly receipts: HindsightReceipts,
     private readonly destination: string,
   ) {
+    this.#sourcesBeforeLabels = readSourcesBeforeLabels(receipts.database);
     this.#epoch =
       receipts.database
         .query<{ epoch: number }, [string]>(
@@ -239,8 +246,8 @@ export class HindsightLiveQueue {
           const sources =
             role === "user"
               ? []
-              : this.sources(sessionId, event.eventId, threadGeneration, group.brainThrough);
-          if (sources)
+              : this.sources({ sessionId, threadGeneration }, event.eventId, group.brainThrough);
+          if (areNamed(sources))
             return {
               exchange: group.exchange,
               requestId: next.requestId,
@@ -270,51 +277,15 @@ export class HindsightLiveQueue {
       .immediate();
   }
 
-  /** What a reply drew on. Undefined if memory must not keep it. */
+  /** What a reply drew on. For one from before labels, that is what the Brain had read until then. */
   private sources(
-    sessionId: string,
+    { sessionId, threadGeneration }: HindsightScope,
     eventId: string,
-    threadGeneration: number,
     through: number,
   ): Sources {
-    const known = recordedSources(this.receipts.database, sessionId, eventId);
-    if (known) return known.sources;
-    // One from before labels is known only by what the Brain had read.
-    return this.hasPrivateContext(sessionId, threadGeneration, through) ? undefined : [];
-  }
-
-  /** Brain records are append-only. Check the prefix at settlement off the speech path.
-   * A later read cannot taint an earlier exchange waiting for a receipt. */
-  private hasPrivateContext(sessionId: string, threadGeneration: number, through: number) {
-    if (!through) return false;
-    const checked = this.#checked;
-    if (
-      checked?.sessionId === sessionId &&
-      checked.threadGeneration === threadGeneration &&
-      checked.through === through
-    )
-      return false;
-    const records = this.receipts.database.query<
-      { sequence: number; kind: string; payload: string },
-      [string, number, number]
-    >(`
-      SELECT sequence, kind, payload FROM brain_transcript_entries
-      WHERE voice_session_id = ? AND thread_generation = ? AND sequence <= ?
-        AND kind IN ('message', 'interrupted', 'admission')
-      ORDER BY sequence
-    `);
-    for (const row of records.iterate(sessionId, threadGeneration, through)) {
-      if (row.kind === "admission") {
-        try {
-          const admission = JSON.parse(row.payload);
-          if (admission?.eligible !== true || admission.background) return true;
-        } catch {
-          return true;
-        }
-      } else if (firstPrivateRead([row]) !== undefined) return true;
-    }
-    this.#checked = { sessionId, threadGeneration, through };
-    return false;
+    const recorded = recordedSources(this.receipts.database, sessionId, eventId);
+    if (recorded !== "unknown") return recorded;
+    return this.#sourcesBeforeLabels({ voiceSessionId: sessionId, threadGeneration }, through + 1);
   }
 
   discardAll({ sessionId, threadGeneration }: HindsightScope) {

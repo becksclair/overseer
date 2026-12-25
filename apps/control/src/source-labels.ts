@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
+  areNamed,
   joinSources,
-  sourceLabelsSchema,
+  sourcesSchema,
   type ContextSnapshot,
   type SourceKind,
-  type SourceLabel,
   type Sources,
 } from "@overseer/protocol";
 import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
@@ -27,7 +27,7 @@ const KEPT_OUT_PLUGINS: ReadonlySet<string> = new Set(["cam-kontrol", "sky-cua",
 /** What a result of this plugin's tools comes from. */
 export const pluginSources = (plugin: string): Sources =>
   KEPT_OUT_PLUGINS.has(plugin)
-    ? undefined
+    ? "kept-out"
     : [{ kind: PLUGIN_KINDS[plugin] ?? "connector", ref: plugin }];
 
 /** What the calls of the owner are told of their own accord. */
@@ -53,20 +53,22 @@ const AMBIENT_KINDS: Readonly<Record<AmbientSource, readonly SourceKind[]>> = {
  * The labels of what another session drew on. A label outlives what it stands for, and that session
  * can take back whose chat it was.
  */
-export const lentSources = (sources: readonly SourceLabel[]): Sources =>
-  joinSources([sources.map(({ kind, isCarried }) => ({ kind, ...(isCarried && { isCarried }) }))]);
+export const lentSources = (sources: Sources): Sources =>
+  areNamed(sources)
+    ? joinSources([
+        sources.map(({ kind, isCarried }) => ({ kind, ...(isCarried && { isCarried }) })),
+      ])
+    : sources;
 
-/** What a briefing about these items draws on. Memories, recaps and results bring what they were made from. */
+/** What a briefing about these items draws on. Memories, recaps and reports bring what they were made from. */
 export function ambientSources(
   database: Database,
   sessionId: string,
   source: AmbientSource,
   items: readonly Pick<AmbientItem, "key" | "sources">[],
 ): Sources {
-  if (source === "results")
-    return joinSources(
-      items.map(({ key }) => recordedSources(database, sessionId, helperSource(key))?.sources),
-    );
+  // A report always says what it draws on. One from before labels does not.
+  if (source === "results") return joinSources(items.map(({ sources = "unknown" }) => sources));
   if (source === "episodes" && hasSourceLabels(database)) {
     const recap = database.query<{ sources: string | null; isOwn: number }, [string, string]>(`
       SELECT sources, parent_session_id = ? AS isOwn FROM context_pointers
@@ -75,8 +77,10 @@ export function ambientSources(
     return joinSources(
       items.map(({ key }) => {
         const found = recap.get(sessionId, key);
-        // The owner's own recaps never ended the capture of replies, so one without labels does not.
-        const sources = parseSources(found?.sources ?? null) ?? [];
+        const sources = parseSources(found?.sources ?? null);
+        // The owner's own recaps never ended the capture of replies, so one from before labels
+        // does not either.
+        if (sources === "unknown") return [];
         return found?.isOwn ? sources : lentSources(sources);
       }),
     );
@@ -86,12 +90,6 @@ export function ambientSources(
     ...items.map(({ sources }) => sources ?? []),
   ]);
 }
-
-/** The label of a tool result. Its text stays out of memory if a source is unknown or kept out. */
-export const resultLabel = (
-  sources: Sources,
-): { sourceLabels: readonly SourceLabel[] } | { privateContext: true } =>
-  sources ? { sourceLabels: sources } : { privateContext: true };
 
 /**
  * The outside sources behind each task, spoken turn, helper and saved Brain message. Pointers keep
@@ -103,15 +101,15 @@ export function createSourceLabels(database: Database): void {
       session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
       -- A task or spoken turn, by the ID that work_sources has for it, or one of the names below.
       source TEXT NOT NULL,
-      -- Null if memory must not keep the text. Without a row, nobody knows what was behind it.
-      labels TEXT CHECK (labels IS NULL OR json_valid(labels)),
+      -- As JSON. Without a row it is unknown, as before there were labels.
+      labels TEXT NOT NULL CHECK (json_valid(labels)),
       PRIMARY KEY (session_id, source)
     ) STRICT, WITHOUT ROWID;
   `);
   const isLabelled = database
     .query("SELECT 1 FROM pragma_table_info('context_pointers') WHERE name = 'sources'")
     .get();
-  // Null until everything behind the pointer has labels, and 'null' if one of them is kept out.
+  // Null is unknown too: something behind the pointer is from before labels.
   if (!isLabelled)
     database.exec(
       "ALTER TABLE context_pointers ADD COLUMN sources TEXT CHECK (sources IS NULL OR json_valid(sources))",
@@ -135,46 +133,40 @@ export function hasSourceLabels(database: Database): boolean {
   return isThere;
 }
 
+/** Reads a column of labels. One that cannot be read says nothing that memory could go by. */
 export function parseSources(labels: string | null): Sources {
-  if (labels === null) return undefined;
+  if (labels === null) return "unknown";
   try {
-    return sourceLabelsSchema.safeParse(JSON.parse(labels)).data;
+    return sourcesSchema.parse(JSON.parse(labels));
   } catch {
-    return undefined;
+    return "kept-out";
   }
 }
 
-const written = (sources: Sources) => (sources ? JSON.stringify(sources) : null);
-
-/** What a task, spoken turn, helper or message drew on, if that was recorded. */
-export function recordedSources(
-  database: Database,
-  sessionId: string,
-  source: string,
-): { sources: Sources } | undefined {
-  if (!hasSourceLabels(database)) return undefined;
+/** What a task, spoken turn, helper or message drew on. Unknown only if nobody recorded it. */
+export function recordedSources(database: Database, sessionId: string, source: string): Sources {
+  if (!hasSourceLabels(database)) return "unknown";
   const row = database
-    .query<{ labels: string | null }, [string, string]>(
+    .query<{ labels: string }, [string, string]>(
       "SELECT labels FROM source_labels WHERE session_id = ? AND source = ?",
     )
     .get(sessionId, source);
-  return row ? { sources: parseSources(row.labels) } : undefined;
+  return parseSources(row?.labels ?? null);
 }
 
-/** What was said or shown in these events drew on. Undefined if one of them has no label. */
+/** What was said or shown in these events drew on. */
 export const eventSources = (
   database: Database,
   sessionId: string,
   events: readonly { eventId: string; taskId?: string | null }[],
 ): Sources =>
   joinSources(
-    events.map(
-      ({ eventId, taskId }) =>
-        (
-          recordedSources(database, sessionId, eventId) ??
-          (taskId ? recordedSources(database, sessionId, taskId) : undefined)
-        )?.sources,
-    ),
+    events.map(({ eventId, taskId }) => {
+      const sources = recordedSources(database, sessionId, eventId);
+      return sources === "unknown" && taskId
+        ? recordedSources(database, sessionId, taskId)
+        : sources;
+    }),
   );
 
 /** What the dialogue and tasks that a new call starts with drew on. */
@@ -194,17 +186,24 @@ export function snapshotSources(
   );
 }
 
-/** Adds to what is recorded for a task, spoken turn, helper or message. */
+/**
+ * Adds to what is recorded for a task, spoken turn, helper or message. What nobody can tell now
+ * stays out for good: the rules for unknown sources are only for texts from before labels.
+ */
 export function recordSources(
   database: Database,
   sessionId: string,
   source: string,
-  sources: Sources,
+  added: Sources,
 ): void {
   if (!hasSourceLabels(database)) return;
   const known = recordedSources(database, sessionId, source);
-  const labels = written(known ? joinSources([known.sources, sources]) : sources);
-  if (known && labels === written(known.sources)) return;
+  const sources = joinSources([
+    known === "unknown" ? [] : known,
+    added === "unknown" ? "kept-out" : added,
+  ]);
+  const labels = JSON.stringify(sources);
+  if (known !== "unknown" && labels === JSON.stringify(known)) return;
   database
     .query(`
       INSERT INTO source_labels VALUES (?, ?, ?)
@@ -222,6 +221,23 @@ export function recordSources(
     labelPointer(database, sessionId, kind, refId);
 }
 
+/** What each task and turn drew on that contributed to a piece of work. */
+export function contributedSources(
+  database: Database,
+  sessionId: string,
+  kind: string,
+  refId: string,
+): Sources[] {
+  if (!hasSourceLabels(database)) return ["unknown"];
+  return database
+    .query<{ labels: string | null }, [string, string, string]>(`
+      SELECT labels FROM work_sources LEFT JOIN source_labels USING (session_id, source)
+      WHERE session_id = ? AND kind = ? AND ref_id = ?
+    `)
+    .all(sessionId, kind, refId)
+    .map(({ labels }) => parseSources(labels));
+}
+
 /**
  * Writes to the pointer of a piece of work what that work drew on. That stays unknown while a task
  * or turn behind it is from before labels.
@@ -234,26 +250,15 @@ export function labelPointer(
 ): void {
   // A routine reads for itself, which nothing recorded.
   if (kind === "routine_run" || !hasSourceLabels(database)) return;
-  const known: ({ sources: Sources } | undefined)[] = database
-    .query<{ isRecorded: number; labels: string | null }, [string, string, string]>(`
-      SELECT source_labels.source IS NOT NULL AS isRecorded, labels
-      FROM work_sources LEFT JOIN source_labels USING (session_id, source)
-      WHERE session_id = ? AND kind = ? AND ref_id = ?
-    `)
-    .all(sessionId, kind, refId)
-    .map(({ isRecorded, labels }) => (isRecorded ? { sources: parseSources(labels) } : undefined));
+  const known = contributedSources(database, sessionId, kind, refId);
   // The report of a helper draws on what the helper read, besides the task that asked for it.
   if (kind === "subagent") known.push(recordedSources(database, sessionId, helperSource(refId)));
-  const sources = joinSources([
-    ...known.map((record) => record?.sources),
-    kind === "t3_thread" ? [{ kind: "coding", ref: refId }] : [],
-  ]);
-  const isKeptOut = known.some((record) => record && !record.sources);
-  const isKnown = known.length > 0 && !known.includes(undefined);
+  if (!known.length) known.push("unknown");
+  if (kind === "t3_thread") known.push([{ kind: "coding", ref: refId }]);
   database
     .query(`
       UPDATE context_pointers SET sources = ?4 WHERE parent_session_id = ?1 AND ref_id = ?3
         AND CASE kind WHEN 'live_fork' THEN 'episode' ELSE kind END = ?2
     `)
-    .run(sessionId, kind, refId, isKeptOut || isKnown ? JSON.stringify(sources ?? null) : null);
+    .run(sessionId, kind, refId, JSON.stringify(joinSources(known)));
 }

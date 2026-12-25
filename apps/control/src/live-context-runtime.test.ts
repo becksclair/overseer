@@ -689,7 +689,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(enterRes.status).toBe(200);
-      expect(createdCalls[1]!.startup?.sources).toBeUndefined();
+      expect(createdCalls[1]!.startup?.sources).toBe("unknown");
 
       const exitRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
         method: "POST",
@@ -702,7 +702,7 @@ describe("GPT-Live owner context integration", () => {
         }),
       });
       expect(exitRes.status).toBe(200);
-      expect(createdCalls[2]!.startup?.sources).toBeUndefined();
+      expect(createdCalls[2]!.startup?.sources).toBe("unknown");
       expect(createdCalls[2]!.instructions).toContain("Bex loves dry humor.");
       expect(createdCalls[2]!.ownerBriefingCovers).toEqual(["memory"]);
 

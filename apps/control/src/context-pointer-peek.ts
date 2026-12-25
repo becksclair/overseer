@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { OperatorToolBinding, TrustTier } from "@overseer/operator-contract";
-import { ContextSources, joinSources, type SourceLabel, type Sources } from "@overseer/protocol";
+import { ContextSources, joinSources, type Sources } from "@overseer/protocol";
 import type { T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import type { BrainSubagentRecord, BrainSubagentStore } from "./brain-subagent-store.ts";
@@ -14,6 +14,7 @@ import {
   extractFtsTerms,
   foldPointerSearchText,
   isUntrustedPointerTrust,
+  pointerSources,
   scorePointerRelationshipBoost,
   scoreRecentTurnsAgainstPointer,
   scrubOwnerPointerText,
@@ -30,7 +31,7 @@ import {
 import { readArchivedText } from "./conversation-archive.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { lentSources, resultLabel } from "./source-labels.ts";
+import { lentSources } from "./source-labels.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -245,9 +246,8 @@ export type PeekContextOwnerResult = {
   range?: ExcerptRange;
   lastTouchedAt: string;
   preserveCapture: true;
-  /** True if a source behind it is kept out of memory. */
-  privateContext: boolean;
-  sourceLabels?: readonly SourceLabel[];
+  privateContext: false;
+  sourceLabels: Sources;
 };
 
 export type PeekContextUntrustedPayload = {
@@ -274,8 +274,8 @@ export type PeekContextUntrustedResult = {
   source: "phone_caller" | "context_pointer_untrusted";
   preserveCapture: false;
   privateContext: true;
-  /** With these, memory can keep an answer that draws on it, whatever the two above say. */
-  sourceLabels?: readonly SourceLabel[];
+  /** If they are named, memory can keep an answer that draws on it, whatever the two above say. */
+  sourceLabels: Sources;
   data: PeekContextUntrustedPayload;
 };
 
@@ -1546,19 +1546,15 @@ export function createSqliteContextPointerResolvers(options: {
   };
 }
 
-/**
- * The outside sources behind a pointer that is read here. Undefined keeps out of memory what draws
- * on it. One from before labels keeps the rule of its trust.
- */
+/** The outside sources behind a pointer that is read here. */
 export function sourcesOfPointer(
   { sources }: ContextPointer,
   trust: ContextPointerTrust,
   isLent: boolean,
 ): Sources {
-  if (sources === null || trust === "fenced_phone_caller") return undefined;
-  if (!sources && isUntrustedPointerTrust(trust)) return undefined;
-  if (!isLent) return sources ?? [];
-  return joinSources([lentSources(sources ?? []), [{ kind: "session" }]]);
+  if (trust === "fenced_phone_caller") return "kept-out";
+  const known = pointerSources({ sources, trust });
+  return isLent ? joinSources([lentSources(known), [{ kind: "session" }]]) : known;
 }
 
 /**
@@ -1726,7 +1722,7 @@ export function createContextPointerToolBinding(
           case "subagent": {
             const slice = resolvers?.readSubagent?.(pointer, read);
             opened = composeSubagent(pointer, slice, focus);
-            if (slice) sources = joinSources([sources, slice.sources]);
+            if (slice) sources = joinSources([sources, slice.sources ?? "unknown"]);
             break;
           }
           case "t3_thread": {
@@ -1795,7 +1791,7 @@ export function createContextPointerToolBinding(
                 : "context_pointer_untrusted",
             preserveCapture: false,
             privateContext: true,
-            ...(sources && { sourceLabels: sources }),
+            sourceLabels: sources,
             data: {
               pointerId: touched.pointerId,
               pointerKind: touched.kind,
@@ -1832,7 +1828,7 @@ export function createContextPointerToolBinding(
           lastTouchedAt: touched.lastTouchedAt,
           preserveCapture: true,
           privateContext: false,
-          ...resultLabel(sources),
+          sourceLabels: sources,
         } satisfies PeekContextOwnerResult;
       }
 
@@ -1936,7 +1932,7 @@ export function createContextPointerToolBinding(
             source: "context_pointer_untrusted",
             preserveCapture: false,
             privateContext: true,
-            ...(sources.current && { sourceLabels: sources.current }),
+            sourceLabels: sources.current,
             data: {
               query: parsed.data.query,
               totalMatches: formattedMatches.length,
@@ -1954,7 +1950,7 @@ export function createContextPointerToolBinding(
           matches: formattedMatches,
           preserveCapture: true,
           privateContext: false,
-          ...resultLabel(sources.current),
+          sourceLabels: sources.current,
         };
       }
 

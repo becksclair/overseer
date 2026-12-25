@@ -414,7 +414,7 @@ describe("pointers across legs", () => {
         ...(turn === 30 && { taskId: "partly-private" }),
       });
     excludeTask(ledger, "monday", "partly-private");
-    const episode = saveCall(ledger, "monday", "beekeeping", { at: from });
+    const { sources: _, ...episode } = saveCall(ledger, "monday", "beekeeping", { at: from });
     ledger.contextPointers.upsertPointer({
       ...episode,
       completedAt: new Date(Date.now() + 1_000).toISOString(),

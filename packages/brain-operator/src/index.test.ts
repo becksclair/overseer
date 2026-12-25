@@ -31,7 +31,7 @@ import {
   BrainOperatorManager,
   OllamaCloudChildManager,
   brainRunReceipt,
-  firstPrivateRead,
+  sourcesBeforeLabels,
   helperSources,
   legacyBackground,
   type BrainOperatorOptions,
@@ -246,8 +246,8 @@ describe("brain operator", () => {
     expect(transcripts.commits.map((c) => c.record.capture)).toEqual([
       undefined,
       undefined,
-      { role: "user", text: "hello" },
-      { role: "assistant", text: "Echo: hello" },
+      { role: "user", text: "hello", sources: [] },
+      { role: "assistant", text: "Echo: hello", sources: [] },
       undefined,
       undefined,
     ]);
@@ -280,8 +280,8 @@ describe("brain operator", () => {
     await run("c5", "after blank", "eligible");
     // Every later answer may repeat what the excluded prompts said, so none is offered.
     expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
-      { role: "user", text: "public question" },
-      { role: "user", text: "after blank" },
+      { role: "user", text: "public question", sources: [] },
+      { role: "user", text: "after blank", sources: [] },
     ]);
     // The brain itself still remembers everything it was told.
     expect(fixture.requests[2]!.userTexts).toEqual([
@@ -319,7 +319,7 @@ describe("brain operator", () => {
     expect(fixture.requests[1]!.userTexts).toEqual(["PRIVATE-MARKER", "public"]);
     // The eligible request is kept; its answer could repeat the excluded turn still in context.
     expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
-      { role: "user", text: "public" },
+      { role: "user", text: "public", sources: [] },
     ]);
 
     // A Reset's new generation starts clean, so its eligible answers are kept again.
@@ -338,8 +338,8 @@ describe("brain operator", () => {
         c.threadId === "voice-1/2" ? (c.record.capture ?? []) : [],
       ),
     ).toEqual([
-      { role: "user", text: "clean" },
-      { role: "assistant", text: "Echo: clean" },
+      { role: "user", text: "clean", sources: [] },
+      { role: "assistant", text: "Echo: clean", sources: [] },
     ]);
   });
 
@@ -403,7 +403,7 @@ describe("brain operator", () => {
     await untilTerminal(events);
     expect(fixture.requests.at(-1)!.userTexts).toEqual(["public start", "PRIVATE-STEER"]);
     expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
-      { role: "user", text: "public start" },
+      { role: "user", text: "public start", sources: [] },
     ]);
   });
 
@@ -442,8 +442,8 @@ describe("brain operator", () => {
     ]);
     expect(JSON.stringify(fixture.requests.at(-1)!.instructions)).not.toContain("Pointer handle");
     expect(captures(transcripts).filter((c) => c.role === "user")).toEqual([
-      { role: "user", text: "first" },
-      { role: "user", text: "second" },
+      { role: "user", text: "first", sources: [] },
+      { role: "user", text: "second", sources: [] },
     ]);
   });
 
@@ -480,7 +480,7 @@ describe("brain operator", () => {
         "Device context: Voice call",
         background,
       ]);
-      expect(captures(transcripts)).toEqual([{ role: "user", text: "Draft a reply" }]);
+      expect(captures(transcripts)).toEqual([{ role: "user", text: "Draft a reply", sources: [] }]);
       const target = before.operator.target;
       expect(JSON.stringify(transcripts.threads.get(target.threadId))).toContain("zebra-4417");
       await before.manager.close();
@@ -493,16 +493,16 @@ describe("brain operator", () => {
       );
       expect(fixture.requests.at(-1)!.userTexts).toEqual(["Draft a reply", "What was that?"]);
       expect(captures(transcripts)).toEqual([
-        { role: "user", text: "Draft a reply" },
-        { role: "user", text: "What was that?" },
+        { role: "user", text: "Draft a reply", sources: [] },
+        { role: "user", text: "What was that?", sources: [] },
       ]);
 
       // A Reset starts a generation without it.
       fixture.answer(() => "Clean");
       await runPrompt(await manager.create("voice-1", 2, MODEL), "c3", "Hello");
       expect(captures(transcripts).slice(2)).toEqual([
-        { role: "user", text: "Hello" },
-        { role: "assistant", text: "Clean" },
+        { role: "user", text: "Hello", sources: [] },
+        { role: "assistant", text: "Clean", sources: [] },
       ]);
     });
 
@@ -557,8 +557,8 @@ describe("brain operator", () => {
       await runPrompt(before.operator, "c1", "Earlier request");
       await runPrompt(before.operator, "c2", legacyDelegation());
       expect(captures(transcripts)).toEqual([
-        { role: "user", text: "Earlier request" },
-        { role: "assistant", text: "Earlier answer" },
+        { role: "user", text: "Earlier request", sources: [] },
+        { role: "assistant", text: "Earlier answer", sources: [] },
       ]);
       const target = before.operator.target;
       await before.manager.close();
@@ -566,7 +566,9 @@ describe("brain operator", () => {
       const { manager } = await setup({ fixture, transcripts: transcripts.store });
       fixture.answer(() => "Again: zebra-4417");
       await runPrompt(await manager.bind(target), "c3", "Next request");
-      expect(captures(transcripts).slice(2)).toEqual([{ role: "user", text: "Next request" }]);
+      expect(captures(transcripts).slice(2)).toEqual([
+        { role: "user", text: "Next request", sources: [] },
+      ]);
     });
 
     test("an ordinary eligible prompt keeps its answer capturable", async () => {
@@ -577,8 +579,8 @@ describe("brain operator", () => {
       await runPrompt(operator, "c1", "Plain request");
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Plain request"]);
       expect(captures(transcripts)).toEqual([
-        { role: "user", text: "Plain request" },
-        { role: "assistant", text: "Plain answer" },
+        { role: "user", text: "Plain request", sources: [] },
+        { role: "assistant", text: "Plain answer", sources: [] },
       ]);
     });
 
@@ -608,8 +610,8 @@ describe("brain operator", () => {
       await untilTerminal(events);
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["also this", background]);
       expect(captures(transcripts)).toEqual([
-        { role: "user", text: "public start" },
-        { role: "user", text: "also this" },
+        { role: "user", text: "public start", sources: [] },
+        { role: "user", text: "also this", sources: [] },
       ]);
     });
 
@@ -640,9 +642,9 @@ describe("brain operator", () => {
       await untilTerminal(events);
       expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Second", background]);
       expect(captures(transcripts)).toEqual([
-        { role: "user", text: "First" },
-        { role: "assistant", text: "Answer to First" },
-        { role: "user", text: "Second" },
+        { role: "user", text: "First", sources: [] },
+        { role: "assistant", text: "Answer to First", sources: [] },
+        { role: "user", text: "Second", sources: [] },
       ]);
     });
 
@@ -682,8 +684,10 @@ describe("brain operator", () => {
         fixture.answer(() => "Follow-up answer");
         await runPrompt(operator, "c3", "Next");
         expect(captures(transcripts).slice(before2)).toEqual([
-          { role: "user" as const, text: "Next" },
-          ...(shape === "plain" ? [{ role: "assistant" as const, text: "Follow-up answer" }] : []),
+          { role: "user" as const, text: "Next", sources: [] },
+          ...(shape === "plain"
+            ? [{ role: "assistant" as const, text: "Follow-up answer", sources: [] }]
+            : []),
         ]);
       },
     );
@@ -1170,7 +1174,7 @@ describe("brain operator", () => {
     expect(fixture.requests.at(-1)!.userTexts).toEqual(["c1", "PRIVATE", "public"]);
     expect(
       transcripts.commits.flatMap((c) => c.record.capture ?? []).slice(capturedBefore),
-    ).toEqual([{ role: "user", text: "public" }]);
+    ).toEqual([{ role: "user", text: "public", sources: [] }]);
   });
 
   test("a queued prompt's own failure replays as its outcome after a restart", async () => {
@@ -2056,7 +2060,7 @@ describe("brain tools", () => {
     expect(seen).toEqual([["other", ["background"]]]);
   });
 
-  const voiceTail: Extract<OperatorAction, { kind: "prompt" }>["transcriptTail"] = {
+  const voiceTail = {
     schemaVersion: 1,
     tag: "task_steer_transcript_tail",
     untrusted: true,
@@ -2072,7 +2076,8 @@ describe("brain tools", () => {
       includedUtf8Bytes: 9,
       truncatedItems: 0,
     },
-  };
+    sources: "unknown",
+  } satisfies Extract<OperatorAction, { kind: "prompt" }>["transcriptTail"];
 
   test("listing standing instructions keeps its own source separate from outside data", async () => {
     const { operator } = await setup();
@@ -2168,7 +2173,7 @@ describe("brain tools", () => {
     expect(blocks[1]).toContain("quick web lookup");
     expect(blocks[1]).toContain('source="transcript"');
     expect(blocks[1]).toContain('{"role":"user","text":"tail-only"}');
-    expect(captures(transcripts)).toEqual([{ role: "user", text: "Find their menu" }]);
+    expect(captures(transcripts)).toEqual([{ role: "user", text: "Find their menu", sources: [] }]);
     fixture.answer(() => "Another reply");
     await runPrompt(operator, "next", "Next");
     expect(JSON.stringify(fixture.requests[1])).not.toMatch(/tail-only|quick web lookup/u);
@@ -2282,12 +2287,20 @@ describe("brain tools", () => {
       expect(fixture.requests.at(-1)?.toolOutputs).toContain(result);
       expect(labels().at(-1)).toEqual([...carried, { kind, isCarried: true }]);
       expect(captures(transcripts).filter(({ role }) => role === "user")).toEqual(
-        [CALL, CALL, CALL, CALL, "Repeat the result"].map((text) => ({ role: "user", text })),
+        [CALL, CALL, CALL, CALL, "Repeat the result"].map((text) => ({
+          role: "user",
+          text,
+          sources: [],
+        })),
       );
 
       fixture.answer(() => "Clean");
       await run(await manager.create("voice-1", 2, MODEL), "clean", "Hello");
-      expect(captures(transcripts).at(-1)).toEqual({ role: "assistant", text: "Clean" });
+      expect(captures(transcripts).at(-1)).toEqual({
+        role: "assistant",
+        text: "Clean",
+        sources: [],
+      });
     },
   );
 
@@ -2317,7 +2330,8 @@ describe("brain tools", () => {
     );
     const steps = await untilTerminal(events);
     expect(texts(steps).join("")).toContain("zebra-4417");
-    expect(steps.some((step) => step.kind === "assistant-text" && "sources" in step)).toBe(false);
+    const drawnOn = steps.flatMap((step) => (step.kind === "assistant-text" ? [step.sources] : []));
+    expect(drawnOn).toEqual(["kept-out"]);
     const target = before.operator.target;
     await before.manager.close();
 
@@ -2325,8 +2339,8 @@ describe("brain tools", () => {
     fixture.answer(() => "zebra-4417 again");
     await runPrompt(await manager.bind(target), "next", "Repeat it");
     expect(captures(transcripts)).toEqual([
-      { role: "user", text: CALL },
-      { role: "user", text: "Repeat it" },
+      { role: "user", text: CALL, sources: [] },
+      { role: "user", text: "Repeat it", sources: [] },
     ]);
   });
 
@@ -2405,12 +2419,12 @@ describe("brain tools", () => {
     await runPrompt(operator, "two", "And then?");
     await runPrompt(operator, "three", "And now?", { background: "Something unnamed" });
     expect(captures(transcripts)).toEqual([
-      { role: "user", text: "What is waiting?" },
+      { role: "user", text: "What is waiting?", sources: [] },
       // It came unasked, so no answer has read it.
       { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp", isCarried: true }] },
-      { role: "user", text: "And then?" },
+      { role: "user", text: "And then?", sources: [] },
       { role: "assistant", text: "Answer", sources: [{ kind: "whatsapp", isCarried: true }] },
-      { role: "user", text: "And now?" },
+      { role: "user", text: "And now?", sources: [] },
     ]);
   });
 
@@ -13372,7 +13386,7 @@ describe("Fireworks foreground Brain", () => {
       expect(result.at(-1)?.kind).toBe("failed");
       expect(JSON.stringify(transcripts.commits)).not.toContain("unfinished reasoning");
       expect(captures(transcripts).filter((entry) => entry.role === "assistant")).toEqual([
-        { role: "assistant", text: "I'll check." },
+        { role: "assistant", text: "I'll check.", sources: [] },
       ]);
     });
   }
@@ -14329,13 +14343,13 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     // Compaction LLM call emitted structured usage with surface="compaction".
     expect(usageEvents.some((e) => e.surface === "compaction")).toBe(true);
 
-    // firstPrivateRead ignores compaction records and still finds the pre-compaction private read.
+    // A compaction hides nothing that was read before it.
     const indexed = allRecords.map((r, i) => ({
       sequence: i + 1,
       kind: r.kind,
       payload: r.payload,
     }));
-    expect(firstPrivateRead(indexed)).toBeDefined();
+    expect(sourcesBeforeLabels(indexed)(indexed.length + 1)).toBe("kept-out");
 
     // Restore into a new manager: pre-compaction security (`excluded` and `obsidian` source) survives!
     await manager.close();
@@ -15041,11 +15055,12 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
 
     // node-repl turns are marked private (excluded from Hindsight capture).
     const records = transcripts.threads.get(operator.target.threadId) ?? [];
-    expect(
-      firstPrivateRead(
-        records.map((r, index) => ({ sequence: index + 1, kind: r.kind, payload: r.payload })),
-      ),
-    ).toBeDefined();
+    const indexed = records.map(({ kind, payload }, index) => ({
+      kind,
+      payload,
+      sequence: index + 1,
+    }));
+    expect(sourcesBeforeLabels(indexed)(indexed.length + 1)).toBe("kept-out");
 
     // First js call had no untrusted sources; after untrusted tool_search, portable-mcp is recorded!
     expect(jsUntrustedSources[0]).toBeUndefined();

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { OperatorDispatchContext, OperatorToolBinding } from "@overseer/operator-contract";
+import type { Sources } from "@overseer/protocol";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { AmbientSlots, type AmbientMessage } from "./ambient-context.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { Ledger } from "./ledger.ts";
+import { append } from "./main-conversation-fixture.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -20,6 +22,7 @@ import {
   operatorReply,
   voiceTask,
 } from "./runtime-fixture.ts";
+import { ambientSources, recordSources } from "./source-labels.ts";
 import {
   REPORT_RESULT_TOOL_NAME,
   workerReportSchema,
@@ -145,8 +148,11 @@ function session(handler: Handler, options: Parameters<typeof workers>[1] = {}) 
   return made;
 }
 
-const report = (tools: Tools, value: Partial<WorkerReport>) =>
-  (tools as OperatorToolBinding).invoke(REPORT_RESULT_TOOL_NAME, value, { toolCallId: "report" });
+const report = (tools: Tools, value: Partial<WorkerReport>, sources: Sources = []) =>
+  (tools as OperatorToolBinding).invoke(REPORT_RESULT_TOOL_NAME, value, {
+    toolCallId: "report",
+    sources,
+  });
 
 const answered = {
   outcome: "answered",
@@ -297,6 +303,51 @@ describe("what a worker delivers", () => {
     const reopened = await call("send_input", { target: data.agentId, message: "a detail" });
     expect(reopened.data.reply).toBe("W747");
   });
+});
+
+test.each<[string, Sources]>([
+  ["named", [{ kind: "mail", ref: "fastmail" }]],
+  ["kept out", "kept-out"],
+  ["unknown", "unknown"],
+])("a report never comes without what its worker drew on (%s)", async (_, read) => {
+  const path = ledgerPath();
+  const [filed, end] = [Promise.withResolvers<void>(), Promise.withResolvers<string>()];
+  const first = session(
+    async (_id, _prompt, _turn, tools) => {
+      await report(tools, answered, read);
+      filed.resolve();
+      return end.promise;
+    },
+    { path },
+  );
+  cleanups.push(() => end.resolve("filed"));
+  // The instruction may repeat what the task that wrote it had read.
+  append(first.ledger, SESSION, {
+    type: "TaskAccepted",
+    payload: { title: "Oak" },
+    taskId: "oak",
+  });
+  recordSources(first.ledger.database, SESSION, "oak", [{ kind: "calendar" }]);
+  const args = { task_name: "Oak hire", message: "Reconcile Oak", wait: false };
+  await first.call("spawn_agent", args, 1, "oak");
+  await filed.promise;
+
+  const sources: Sources = typeof read === "string" ? read : [...read, { kind: "calendar" }];
+  const given = ({ ledger, coordinator, results }: ReturnType<typeof workers>) => {
+    const { items } = workerResultState(results());
+    expect(JSON.stringify(items)).toContain("€342.60");
+    expect(ambientSources(ledger.database, SESSION, "results", items)).toEqual(sources);
+    expect(coordinator.nextResults(SESSION, 1)).toMatchObject({ sources });
+  };
+  // While it still runs, when the daemon stops then, and once it has ended.
+  given(first);
+  const second = workers(() => "", { path });
+  given(second);
+  second.ledger.subagents.abandonUnsettled();
+  given(second);
+  end.resolve("filed");
+  await first.coordinator.close();
+  given(second);
 });
 
 /** Starts a background worker for one job. */
@@ -840,6 +891,7 @@ describe("a live call's slot", () => {
     taskName: "Oak hire",
     plugins: [],
     number: 1,
+    sources: [],
     ...answered,
   };
   test("gets a result, its correction and its withdrawal, and holds it through compaction", () => {

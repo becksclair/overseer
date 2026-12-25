@@ -1,6 +1,6 @@
 import type { Ledger } from "./ledger.ts";
 import type { Database } from "bun:sqlite";
-import { firstPrivateRead, legacyBackground, PHONE_CALLER_SOURCE } from "@overseer/brain-operator";
+import { legacyBackground, PHONE_CALLER_SOURCE } from "@overseer/brain-operator";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
@@ -97,9 +97,8 @@ export function startHindsightCapture({
   onError: () => void;
 }) {
   const pending = database
-    .query<CaptureScope & { lastAnswer: number | null }, []>(`
-    SELECT binding.voice_session_id AS voiceSessionId, binding.thread_generation AS threadGeneration,
-           MAX(entry.sequence) FILTER (WHERE entry.capture_role = 'assistant') AS lastAnswer
+    .query<CaptureScope, []>(`
+    SELECT binding.voice_session_id AS voiceSessionId, binding.thread_generation AS threadGeneration
     FROM operator_thread_bindings binding
     LEFT JOIN hindsight_capture_cursors cursor
       ON cursor.session_id = binding.voice_session_id AND cursor.thread_generation = binding.thread_generation
@@ -113,25 +112,6 @@ export function startHindsightCapture({
     ORDER BY binding.voice_session_id
   `)
     .all();
-
-  // Only an older daemon can have queued these answers. A read or background before the cursor
-  // still influenced them. Keep the local transcript intact and account for each skipped row.
-  const stopAnswers = new Map<string, number>();
-  const messages = database.query<
-    { sequence: number; kind: string; payload: string },
-    [string, number, number]
-  >(`
-    SELECT sequence, kind, payload FROM brain_transcript_entries
-    WHERE voice_session_id = ? AND thread_generation = ? AND sequence < ?
-      AND kind IN ('message', 'interrupted')
-    ORDER BY sequence
-  `);
-  for (const { voiceSessionId, threadGeneration, lastAnswer } of pending) {
-    if (lastAnswer === null) continue;
-    const first = firstPrivateRead(messages.iterate(voiceSessionId, threadGeneration, lastAnswer));
-    if (first !== undefined)
-      stopAnswers.set(brainThreadId(voiceSessionId, threadGeneration), first);
-  }
 
   const queue = new Map<string, () => Promise<"retry" | undefined>>();
   let stopped = false;
@@ -193,7 +173,6 @@ export function startHindsightCapture({
 
   function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
     const key = brainThreadId(voiceSessionId, threadGeneration);
-    const first = stopAnswers.get(key);
     const scope = { sessionId: voiceSessionId, threadGeneration };
     schedule("brain:" + key, scope, () =>
       hindsight.capture(
@@ -209,13 +188,7 @@ export function startHindsightCapture({
               ((row.capture?.role === "user" && legacyBackground(text)) ||
                 text.includes(REDACTED_PASSPHRASE_MARKER) ||
                 phoneCaller.test(text));
-            // One without labels is from before them. Whether it drew on others has to be looked up.
-            const isUnknown =
-              !row.capture?.sources &&
-              row.capture?.role === "assistant" &&
-              first !== undefined &&
-              row.sequence > first;
-            return excludedCapture || isUnknown ? { sequence: row.sequence, capture: null } : row;
+            return excludedCapture ? { sequence: row.sequence, capture: null } : row;
           });
         },
         () => maySend(scope) && isCurrent(scope) === true,

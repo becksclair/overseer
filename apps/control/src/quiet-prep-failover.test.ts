@@ -242,6 +242,7 @@ describe("quietPrep static fallback", () => {
       expect(await run(primary.brain, { brain: backup.brain, claims })).toEqual({
         completed: true,
         brief: BRIEF,
+        sources: "unknown",
       });
       expect([primary.sent, backup.sent.length]).toEqual([[], 1]);
       expect(rows()).toMatchObject([

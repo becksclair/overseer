@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import {
   REDACTED_PASSPHRASE_MARKER,
-  sourceLabelsSchema,
+  areNamed,
+  sourcesSchema,
+  type Sources,
   type VoiceLocale,
 } from "@overseer/protocol";
 import { z } from "zod";
@@ -310,8 +312,8 @@ export const contextPointerSchema = z
     updatedAt: z.string().trim().min(1).max(64),
     lastTouchedAt: z.string().trim().min(1).max(64),
     completedAt: z.string().trim().min(1).max(64).nullable(),
-    /** The outside sources behind it. Missing if one is unknown, and null if one is kept out. */
-    sources: sourceLabelsSchema.nullable().optional(),
+    /** The outside sources behind it. */
+    sources: sourcesSchema.default("unknown"),
   })
   .strict();
 
@@ -1131,7 +1133,7 @@ function rowToContextPointer(row: ContextPointerRow): ContextPointer | undefined
     updatedAt: row.updated_at,
     lastTouchedAt: row.last_touched_at,
     completedAt: row.completed_at,
-    ...(row.sources && { sources: parseSources(row.sources) ?? null }),
+    sources: parseSources(row.sources ?? null),
   });
   return parsed.success ? parsed.data : undefined;
 }
@@ -1455,17 +1457,25 @@ const lentPointer = (pointer: ContextPointer): ContextPointer => ({
  * are known, or the owner's own memory, and never what memory must not keep.
  */
 const isTitled = ({ kind, trust, sources }: ContextPointer) =>
-  sources !== null &&
+  sources !== "kept-out" &&
   trust !== "fenced_phone_caller" &&
-  (trust === "owner_memory" ||
-    (sources !== undefined && (kind === "episode" || kind === "live_fork")));
+  (trust === "owner_memory" || (areNamed(sources) && (kind === "episode" || kind === "live_fork")));
+
+/** What a pointer draws on. One from before labels keeps the rule of its trust. */
+export const pointerSources = ({
+  sources,
+  trust,
+}: Pick<ContextPointer, "sources" | "trust">): Sources =>
+  sources === "unknown" && !isUntrustedPointerTrust(trust) ? [] : sources;
 
 /** Its lines from the fullest, each with its date and what it drew on. */
 function titledLines(
   { summary, ...pointer }: ContextPointer,
   options: Parameters<typeof formatHotPointerLine>[1],
 ): string[] {
-  const kinds = [...new Set(pointer.sources?.map(({ kind }) => kind))].join(", ");
+  const kinds = [
+    ...new Set(areNamed(pointer.sources) ? pointer.sources.map(({ kind }) => kind) : []),
+  ].join(", ");
   const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
   const line = (words: string) =>
     formatHotPointerLine(

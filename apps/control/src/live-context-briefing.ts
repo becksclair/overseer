@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { isPrivatePersona } from "@overseer/personas";
-import type { VoiceLocale } from "@overseer/protocol";
+import { areNamed, type VoiceLocale } from "@overseer/protocol";
 import type { T3MovedTo, T3ReadOnlyInspector } from "@overseer/t3-operator";
 import { z } from "zod";
 import {
@@ -487,7 +487,8 @@ export function coveredAreas(knowledge: {
 const ownRecords = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
 /** Her own memory and records, unless a memory repeats what someone else claimed. */
 const isTrusted = (source: AmbientSource, items: readonly AmbientItem[]) =>
-  ownRecords.has(source) && !items.some(({ sources }) => sources?.length);
+  ownRecords.has(source) &&
+  items.every(({ sources = [] }) => areNamed(sources) && sources.length === 0);
 
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */

@@ -26,13 +26,15 @@ function ledgerWithSession() {
 const user = (text: string) => ({
   kind: "message",
   payload: JSON.stringify({ role: "user", text }),
-  capture: { role: "user" as const, text },
+  capture: { role: "user" as const, text, sources: [] },
 });
 const assistant = (text: string) => ({
   kind: "message",
   payload: JSON.stringify({ role: "assistant", text }),
-  capture: { role: "assistant" as const, text },
+  capture: { role: "assistant" as const, text, sources: [] },
 });
+/** What the operator gets back. What memory may keep of it is only for memory. */
+const loaded = ({ kind, payload }: { kind: string; payload: string }) => ({ kind, payload });
 const record = (kind: string, payload = "{}") => ({ kind, payload });
 
 describe("brain transcript store", () => {
@@ -48,11 +50,11 @@ describe("brain transcript store", () => {
     transcripts.commit(second, user("again"));
     expect(transcripts.load(first)).toEqual([
       record("admission", "c1"),
-      user("hello"),
+      loaded(user("hello")),
       record("message", "aborted partial"),
-      assistant("hi"),
+      loaded(assistant("hi")),
     ]);
-    expect(transcripts.load(second)).toEqual([user("again")]);
+    expect(transcripts.load(second)).toEqual([loaded(user("again"))]);
     expect(transcripts.load(brainThreadId("voice-1", 3))).toEqual([]);
   });
 
@@ -61,7 +63,7 @@ describe("brain transcript store", () => {
     ledger.brainTranscripts.transcripts.commit("voice-1/1", user("kept"));
     ledger.close();
     const reopened = new Ledger(path);
-    expect(reopened.brainTranscripts.transcripts.load("voice-1/1")).toEqual([user("kept")]);
+    expect(reopened.brainTranscripts.transcripts.load("voice-1/1")).toEqual([loaded(user("kept"))]);
     reopened.close();
   });
 

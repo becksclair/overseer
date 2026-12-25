@@ -111,7 +111,7 @@ import {
 } from "./context-pointer-peek.ts";
 import {
   computePointerIndexDelta,
-  isUntrustedPointerTrust,
+  pointerSources,
   renderLivePointerIndex,
   type PointerIndexSnapshot,
 } from "./context-pointers.ts";
@@ -189,6 +189,7 @@ import {
   voiceTurnLeg,
   type VoiceSettings,
   type SessionCall,
+  areNamed,
   asCarried,
   ContextSources,
   joinSources,
@@ -3305,7 +3306,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             : openAi.scenes?.context()
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
-        sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId)?.sources,
+        sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
       });
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
@@ -4618,7 +4619,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return binding.tools;
     },
     invoke(name, args, call) {
-      recordSources(ledger.database, task.sessionId, task.taskId, call.sources);
+      recordSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
       return binding.invoke(name, args, call);
     },
   });
@@ -7245,7 +7246,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                             ),
                           ]),
                         )
-                      : undefined,
+                      : ("unknown" as const),
                 },
                 ...(Number.isFinite(newestAt)
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
@@ -8430,7 +8431,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
             : output,
         createResponse: false,
-        sources: recordedSources(ledger.database, task.sessionId, task.taskId)?.sources,
+        sources: recordedSources(ledger.database, task.sessionId, task.taskId),
       });
       return true;
     } catch (error) {
@@ -8833,7 +8834,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         // Only the Brain knows what its replies draw on.
         if (ledger.operatorGeneration(task.sessionId)?.driver === "brain")
-          recordSources(ledger.database, task.sessionId, task.taskId, event.sources);
+          recordSources(ledger.database, task.sessionId, task.taskId, event.sources ?? "unknown");
         takeReply(task, event.text);
         append(task, {
           ...base,
@@ -9614,10 +9615,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (sent.kind !== "accepted") return { completed: false };
       running = true;
       let brief: string | undefined;
-      let sources: Sources;
+      let sources: Sources = "unknown";
       let completed = false;
       for await (const event of events) {
-        if (event.kind === "assistant-text") ({ text: brief, sources } = event);
+        if (event.kind === "assistant-text") ({ text: brief, sources = "unknown" } = event);
         if (event.kind === "progress" && event.approval) break;
         completed = event.kind === "completed";
         if (completed || event.kind === "failed" || event.kind === "cancelled") {
@@ -9735,7 +9736,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const brief = `${lead}\n${lines}`;
     const sources = joinSources(formatted.map((item) => item.sources ?? []));
     // What someone else claimed is no memory of the owner's.
-    const isClaimed = !!sources?.length;
+    const isClaimed = !areNamed(sources) || sources.length > 0;
     if (isClaimed && connection) connection.privateStartup = true;
     lane.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
@@ -9817,11 +9818,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
           sources: asCarried(
             joinSources(
-              named.map(({ pointerId, parentSessionId, sources, trust }) => {
-                if (parentSessionId === call.voiceSessionId)
-                  return sources ?? (isUntrustedPointerTrust(trust) ? undefined : []);
-                // A session without outside sources adds none.
-                return index.titled.has(pointerId) && sources ? lentSources(sources) : [];
+              named.map((pointer) => {
+                const sources = pointerSources(pointer);
+                if (pointer.parentSessionId === call.voiceSessionId) return sources;
+                return index.titled.has(pointer.pointerId) ? lentSources(sources) : [];
               }),
             ),
           ),
@@ -10389,8 +10389,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         deliverContextBrief(request.call, lane, request.current, {
           text: result.brief,
           sources: joinSources([
-            result.sources,
-            asCarried(spoken),
+            result.sources ?? "unknown",
+            asCarried(spoken ?? "unknown"),
             ...[...lane.briefs, ...lane.memoryBriefs].map(({ sources }) => asCarried(sources)),
           ]),
         });
@@ -11334,8 +11334,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ));
     const connection = openAiConnections.get(turn.voiceSessionId);
     const label = () => {
-      connection?.spoken.add(turn.sources);
-      recordSources(ledger.database, turn.voiceSessionId, turnId, turn.sources);
+      const { sources = "unknown" } = turn;
+      connection?.spoken.add(sources);
+      recordSources(ledger.database, turn.voiceSessionId, turnId, sources);
     };
     if (ledger.hasEvent(turnId)) {
       if (mustExclude) {
@@ -11490,8 +11491,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     activeTaskStep(sessionId: string) {
       const task = slot.task;
       if (task?.state !== "active" || task.sessionId !== sessionId || !task.step) return undefined;
-      const { sources } = recordedSources(ledger.database, sessionId, task.taskId) ?? {};
-      return { ...task.step, sources };
+      return {
+        ...task.step,
+        sources: recordedSources(ledger.database, sessionId, task.taskId),
+      };
     },
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = slot.task;

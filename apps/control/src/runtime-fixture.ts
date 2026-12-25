@@ -445,6 +445,7 @@ export class FakeOpenAiRealtime {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    sources?: Sources;
   }> = [];
   connected = true;
   closed = false;

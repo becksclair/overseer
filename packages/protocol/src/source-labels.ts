@@ -35,16 +35,28 @@ export type SourceLabel = z.infer<typeof sourceLabelSchema>;
 export const sourceLabelsSchema = z.array(sourceLabelSchema);
 
 /**
- * The outside sources behind a text. An empty list means that there are none. Undefined means that
- * memory must not keep the text: a source is unknown, or it is one that is always kept out.
+ * What is known of the outside sources behind a text. Each state is spelled out, so that no reader
+ * can take one for another:
+ * - A list names every source. An empty one says that there are none.
+ * - `kept-out` is for a text that memory must not keep. One of its sources always stays out, or
+ *   could not be told when it was read.
+ * - `unknown` means that nobody recorded them, as before there were labels.
+ *
+ * Memory keeps only a text whose sources are named.
  */
-export type Sources = readonly SourceLabel[] | undefined;
+export const sourcesSchema = z.union([sourceLabelsSchema, z.enum(["kept-out", "unknown"])]);
+export type Sources = readonly SourceLabel[] | Exclude<z.infer<typeof sourcesSchema>, unknown[]>;
+
+export const areNamed = (sources: Sources): sources is readonly SourceLabel[] =>
+  typeof sources !== "string";
 
 const identity = ({ kind, ref, name }: SourceLabel) => JSON.stringify([kind, ref ?? name]);
 
 /** For what the context holds without this turn having read it. */
 export const asCarried = (sources: Sources): Sources =>
-  sources?.map((label) => (label.isCarried ? label : { ...label, isCarried: true }));
+  areNamed(sources)
+    ? sources.map((label) => (label.isCarried ? label : { ...label, isCarried: true }))
+    : sources;
 
 /** The ID of a plugin says what kind of source it is. */
 const aged = ({ kind, ref }: SourceLabel): SourceLabel => ({
@@ -56,12 +68,15 @@ const aged = ({ kind, ref }: SourceLabel): SourceLabel => ({
 /** The sources that a context holds something of, for as long as it holds it. */
 export class ContextSources {
   readonly #labels = new Map<string, SourceLabel>();
-  #isKeptOut = false;
+  #unnamed?: Exclude<Sources, readonly SourceLabel[]>;
 
-  /** Undefined marks something that memory must not keep. */
+  /** Of the states without names `kept-out` is the stronger. Neither ever ends. */
   add(sources: Sources): void {
-    if (!sources) this.#isKeptOut = true;
-    for (const label of sources ?? []) {
+    if (!areNamed(sources)) {
+      if (this.#unnamed !== "kept-out") this.#unnamed = sources;
+      return;
+    }
+    for (const label of sources) {
       const key = identity(label);
       const known = this.#labels.get(key);
       if (known && !known.isCarried) continue;
@@ -83,7 +98,7 @@ export class ContextSources {
 
   /** What a reply given now may draw on. */
   get current(): Sources {
-    return this.#isKeptOut ? undefined : [...this.#labels.values()];
+    return this.#unnamed ?? [...this.#labels.values()];
   }
 }
 

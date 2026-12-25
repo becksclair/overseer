@@ -442,12 +442,12 @@ test("what each spoken turn drew on reaches the recap, the Brain and the next ca
   });
   const turnId = `voice:${call.providerSessionId}:assistant:2500`;
   const labels = () => recordedSources(ledger.database, "voice-1", turnId);
-  expect(labels()).toBeUndefined();
+  expect(labels()).toBe("unknown");
   await say("assistant", "Shall I remind you to pack the rope?", 2_500, {
     visual: false,
     sources: [{ ...chat, isCarried: true }],
   });
-  expect(labels()).toEqual({ sources: [{ ...chat, isCarried: true }] });
+  expect(labels()).toEqual([{ ...chat, isCarried: true }]);
 
   await openAiCall(runtime, "DELETE", { connectionEpoch });
   expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toEqual([chat]);

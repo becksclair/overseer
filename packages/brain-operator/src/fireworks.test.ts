@@ -512,9 +512,9 @@ test("owner attachments reach only their own DeepSeek request, and only answers 
     // Memory gets what the owner and the assistant said. The files never enter the records.
     const answer = { role: "assistant" as const, text: "Synthetic answer" };
     expect(records.flatMap(({ capture }) => capture ?? [])).toEqual([
-      { role: "user", text: "Read these" },
+      { role: "user", text: "Read these", sources: [] },
       { ...answer, sources: [{ kind: "files" }] },
-      { role: "user", text: "New question" },
+      { role: "user", text: "New question", sources: [] },
       { ...answer, sources: [{ kind: "files", isCarried: true }] },
     ]);
     for (const stored of [bodies[1], JSON.stringify(records)]) {

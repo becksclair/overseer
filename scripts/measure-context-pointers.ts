@@ -82,7 +82,7 @@ try {
     brainTranscripts.transcripts.commit(threadId, {
       kind: "message",
       payload: JSON.stringify({ message: { role: "assistant", content: [`Answer ${round}`] } }),
-      capture: { role: "assistant", text: `Answer ${round}` },
+      capture: { role: "assistant", text: `Answer ${round}`, sources: [] },
     }),
   );
   measure("Save the recap of a call", (round) => {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { SourceLabel, Sources } from "@overseer/protocol";
+import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightLiveQueue } from "./hindsight-live.ts";
@@ -14,7 +14,7 @@ import {
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
 
-type CaptureText = { role: "user" | "assistant"; text: string; sources?: Sources };
+type CaptureText = { role: "user" | "assistant"; text: string; sources: Sources };
 export type HindsightCaptureRow = { sequence: number; capture: CaptureText | null };
 export type ReadHindsightCapture = (
   scope: HindsightScope,
@@ -170,30 +170,30 @@ export class HindsightIntegration {
           throw new Error("Hindsight capture feed is out of sequence");
         previous = sequence;
 
-        const content = capture?.text.trim() ? capture.text : undefined;
-        if (!content && index + 1 < page.length) continue;
+        const sources = capture?.sources ?? "unknown";
+        const kept = capture?.text.trim() && areNamed(sources) ? { ...capture, sources } : null;
+        if (!kept && index + 1 < page.length) continue;
         if (!current()) return;
-        const request = content
-          ? hindsightRetainRequest(
-              source,
-              "capture",
-              String(sequence),
-              this.memory.destination,
-              content,
-              this.memory.documentId,
-            )
-          : undefined;
-
-        if (request && content && capture) {
-          const retained = await this.retain(request, content, current, {
-            role: capture.role,
-            sources: capture.sources,
+        if (kept) {
+          const request = hindsightRetainRequest(
+            source,
+            "capture",
+            String(sequence),
+            this.memory.destination,
+            kept.text,
+            this.memory.documentId,
+          );
+          // The owner may take it back while it waits, or while the ones before it are saved.
+          const isKept = () => read(source, sequence - 1, 1)[0]?.capture?.text === kept.text;
+          const retained = await this.retain(request, kept.text, () => current() && isKept(), {
+            role: kept.role,
+            sources: kept.sources,
             occurredAt: collective ? this.receipts.captureTime(source, sequence) : undefined,
             reserve: () => this.receipts.accountCapture(source, after, sequence, request),
           });
           if (!retained) {
             if (!current()) return;
-            if (this.receipts.cursor(source) === after) return "retry";
+            if (this.receipts.cursor(source) === after && isKept()) return "retry";
             break;
           }
         } else if (!this.receipts.accountCapture(source, after, sequence)) {
@@ -308,7 +308,7 @@ export class HindsightIntegration {
     if (collective) {
       return this.retain(request, content, () => !this.#closing && this.captureEnabled, {
         role: "assistant",
-        sources: input.sources,
+        sources: input.sources ?? [],
         occurredAt: input.occurredAt ?? new Date().toISOString(),
         reserve: safeReserve,
       });
@@ -392,7 +392,8 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    capture?: Pick<CaptureText, "role" | "sources"> & {
+    capture?: Pick<CaptureText, "role"> & {
+      sources: readonly SourceLabel[];
       occurredAt?: string;
       reserve: () => boolean;
     },

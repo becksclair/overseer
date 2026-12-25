@@ -1,4 +1,4 @@
-import type { SourceLabel, VoiceLocale } from "@overseer/protocol";
+import type { Sources, VoiceLocale } from "@overseer/protocol";
 import type { CallDevice } from "./service.ts";
 
 /**
@@ -77,7 +77,7 @@ export type AmbientItem = {
   /** Names it once it is replaced or gone, for a text that must not be repeated. */
   label?: string;
   /** What it came from outside, where the source as a whole does not say that. */
-  sources?: readonly SourceLabel[];
+  sources?: Sources;
 };
 
 export type AmbientState = {

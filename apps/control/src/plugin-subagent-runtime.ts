@@ -16,7 +16,7 @@ import {
 } from "@overseer/brain-operator/codemode";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { joinSources } from "@overseer/protocol";
-import { pluginSources, resultLabel } from "./source-labels.ts";
+import { pluginSources } from "./source-labels.ts";
 import { z } from "zod";
 import type { BrainSubagentStore } from "./brain-subagent-store.ts";
 import { note } from "./diagnostic-note.ts";
@@ -951,7 +951,7 @@ export async function createPluginSubagentRuntime(
         return {
           kind: "untrusted",
           source: "portable-mcp",
-          ...resultLabel(joinSources([...called].map(pluginSources))),
+          sourceLabels: joinSources([...called].map(pluginSources)),
           data: {
             ok: result.ok,
             ...(result.ok ? { value: result.value } : { error: result.error }),

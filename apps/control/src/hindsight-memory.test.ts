@@ -334,9 +334,9 @@ test("concurrent consumers account for each eligible row once and skip excluded 
     const concurrent = new HindsightIntegration(memory, new HindsightReceipts(reopened.database));
     const read = readCapture(
       { sequence: 1, capture: null },
-      { sequence: 2, capture: { role: "user", text: "First user turn" } },
-      { sequence: 3, capture: { role: "assistant", text: " \n " } },
-      { sequence: 4, capture: { role: "assistant", text: "Next assistant turn" } },
+      { sequence: 2, capture: { role: "user", text: "First user turn", sources: [] } },
+      { sequence: 3, capture: { role: "assistant", text: " \n ", sources: [] } },
+      { sequence: 4, capture: { role: "assistant", text: "Next assistant turn", sources: [] } },
     );
     const first = capture.capture(scope, read, alwaysCurrent);
     await entered.promise;
@@ -351,7 +351,7 @@ test("concurrent consumers account for each eligible row once and skip excluded 
 
     await capture.capture(
       otherSession,
-      readCapture({ sequence: 2, capture: { role: "user", text: "First user turn" } }),
+      readCapture({ sequence: 2, capture: { role: "user", text: "First user turn", sources: [] } }),
       alwaysCurrent,
     );
     const request = hindsightRetainRequest(
@@ -397,7 +397,7 @@ test("a restart after remote acceptance preserves uncertainty and advances acros
   }
   const original = {
     sequence: 1,
-    capture: { role: "user", text: "Original retained turn" },
+    capture: { role: "user", text: "Original retained turn", sources: [] },
   } as const;
   const program = `
     import { HindsightIntegration } from "./hindsight-capture.ts";
@@ -454,7 +454,7 @@ test("a restart after remote acceptance preserves uncertainty and advances acros
       scope,
       readCapture(original, {
         sequence: 2,
-        capture: { role: "assistant", text: "Later eligible turn" },
+        capture: { role: "assistant", text: "Later eligible turn", sources: [] },
       }),
       alwaysCurrent,
     );
@@ -890,6 +890,14 @@ test("a tool call ID is immutable within its scope and an uncertain retain canno
 /** Leaves the ledger as a daemon from before source labels wrote it. */
 const withoutLabels = (ledger: Ledger) => ledger.database.exec("DELETE FROM source_labels");
 
+/** What the ledger still holds of a row, whether or not memory may have it. */
+const capturedText = ({ database }: Ledger, sequence: number) =>
+  database
+    .query<{ text: string }, [number]>(
+      "SELECT capture_text AS text FROM brain_transcript_entries WHERE sequence = ?",
+    )
+    .get(sequence)?.text;
+
 function daemonCaptureFixture(ledger: Ledger, initialize = true) {
   if (initialize) {
     ledger.operatorDriver = "brain";
@@ -904,7 +912,7 @@ function daemonCaptureFixture(ledger: Ledger, initialize = true) {
       feed.transcripts.commit(thread, {
         kind: "message",
         payload: text,
-        capture: { role: "user", text },
+        capture: { role: "user", text, sources: [] },
       });
     },
     get listening() {
@@ -995,11 +1003,11 @@ test.each([
     await configureHindsight(original.database, env, captureError)!.close();
     const thread = brainThreadId(scope.sessionId, scope.threadGeneration);
     const transcripts = original.brainTranscripts.transcripts;
-    const answer = (text: string, sources?: readonly SourceLabel[]) =>
+    const answer = (text: string, sources: readonly SourceLabel[] = []) =>
       transcripts.commit(thread, {
         kind: "message",
         payload: JSON.stringify({ message: { role: "assistant", content: text } }),
-        capture: { role: "assistant", text, ...(sources && { sources }) },
+        capture: { role: "assistant", text, sources },
       });
     answer("Before the read");
     const result = {
@@ -1046,13 +1054,70 @@ test.each([
         /capture \(assistant\)\. OVERSEER SOURCES v1 \{"read":\[\{"kind":"notes"\}\],/u,
       );
       expect(new HindsightReceipts(ledger.database).cursor(scope)).toBe(5);
-      expect(ledger.brainTranscripts.transcripts.load(thread)[2]?.capture?.text).toBe("Private");
+      expect(capturedText(ledger, 3)).toBe("Private");
     } finally {
       await stop();
       ledger.close();
     }
   },
 );
+
+test("an answer that waits from before labels is saved with what its thread had read", async () => {
+  using fixture = memoryFixture();
+  const path = join(fixture.directory, "waiting.sqlite");
+  const original = new Ledger(path);
+  const feed = daemonCaptureFixture(original);
+  const env = { ...fixture.memoryEnv, OVERSEER_HINDSIGHT_CAPTURE: "1" };
+  await configureHindsight(original.database, env, captureError)!.close();
+  const { transcripts } = original.brainTranscripts;
+  const message = (value: object, capture?: string) =>
+    transcripts.commit(brainThreadId(scope.sessionId, scope.threadGeneration), {
+      kind: "message",
+      payload: JSON.stringify({ message: value }),
+      ...(capture && { capture: { role: "assistant", text: capture, sources: [] } }),
+    });
+  const read = (source: string) => {
+    const tag = `untrusted_data_${"a".repeat(32)}`;
+    const text = `<${tag} source="${source}">"The fair opens at ten"</${tag}>`;
+    message({ role: "toolResult", toolName: source, content: [{ type: "text", text }] });
+  };
+  const answer = (text: string) => message({ role: "assistant", content: text }, text);
+  answer("Before the read");
+  read("public_web");
+  answer("The fair opens at ten");
+  // Every plugin had this name then, also one that looks through a camera.
+  read("portable-mcp");
+  answer("The coat is green");
+  feed.commit("Next request");
+  withoutLabels(original);
+  original.close();
+
+  const ledger = new Ledger(path);
+  const reopened = daemonCaptureFixture(ledger, false);
+  const stop = startHindsightCapture({
+    database: ledger.database,
+    feed: reopened,
+    hindsight: configureHindsight(ledger.database, env, captureError)!,
+    isCurrent: alwaysCurrent,
+    onError: captureError,
+  });
+  try {
+    await reopened.drained;
+    expect([...fixture.documents.values()]).toEqual([
+      "Before the read",
+      "The fair opens at ten",
+      "Next request",
+    ]);
+    const claims = fixture.calls.flatMap(
+      ({ arguments: { context } }) =>
+        /SOURCES v1 (\{.*?\}\],"earlier":\[\]\})/u.exec(String(context))?.[1] ?? [],
+    );
+    expect(claims).toEqual(['{"read":[{"kind":"web"}],"earlier":[]}']);
+  } finally {
+    await stop();
+    ledger.close();
+  }
+});
 
 /** A delegation as earlier runtimes sent it to the brain: background appended to her words. */
 const legacyDelegation = (lead: string) =>
@@ -1086,7 +1151,7 @@ test.each([
       transcripts.commit(thread, {
         kind: "message",
         payload: JSON.stringify({ message: { role, content: [{ type: "text", text }] } }),
-        capture: { role, text },
+        capture: { role, text, sources: [] },
       });
     turn("user", "Earlier request");
     turn("assistant", "Earlier answer");
@@ -1116,9 +1181,7 @@ test.each([
         ["Earlier request", "Earlier answer", "Next request"].slice(cursor),
       );
       expect(new HindsightReceipts(ledger.database).cursor(scope)).toBe(6);
-      expect(ledger.brainTranscripts.transcripts.load(thread)[2]?.capture?.text).toBe(
-        legacyDelegation(lead),
-      );
+      expect(capturedText(ledger, 3)).toBe(legacyDelegation(lead));
     } finally {
       await stop();
       ledger.close();
@@ -1145,7 +1208,7 @@ test.each([
       transcripts.commit(thread, {
         kind: "message",
         payload: JSON.stringify({ message: textMessage(role, text) }),
-        capture: { role, text },
+        capture: { role, text, sources: [] },
       });
     turn("user", "Earlier request");
     // An older daemon sent her prompt already, or its recovery added it to the context.
@@ -1426,7 +1489,7 @@ test("stock loopback capture and recall preserve a long eligible correction", as
   const capture = new HindsightIntegration(memory, receipts);
   try {
     const text = "a".repeat(16_000) + " synthetic correction";
-    const read = readCapture({ sequence: 1, capture: { role: "user", text } });
+    const read = readCapture({ sequence: 1, capture: { role: "user", text, sources: [] } });
     await capture.capture(scope, read, alwaysCurrent);
     await capture.capture(scope, read, alwaysCurrent);
     expect(fixture.documents.size).toBe(1);

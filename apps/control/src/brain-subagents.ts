@@ -6,7 +6,7 @@ import type {
   OperatorToolBinding,
   TrustTier,
 } from "@overseer/operator-contract";
-import { joinSources, type BrainChoice } from "@overseer/protocol";
+import { joinSources, type BrainChoice, type Sources } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
@@ -47,7 +47,7 @@ import {
   type SessionChannel,
   type SessionChannelContext,
 } from "./session-channel.ts";
-import { resultLabel } from "./source-labels.ts";
+import { contributedSources } from "./source-labels.ts";
 import {
   modelUnavailable,
   SPAWN_PROFILE_IDS,
@@ -688,15 +688,7 @@ export class BrainSubagentCoordinator {
   /** What this Brain thread has not been told. Call `accepted` once it has taken the turn. */
   nextResults(voiceSessionId: string, threadGeneration: number) {
     const results = this.workerResults(voiceSessionId, threadGeneration);
-    const next = this.#feed.next(`${voiceSessionId}/${threadGeneration}`, results);
-    return (
-      next && {
-        ...next,
-        sources: joinSources(
-          results?.map(({ handle }) => this.#options.store.sourcesOf(handle)) ?? [],
-        ),
-      }
-    );
+    return this.#feed.next(`${voiceSessionId}/${threadGeneration}`, results);
   }
 
   /** The Brain compacted this thread, so it is told again. */
@@ -727,11 +719,14 @@ export class BrainSubagentCoordinator {
     };
   }
 
-  /** Labels a tool result that repeats what these workers found. */
-  #label(records: readonly Pick<BrainSubagentRecord, "agentId">[]) {
-    return resultLabel(
-      joinSources(records.map(({ agentId }) => this.#options.store.sourcesOf(agentId))),
-    );
+  /** What the tasks drew on that instructed this worker. */
+  #instructed({ voiceSessionId, agentId }: LiveSubagent) {
+    return contributedSources(this.#options.store.database, voiceSessionId, "subagent", agentId);
+  }
+
+  /** What a tool result draws on that repeats what these workers found. */
+  #labels(records: readonly Pick<BrainSubagentRecord, "agentId">[]): Sources {
+    return joinSources(records.map(({ agentId }) => this.#options.store.sourcesOf(agentId)));
   }
 
   #notifyChanged(voiceSessionId: string): void {
@@ -1250,7 +1245,7 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            ...this.#label(records),
+            sourceLabels: this.#labels(records),
             data: {
               agents: records.map((record) =>
                 this.#summary(record, sessionContext, ephemeralReplay || call.signal?.aborted),
@@ -1291,7 +1286,7 @@ export class BrainSubagentCoordinator {
           return {
             kind: "untrusted",
             source: "portable-mcp",
-            ...this.#label([inspected.agent]),
+            sourceLabels: this.#labels([inspected.agent]),
             data: inspected,
           };
         }
@@ -1665,7 +1660,7 @@ export class BrainSubagentCoordinator {
         return {
           kind: "untrusted" as const,
           source: "portable-mcp",
-          ...this.#label([record]),
+          sourceLabels: this.#labels([record]),
           data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
         };
       }
@@ -1678,7 +1673,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        ...this.#label([record]),
+        sourceLabels: this.#labels([record]),
         data: { ...this.#summary(record, sessionContext, parentSignal?.aborted), ...madeCopies },
       };
     } catch (error) {
@@ -1835,7 +1830,7 @@ export class BrainSubagentCoordinator {
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        ...this.#label([record]),
+        sourceLabels: this.#labels([record]),
         data: this.#summary(record, sessionContext, parentSignal?.aborted),
       };
     }
@@ -1848,7 +1843,7 @@ export class BrainSubagentCoordinator {
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      ...this.#label([record]),
+      sourceLabels: this.#labels([record]),
       data: this.#summary(record, sessionContext, parentSignal?.aborted),
     };
   }
@@ -2130,7 +2125,7 @@ export class BrainSubagentCoordinator {
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      ...this.#label(records),
+      sourceLabels: this.#labels(records),
       data: {
         agents: records.map((record) =>
           this.#summary(record, sessionContext, parentSignal?.aborted),
@@ -2168,9 +2163,10 @@ export class BrainSubagentCoordinator {
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
-        : withReportTool(this.#reads(live), (report) =>
+        : withReportTool(this.#reads(live), (report, read) =>
             live.activeAbort === abort && !live.closing
-              ? this.results.file(runId, report)
+              ? // The instruction may repeat what its task had read.
+                this.results.file(runId, report, joinSources([read, ...this.#instructed(live)]))
               : "This turn is over.",
           );
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
@@ -2294,7 +2290,6 @@ export class BrainSubagentCoordinator {
         live.pluginRuntime?.resetTurn();
         await iterator?.return?.(undefined).catch(() => undefined);
         if (runId !== undefined) this.#settleRun(live.agentId, runId);
-        this.#options.store.settleSources(live.agentId);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
         this.#notifyChanged(live.voiceSessionId);

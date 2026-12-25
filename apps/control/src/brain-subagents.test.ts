@@ -1373,9 +1373,9 @@ test("what a helper found reaches the Brain and its pointer with what the helper
     expect(await invoke("list_agents", {})).toMatchObject({ sourceLabels: [club] });
 
     const saw = await spawn("screen");
-    expect(saw).toMatchObject({ privateContext: true });
-    expect(pointerOf(saw.data.agentId)?.sources).toBeNull();
-    expect(await invoke("list_agents", {})).toMatchObject({ privateContext: true });
+    expect(saw).toMatchObject({ sourceLabels: "kept-out" });
+    expect(pointerOf(saw.data.agentId)?.sources).toBe("kept-out");
+    expect(await invoke("list_agents", {})).toMatchObject({ sourceLabels: "kept-out" });
     expect(await invoke("close_agent", { target: saw.data.agentId })).toMatchObject({
       sourceLabels: [],
     });
