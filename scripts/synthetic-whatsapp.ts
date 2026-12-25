@@ -18,6 +18,11 @@ type Draft = { chat: SyntheticChat; text: string; proof: string; status: string 
 const REVIEW = "heliasar/message-review";
 const readTool = (name: string) => ({
   name,
+  // Said so that a worker does not try one argument after another to search by words.
+  ...(name === "search_messages" && {
+    description:
+      "Messages of one chat or of all, newest first, between optional times. It does not search by words.",
+  }),
   inputSchema: { type: "object" },
   annotations: { readOnlyHint: true },
 });
@@ -63,7 +68,14 @@ const draftTools = [
 
 export function syntheticWhatsApp(
   answer: Answer,
-  { drafts: chats }: { drafts?: readonly SyntheticChat[] } = {},
+  {
+    drafts: chats,
+    refuses = {},
+  }: {
+    drafts?: readonly SyntheticChat[];
+    /** Chats that cannot be written to, each with the reason the connector gives. */
+    refuses?: Readonly<Record<string, string>>;
+  } = {},
 ) {
   const drafts = new Map<string, Draft>();
   let origin: string;
@@ -78,6 +90,8 @@ export function syntheticWhatsApp(
     if (tool === "prepare_draft") {
       const chat = chats.find(({ id }) => id === args.chat_id);
       if (!chat) return { data: { error: "not_found", message: "There is no such chat." } };
+      if (refuses[chat.id])
+        return { data: { error: "recipient_unavailable", message: refuses[chat.id] } };
       const [id, proof] = [crypto.randomUUID(), crypto.randomUUID()];
       const text = String(args.text);
       drafts.set(id, { chat, text, proof, status: "awaiting_confirmation" });
@@ -175,7 +189,7 @@ export function syntheticWhatsApp(
       if (method === "events/unsubscribe") return ok({ resultType: "complete" });
       if (method === "tools/call") {
         const { data, meta } = draftResult(params.name, params.arguments) ?? {
-          data: answer(params.name, params.arguments),
+          data: await answer(params.name, params.arguments),
           meta: undefined,
         };
         return ok({
