@@ -91,7 +91,8 @@ export function createPickedFiles(options: {
         const before =
           file.unsettled?.connection === connection ? file.unsettled : { times: 0, ms: 0, at };
         const times = before.times + 1;
-        const ms = before.ms + Math.min(at - before.at, MAX_UNSETTLED.gapMs);
+        // The owner's clock can be set back meanwhile.
+        const ms = before.ms + Math.min(Math.max(at - before.at, 0), MAX_UNSETTLED.gapMs);
         file.unsettled = { connection, times, ms, at };
         const isOver = times >= MAX_UNSETTLED.times && ms >= MAX_UNSETTLED.ms;
         return isOver ? failed(reason) : waiting;

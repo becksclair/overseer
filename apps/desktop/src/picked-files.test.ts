@@ -125,6 +125,10 @@ test.each([403, 503])(
     // Also when the outbox waits long each time, it ends.
     reconnect(3);
     expect(await at(200, 231, 262)).toBe("ready ready failed");
+
+    // A clock that is set back in between takes nothing off.
+    reconnect(4);
+    expect(await at(4_000, 4_015, 415, 430)).toBe("ready ready ready failed");
   },
 );
 
