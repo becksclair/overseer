@@ -259,12 +259,15 @@ const asking =
     text: say(en, es),
   });
 
-/** A thing to ask about what is on the screen. The question, the reading and the answer take a while. */
+/**
+ * A thing to ask about what is on the screen. The screen goes with the first thing the caller says, so
+ * that has to be the question. The question, the reading and the answer take a while.
+ */
 const askOfScreen = (screen: string, text: string): Step => ({
   do: "cue",
   now: true,
   seconds: 35,
-  text,
+  text: `${text} Put the question in your very first words, before answering anything she said.`,
   screen,
 });
 
