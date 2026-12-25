@@ -374,6 +374,8 @@ type ActiveTask = TaskDispatch & {
   replyChecks?: Promise<void>;
   pendingReplyChecks?: number;
   narration?: string[];
+  /** What the owner is told of a part that stopped, while an addition to it went on. */
+  stoppedPart?: string;
   /** The operator has finished this round; its replies are now the result, not partials. */
   finishing?: boolean;
   /** A failed attempt was sent back once already. */
@@ -410,10 +412,26 @@ export function isQuietNothingRelevant(line: string): boolean {
   return !trimmed || trimmed === QUIET_NOTHING_RELEVANT || trimmed === `${QUIET_NOTHING_RELEVANT}.`;
 }
 
+/**
+ * The run stopped, but an addition to it still goes on. The result says so, and the stopped part is
+ * neither tried again nor asked for as missing.
+ */
+function keepAddition(task: ActiveTask, notice: string) {
+  task.replyText = task.replyText ? `${task.replyText}\n\n${notice}` : notice;
+  task.stoppedPart = notice;
+  task.narration = undefined;
+  Object.assign(task, { retried: true, askedForRest: true, accumulate: true });
+}
+
 /** Only narration came back: that is all there is to say. */
 function narrationAsResult(task: ActiveTask) {
-  if (task.replyText !== undefined || !task.narration?.length) return;
-  task.replyText = task.narration.join("\n\n");
+  if (!task.narration?.length) return;
+  const { replyText, stoppedPart } = task;
+  // That a part stopped is not an answer to what was added to it.
+  if (replyText !== undefined && !(stoppedPart && replyText.endsWith(stoppedPart))) return;
+  const text = task.narration.join("\n\n");
+  task.replyText = replyText === undefined ? text : `${replyText}\n\n${text}`;
+  task.replies?.push(text);
   task.narration = undefined;
 }
 
@@ -1390,6 +1408,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       Object.assign(recoveredActive, { retried: true, accumulate: true, replyText: undefined });
     else if (event.type === "TaskProgress" && event.payload.message === SEND_BACK.rest.progress)
       Object.assign(recoveredActive, { askedForRest: true, accumulate: true });
+    else if (event.type === "TaskProgress" && event.eventId.endsWith(":cancelled"))
+      keepAddition(recoveredActive, event.payload.message);
   }
   const recoveredCoordinatorCompletion = recoveredTask
     ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
@@ -8249,6 +8269,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     task.partialTimer.unref?.();
   }
 
+  /** What the task read was taken back, but the addition that waits for the operator still runs. */
+  function stopFirstPart(task: ActiveTask, eventId: string) {
+    void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
+    const notice = controlPrompts(sessionLocale(task.sessionId)).firstPartWithdrawn;
+    append(task, {
+      eventId,
+      source: "operator",
+      ingestionPolicy: "eligible",
+      type: "TaskProgress",
+      payload: { message: notice },
+    });
+    keepAddition(task, notice);
+    task.replies = [...(task.replies ?? []), notice];
+    schedulePartial(task);
+  }
+
   /** Tell the voice model about work that is still running. Best effort; false when not told. */
   async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
     if (!options.openAiRealtime) return false;
@@ -8568,12 +8604,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Pi may finish while checking a steer's credentials, or before consuming it.
     if (
       task.voiceTools &&
-      (event.kind === "completed" || event.kind === "failed") &&
+      terminal &&
       event.lastPromptId &&
       task.latestAcceptedFollowup &&
-      event.lastPromptId !== task.latestAcceptedFollowup
-    )
+      event.lastPromptId !== task.latestAcceptedFollowup &&
+      !(event.kind === "cancelled" && ledger.taskCancelRequested(task.sessionId, task.taskId))
+    ) {
+      if (event.kind === "cancelled" && !alreadyRecorded) stopFirstPart(task, eventId);
       return;
+    }
     if (terminal && !alreadyRecorded && task.voiceTools) task.foregroundToolsClosed = true;
     if (event.kind === "display") {
       for (const source of event.assets)

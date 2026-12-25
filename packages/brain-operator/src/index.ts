@@ -2491,7 +2491,7 @@ class BrainOperator implements OperatorContract {
       this.#steered.clear();
       if (this.#terminal)
         this.#emit(
-          this.#terminal.kind === "cancelled"
+          this.#terminal.kind === "cancelled" && !this.#terminal.reason
             ? this.#terminal
             : { ...this.#terminal, lastPromptId: this.#lastPromptId },
           { isTerminal: true },

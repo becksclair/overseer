@@ -658,8 +658,12 @@ describe("a run in progress", () => {
       while (!kept().includes("And the ferns?")) await Bun.sleep(1);
       reset(ledger, "source");
       fixture.resume();
-      expect((await asked).at(-1)).toMatchObject(stopped);
-      expect(said(await next)).toEqual(["Echo: And the ferns?"]);
+      // Whoever waits for the answer to what came in must not take this for it.
+      const first = { ...stopped, lastPromptId: "prompt-2" };
+      expect((await asked).at(-1)).toMatchObject(first);
+      const events = await next;
+      expect(events.at(-1)).toMatchObject({ kind: "completed", lastPromptId: "prompt-3" });
+      expect(said(events)).toEqual(["Echo: And the ferns?"]);
       expect(lastRequest().userTexts).toEqual(["Please go on (0)", "First", "And the ferns?"]);
       expect(lastRequest().unspoken).not.toContain(SECRET);
     },

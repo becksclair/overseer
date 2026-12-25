@@ -168,6 +168,8 @@ export type OperatorEvent =
       messageID?: string;
       /** The run stopped by itself, because something it had read was taken back meanwhile. */
       reason?: "source-withdrawn";
+      /** With that reason: the last prompt the run took up. One accepted later still runs. */
+      lastPromptId?: string;
     }
   | {
       kind: "assistant-text";
