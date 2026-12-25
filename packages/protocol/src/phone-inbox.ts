@@ -231,6 +231,17 @@ export const phoneDecisionReplyResponseSchema = z
 export const PhoneDecisionReplyResponseSchema = phoneDecisionReplyResponseSchema;
 export type PhoneDecisionReplyResponse = z.infer<typeof phoneDecisionReplyResponseSchema>;
 
+/** The chat event that shows an owner message. The same turn is never added twice. */
+export const ownerMessageEventId = (turnId: string) =>
+  `owner-msg:turn:${turnId.trim().slice(0, 200)}`;
+/** The owner message with the outcome of a call with someone else. */
+export const callOutcomeTurnId = (
+  kind: "summary" | "callback",
+  errandId: string,
+  /** Or `resolved` for the one that settles the errand, whichever call that was. */
+  callSessionId: string,
+) => `errand-${kind}:${errandId}:${callSessionId}`;
+
 export const phoneInboxSnapshotSchema = z
   .object({
     items: z.array(phoneInboxItemSchema).max(200),

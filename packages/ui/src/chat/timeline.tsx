@@ -16,7 +16,7 @@ import type { SessionCall } from "@overseer/protocol";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { ArrowDown, ChevronRight, Minimize2 } from "lucide-react";
-import { CallBar, CallCard } from "./call.tsx";
+import { CallBar, CallCard, OutsideCallCard } from "./call.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import {
   calendarDayIndex,
@@ -30,6 +30,7 @@ import {
   type ChatTimelineRow,
   type Found,
   type IdentifiedRow,
+  type OutsideCall,
 } from "./model.ts";
 import { TimeDividerRow, WorkStatus } from "./parts.tsx";
 import { useChatPreferences } from "./preferences.tsx";
@@ -127,11 +128,12 @@ export const Message = memo(function Message({
   onDismissActions: () => void;
 }) {
   const author =
-    row.role === "user"
+    row.speaker ??
+    (row.role === "user"
       ? "You"
       : row.role === "error"
         ? "Error"
-        : options.assistantName?.trim() || "Kate";
+        : options.assistantName?.trim() || "Kate");
   const copyMessage = copy && Boolean(row.text);
 
   const pressState = useRef<{
@@ -229,7 +231,7 @@ export const Message = memo(function Message({
 
   const prose = (
     <div className="chat-prose" dir="auto">
-      <ChatMarkdown row={row} options={options} />
+      {row.speaker ? row.text : <ChatMarkdown row={row} options={options} />}
     </div>
   );
 
@@ -251,6 +253,7 @@ export const Message = memo(function Message({
       onContextMenu={handleContextMenu}
       onClick={handleClick}
     >
+      {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
       {copyMessage && (
         <div className="chat-message-meta">
@@ -361,6 +364,7 @@ function WorkGroup({
 function Feed({
   rows,
   calls,
+  outsideCalls,
   enteringIds,
   updatingIds,
   empty,
@@ -375,6 +379,7 @@ function Feed({
 }: {
   rows: readonly IdentifiedRow[];
   calls: readonly SessionCall[];
+  outsideCalls?: readonly OutsideCall[];
   enteringIds: ReadonlySet<string>;
   updatingIds: ReadonlyMap<string, "a" | "b">;
   empty?: string;
@@ -439,7 +444,7 @@ function Feed({
     return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [revealedRowId]);
 
-  useLayoutEffect(follow, [rows, calls, empty, follow]);
+  useLayoutEffect(follow, [rows, calls, outsideCalls, empty, follow]);
   useLayoutEffect(() => {
     const row = found && list.current!.querySelector<HTMLElement>("[data-found]");
     if (row) show(row, found.terms);
@@ -464,7 +469,7 @@ function Feed({
       if (composer) layout.style.removeProperty("--chat-composer-height");
     };
   }, [follow, options.composer]);
-  const entries = withCallCards(rows, calls);
+  const entries = withCallCards(rows, calls, outsideCalls);
   const items = groupRows(preferences.timestamps ? withTimeDividers(entries) : entries);
   const message = (row: IdentifiedRow) => (
     <Message
@@ -499,6 +504,14 @@ function Feed({
               renderRow={message}
               onResized={settle}
               onShifted={shift}
+            />
+          ) : item.kind === "outside-call" ? (
+            <OutsideCallCard
+              key={item.id}
+              call={item.call}
+              told={item.told}
+              found={found}
+              onOpen={(callId) => onOpenCall?.(callId)}
             />
           ) : item.kind === "agents" ? (
             <ul
@@ -643,6 +656,9 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   const root = createRoot(container);
   const records = new Map<string, IdentifiedRow>();
   const calls = new Map<string, SessionCall>();
+  let outsideCalls: readonly OutsideCall[] = [];
+  const findCall = (id: string) =>
+    calls.get(id) ?? outsideCalls.find(({ callId }) => callId === id);
   /** The call whose transcript covers the chat. The chat stays laid out, so it keeps its place. */
   let opened:
     | {
@@ -692,7 +708,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   /** Whether the newest row is in view. An open transcript shows it only during its call. */
   function atLatest() {
     const reader = reading();
-    return !searching && shown().pinned() && !(reader && calls.get(reader.callId)?.endedAt);
+    return !searching && shown().pinned() && !(reader && findCall(reader.callId)?.endedAt);
   }
   /** Also reports going back to the chat from the end of a transcript, which was pinned as well. */
   function reportPinned() {
@@ -748,7 +764,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     render();
   }
   function openCall(callId: string) {
-    const call = calls.get(callId);
+    const call = findCall(callId);
     if (!call || reading()) return;
     removeCallView();
     const host = cover("", "Call transcript", closeCall);
@@ -792,7 +808,8 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   function render() {
     if (scheduled || disposed) return;
     scheduled = true;
-    if (options.searchButton) options.searchButton.hidden = !records.size && !calls.size;
+    if (options.searchButton)
+      options.searchButton.hidden = !records.size && !calls.size && !outsideCalls.length;
     queueMicrotask(() => {
       scheduled = false;
       if (disposed) return;
@@ -803,12 +820,13 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
         enteringIds: new Set(enteringIds.keys()),
         updatingIds: new Map(Array.from(updatingIds, ([id, entry]) => [id, entry.phase] as const)),
       };
-      const call = opened && calls.get(opened.callId);
+      const call = opened && findCall(opened.callId);
       root.render(
         <Feed
           {...marks}
           rows={rows}
           calls={cards}
+          outsideCalls={outsideCalls}
           empty={empty}
           options={effectiveOptions}
           follower={chat}
@@ -827,6 +845,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                 <ChatSearch
                   rows={rows}
                   calls={cards}
+                  outsideCalls={outsideCalls}
                   assistantName={assistantName}
                   lastQuery={query}
                   onQuery={(next) => (query = next)}
@@ -846,7 +865,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                 <Feed
                   key={opened.callId}
                   {...marks}
-                  rows={callTranscript(rows, call)}
+                  rows={"turns" in call ? call.turns : callTranscript(rows, call)}
                   calls={[]}
                   empty={call.endedAt ? "Nothing was said on this call." : "Nothing said yet."}
                   options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
@@ -903,7 +922,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       const reader = reading();
       if (typed && isFreshRow(row.createdAt)) {
         closeSearch();
-        if (reader && calls.get(reader.callId)?.endedAt) closeCall();
+        if (reader && findCall(reader.callId)?.endedAt) closeCall();
       }
       if (row.forceScroll) {
         chat.jump();
@@ -919,6 +938,18 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       if (hydrated && !calls.has(call.callId) && isFreshRow(call.startedAt))
         markEntering(cardId(call));
       calls.set(call.callId, call);
+      render();
+    },
+    /**
+     * Shows exactly these calls with other people, which only this screen gets. One that is not
+     * among them any more goes at once, also from an open transcript.
+     */
+    setOutsideCalls(next: readonly OutsideCall[]) {
+      outsideCalls = next;
+      if (opened && !findCall(opened.callId)) {
+        closeCall();
+        removeCallView();
+      }
       render();
     },
     /** Whether a card still waits for the daemon: for its call to end, or for its brief. */
@@ -969,6 +1000,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       hydrated = false;
       records.clear();
       calls.clear();
+      outsideCalls = [];
       query = "";
       found = undefined;
       closeSearch();

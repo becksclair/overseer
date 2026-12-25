@@ -2,15 +2,22 @@ import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { withoutApparition, type SessionCall } from "@overseer/protocol";
 import { ArrowLeft, Phone } from "lucide-react";
 import { plainText } from "./markdown.tsx";
-import { cardId, foldText, isMessage, withCallCards, type IdentifiedRow } from "./model.ts";
+import {
+  cardId,
+  foldText,
+  isMessage,
+  withCallCards,
+  type IdentifiedRow,
+  type OutsideCall,
+} from "./model.ts";
 import { formatDividerLabel } from "./parts.tsx";
 
 /** Something that can be found: a message, a turn or answer of a call, or the call by its brief. */
 export interface Findable {
   /** The row or card that shows it. */
   id: string;
-  source: IdentifiedRow | SessionCall;
-  call?: SessionCall;
+  source: IdentifiedRow | SessionCall | OutsideCall;
+  call?: SessionCall | OutsideCall;
   /** Only the transcript of the call shows it. */
   inTranscript?: boolean;
 }
@@ -19,6 +26,7 @@ export interface Findable {
 export function findables(
   rows: readonly IdentifiedRow[],
   calls: readonly SessionCall[],
+  outsideCalls: readonly OutsideCall[] = [],
 ): Findable[] {
   const places = new Map(rows.map((row, place) => [row, place]));
   const spoken = new Map<string, IdentifiedRow[]>();
@@ -29,9 +37,17 @@ export function findables(
     else spoken.set(row.voiceLeg, [row]);
   }
   const all: Findable[] = [];
-  for (const entry of withCallCards(rows, calls)) {
+  for (const entry of withCallCards(rows, calls, outsideCalls)) {
     if ("role" in entry) {
       if (isMessage(entry)) all.push({ id: entry.id, source: entry });
+      continue;
+    }
+    if (entry.kind === "outside-call") {
+      const { id, call, told } = entry;
+      // The message is found in its place.
+      if (!told) all.push({ id, source: call, call });
+      for (const turn of call.turns)
+        all.push({ id: turn.id, source: turn, call, inTranscript: true });
       continue;
     }
     const { call, answers } = entry;
@@ -56,10 +72,16 @@ function textOf(source: Findable["source"]) {
         ? source.brief.state === "ready"
           ? source.brief.text
           : ""
-        : [
-            plainText(source.role === "assistant" ? withoutApparition(source.text) : source.text),
-            ...(source.assets?.map(({ title }) => title) ?? []),
-          ].join(" ")
+        : "turns" in source
+          ? `${source.title}\n${source.outcome}`
+          : source.speaker
+            ? source.text
+            : [
+                plainText(
+                  source.role === "assistant" ? withoutApparition(source.text) : source.text,
+                ),
+                ...(source.assets?.map(({ title }) => title) ?? []),
+              ].join(" ")
     )
       .replace(/\s+/gu, " ")
       .trim();
@@ -153,16 +175,15 @@ function Result({
   onChoose: () => void;
 }) {
   const at = Date.parse(
-    "brief" in source ? source.startedAt : (source.firstCreatedAt ?? source.createdAt ?? ""),
+    "startedAt" in source ? source.startedAt : (source.firstCreatedAt ?? source.createdAt ?? ""),
   );
   const author =
     "brief" in source
       ? "Brief"
-      : source.role === "user"
-        ? "You"
-        : source.role === "error"
-          ? "Error"
-          : assistantName;
+      : "turns" in source
+        ? "Outcome"
+        : (source.speaker ??
+          (source.role === "user" ? "You" : source.role === "error" ? "Error" : assistantName));
   return (
     <li>
       <button type="button" onClick={onChoose}>
@@ -189,6 +210,7 @@ function Result({
 export function ChatSearch({
   rows,
   calls,
+  outsideCalls,
   assistantName,
   lastQuery,
   onQuery,
@@ -197,6 +219,7 @@ export function ChatSearch({
 }: {
   rows: readonly IdentifiedRow[];
   calls: readonly SessionCall[];
+  outsideCalls: readonly OutsideCall[];
   assistantName: string;
   lastQuery: string;
   onQuery: (query: string) => void;
@@ -208,7 +231,10 @@ export function ChatSearch({
   const [shown, setShown] = useState(PAGE);
   const wanted = useDeferredValue(query);
   const terms = useMemo(() => termsOf(wanted), [wanted]);
-  const all = useMemo(() => findables(rows, calls).toReversed(), [rows, calls]);
+  const all = useMemo(
+    () => findables(rows, calls, outsideCalls).toReversed(),
+    [rows, calls, outsideCalls],
+  );
   // The newest are read first, and those that match are listed while the rest is read.
   const [progress, setProgress] = useState({});
   const read = useMemo(() => all.filter(isRead), [all, progress]);

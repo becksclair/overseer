@@ -476,6 +476,36 @@ describe("mountPhoneInbox controller", () => {
     controller.dispose();
   });
 
+  test("tells the chat what the inbox has, and that it has nothing once it is closed", async () => {
+    const harness = createMountHarness();
+    const seen: (PhoneInboxSnapshot | null)[] = [];
+    const controller = mountPhoneInbox({} as HTMLElement, harness.api, {
+      isOpen: () => true,
+      open() {},
+      input: {} as HTMLTextAreaElement,
+      hasAttachments: () => false,
+      onSnapshot: (snapshot) => seen.push(snapshot),
+    });
+    await settle();
+    const first = seen.at(-1);
+    expect(first?.items.map(({ itemId }) => itemId)).toEqual(["item-1"]);
+    // Out of reach is not deleted.
+    harness.failNextGet();
+    await controller.refresh();
+    expect(seen.at(-1)).toBe(first!);
+    harness.setSnapshot(makeSnapshot({ items: [] }));
+    await controller.refresh();
+    expect(seen.at(-1)?.items).toEqual([]);
+
+    // An answer that is still on its way when access ends stays unseen.
+    const late = controller.refresh();
+    controller.dispose();
+    await late;
+    expect(seen.at(-1)).toBeNull();
+    for (const change of [harness.reply, harness.review, harness.remove])
+      expect(change).not.toHaveBeenCalled();
+  });
+
   test("supports trigger/history toggles and disposes without later updates", async () => {
     roots.reset();
     const harness = createMountHarness();

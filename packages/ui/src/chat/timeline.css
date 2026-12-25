@@ -962,6 +962,12 @@ button[aria-expanded="true"] .chat-call-asked {
   outline-offset: -2px;
 }
 
+.chat-speaker {
+  color: var(--t3-foreground-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
 /* What a search found. A bubble has a shape of its own. */
 .chat-call[data-found],
 .chat-row[data-found]:not(.chat-row--user),

@@ -169,6 +169,7 @@ import {
   mountDraftCard,
   mountPhoneCallPanel,
   mountPhoneInbox,
+  showOutsideCalls,
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountPausedReminders,
@@ -556,6 +557,10 @@ phoneInboxHost = createAndroidPhoneInboxHost({
       hasConversation: (sessionId) =>
         thread.identity?.sessionId === sessionId ||
         catalog.some((item) => item.sessionId === sessionId),
+      onSnapshot: showOutsideCalls(
+        () => thread.identity?.sessionId,
+        (calls) => chatTimeline.setOutsideCalls(calls),
+      ),
     }),
   checkEligibility: phoneInboxEligible,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),

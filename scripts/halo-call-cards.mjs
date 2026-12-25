@@ -306,6 +306,122 @@ export async function proveChatSearch(page, { press, picture, theme }) {
   await view.waitFor({ state: "detached" });
 }
 
+const inMinutes = (minutes) => new Date(Date.now() + minutes * 60_000).toISOString();
+
+/** Shows a call with someone else for as long as the phone inbox has it, and keeps nothing of it. */
+export async function proveCallsWithOthers(page, { press, picture, theme, endAccess }) {
+  const chat = page.locator(".chat-timeline").first();
+  const view = page.locator(".chat-call-view");
+  const { typed } = conversation();
+  const SAID = [
+    ["caller", "Port Ellen Cycles, good morning."],
+    ["assistant", "Hello, I'm calling for a customer. Do you have two bikes for Saturday?"],
+    ["caller", "Two bikes, yes. **Thirty pounds** each, [see here](https://example.org/tandem)."],
+    ["assistant", "Then please keep both until ten o'clock."],
+    ["caller", "Done. Ask for Finlay at the counter."],
+  ];
+  const item = (itemId, sessionId) => ({
+    itemId,
+    kind: "call_summary",
+    priority: "normal",
+    state: "unread",
+    errandId: "errand-" + itemId,
+    callSessionId: "phone-" + itemId,
+    sessionId,
+    title: "Port Ellen Cycles — confirmed",
+    summary: "Two bikes for Saturday, thirty pounds each, kept until ten.",
+    lockScreenSummary: "Phone errand confirmed",
+    openItems: ["Who collects them"],
+    scrubbedTranscript: SAID.map(([role, text], index) => ({
+      id: `${itemId}-${index}`,
+      role,
+      text,
+      createdAt: inMinutes(300 + index / 2),
+    })),
+    actions: [],
+    deepLink: "overseer://phone-inbox/" + itemId,
+    createdAt: inMinutes(303),
+    updatedAt: inMinutes(303),
+    expiresAt: inMinutes(3_000),
+    dedupeKey: itemId,
+  });
+  const setInbox = (...items) =>
+    page.evaluate((snapshot) => window.qaCall.setInbox(snapshot), {
+      items,
+      pendingDecisions: [],
+      unreadCount: items.length,
+      updatedAt: inMinutes(303),
+      recordCalls: false,
+    });
+  const card = chat.locator('[data-call-id="bikes"]');
+  const shot = async (name) => {
+    for (const mode of ["light", "dark"]) {
+      await theme(mode);
+      await page.waitForTimeout(500);
+      await picture(`${name}-${mode}`);
+    }
+  };
+  const event = (args) => page.evaluate((values) => window.qaCall.event(...values), args);
+
+  await event(typed("Could you ask the bike shop about Saturday?", 530));
+  await page.evaluate(() => (window.qaCall.sent.length = 0));
+  await setInbox(item("bikes", SESSION), item("elsewhere", "another"));
+  await card.getByText("Still open: Who collects them").waitFor();
+  assert.equal(await chat.locator('[data-call-id="elsewhere"]').count(), 0);
+  await chat.evaluate((element) => (element.scrollTop = element.scrollHeight));
+  await shot("other-call");
+
+  // What the other person said is shown as it was heard, and cannot format or link anything.
+  await press(card.locator(".chat-call-open"));
+  await view.getByText("**Thirty pounds** each, [see here]").waitFor();
+  assert.equal(await view.locator("[data-row-id]").count(), SAID.length);
+  assert.equal(await view.locator(".chat-prose :is(a, strong, img)").count(), 0);
+  await shot("other-call-transcript");
+  await press(view.getByRole("button", { name: "Back to the chat" }));
+  await view.waitFor({ state: "detached" });
+
+  // The search finds a turn of it like any other.
+  await press(page.getByRole("button", { name: "Search this conversation", exact: true }));
+  await view.getByRole("searchbox").fill("finlay");
+  await view.getByText("1 result", { exact: true }).waitFor();
+  await press(view.locator(".chat-search-results li").getByRole("button"));
+  await view.locator("[data-found]").getByText("Ask for Finlay").waitFor();
+
+  // Its item is deleted while the transcript is open.
+  await setInbox(item("elsewhere", "another"));
+  await view.waitFor({ state: "detached" });
+  await card.waitFor({ state: "detached" });
+  assert.equal(await chat.evaluate((element) => element.inert), false);
+  assert.equal(await page.getByText("Finlay").count(), 0);
+  await chat.getByText("Could you ask the bike shop").waitFor();
+
+  // A message with the outcome leaves the card only what it lacks.
+  await setInbox(item("bikes", SESSION));
+  await card.getByText("Two bikes for Saturday").waitFor();
+  const [type, payload, extra] = typed("Port Ellen Cycles has two bikes.", 545, "assistant");
+  const eventId = "owner-msg:turn:errand-summary:errand-bikes:phone-bikes";
+  await event([type, payload, { ...extra, eventId }]);
+  await card.getByText("Two bikes for Saturday").waitFor({ state: "detached" });
+  await card.getByText("Port Ellen Cycles — confirmed").waitFor();
+  await shot("other-call-told");
+
+  if (endAccess) {
+    await page.evaluate(() => window.qaCall.setInbox(null));
+    await card.waitFor({ state: "detached" });
+  }
+
+  // The device only asked for the inbox. Nothing of the call was sent or stored.
+  const { sent, stored } = await page.evaluate(() => ({
+    sent: window.qaCall.sent.filter((it) => it.type !== "ClientAck"),
+    stored: JSON.stringify([{ ...localStorage }, { ...sessionStorage }]),
+  }));
+  for (const message of sent)
+    assert.deepEqual([message.type, message.action], ["phone_inbox.request", "get"]);
+  const said = JSON.stringify(await page.evaluate(() => window.qaCall.sent)) + stored;
+  for (const word of ["Finlay", "Thirty pounds", "Port Ellen Cycles"])
+    assert(!said.includes(word), `"${word}" stays on the screen`);
+}
+
 /** The desktop app keeps one connection, and moves it between conversations. */
 export async function proveCallsStayInTheirConversation(page) {
   const cards = page.locator(".chat-timeline .chat-call");

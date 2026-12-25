@@ -110,6 +110,7 @@ import {
   lastPersona,
   mountReminderStrip,
   rememberPersona,
+  showOutsideCalls,
   type PlanChecklistPanelApi,
 } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
@@ -627,6 +628,10 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
   input: taskInput,
   hasAttachments: () => composerAttachments.size > 0,
   openLink: (url) => void window.overseer.openLink(url),
+  onSnapshot: showOutsideCalls(
+    () => identity?.sessionId ?? shownSessionId,
+    (calls) => chatTimeline.setOutsideCalls(calls),
+  ),
 });
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.

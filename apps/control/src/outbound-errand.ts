@@ -13,6 +13,7 @@ import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/oper
 import {
   DEFAULT_OWNER_PHONE_NUMBER,
   PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
+  callOutcomeTurnId,
   PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
   REDACTED_PASSPHRASE_MARKER,
   phoneErrandPolicySchema,
@@ -5209,7 +5210,7 @@ export class OutboundErrandOrchestrator {
             const delivery = await this.#options.deliverOwnerChat({
               sessionId: active.originatingSessionId,
               text: chatPayload,
-              turnId: `errand-summary:${active.errandId}:${active.phoneSessionId}`,
+              turnId: callOutcomeTurnId("summary", active.errandId, active.phoneSessionId),
               urgency: outcome.status === "escalated" ? "high" : "normal",
               offFullLine: true,
             });
@@ -5756,10 +5757,11 @@ export class OutboundErrandOrchestrator {
             const delivery = await this.#options.deliverOwnerChat({
               sessionId: updatedErrand.originatingSessionId,
               text: chatText,
-              turnId:
-                isResolved && !legacyReplay
-                  ? `errand-callback:${updatedErrand.errandId}:resolved`
-                  : `errand-callback:${updatedErrand.errandId}:${input.phoneSessionId}`,
+              turnId: callOutcomeTurnId(
+                "callback",
+                updatedErrand.errandId,
+                isResolved && !legacyReplay ? "resolved" : input.phoneSessionId,
+              ),
               urgency: isResolved ? "normal" : "high",
               offFullLine: true,
             });

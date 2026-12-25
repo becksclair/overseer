@@ -97,6 +97,28 @@ test("assistant messages use the configured assistant name", () => {
   expect(html).toContain('aria-label="Marta"');
 });
 
+test("words from a call with someone else name their speaker and are never formatted", () => {
+  const html = renderToStaticMarkup(
+    <Message
+      row={{
+        id: "o1",
+        role: "assistant",
+        speaker: "Caller",
+        text: "**Free**, [see here](https://example.org) <img src=x>",
+      }}
+      options={{ assistantName: "Kate" }}
+      copy={false}
+      entering={false}
+      actionsVisible={false}
+      onRevealActions={() => {}}
+      onDismissActions={() => {}}
+    />,
+  );
+  expect(html).toContain('aria-label="Caller"');
+  expect(html).toContain(">Caller</div>");
+  expect(html).toContain("**Free**, [see here](https://example.org) &lt;img src=x&gt;");
+});
+
 test("mountChatTimeline updates the assistant author label live without remounting", async () => {
   const container = {
     textContent: "",
@@ -251,7 +273,7 @@ const given = (...events: string[][]) =>
 /** What the chat shows, and the rows of each answer in the card. */
 const placed = (rows: readonly IdentifiedRow[], known: SessionCall) => {
   const entries = withCallCards(rows, [known]);
-  const inCard = entries.flatMap((entry) => ("role" in entry ? [] : entry.answers));
+  const inCard = entries.flatMap((entry) => ("answers" in entry ? entry.answers : []));
   return {
     chat: shape(entries).filter((id) => id !== "call:call"),
     card: inCard.map((answer) => answer.rows.map(({ id }) => id)),
@@ -456,7 +478,7 @@ test("a call card shows its time, then its brief, and offers a retry when it fai
         if (asked.length === 1) throw new Error("offline");
       },
     },
-    { effects: true },
+    { effects: true, nested: true },
   );
   card.fire("chat-call-open", "onClick");
   expect(opened).toEqual(["c1"]);

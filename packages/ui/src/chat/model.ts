@@ -28,6 +28,8 @@ export interface ChatTimelineRow {
   assets?: readonly ChatAsset[];
   /** The leg that carried these words, for a turn spoken on a call. */
   voiceLeg?: string;
+  /** Who said this on a call with someone else. The words are shown as they are, never as Markdown. */
+  speaker?: string;
 }
 
 export interface GithubPreview {
@@ -92,12 +94,33 @@ export interface CallCard {
   call: SessionCall;
   answers: CallAnswer[];
 }
-export type FeedEntry = IdentifiedRow | TimeDivider | CallCard;
+/** A call between the assistant and someone else, from the phone inbox. */
+export interface OutsideCall {
+  callId: string;
+  /** Who it was with. */
+  title: string;
+  /** When the first and the last words were said, which is what the inbox knows. */
+  startedAt: string;
+  endedAt: string;
+  outcome: string;
+  /** The messages that tell the outcome as well. */
+  toldIn: readonly string[];
+  turns: readonly IdentifiedRow[];
+}
+export interface OutsideCallCard {
+  kind: "outside-call";
+  id: string;
+  call: OutsideCall;
+  /** The chat shows a message with the outcome. */
+  told: boolean;
+}
+export type FeedEntry = IdentifiedRow | TimeDivider | CallCard | OutsideCallCard;
 type AgentGroup = { kind: "agents"; rows: (IdentifiedRow & { subagent: OperatorSubagent })[] };
 export type FeedItem =
   | AgentGroup
   | TimeDivider
   | CallCard
+  | OutsideCallCard
   | { kind: "row"; row: IdentifiedRow }
   | { kind: "work"; rows: IdentifiedRow[]; taskId?: string };
 
@@ -108,7 +131,7 @@ export const foldText = (text: string) =>
     .replace(/\p{M}+/gu, "")
     .toLowerCase();
 
-export const cardId = ({ callId }: SessionCall) => `call:${callId}`;
+export const cardId = ({ callId }: Pick<SessionCall, "callId">) => `call:${callId}`;
 
 /** Whether the row shows what someone said or sent, and not only that work went on. */
 export const isMessage = ({ role, subagent, assets }: ChatTimelineRow) =>
@@ -174,26 +197,34 @@ function callAnswers(rows: readonly IdentifiedRow[], calls: readonly SessionCall
 /**
  * Puts one card where each call began, in place of what was spoken on it and of the written answers
  * it was given to tell. Everything else that happened during the call keeps its own place. Without
- * the call, all of it stays as it was.
+ * the call, all of it stays as it was. A call with someone else gets a card and replaces nothing.
  */
 export function withCallCards(
   rows: readonly IdentifiedRow[],
   calls: readonly SessionCall[],
-): (IdentifiedRow | CallCard)[] {
+  outsideCalls: readonly OutsideCall[] = [],
+): (IdentifiedRow | CallCard | OutsideCallCard)[] {
   const spoken = new Set(calls.flatMap((call) => call.legs));
   const { answers, taken } = callAnswers(rows, calls);
-  const waiting = calls.toSorted((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
-  const result: (IdentifiedRow | CallCard)[] = [];
+  const told = outsideCalls.length ? new Set(rows.map(({ id }) => id)) : undefined;
+  const waiting: (CallCard | OutsideCallCard)[] = [
+    ...calls.map((call) => ({
+      kind: "call" as const,
+      id: cardId(call),
+      call,
+      answers: answers.get(call.callId) ?? [],
+    })),
+    ...outsideCalls.map((call) => ({
+      kind: "outside-call" as const,
+      id: cardId(call),
+      call,
+      told: call.toldIn.some((id) => told!.has(id)),
+    })),
+  ].toSorted((a, b) => Date.parse(a.call.startedAt) - Date.parse(b.call.startedAt));
+  const result: (IdentifiedRow | CallCard | OutsideCallCard)[] = [];
   const cardsThrough = (time: number) => {
-    while (waiting.length && Date.parse(waiting[0]!.startedAt) <= time) {
-      const call = waiting.shift()!;
-      result.push({
-        kind: "call",
-        id: cardId(call),
-        call,
-        answers: answers.get(call.callId) ?? [],
-      });
-    }
+    while (waiting.length && Date.parse(waiting[0]!.call.startedAt) <= time)
+      result.push(waiting.shift()!);
   };
   for (const row of rows) {
     if ((row.voiceLeg !== undefined && spoken.has(row.voiceLeg)) || taken.has(row.id)) continue;
@@ -226,7 +257,7 @@ export function callTranscript(
  * from an earlier day than `today` also shows its day.
  */
 export function withTimeDividers(
-  entries: readonly (IdentifiedRow | CallCard)[],
+  entries: readonly (IdentifiedRow | CallCard | OutsideCallCard)[],
   today: Date = new Date(),
 ): FeedEntry[] {
   const result: FeedEntry[] = [];
@@ -251,7 +282,7 @@ export function withTimeDividers(
 
 export function groupRows(
   rows: readonly IdentifiedRow[],
-): Exclude<FeedItem, TimeDivider | CallCard>[];
+): Exclude<FeedItem, TimeDivider | CallCard | OutsideCallCard>[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[];
 export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   const result: FeedItem[] = [];
@@ -263,8 +294,8 @@ export function groupRows(entries: readonly FeedEntry[]): FeedItem[] {
   }
   for (const entry of entries) {
     if (!("role" in entry)) {
-      if (entry.kind === "call") push(entry);
-      else dividers.push(entry);
+      if (entry.kind === "time") dividers.push(entry);
+      else push(entry);
       continue;
     }
     const row = entry;

@@ -26,6 +26,7 @@ import {
   type AnalysisActionClientMessage,
   computerUseControlSchema,
   desktopSpeechSchema,
+  ownerMessageEventId,
   type CallConnectLatencySample,
   type CallConnectLatencySummary,
   type CallConnectSurface,
@@ -8201,7 +8202,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
 
       const deterministicEventId = input.turnId?.trim()
-        ? `owner-msg:turn:${input.turnId.trim().slice(0, 200)}`
+        ? ownerMessageEventId(input.turnId)
         : undefined;
       if (deterministicEventId) {
         const existing = ledger.findSessionEventById(deterministicEventId);

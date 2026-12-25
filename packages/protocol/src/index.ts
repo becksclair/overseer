@@ -657,6 +657,8 @@ export {
   phoneInboxItemSchema,
   phoneInboxItemStateSchema,
   phoneInboxPrioritySchema,
+  callOutcomeTurnId,
+  ownerMessageEventId,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,

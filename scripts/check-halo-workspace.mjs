@@ -13,6 +13,7 @@ import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
 import {
   proveCallCards,
   proveCallsStayInTheirConversation,
+  proveCallsWithOthers,
   proveChatSearch,
 } from "./halo-call-cards.mjs";
 
@@ -131,6 +132,11 @@ function installDesktop(data) {
     connects: [],
     hold: undefined,
     refuse: undefined,
+    /** What the phone inbox has from now on. */
+    setInbox(snapshot) {
+      qa.inbox = snapshot;
+      qa.receive({ type: "phone_inbox.changed" });
+    },
     drop: () => dropped(JSON.stringify({ connected: false })),
     receive: (message) => receive(JSON.stringify(message)),
     event: (type, payload, extra) =>
@@ -200,7 +206,7 @@ function installDesktop(data) {
         if (name === "appearance.set") return void (window.chosenAppearance = value);
         if (path[0] === "control" && control[path[1]]) return control[path[1]](value);
         if (/^on[A-Z]/.test(path.at(-1))) return () => {};
-        const body = available[name];
+        const body = name === "phoneInbox.getSnapshot" ? qa.inbox : available[name];
         return Promise.resolve(
           body
             ? { available: true, body: structuredClone(body) }
@@ -424,6 +430,7 @@ try {
     ...phone,
   });
   await proveChatSearch(page, phone);
+  await proveCallsWithOthers(page, { ...phone, endAccess: true });
 
   const desktop = await browser.newPage({
     viewport: { width: 1194, height: 834 },
@@ -493,6 +500,7 @@ try {
     ...window,
   });
   await proveChatSearch(desktop, window);
+  await proveCallsWithOthers(desktop, window);
   await proveCallsStayInTheirConversation(desktop);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "phone, iPad and desktop passed. Screenshots in", output);
