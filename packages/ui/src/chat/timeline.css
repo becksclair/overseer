@@ -789,6 +789,8 @@ dialog.chat-asset-card:modal .chat-block-toolbar {
   line-height: 1.3;
 }
 .chat-call-heading strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
   color: var(--t3-foreground);
   font-size: 0.95rem;
   font-weight: 600;
@@ -960,6 +962,131 @@ button[aria-expanded="true"] .chat-call-asked {
 .chat-call-scroll:focus-visible {
   outline: 2px solid var(--t3-focus);
   outline-offset: -2px;
+}
+
+.chat-prose[data-verbatim] {
+  white-space: pre-line;
+}
+.chat-speaker {
+  color: var(--t3-foreground-muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+/* What a search found. A bubble has a shape of its own. */
+.chat-call[data-found],
+.chat-row[data-found]:not(.chat-row--user),
+.chat-row[data-found] > .chat-bubble {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 3px;
+}
+.chat-row--user[data-found] {
+  outline: 0;
+}
+.chat-row[data-found]:not(.chat-row--user) {
+  border-radius: 0.5rem;
+}
+
+.chat-timeline .chat-call-bar input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.75rem;
+  box-sizing: border-box;
+  padding: 0 0.5rem;
+  border: 0;
+  color: var(--t3-foreground);
+  background: transparent;
+  font: inherit;
+  /* A smaller field makes iOS zoom in. */
+  font-size: 1rem;
+}
+.chat-timeline .chat-call-bar input::placeholder {
+  color: var(--t3-foreground-muted);
+  opacity: 1;
+}
+.chat-timeline .chat-call-bar input:focus-visible {
+  outline: 0;
+}
+/* Browsers draw their own cross in a color of their own. */
+.chat-call-bar input::-webkit-search-cancel-button {
+  appearance: none;
+  width: 2rem;
+  height: 2.75rem;
+  background: var(--t3-foreground-muted);
+  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>')
+    center / 1.1rem no-repeat;
+  cursor: pointer;
+}
+.chat-call-bar:has(input:focus-visible) {
+  border-bottom-color: var(--t3-focus);
+}
+.chat-search ~ button {
+  display: none;
+}
+.chat-search-results {
+  box-sizing: border-box;
+  width: min(100%, 52rem);
+  margin: 0 auto;
+  padding: 0.5rem clamp(0.5rem, 3vw, 1.25rem) calc(var(--chat-composer-height, 0px) + 0.8rem);
+}
+.chat-search-results > p {
+  margin: 0.35rem 0.6rem;
+  color: var(--t3-foreground-muted);
+  font-size: 0.875rem;
+}
+.chat-search-results > ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.chat-search-results > ul > li + li {
+  border-top: 1px solid var(--t3-border);
+}
+.chat-timeline .chat-search-results li > button {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.65rem 0.6rem;
+  text-align: start;
+  line-height: 1.4;
+}
+.chat-timeline .chat-search-results li > button:active:not(:disabled) {
+  transform: none;
+}
+.chat-search-origin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.1rem 0.5rem;
+  color: var(--t3-foreground-muted);
+  font-size: 0.8125rem;
+}
+.chat-timeline .chat-search-origin svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+.chat-search-origin strong {
+  color: var(--t3-foreground);
+  font-weight: 600;
+}
+.chat-search-excerpt {
+  display: block;
+  color: var(--t3-foreground);
+  font-size: 0.9375rem;
+  overflow-wrap: anywhere;
+}
+.chat-search-excerpt mark {
+  border-radius: 0.2rem;
+  color: inherit;
+  background: color-mix(in srgb, var(--t3-focus) 32%, transparent);
+}
+.chat-timeline .chat-search-more {
+  display: block;
+  min-height: 2.75rem;
+  margin: 0.5rem auto 0;
+  padding-inline: 1rem;
+  color: var(--t3-primary-text);
+  font-weight: 600;
 }
 
 @media (prefers-reduced-motion: no-preference) {

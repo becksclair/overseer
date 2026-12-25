@@ -1,4 +1,6 @@
 import {
+  callQuestionTurnId,
+  ownerMessageEventId,
   voiceTurnLeg,
   voiceWorkStatusLabel,
   type VoiceWorkStatus,
@@ -57,6 +59,23 @@ export function createHeldTasks() {
   };
 }
 
+const CALL_QUESTION_ID = ownerMessageEventId(callQuestionTurnId(""));
+
+/** What the daemon wrote about a call. The assistant did not say it. */
+function callReport(eventId: string, text: string) {
+  const end = text.indexOf("\n");
+  if (end < 0 || !eventId.startsWith(CALL_QUESTION_ID))
+    return { speaker: "Call report", text, verbatim: true as const };
+  // Of the heading for the models, only the urgency and who the call is with are left: "… (Name):".
+  const name = text.indexOf(" (");
+  const question = text.startsWith("[URGENT] ") ? "Urgent question" : "Question";
+  return {
+    speaker: `${question} about a call${name >= 0 ? text.slice(name, end - 1) : ""}`,
+    text: text.slice(end + 1),
+    verbatim: true as const,
+  };
+}
+
 /** The same persisted event produces the same rows during live delivery and replay. */
 export function createChatProjection() {
   let activeTaskId: string | undefined;
@@ -102,8 +121,19 @@ export function createChatProjection() {
           if (parts) parts.push(event.payload.text);
           else replies.set(taskId, [event.payload.text]);
         }
-        if (event.payload.displayed) return [];
-        return [{ ...key, ...spoken, taskId, role: "assistant", text: event.payload.text }];
+        // The daemon wrote it for this screen, or a TaskDisplay showed it.
+        const { text, displayed } = event.payload;
+        if (displayed && event.source !== "system") return [];
+        return [
+          {
+            ...key,
+            ...spoken,
+            taskId,
+            role: "assistant",
+            text,
+            ...(displayed && callReport(event.eventId, text)),
+          },
+        ];
       }
       case "TaskDisplay":
         return [

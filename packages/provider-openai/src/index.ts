@@ -1045,6 +1045,8 @@ type ActiveCall = {
   analysisOrder?: Promise<void>;
   /** Tracks whether provider VAD most recently reported user speech_stopped for the active utterance. */
   userSpeechStopped?: boolean;
+  /** The caller's last turn ended inside a sound note, like "[laugh". */
+  insideSoundNote?: boolean;
   pendingAnalysisInstructions?: Array<{
     content: string;
     scene?: boolean;
@@ -3734,6 +3736,22 @@ export class OpenAiLiveGateway {
     if (call.open.assistant) this.finishTurn(call, "assistant", "interrupted");
   }
 
+  /**
+   * The transcriber writes sounds like "[laugh ]" between the words, and a turn can end inside one.
+   * What is left of it is closed here and taken off the next turn. After "[laugh Yes, please" the
+   * transcriber may only have forgotten the end, so everything there stays as it is. A pause inside the
+   * word itself, "[la" and "ugh ]", is not repaired: "ugh" may be a word of its own.
+   */
+  private withWholeSoundNotes(call: ActiveCall, turn: OpenTurn): string {
+    let text = turn.text.trim();
+    if (!text) return text;
+    // Without any words, work that was handed over with this turn would have no request.
+    if (call.insideSoundNote && text.startsWith("]") && (text !== "]" || !turn.delegationId))
+      text = text.slice(1).trimStart();
+    call.insideSoundNote = text.lastIndexOf("[") > text.lastIndexOf("]");
+    return text.replace(/\[[^\s[\]]+$/u, "$&]");
+  }
+
   private finishTurn(
     call: ActiveCall,
     role: "user" | "assistant",
@@ -3766,7 +3784,7 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
-    const text = turn.text.trim();
+    const text = role === "user" ? this.withWholeSoundNotes(call, turn) : turn.text.trim();
     if (!text || recall || turn.analysis || call.privateExit || turn.analysisForgotten)
       this.discardOverlap(call, turn);
     if (role === "user" && (!text || recall))

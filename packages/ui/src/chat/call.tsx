@@ -13,7 +13,13 @@ import { flushSync } from "react-dom";
 import type { SessionCall } from "@overseer/protocol";
 import { ArrowLeft, ChevronRight, Phone, PhoneCall } from "lucide-react";
 import { formatCallTime } from "../call-cost.ts";
-import type { CallAnswer, IdentifiedRow } from "./model.ts";
+import {
+  cardId,
+  type CallAnswer,
+  type Found,
+  type IdentifiedRow,
+  type OutsideCall,
+} from "./model.ts";
 
 const AnswerOpening = lazy(async () => ({
   default: (await import("./markdown.tsx")).AnswerOpening,
@@ -34,11 +40,11 @@ function useNow(ticking: boolean) {
 }
 
 /** When the call began and how long it lasted. A running time is not read out every second. */
-function CallTimes({ call, day }: { call: SessionCall; day?: boolean }) {
+function CallTimes({ call, day }: { call: SessionCall | OutsideCall; day?: boolean }) {
   const live = call.endedAt === null;
   const now = useNow(live);
   const started = new Date(call.startedAt);
-  const lasted = formatCallTime((live ? now : Date.parse(call.endedAt!)) - started.getTime());
+  const lasted = (live ? now : Date.parse(call.endedAt!)) - started.getTime();
   return (
     <span className="chat-call-times">
       <time dateTime={call.startedAt}>
@@ -48,24 +54,90 @@ function CallTimes({ call, day }: { call: SessionCall; day?: boolean }) {
           minute: "2-digit",
         })}
       </time>
-      <span aria-hidden={live || undefined}> · {lasted}</span>
+      {/* Nothing or only one thing was said on a call with someone else. */}
+      {(!("turns" in call) || lasted > 0) && (
+        <span aria-hidden={live || undefined}> · {formatCallTime(lasted)}</span>
+      )}
     </span>
   );
 }
 
-const callTitle = (call: SessionCall) => (call.endedAt === null ? "On call" : "Voice call");
+const callTitle = (call: SessionCall | OutsideCall) =>
+  "turns" in call ? call.title : call.endedAt === null ? "On call" : "Voice call";
+
+/** The line that names a call and opens its transcript. */
+function CallOpener({
+  call,
+  onOpen,
+}: {
+  call: SessionCall | OutsideCall;
+  onOpen: (callId: string) => void;
+}) {
+  return (
+    <button type="button" className="chat-call-open" onClick={() => onOpen(call.callId)}>
+      <span className="chat-call-icon" aria-hidden="true">
+        {call.endedAt === null ? <PhoneCall /> : <Phone />}
+      </span>
+      <span className="chat-call-heading">
+        <strong dir="auto">{callTitle(call)}</strong> <CallTimes call={call} />
+      </span>
+      <span className="chat-call-more">
+        Transcript
+        <ChevronRight aria-hidden="true" />
+      </span>
+    </button>
+  );
+}
+
+/** A call with someone else: who and when, and how it ended if no message in the chat tells it. */
+export function OutsideCallCard({
+  call,
+  told,
+  found,
+  onOpen,
+}: {
+  call: OutsideCall;
+  told: boolean;
+  found?: Found;
+  onOpen: (callId: string) => void;
+}) {
+  return (
+    <article
+      className="chat-call"
+      aria-label={`Phone call: ${call.title}`}
+      data-call-id={call.callId}
+      data-found={found?.id === cardId(call) || undefined}
+      tabIndex={found?.id === cardId(call) ? -1 : undefined}
+    >
+      <CallOpener call={call} onOpen={onOpen} />
+      {!told && (
+        <p className="chat-call-brief" dir="auto">
+          {call.outcome}
+        </p>
+      )}
+    </article>
+  );
+}
 
 /** One answer on one line: what was asked if that fits there, otherwise how the answer begins. */
 function Answer({
   answer: { request, rows },
+  found,
   renderRow,
   onResized,
 }: {
   answer: CallAnswer;
+  /** A search led to this answer. */
+  found?: object;
   renderRow: (row: IdentifiedRow) => ReactNode;
   onResized: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [openedFor, setOpenedFor] = useState<object>();
+  if (found && found !== openedFor) {
+    setOpenedFor(found);
+    setOpen(true);
+  }
   const [fits, setFits] = useState(true);
   const asked = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -153,6 +225,7 @@ export function CallCard({
   call,
   answers,
   entering,
+  found,
   onOpen,
   onRetry,
   renderRow,
@@ -162,6 +235,8 @@ export function CallCard({
   call: SessionCall;
   answers: readonly CallAnswer[];
   entering?: boolean;
+  /** Where a search led, which can be this card or an answer in it. */
+  found?: Found;
   onOpen: (callId: string) => void;
   onRetry?: (callId: string) => Promise<void>;
   renderRow: (row: IdentifiedRow) => ReactNode;
@@ -175,6 +250,8 @@ export function CallCard({
   const [failed, setFailed] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const list = useRef<HTMLUListElement>(null);
+  const foundAt = answers.findIndex(({ rows }) => rows.some(({ id }) => id === found?.id));
+  if (foundAt >= FIRST_ANSWERS && !showAll) setShowAll(true);
   // Every answer from the daemon is a new call object, also when the brief failed again.
   useEffect(() => setAsking(false), [call]);
 
@@ -203,19 +280,10 @@ export function CallCard({
       data-call-id={call.callId}
       data-live={live || undefined}
       data-entering={entering || undefined}
+      data-found={found?.id === cardId(call) || undefined}
+      tabIndex={found?.id === cardId(call) ? -1 : undefined}
     >
-      <button type="button" className="chat-call-open" onClick={() => onOpen(call.callId)}>
-        <span className="chat-call-icon" aria-hidden="true">
-          {live ? <PhoneCall /> : <Phone />}
-        </span>
-        <span className="chat-call-heading">
-          <strong>{callTitle(call)}</strong> <CallTimes call={call} />
-        </span>
-        <span className="chat-call-more">
-          Transcript
-          <ChevronRight aria-hidden="true" />
-        </span>
-      </button>
+      <CallOpener call={call} onOpen={onOpen} />
       {!live && call.brief.state === "ready" && (
         <p className="chat-call-brief" dir="auto">
           {call.brief.text}
@@ -241,8 +309,14 @@ export function CallCard({
       )}
       {answers.length > 0 && (
         <AnswerList list={list} call={call} onShifted={onShifted}>
-          {(showAll ? answers : answers.slice(0, FIRST_ANSWERS)).map((answer) => (
-            <Answer key={answer.id} answer={answer} renderRow={renderRow} onResized={onResized} />
+          {(showAll ? answers : answers.slice(0, FIRST_ANSWERS)).map((answer, index) => (
+            <Answer
+              key={answer.id}
+              answer={answer}
+              found={index === foundAt ? found : undefined}
+              renderRow={renderRow}
+              onResized={onResized}
+            />
           ))}
           {!showAll && answers.length > FIRST_ANSWERS && (
             <li>
@@ -258,16 +332,26 @@ export function CallCard({
 }
 
 /** Names the call whose transcript covers the chat, and leads back. */
-export function CallBar({ call, onBack }: { call: SessionCall; onBack: () => void }) {
+export function CallBar({
+  call,
+  autoFocus,
+  onBack,
+}: {
+  call: SessionCall | OutsideCall;
+  autoFocus: boolean;
+  onBack: () => void;
+}) {
   const back = useRef<HTMLButtonElement>(null);
-  useEffect(() => back.current?.focus({ preventScroll: true }), []);
+  useEffect(() => {
+    if (autoFocus) back.current?.focus({ preventScroll: true });
+  }, []);
   return (
     <>
       <button type="button" ref={back} aria-label="Back to the chat" onClick={onBack}>
         <ArrowLeft aria-hidden="true" />
       </button>
       <span className="chat-call-heading">
-        <strong>{callTitle(call)}</strong> <CallTimes call={call} day />
+        <strong dir="auto">{callTitle(call)}</strong> <CallTimes call={call} day />
       </span>
     </>
   );

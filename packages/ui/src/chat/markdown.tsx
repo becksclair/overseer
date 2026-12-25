@@ -336,6 +336,23 @@ export function ChatMarkdown({
 
 const words = (node: Nodes): string =>
   node.type === "text" ? node.value : "children" in node ? node.children.map(words).join("") : "";
+
+/** What can format text, wherever it stands or at the beginning of a line. */
+const MARKUP = /[*_`~[\]<>\\&#|$]|^\s*(?:[-+=]|\d+[.)])/mu;
+
+/** The words that the reader sees, without the signs that format them. */
+export function plainText(text: string): string {
+  if (!MARKUP.test(text)) return text;
+  let plain = "";
+  Markdown({
+    children: text,
+    remarkPlugins: [remarkGfm, remarkMath],
+    rehypePlugins: [() => (tree: Root) => void (plain = words(tree))],
+    skipHtml: true,
+  });
+  return plain;
+}
+
 const hasLink = (node: Nodes): boolean =>
   (node.type === "element" && node.tagName === "a") ||
   ("children" in node && node.children.some(hasLink));

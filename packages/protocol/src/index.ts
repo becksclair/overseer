@@ -658,6 +658,9 @@ export {
   phoneInboxItemSchema,
   phoneInboxItemStateSchema,
   phoneInboxPrioritySchema,
+  callOutcomeTurnId,
+  callQuestionTurnId,
+  ownerMessageEventId,
   phoneInboxSnapshotSchema,
   phoneInboxWsRequestSchema,
   phoneInboxWsResponseSchema,
@@ -2083,6 +2086,12 @@ const eventPayloadSchemas = {
     text: z.string(),
     /** What an operator left for the voice alone. It is no part of what the owner reads. */
     forVoice: z.string().min(1).optional(),
+    /**
+     * From the operator: a TaskDisplay already showed this reply, so the chat does not repeat it.
+     * From `system`: the daemon wrote it for the owner's screen, often with the words of someone
+     * else, and the chat shows it. Either way this event stays out of shared history, call
+     * records, recaps and memory.
+     */
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
   }),
