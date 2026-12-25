@@ -4,7 +4,9 @@ import { describe, expect, test } from "bun:test";
 import { holdCredentialRead } from "@overseer/brain-operator/testing/credential-reads";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
-import { task } from "./brain-driver-fixture.ts";
+import { developmentCollective, task } from "./brain-driver-fixture.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
+import { HindsightReceipts } from "./hindsight-receipts.ts";
 import {
   ADDITION,
   cancel,
@@ -21,6 +23,7 @@ import { reset as resetSource } from "./main-conversation-fixture.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { recordedSources } from "./source-labels.ts";
 
 const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
 const SECOND = "And feed the cat";
@@ -350,8 +353,19 @@ test.each([false, true])(
   "a restart just before the end keeps every reply (a second addition was on its way: %p)",
   async (isMore) => {
     const sending = gate();
+    const bank = developmentCollective();
+    const errors: unknown[] = [];
+    const openMemory = ({ database }: Ledger) =>
+      configureHindsight(
+        database,
+        bank.environment,
+        (error) => void errors.push(error),
+        "development",
+        bank.transport.bind(bank),
+      )!;
     const running = await runningTask({
       sendAddition: (text) => (text === SECOND ? sending.wait() : undefined),
+      beforeFirst: (ledger) => openMemory(ledger).close(),
     });
     await running.add();
     const more = isMore ? running.add(SECOND) : undefined;
@@ -364,16 +378,43 @@ test.each([false, true])(
     await more;
     await running.close();
 
-    const next = await restarted(running, path);
-    try {
-      const { text } = await next.ending();
-      expect(text).toBe(
-        ["Looked at it.", `Echo: ${ADDITION}`, ...(isMore ? [additionUnconfirmed] : [])].join(
-          "\n\n",
-        ),
-      );
-    } finally {
-      await next.close();
+    // Memory runs in both daemons that follow, and the second one starts like the first.
+    const copies = [path, `${running.directory}/second.sqlite`];
+    for (const [index, copy] of copies.entries()) {
+      const next = await restarted(running, copy);
+      const { ledger } = next;
+      const memory = openMemory(ledger);
+      const stop = startLedgerCapture(ledger, memory, () => void errors.push("not started"));
+      try {
+        const { text } = await next.ending();
+        expect(text).toBe(
+          ["Looked at it.", `Echo: ${ADDITION}`, ...(isMore ? [additionUnconfirmed] : [])].join(
+            "\n\n",
+          ),
+        );
+        // The replies come back with what they drew on, and the daemon's own notice has no label.
+        const sources = recordedSources(ledger.database, SESSION, taskIdOf(ledger));
+        expect(sources).toMatchObject([{ kind: "calendar" }, { kind: "session" }]);
+
+        const last = ledger.brainTranscripts.transcripts.load(`${SESSION}/1`).length;
+        const receipts = new HindsightReceipts(ledger.database);
+        const cursor = () => receipts.cursor({ sessionId: SESSION, threadGeneration: 1 });
+        await until(() => cursor() >= last || errors.length > 0);
+        expect(errors).toEqual([]);
+        const saved = bank.records
+          .map((record) => record.text)
+          .filter((content) => content.startsWith("OVERSEER SOURCES"));
+        expect(saved.map((content) => content.split("\n").slice(1).join("\n"))).toEqual([
+          "Looked at it.",
+          `Echo: ${ADDITION}`,
+        ]);
+        for (const content of saved) expect(content).toContain('{"kind":"calendar"}');
+      } finally {
+        await stop();
+        await memory.close();
+        if (index === 0) ledger.database.run("VACUUM INTO ?", [copies[1]!]);
+        await next.close();
+      }
     }
   },
 );

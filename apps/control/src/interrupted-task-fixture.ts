@@ -3,7 +3,11 @@
  * interrupts. Shared by the tests of what a restart does with such a task.
  */
 import { join } from "node:path";
-import type { OperatorAction, OperatorManagerContract } from "@overseer/operator-contract";
+import type {
+  OperatorAction,
+  OperatorDispatchContext,
+  OperatorManagerContract,
+} from "@overseer/operator-contract";
 import { connect, daemonParts } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
@@ -14,6 +18,8 @@ import type { OperatorRuntimeOptions } from "./runtime.ts";
 export const FIRST = "Look at the surprise";
 export const ADDITION = "Also water the ferns";
 export const SESSION = "voice-1";
+/** What the first request reads, of another session. */
+export const SURPRISE = "A marzipan boat.";
 
 export const endings = (ledger: Ledger) =>
   ledger
@@ -51,7 +57,7 @@ export async function runningTask({
   options,
 }: {
   first?: string;
-  sendAddition?: (text: string) => unknown;
+  sendAddition?: (text: string, context?: OperatorDispatchContext) => unknown;
   answered?: () => unknown;
   beforeFirst?: (ledger: Ledger) => unknown;
   options?: Partial<OperatorRuntimeOptions>;
@@ -66,7 +72,7 @@ export async function runningTask({
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = async (action: OperatorAction, context) => {
         const isAddition = action.kind === "prompt" && action.delivery === "steer";
-        if (isAddition) await sendAddition?.(action.text);
+        if (isAddition) await sendAddition?.(action.text, context);
         const result = await dispatch(action, context);
         if (isAddition) await answered?.();
         return result;
@@ -82,7 +88,11 @@ export async function runningTask({
   const owner = await connect(runtime.port!, SESSION, { type: "start", owner: "desktop" });
   await openCall(runtime, SESSION, owner.epoch, { sessionChannel: "standard" });
   startSession(ledger, "source");
-  const { pointerId } = saveCall(ledger, "source", "a surprise", { summary: "A marzipan boat." });
+  const { pointerId } = saveCall(ledger, "source", "a surprise", {
+    summary: SURPRISE,
+    trusted: false,
+    sources: [{ kind: "calendar" }],
+  });
   const call = (
     providerCallId: string,
     name: "delegate_to_operator" | "steer_operator" | "cancel_operator_task",

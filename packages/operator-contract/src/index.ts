@@ -423,6 +423,11 @@ export type OperatorDispatchContext = {
   usageCall?: { voiceSessionId: string; logicalCallId: string };
   /** The owner's call that is up now. What was read during it stays in the context until it ends. */
   callId?: string;
+  /**
+   * The command of the request that this prompt goes on with, as an addition or a retry does. What
+   * was read for that request stays in the context.
+   */
+  continues?: string;
   tools?: OperatorToolBinding;
   uploads?: OperatorUploads;
   /** Same-task voice binding, only for a steer that misses the running turn. */

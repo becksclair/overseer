@@ -1794,6 +1794,7 @@ class BrainOperator implements OperatorContract {
         background,
         uploads,
         callId,
+        continues,
       } = context ?? {};
       const attribution =
         context?.usageCall ??
@@ -1812,6 +1813,7 @@ class BrainOperator implements OperatorContract {
           voiceSteerTools,
           background,
           uploads,
+          continues,
           callId,
         ),
       );
@@ -1978,6 +1980,7 @@ class BrainOperator implements OperatorContract {
     voiceSteerTools?: OperatorToolBinding,
     lateBackground?: OperatorDispatchContext["background"],
     uploads?: OperatorUploads,
+    request: string = action.commandId,
     callId?: string,
   ): Promise<OperatorResult> {
     const { commandId } = action;
@@ -2218,7 +2221,11 @@ class BrainOperator implements OperatorContract {
           this.#drawnOn.add("kept-out");
         }
         const idle = !this.#running;
-        const reading: Reading = { ...(callId && { callId }), ...(canPeek && { stubs: true }) };
+        const reading: Reading = {
+          request,
+          ...(callId && { callId }),
+          ...(canPeek && { stubs: true }),
+        };
         try {
           // Admitted durably before anything is accepted or sent, with whether memory may keep it.
           // An idle thread starts the run in the same record, so the receipt and the run agree.
@@ -3872,8 +3879,11 @@ function messageSources(message: AgentMessage): Sources {
 
 type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
 
-/** What a run says about reading: the call it belongs to, and whether it can open a stub. */
-type Reading = { callId?: string; stubs?: true };
+/**
+ * What a run says about reading: the call and the request it belongs to, and whether it can open a
+ * stub.
+ */
+type Reading = { callId?: string; request?: string; stubs?: true };
 
 const PEEK = "peek_context";
 /** Pointers with this prefix are to a result in the records of the thread itself. */
@@ -3906,26 +3916,29 @@ function outsideSource(message: ToolResult, nonce: string) {
 }
 
 /**
- * The outside results that a context holds in full, with the call during which each was read. Once
- * the request that needed one is over, and any call with it, a stub takes its place. Authority and
- * memory go by the result itself, so for them nothing changes.
+ * The outside results that a context holds in full, with the run that read each. A stub takes the
+ * place of one when a run begins that belongs neither to the same request nor to the same call. A
+ * retry, an addition or a prompt sent again after a restart goes on with its request, so it still
+ * has them. Authority and memory go by the result itself, so for them nothing changes.
  */
 class ResultsInFull {
-  readonly #results = new Map<ToolResult, { source: string; nonce: string; callId?: string }>();
-  #callId?: string;
+  readonly #results = new Map<ToolResult, { source: string; nonce: string; during: Reading }>();
+  #run: Reading = {};
 
   add(message: AgentMessage, nonce?: string) {
     const source = message.role === "toolResult" && nonce && outsideSource(message, nonce);
-    if (source) this.#results.set(message, { source, nonce, callId: this.#callId });
+    if (source) this.#results.set(message, { source, nonce, during: this.#run });
   }
 
   /** A run begins. Without a way to open a stub, all stays as it is. */
-  begin({ callId, stubs }: Reading): Stubs {
-    this.#callId = callId;
+  begin(run: Reading): Stubs {
+    this.#run = run;
     const taken = new Map<AgentMessage, AgentMessage>();
-    if (!stubs) return taken;
-    for (const [message, { source, nonce, callId: during }] of this.#results) {
-      if (during !== undefined && during === callId) continue;
+    if (!run.stubs) return taken;
+    for (const [message, { source, nonce, during }] of this.#results) {
+      const isSame = (key: "callId" | "request") =>
+        during[key] !== undefined && during[key] === run[key];
+      if (isSame("callId") || isSame("request")) continue;
       this.#results.delete(message);
       const sources = messageSources(message);
       const pointer = fence(nonce, source, {

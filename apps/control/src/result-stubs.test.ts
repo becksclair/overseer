@@ -78,7 +78,7 @@ function tools(canPeek = true): OperatorToolBinding {
   };
 }
 
-type Asked = { callId?: string; canPeek?: boolean };
+type Asked = { callId?: string; canPeek?: boolean; continues?: string };
 /** Sends a prompt, with the tool it makes the model call, and waits for the end of its run. */
 async function ask(
   text: string,
@@ -102,10 +102,10 @@ async function completed(runs: number, start: () => Promise<unknown>) {
       if (--runs === 0) controller.abort();
     }
 }
-const send = (text: string, { callId, canPeek }: Asked = {}) =>
+const send = (text: string, { canPeek, ...context }: Asked = {}) =>
   operator.dispatch(
     { kind: "prompt", commandId: `prompt-${++prompts}`, ingestionPolicy: "eligible", text },
-    { tools: tools(canPeek), ...(callId && { callId }) },
+    { tools: tools(canPeek), ...context },
   );
 const read = (asked?: Asked) => ask(`Read it (${prompts})`, ["read_chat"], asked);
 
@@ -170,6 +170,48 @@ describe("a result from outside", () => {
     expect(pointerIn(second!)).not.toBe(pointerIn(first!));
   });
 
+  test("stays in full while its request goes on, although the call or the daemon has ended", async () => {
+    const [full] = (await read({ callId: "call-1" })).toolOutputs;
+    const request = `prompt-${prompts}`;
+    // A retry and an addition have commands of their own, and may come in another call.
+    for (const [text, callId] of [
+      ["Do the rest", undefined],
+      ["Also look at the plan", "call-2"],
+    ] as const) {
+      expect((await ask(text, undefined, { callId, continues: request })).toolOutputs).toEqual([
+        full!,
+      ]);
+      await restart();
+    }
+    // What the addition reads belongs to the same request.
+    const both = (await read({ continues: request })).toolOutputs;
+    expect(both).toEqual([full!, full!]);
+    await restart();
+    expect((await ask("Go on", undefined, { continues: request })).toolOutputs).toEqual(both);
+
+    const { toolOutputs } = await ask("Something else");
+    expect(toolOutputs).toHaveLength(2);
+    expect(toolOutputs.join()).not.toContain("folding chairs");
+    await restart();
+    // Its time is over. A late word about that request does not bring it back.
+    expect((await ask("And that?", undefined, { continues: request })).toolOutputs).toEqual(
+      toolOutputs,
+    );
+  });
+
+  test("stays in full for a request that is sent again because the daemon stopped", async () => {
+    fixture.callToolFor("Read it", "read_chat");
+    fixture.pause({ after: 1 });
+    await send("Read it");
+    await fixture.paused();
+    await restart();
+    fixture.resume();
+    const { toolOutputs } = await ask("Try it again", undefined, { continues: "prompt-1" });
+    expect(toolOutputs).toEqual([expect.stringContaining(TEXT)]);
+    const [stub] = (await ask("And where?")).toolOutputs;
+    expect(pointerIn(stub!)).toBeDefined();
+  });
+
   test("has the same stub after a restart, also for a request that had to wait", async () => {
     fixture.pause();
     fixture.callToolFor("Read it", "read_chat");
@@ -209,6 +251,27 @@ describe("a result from outside", () => {
     await ask("Plan once more", ["own_plan"]);
     const isTold = untrusted.map((sources) => !!sources?.includes("whatsapp"));
     expect(isTold).toEqual([false, false, true, true]);
+  });
+
+  test("does not change what the thread says it answered", async () => {
+    await read();
+    const asked = `prompt-${prompts}`;
+    const given = operator.history!(asked);
+    expect(
+      given.flatMap((event) => (event.kind === "assistant-text" ? [event] : [])),
+    ).toMatchObject([{ text: "It starts at half past seven.", sources: [MIRA] }]);
+    const [stub] = (await ask("And where?")).toolOutputs;
+    const records = recorded();
+    for (const isRestarted of [false, true]) {
+      if (isRestarted) await restart();
+      expect(operator.history!(asked).slice(0, given.length)).toEqual(given);
+      expect(JSON.stringify(operator.history!(asked))).not.toMatch(/folding chairs|ptr_tool_/u);
+    }
+    // To look is not to change: the records keep the text and the next request has the same stub.
+    expect(recorded()).toBe(records);
+    expect((await ask("And who?")).toolOutputs).toEqual([stub!]);
+    expect(recorded()).toContain("folding chairs");
+    expect(recorded()).not.toContain('\\"pointerId\\":\\"ptr_tool_');
   });
 
   test("goes from the record behind its stub when the source is withdrawn", async () => {

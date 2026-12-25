@@ -4967,9 +4967,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : action;
           const usageCall = taskUsageCall(task);
           const callId = liveCallId(task.sessionId);
+          const isBrain = driverOf(operator.target) === "brain";
           result =
-            voiceSteerTools || usageCall || effort || followupTrustTier === "external_phone"
+            isBrain || voiceSteerTools || usageCall || effort
               ? await operator.dispatch(safeAction, {
+                  ...(isBrain && { continues: task.commandId }),
                   ...(voiceSteerTools && { voiceSteerTools }),
                   ...(voiceSteerTools &&
                     followupTrustTier === "owner" && {
