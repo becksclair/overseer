@@ -5,6 +5,8 @@ import type {
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
+import type { Sources } from "@overseer/protocol";
+import type { LiveCallStart } from "@overseer/provider-openai";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { Ledger } from "./ledger.ts";
 import {
@@ -71,7 +73,7 @@ beforeEach(async () => {
     operators: managerFor(operator),
     openAiRealtime: realtime,
     liveForksEnabled: true,
-    authenticate: () => ({ kind: "admin" }),
+    authenticate: () => ({ kind: "admin", ownedDesktop: true }),
     onePassword: secrets,
     hindsight: {
       bind: () => undefined,
@@ -144,25 +146,27 @@ test("opening a secret takes the session out of the others' sight", async () => 
   ).toEqual({ withheld: 1 });
 });
 
+/** The recap of a call that another session had a minute ago. */
+const recap = (sessionId: string, summary: string) => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  runtime.callEpisodes.save({
+    episodeId: `episode-${sessionId}`,
+    voiceSessionId: sessionId,
+    providerSessionId: `leg-${sessionId}`,
+    startedAt: at,
+    endedAt: at,
+    registerArc: "friendly",
+    summary,
+    openLoops: [],
+    topics: [],
+    turnCount: 2,
+    source: "synthesized",
+  });
+};
+
 test("a new call hears about earlier ones, except what was cleared, left memory or is no leg", async () => {
   for (const id of ["monday", "tuesday", "wednesday", "thursday"]) startSession(ledger, id);
   startSession(ledger, "public", { persona: "kate-public" });
-  const recap = (sessionId: string, summary: string) => {
-    const at = new Date(Date.now() - 60_000).toISOString();
-    runtime.callEpisodes.save({
-      episodeId: `episode-${sessionId}`,
-      voiceSessionId: sessionId,
-      providerSessionId: `leg-${sessionId}`,
-      startedAt: at,
-      endedAt: at,
-      registerArc: "friendly",
-      summary,
-      openLoops: [],
-      topics: [],
-      turnCount: 2,
-      source: "synthesized",
-    });
-  };
   recap("monday", BEES);
   recap("tuesday", "The surprise is a marzipan submarine.");
   recap("wednesday", "The safe code was read aloud.");
@@ -183,23 +187,7 @@ test("a new call hears about earlier ones, except what was cleared, left memory 
 });
 
 test("a recap that is hidden before or during a call takes no other one along", async () => {
-  const recap = (sessionId: string, summary: string) => {
-    startSession(ledger, sessionId);
-    const at = new Date(Date.now() - 60_000).toISOString();
-    runtime.callEpisodes.save({
-      episodeId: `episode-${sessionId}`,
-      voiceSessionId: sessionId,
-      providerSessionId: `leg-${sessionId}`,
-      startedAt: at,
-      endedAt: at,
-      registerArc: "friendly",
-      summary,
-      openLoops: [],
-      topics: [],
-      turnCount: 2,
-      source: "synthesized",
-    });
-  };
+  for (const id of ["monday", "tuesday"]) startSession(ledger, id);
   recap("monday", BEES);
   recap("tuesday", "The surprise is a marzipan submarine.");
   const connectionEpoch = await connect("voice-1");
@@ -454,6 +442,49 @@ test("what each spoken turn drew on reaches the recap, the Brain and the next ca
   connectionEpoch = await connect("voice-1", { type: "resume" });
   await openAiCall(runtime, "POST", { connectionEpoch });
   expect(realtime.created[1]!.startup?.sources).toMatchObject([{ kind: "whatsapp" }]);
+});
+
+test("a recap that is kept out of memory stays so in the next session", async () => {
+  let connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const say = (role: "user" | "assistant", text: string, startMs: number, sources: Sources) =>
+    runtime.recordVoiceTurn({ ...call, role, text, startMs, sources });
+  await say("user", "What does the camera show?", 1_000, []);
+  await say("assistant", "A marzipan submarine.", 1_500, "kept-out");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.sources).toBe("kept-out");
+
+  connectionEpoch = await connect("friday");
+  await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  const next = realtime.created.at(-1)!;
+  expect(next.persona.effectiveLiveInstructions).toContain("marzipan submarine");
+  expect(next.startup?.sources).toBe("kept-out");
+});
+
+test("a recap that is taken back while a fork is made does not reach it", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  talk(1_000, "Shall we plan the garden?", "Let us start with the shelves.");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  const { onStored } = realtime.created[0] as { onStored?: (id: string) => void };
+  onStored!(call.providerSessionId);
+  const { pointerId: forkPointerId } = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  startSession(ledger, "monday");
+  recap("monday", BEES);
+
+  expect((await openAiCall(runtime, "POST", { connectionEpoch, forkPointerId })).ok).toBe(true);
+  const { forkFrom } = realtime.created.at(-1) as {
+    forkFrom?: { current(): LiveCallStart | undefined };
+  };
+  const before = forkFrom!.current()!;
+  expect(before.briefing).toContain("beekeeping");
+  expect(before.effectiveLiveInstructions).toContain(before.briefing);
+  reset(ledger, "monday");
+  const after = forkFrom!.current()!;
+  expect(JSON.stringify(after)).not.toContain("beekeeping");
+  // The session itself is still the same, unless it is reset too.
+  reset(ledger, "voice-1");
+  expect(forkFrom!.current()).toBeUndefined();
 });
 
 test("a memory of what someone else claimed is told as their claim, never as the owner's own", async () => {

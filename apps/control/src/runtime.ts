@@ -146,6 +146,7 @@ import {
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
   AndroidScreenOffer,
+  LiveCallStart,
   AnswerPicker,
   CausalObserver,
   TurnClassifier,
@@ -711,8 +712,7 @@ export type OperatorRuntimeOptions = Omit<
       forkFrom?: {
         providerSessionId: string;
         required: boolean;
-        briefing?: string;
-        isCurrent?: () => boolean;
+        current?: () => LiveCallStart | undefined;
       };
       onStored?: (providerSessionId: string) => void;
       voiceSessionId: string;
@@ -7054,14 +7054,40 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 resolvedSessionChannel === "standard" && analysisSwap !== "enter"
                   ? liveRules(sessionId)
                   : "";
+              const ownerInstructions = () => {
+                const locale = personaLanguage(persona);
+                const contracts = personaContracts(locale);
+                const base = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
+                const briefing = ownerBriefing?.instructionsBlock;
+                return briefing ? `${base}\n\n${briefing}` : base;
+              };
+              const startContext = () => ({
+                greetingHint: analysisSwap ? undefined : ownerBriefing?.greetingHint,
+                ownerBriefingCovers: ownerBriefing?.coveredAreas,
+                startup: {
+                  sources:
+                    isOwnerSession && !analysisSwap
+                      ? asCarried(
+                          joinSources([
+                            snapshotSources(ledger.database, sessionId, initialContext),
+                            surroundings.location ? from("location") : [],
+                            surroundings.weather ? from("location", "web") : [],
+                            surroundings.motion ? from("location") : [],
+                            ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
+                              ambientSources(ledger.database, sessionId, about, items),
+                            ),
+                          ]),
+                        )
+                      : ("unknown" as const),
+                },
+              });
               const call = await gateway.createCall({
                 ...(forkFrom && {
                   forkFrom: {
                     ...forkFrom,
-                    briefing: ownerBriefing?.instructionsBlock ?? "",
-                    isCurrent: () => {
+                    current: () => {
                       const active = ledger.operatorGeneration(sessionId);
-                      return (
+                      const isCurrent =
                         !closing &&
                         !creation.ended &&
                         sessionTrustTier(sessionId) === "owner" &&
@@ -7069,8 +7095,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                         active.contextEpoch === binding.contextEpoch &&
                         latestSessionOwnerEventId(ledger.database, sessionId) ===
                           effectiveOwnerEventId &&
-                        (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext))
-                      );
+                        (!effectiveToolContext || service.ownsOpenAiCall(effectiveToolContext));
+                      if (!isCurrent) return;
+                      if (ownerBriefing && ambient)
+                        ownerBriefing = ownerBriefingBuilder.refresh(
+                          ambient,
+                          ownerBriefing,
+                          ambient.slots.states(),
+                        );
+                      return {
+                        effectiveLiveInstructions: ownerInstructions(),
+                        briefing: ownerBriefing?.instructionsBlock ?? "",
+                        ...startContext(),
+                      };
                     },
                   },
                 }),
@@ -7213,12 +7250,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       language: built.locale,
                     };
                   }
-                  const ownerInstructionsBase = `${ledger.privateLivePrompt(persona)}${rules}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}${ambientGuidance(persona.id)}${afterCallGuidance(persona.id, contracts)}`;
                   return {
                     effectiveLiveInstructions: isOwnerSession
-                      ? ownerBriefing?.instructionsBlock
-                        ? `${ownerInstructionsBase}\n\n${ownerBriefing.instructionsBlock}`
-                        : ownerInstructionsBase
+                      ? ownerInstructions()
                       : `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}\n\n${contracts.spokenFarewellRule}`,
                     assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
                     voice,
@@ -7226,28 +7260,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   };
                 })(),
                 contextSnapshot: initialContext,
-                ...(ownerBriefing?.greetingHint && !analysisSwap
-                  ? { greetingHint: ownerBriefing.greetingHint }
-                  : {}),
-                ...(ownerBriefing?.coveredAreas.length
-                  ? { ownerBriefingCovers: ownerBriefing.coveredAreas }
-                  : {}),
-                startup: {
-                  sources:
-                    isOwnerSession && !analysisSwap
-                      ? asCarried(
-                          joinSources([
-                            snapshotSources(ledger.database, sessionId, initialContext),
-                            surroundings.location ? from("location") : [],
-                            surroundings.weather ? from("location", "web") : [],
-                            surroundings.motion ? from("location") : [],
-                            ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
-                              ambientSources(ledger.database, sessionId, about, items),
-                            ),
-                          ]),
-                        )
-                      : ("unknown" as const),
-                },
+                ...startContext(),
                 ...(Number.isFinite(newestAt)
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                   : {}),

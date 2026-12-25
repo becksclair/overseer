@@ -1593,6 +1593,16 @@ function connectGreetingMessages(
 
 const secondsSince = (at: number) => Math.round((Date.now() - at) / 1000);
 
+/** What a call is told as it starts, where that can be taken back until it is sent. */
+export type LiveCallStart = {
+  effectiveLiveInstructions: string;
+  /** The part of them that a fork does not have from its parent. */
+  briefing: string;
+  greetingHint: string | undefined;
+  ownerBriefingCovers: readonly OwnerBriefingArea[] | undefined;
+  startup: { sources: Sources };
+};
+
 export class OpenAiLiveGateway {
   private readonly eligibility = new WeakMap<
     DialogueTurn,
@@ -1717,8 +1727,8 @@ export class OpenAiLiveGateway {
     forkFrom?: {
       providerSessionId: string;
       required: boolean;
-      briefing?: string;
-      isCurrent?: () => boolean;
+      /** Asked again before each use, since the provider takes its time. */
+      current?: () => LiveCallStart | undefined;
     };
     onStored?: (providerSessionId: string) => void;
     voiceSessionId: string;
@@ -1876,6 +1886,20 @@ export class OpenAiLiveGateway {
         ? prompts.currentCallDeviceNote(JSON.stringify(effectiveCallDevice))
         : "";
     const history = formatLiveDialogueHistory(dialogue, locale);
+    const opening = () => ({
+      instructions: snapshot?.tasks.length
+        ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
+            snapshot.tasks.map(snapshotTaskSummary),
+          )}`
+        : input.persona.effectiveLiveInstructions,
+      sessionInput: [
+        ...historyInput(
+          history,
+          !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
+        ),
+        ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
+      ],
+    });
     let instructions: string;
     let sessionInput: Array<Record<string, unknown>>;
     if (swapMode === "enter") {
@@ -1901,20 +1925,18 @@ export class OpenAiLiveGateway {
         ...historyInput(history),
         developerMessage(deviceNote + prompts.analysisMode.silentResumeNote),
       ];
-    } else {
-      instructions = snapshot?.tasks.length
-        ? `${input.persona.effectiveLiveInstructions}\n\n${prompts.contextSnapshotHeader}\n${JSON.stringify(
-            snapshot.tasks.map(snapshotTaskSummary),
-          )}`
-        : input.persona.effectiveLiveInstructions;
-      sessionInput = [
-        ...historyInput(
-          history,
-          !reconnected ? prompts.earlierCallNote(input.priorDialogueAgeMs) : undefined,
-        ),
-        ...connectGreetingMessages(input, prompts, deviceNote, reconnected),
-      ];
-    }
+    } else ({ instructions, sessionInput } = opening());
+    let briefing: string | undefined;
+    const refreshStart = () => {
+      const { current } = input.forkFrom ?? {};
+      if (!current) return;
+      const start = current();
+      if (!start) throw new Error("Live fork failed to refresh current context");
+      const { effectiveLiveInstructions, ...told } = start;
+      ({ briefing } = start);
+      input = { ...input, ...told, persona: { ...input.persona, effectiveLiveInstructions } };
+      ({ instructions, sessionInput } = opening());
+    };
     const generation = this.shutdownGeneration;
     const creation = new AbortController();
     const signal = input.signal
@@ -2045,7 +2067,10 @@ export class OpenAiLiveGateway {
       const fork = input.forkFrom ? await postFork() : undefined;
       if (!fork) {
         signal.throwIfAborted();
-        if (input.forkFrom) checkCooldown();
+        if (input.forkFrom) {
+          checkCooldown();
+          refreshStart();
+        }
       }
       const created =
         fork ??
@@ -2299,9 +2324,12 @@ export class OpenAiLiveGateway {
         // A fork inherits the old instructions and input; its POST does not accept
         // a replacement briefing. Do not advertise fresh coverage until every part
         // actually reached the child. Never replay the parent greeting on recovery.
+        // Nothing can be taken back between here and the last part.
+        refreshStart();
+        call.ownerBriefingCovers = input.ownerBriefingCovers;
         const refresh = [
           "Current call snapshot. This replaces previous time-sensitive context, including earlier reminders, calendar and tasks. Do not assume older items still apply.",
-          input.forkFrom?.briefing ?? instructions,
+          briefing ?? instructions,
           effectiveTasks?.length
             ? JSON.stringify(effectiveTasks.map(snapshotTaskSummary))
             : undefined,
@@ -2314,7 +2342,6 @@ export class OpenAiLiveGateway {
         for (const chunk of splitText(refresh, MAX_APPEND_CHARS)) {
           signal.throwIfAborted();
           if (
-            input.forkFrom?.isCurrent?.() === false ||
             call.closed ||
             call.providerEnded ||
             (call.socket?.readyState !== undefined && call.socket.readyState !== 1) ||

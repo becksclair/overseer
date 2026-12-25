@@ -1405,6 +1405,27 @@ export class LiveContextBriefingBuilder {
     };
   }
 
+  /**
+   * The same briefing by what is known now. What was taken back since is gone, what changed says so,
+   * and what is new is left for later.
+   */
+  refresh(
+    call: BriefingCall,
+    { included, coveredAreas: covered }: OwnerBriefing,
+    states: readonly AmbientState[],
+  ): OwnerBriefing {
+    const kept = states.flatMap((state) => {
+      const keys = new Set(included.get(state.source)?.map(({ key }) => key));
+      const items = state.items.filter(({ key }) => keys.has(key));
+      return items.length ? [{ ...state, items }] : [];
+    });
+    const briefing = this.compose(call, kept);
+    return {
+      ...briefing,
+      coveredAreas: briefing.coveredAreas.filter((area) => covered.includes(area)),
+    };
+  }
+
   #greeting(call: BriefingCall, hasContext: boolean): string | undefined {
     const { locale = "en" } = call;
     const isEs = locale === "es-ES";
