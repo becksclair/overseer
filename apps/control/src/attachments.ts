@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
 import { lstat, open, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import type { OperatorAssetSource } from "@overseer/operator-contract";
+import type { OperatorAssetSource, OperatorUploads } from "@overseer/operator-contract";
 import {
   localDisplayAssetRoots,
   importDisplayAsset,
@@ -15,6 +15,7 @@ import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protoco
 import { isHeic } from "./heic.ts";
 import { photoCopy } from "./image-fit.ts";
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
+import { uploadReference } from "./worker-files.ts";
 
 const READY_TTL_MS = 60 * 60 * 1_000;
 const GENERATED_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -42,6 +43,11 @@ const STAND_IN = ".jpg";
 const STAND_IN_BYTES = 256 * 1024;
 /** The file name of a kept photo says what it must contain. */
 const keptName = (id: string, heic: Uint8Array) => `${id}.${sha256(heic)}.heic`;
+/** What a kept photo is called, going by the name of its stand-in. */
+const original = (filename: string) => ({
+  filename: filename.slice(0, -STAND_IN.length),
+  mime: "image/heic",
+});
 
 const standIn = async (heic: Uint8Array) => {
   const maxBytes = Math.max(heic.byteLength, STAND_IN_BYTES);
@@ -230,21 +236,35 @@ export class AttachmentStore {
 
   /**
    * A file the owner sent with a message of this session. A HEIC photo comes as the JPEG that apps
-   * and models can show, or as the owner's own file if the caller wants the `original`.
+   * and models can show, or as the owner's own file if the caller wants it `asSent`.
    */
-  async submitted(sessionId: string, id: string, original = false) {
+  async submitted(sessionId: string, id: string, asSent = false) {
     const record = this.ledger.attachmentRecord(id);
     if (record?.sessionId !== sessionId || !record.boundCommandId) return undefined;
     await this.ready();
     const { filename, mime } = record;
-    if (original)
+    if (asSent)
       for (const name of await this.kept(id)) {
         const bytes = await readFile(join(this.root, name));
         if (keptName(id, bytes) !== name)
           throw new Error(`Attachment integrity check failed for ${id}`);
-        return { filename: filename.slice(0, -STAND_IN.length), mime: "image/heic", bytes };
+        return { ...original(filename), bytes };
       }
     return { filename, mime, bytes: await this.bytes(record) };
+  }
+
+  /** Names files as the owner sent them: a HEIC photo itself, not the JPEG that stands in for it. */
+  async describeSent(files: readonly AttachmentMetadata[]) {
+    const described: OperatorUploads["files"][number][] = [];
+    for (const { id, filename, mime, sizeBytes } of files) {
+      const reference = uploadReference(id);
+      const [name] = await this.kept(id);
+      if (name) {
+        const { size } = await lstat(join(this.root, name));
+        described.push({ reference, ...original(filename), sizeBytes: size });
+      } else described.push({ reference, filename, mime, sizeBytes });
+    }
+    return described;
   }
 
   private async kept(id: string) {

@@ -374,6 +374,11 @@ test.skipIf(!sharp || !decodesHeic)(
     owner.approve(card);
     await turn;
     expect(uploads.workers[0]?.prompt).toContain(`${ref} is "IMG_2.HEIC" (image/heic`);
+    // She writes the worker's job, so she has to know the photo by the same name and type.
+    const { text } = uploads.requests[0]!;
+    expect(text).toContain("image/heic");
+    expect(text).toContain(String(HEIC_PHOTO.length));
+    expect(text).not.toContain("IMG_2.HEIC.jpg");
     const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
     owner.approve(await owner.card(card));
     await again;
