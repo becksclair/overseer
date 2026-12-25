@@ -306,6 +306,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   watchFooter: "\nwatch>>>",
   functionOutput: {
     completedRest: (summary) => `El resto del resultado ya está: ${summary}`,
+    lastPart: (parts, text) =>
+      `Este resultado ha llegado en ${parts} partes, y las notas silenciosas justo anteriores son su comienzo, no contexto aparte. Última parte: ${text}`,
     completedAlreadyHeard:
       "Ese trabajo ya ha terminado. Ya ha oído la respuesta completa. No la repitas.",
     completedWrapUpThinking:

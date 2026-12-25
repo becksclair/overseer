@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
@@ -1459,6 +1460,52 @@ test("a request that a helper refused does not make it private", async () => {
   } finally {
     await coordinator.close();
     await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a wait for a worker ends when the owner adds something, so that it gets read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-wait-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const stateDirectory = join(dir, "plugin-state");
+  const work = Promise.withResolvers<string>();
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory(() => work.promise),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool: new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory,
+    }),
+    stateDirectory,
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  try {
+    ledger.startSessionConnection("voice-1", "openai", "desktop");
+    using timers = stoppedClock();
+    let added = false;
+    let returned = false;
+    const waiting = Promise.resolve(
+      coordinator
+        .bind({ sessionId: "voice-1", threadGeneration: 1, isCurrent: () => true })
+        .invoke(
+          "spawn_agent",
+          { task_name: "Look", message: "Find the note", timeout_ms: 60_000 },
+          { toolCallId: "spawn", ownerAdded: () => added },
+        ),
+    ).finally(() => (returned = true));
+    await timers.pass(1_000);
+    expect(returned).toBe(false);
+
+    added = true;
+    await timers.pass(400);
+    expect(returned).toBe(true);
+    expect(await waiting).toMatchObject({ data: { status: "running" } });
+  } finally {
+    work.resolve("done");
+    await coordinator.close();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }

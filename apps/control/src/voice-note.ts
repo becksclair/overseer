@@ -1,0 +1,55 @@
+/**
+ * What an operator leaves for the voice alone, such as to answer from a calendar that only the call
+ * holds. It is part of its reply, inside a tag that the daemon names, and no part of what the owner
+ * reads. The operator decides what goes there; this only takes it out again.
+ */
+
+import { createHash } from "node:crypto";
+
+/**
+ * The tag of one conversation, the only one read in it. It is made from the conversation's ID, so a
+ * run that outlives its daemon still writes it, and nothing written outside the conversation, such
+ * as a message or a file that a reply quotes, can hold it beforehand.
+ */
+export const voiceNoteTag = (sessionId: string) =>
+  `for-voice-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
+
+/** A reply, or a result, as the record holds it. */
+export type Reply = { text: string; forVoice?: string };
+
+/** All that it says: what the owner reads, then what was left for the voice. */
+export const wholeReply = (text: string | undefined, forVoice: string | undefined) =>
+  [text, forVoice].filter(Boolean).join("\n\n");
+
+/** The reply as words, for whoever reads all of it. */
+export const withoutVoiceTags = (reply: string, sessionId: string) =>
+  reply.replace(new RegExp(`</?${voiceNoteTag(sessionId)}>`, "g"), "");
+
+export function splitVoiceNote(reply: string, sessionId: string): Reply {
+  const tag = voiceNoteTag(sessionId);
+  // A note and the line breaks before it. The innermost pair first, so that a note inside a note
+  // leaves no tag behind.
+  const pair = new RegExp(`\\n*<${tag}>((?:(?!<${tag}>)[\\s\\S])*?)</${tag}>`, "g");
+  const notes: string[] = [];
+  let rest = reply;
+  let before;
+  do {
+    before = rest;
+    rest = rest.replace(pair, (_, note: string) => {
+      notes.push(note.trim());
+      return "";
+    });
+  } while (rest !== before);
+  // A tag without its other half marks nothing off, so its words stay the owner's.
+  rest = withoutVoiceTags(rest, sessionId);
+  if (rest === reply) return { text: reply };
+  rest = rest.replace(/^\n+/, "");
+  const forVoice = notes.filter(Boolean).join("\n\n");
+  return { text: rest.trim() ? rest : "", ...(forVoice && { forVoice }) };
+}
+
+/** A recorded reply as the operator wrote it. */
+export const withVoiceNote = ({ text, forVoice }: Reply, sessionId: string) => {
+  const tag = voiceNoteTag(sessionId);
+  return forVoice ? `${text}\n\n<${tag}>${forVoice}</${tag}>`.trimStart() : text;
+};

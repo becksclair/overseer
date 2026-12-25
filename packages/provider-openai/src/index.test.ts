@@ -1684,7 +1684,10 @@ describe("OpenAiLiveGateway", () => {
     expect(earlier.every((frame) => frame.delegation_id === null)).toBe(true);
     const parts = [...earlier, ...spoken].map((frame) => frame.content as string);
     expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
-    expect(parts.join("")).toBe(summary);
+    // Only the last part is given to say, so it has to say that the silent ones are the same result.
+    const [, tail] = parts.at(-1)!.split(/Its last part: /u);
+    expect(parts.at(-1)).toContain(`came in ${parts.length} parts`);
+    expect([...parts.slice(0, -1), tail].join("")).toBe(summary);
   });
 
   test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {

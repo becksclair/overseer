@@ -1507,6 +1507,8 @@ class BrainOperator implements OperatorContract {
       },
       sessionId: this.#sessionId,
       identity: { attribution: null },
+      // All that waits, in order, so that nothing is acted on with a later word still unread.
+      steeringMode: "all",
       prepareNextTurnWithContext: (turn) => {
         const syncedTools = this.#syncRunTools?.();
         const maxTurns = this.#deps.maxTurns;
@@ -4203,6 +4205,8 @@ function agentTools(
       // A call whose outcome is unknown after a restart is never made again.
       replay: "never",
       execute: async (toolCallId, raw, signal) => {
+        // What the owner added may call this off or change it. Code cannot tell, so it is read first.
+        if (ownerAdded()) return toolText(HELD_FOR_OWNER, true);
         // Pi's tool_execution_start also fires for invalid and truncated calls.
         const { args, activity, review } = captions ? splitActivity(raw) : { args: raw };
         let reviewing: string | undefined;
@@ -4361,6 +4365,9 @@ function toolText(text: string, isError = false): AgentToolResult<undefined> {
 }
 
 const denied = (reason: string) => ({ kind: "denied", reason });
+
+const HELD_FOR_OWNER =
+  "Not started: something was added to this request that you have not read yet. Read it first, then make this call again if it is still wanted.";
 
 const isRecording = (mime: string) => /^(?:audio|video)\//.test(mime);
 

@@ -208,6 +208,7 @@ import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { createSourceLabels, eventSources } from "./source-labels.ts";
+import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
 
@@ -912,6 +913,18 @@ function verifierMatches(expected: string, actual: string): boolean {
 
 function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
+}
+
+/**
+ * A result and its note as a later call is given them. A note must not make them too long to keep:
+ * it then comes first, and what does not fit is left to the conversation.
+ */
+function lateOutcomeInformation(outcome: string | undefined, forVoice: string | undefined) {
+  const whole = wholeReply(outcome, forVoice);
+  const max = LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes;
+  if (!forVoice || utf8Bytes(whole) <= max) return whole;
+  const rest = "…\n\nThe rest is in the conversation.";
+  return truncateUtf8(wholeReply(forVoice, outcome), max - utf8Bytes(rest)) + rest;
 }
 
 function truncateUtf8(value: string, maximum: number): string {
@@ -5627,24 +5640,6 @@ export class Ledger {
     );
   }
 
-  eligibleDelegation(sessionId: string, providerSessionId: string): DurableDelegation | null {
-    const row = this.database
-      .query<DelegationRow, [string, string]>(`
-      SELECT * FROM delegations
-      WHERE session_id = ? AND provider_session_id = ? AND callback_state = 'eligible'
-        AND session_id NOT IN (SELECT session_id FROM legacy_operator_quarantine)
-        AND NOT EXISTS (
-          SELECT 1 FROM late_outcome_candidates c
-          WHERE c.session_id = delegations.session_id
-            AND c.delegation_id = delegations.delegation_id
-            AND c.task_id = delegations.task_id
-        )
-      ORDER BY updated_at LIMIT 1
-    `)
-      .get(sessionId, providerSessionId);
-    return row ? this.mapDelegation(row) : null;
-  }
-
   recoverEligibleDelegations(call?: {
     sessionId: string;
     providerSessionId: string;
@@ -6237,7 +6232,7 @@ export class Ledger {
         event.commandId !== delegation.command_id
       )
         throw new Error("Late outcome source is not the normalized parent terminal event");
-      const information =
+      const outcome =
         event.type === "TaskCompleted"
           ? event.payload.summary?.trim()
           : event.type === "TaskFailed"
@@ -6245,6 +6240,10 @@ export class Ledger {
             : event.type === "TaskCancelled"
               ? "The requested work was cancelled."
               : undefined;
+      const information = lateOutcomeInformation(
+        outcome,
+        "forVoice" in event.payload ? event.payload.forVoice : undefined,
+      );
       if (!information) throw new Error("Late outcome parent completion has no user-safe summary");
       const informationUtf8Bytes = utf8Bytes(information);
       if (informationUtf8Bytes > LATE_OUTCOME_LIMITS.maxInformationUtf8Bytes)

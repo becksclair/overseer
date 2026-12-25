@@ -824,6 +824,8 @@ test("work she hands over learns that the call has a calendar, not what is in it
   await day.told("Pottery class");
   const told = await day.delegate("Is my class still on?");
   expect(told).toContain("already has the calendar that this device shares");
+  // Where what only she should read goes, so the owner's chat does not show it.
+  expect(told).toMatch(/<for-voice-[0-9a-f]{8}>/u);
   expect(told).not.toContain("Pottery");
   // Background would keep what she says next out of her memory.
   expect(told).not.toContain('"background"');
