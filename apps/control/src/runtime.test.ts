@@ -5917,6 +5917,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "update_standing_instruction",
         "delete_standing_instruction",
         "save_reminder",
+        "show_in_conversation",
         "end_voice_call",
         "peek_context",
         "search_pointers",
