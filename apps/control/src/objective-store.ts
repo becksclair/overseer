@@ -423,7 +423,7 @@ export class ObjectiveStore {
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {
-    const { waitingFor, isPaused, isUnconfirmed: _, nextWakeAt: __, ...rest } = current;
+    const { waitingFor, isPaused: _, isUnconfirmed: __, nextWakeAt: ___, ...rest } = current;
     if (next.at && next.at <= now)
       throw new InvalidObjectiveChange("The next wake is in the past. Leave the time out for now");
     if (isHeld(current)) {
@@ -433,7 +433,7 @@ export class ObjectiveStore {
     if (next.kind === "wake") {
       // The app only says to go on, which does not answer a question.
       if (needsOwnerWords(current) && author.by === "user" && !author.turn) {
-        if (!isPaused)
+        if (!isHeld(current))
           throw new Refused({
             ok: false,
             reason: "needs_owner",

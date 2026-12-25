@@ -386,6 +386,8 @@ export function withoutTurns(
   if (!isObjectiveOpen(cleaned) || !(isPlanLost || isReasonLost)) return cleaned;
   // Only the owner can say whether it still matters.
   const { nextWakeAt: _, ...asking } = cleaned;
+  // That is asked besides a question of its own, which going on does not answer.
+  if (needsOwnerWords(cleaned) && !isReasonLost) return asking;
   const removed = isStartGone
     ? "What started this"
     : isPlanLost

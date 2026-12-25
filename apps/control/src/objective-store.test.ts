@@ -961,6 +961,38 @@ describe("forgetting", () => {
     });
   });
 
+  test("a question stays open while the owner has to confirm the plan", () => {
+    const world = open();
+    const first = world.create(world.asked("Find a new lamp"));
+    const later = world.asked("Look in the harbour too");
+    const planned = world.update(first, { steps: [{ op: "add", text: "Ask there" }] }, later);
+    const next = { kind: "waiting" as const, for: "owner" as const, text: "Which size?" };
+    world.update(planned, { next });
+
+    excludeTask(world.ledger, "today", later.turn.id);
+    const asking = world.store.read(first.id)!;
+    expect(asking).toMatchObject({ isUnconfirmed: true, waitingFor: { text: "Which size?" } });
+    expect(world.pointer(asking).summary).not.toContain("size");
+    const on = world.update(asking, { next: { kind: "wake" } }, owner);
+    expect(on).toMatchObject({ state: "waiting", waitingFor: { text: "Which size?" } });
+    expect(on.isUnconfirmed).toBeUndefined();
+    expect(
+      world.update(on, { next: { kind: "wake" } }, world.asked("The small one")),
+    ).toMatchObject({ state: "active" });
+  });
+
+  test("a question goes when it rests on what was taken back", () => {
+    const world = open();
+    const first = world.create(world.asked("Find a new lamp"));
+    const later = world.asked("Look in the harbour too");
+    const next = { kind: "waiting" as const, for: "owner" as const, text: "Which harbour?" };
+    world.update(first, { next }, later);
+    excludeTask(world.ledger, "today", later.turn.id);
+    expect(world.store.read(first.id)!.waitingFor!.text).toBe(
+      "What this was waiting for was removed. Should it go on?",
+    );
+  });
+
   test("a finished one is hidden too once a message behind its plan is taken back", () => {
     const { world, start, objective } = withTwoTurns();
     const input = { expectedRevision: 2, state: "done" as const, result: { text: "It is over" } };
