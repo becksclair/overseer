@@ -30,8 +30,9 @@
 
   li {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
+    column-gap: 0.5rem;
     min-width: 0;
   }
 
@@ -55,6 +56,11 @@
 
 .waiting-messages__label {
   flex: none;
+  color: var(--t3-foreground-secondary);
+}
+
+.waiting-messages__note {
+  flex-basis: 100%;
   color: var(--t3-foreground-secondary);
 }
 

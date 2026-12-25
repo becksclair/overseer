@@ -135,6 +135,12 @@ export function createOutbox(options: {
   let goOn: ReturnType<typeof setTimeout> | undefined;
   /** What storage has, and with which command. */
   let stored = new Map<string, MessageCommand | undefined>();
+  let saves = 0;
+  /**
+   * What storage can have, by the last save with it that nobody confirmed. A later save that is
+   * confirmed comes after it and settles that.
+   */
+  const unconfirmed = new Map<string, number>();
   let dropped = new Set<string>();
   /** What the draft has. */
   let noted = new Set<string>();
@@ -171,7 +177,9 @@ export function createOutbox(options: {
     const isKept = quietly(() => options.keep(now), false);
     if (isKept) noted = new Set(now.messages.map(({ taskId }) => taskId));
     for (const [message, { resolve }] of cancelled) {
-      const isGone = isRead && !stored.has(message.taskId) && !noted.has(message.taskId);
+      const { taskId } = message;
+      const isGone =
+        isRead && !stored.has(taskId) && !unconfirmed.has(taskId) && !noted.has(taskId);
       if (!isKept && !isGone) continue;
       cancelled.delete(message);
       forget(message);
@@ -182,6 +190,7 @@ export function createOutbox(options: {
   function forget(message: UnsentMessage) {
     messages = messages.filter((other) => other !== message);
     waited.delete(message);
+    if (tried === message) tried = undefined;
   }
   function refresh() {
     const isKept = keep();
@@ -199,6 +208,8 @@ export function createOutbox(options: {
     const began = life;
     const saved = new Map(due().map(({ taskId, command }) => [taskId, command]));
     const gone = Array.from(dropped);
+    const count = ++saves;
+    for (const taskId of saved.keys()) unconfirmed.set(taskId, count);
     const isSaved = await options.store.save(owner, due()).then(
       () => true,
       () => false,
@@ -207,6 +218,7 @@ export function createOutbox(options: {
     if (isSaved) {
       failures = 0;
       stored = saved;
+      for (const [taskId, last] of unconfirmed) if (last <= count) unconfirmed.delete(taskId);
       for (const taskId of gone) dropped.delete(taskId);
     } else {
       clearTimeout(again);
@@ -380,6 +392,7 @@ export function createOutbox(options: {
     waited.clear();
     messages = [];
     stored = new Map();
+    unconfirmed.clear();
     dropped = new Set();
     noted = new Set();
     going = sending = tried = owner = undefined;
@@ -489,6 +502,8 @@ export function createOutbox(options: {
           taskId: message.taskId,
           title: message.text,
           isEnding: cancelled.has(message),
+          // The draft has only their names.
+          isLosingFiles: failures > 0 && message.files.length > 0 && !isStored(message),
         })),
   };
 }
@@ -529,7 +544,10 @@ async function run<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) =>
       request.addEventListener("error", () => reject(request.error));
       transaction.addEventListener("complete", () => resolve(request.result));
       for (const failed of ["error", "abort"])
-        transaction.addEventListener(failed, () => reject(transaction!.error));
+        transaction.addEventListener(failed, () =>
+          // An error of any request comes here, before the transaction has one itself.
+          reject(transaction!.error ?? new Error("The storage failed")),
+        );
     } catch (error) {
       reject(error);
       // What the work did before it failed would be stored otherwise.
@@ -550,9 +568,17 @@ type StoredMessage = Omit<UnsentMessage, "files"> & { files: StoredFile[] };
 const fileOf = ({ data, name, type, lastModified }: StoredFile) =>
   new File([data], name, { type, lastModified });
 
-/** Keeps the messages with their files in this app's own storage. */
+/** All messages of an enrolment, in their order. */
+const allOf = (owner: string) => IDBKeyRange.bound([owner, 0], [owner, Infinity]);
+
+/**
+ * Keeps the messages with their files in this app's own storage. Each is a record of its own,
+ * because browsers limit how large one can be.
+ */
 export function deviceUnsentStore(): UnsentStore {
   let saved: Promise<unknown> = Promise.resolve();
+  /** Changes when all is removed, and what was to be saved before that is not any more. */
+  let life = {};
   /** The bytes of each file, which is read only once, or nothing if it cannot be read. */
   const read = new WeakMap<File, Promise<StoredFile | undefined>>();
   function bytesOf(file: File) {
@@ -584,22 +610,32 @@ export function deviceUnsentStore(): UnsentStore {
   }
   return {
     async load(owner) {
-      const messages: StoredMessage[] = (await run("readonly", (store) => store.get(owner))) ?? [];
+      const messages: StoredMessage[] = await run("readonly", (store) =>
+        store.getAll(allOf(owner)),
+      );
       return messages.map((message) =>
         Object.assign(message, { files: message.files.map(fileOf) }),
       );
     },
     save(owner, messages) {
+      const began = life;
       // As they are now. A transaction ends while anything else is awaited, so the files come first.
       const copy = Promise.all(messages.map(storedForm));
       return inOrder(async () => {
         const stored = await inTime(copy);
         return run("readwrite", (store) => {
-          store.clear();
-          return store.put(stored, owner);
+          if (began !== life) throw new Error("All was removed meanwhile");
+          const cleared = store.clear();
+          stored.forEach((message, position) => store.put(message, [owner, position]));
+          return cleared;
         });
       });
     },
-    clear: () => inOrder(() => run("readwrite", (store) => store.clear())),
+    clear() {
+      life = {};
+      // Saves from before can wait for a file, and nobody waits for them.
+      saved = Promise.resolve();
+      return inOrder(() => run("readwrite", (store) => store.clear()));
+    },
   };
 }
