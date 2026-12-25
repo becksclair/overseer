@@ -1,0 +1,141 @@
+import type { Database } from "bun:sqlite";
+import type { SessionChatMessage } from "@overseer/protocol";
+import { z } from "zod";
+import { projectSessionChatMessages } from "./ledger-projections.ts";
+import { EVENT_TASK, HISTORY_EVENT_TYPES, isSharedEvent } from "./main-conversation.ts";
+
+/** Who asks. A client connection is not enough: a phone names itself and is looked up each time. */
+export type HistoryReader = { kind: "admin" } | { kind: "device"; deviceId: string };
+
+export type ConversationMessage = SessionChatMessage & { sessionId: string; legKind: string };
+
+export type ConversationHistoryPage = {
+  /** Oldest first. */
+  messages: ConversationMessage[];
+  /** Pass it as `before` for the page before this one. Null once nothing older is left. */
+  before: string | null;
+};
+
+export const CONVERSATION_HISTORY_DEFAULT_LIMIT = 50;
+export const CONVERSATION_HISTORY_MAX_LIMIT = 200;
+
+/** The place of one event. It names no row number or offset, so it outlives restarts and new messages. */
+const positionSchema = z.tuple([z.string().min(1), z.string().min(1), z.number().int().positive()]);
+type Position = z.infer<typeof positionSchema>;
+
+const encodePosition = (position: Position) =>
+  Buffer.from(JSON.stringify(position)).toString("base64url");
+
+function decodePosition(value: string): Position {
+  try {
+    return positionSchema.parse(JSON.parse(Buffer.from(value, "base64url").toString("utf8")));
+  } catch {
+    throw new Error("Invalid conversation history position");
+  }
+}
+
+type EventRow = {
+  session_id: string;
+  sequence: number;
+  created_at: string;
+  leg_kind: string;
+  /** Where the task that this event completes began, for telling whether its reply was said. */
+  begun: number | null;
+};
+
+const BEGUN = `CASE e.event_type WHEN 'TaskCompleted' THEN (
+    SELECT max(a.sequence) FROM session_events a
+    WHERE a.session_id = e.session_id AND a.event_type = 'TaskAccepted'
+      AND ${EVENT_TASK("a")} = ${EVENT_TASK("e")} AND a.sequence < e.sequence
+  ) END`;
+
+/** The messages that these events of one session show, by sequence. */
+function projectEvents(
+  database: Database,
+  sessionId: string,
+  events: readonly Pick<EventRow, "sequence" | "begun">[],
+): Map<number, SessionChatMessage> {
+  const from = Math.min(...events.map((event) => event.begun ?? event.sequence));
+  const to = Math.max(...events.map((event) => event.sequence));
+  return new Map(
+    projectSessionChatMessages(database, sessionId, to + 1, from).map((message) => [
+      message.sequence,
+      message,
+    ]),
+  );
+}
+
+/** One page of the conversation in time order, across its legs, ending just before a position. */
+export function readConversationHistory(
+  database: Database,
+  conversationId: string,
+  { limit, before }: { limit: number; before?: string | null },
+): ConversationHistoryPage {
+  if (!Number.isInteger(limit) || limit < 1 || limit > CONVERSATION_HISTORY_MAX_LIMIT)
+    throw new Error(`limit must be between 1 and ${CONVERSATION_HISTORY_MAX_LIMIT}`);
+
+  let position: Position = before ? decodePosition(before) : ["~", "", 1];
+  const newestFirst: ConversationMessage[] = [];
+  // One more than asked for tells whether there is another page. Some events show no message.
+  while (newestFirst.length <= limit) {
+    const batch = limit + 1;
+    const events = database
+      .query<EventRow, [string, string, number, string, number]>(`
+        SELECT e.session_id, e.sequence, e.created_at, leg.kind AS leg_kind, ${BEGUN} AS begun
+        FROM session_events e INDEXED BY session_events_history
+        CROSS JOIN conversation_legs leg ON leg.session_id = e.session_id
+        WHERE e.event_type IN (${HISTORY_EVENT_TYPES})
+          AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
+          AND leg.conversation_id = ? AND ${isSharedEvent("e", "leg")}
+        ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC
+        LIMIT ?
+      `)
+      .all(...position, conversationId, batch);
+
+    const messages = new Map<string, Map<number, SessionChatMessage>>();
+    for (const sessionId of new Set(events.map((event) => event.session_id)))
+      messages.set(
+        sessionId,
+        projectEvents(
+          database,
+          sessionId,
+          events.filter((event) => event.session_id === sessionId),
+        ),
+      );
+    for (const event of events) {
+      const message = messages.get(event.session_id)?.get(event.sequence);
+      if (message)
+        newestFirst.push({ ...message, sessionId: event.session_id, legKind: event.leg_kind });
+    }
+
+    const oldest = events.at(-1);
+    if (!oldest || events.length < batch) break;
+    position = [oldest.created_at, oldest.session_id, oldest.sequence];
+  }
+
+  const page = newestFirst.slice(0, limit);
+  const oldest = page.at(-1);
+  return {
+    messages: page.toReversed(),
+    before:
+      oldest && newestFirst.length > limit
+        ? encodePosition([oldest.createdAt, oldest.sessionId, oldest.sequence])
+        : null,
+  };
+}
+
+/** Everything one leg shares with the others, oldest first. */
+export function readSharedMessages(database: Database, sessionId: string): SessionChatMessage[] {
+  const events = database
+    .query<Pick<EventRow, "sequence" | "begun">, [string]>(`
+      SELECT e.sequence, ${BEGUN} AS begun
+      FROM session_events e JOIN conversation_legs leg ON leg.session_id = e.session_id
+      WHERE e.session_id = ? AND e.event_type IN (${HISTORY_EVENT_TYPES})
+        AND ${isSharedEvent("e", "leg")}
+      ORDER BY e.sequence
+    `)
+    .all(sessionId);
+  if (events.length === 0) return [];
+  const messages = projectEvents(database, sessionId, events);
+  return events.flatMap(({ sequence }) => messages.get(sequence) ?? []);
+}
