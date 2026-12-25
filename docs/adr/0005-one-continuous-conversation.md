@@ -177,7 +177,7 @@ Issue #593, which keeps typed work going when the app goes away, lands first bec
 2. **Call cards:** card, brief and transcript view. They improve the present chat too, so they can ship before the rest.
 3. **Kate in text:** shared identity, own lane, model change and the blind comparison.
 4. **One chat:** the same timeline on every device. New, Resume and Reset leave the interface.
-5. **Persistent objectives:** proposed in [ADR 0006](0006-persistent-objectives.md).
+5. **Persistent objectives:** see [ADR 0006](0006-persistent-objectives.md).
 6. **Wakes:** all four causes, subagents that outlive a connection, opening hours, travel time, alerts, the off switch and the connected trace.
 7. **Handling a goal alone:** a later decision.
 
