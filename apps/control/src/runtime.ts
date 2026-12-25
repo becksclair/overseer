@@ -90,6 +90,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
+import { CallRecords } from "./call-records.ts";
 import {
   buildDeterministicCallEpisode,
   CallEpisodeStore,
@@ -175,6 +176,8 @@ import {
   type PhoneCallDirection,
   type TrustTier,
   type VoiceLocale,
+  voiceTurnId,
+  voiceTurnLeg,
   type VoiceSettings,
 } from "@overseer/protocol";
 import type {
@@ -436,8 +439,8 @@ type CallSurroundings = {
 /** How long a new call waits to learn whether the last one's final words belong in its history. */
 const LAST_WORDS_WAIT_MS = 1_000;
 
-const voiceTurnId = (providerSessionId: string, role: "user" | "assistant", startMs: number) =>
-  `voice:${providerSessionId}:${role}:${startMs}`;
+/** How long a call whose media dropped still counts as up while the client may recover it. */
+const CALL_RECOVERY_MS = 60_000;
 
 const weatherKey = (fix: CallLocality) =>
   JSON.stringify([
@@ -1766,6 +1769,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
     pendingMediaReplacement?: boolean;
+    /** When the media dropped, until a new leg replaces it or the call ends. */
+    lostAtMs?: number;
     capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
     surroundings?: CallSurroundings;
@@ -1793,9 +1798,87 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         providerSessionId: connection.providerSessionId,
         logicalCallId: callIdForUsage(connection),
       });
+      callRecords.open(
+        sessionId,
+        callIdForUsage(connection),
+        connection.startedAtIso ?? new Date().toISOString(),
+        !mayBriefSession(sessionId) || connection.sessionChannel === "phone_call",
+      );
+      publishCall(sessionId, callIdForUsage(connection));
     } catch (error) {
       options.onError?.(error);
     }
+  };
+
+  /** The call that is up in this session, also while its media may still recover. */
+  const liveCallId = (sessionId: string) => {
+    const connection = openAiConnections.get(sessionId);
+    if (!connection) return;
+    const recovering =
+      connection.lostAtMs !== undefined && Date.now() - connection.lostAtMs < CALL_RECOVERY_MS;
+    return connection.state === "ready" || recovering ? callIdForUsage(connection) : undefined;
+  };
+  /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
+  const mayBriefSession = (sessionId: string) => {
+    const generation = ledger.operatorGeneration(sessionId);
+    return (
+      sessionTrustTier(sessionId) === "owner" &&
+      !isPhoneCallSessionId(sessionId) &&
+      !(
+        generation &&
+        options.isSessionExcludedFromHindsight?.(sessionId, generation.threadGeneration)
+      )
+    );
+  };
+  const isRefining = (sessionId: string, callId: string | undefined) =>
+    Array.from(pendingEpisodeRefines.values()).some(
+      (call) => call.voiceSessionId === sessionId && call.logicalCallId === callId,
+    );
+  const sessionCalls = (sessionId: string) =>
+    callRecords.list(sessionId, {
+      liveCallId: liveCallId(sessionId),
+      canWrite:
+        options.liveContextEnabled !== false &&
+        options.episodeRefiner !== undefined &&
+        mayBriefSession(sessionId),
+      writing: (callId) =>
+        briefsDue.has(JSON.stringify([sessionId, callId])) || isRefining(sessionId, callId),
+    });
+  const publishCall = (sessionId: string, callId: string) => {
+    if (closing) return;
+    try {
+      const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+      if (call) service.broadcastSessionCall(sessionId, call);
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  /** The card waits for a recovery, and shows the call as ended if none comes. */
+  const callMediaLost = (sessionId: string, connection: OpenAiConnection) => {
+    connection.lostAtMs = Date.now();
+    const callId = callIdForUsage(connection);
+    setTimeout(() => publishCall(sessionId, callId), CALL_RECOVERY_MS).unref?.();
+  };
+  const endCallCard = (sessionId: string, connection: OpenAiConnection, briefDue: boolean) => {
+    delete connection.lostAtMs;
+    const callId = callIdForUsage(connection);
+    try {
+      callRecords.end(
+        sessionId,
+        callId,
+        new Date(connection.closedAtMs ?? Date.now()).toISOString(),
+        !mayBriefSession(sessionId),
+      );
+    } catch (error) {
+      options.onError?.(error);
+    }
+    if (briefDue) briefsDue.add(JSON.stringify([sessionId, callId]));
+    publishCall(sessionId, callId);
+  };
+  /** The call's last words are in. From here only a pending request keeps its brief "writing". */
+  const briefSettled = (sessionId: string, connection: OpenAiConnection) => {
+    const callId = callIdForUsage(connection);
+    if (briefsDue.delete(JSON.stringify([sessionId, callId]))) publishCall(sessionId, callId);
   };
 
   const usageForLeg = (voiceSessionId: string, providerSessionId: string) => {
@@ -1821,6 +1904,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Keep the logical owner for recovery or final hangup, not a live media leg.
     if (connection.state === "ready" && connection.sessionChannel !== "phone_call") {
       connection.state = "provider-ended";
+      callMediaLost(sessionId, connection);
       options.camera?.pauseProviderLeg?.(sessionId);
     }
   });
@@ -1916,6 +2000,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }, Date.now)
     : undefined;
   const callEpisodes = new CallEpisodeStore(ledger.database);
+  const callRecords = new CallRecords(ledger.database);
+  /** Calls that ended while their last words, and so the request for a brief, are still to come. */
+  const briefsDue = new Set<string>();
   const forkRegistry =
     options.liveForksEnabled && options.openAiRealtime?.recordCallsEnabled
       ? new LiveForkRegistry(ledger)
@@ -1989,43 +2076,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
     }
   };
-  const recordClosedCallEpisode = (
+  /** What was said and worked on in one call. `through` bounds a call that others followed. */
+  const callConversation = (
     sessionId: string,
-    connection: OpenAiConnection,
-    endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
+    legs: ReadonlySet<string>,
+    startedAt: string | undefined,
+    through: { sequence?: number; at?: string } = {},
   ) => {
-    if (
-      options.liveContextEnabled === false ||
-      !connection.providerSessionId ||
-      connection.episodeSaved
-    )
-      return;
-    const gen = ledger.operatorGeneration(sessionId);
-    if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
-    const prefixes = [
-      ...(connection.providerSessionIds?.size
-        ? connection.providerSessionIds
-        : [connection.providerSessionId]),
-    ].map((id) => `voice:${id}:`);
-    const events = ledger.replay(sessionId, 0).events;
     const turns: CallEpisodeTurnInput[] = [];
     const tasksById = new Map<string, CallEpisodeTaskInput>();
     const excludedTaskIds = new Set<string>();
-    const startedAtMs = connection.startedAtIso ? Date.parse(connection.startedAtIso) : 0;
-    for (const event of events) {
-      if (
-        connection.closedThroughSequence !== undefined &&
-        event.sequence > connection.closedThroughSequence
-      )
-        break;
+    const startedAtMs = startedAt ? Date.parse(startedAt) : 0;
+    for (const event of ledger.replay(sessionId, 0).events) {
+      if (through.sequence !== undefined && event.sequence > through.sequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
         excludedTaskIds.add(event.taskId);
         tasksById.delete(event.taskId);
         continue;
       }
+      const leg = voiceTurnLeg(event.eventId);
       if (
         (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-        prefixes.some((prefix) => event.eventId.startsWith(prefix)) &&
+        leg !== undefined &&
+        legs.has(leg) &&
         event.ingestionPolicy !== "exclude"
       ) {
         turns.push({
@@ -2038,7 +2111,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         !excludedTaskIds.has(event.taskId) &&
         (!Number.isFinite(startedAtMs) ||
           startedAtMs <= 0 ||
-          Date.parse(event.createdAt) >= startedAtMs - 1_000)
+          Date.parse(event.createdAt) >= startedAtMs - 1_000) &&
+        (tasksById.has(event.taskId) || !through.at || event.createdAt <= through.at)
       ) {
         const existing = tasksById.get(event.taskId) ?? { status: "accepted" };
         if (event.type === "TaskAccepted") {
@@ -2061,26 +2135,75 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         tasksById.set(event.taskId, existing);
       }
     }
-    const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
-    const episodeLocale = sessionLocale(sessionId);
-    const episodeAssistantName = (() => {
+    const assistantName = (() => {
       try {
         return ledger.personaSnapshot(sessionId).displayName;
       } catch {
         return undefined;
       }
     })();
+    return {
+      turns,
+      tasks: [...tasksById.values()],
+      locale: sessionLocale(sessionId),
+      ...(assistantName ? { assistantName } : {}),
+    };
+  };
+  const trackRefine = (
+    job: Promise<void>,
+    usageCall: { voiceSessionId: string; logicalCallId: string },
+  ) => {
+    pendingEpisodeRefines.set(job, usageCall);
+    void job.finally(() => {
+      pendingEpisodeRefines.delete(job);
+      publishCall(usageCall.voiceSessionId, usageCall.logicalCallId);
+    });
+  };
+  const recordClosedCallEpisode = (
+    sessionId: string,
+    connection: OpenAiConnection,
+    endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
+  ) => {
+    try {
+      saveClosedCallEpisode(sessionId, connection, endingRegister);
+    } finally {
+      briefSettled(sessionId, connection);
+    }
+  };
+  const saveClosedCallEpisode = (
+    sessionId: string,
+    connection: OpenAiConnection,
+    endingRegister: "friendly" | "flirting" | "task" | "upset" | undefined,
+  ) => {
+    if (
+      options.liveContextEnabled === false ||
+      !connection.providerSessionId ||
+      connection.episodeSaved
+    )
+      return;
+    const gen = ledger.operatorGeneration(sessionId);
+    if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
+    const callId = callIdForUsage(connection);
+    const conversation = callConversation(
+      sessionId,
+      new Set([
+        connection.providerSessionId,
+        ...(connection.providerSessionIds ?? []),
+        // A call that outlived a daemon restart also has legs this connection never saw.
+        ...(sessionCalls(sessionId).find((call) => call.callId === callId)?.legs ?? []),
+      ]),
+      connection.startedAtIso,
+      { sequence: connection.closedThroughSequence },
+    );
+    const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const baseline = buildDeterministicCallEpisode({
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
-      startedAt: connection.startedAtIso ?? turns[0]?.createdAt ?? endedAt,
+      startedAt: connection.startedAtIso ?? conversation.turns[0]?.createdAt ?? endedAt,
       endedAt,
       deviceKind: connection.callDevice?.kind,
       registerArc: endingRegister ?? "friendly",
-      ...(episodeAssistantName ? { assistantName: episodeAssistantName } : {}),
-      locale: episodeLocale,
-      turns,
-      tasks: [...tasksById.values()],
+      ...conversation,
     });
     if (!baseline) return;
     try {
@@ -2092,17 +2215,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     const refiner = options.episodeRefiner;
     if (!refiner || closing) return;
-    const taskList = [...tasksById.values()];
-    const usageCall = { voiceSessionId: sessionId, logicalCallId: callIdForUsage(connection) };
+    const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
     const job = refineCallEpisodeWithBrain({
       usageCall,
       brain: refiner.brain,
       model: refiner.model,
       baseline,
-      turns,
-      tasks: taskList,
-      ...(episodeAssistantName ? { assistantName: episodeAssistantName } : {}),
-      locale: episodeLocale,
+      ...conversation,
       signal: episodeRefinerAbort.signal,
     })
       .then((refined) => {
@@ -2118,11 +2237,56 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
           return;
-        saveIndexedEpisode(refined, connection);
+        saveIndexedEpisode(refined.episode, connection);
+        // A leg that recovered meanwhile has more to tell, and its own brief to come.
+        const current = openAiConnections.get(sessionId);
+        const resumed =
+          current && current !== connection && callIdForUsage(current) === usageCall.logicalCallId;
+        if (refined.ownerBrief && !resumed)
+          callRecords.saveBrief(sessionId, callId, refined.ownerBrief);
       })
       .catch(() => undefined);
-    pendingEpisodeRefines.set(job, usageCall);
-    void job.finally(() => pendingEpisodeRefines.delete(job));
+    trackRefine(job, usageCall);
+  };
+  /** Writes the brief a call is missing. It changes only the card, never her own recap. */
+  const retryCallBrief = (sessionId: string, callId: string) => {
+    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const refiner = options.episodeRefiner;
+    if (!call?.endedAt || call.brief.state !== "missing" || !refiner || closing) {
+      publishCall(sessionId, callId);
+      return;
+    }
+    const conversation = callConversation(sessionId, new Set(call.legs), call.startedAt, {
+      at: call.endedAt,
+    });
+    const baseline = buildDeterministicCallEpisode({
+      voiceSessionId: sessionId,
+      providerSessionId: call.legs.at(-1)!,
+      startedAt: call.startedAt,
+      endedAt: call.endedAt,
+      ...conversation,
+    });
+    if (!baseline) {
+      publishCall(sessionId, callId);
+      return;
+    }
+    callRecords.adopt(sessionId, call);
+    const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
+    const job = refineCallEpisodeWithBrain({
+      usageCall,
+      brain: refiner.brain,
+      model: refiner.model,
+      baseline,
+      ...conversation,
+      signal: episodeRefinerAbort.signal,
+    })
+      .then((refined) => {
+        if (refined?.ownerBrief && !closing && mayBriefSession(sessionId))
+          callRecords.saveBrief(sessionId, callId, refined.ownerBrief);
+      })
+      .catch(() => undefined);
+    trackRefine(job, usageCall);
+    publishCall(sessionId, callId);
   };
   /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
   const phoneCallSessions = new Set<string>();
@@ -3729,7 +3893,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
-        if (sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)) {
+        const isOwnerCall =
+          sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
+        endCallCard(sessionId, connection, isOwnerCall);
+        if (isOwnerCall) {
           recordClosedCallEpisode(sessionId, connection, connection.lastKnownRegister);
         }
         settleOnHangup(sessionId);
@@ -3754,6 +3921,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connection.scenes = undefined;
     connection.state = "closed";
     connection.closedAtMs = Date.now();
+    if (recovering) callMediaLost(sessionId, connection);
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
@@ -3772,13 +3940,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (hungUp) keepHungUpCall(connection);
     const settled = options.openAiRealtime!.closeCall(sessionId, { hungUp });
     connection.capture = undefined;
+    if (!recovering) endCallCard(sessionId, connection, wasOwnerStandardCall && !closing);
     const record = () => {
       if (wasOwnerStandardCall) recordClosedCallEpisode(sessionId, connection, endingRegister);
     };
     if (settled && !closing) {
       const recorded = settled
         .then(record)
-        .catch((error: unknown) => options.onError?.(error))
+        .catch((error: unknown) => {
+          options.onError?.(error);
+          briefSettled(sessionId, connection);
+        })
         .finally(() => {
           if (lastWords.get(sessionId) === recorded) lastWords.delete(sessionId);
         });
@@ -5618,6 +5790,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   try {
     service = createControlService({
       ...options,
+      sessionCalls: (sessionId) => {
+        try {
+          return sessionCalls(sessionId);
+        } catch (error) {
+          // Cards are worth less than the connection that would show them.
+          options.onError?.(error);
+          return [];
+        }
+      },
+      retryCallBrief,
+      excludeSessionFromHindsight:
+        options.excludeSessionFromHindsight &&
+        ((sessionId, threadGeneration) => {
+          callRecords.exclude(sessionId);
+          return options.excludeSessionFromHindsight!(sessionId, threadGeneration);
+        }),
       ledger,
       onSeen: (sessionId, throughSequence) => {
         jobAlerts.seen(sessionId, throughSequence);
@@ -5638,10 +5826,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       voiceScenes,
       hasPendingCallUsage(sessionId, logicalCallId) {
-        for (const call of pendingEpisodeRefines.values()) {
-          if (call.voiceSessionId === sessionId && call.logicalCallId === logicalCallId)
-            return true;
-        }
+        if (isRefining(sessionId, logicalCallId)) return true;
         const belongs = (task: TaskDispatch) =>
           task.sessionId === sessionId && taskUsageCall(task)?.logicalCallId === logicalCallId;
         return (
@@ -7199,12 +7384,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 if (connection?.pendingMediaReplacement) {
                   finishPhoneObservation(connection, "disconnected");
                   connection.pendingMediaReplacement = false;
-                  if (
+                  const isOwnerCall =
                     connection.state === "closed" &&
                     !wasSwap &&
                     sessionTrustTier(sessionId) === "owner" &&
-                    !isPhoneCallSessionId(sessionId)
-                  ) {
+                    !isPhoneCallSessionId(sessionId);
+                  endCallCard(sessionId, connection, isOwnerCall);
+                  if (isOwnerCall) {
                     recordClosedCallEpisode(sessionId, connection, connection.lastKnownRegister);
                   }
                 }
@@ -11756,6 +11942,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
       options.openAiRealtime?.closeAll();
+      for (const [sessionId, connection] of openAiConnections)
+        if (connection.state === "ready") endCallCard(sessionId, connection, false);
       ownerBriefingBuilder.invalidateCaches();
       openAiConnections.clear();
       androidCallIntents.clear();

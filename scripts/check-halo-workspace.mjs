@@ -10,6 +10,7 @@ import {
   settingsCapabilitiesSchema,
 } from "../packages/protocol/src/index.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
+import { proveCallCards } from "./halo-call-cards.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -115,6 +116,63 @@ function installDesktop(data) {
     "history.page": data.getSessionCatalogPage,
     "history.status": data.getSessionCatalogStatus,
   };
+  let receive;
+  let sequence = 10;
+  let epoch = 0;
+  const session = data.getSessionCatalogPage.sessions[0];
+  const qa = (window.qaCall = {
+    history: [],
+    sent: [],
+    receive: (message) => receive(JSON.stringify(message)),
+    event: (type, payload, extra) =>
+      qa.receive({
+        type: "event",
+        event: {
+          protocolVersion: 1,
+          sessionId: session.sessionId,
+          provider: session.provider,
+          connectionEpoch: epoch,
+          eventId: "qa-" + ++sequence,
+          sequence,
+          createdAt: new Date().toISOString(),
+          source: "system",
+          ingestionPolicy: "exclude",
+          type,
+          payload,
+          ...extra,
+        },
+      }),
+  });
+  const control = {
+    onMessage: (listener) => {
+      receive = listener;
+      return () => {};
+    },
+    async connect({ sessionId, provider }) {
+      qa.receive({
+        type: "session",
+        sessionId,
+        provider,
+        connectionEpoch: ++epoch,
+        recipientId: "desktop",
+        owner: "desktop",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        persona: session.persona,
+        livePersona: { provider: "openai", voice: "marin" },
+      });
+      for (const item of qa.history) {
+        if (item.call) qa.receive(item);
+        else qa.event(...item);
+      }
+      qa.event("SessionReady", { owner: "desktop", resumed: true });
+      return { available: true };
+    },
+    async send(message) {
+      qa.sent.push(message);
+      return { sent: true };
+    },
+  };
   const bridge = (path) =>
     new Proxy(() => {}, {
       get: (_target, key) =>
@@ -124,6 +182,7 @@ function installDesktop(data) {
         if (name === "app.version") return Promise.resolve("1.2.3");
         if (name === "service.health") return Promise.resolve({ online: true });
         if (name === "appearance.set") return void (window.chosenAppearance = value);
+        if (path[0] === "control" && control[path[1]]) return control[path[1]](value);
         if (/^on[A-Z]/.test(path.at(-1))) return () => {};
         const body = available[name];
         return Promise.resolve(
@@ -135,6 +194,9 @@ function installDesktop(data) {
     });
   window.overseer = bridge([]);
 }
+
+const theme = (target) => (name) =>
+  target.evaluate((value) => (document.documentElement.dataset.appearance = value), name);
 
 /** Visible header buttons, in reading order. */
 const headerControls = (target) =>
@@ -337,6 +399,15 @@ try {
     }),
     "A message must not cover the section picker",
   );
+  await page.evaluate(() => localStorage.clear());
+  await page.reload();
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await proveCallCards(page, {
+    open: () => page.locator("#resume-last-thread").tap(),
+    press: (item) => item.tap(),
+    theme: theme(page),
+    picture: shot,
+  });
 
   const desktop = await browser.newPage({
     viewport: { width: 1194, height: 834 },
@@ -396,6 +467,16 @@ try {
   await press("Settings");
   assert(await desktop.getByRole("button", { name: /^Switch to (light|dark) mode$/ }).isVisible());
   await picture("compact-settings");
+
+  await desktop.reload();
+  await desktop.setViewportSize({ width: 1194, height: 834 });
+  await desktop.emulateMedia({ reducedMotion: "no-preference" });
+  await proveCallCards(desktop, {
+    open: () => desktop.locator("#resume-last-thread").click(),
+    press: (item) => item.click(),
+    theme: theme(desktop),
+    picture,
+  });
   assert.deepEqual(errors, []);
   console.log(engine.name(), "phone, iPad and desktop passed. Screenshots in", output);
 } finally {

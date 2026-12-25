@@ -174,6 +174,7 @@ describe("call episode summaries", () => {
           openLoops: ["Listen to Mary-as-Bex eval recording"],
           topics: ["overseer", "evals", "context"],
           registerArc: "task",
+          ownerBrief: "You planned a listening test with Mary.",
         }),
       ),
       model: { instanceId: "brain", model: "test", options: [] },
@@ -185,7 +186,9 @@ describe("call episode summaries", () => {
     });
     expect(owner).toEqual({ voiceSessionId: "sess-r", logicalCallId: "a" });
     expect(discarded).toBe(true);
-    expect(refined).toMatchObject({
+    expect(refined!.ownerBrief).toBe("You planned a listening test with Mary.");
+    expect(JSON.stringify(refined!.episode)).not.toContain("listening test");
+    expect(refined!.episode).toMatchObject({
       episodeId: baseline.episodeId,
       source: "synthesized",
       registerArc: "task",
@@ -264,9 +267,9 @@ describe("call episode summaries", () => {
       const refined = await refine([`${advice}.`]);
       expect(sent).toContain(`${assistantName}: ${turns[1]!.text}`);
       expect(sent).toContain(turns.at(-1)!.text);
-      expect(refined!.summary).toBe(`They went over the afternoon. ${label}${advice}.`);
+      expect(refined!.episode.summary).toBe(`They went over the afternoon. ${label}${advice}.`);
       const [line] = formatEpisodesForBriefing(
-        [refined!],
+        [refined!.episode],
         Date.parse("2026-12-24T12:15:00.000Z"),
         locale,
       );
@@ -274,8 +277,8 @@ describe("call episode summaries", () => {
       expect(line).toContain(label + advice);
 
       for (const nothing of [[], [" "], null, "none"])
-        expect((await refine(nothing))!.summary).toBe("They went over the afternoon.");
-      const wordy = (await refine(Array.from({ length: 9 }, () => reasons)))!;
+        expect((await refine(nothing))!.episode.summary).toBe("They went over the afternoon.");
+      const wordy = (await refine(Array.from({ length: 9 }, () => reasons)))!.episode;
       expect(wordy.source).toBe("synthesized");
       expect(wordy.summary.length).toBeLessThanOrEqual(CALL_EPISODE_MAX_SUMMARY_CHARS);
     },
@@ -356,10 +359,13 @@ describe("call episode summaries", () => {
       ],
     });
     expect(capturedPrompt).toContain("español peninsular");
+    expect(capturedPrompt).toContain('"ownerBrief"');
     expect(capturedPrompt).toContain("Marta");
     expect(capturedPrompt).not.toContain("Kate");
-    expect(refined?.summary).toContain("Marta");
-    expect(refined?.source).toBe("synthesized");
+    expect(refined?.episode.summary).toContain("Marta");
+    expect(refined?.episode.source).toBe("synthesized");
+    // A reply without a usable brief still gives her the recap.
+    expect(refined?.ownerBrief).toBeUndefined();
   });
 
   test("excludes redacted passphrase and phone-fenced task titles/summaries from deterministic and refined episodes", async () => {

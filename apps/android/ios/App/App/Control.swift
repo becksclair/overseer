@@ -8,7 +8,7 @@ import Foundation
     "QuestionRespond",
     "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
     "analysis-mode.set", "analysis-mode.select", "analysis-mode.action",
-    "btw.ask", "btw.cancel", "approval.file.request",
+    "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "client.live_video.stats", "phone_inbox.request",

@@ -290,7 +290,10 @@ import {
   type ApprovalFileResponse,
   type PluginMcpApproval,
   type AnalysisReadoutControlMessage,
+  callBriefRequestSchema,
   type CallCostUpdatedControlMessage,
+  type SessionCall,
+  type SessionCallControlMessage,
   type DraftCardControlMessage,
   type PluginsChangedControlMessage,
   type ReminderPauseControlMessage,
@@ -683,6 +686,10 @@ export type ControlServiceOptions = {
   outboundErrandTool?: OutboundErrandToolBindingFactory;
   /** Async passphrase scrubber for outbound phone escalation / safe personal-data outputs. */
   phoneDataScrubber?: AsyncPersonalDataScrubber;
+  /** The voice calls of a session, for the cards in its chat. */
+  sessionCalls?: (sessionId: string) => SessionCall[];
+  /** Writes a missing brief. The changed call is broadcast. */
+  retryCallBrief?: (sessionId: string, callId: string) => void;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
@@ -846,6 +853,8 @@ export type ControlServiceOptions = {
   displayAssetRoots?: DisplayAssetRoots;
 };
 
+const sessionCallMessage = (sessionId: string, call: SessionCall) =>
+  JSON.stringify({ type: "session.call", sessionId, call } satisfies SessionCallControlMessage);
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 /**
  * On a slow phone line a part has to arrive within Android's 5 second ping, or the control socket
@@ -5417,6 +5426,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               owner: init.owner,
               connectionEpoch: epoch,
             });
+            // Before the replay, so that a client knows which turns a card stands for.
+            for (const call of options.sessionCalls?.(init.sessionId) ?? [])
+              socket.send(sessionCallMessage(init.sessionId, call));
             const replay =
               init.mode === "resume" ? ledger.replay(init.sessionId, init.afterSequence) : null;
             const ready = ledger.appendEvent(init.sessionId, epoch, {
@@ -6068,6 +6080,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : { reason: "This file is no longer waiting for approval." }),
             };
             socket.send(JSON.stringify(response));
+            return;
+          }
+          if (value?.type === "session.call.brief") {
+            const { sessionId, callId } = callBriefRequestSchema.parse(value);
+            if (sessionId !== data.sessionId || !data.epoch)
+              throw new Error("The call belongs to another session");
+            ledger.assertCurrentConnection(sessionId, "openai", data.epoch);
+            options.retryCallBrief?.(sessionId, callId);
             return;
           }
           if (isBtwWsMessage(value)) {
@@ -7835,6 +7855,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if ((socket as any).readyState !== 1) continue;
         try {
           (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    /** Tells the client that owns this session what changed about one of its calls. */
+    broadcastSessionCall(sessionId: string, call: SessionCall): void {
+      const epoch = ledger.currentSessionConnection(sessionId)?.connectionEpoch;
+      for (const [socket, data] of clients) {
+        if (data.sessionId !== sessionId || data.epoch !== epoch) continue;
+        if ((socket as any).readyState !== 1) continue;
+        try {
+          (socket as any).send(sessionCallMessage(sessionId, call));
         } catch {
           // A socket closing concurrently must not interrupt remaining broadcasts.
         }

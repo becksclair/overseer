@@ -12,7 +12,7 @@ export function formatDividerLabel(divider: TimeDivider, now: Date = new Date())
       })
     : undefined;
   const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  return [divider.callStarted && "Call started", day, time].filter(Boolean).join(" · ");
+  return [day, time].filter(Boolean).join(" · ");
 }
 
 export function TimeDividerRow({

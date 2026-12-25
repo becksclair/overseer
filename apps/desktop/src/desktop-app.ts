@@ -64,6 +64,7 @@ import {
   sessionPlanSuccessResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  sessionCallControlMessageSchema,
   waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
 import type {
@@ -1543,6 +1544,15 @@ const chatTimeline = mountChatTimeline(timeline, {
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
     if (pinned) seenReporter.check();
+  },
+  onRetryBrief: async (callId) => {
+    await ensureComposerControl();
+    const { sent, reason } = await window.overseer.control.send({
+      type: "session.call.brief",
+      sessionId: identity?.sessionId,
+      callId,
+    });
+    if (!sent) throw new Error(reason);
   },
   apparition: async (input, signal) => {
     const key = crypto.randomUUID();
@@ -3570,6 +3580,9 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "waiting_tasks") {
       heldTasks.restore(waitingTasksControlMessageSchema.parse(message).tasks);
       updateComposerAvailability();
+    } else if (message.type === "session.call") {
+      const parsed = sessionCallControlMessageSchema.parse(message);
+      if (parsed.sessionId === identity?.sessionId) chatTimeline.setCall(parsed.call);
     } else if (message.type === "session.plan") {
       const parsed = sessionPlanControlMessageSchema.parse(message);
       planChecklist.updatePlan(parsed.sessionId, parsed.plan);
@@ -4555,10 +4568,12 @@ async function stopSession() {
   const receipt = finishCostReceipt;
   finishCostReceipt = undefined;
   let response: unknown;
+  let hungUp = false;
   if (identity && openAiHangup) {
     const target = { ...identity, ...openAiHangup };
     openAiHangup = undefined;
     const result = await window.overseer.endCall(target);
+    hungUp = result.available;
     response = result.available ? result.body : undefined;
     if (!result.available) endCallError = new Error(result.reason);
   }
@@ -4570,6 +4585,10 @@ async function stopSession() {
   updateComposerAvailability();
   interruptButton.disabled = true;
   setActivity("idle");
+  // The brief is written after the call. Ask for the conversation back to receive it, unless
+  // another device took it over.
+  if (hungUp && chatTimeline.awaitingCall()) void ensureComposerControl().catch(() => {});
+  chatTimeline.endLiveCalls();
   await refreshSessionCatalog().catch((error) => {
     sessionLibraryStatus.textContent =
       error instanceof Error ? error.message : "Unable to refresh sessions";
@@ -4641,16 +4660,11 @@ async function startSession() {
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");
     const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
     callLifetime.signal.throwIfAborted();
-    const callStartedAt = new Date().toISOString();
     await startMedia(currentIdentity.openaiDataChannelId, capture, tapAtMs, forkPointerId);
     callLifetime.signal.throwIfAborted();
     allowAnalysisOnceConnected(callLifetime.signal);
     callMeter.start();
     const attemptId = openAiHangup?.desktopAttemptId;
-    chatTimeline.recordCallStart({
-      id: attemptId ?? crypto.randomUUID(),
-      startedAt: callStartedAt,
-    });
     if (attemptId)
       publishUsageCall({ voiceSessionId: currentIdentity.sessionId, logicalCallId: attemptId });
     finishCostReceipt = callCostReceipt(
