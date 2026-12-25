@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SourceLabel } from "@overseer/protocol";
+import type { AmbientSource } from "./ambient-context.ts";
 import { Ledger } from "./ledger.ts";
 import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
@@ -191,12 +192,19 @@ test("what a call is told of its own accord brings the labels of what it was mad
     ledger.contextPointers.getPointer(recapOf(ledger, "today", topic, tasks).pointerId)!.refId;
   const labelled = recap("climbing", [club]);
   const old = recap("kites", []);
-  expect(ambientSources(database, "today", "episodes", [labelled, old])).toEqual([chat]);
-  expect(ambientSources(database, "today", "episodes", [old])).toEqual([]);
+  const told = (source: AmbientSource, ...keys: string[]) =>
+    ambientSources(
+      database,
+      "today",
+      source,
+      keys.map((key) => ({ key })),
+    );
+  expect(told("episodes", labelled, old)).toEqual([chat]);
+  expect(told("episodes", old)).toEqual([]);
 
   // A result counts with what its helper read. Without a record nobody knows what that was.
   recordSources(database, "today", helperSource("helper-1"), [{ kind: "mail" }]);
-  expect(ambientSources(database, "today", "results", ["helper-1"])).toEqual([{ kind: "mail" }]);
-  expect(ambientSources(database, "today", "results", ["helper-1", "helper-2"])).toBeUndefined();
-  expect(ambientSources(database, "today", "calendar", ["event"])).toEqual([{ kind: "calendar" }]);
+  expect(told("results", "helper-1")).toEqual([{ kind: "mail" }]);
+  expect(told("results", "helper-1", "helper-2")).toBeUndefined();
+  expect(told("calendar", "event")).toEqual([{ kind: "calendar" }]);
 });

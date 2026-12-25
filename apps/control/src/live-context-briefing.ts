@@ -484,8 +484,10 @@ export function coveredAreas(knowledge: {
   return allAreas.filter((area) => complete.has(area) && !partial.has(area));
 }
 
-/** Her own memory and records. What is said after reading anything else is not saved as memory. */
-const trusted = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
+const ownRecords = new Set<AmbientSource>(["card", "recall", "rules", "episodes", "reminders"]);
+/** Her own memory and records, unless a memory repeats what someone else claimed. */
+const isTrusted = (source: AmbientSource, items: readonly AmbientItem[]) =>
+  ownRecords.has(source) && !items.some(({ sources }) => sources?.length);
 
 export type OwnerBriefing = {
   /** Compact fenced briefing to embed in initial `session.instructions`. Undefined if nothing to add. */
@@ -523,7 +525,7 @@ function clean(value: string, maxChars: number): string {
 
 export function normalizeBriefFingerprint(text: string): string {
   return text
-    .replace(/^\s*[-*•]\s*(?:\([^)]{1,40}\)|\[[^\]]{1,48}\])\s*/u, "")
+    .replace(/^\s*[-*•]\s*(?:\((?:[^)]{1,40}|[^);]{1,40}; [^)]*)\)|\[[^\]]{1,48}\])\s*/u, "")
     .toLowerCase()
     .replaceAll(/[^a-z0-9áéíóúñü]+/gu, " ")
     .trim()
@@ -775,13 +777,14 @@ export function formatHindsightMemories(
     exclude?: ReadonlySet<string>;
     locale?: VoiceLocale;
   } = {},
-): string[] {
+): AmbientItem[] {
   const maxItems = options.maxItems ?? 10;
   const maxBytes = options.maxBytes ?? 1_800;
   const isEs = options.locale === "es-ES";
   const ordered = items.toSorted((a, b) => domainPriority(a.domain) - domainPriority(b.domain));
   const seen = new Set<string>(options.exclude);
-  const lines: string[] = [];
+  const kept: AmbientItem[] = [];
+  let bytes = 0;
   for (const item of ordered) {
     const body = clean(item.text, 190);
     if (!body) continue;
@@ -797,10 +800,16 @@ export function formatHindsightMemories(
           ? "recuerdo"
           : "memory"
         : item.domain || (isEs ? "recuerdo" : "memory");
-    lines.push(`- (${domainTag}) ${body}`);
-    if (lines.length >= maxItems) break;
+    const { sources } = item;
+    const kinds = [...new Set(sources?.map(({ kind }) => kind))].join(", ");
+    const claims = kinds && (isEs ? `; según ${kinds}` : `; as claimed in ${kinds}`);
+    const text = `(${domainTag}${claims}) ${body}`;
+    bytes += Buffer.byteLength(`- ${text}`) + (kept.length > 0 ? 1 : 0);
+    if (bytes > maxBytes) break;
+    kept.push({ key: text, text, ...(sources && { sources }) });
+    if (kept.length >= maxItems) break;
   }
-  return takeWithinBytes(lines, maxBytes);
+  return kept;
 }
 
 function formatEventTime(
@@ -1152,7 +1161,7 @@ export class LiveContextBriefingBuilder {
       const settle = (loaded: Loaded) =>
         report({
           source,
-          trust: trusted.has(source) ? "owner_memory" : "untrusted",
+          trust: isTrusted(source, loaded.items) ? "owner_memory" : "untrusted",
           observedAtMs: read.nowMs,
           ...(loaded.outcome !== "disabled" && {
             latencyMs: Math.round(performance.now() - startedAt),
@@ -1377,7 +1386,7 @@ export class LiveContextBriefingBuilder {
     return {
       included,
       coveredAreas: covered,
-      hasUntrustedExternal: [...included.keys()].some((source) => !trusted.has(source)),
+      hasUntrustedExternal: [...included].some(([source, items]) => !isTrusted(source, items)),
       ...(instructionsBlock && {
         instructionsBlock,
         diagnosticSummary: `${Buffer.byteLength(instructionsBlock, "utf8")} B, covers=[${covered.join(",")}] (${counts.join(", ")})`,
@@ -1545,7 +1554,7 @@ export class LiveContextBriefingBuilder {
   async #recall({ nowMs, signal, locale, fresh }: Read): Promise<Loaded> {
     const { fixture, recallHindsight, recallRevision, recallGrant } = this.sources;
     const items = (memories: readonly HindsightBackgroundItem[]) =>
-      asItems(formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale }));
+      formatHindsightMemories(memories, { maxItems: 12, maxBytes: Infinity, locale });
     if (fixture) return found(items(fixture.hindsightStartupMemories));
     if (!recallHindsight) return disabled;
     const revision = recallRevision?.();

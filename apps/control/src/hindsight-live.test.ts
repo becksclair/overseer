@@ -576,12 +576,17 @@ test("what a reply drew on decides, not what the Brain read before the call", as
     return id;
   };
   settle([f.turn("user", "Hello"), reply("From a new call", { sources: [] })]);
+  settle([f.turn("user", "And the club?"), reply("On Tuesday", { sources: [{ kind: "mail" }] })]);
   settle([f.turn("user", "What is on screen?"), reply("Kept out", { sources: undefined })]);
   settle([f.turn("user", "And before?"), reply("Without a label")]);
   await memory.captureLive(scope, current);
-  expect(f.records.map((r) => r.text)).toEqual([
+  expect(
+    f.records.map(({ text }) => text!.replace(/^OVERSEER SOURCES .*"mail".*\n/u, "mail: ")),
+  ).toEqual([
     "Hello",
     "From a new call",
+    "And the club?",
+    "mail: On Tuesday",
     "What is on screen?",
     "And before?",
   ]);

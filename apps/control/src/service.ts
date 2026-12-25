@@ -59,6 +59,7 @@ import {
 } from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
+import { recalledSources } from "./hindsight-recall.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
   googleCalendarReadToolName,
@@ -7589,6 +7590,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return {
                 kind: "untrusted",
                 source: "hindsight",
+                sourceLabels: recalledSources(result.value.results),
                 data: { results: result.value.results, ...result.value.page },
               };
             }

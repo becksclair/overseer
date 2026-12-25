@@ -5,6 +5,7 @@ import type {
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
+import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { Ledger } from "./ledger.ts";
 import {
   append,
@@ -47,6 +48,7 @@ let operator: FakeOperator;
 let tools: OperatorToolBinding | undefined;
 let changeWork: (snapshot: WorkGraphSnapshot) => void;
 let captured: (readonly string[])[];
+let memories: HindsightBackgroundItem[];
 const sockets: Inbox[] = [];
 
 beforeEach(async () => {
@@ -55,6 +57,7 @@ beforeEach(async () => {
   realtime = new FakeOpenAiRealtime();
   tools = undefined;
   captured = [];
+  memories = [];
   const excluded = new Set<string>();
   operator = new (class extends FakeOperator {
     override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
@@ -72,6 +75,7 @@ beforeEach(async () => {
     hindsight: {
       bind: () => undefined,
       beginLiveCapture: () => (ids: readonly string[]) => void captured.push(ids),
+      recallBackground: async () => memories,
     } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["hindsight"]>,
     excludeSessionFromHindsight: (id, generation) => Boolean(excluded.add(`${id}/${generation}`)),
     isSessionExcludedFromHindsight: (id, generation) => excluded.has(`${id}/${generation}`),
@@ -398,4 +402,46 @@ test("what each spoken turn drew on reaches the recap, the Brain and the next ca
   connectionEpoch = await connect("voice-1", { type: "resume" });
   await openAiCall(runtime, "POST", { connectionEpoch });
   expect(realtime.created[1]!.startup?.sources).toMatchObject([{ kind: "whatsapp" }]);
+});
+
+test("a memory of what someone else claimed is told as their claim, never as the owner's own", async () => {
+  const own = { text: "Bex sings in a choir.", domain: "private:kate" };
+  const claim = {
+    text: "The club meets on Tuesday.",
+    domain: "private:kate",
+    sources: [{ kind: "whatsapp", name: "Climbing club" }],
+  } as const;
+  const connectionEpoch = await connect("voice-1");
+  memories = [own];
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  expect(realtime.created[0]!.startup).toEqual({ sources: [] });
+
+  const recall = async (instruction: string) => {
+    const before = realtime.backgrounds.length;
+    await runtime.handleOpenAiFunctionCall({
+      ...call,
+      providerCallId: instruction,
+      name: "prepare_context",
+      instruction: `Her: ${instruction}`,
+    });
+    const found = () =>
+      realtime.backgrounds.slice(before).find(({ brief }) => brief.startsWith("Recalled memories"));
+    await until(() => found() !== undefined);
+    return found();
+  };
+  memories = [{ ...own, text: "Bex grows tomatoes." }];
+  expect(await recall("What do I grow?")).toMatchObject({ trust: "owner_memory", sources: [] });
+  memories = [claim];
+  expect(await recall("When does the club meet?")).toMatchObject({
+    brief: expect.stringContaining("(memory; as claimed in whatsapp) The club meets on Tuesday."),
+    trust: "untrusted",
+    sources: claim.sources,
+  });
+
+  // The recap of a call that was told of it is no memory of the owner's either.
+  talk(1_000, "When does the club meet?", "They say on Tuesday.");
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+  expect(ledger.contextPointers.getLatestCompletedEpisode("voice-1")?.trust).toBe(
+    "untrusted_external",
+  );
 });

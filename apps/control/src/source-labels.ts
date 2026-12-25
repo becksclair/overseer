@@ -7,7 +7,7 @@ import {
   type SourceLabel,
   type Sources,
 } from "@overseer/protocol";
-import type { AmbientSource } from "./ambient-context.ts";
+import type { AmbientItem, AmbientSource } from "./ambient-context.ts";
 
 /** What plugins read that have a kind of their own. */
 const PLUGIN_KINDS: Readonly<Record<string, SourceKind>> = {
@@ -49,25 +49,28 @@ const AMBIENT_KINDS: Readonly<Record<AmbientSource, readonly SourceKind[]>> = {
   whatsapp: ["whatsapp"],
 };
 
-/** What a briefing about these items draws on. Recaps and results bring what they were made from. */
+/** What a briefing about these items draws on. Memories, recaps and results bring what they were made from. */
 export function ambientSources(
   database: Database,
   sessionId: string,
   source: AmbientSource,
-  keys: Iterable<string>,
+  items: readonly Pick<AmbientItem, "key" | "sources">[],
 ): Sources {
   if (source === "results")
     return joinSources(
-      [...keys].map((id) => recordedSources(database, sessionId, helperSource(id))?.sources),
+      items.map(({ key }) => recordedSources(database, sessionId, helperSource(key))?.sources),
     );
   if (source === "episodes" && hasSourceLabels(database)) {
     const recap = database.query<{ sources: string | null }, [string]>(
       "SELECT sources FROM context_pointers WHERE kind IN ('episode', 'live_fork') AND ref_id = ?",
     );
     // The owner's own recaps never ended the capture of replies, so one without labels does not.
-    return joinSources([...keys].map((id) => parseSources(recap.get(id)?.sources ?? null) ?? []));
+    return joinSources(items.map(({ key }) => parseSources(recap.get(key)?.sources ?? null) ?? []));
   }
-  return AMBIENT_KINDS[source].map((kind) => ({ kind }));
+  return joinSources([
+    AMBIENT_KINDS[source].map((kind) => ({ kind })),
+    ...items.map(({ sources }) => sources ?? []),
+  ]);
 }
 
 /** The label of a tool result. Its text stays out of memory if a source is unknown or kept out. */

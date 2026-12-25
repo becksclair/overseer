@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Sources } from "@overseer/protocol";
+import type { SourceLabel, Sources } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightLiveQueue } from "./hindsight-live.ts";
@@ -52,6 +52,8 @@ export type HindsightBackgroundItem = {
   domain?: string;
   sourceRole?: "user" | "assistant";
   eventTime?: string;
+  /** What it drew on outside. What it says of them is their claim. */
+  sources?: readonly SourceLabel[];
 };
 
 export type HindsightToolResult =
@@ -144,6 +146,7 @@ export class HindsightIntegration {
       );
       const retained = await this.retain(request, content, current, {
         role: row.role,
+        sources: row.sources,
         occurredAt: row.occurredAt,
         reserve: () => this.#live.reserve(request),
       });
@@ -184,6 +187,7 @@ export class HindsightIntegration {
         if (request && content && capture) {
           const retained = await this.retain(request, content, current, {
             role: capture.role,
+            sources: capture.sources,
             occurredAt: collective ? this.receipts.captureTime(source, sequence) : undefined,
             reserve: () => this.receipts.accountCapture(source, after, sequence, request),
           });
@@ -274,6 +278,8 @@ export class HindsightIntegration {
     scope: HindsightScope;
     requestKey: string;
     content: string;
+    /** Who told it, if it was not the owner. */
+    sources?: readonly SourceLabel[];
     occurredAt?: string;
   }): Promise<RetainResult | undefined> {
     if (this.#closing || !this.captureEnabled) return undefined;
@@ -302,6 +308,7 @@ export class HindsightIntegration {
     if (collective) {
       return this.retain(request, content, () => !this.#closing && this.captureEnabled, {
         role: "assistant",
+        sources: input.sources,
         occurredAt: input.occurredAt ?? new Date().toISOString(),
         reserve: safeReserve,
       });
@@ -351,6 +358,7 @@ export class HindsightIntegration {
         ...("eventTime" in entry && typeof entry.eventTime === "string"
           ? { eventTime: entry.eventTime }
           : {}),
+        ...("sources" in entry && entry.sources?.length && { sources: entry.sources }),
       });
       if (items.length >= limit) break;
     }
@@ -384,7 +392,10 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    capture?: { role: CaptureText["role"]; occurredAt?: string; reserve: () => boolean },
+    capture?: Pick<CaptureText, "role" | "sources"> & {
+      occurredAt?: string;
+      reserve: () => boolean;
+    },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
     const pending = this.memory
@@ -393,6 +404,7 @@ export class HindsightIntegration {
         { content },
         {
           captureRole: capture?.role,
+          sources: capture?.sources,
           session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
           occurredAt: capture?.occurredAt,
           canDispatch() {

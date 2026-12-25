@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
+import { claimLine, readClaimLine } from "./claim-line.ts";
 import {
   HindsightMemoryError,
   HindsightReplyTooLarge,
@@ -130,7 +132,10 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
     throw unavailable();
   }
   if (!record || typeof record !== "object" || Array.isArray(record)) throw unavailable();
-  const claim = { ...item, text: item.text.slice(header[0].length) };
+  const text = item.text.slice(header[0].length);
+  // Others write to these banks too. Only what this daemon saved has a line that names its sources.
+  const isOwn = record.system === "overseer" && (record.author === "bex" || record.author === peer);
+  const claim = { ...item, ...(isOwn ? readClaimLine(text) : { text }) };
   const sourceRole =
     record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
   // Preserve the source's date and authorship as untrusted data so two
@@ -159,12 +164,12 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
   };
 }
 
-function statements(content: string, turnBytes: number) {
-  if (turnBytes <= captureBytes) return [{ text: content, offset: 0 }];
+function statements(content: string, maxBytes: number) {
+  if (Buffer.byteLength(content) <= maxBytes) return [{ text: content, offset: 0 }];
   const bytes = Buffer.from(content);
   const parts: { text: string; offset: number }[] = [];
   for (let offset = 0; offset < bytes.length;) {
-    let end = Math.min(offset + captureBytes, bytes.length);
+    let end = Math.min(offset + maxBytes, bytes.length);
     // Back up over UTF-8 continuation bytes before slicing.
     while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
     const text = bytes.toString("utf8", offset, end);
@@ -407,6 +412,7 @@ export class CollectiveMemory {
     { content }: { content: string },
     options: {
       captureRole?: "user" | "assistant";
+      sources?: readonly SourceLabel[];
       session: string;
       occurredAt?: string;
       canDispatch: () => boolean;
@@ -424,14 +430,18 @@ export class CollectiveMemory {
     const { peer, bank } = this.settings;
     const user = options.captureRole === "user";
     const turnBytes = Buffer.byteLength(content);
-    const parts = statements(content, turnBytes);
-    const items = parts.map(({ text, offset }, index) => {
+    // Each part can be recalled without the others, so each says what it draws on.
+    const line = claimLine(content, options.sources ?? []);
+    const partBytes = captureBytes - Buffer.byteLength(line);
+    const parts = statements(content, partBytes);
+    const items = parts.map(({ text: part, offset }, index) => {
+      const text = line + part;
       // The first document keeps the ID in the durable turn receipt.
       const originalId = index === 0 ? id : `${id}.${index + 1}`;
       const record = JSON.stringify({
         system: "overseer",
         original_id: originalId,
-        ...(turnBytes > captureBytes && {
+        ...(turnBytes > partBytes && {
           turn_bytes: String(turnBytes),
           turn_id: id,
           part: String(index + 1),

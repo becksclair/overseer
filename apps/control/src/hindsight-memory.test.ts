@@ -9,6 +9,7 @@ import type {
   OperatorEvent,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
+import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import {
@@ -748,6 +749,7 @@ test("an admitted foreground request can recall with capture off and loses that 
     expect(await read).toEqual({
       kind: "untrusted",
       source: "hindsight",
+      sourceLabels: [{ kind: "memory" }],
       data: {
         results: [{ text: "Synthetic bank memory", context: "A synthetic speaker said this." }],
       },
@@ -993,11 +995,11 @@ test.each([
     await configureHindsight(original.database, env, captureError)!.close();
     const thread = brainThreadId(scope.sessionId, scope.threadGeneration);
     const transcripts = original.brainTranscripts.transcripts;
-    const answer = (text: string) =>
+    const answer = (text: string, sources?: readonly SourceLabel[]) =>
       transcripts.commit(thread, {
         kind: "message",
         payload: JSON.stringify({ message: { role: "assistant", content: text } }),
-        capture: { role: "assistant", text },
+        capture: { role: "assistant", text, ...(sources && { sources }) },
       });
     answer("Before the read");
     const result = {
@@ -1020,6 +1022,8 @@ test.each([
     answer("Private");
     feed.commit("Next request");
     withoutLabels(original);
+    // One with labels says itself what it drew on.
+    answer("With labels", [{ kind: "notes" }]);
     original.close();
 
     const ledger = new Ledger(path);
@@ -1034,9 +1038,14 @@ test.each([
     try {
       await reopened.drained;
       expect([...fixture.documents.values()]).toEqual(
-        cursor ? ["Next request"] : ["Before the read", "Next request"],
+        cursor
+          ? ["Next request", "With labels"]
+          : ["Before the read", "Next request", "With labels"],
       );
-      expect(new HindsightReceipts(ledger.database).cursor(scope)).toBe(4);
+      expect(fixture.calls.map(({ arguments: args }) => String(args.context)).at(-1)).toMatch(
+        /capture \(assistant\)\. OVERSEER SOURCES v1 \[\{"kind":"notes"\}\] /u,
+      );
+      expect(new HindsightReceipts(ledger.database).cursor(scope)).toBe(5);
       expect(ledger.brainTranscripts.transcripts.load(thread)[2]?.capture?.text).toBe("Private");
     } finally {
       await stop();

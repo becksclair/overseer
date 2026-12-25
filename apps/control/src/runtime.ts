@@ -7229,12 +7229,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                           surroundings.weather ? from("location", "web") : [],
                           surroundings.motion ? from("location") : [],
                           ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
-                            ambientSources(
-                              ledger.database,
-                              sessionId,
-                              about,
-                              items.map(({ key }) => key),
-                            ),
+                            ambientSources(ledger.database, sessionId, about, items),
                           ),
                         ])
                       : undefined,
@@ -8072,7 +8067,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ) {
               return false;
             }
-            const retained = await options.hindsight!.retainLearnedFact!(input);
+            const retained = await options.hindsight!.retainLearnedFact!({
+              ...input,
+              sources: from("phone"),
+            });
             return retained?.status === "completed";
           }
         : undefined,
@@ -9344,8 +9342,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     abort?: AbortController;
     briefs: LabelledText[];
-    /** Trusted Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
-    memoryBriefs: { brief: string; isAllowed: () => boolean }[];
+    /** Collective recall briefs already injected (kept out of untrusted Brain `backgroundFor`). */
+    memoryBriefs: { brief: string; sources: Sources; isAllowed: () => boolean }[];
     /** Normalized conversation fingerprints already completed on this call. */
     completedContextKeys: Set<string>;
     /** Provider call IDs already completed on this call, catching redeliveries. */
@@ -9704,24 +9702,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       locale,
     });
     if (!current()) return;
+    const lines = formatted.map(({ text }) => "- " + text).join("\n");
     const onSent = contextLedger?.lookup(call.voiceSessionId, "hindsight", {
       status: "found",
       selected: formatted.length,
       filtered: recalled.length - formatted.length,
-      bytes: Buffer.byteLength(formatted.join("\n")),
+      bytes: Buffer.byteLength(lines),
       providerSessionId: call.providerSessionId,
     });
     if (!formatted.length) return;
-    for (const line of formatted) {
-      const fp = normalizeBriefFingerprint(line);
+    for (const { text } of formatted) {
+      const fp = normalizeBriefFingerprint("- " + text);
       if (fp) connection?.briefedFingerprints?.add(fp);
     }
     const lead =
       locale === "es-ES"
         ? "Recuerdos relevantes sobre lo que acaba de mencionar Bex:"
         : "Recalled memories relevant to what Bex just mentioned:";
-    const brief = `${lead}\n${formatted.join("\n")}`;
-    lane.memoryBriefs.push({ brief, isAllowed });
+    const brief = `${lead}\n${lines}`;
+    const sources = joinSources(formatted.map((item) => item.sources ?? []));
+    // What someone else claimed is no memory of the owner's.
+    const isClaimed = !!sources?.length;
+    if (isClaimed && connection) connection.privateStartup = true;
+    lane.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
     options.openAiRealtime.addBackground({
       voiceSessionId: call.voiceSessionId,
@@ -9729,7 +9732,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       brief,
       onSent,
       isCurrent: () => current() && isAllowed(),
-      trust: "owner_memory",
+      trust: isClaimed ? "untrusted" : "owner_memory",
+      sources,
     });
   };
 
@@ -9857,13 +9861,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const { providerSessionId } = connection;
         if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
-        const { source, keys } = message;
+        const { source, items } = message;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
           brief: message.brief,
           trust: withdraws ? "daemon" : message.trust,
-          sources: withdraws ? [] : ambientSources(ledger.database, sessionId, source, keys),
+          sources: withdraws ? [] : ambientSources(ledger.database, sessionId, source, items),
           volatile: !withdraws,
           withdraws,
           isCurrent: () => {
@@ -10368,7 +10372,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           sources: joinSources([
             result.sources,
             spoken,
-            ...lane.briefs.map(({ sources }) => sources),
+            ...[...lane.briefs, ...lane.memoryBriefs].map(({ sources }) => sources),
           ]),
         });
       } else if (request.current()) {

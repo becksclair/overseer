@@ -1,4 +1,4 @@
-import type { VoiceLocale } from "@overseer/protocol";
+import type { SourceLabel, VoiceLocale } from "@overseer/protocol";
 import type { CallDevice } from "./service.ts";
 
 /**
@@ -76,6 +76,8 @@ export type AmbientItem = {
   waiting?: boolean;
   /** Names it once it is replaced or gone, for a text that must not be repeated. */
   label?: string;
+  /** What it came from outside, where the source as a whole does not say that. */
+  sources?: readonly SourceLabel[];
 };
 
 export type AmbientState = {
@@ -182,8 +184,8 @@ export type AmbientMessage = {
   trust: AmbientState["trust"];
   /** The items it states as current. */
   texts: readonly string[];
-  /** The items that the source has, whether this repeats them or not. */
-  keys: readonly string[];
+  /** Everything that the source has, whether this repeats it or not. */
+  items: readonly AmbientItem[];
   /** Puts back what compaction dropped. */
   restores: boolean;
   /** Takes the source away. It quotes nothing, and outweighs the copy in her instructions. */
@@ -827,7 +829,7 @@ export class AmbientSlots implements AmbientContext {
       brief,
       trust: slot.state.trust,
       texts,
-      keys: [...next.contents.keys()],
+      items: [...next.contents.values()],
       restores: slot.lost,
       withdraws: next.withdraws,
       isCurrent: () =>

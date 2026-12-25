@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
-import { eventEnvelopeSchema, REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
+import { eventEnvelopeSchema, REDACTED_PASSPHRASE_MARKER, type Sources } from "@overseer/protocol";
 import {
   hindsightRequestId,
   type HindsightReceipts,
@@ -234,20 +234,24 @@ export class HindsightLiveQueue {
         }
         // What the call held can influence the answer. The caller's own fresh
         // words remain eligible, subject to the same whole-exchange integrity check.
-        if (
-          event.type === "UserTurnFinal" ||
-          (event.type === "AssistantTurnFinal" &&
-            this.isKept(sessionId, event.eventId, threadGeneration, group.brainThrough))
-        )
-          return {
-            exchange: group.exchange,
-            requestId: next.requestId,
-            last: pending.length === 1,
-            eventId: event.eventId,
-            occurredAt: event.createdAt,
-            role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
-            text: event.payload.text,
-          };
+        if (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") {
+          const role = event.type === "UserTurnFinal" ? "user" : "assistant";
+          const sources =
+            role === "user"
+              ? []
+              : this.sources(sessionId, event.eventId, threadGeneration, group.brainThrough);
+          if (sources)
+            return {
+              exchange: group.exchange,
+              requestId: next.requestId,
+              last: pending.length === 1,
+              eventId: event.eventId,
+              occurredAt: event.createdAt,
+              role,
+              text: event.payload.text,
+              sources,
+            } as const;
+        }
       }
       this.discard(sessionId, threadGeneration, group.exchange);
     }
@@ -266,14 +270,20 @@ export class HindsightLiveQueue {
       .immediate();
   }
 
-  private isKept(sessionId: string, eventId: string, threadGeneration: number, through: number) {
+  /** What a reply drew on. Undefined if memory must not keep it. */
+  private sources(
+    sessionId: string,
+    eventId: string,
+    threadGeneration: number,
+    through: number,
+  ): Sources {
     const known = recordedSources(this.receipts.database, sessionId, eventId);
-    return known
-      ? known.sources?.length === 0
-      : !this.hasPrivateContext(sessionId, threadGeneration, through);
+    if (known) return known.sources;
+    // One from before labels is known only by what the Brain had read.
+    return this.hasPrivateContext(sessionId, threadGeneration, through) ? undefined : [];
   }
 
-  /** For replies from before labels. Brain records are append-only. Check the prefix at settlement off the speech path.
+  /** Brain records are append-only. Check the prefix at settlement off the speech path.
    * A later read cannot taint an earlier exchange waiting for a receipt. */
   private hasPrivateContext(sessionId: string, threadGeneration: number, through: number) {
     if (!through) return false;
