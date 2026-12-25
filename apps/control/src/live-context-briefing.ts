@@ -43,7 +43,7 @@ import type { SessionPlan } from "@overseer/protocol";
 import type { WorkGraphSnapshot } from "./work-graph.ts";
 
 /** UTF-8 budget for ambient context, independent of the standing owner card. */
-export const MAX_OWNER_BRIEFING_BYTES = 9_200;
+export const MAX_OWNER_BRIEFING_BYTES = 9_800;
 export const DEFAULT_PRECONNECT_BUDGET_MS = 750;
 /** Nothing waits for a slow source, so this only stops a read that will never finish. */
 const READ_TIMEOUT_MS = 20_000;
@@ -1277,7 +1277,7 @@ export class LiveContextBriefingBuilder {
           ? "Llamadas recientes e hilos abiertos (entre sesiones):"
           : "Recent calls & open loops (across sessions):",
         lines("episodes"),
-        2_000,
+        2_600,
       ),
       section(
         isEs

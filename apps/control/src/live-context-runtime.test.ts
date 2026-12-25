@@ -3,6 +3,7 @@ import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { placeOutboundPhoneErrandToolName } from "./outbound-errand.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract, OperatorResult } from "@overseer/operator-contract";
+import { until } from "@overseer/test-support";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 import { OpenAiLiveGateway } from "@overseer/provider-openai";
 import { AnalysisContextLedger } from "./analysis-context-ledger.ts";
@@ -1451,6 +1452,100 @@ test("Analysis exit keeps the current owner profile and drops it on revocation",
     await call("exit");
     expect(instructions.at(-1)).not.toContain("Photographs birds");
     socket.close();
+  } finally {
+    await runtime.close();
+    ledger.close();
+  }
+});
+
+test("a new conversation knows what she advised at the start of a long earlier call", async () => {
+  const ledger = new Ledger(":memory:");
+  const created: string[] = [];
+  const read: string[] = [];
+  const recap = `They went over the afternoon${" and the calendar".repeat(20)}.`;
+  const runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    openAiRealtime: {
+      async createCall({ persona }: { persona: { effectiveLiveInstructions: string } }) {
+        created.push(persona.effectiveLiveInstructions);
+        return { answerSdp: "v=0\r\nanswer", providerSessionId: `live_${created.length}` };
+      },
+      async waitUntilConnected() {},
+      async sendFunctionOutput() {},
+      closeCall() {},
+      closeAll() {},
+    },
+    episodeRefiner: {
+      model: { instanceId: "brain", model: "test", options: [] },
+      brain: {
+        async createEphemeral() {
+          return {
+            async events() {
+              return (async function* () {
+                const advice = ["Hand-drawn capitals for the atlas title"];
+                const reply = { summary: recap, advice };
+                yield { kind: "assistant-text", text: JSON.stringify(reply) };
+                yield { kind: "completed" };
+              })();
+            },
+            async dispatch({ text }: { text: string }) {
+              read.push(text);
+              return { kind: "accepted" };
+            },
+          } as unknown as OperatorContract;
+        },
+        async discard() {},
+      },
+    },
+  });
+  const call = (method: "POST" | "DELETE", sessionId: string, connectionEpoch: number) =>
+    fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionId,
+        connectionEpoch,
+        ...(method === "POST" && { sdp: "v=0\r\n" }),
+      }),
+    });
+  const open = (sessionId: string) =>
+    openSocket(runtime.port!, { type: "start", sessionId, provider: "openai", owner: "desktop" });
+  try {
+    const first = await open("sess-first");
+    expect((await call("POST", "sess-first", first.epoch)).ok).toBe(true);
+    const lines = [
+      "Drawn capitals or a plain typeface for the atlas title?",
+      "I'd go for hand-drawn capitals, kept spare.",
+      ...Array.from({ length: 40 }, (_, index) => `Later line ${index} about the afternoon`),
+    ];
+    for (const [index, text] of lines.entries())
+      runtime.recordVoiceTurn({
+        voiceSessionId: "sess-first",
+        providerSessionId: "live_1",
+        role: index % 2 ? "assistant" : "user",
+        text,
+        startMs: index * 100,
+      });
+    expect((await call("DELETE", "sess-first", first.epoch)).ok).toBe(true);
+    first.close();
+    await until(() =>
+      runtime.callEpisodes.listRecent().some(({ source }) => source === "synthesized"),
+    );
+    expect(read).toHaveLength(1);
+    for (const text of lines) expect(read[0]).toContain(text);
+
+    // Looking the call up finds the same words.
+    const pointers = ledger.database.query("SELECT summary FROM context_pointers").all();
+    expect(pointers).toEqual([{ summary: runtime.callEpisodes.listRecent()[0]!.summary }]);
+
+    const second = await open("sess-second");
+    expect((await call("POST", "sess-second", second.epoch)).ok).toBe(true);
+    const line = created[1]!.split("\n").find((text) => text.includes(recap));
+    expect(line).toStartWith("- 1m ago");
+    expect(line).toContain("Kate's advice: Hand-drawn capitals for the atlas title.");
+    second.close();
   } finally {
     await runtime.close();
     ledger.close();

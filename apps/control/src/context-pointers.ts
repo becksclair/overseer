@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { REDACTED_PASSPHRASE_MARKER, type VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
-import { formatRelativeAge } from "./call-episodes.ts";
+import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
 
 export const CONTEXT_POINTER_KINDS = [
@@ -41,7 +41,8 @@ export type ContextPointerTrust = z.infer<typeof contextPointerTrustSchema>;
 export const CONTEXT_POINTER_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 export const CONTEXT_POINTER_MAX_TITLE_CHARS = 120;
-export const CONTEXT_POINTER_MAX_SUMMARY_CHARS = 420;
+/** A call summary is stored whole, with the advice at its end. */
+export const CONTEXT_POINTER_MAX_SUMMARY_CHARS = CALL_EPISODE_MAX_SUMMARY_CHARS;
 export const CONTEXT_POINTER_MAX_OPEN_LOOPS = 6;
 export const CONTEXT_POINTER_MAX_OPEN_LOOP_CHARS = 160;
 export const CONTEXT_POINTER_MAX_TOPICS = 8;

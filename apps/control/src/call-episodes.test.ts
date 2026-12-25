@@ -4,6 +4,7 @@ import type { OperatorContract } from "@overseer/operator-contract";
 import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import {
   buildDeterministicCallEpisode,
+  CALL_EPISODE_MAX_SUMMARY_CHARS,
   CallEpisodeStore,
   formatEpisodesForBriefing,
   purgeCallEpisodes,
@@ -203,6 +204,82 @@ describe("call episode summaries", () => {
     });
     expect(broken).toBeUndefined();
   });
+
+  test.each([
+    { locale: "en", assistantName: "Kate", label: "Kate's advice: " },
+    { locale: "es-ES", assistantName: "Marta", label: "Consejo de Marta: " },
+  ] as const)(
+    "carries advice from the first minute of a long call to the next one as $assistantName's own",
+    async ({ locale, assistantName, label }) => {
+      const advice = "Hand-drawn capitals for the atlas title, kept spare";
+      const reasons = "because it is an atlas and the title wants a hand ".repeat(8).trim();
+      const turns = [
+        { role: "user" as const, text: "Drawn capitals or a plain typeface for the atlas title?" },
+        { role: "assistant" as const, text: `I'd go for drawn capitals, ${reasons}, but spare.` },
+        ...Array.from({ length: 60 }, (_, index) => ({
+          role: index % 2 ? ("assistant" as const) : ("user" as const),
+          text: `Later line ${index} about the afternoon`,
+        })),
+      ];
+      const baseline = buildDeterministicCallEpisode({
+        voiceSessionId: "sess-long",
+        providerSessionId: "live-long",
+        startedAt: "2026-12-24T12:00:00.000Z",
+        endedAt: "2026-12-24T12:05:00.000Z",
+        assistantName,
+        locale,
+        turns,
+      })!;
+      // The next call may start before the refined summary is there.
+      expect(baseline.summary).toContain("I'd go for drawn capitals");
+      expect(baseline.summary).toContain("Later line 59");
+
+      let sent = "";
+      const refine = (items: unknown) =>
+        refineCallEpisodeWithBrain({
+          brain: {
+            async createEphemeral() {
+              return {
+                async events() {
+                  return (async function* () {
+                    const reply = { summary: "They went over the afternoon.", advice: items };
+                    yield { kind: "assistant-text", text: JSON.stringify(reply) };
+                    yield { kind: "completed" };
+                  })();
+                },
+                async dispatch({ text }: { text: string }) {
+                  sent = text;
+                  return { kind: "accepted" };
+                },
+              } as unknown as OperatorContract;
+            },
+            async discard() {},
+          },
+          model: { instanceId: "brain", model: "test", options: [] },
+          baseline,
+          turns,
+          assistantName,
+          locale,
+        });
+      const refined = await refine([`${advice}.`]);
+      expect(sent).toContain(`${assistantName}: ${turns[1]!.text}`);
+      expect(sent).toContain(turns.at(-1)!.text);
+      expect(refined!.summary).toBe(`They went over the afternoon. ${label}${advice}.`);
+      const [line] = formatEpisodesForBriefing(
+        [refined!],
+        Date.parse("2026-12-24T12:15:00.000Z"),
+        locale,
+      );
+      expect(line).toContain(locale === "en" ? "10m ago" : "hace 10 min");
+      expect(line).toContain(label + advice);
+
+      for (const nothing of [[], [" "], null, "none"])
+        expect((await refine(nothing))!.summary).toBe("They went over the afternoon.");
+      const wordy = (await refine(Array.from({ length: 9 }, () => reasons)))!;
+      expect(wordy.source).toBe("synthesized");
+      expect(wordy.summary.length).toBeLessThanOrEqual(CALL_EPISODE_MAX_SUMMARY_CHARS);
+    },
+  );
 
   test("localizes deterministic summaries and the Marta synthesis prompt for es-ES", async () => {
     const esEpisode = buildDeterministicCallEpisode({
