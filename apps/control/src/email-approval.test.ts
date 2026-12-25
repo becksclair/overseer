@@ -576,8 +576,16 @@ test("a search that is cancelled takes nothing from an email the owner is readin
 });
 
 test("a script that ran out of time on a plugin's answer has the connection replaced", async () => {
-  await using mail = await mailbox({ scriptMs: 300 });
-  expect((await mail.run("return await tools.mail.search({});")).error?.kind).toBe("timeout");
+  await using mail = await mailbox({ scriptMs: 1_000 });
+  const searching = Promise.withResolvers<void>();
+  mail.state.searching = searching.resolve;
+  {
+    using timers = stoppedClock();
+    const search = mail.run("return await tools.mail.search({});");
+    await searching.promise;
+    await timers.pass(1_000);
+    expect((await search).error?.kind).toBe("timeout");
+  }
   expect(mail.connections()).toBe(1);
   await mail.run(`return await tools.mail.show_draft({ draftId: "D1" });`);
   expect(mail.connections()).toBe(2);
