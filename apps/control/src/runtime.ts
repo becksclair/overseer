@@ -190,6 +190,7 @@ import type {
   OperatorResult,
   OperatorTarget,
   OperatorToolBinding,
+  OperatorUploads,
 } from "@overseer/operator-contract";
 import {
   operatorTargetSchema,
@@ -330,7 +331,6 @@ import {
 import { keypadDocRef, PhoneCallObservation } from "./phone-call-observation.ts";
 import { DEFAULT_IMAGE_FIT_MAX_BYTES, fitImage } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
-import { uploadReference } from "./worker-files.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
 type ActiveTask = TaskDispatch & {
@@ -3987,8 +3987,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       foregroundTools?.trigger === "user" ? weatherForDispatch(foregroundTools.scope) : undefined;
     let result: OperatorResult | undefined;
     let attachments: Awaited<ReturnType<typeof service.attachments.resolve>>;
+    let uploads: OperatorUploads["files"];
     try {
       attachments = await service.attachments.resolve(claimed.commandId);
+      uploads = await service.attachments.describeSent(attachments);
     } catch (error) {
       options.onError?.(error);
       result = {
@@ -4290,12 +4292,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       ...(binding && { tools: binding }),
                       ...(byReference && {
                         uploads: {
-                          files: attachments!.map(({ id, filename, mime, sizeBytes }) => ({
-                            reference: uploadReference(id),
-                            filename,
-                            mime,
-                            sizeBytes,
-                          })),
+                          files: uploads!,
                           open: () => fitImageAttachments(attachments!, true),
                         },
                       }),
