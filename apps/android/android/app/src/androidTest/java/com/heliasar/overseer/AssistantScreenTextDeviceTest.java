@@ -92,7 +92,7 @@ public class AssistantScreenTextDeviceTest {
     }
 
     @Test public void readsBoxesAndSwitches() throws Exception {
-        assertEquals("Extras\nBreakfast basket [checked]\nLate checkout [not checked]\nQuiet room [checked]\nSave",
+        assertEquals("Extras\nBreakfast basket\tchecked\nLate checkout\tnot checked\nQuiet room\tchecked\nSave",
             read(activity -> {
                 LinearLayout list = new LinearLayout(activity);
                 list.setOrientation(LinearLayout.VERTICAL);
@@ -119,7 +119,7 @@ public class AssistantScreenTextDeviceTest {
 
     /** Compose describes its screen this way: nodes that are no views, and nothing said of rows. */
     @Test public void readsBoxesThatAreNoViews() throws Exception {
-        assertEquals("Extras\nBreakfast basket [checked]\nLate checkout [not checked]", read(activity -> new View(activity) {
+        assertEquals("Extras\nBreakfast basket\tchecked\nLate checkout\tnot checked", read(activity -> new View(activity) {
             private final AccessibilityNodeProvider nodes = new AccessibilityNodeProvider() {
                 @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
                     AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
@@ -159,11 +159,11 @@ public class AssistantScreenTextDeviceTest {
     @Test public void aPagesOwnBoxesHaveNoKnownState() throws Exception {
         assertEquals("""
             Extras
-            Breakfast basket [state unknown]
-            Late checkout [state unknown]
-            Sea view [checked]
-            Garden view [not checked]
-            Some rooms [state unknown]
+            Breakfast basket\tstate unknown
+            Late checkout\tstate unknown
+            Sea view\tchecked
+            Garden view\tnot checked
+            Some rooms\tstate unknown
             Bed linen""", read(activity -> {
                 WebView page = new WebView(activity);
                 page.loadDataWithBaseURL("https://booking.casatamarind.example", """

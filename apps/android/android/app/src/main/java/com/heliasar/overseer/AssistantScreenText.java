@@ -35,8 +35,9 @@ final class AssistantScreenText {
     enum State {
         ON("checked"), OFF("not checked"), UNKNOWN("state unknown");
 
+        /** Every label goes through {@link #append}, which leaves no tab in it. So no label can hold a mark. */
         final String mark;
-        State(String words) { mark = " [" + words + "]"; }
+        State(String words) { mark = "\t" + words; }
     }
 
     record Box(int left, int top, int right, int bottom) {

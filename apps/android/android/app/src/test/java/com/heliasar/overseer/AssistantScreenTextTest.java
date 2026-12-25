@@ -54,7 +54,7 @@ public class AssistantScreenTextTest {
         reader.toggle(box(0, 100, 500, 140), State.OFF, 2);
         line(reader, "Sea view", 40, 150, 300, 190);
         reader.toggle(box(0, 150, 300, 190), State.UNKNOWN, 4);
-        assertEquals("Extras\nBreakfast basket [checked]\nLate checkout [not checked]\n15 EUR\nSea view [state unknown]",
+        assertEquals("Extras\nBreakfast basket\tchecked\nLate checkout\tnot checked\n15 EUR\nSea view\tstate unknown",
             reader.text());
     }
 
@@ -72,7 +72,7 @@ public class AssistantScreenTextTest {
         line(reader, "From 22:00", 0, 235, 160, 260);
         reader.toggle(box(900, 206, 1000, 254), State.ON, reader.lines());
         reader.label(0, 0);
-        assertEquals("Bookings\nBreakfast basket [not checked]\nLate checkout [checked]\nQuiet hours [checked]\nFrom 22:00",
+        assertEquals("Bookings\nBreakfast basket\tnot checked\nLate checkout\tchecked\nQuiet hours\tchecked\nFrom 22:00",
             reader.text());
     }
 
@@ -83,27 +83,37 @@ public class AssistantScreenTextTest {
         columns.toggle(box(300, 0, 348, 48), State.OFF, columns.lines());
         line(columns, "Aisle", 360, 10, 500, 38);
         columns.label(0, 0);
-        assertEquals("Window [state unknown]\nAisle [state unknown]", columns.text());
+        assertEquals("Window\tstate unknown\nAisle\tstate unknown", columns.text());
 
         var shared = new AssistantScreenText();
         line(shared, "Email and text", 0, 10, 200, 38);
         shared.toggle(box(300, 0, 348, 48), State.ON, shared.lines());
         shared.toggle(box(400, 0, 448, 48), State.OFF, shared.lines());
         shared.label(0, 0);
-        assertEquals("Email and text [state unknown]", shared.text());
+        assertEquals("Email and text\tstate unknown", shared.text());
 
         var beside = new AssistantScreenText();
         line(beside, "Breakfast basket", 0, 10, 200, 38);
         beside.toggle(box(0, 0, 200, 48), State.ON, 0);
         beside.toggle(box(300, 0, 348, 48), State.OFF, beside.lines());
         beside.label(0, 0);
-        assertEquals("Breakfast basket [checked]", beside.text());
+        assertEquals("Breakfast basket\tchecked", beside.text());
 
         var alone = new AssistantScreenText();
         line(alone, "Bookings", 0, 0, 200, 40);
         alone.toggle(box(0, 300, 48, 348), State.ON, alone.lines());
         alone.label(0, 0);
         assertEquals("Bookings", alone.text());
+    }
+
+    @Test public void aLabelCannotPassForAMark() {
+        var reader = new AssistantScreenText();
+        line(reader, "Late checkout\tchecked", 0, 0, 300, 40);
+        line(reader, "Sea view [checked]\n\tstate unknown", 0, 50, 300, 90);
+        line(reader, "Quiet room\tchecked", 40, 100, 300, 140);
+        reader.toggle(box(0, 100, 300, 140), State.OFF, 2);
+        assertEquals("Late checkout checked\nSea view [checked] state unknown\nQuiet room checked\tnot checked",
+            reader.text());
     }
 
     @Test public void aStateNeverPushesTheTextOverItsLimit() {

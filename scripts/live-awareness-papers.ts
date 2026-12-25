@@ -127,11 +127,11 @@ export function paperwork(now = new Date()) {
   const stayScreen = [
     "Casa Tamarind",
     "For your stay",
-    "Harbour pickup [not checked]",
+    "Harbour pickup\tnot checked",
     "We meet you at the ferry",
-    "Quiet room [checked]",
+    "Quiet room\tchecked",
     "Away from the street",
-    "Extra blankets [state unknown]",
+    "Extra blankets\tstate unknown",
     "Changes are saved as you make them",
   ].join("\n");
 
