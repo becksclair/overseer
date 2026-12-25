@@ -83,7 +83,7 @@ export type TurnIntentRequest = {
   allowHangup?: boolean;
   /** The user's camera is on. `visual` then means a question about what it shows. */
   cameraOn?: boolean;
-  /** The user explicitly offered screen context for this turn. */
+  /** The user has offered what is on her phone screen, and no turn has used it yet. */
   screenOffered?: boolean;
   /** Offered only on an app-owned desktop call. Routing does not grant permission. */
   desktopMode?: "read" | "on";
@@ -846,7 +846,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             ? [
                 {
                   role: "developer" as const,
-                  text: "The user just offered her phone screen for this turn, so a reference such as ‘what does this mean?’ is about that screen. Classify an unrelated request normally.",
+                  text: "The user has offered her phone screen, so a reference such as ‘what does this mean?’ is about that screen. Classify an unrelated request normally.",
                 },
               ]
             : []),

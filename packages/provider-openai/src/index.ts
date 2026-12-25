@@ -3749,10 +3749,8 @@ export class OpenAiLiveGateway {
         event.tool_call_id)
     )
       turn.desktopSpeech.unconfirmed = true;
-    if (role === "user" && call.androidScreenOffer && !turn.androidScreen && event.delta.trim()) {
-      turn.androidScreen = call.androidScreenOffer;
-      call.androidScreenOffer = undefined;
-    }
+    // It stays on offer until a turn needs it, so small talk does not use it up.
+    if (role === "user" && event.delta.trim()) turn.androidScreen ??= call.androidScreenOffer;
     if (answering && turn.exchanges?.includes(answering) === false) {
       // Without a pause these words can finish the last answer or begin the next one.
       const startMs = Math.max(Number(event.start_ms) || 0, turn.startMs + 1);
@@ -5026,10 +5024,9 @@ export class OpenAiLiveGateway {
   }
 
   private needsScreenJudge(call: ActiveCall, turn: DialogueTurn): boolean {
-    const { provisionalVisual, unsettled, androidScreen, analysis } = turn;
+    const { provisionalVisual, unsettled, analysis } = turn;
     if (this.isForgotten(call, turn)) return false;
-    // Offering the phone's screen for a turn already says that it is about the screen.
-    return !!provisionalVisual && !!unsettled && !isPlaced(turn) && !androidScreen && !analysis;
+    return !!provisionalVisual && !!unsettled && !isPlaced(turn) && !analysis;
   }
 
   /**
@@ -6063,12 +6060,13 @@ export class OpenAiLiveGateway {
     turn.provisionalVisual = false;
     this.settleEligibility(turn);
     if (turn.androidScreen) {
-      turn.androidScreen.finish();
-      this.sendAndroidScreenNotice(
-        call,
-        turn.androidScreen.signal,
-        openAiPrompts(call.locale).androidScreenNotNeeded,
-      );
+      const { signal } = turn.androidScreen;
+      if (!signal.aborted)
+        this.sendAndroidScreenNotice(
+          call,
+          signal,
+          openAiPrompts(call.locale).androidScreenNotNeeded,
+        );
       turn.androidScreen = undefined;
     }
     if (isPlaced(turn)) return this.recordAnswers(call, turn);
@@ -6089,6 +6087,13 @@ export class OpenAiLiveGateway {
     references?: readonly string[],
   ): void {
     call.sources.add("kept-out");
+    if (turn.androidScreen) {
+      // The phone gives its text once. Words heard since then were not said to another screen.
+      if (call.androidScreenOffer === turn.androidScreen) call.androidScreenOffer = undefined;
+      for (const other of [...call.dialogue, call.open.user])
+        if (other !== turn && other?.androidScreen === turn.androidScreen)
+          other.androidScreen = undefined;
+    }
     const snapshotGeneration = armedCapture?.generation;
     const connectionEpoch =
       turn.androidScreen?.connectionEpoch ??
@@ -6388,24 +6393,23 @@ export class OpenAiLiveGateway {
     )
       return false;
     call.androidScreenNotice = { signal: offer.signal };
-    if (call.open.user?.text.trim() && !call.open.user.androidScreen) {
-      call.open.user.androidScreen = offer;
-    } else {
-      call.androidScreenOffer = offer;
-      offer.signal.addEventListener(
-        "abort",
-        () => {
-          if (call.androidScreenOffer !== offer) return;
-          call.androidScreenOffer = undefined;
-          this.sendAndroidScreenNotice(
-            call,
-            offer.signal,
-            openAiPrompts(call.locale).visualClearedNote,
-          );
-        },
-        { once: true },
-      );
-    }
+    call.androidScreenOffer = offer;
+    if (call.open.user?.text.trim()) call.open.user.androidScreen = offer;
+    offer.signal.addEventListener(
+      "abort",
+      () => {
+        // Analysis may have moved the call to another session since.
+        const now = this.calls.get(voiceSessionId);
+        if (now?.androidScreenOffer !== offer) return;
+        now.androidScreenOffer = undefined;
+        this.sendAndroidScreenNotice(
+          now,
+          offer.signal,
+          openAiPrompts(now.locale).visualClearedNote,
+        );
+      },
+      { once: true },
+    );
     this.sendAndroidScreenNotice(
       call,
       offer.signal,

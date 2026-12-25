@@ -1,6 +1,6 @@
 # Android assistant screen context
 
-An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the next spoken user turn in the current OpenAI call. A screen-dependent question can use the text. A greeting or unrelated request discards the offer unread and follows the ordinary voice or operator route.
+An unlocked, enrolled Android phone can offer text from the activity where the user invoked Overseer. The user enables sharing in Overseer and allows it in Android. An invocation offers context for the current OpenAI call. The first screen-dependent question uses the text. A greeting or unrelated request before it follows the ordinary voice or operator route, leaves the text unread and keeps the offer in place. The offer ends when it is used, cleared or replaced, when the phone withdraws it, and with the call.
 
 ## Capture and lifetime
 
@@ -16,7 +16,7 @@ A label carries the state of its box or switch: `[checked]`, `[not checked]` or 
 
 The reader is told what the marks mean and what the text can never show, such as colors, pictures, the open tab, typed values and anything out of view (`apps/control/src/vision-lane.ts`).
 
-The native process holds the text for at most 30 seconds from invocation. The app displays the source and offers Clear. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
+The native process holds the text for at most 30 seconds from invocation, since it cannot tell whether the screen has changed. The app displays the source and offers Clear for as long as it holds the text, and withdraws the offer when it no longer does. The daemon has no time limit of its own. A new invocation supersedes the previous one. A capture cannot migrate to a different connection, provider call, thread or device. Activity restoration and process restart cannot restore a capture.
 
 ## Transient control messages
 
@@ -28,7 +28,7 @@ Each message carries the current `sessionId`, `connectionEpoch` and opaque `capt
 | `android.screen.read`     | Daemon to phone | Request the offered capture for a screen-dependent question, with a unique `requestId`. |
 | `android.screen.result`   | Phone to daemon | Return bounded text or an empty result for that request ID.                             |
 | `android.screen.clear`    | Phone to daemon | Withdraw that capture and invalidate any pending answer for it.                         |
-| `android.screen.consumed` | Daemon to phone | Release the capture when the read finishes or the offer is discarded.                   |
+| `android.screen.consumed` | Daemon to phone | Release the capture when the read finishes or the offer ends unread.                    |
 
 Only the tool-free reader receives screen text, as untrusted external data. Only its answer returns to the matching voice turn. A failed screen read cannot fall through to an operator with the capture. Clear, expiry, disconnect, call end and supersession invalidate pending use. The transient frames do not participate in command replay, SQLite history, context reconstruction or telemetry. Completed spoken questions and answers retain the existing transcript policy, which excludes visual turns from later ingestion. Clear cannot retract audio already delivered.
 
