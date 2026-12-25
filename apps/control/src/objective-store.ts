@@ -386,7 +386,7 @@ export class ObjectiveStore {
       updatedBy: author.by,
     };
     if (next) return this.#goOn(changed, next, author, now);
-    return until === undefined || changed.isPaused ? changed : dueBy(changed, now);
+    return until === undefined || isHeld(changed) ? changed : dueBy(changed, now);
   }
 
   #goOn(current: Objective, next: Next, author: ObjectiveAuthor, now: string): Objective {

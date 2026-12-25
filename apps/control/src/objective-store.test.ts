@@ -567,7 +567,9 @@ describe("forgetting", () => {
     const next = { kind: "wake" as const };
     const { id, revision: expectedRevision } = asking;
     expect(refused(world.store.update(id, { expectedRevision, next }, kate))).toBe("needs_owner");
-    const on = world.update(asking, { next }, owner);
+    const dated = world.update(asking, { until: "2026-04-01T00:00:00Z" });
+    expect(dated.nextWakeAt).toBeUndefined();
+    const on = world.update(dated, { next }, owner);
     expect(on).toMatchObject({ state: "active", origin: "confirmed" });
     expect(await tools.peek(pointerId)).toMatchObject({ kind: "untrusted" });
   });
