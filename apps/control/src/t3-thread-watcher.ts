@@ -1,7 +1,12 @@
 import { SQLiteError } from "bun:sqlite";
 import { threadIsBusy, type T3ReadOnlyInspector } from "@overseer/t3-operator";
 
-export type T3WatchEventKind = "waiting_approval" | "waiting_question" | "completed" | "failed";
+export type T3WatchEventKind =
+  | "waiting_approval"
+  | "waiting_question"
+  | "completed"
+  | "failed"
+  | "moved";
 
 export interface T3WatchEntry {
   threadId: string;
@@ -16,6 +21,8 @@ export interface T3WatchEntry {
 export interface T3WatchEvent {
   eventId: string;
   threadId: string;
+  /** Alerts about one subject coalesce, keeping the first. */
+  subjectId: string;
   title: string;
   runId: string;
   kind: T3WatchEventKind;
@@ -44,7 +51,7 @@ const TERMINAL_FAILURE_STATUSES = new Set([
 /**
  * Read-only opt-in watcher for user-selected T3 Code threads.
  * Detects blocked approvals (`pendingRequestCount > 0` + `approval_request` or empty question list),
- * pending structured questions, and terminal run outcomes without ever approving or mutating threads.
+ * pending structured questions, terminal run outcomes, and moves to another machine without ever approving or mutating threads.
  */
 export class T3ThreadWatcher {
   private readonly watches = new Map<string, T3WatchEntry>();
@@ -104,7 +111,7 @@ export class T3ThreadWatcher {
 
   async listAvailableThreads(limit = 20) {
     const result = await this.inspector.listThreads({ limit });
-    return (result.threads ?? []).filter((t) => !t.archived);
+    return (result.threads ?? []).filter((t) => !t.archived && !t.movedTo);
   }
 
   start(intervalMs = 5_000): void {
@@ -159,6 +166,24 @@ export class T3ThreadWatcher {
           entry.lastBusy = busy;
           entry.lastRunId = runId;
           entry.lastCheckedAt = observedAt;
+
+          const { movedTo } = thread;
+          if (movedTo) {
+            // Nothing in the copy left here can say how the thread is doing now.
+            const ev = await this.recordIfNew(
+              entry,
+              `${entry.threadId}:moved:${movedTo.environmentId}:${movedTo.threadId}`,
+              {
+                title: displayTitle,
+                runId,
+                kind: "moved",
+                summary: `${displayTitle} moved to ${movedTo.label} in T3 Code and continues there. This watch can no longer follow it.`,
+                observedAt,
+              },
+            );
+            if (ev) newlyEmitted.push(ev);
+            continue;
+          }
 
           const pendingCount = thread.pendingRequestCount ?? 0;
           if (pendingCount > 0) {
@@ -263,7 +288,7 @@ export class T3ThreadWatcher {
   private async recordIfNew(
     entry: T3WatchEntry,
     key: string,
-    draft: Omit<T3WatchEvent, "eventId" | "threadId">,
+    draft: Omit<T3WatchEvent, "eventId" | "threadId" | "subjectId">,
   ): Promise<T3WatchEvent | undefined> {
     if (this.emittedKeys.has(key)) return undefined;
     this.emittedKeys.add(key);
@@ -271,7 +296,13 @@ export class T3ThreadWatcher {
       const oldest = this.emittedKeys.values().next().value;
       if (oldest) this.emittedKeys.delete(oldest);
     }
-    const event: T3WatchEvent = { eventId: key, threadId: entry.threadId, ...draft };
+    const event: T3WatchEvent = {
+      eventId: key,
+      threadId: entry.threadId,
+      // A move often follows the end of a run and is never reported again, so it stands alone.
+      subjectId: draft.kind === "moved" ? `moved:${entry.threadId}` : entry.threadId,
+      ...draft,
+    };
     this.events.push(event);
     while (this.events.length > this.maxEvents) this.events.shift();
     await this.deliver(entry, event, false);

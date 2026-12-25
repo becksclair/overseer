@@ -1713,9 +1713,15 @@ export type WatchTriage = (event: {
 
 /**
  * T3 threads she watches report a fixed set of kinds, and each one is something she set the
- * watch up to hear: a thread waiting on her, finished, or failed.
+ * watch up to hear: a thread waiting on her, finished, failed, or moved out of view.
  */
-const T3_WATCH_KINDS = new Set(["waiting_approval", "waiting_question", "completed", "failed"]);
+const T3_WATCH_KINDS = new Set([
+  "waiting_approval",
+  "waiting_question",
+  "completed",
+  "failed",
+  "moved",
+]);
 
 export function isFreeT3WatchEvent(event: { source: string; kind: string }): boolean {
   return event.source === "t3" && T3_WATCH_KINDS.has(event.kind);
