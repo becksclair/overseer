@@ -19,8 +19,13 @@ export type PickedFile = {
 type Answer =
   | { available: true; body: unknown }
   | { available: false; reason: string; status?: number };
-/** The daemon does not take this file. Anything else is about the connection. */
+/** The daemon does not take this file. */
 const isRefusal = (status = 0) => status >= 400 && status < 500 && status !== 403;
+/**
+ * It can also answer that the connection is over, or that it is busy. That passes, or this
+ * connection ends. If neither happens, the file must not hold up its message for ever.
+ */
+const MAX_UNSETTLED = 3;
 const reasonOf = (error: unknown) =>
   error instanceof Error ? error.message : "This file cannot be used";
 
@@ -33,7 +38,13 @@ export function createPickedFiles(options: {
   connection(windowId: number): UploadConnection | undefined;
   upload(windowId: number, connection: UploadConnection, path: string): Promise<Answer>;
 }) {
-  const picked = new Map<string, { windowId: number; path: string }>();
+  type Picked = {
+    windowId: number;
+    path: string;
+    /** How often the daemon left it open over this connection. */
+    unsettled?: { connection: UploadConnection; times: number };
+  };
+  const picked = new Map<string, Picked>();
 
   return {
     /** Notes a file that the owner has just picked, and returns its ID. */
@@ -70,8 +81,12 @@ export function createPickedFiles(options: {
       if (!connection) return waiting;
       const answer = await options.upload(windowId, connection, path);
       if (!answer.available) {
-        const isLost = options.connection(windowId) !== connection || !isRefusal(answer.status);
-        return isLost ? waiting : failed(answer.reason);
+        const { status, reason } = answer;
+        if (options.connection(windowId) !== connection || status === undefined) return waiting;
+        const { unsettled } = file;
+        const times = unsettled?.connection === connection ? unsettled.times + 1 : 1;
+        file.unsettled = { connection, times };
+        return isRefusal(status) || times >= MAX_UNSETTLED ? failed(reason) : waiting;
       }
       try {
         const { sessionId, connectionEpoch } = connection;
