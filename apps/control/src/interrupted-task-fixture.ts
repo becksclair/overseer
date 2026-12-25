@@ -46,12 +46,15 @@ export const cancel = (epoch: number, taskId: string) => ({
 export async function runningTask({
   first = FIRST,
   sendAddition,
+  refuses,
   answered,
   beforeFirst,
   options,
 }: {
   first?: string;
   sendAddition?: (text: string) => unknown;
+  /** The additions that the Brain turns down. */
+  refuses?: (text: string) => boolean;
   answered?: () => unknown;
   beforeFirst?: (ledger: Ledger) => unknown;
   options?: Partial<OperatorRuntimeOptions>;
@@ -67,6 +70,8 @@ export async function runningTask({
       operator.dispatch = async (action: OperatorAction, context) => {
         const isAddition = action.kind === "prompt" && action.delivery === "steer";
         if (isAddition) await sendAddition?.(action.text);
+        if (isAddition && refuses?.(action.text))
+          return { kind: "rejected", commandId: action.commandId, reason: "not now" };
         const result = await dispatch(action, context);
         if (isAddition) await answered?.();
         return result;
