@@ -205,6 +205,7 @@ import type {
   OperatorAttachment,
   OperatorAssetSource,
   OperatorContract,
+  OperatorDispatchContext,
   OperatorEvent,
   OperatorManagerContract,
   OperatorModelSelection,
@@ -375,6 +376,8 @@ const isEnding = (
   event.kind === "completed" || event.kind === "failed" || event.kind === "cancelled";
 
 type ActiveTask = TaskDispatch & {
+  /** Whether Kate answers it herself. Settled by its first prompt, so a later call changes nothing. */
+  isChat?: boolean;
   /** Only a locally owned, fresh typed request can teach a procedure. */
   learningOwner?: DaemonToolScope;
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
@@ -420,6 +423,8 @@ type ActiveTask = TaskDispatch & {
   attempt?: number;
   /** Something the owner added was not taken up after all, and she has yet to hear of it. */
   hasLostAddition?: boolean;
+  /** Refused additions that no call has heard of yet, so the result would have to say so. */
+  untoldRefusals?: Set<string>;
   /** The operator has finished this round; its replies are now the result, not partials. */
   finishing?: boolean;
   /** A failed attempt was sent back once already. */
@@ -1850,6 +1855,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? callIdForUsage(connection)
       : undefined;
   };
+  /**
+   * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
+   * her voice: it has a delegation, or brings what was just said. The ledger records both, so that
+   * holds after a restart too. So is anything typed during a call, when only the voice speaks. That
+   * call is known only while it is up: after a restart, she answers such a request herself.
+   * A look at a window goes through the computer-use route, which keeps its own prompt either way.
+   */
+  const isOwnerChat = (task: TaskDispatch) =>
+    isPrivateConversation(task.sessionId) &&
+    !liveCallId(task.sessionId) &&
+    !task.transcriptTail &&
+    !ledger.delegationForTask(task.sessionId, task.taskId);
   /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
   const mayBriefSession = (sessionId: string) => {
     const generation = ledger.operatorGeneration(sessionId);
@@ -3927,6 +3944,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       : undefined;
 
   /**
+   * What the operator is told about a task with each prompt of it, whether that is the request, an
+   * addition or a retry. Every prompt of a task goes out with this, so all are answered alike.
+   */
+  const taskContext = (
+    task: ActiveTask,
+    operator: OperatorContract,
+    trustTier: ReturnType<typeof sessionTrustTier>,
+  ): OperatorDispatchContext => {
+    const effort = taskEffort(task, operator);
+    const usageCall = taskUsageCall(task);
+    const callId = liveCallId(task.sessionId);
+    task.isChat ??= driverOf(operator.target) === "brain" && isOwnerChat(task);
+    return {
+      ...(task.isChat && { isChat: true }),
+      continues: task.commandId,
+      ...(usageCall && { usageCall }),
+      ...(callId && { callId }),
+      ...(effort && { effort }),
+      ...(trustTier === "external_phone" && { trustTier }),
+    };
+  };
+
+  /**
    * Picks the task's effort once, before its first send, when the option applies to the bound
    * brain model. The reservation comes before anything is asked, so a task is never asked about
    * twice, even across restart; a choice still being made when the owner, the task or the thread
@@ -4585,9 +4625,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 reason: desktopLookups[lookup].error,
               };
             } else {
-              const effort = taskEffort(claimed, operator);
-              const usageCall = taskUsageCall(claimed);
-              const callId = liveCallId(claimed.sessionId);
               const binding = withToolDiagnostics(
                 tools && driverOf(operator.target) === "brain" ? labelling(claimed, tools) : tools,
                 claimed,
@@ -4600,33 +4637,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 foregroundTools?.isCurrent
               )
                 claimed.voiceTools = binding;
-              result =
-                usageCall ||
-                tools ||
-                effort ||
-                readResults ||
-                byReference ||
-                currentTrustTier === "external_phone"
-                  ? await operator.dispatch(cued, {
-                      ...(readResults && { background: readResults }),
-                      ...(usageCall && { usageCall }),
-                      ...(callId && { callId }),
-                      ...(currentTrustTier === "owner" &&
-                        foregroundTools &&
-                        !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
-                      ...(binding && { tools: binding }),
-                      ...(byReference && {
-                        uploads: {
-                          files: uploads!,
-                          open: () => fitImageAttachments(attachments!, true),
-                        },
-                      }),
-                      ...(effort ? { effort } : {}),
-                      ...(currentTrustTier === "external_phone"
-                        ? { trustTier: "external_phone" as const }
-                        : {}),
-                    })
-                  : await operator.dispatch(cued);
+              result = await operator.dispatch(cued, {
+                ...taskContext(claimed, operator, currentTrustTier),
+                ...(readResults && { background: readResults }),
+                ...(currentTrustTier === "owner" &&
+                  foregroundTools &&
+                  !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
+                ...(binding && { tools: binding }),
+                ...(byReference && {
+                  uploads: {
+                    files: uploads!,
+                    open: () => fitImageAttachments(attachments!, true),
+                  },
+                }),
+              });
               if (result.kind === "accepted") workerResults?.accepted();
             }
           } catch (error) {
@@ -4999,7 +5023,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       let result: OperatorResult;
       try {
-        const effort = taskEffort(task, operator);
         const followupTrustTier = sessionTrustTier(task.sessionId);
         if (followupTrustTier === "external_phone" && driverOf(operator.target) !== "brain") {
           result = {
@@ -5012,26 +5035,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             followupTrustTier === "external_phone"
               ? { ...action, deviceContext: undefined, background: undefined }
               : action;
-          const usageCall = taskUsageCall(task);
-          const callId = liveCallId(task.sessionId);
-          const isBrain = driverOf(operator.target) === "brain";
-          result =
-            isBrain || voiceSteerTools || usageCall || effort
-              ? await operator.dispatch(safeAction, {
-                  ...(isBrain && { continues: task.commandId }),
-                  ...(voiceSteerTools && { voiceSteerTools }),
-                  ...(voiceSteerTools &&
-                    followupTrustTier === "owner" && {
-                      standingInstructions: () => ownerRules(task.sessionId),
-                    }),
-                  ...(usageCall && { usageCall }),
-                  ...(callId && { callId }),
-                  ...(effort ? { effort } : {}),
-                  ...(followupTrustTier === "external_phone"
-                    ? { trustTier: "external_phone" as const }
-                    : {}),
-                })
-              : await operator.dispatch(safeAction);
+          result = await operator.dispatch(safeAction, {
+            ...taskContext(task, operator, followupTrustTier),
+            ...(voiceSteerTools && { voiceSteerTools }),
+            ...(voiceSteerTools &&
+              followupTrustTier === "owner" && {
+                standingInstructions: () => ownerRules(task.sessionId),
+              }),
+          });
         }
       } catch {
         result = {
@@ -5171,12 +5182,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // After a restart nobody waits for this answer. An addition that was not taken up stays open
     // until its task ends, so the notice that it was lost outlives another restart.
     const isUnheard = !acknowledge && operator?.durableReceipts && isActive(task);
-    if (result.kind === "rejected" && !isUnheard && slot.task === task) {
-      task.round = (task.round ?? 1) - 1;
-      task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
-    }
-    answered?.();
     if (isUnheard && result.kind !== "accepted") {
+      answered?.();
       ledger.transitionDelegationSteer(
         claimed.steerId,
         "dispatching",
@@ -5186,6 +5193,44 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       task.hasLostAddition = true;
       return;
     }
+    if (result.kind === "rejected") {
+      // A refused addition stays open until a call has heard of it, so that neither a stop nor an
+      // ending before that loses it: the result then says that it may not have been taken up.
+      const isOwed = isActive(task) && !task.cancelledBy;
+      ledger.transitionDelegationSteer(
+        claimed.steerId,
+        "dispatching",
+        isOwed ? "indeterminate" : "failed",
+        safeFailure(result),
+      );
+      if (isOwed) (task.untoldRefusals ??= new Set()).add(claimed.steerId);
+      // Start the receipt before releasing any held completion, so Live knows
+      // which part was refused. Never block settlement on a reconnect.
+      const notice = task.cancelledBy
+        ? undefined
+        : notify("steer_refused").then(() => {
+            if (!isOwed || !acknowledge || !options.openAiRealtime) return;
+            task.untoldRefusals?.delete(claimed.steerId);
+            // An ending meanwhile has said it and settled the addition.
+            if (isActive(task))
+              ledger.transitionDelegationSteer(claimed.steerId, "indeterminate", "failed");
+          });
+      // A connected call has the receipt at once, before anything can end the task.
+      if (notice) await Promise.race([notice.catch(() => {}), Bun.sleep(0)]);
+      if (slot.task === task) {
+        task.round = (task.round ?? 1) - 1;
+        task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
+      }
+      answered?.();
+      const held = slot.task === task ? task.heldCompletion : undefined;
+      if (held && held.round === task.round) {
+        task.heldCompletion = undefined;
+        completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
+      }
+      await notice;
+      return;
+    }
+    answered?.();
     if (result.kind === "indeterminate") {
       ledger.transitionDelegationSteer(
         claimed.steerId,
@@ -5194,24 +5239,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         safeFailure(result),
       );
       if (!task.cancelledBy) await notify("steer_unconfirmed");
-      return;
-    }
-    if (result.kind === "rejected") {
-      ledger.transitionDelegationSteer(
-        claimed.steerId,
-        "dispatching",
-        "failed",
-        safeFailure(result),
-      );
-      // Start the receipt before releasing any held completion, so Live knows
-      // which part was refused. Never block settlement on a reconnect.
-      const notice = task.cancelledBy ? undefined : notify("steer_refused");
-      const held = slot.task === task ? task.heldCompletion : undefined;
-      if (held && held.round === task.round) {
-        task.heldCompletion = undefined;
-        completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
-      }
-      await notice;
       return;
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
@@ -8327,16 +8354,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     lastRecovery = new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
   }
 
+  /** Whether the result has to say that something added was not taken up. */
+  const hasUnheardLoss = (task: ActiveTask) => task.hasLostAddition || !!task.untoldRefusals?.size;
+
   /** A result that carries no replies, with what else the owner has to hear. */
   function withNotices(task: ActiveTask, reason: string): string {
     const { additionUnconfirmed } = controlPrompts(sessionLocale(task.sessionId));
-    return [task.stoppedPart, reason, task.hasLostAddition && additionUnconfirmed]
+    return [task.stoppedPart, reason, hasUnheardLoss(task) && additionUnconfirmed]
       .filter(Boolean)
       .join("\n\n");
   }
 
   function completeTask(task: ActiveTask, base: OperatorEventBase) {
-    if (task.hasLostAddition)
+    if (hasUnheardLoss(task))
       acceptReply(task, controlPrompts(sessionLocale(task.sessionId)).additionUnconfirmed, true);
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
@@ -8996,8 +9026,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** Rebuild the reply so far, and what has already happened to the task: each happens once. */
   const restoreProgress = (task: ActiveTask) => {
+    const additions = additionsTo(task);
     // Once more was sent, its replies add up.
-    task.accumulate = additionsTo(task).some(({ state }) => state !== "pending");
+    task.accumulate = additions.some(({ state }) => state !== "pending");
+    // Only the Brain can say afterwards whether an addition of unknown outcome was taken up.
+    if (ledger.operatorGeneration(task.sessionId)?.driver !== "brain")
+      task.hasLostAddition = additions.some(({ state }) => state === "indeterminate");
     // An earlier task of the conversation may have had the same ID.
     const events = ledger.replay(task.sessionId, 0).events.filter((e) => e.taskId === task.taskId);
     for (const event of events.slice(events.findLastIndex((e) => e.type === "TaskAccepted") + 1)) {

@@ -46,7 +46,7 @@ import {
   type ProblemReportLaunch,
   type TrustTier,
 } from "@overseer/operator-contract";
-import type { PersonaSnapshot } from "@overseer/personas";
+import { kateTextPrompt, type PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
 import type { OwnerClock } from "./owner-clock.ts";
 import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
@@ -66,6 +66,13 @@ const BRAIN_SYSTEM_PROMPT = [
   "Answer plainly and concisely; your reply is read back to the user.",
 ].join(" ");
 
+const EDITABLE_TABLES = [
+  "When presenting a structured list or table the user is likely to edit (such as a grocery list,",
+  "budget, itinerary, or tracklist), you may format it inside a fenced ```editable-table block",
+  "containing a single GFM Markdown table (optionally preceded by a title line) so the UI renders",
+  "an inline editor they can submit back.",
+].join(" ");
+
 /** Follows the persona's operator projection in a session generation's system prompt. */
 const BRAIN_OPERATOR_CONTRACT = [
   "Act only within the authority the user's request and the host's approval boundaries grant.",
@@ -75,10 +82,21 @@ const BRAIN_OPERATOR_CONTRACT = [
   "recommendation. Never invent or conceal tool results, changes, completion, cancellation or",
   "approvals. Report the result, and any step that failed or was skipped, exactly enough to be",
   "relayed faithfully.",
-  "When presenting a structured list or table the user is likely to edit (such as a grocery list,",
-  "budget, itinerary, or tracklist), you may format it inside a fenced ```editable-table block",
-  "containing a single GFM Markdown table (optionally preceded by a title line) so the UI renders",
-  "an inline editor they can submit back.",
+  EDITABLE_TABLES,
+].join(" ");
+
+/** The same limits and honesty for a request that Kate answers herself, in the chat. */
+const CHAT_CONTRACT = [
+  "You do the work yourself, with your own tools and the helpers you send. Act only within the",
+  "authority that her request and the host's approval boundaries grant. Look at what you can reach",
+  "before you ask her, and ask when a missing decision really blocks the work. Preserve her exact",
+  "intent and where things come from, and keep confirmed evidence, inference, uncertainty and your",
+  "own opinion distinct. Never invent or conceal tool results, changes, completion, cancellation or",
+  "approvals. Something is done only once its result is in. What failed, was skipped or still waits",
+  "for her yes comes before what went well. A caveat is said once, not with every answer. Code and",
+  "whatever you write for other people are precise and professional, in a voice that suits their",
+  "reader. What you tell her about your work is still you talking to her.",
+  EDITABLE_TABLES,
 ].join(" ");
 
 /** Static prompt keeping prefix cacheable while plugins change dynamically mid-session. */
@@ -141,13 +159,38 @@ export function brainForegroundPrompt(
   return [
     BRAIN_SYSTEM_PROMPT,
     operator,
-    ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
-    ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
-    ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
-    ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
+    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
+
+const ownerGuidance = (
+  rule: string | undefined,
+  offersProcedures: boolean,
+  offersPlugins: boolean,
+  offersNodeRepl: boolean,
+) => [
+  ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
+  ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
+  ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
+  ...(offersNodeRepl ? [nodeReplPromptBlock()] : []),
+];
+
+/**
+ * The system prompt of a request that the owner typed in the chat: Kate herself, whichever of her
+ * voices the session has. It is not frozen with the session, so a later edit reaches every thread.
+ */
+export const brainChatPrompt = (
+  rule?: string,
+  offersProcedures = false,
+  offersPlugins = false,
+  offersNodeRepl = false,
+): string =>
+  [
+    kateTextPrompt(),
+    ...ownerGuidance(rule, offersProcedures, offersPlugins, offersNodeRepl),
+    CHAT_CONTRACT,
+  ].join("\n\n");
 
 /**
  * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
@@ -359,6 +402,8 @@ export function brainFromEnvironment(
         );
       },
     }),
+    chatSystemPrompt: () =>
+      brainChatPrompt(foregroundRule, offersProcedures, offersPlugins, offersNodeRepl),
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),

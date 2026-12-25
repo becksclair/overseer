@@ -35,3 +35,11 @@ test("falls back when storage holds something else", () => {
     expect(lastPersona()).toEqual({ id: DEFAULT_VOICE_SETTINGS.persona_id });
   }
 });
+
+test("a public persona saved on the device gives way to the owner's own in its language", () => {
+  useStorage();
+  rememberPersona({ id: "marta-public", name: "Marta (Public)" });
+  expect(lastPersona()).toEqual({ id: "marta", name: "Marta" });
+  rememberPersona({ id: "kate-public", name: "Kate (Public)" });
+  expect(lastPersona()).toEqual({ id: "sky", name: "Kate" });
+});

@@ -1176,6 +1176,16 @@ export const DEFAULT_VOICE_SETTINGS = {
   operator: DEFAULT_OPERATOR_SETTINGS,
 } as const satisfies VoiceSettings;
 
+/**
+ * The owner's own persona in the language of each public one. Public personas speak with other
+ * people on the phone and are never the owner's choice for their own conversations.
+ */
+export const OWNER_PERSONA_FOR: Readonly<Record<string, { id: string; name: string } | undefined>> =
+  {
+    "kate-public": { id: "sky", name: "Kate" },
+    "marta-public": { id: "marta", name: "Marta" },
+  };
+
 export const SETTINGS_CAPABILITIES_BASE = {
   schema_version: SETTINGS_SCHEMA_VERSION,
   realtime: {

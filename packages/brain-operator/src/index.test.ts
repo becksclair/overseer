@@ -3008,6 +3008,7 @@ async function foregroundSetup(
   sessions: ReturnType<typeof memoryTranscripts>,
   foreground: ((threadId: string) => string) | undefined,
   routines?: ReturnType<typeof memoryTranscripts>,
+  chatSystemPrompt?: () => string,
 ) {
   const manager = new BrainOperatorManager({
     credentialsFile: await fixtureCredentials(),
@@ -3016,6 +3017,7 @@ async function foregroundSetup(
     transcripts: sessions.store,
     ...(routines && { routineTranscripts: routines.store }),
     ...(foreground && { foregroundSystemPrompt: foreground }),
+    ...(chatSystemPrompt && { chatSystemPrompt }),
   });
   cleanup.push(() => void manager.close());
   return manager;
@@ -3065,6 +3067,38 @@ describe("session system prompts", () => {
     rule = "";
     expect(await run("c3")).not.toContain("Use metric");
     await manager.close();
+  });
+  test("a chat request gets the current chat prompt in any thread, and other work the thread's own", async () => {
+    const { fixture, sessions } = promptFixture();
+    let kate = "You are Kate.";
+    const open = () => foregroundSetup(fixture, sessions, logged([]), undefined, () => kate);
+    const send = async (operator: OperatorContract, commandId: string, isChat?: true) => {
+      const events = await subscribe(operator);
+      await operator.dispatch(
+        { kind: "prompt", commandId, text: `Say ${commandId}` },
+        { ...(isChat && { isChat }), standingInstructions: () => "Use metric" },
+      );
+      await untilTerminal(events);
+      return fixture.requests.at(-1)!.instructions.join("\n");
+    };
+    // A thread from before there was a chat prompt.
+    const first = await foregroundSetup(fixture, sessions, logged([]));
+    const target = (await first.create("voice-1", 1, MODEL, "full-access")).target;
+    const legwork = await send(await first.bind(target), "legwork");
+    await first.close();
+
+    const second = await open();
+    const operator = await second.bind(target);
+    // Only the prompt differs: the fence of this thread and the owner's rules stay.
+    const own = "FOREGROUND voice-1/1";
+    expect(legwork).toStartWith(own);
+    expect(await send(operator, "chat", true)).toBe(legwork.replace(own, kate));
+    kate = "You are Kate, edited.";
+    expect(await send(operator, "edited", true)).toBe(legwork.replace(own, kate));
+    expect(await send(operator, "again")).toBe(legwork);
+    expect(fixture.requests.at(-1)!.userTexts).toHaveLength(4);
+    expect(JSON.stringify(sessions.threads.get("voice-1/1"))).not.toContain("You are Kate");
+    await second.close();
   });
   test("a new generation opens with its foreground prompt, and a resumed one keeps its own", async () => {
     const { fixture, sessions } = promptFixture();

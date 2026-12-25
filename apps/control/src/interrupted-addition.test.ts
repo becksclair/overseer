@@ -24,6 +24,7 @@ import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { recordedSources } from "./source-labels.ts";
+import { everyCommit } from "./test-support.ts";
 
 const { additionUnconfirmed, firstPartWithdrawn, sourceWithdrawn } = controlPrompts("en");
 const SECOND = "And feed the cat";
@@ -767,4 +768,48 @@ test("a task does not get the replies of an earlier one that had the same ID", a
   } finally {
     await next.close();
   }
+});
+
+test("she hears once of a refused addition, wherever the daemon stops", async () => {
+  let commits: ReturnType<typeof everyCommit>;
+  const running = await runningTask({
+    refuses: () => true,
+    beforeFirst: (ledger) => (commits = everyCommit(ledger.database)),
+  });
+  const { ledger, fixture, realtime } = running;
+  /** How many copies were made before the call heard of the refusal. */
+  let unheard = Number.POSITIVE_INFINITY;
+  const send = realtime.sendFunctionOutput.bind(realtime);
+  realtime.sendFunctionOutput = async (input) => {
+    await send(input);
+    if ((input.output as { status?: string }).status === "steer_refused")
+      unheard = commits.copies.length;
+  };
+  await running.add();
+  fixture.resume();
+  await until(() => endings(ledger).length === 1);
+  commits!.stop();
+  expect(unheard).toBeLessThan(commits!.copies.length);
+  expect(JSON.stringify(endings(ledger))).not.toContain(additionUnconfirmed);
+  await running.close();
+
+  let stopped = 0;
+  for (const [index, copy] of commits!.copies.entries()) {
+    const path = `${running.directory}/copy-${index}.sqlite`;
+    await Bun.write(path, copy);
+    const next = await restarted(running, path);
+    try {
+      // Nothing was added yet.
+      if (next.additions().length === 0) continue;
+      const { text } = await next.ending();
+      const heard = Number(index >= unheard);
+      const isTaken = next.asked().includes(ADDITION);
+      const told = heard + (text!.split(additionUnconfirmed).length - 1);
+      expect({ index, times: told + Number(isTaken) }).toEqual({ index, times: 1 });
+      stopped += Number(!heard && !isTaken);
+    } finally {
+      await next.close();
+    }
+  }
+  expect(stopped).toBeGreaterThan(0);
 });

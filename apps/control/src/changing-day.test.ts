@@ -98,7 +98,11 @@ async function startDay(
   };
   let refresh = options.refresh ?? (async () => "unchanged" as const);
 
-  const ledger = new Ledger(":memory:", { ...DEFAULT_VOICE_SETTINGS, persona_id: persona });
+  const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: persona };
+  const ledger = new Ledger(":memory:", settings);
+  // Only a session from before public personas left the owner's settings can have one.
+  const earlier = persona === "kate-public";
+  if (earlier) ledger.startSessionConnection("day", "openai", "android", settings, "phone-a");
   const legs: { id: string; frames: Frame[]; receive: (event: object) => void }[] = [];
   const asked: string[] = [];
   /** What the voice model's handoffs came to. */
@@ -312,8 +316,8 @@ async function startDay(
       .join("\n");
   const open = async () => {
     socket = await openSocket(runtime.port!, {
-      type: legs.length ? "resume" : "start",
-      ...(legs.length && { afterSequence: 0 }),
+      type: legs.length || earlier ? "resume" : "start",
+      afterSequence: 0,
       sessionId,
       provider: "openai",
       owner: "android",

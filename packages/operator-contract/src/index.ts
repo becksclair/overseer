@@ -422,6 +422,11 @@ export type OperatorDispatchContext = {
   /** Owner rules for this foreground run, read at inference time and never journaled. */
   standingInstructions?: () => string | undefined;
   /**
+   * The owner typed this in the chat, outside a call, so the assistant answers it as herself.
+   * Without it the operator does legwork for the voice, with the prompt its thread began with.
+   */
+  isChat?: true;
+  /**
    * Background read when the prompt is admitted, after the credential check, and added to the
    * action's own. What was withdrawn during that wait stays out.
    */

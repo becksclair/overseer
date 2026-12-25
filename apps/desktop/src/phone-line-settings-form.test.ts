@@ -5,7 +5,6 @@ import {
   phoneLinePersonasForPicker,
   phoneLineSettingsForm,
   phoneLineSettingsView,
-  privatePersonasForPicker,
   resolvePhoneLinePickerSelection,
   validateNewOwnerPhoneNumber,
   type PhoneLineDraft,
@@ -89,21 +88,6 @@ describe("phone line persona pickers", () => {
     expect(phoneLinePersonasForPicker(noPublic, "sky").map((item) => item.id)).toEqual([
       "sky",
       "marta",
-    ]);
-  });
-
-  test("privatePersonasForPicker hides public personas except the selected one", () => {
-    expect(privatePersonasForPicker(personas).map((item) => item.id)).toEqual(["sky", "marta"]);
-    expect(privatePersonasForPicker(personas, "marta-public").map((item) => item.id)).toEqual([
-      "marta-public",
-      "sky",
-      "marta",
-    ]);
-
-    const onlyPublic = personas.filter((item) => item.audience === "public");
-    expect(privatePersonasForPicker(onlyPublic).map((item) => item.id)).toEqual([
-      "marta-public",
-      "kate-public",
     ]);
   });
 });
@@ -535,7 +519,6 @@ describe("phone line desktop wiring", () => {
     const source = await read("./desktop-app.ts");
     expect(source).toContain("phoneLineSettingsForm");
     expect(source).toContain("phoneLinePersonasForPicker");
-    expect(source).toContain("privatePersonasForPicker");
     expect(source).toContain("resolvePhoneLinePickerSelection");
     expect(source).toContain("validateNewOwnerPhoneNumber");
     expect(source).toContain("window.overseer.settings.phoneLine()");

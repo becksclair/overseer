@@ -50,7 +50,7 @@ Pointers connect the legs. Their kinds, states, fading and search stay. Their sc
 
 A shared identity core feeds the voice and the text prompt. Instructions that only make sense for audio stay in the voice prompt. Identity, standing rules and current time are supplied fresh with each request, as standing instructions already are.
 
-Kate and Marta are one person with one memory. Marta is a Spanish voice with its language rules, chosen per call or turn. `kate-public` and `marta-public` stay separate and learn nothing private.
+Kate and Marta are one person with one memory. Marta is a Spanish voice with its language rules, chosen per call or turn. `kate-public` and `marta-public` stay separate and learn nothing private. They speak only on phone calls with other people. The owner cannot choose them for a chat or call of their own.
 
 ### 3. A call is one card in the chat
 

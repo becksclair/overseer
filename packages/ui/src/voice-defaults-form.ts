@@ -14,8 +14,6 @@ import {
   type VoiceDefaults,
 } from "./voice-defaults.ts";
 
-type Persona = SettingsCapabilities["personas"][number];
-
 export type VoiceDefaultsElements = {
   persona: HTMLSelectElement;
   /** Hidden while the persona has no voices to choose between. */
@@ -65,11 +63,6 @@ export function defaultsStatus({ fields, justSaved }: DefaultsView): string {
 export function bindVoiceDefaults(options: {
   defaults: VoiceDefaults;
   elements: VoiceDefaultsElements;
-  /** The personas to offer. The selected one is always among them. */
-  personas(
-    all: SettingsCapabilities["personas"],
-    selectedId: string,
-  ): Pick<Persona, "id" | "displayName" | "revision">[];
   modelLabel?(model: SettingsCapabilities["realtime"]["models"][number]): string;
   status(text: string): void;
   /** Tells an enhanced select that its source changed. */
@@ -170,10 +163,9 @@ export function bindVoiceDefaults(options: {
     const speech = capabilities.realtime.speech_eagerness;
     fill(
       persona,
-      options.personas(capabilities.personas, picked.persona_id).map((item) => ({
-        id: item.id,
-        label: `${item.displayName} · r${item.revision}`,
-      })),
+      capabilities.personas
+        .filter(({ audience }) => audience !== "public")
+        .map((item) => ({ id: item.id, label: `${item.displayName} · r${item.revision}` })),
       picked.persona_id,
     );
     showVoices({ persona: picked.persona_id, voice: picked.realtime.voice });

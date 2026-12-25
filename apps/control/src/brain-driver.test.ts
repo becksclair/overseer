@@ -3,6 +3,8 @@
  * loopback SSE fixture, and a recording T3 double that is offline unless a test binds to it.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import type { FixtureRequest } from "@overseer/brain-operator/testing";
+import { kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -69,6 +71,14 @@ const standsFor = (output: string) =>
   expect.stringMatching(
     new RegExp(`\\n${output.slice(0, output.indexOf("{"))}\\{"pointerId":"ptr_tool_`),
   );
+
+/** Whose prompt each request went out with, oldest first. */
+const answeredBy = ({ requests }: { requests: FixtureRequest[] }) =>
+  requests.map(({ instructions }) => {
+    const prompt = instructions.join("\n");
+    if (prompt.startsWith(kateTextPrompt())) return "kate";
+    return prompt.startsWith("You are Overseer's operator brain.") ? "legwork" : prompt;
+  });
 
 describe("brain driver", () => {
   test("current model reports the typed task's wire effort through history and restart", async () => {
@@ -928,6 +938,8 @@ describe("brain driver", () => {
       expect(requests).toBe(sent ? 1 : 0);
       if (scenario === "admin") {
         expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
+        // Typed in the chat, so Kate answers it like any other request.
+        expect(fixture.requests[0]!.instructions.join("\n")).toStartWith(kateTextPrompt());
         const fence = /untrusted_data_[0-9a-f]{32}/.exec(
           fixture.requests[0]!.instructions.join("\n"),
         )?.[0];
@@ -2930,6 +2942,165 @@ describe("brain driver", () => {
       await runtime.close();
       ledger.close();
     }
+  });
+
+  test.each(["sky", "marta", "base"])(
+    "she answers what is typed outside a call herself, and works for her voice otherwise (%s)",
+    async (persona_id) => {
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      fixture.answer(() => "Done.");
+      const ledger = openLedger("brain");
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "synthetic",
+        fetch: async () =>
+          Response.json({ session: { id: "synthetic-provider" }, transport: { sdp: "v=0\r\n" } }),
+        socketFactory: async () => ({
+          on: (event, handler) => void (event === "open" && queueMicrotask(handler)),
+          send() {},
+          close() {},
+        }),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+      });
+      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+        openAiRealtime: gateway,
+      });
+      const sessionId = "chat";
+      ledger.startSessionConnection(sessionId, "openai", "desktop", { ...SETTINGS, persona_id });
+      const owner = await connect(runtime.port!, sessionId);
+      const signal = async (method: "POST" | "DELETE") => {
+        const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch: owner.epoch, sdp: "v=0\r\n" }),
+        });
+        expect(status).toBe(200);
+      };
+      /** The system prompt of the request that `send` leads to. */
+      const promptOf = async (send: () => unknown) => {
+        const done = outcomes(ledger, sessionId).length;
+        await send();
+        await until(() => outcomes(ledger, sessionId).length > done);
+        return fixture.requests.at(-1)!.instructions.join("\n");
+      };
+      const typed = (id: string) =>
+        promptOf(() => owner.send(task(sessionId, owner.epoch, id, "Say done")));
+      const legwork = "You are Overseer's operator brain.";
+      // Base is a neutral voice with no one behind it, so its chat stays as it was.
+      const kate = persona_id === "base" ? legwork : kateTextPrompt();
+      try {
+        expect(await typed("before")).toStartWith(kate);
+        await signal("POST");
+        expect(await typed("during")).toStartWith(legwork);
+        const spoken = await promptOf(() =>
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: sessionId,
+            providerSessionId: "synthetic-provider",
+            providerCallId: "spoken",
+            name: "delegate_to_operator",
+            instruction: "Say done aloud",
+          }),
+        );
+        expect(spoken).toStartWith(legwork);
+        expect(spoken).not.toContain("You are Kate");
+        await signal("DELETE");
+        expect(await typed("after")).toStartWith(kate);
+      } finally {
+        owner.close();
+        await runtime.close();
+      }
+
+      // Typed just before the daemon stopped, and sent by the next one without its connection.
+      ledger.commitCommand(task(sessionId, owner.epoch, "left", "Say done"));
+      const next = await start(ledger);
+      try {
+        await until(() =>
+          outcomes(ledger, sessionId).some(({ commandId }) => commandId === "left"),
+        );
+        expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(kate);
+      } finally {
+        await next.runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  describe("everything sent for a request is answered by whoever answered it first", () => {
+    const sessionId = "followup";
+
+    test.each([
+      ["typed", "rest"],
+      ["typed", "retry"],
+      ["typed", "restart"],
+      ["typed", "call"],
+      ["spoken", "rest"],
+      ["spoken", "retry"],
+      ["spoken", "restart"],
+      ["spoken", "addition"],
+    ] as const)("%s, then %s", async (origin, then) => {
+      const { directory, fixture, openLedger, start } = await daemonParts(() => ({
+        kind: "admin",
+      }));
+      const ledger = openLedger("brain");
+      const isPartial = then === "rest" || then === "call";
+      const { runtime } = await start(
+        ledger,
+        undefined,
+        true,
+        async () => (isPartial ? "partial" : "complete"),
+        undefined,
+        { openAiRealtime: new FakePhoneRealtime() },
+      );
+      const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+      const say = (name: "delegate_to_operator" | "steer_operator", instruction: string) =>
+        runtime.handleOpenAiFunctionCall({
+          voiceSessionId: sessionId,
+          providerSessionId: `rtc_${sessionId}`,
+          providerCallId: name,
+          name,
+          instruction,
+        });
+      const startCall = () =>
+        openCall(runtime, sessionId, owner.epoch, { sessionChannel: "standard" });
+      const isHeld = then !== "rest" && then !== "retry";
+      const who = origin === "typed" ? "kate" : "legwork";
+      try {
+        if (isHeld) fixture.pause({ count: 1 });
+        // An empty answer fails the first attempt, which is then sent back.
+        const asked = then === "retry" ? "(no reply)" : "Water the ferns and feed the cat";
+        if (origin === "typed") owner.send(task(sessionId, owner.epoch, "c1", asked));
+        else {
+          await startCall();
+          await say("delegate_to_operator", asked);
+        }
+        if (isHeld) await fixture.paused();
+        if (then === "call") await startCall();
+        if (then === "addition") await say("steer_operator", "Also close the window");
+        if (then !== "restart") {
+          fixture.resume();
+          await until(() => outcomes(ledger, sessionId).length === 1);
+          expect(answeredBy(fixture)).toEqual([who, who]);
+          return;
+        }
+        const crashed = join(directory, "crashed.sqlite");
+        ledger.database.run("VACUUM INTO ?", [crashed]);
+        const recovered = openLedger("brain", crashed);
+        const before = fixture.requests.length;
+        const next = await start(recovered);
+        try {
+          fixture.resume();
+          await until(() => outcomes(recovered, sessionId).length === 1);
+          expect(answeredBy(fixture).slice(before)).toEqual([who]);
+        } finally {
+          await next.runtime.close();
+          recovered.close();
+        }
+      } finally {
+        fixture.resume();
+        owner.close();
+        await runtime.close();
+        ledger.close();
+      }
+    });
   });
 
   test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset", "public"] as const)(

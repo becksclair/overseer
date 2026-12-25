@@ -309,6 +309,11 @@ export type BrainOperatorOptions = {
    * If it throws, the thread does not open and nothing is recorded.
    */
   foregroundSystemPrompt?: (threadId: string) => string;
+  /**
+   * The system prompt of a run that answers the owner in the chat (`isChat`), in place of the one
+   * its thread recorded. Read for each request and never recorded, so a change reaches every thread.
+   */
+  chatSystemPrompt?: () => string;
   /** The owner's local time, for each turn whose `deviceContext` does not already give it. */
   localClock?: () => string;
   /** Per-open foreground index. Dynamic data never becomes part of the system prompt. */
@@ -748,6 +753,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         ...(this.#options.compaction && { compaction: this.#options.compaction }),
         ...(this.#options.onCompacted && { onCompacted: this.#options.onCompacted }),
         ...(this.#options.localClock && { localClock: this.#options.localClock }),
+        ...(this.#options.chatSystemPrompt && { chatSystemPrompt: this.#options.chatSystemPrompt }),
         ...(this.#options.foregroundPointerIndex &&
           usageSurfaceForThread(threadId) === "brain" &&
           policy.trustTier !== "external_phone" && {
@@ -1273,6 +1279,7 @@ export const COMPACTION_SYSTEM_PROMPT = [
 
 type OperatorDeps = {
   localClock?: BrainOperatorOptions["localClock"];
+  chatSystemPrompt?: BrainOperatorOptions["chatSystemPrompt"];
   pointerIndex?: ReturnType<NonNullable<BrainOperatorOptions["foregroundPointerIndex"]>>;
   models: MutableModels;
   model: Model<any>;
@@ -1430,6 +1437,7 @@ class BrainOperator implements OperatorContract {
   readonly #background = new Set<string>();
   readonly #sources = new Set<string>();
   #standingInstructions: OperatorDispatchContext["standingInstructions"];
+  #isChat: OperatorDispatchContext["isChat"];
   #transcript: Batch["transcript"];
   #attachments: Batch["attachments"];
   readonly #pendingReviews = new Map<string, { text: string; review: string }>();
@@ -1492,7 +1500,7 @@ class BrainOperator implements OperatorContract {
         model: deps.model,
         // A restored transcript already leads with its system message; never add a second one.
         ...(!restored?.allMessages.length && {
-          systemPrompt: `${deps.systemPrompt()}\n\n${fenceInstruction(fresh, { trustTier: initialTrustTier })}`,
+          systemPrompt: fencedPrompt(deps.systemPrompt(), fresh, initialTrustTier),
         }),
         tools: [],
         ...(deps.thinkingLevel && { thinkingLevel: deps.thinkingLevel }),
@@ -1797,6 +1805,7 @@ class BrainOperator implements OperatorContract {
         effort,
         trustTier,
         standingInstructions,
+        isChat,
         background,
         uploads,
         callId,
@@ -1821,6 +1830,7 @@ class BrainOperator implements OperatorContract {
           uploads,
           continues,
           callId,
+          isChat,
         ),
       );
       this.#dispatching = result.catch(() => undefined);
@@ -1988,6 +1998,7 @@ class BrainOperator implements OperatorContract {
     uploads?: OperatorUploads,
     request: string = action.commandId,
     callId?: string,
+    isChat?: OperatorDispatchContext["isChat"],
   ): Promise<OperatorResult> {
     const { commandId } = action;
     if (this.#closed) return { kind: "rejected", commandId, reason: "brain thread is closed" };
@@ -2267,6 +2278,7 @@ class BrainOperator implements OperatorContract {
           tools: runTools,
           reading,
           ...(effectiveTrustTier === "owner" && standingInstructions && { standingInstructions }),
+          ...(effectiveTrustTier === "owner" && isChat && { isChat }),
           effort,
           ...(skillOverride && { skillOverride }),
           ...(tail && { transcript: { message, text: tail, recall } }),
@@ -2395,6 +2407,7 @@ class BrainOperator implements OperatorContract {
     skillOverride,
     transcript,
     standingInstructions,
+    isChat,
     attachments,
     reading,
   }: Batch) {
@@ -2402,6 +2415,7 @@ class BrainOperator implements OperatorContract {
     this.#answering.clear();
     for (const message of messages) this.#answering.add(this.#requests.get(message)!);
     this.#standingInstructions = standingInstructions;
+    this.#isChat = isChat;
     this.#transcript = transcript;
     this.#attachments = attachments;
     if (attachments) this.#sources.add("background");
@@ -2561,11 +2575,13 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
     const standingInstructions = this.#standingInstructions;
+    const isChat = this.#isChat;
     this.#runEffort = undefined;
     this.#runSkillOverride = undefined;
     this.#readToolSkillOverride = undefined;
     this.#syncRunTools = undefined;
     this.#standingInstructions = undefined;
+    this.#isChat = undefined;
     this.#loggedIgnoredOverrides.clear();
     if (!this.#storageLost) {
       const transcript = new Set(this.#isCut ? [] : this.#agent.state.messages);
@@ -2579,6 +2595,7 @@ class BrainOperator implements OperatorContract {
           ...this.#steered.get(missed.at(-1)!)!,
           effort,
           standingInstructions,
+          isChat,
         });
       this.#steered.clear();
       if (this.#terminal)
@@ -3071,14 +3088,11 @@ class BrainOperator implements OperatorContract {
       }
       const promptText =
         sections.join("\n\n") || "Summarize the earlier conversation turns concisely.";
-      const compactionSystemPrompt = this.#nonce
-        ? `${COMPACTION_SYSTEM_PROMPT}\n\n${fenceInstruction(this.#nonce, { trustTier: this.#trustTier })}`
-        : COMPACTION_SYSTEM_PROMPT;
       const summaryContext = normalizeContext({
         messages: [
           {
             role: "system",
-            content: compactionSystemPrompt,
+            content: fencedPrompt(COMPACTION_SYSTEM_PROMPT, this.#nonce, this.#trustTier),
             timestamp: Date.now(),
           },
           {
@@ -3271,16 +3285,17 @@ class BrainOperator implements OperatorContract {
         ),
       };
     const rules = this.#standingInstructions?.();
-    if (rules) {
+    const chatPrompt = this.#isChat && this.#deps.chatSystemPrompt?.();
+    const lead = context.messages[0];
+    if ((rules || chatPrompt) && lead?.role === "system")
       context = {
         ...context,
-        messages: context.messages.map((message, index) =>
-          index === 0 && message.role === "system"
-            ? { ...message, sections: { ...message.sections, standing_instructions: rules } }
-            : message,
-        ),
+        messages: context.messages.with(0, {
+          ...lead,
+          ...(chatPrompt && { content: fencedPrompt(chatPrompt, this.#nonce) }),
+          ...(rules && { sections: { ...lead.sections, standing_instructions: rules } }),
+        }),
       };
-    }
     const tail = this.#transcript;
     if (!tail) return context;
     const { recall } = tail;
@@ -3629,6 +3644,7 @@ class BrainOperator implements OperatorContract {
 type Batch = {
   attachments?: ReturnType<typeof attachmentInput>;
   standingInstructions?: OperatorDispatchContext["standingInstructions"];
+  isChat?: OperatorDispatchContext["isChat"];
   messages: AgentMessage[];
   reading: Reading;
   tools?: ReturnType<typeof agentTools>;
@@ -3645,6 +3661,10 @@ type Batch = {
 
 export const FENCE_NONCE_PATTERN = /^[0-9a-f]{32}$/;
 export const PHONE_CALLER_SOURCE = "phone_caller" as const;
+
+/** A system prompt that ends with how its generation marks tool output, if it does. */
+const fencedPrompt = (prompt: string, nonce?: string, trustTier: TrustTier = "owner") =>
+  nonce ? `${prompt}\n\n${fenceInstruction(nonce, { trustTier })}` : prompt;
 
 /** Generates a cryptographically random 32-hex per-generation fence nonce. */
 export function generateFenceNonce(): string {
