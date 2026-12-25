@@ -1629,6 +1629,14 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 83");
       });
     if (version < 84) this.database.exec("PRAGMA user_version = 84");
+    // Steps 85, 87 and 88 write archives, so what that takes is there first: the columns that have
+    // been added since, and a search table that a later start would otherwise restore.
+    if (version < 88)
+      this.transaction(() => {
+        if (tableExists(this.database, "archived_transcripts"))
+          createConversationTables(this.database);
+        else restoreArchiveSearch(this.database);
+      });
     if (version < 85)
       this.transaction(() => {
         restoreShownWork(this.database);
@@ -1638,13 +1646,6 @@ export class Ledger {
       this.transaction(() => {
         migrateObjectives(this.database);
         this.database.exec("PRAGMA user_version = 86");
-      });
-    // The next two steps write archives, so what a later start would repair is repaired first.
-    if (version < 88)
-      this.transaction(() => {
-        if (tableExists(this.database, "archived_transcripts"))
-          createConversationTables(this.database);
-        else restoreArchiveSearch(this.database);
       });
     if (version < 87)
       this.transaction(() => {

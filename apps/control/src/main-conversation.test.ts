@@ -1308,6 +1308,28 @@ describe("showing something", () => {
       }),
   );
 
+  // The step to 85 writes such an archive again, so what that takes has to be there before it.
+  test.each([83, 84])("a ledger of schema %i whose archive showed a file opens", (version) =>
+    onDisk(async (asAt) => {
+      await archiveReadElsewhere("monday", "A marzipan submarine.");
+      append(ledger, "monday", {
+        type: "TaskAccepted",
+        payload: { title: "Show the recipe" },
+        taskId: "recipe",
+      });
+      recordSources(ledger.database, "monday", "recipe", []);
+      append(ledger, "monday", {
+        ...shown["a file she picked"],
+        taskId: "recipe",
+        ingestionPolicy: "exclude",
+      } as never);
+
+      asAt(version);
+
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 88 });
+    }),
+  );
+
   test("a task that opening left out for want of room adds nothing to what was read", async () => {
     const { call } = showManual(shown["a file she picked"], {
       sources: "kept-out",
