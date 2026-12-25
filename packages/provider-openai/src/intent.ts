@@ -279,7 +279,7 @@ const ACTIVE_CHOICES = [
   {
     value: "steer",
     description:
-      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer",
+      "Add to, change, correct, or follow up on the running work, or ask for something else that needs the computer. That includes undoing what was already done before: calling off or deleting a reminder that is set is such a request, not a cancel",
   },
   {
     value: "none",
@@ -816,8 +816,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           value: "other_work",
           description:
             (briefedSummary && hasBriefedCalendar
-              ? "Requests other live work such as mail (including moving messages), calendar edits or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
-              : "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
+              ? "Requests other live work such as mail (including moving messages), reminders (setting, moving, calling off or deleting one), calendar edits or dates beyond today, web research, news, weather, coding, git repositories/branches, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it."
+              : "Requests other work such as mail (including moving messages), reminders (setting, moving, calling off or deleting one), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it.") +
             " Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection." +
             (briefedSummary
               ? ` Also excludes conversational questions already answered by the live call briefing${briefedExclusionClause} unless she asks for ${verifying}, repo/git/branch/file/PR/code state, email/messages, commands, or an action.`
@@ -853,7 +853,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         choices.push({
           value: "cancel",
           description:
-            "Stops, pauses or withdraws a request, including one made earlier in this same utterance.",
+            "Stops, pauses or withdraws a request, including one made earlier in this same utterance. Excludes calling off, deleting or forgetting a reminder that is set, which is a request of its own.",
         });
       if (allowHangup) choices.push(DESKTOP_HANGUP_CHOICE);
       choices.push(...enter);
