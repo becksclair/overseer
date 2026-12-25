@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "bun:test";
+import type { ActivePhoneCallSnapshot } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import {
   createDesktopPhoneCallLiveApi,
+  holdsUpdate,
   startPhoneCallLivePolling,
 } from "./desktop-phone-call-live.ts";
 
@@ -87,6 +89,39 @@ describe("createDesktopPhoneCallLiveApi", () => {
     await Bun.sleep(60);
     expect(calls).toBe(1);
     stop();
+  });
+});
+
+describe("holdsUpdate", () => {
+  const start = Date.UTC(2026, 11, 26, 8);
+  const at = (minutes: number) => new Date(start + minutes * 60_000);
+  const call: ActivePhoneCallSnapshot = {
+    active: true,
+    sessionId: "phone-line-1",
+    phase: "active",
+    callerNumber: null,
+    callDirection: "inbound",
+    personaId: null,
+    personaDisplayName: null,
+    authState: null,
+    startedAt: at(0).toISOString(),
+    transcript: [],
+    vocalis: { status: "disconnected" },
+    recordCalls: false,
+  };
+
+  it("lets a phone call hold the update until nobody has spoken for an hour", () => {
+    expect(holdsUpdate(call, at(54).getTime())).toBe(true);
+    expect(holdsUpdate(call, at(66).getTime())).toBe(false);
+    const spoken = {
+      id: "1",
+      role: "caller",
+      text: "Hello",
+      createdAt: at(90).toISOString(),
+    } as const;
+    expect(holdsUpdate({ ...call, transcript: [spoken] }, at(120).getTime())).toBe(true);
+    expect(holdsUpdate({ ...call, transcript: [spoken] }, at(156).getTime())).toBe(false);
+    expect(holdsUpdate({ ...call, active: false }, at(1).getTime())).toBe(false);
   });
 });
 

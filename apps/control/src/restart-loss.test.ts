@@ -184,6 +184,61 @@ test("a restart would end a call on another computer, until it is silent for an 
   expect(await losesWork()).toBe(true);
 });
 
+test("a restart would end a call in Analysis Mode while they talk, though nothing of it is stored", async () => {
+  const { work, takeOver, losesWork, silence } = await onTheMac({
+    openAiRealtime: new FakePhoneRealtime(),
+  });
+  const other = await takeOver();
+  await openCall(work.runtime, "mac", other.epoch);
+  const start = Date.now();
+  setSystemTime(new Date(start + 1.4 * HOUR));
+  silence();
+  expect(await losesWork()).toBe(false);
+  const events = work.ledger.replay("mac", 0).events.length;
+  work.runtime.recordVoiceTurn({
+    voiceSessionId: "mac",
+    providerSessionId: "rtc_mac",
+    role: "user",
+    text: "What did you hear?",
+    startMs: 0,
+    analysis: true,
+  });
+  expect(work.ledger.replay("mac", 0).events).toHaveLength(events);
+  setSystemTime(new Date(start + 1.5 * HOUR));
+  expect(await losesWork()).toBe(true);
+
+  // Its media is replaced, which goes on with the same call.
+  const recover = await fetch(`http://127.0.0.1:${work.runtime.port}/v1/openai/calls`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sessionId: "mac",
+      connectionEpoch: other.epoch,
+      reason: "media-recovery",
+    }),
+  });
+  expect(recover.ok).toBe(true);
+  await openCall(work.runtime, "mac", other.epoch);
+  silence();
+  expect(await losesWork()).toBe(true);
+  setSystemTime(new Date(start + 2.5 * HOUR));
+  expect(await losesWork()).toBe(false);
+});
+
+test("a restart would end a phone call, until nobody has spoken for an hour", async () => {
+  const { work, losesWork } = await onTheMac({ openAiRealtime: new FakePhoneRealtime() });
+  const init = { type: "start", owner: "desktop", sessionChannel: "phone_call" };
+  const bridge = await connect(work.runtime.port!, "phone-line-1", init, "bridge");
+  await work.phoneCall("phone-line-1", bridge.epoch);
+  // The daemon was never told that it ended, and goes on showing it.
+  bridge.close();
+  const start = Date.now();
+  setSystemTime(new Date(start + 0.9 * HOUR));
+  expect(await losesWork()).toBe(true);
+  setSystemTime(new Date(start + 1.1 * HOUR));
+  expect(await losesWork()).toBe(false);
+});
+
 test("a call that did not start holds no update while its hang-up is unconfirmed", async () => {
   const starting = Promise.withResolvers<never>();
   const entered = Promise.withResolvers<void>();
@@ -249,7 +304,7 @@ test("a restart would end the answer to a side question", async () => {
   await until(async () => !(await losesWork()));
 });
 
-test("a restart would end a routine that runs, until an hour after it began", async () => {
+test("a restart would end a routine that runs, until it is silent for an hour", async () => {
   const { work, losesWork } = await onTheMac();
   const { reminders, database } = work.ledger;
   const now = Date.now();
@@ -266,4 +321,13 @@ test("a restart would end a routine that runs, until an hour after it began", as
   expect(await losesWork()).toBe(true);
   start(now - 1.1 * HOUR);
   expect(await losesWork()).toBe(false);
+
+  const { runId } = database
+    .query<{ runId: string }, []>("SELECT run_id AS runId FROM routine_executions")
+    .get()!;
+  work.ledger.routineTranscripts.transcripts.commit(`routine:${runId}`, {
+    kind: "admission",
+    payload: "{}",
+  });
+  expect(await losesWork()).toBe(true);
 });

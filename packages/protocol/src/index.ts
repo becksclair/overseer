@@ -399,6 +399,7 @@ export {
   phoneLineWhisperResponseSchema,
   vocalisHealthSummarySchema,
 } from "./phone-line.ts";
+export { isSignOfLife } from "./signs-of-life.ts";
 export type {
   ActivePhoneCallSnapshot,
   PhoneLineAudioBackend,

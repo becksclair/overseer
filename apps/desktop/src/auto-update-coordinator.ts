@@ -32,19 +32,15 @@ export function formatAppVersionLabel(raw: string | null | undefined): string | 
 }
 
 /**
- * Validates responses from bundled `overseerd` (`/v1/phone-line/active-call` and
- * `/v1/android/devices/activity`) before restarting the desktop app that owns the daemon.
+ * Validates the response of bundled `overseerd` to `/v1/android/devices/activity` before
+ * restarting the desktop app that owns the daemon. Its `losesWork` also covers phone calls.
  * Fails closed on missing/malformed responses so that an active phone call, a mobile session, or
  * work and cards of any other device are never interrupted.
  */
 export function isDaemonActivityIdle(
-  activeCallBody: unknown,
   deviceActivityBody: unknown,
   recentWindowMs = AUTO_UPDATE_DAEMON_RECENT_HTTP_MS,
 ): boolean {
-  if (!activeCallBody || typeof activeCallBody !== "object") return false;
-  if ((activeCallBody as { active?: unknown }).active !== false) return false;
-
   if (!deviceActivityBody || typeof deviceActivityBody !== "object") return false;
   const activity = deviceActivityBody as {
     nowMs?: unknown;

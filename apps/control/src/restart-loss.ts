@@ -1,13 +1,13 @@
 import type { Database } from "bun:sqlite";
-import { RETURN_APPROVAL_LIFETIME_MS } from "./daemon-tool-approvals.ts";
-
-/** Work that shows no sign of life for as long as a card can wait no longer holds an update up. */
-const SILENT_MS = RETURN_APPROVAL_LIFETIME_MS;
-/** A sign of life further ahead than this is from before the clock was set back. */
-const AHEAD_MS = 5 * 60_000;
+import { isSignOfLife } from "@overseer/protocol";
 
 /** A call that is up as far as the daemon knows. It may have missed the end of it. */
-export type LiveCall = { sessionId: string; startedAt: string | undefined };
+export type LiveCall = {
+  sessionId: string;
+  startedAt: string | undefined;
+  /** When someone last spoke in it, also where what they say is not stored. */
+  lastTurnAtMs: number | undefined;
+};
 
 /**
  * Whether a restart of the daemon would end work, whichever device it belongs to. Queued requests
@@ -19,10 +19,7 @@ export function restartEndsWork(
   calls: readonly LiveCall[],
   hasOpenCard: (sessionId: string) => boolean,
 ): boolean {
-  const isRecent = (at: string | number | null | undefined) => {
-    const age = now - new Date(at ?? NaN).getTime();
-    return age < SILENT_MS && age > -AHEAD_MS;
-  };
+  const isRecent = (at: string | number | null | undefined) => isSignOfLife(at, now);
   const lastEvent = database.query<{ at: string }, [string]>(
     "SELECT created_at AS at FROM session_events WHERE session_id = ? ORDER BY sequence DESC LIMIT 1",
   );
@@ -42,14 +39,19 @@ export function restartEndsWork(
     `)
     .all();
   const routines = database
-    .query<{ at: number }, []>(`
-      SELECT coalesce(started_at, claimed_at) AS at FROM routine_executions
-      WHERE state IN ('starting', 'running')
+    .query<{ began: number; progress: string | null }, []>(`
+      SELECT coalesce(r.started_at, r.claimed_at) AS began, (
+        SELECT entry.committed_at FROM routine_transcript_entries entry
+        WHERE entry.run_id = r.run_id ORDER BY entry.sequence DESC LIMIT 1) AS progress
+      FROM routine_executions r WHERE r.state IN ('starting', 'running')
     `)
     .all();
   return (
-    calls.some((call) => isRecent(call.startedAt) || isRecent(lastEvent.get(call.sessionId)?.at)) ||
-    routines.some(({ at }) => isRecent(at)) ||
+    calls.some(
+      ({ sessionId, startedAt, lastTurnAtMs }) =>
+        isRecent(startedAt) || isRecent(lastTurnAtMs) || isRecent(lastEvent.get(sessionId)?.at),
+    ) ||
+    routines.some(({ began, progress }) => isRecent(began) || isRecent(progress)) ||
     requestsAndHelpers.some(
       ({ sessionId, changed, progress }) =>
         isRecent(changed) || isRecent(progress) || hasOpenCard(sessionId),

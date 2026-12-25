@@ -1920,6 +1920,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     owner: "desktop" | "android";
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
+    lastTurnAtMs?: number;
     briefedFingerprints?: Set<string>;
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
@@ -6798,6 +6799,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             sessionId,
             startedAt: (creatingOpenAiCalls.get(sessionId) ?? openAiConnections.get(sessionId))
               ?.startedAtIso,
+            lastTurnAtMs: openAiConnections.get(sessionId)?.lastTurnAtMs,
           })),
       cardAlertTiming: options.jobAlertTiming,
       onPluginApproval: (change) => {
@@ -8060,6 +8062,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                           : {}),
                       startedAtIso:
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
+                      lastTurnAtMs: recoveringMediaConnection?.lastTurnAtMs,
                       ambient,
                       briefedFingerprints: new Set(recoveringMediaConnection?.briefedFingerprints),
                       privateStartup,
@@ -13038,12 +13041,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       analysis?: boolean;
       sources?: Sources;
     }) {
+      const connection = openAiConnections.get(turn.voiceSessionId);
+      if (connection) connection.lastTurnAtMs = Date.now();
       // Never write unscrubbed text for any phone session (registered gate or phone_call channel,
       // including turns flushed synchronously while closing a phone_call connection).
       if (
         phoneTrustSessions.has(turn.voiceSessionId) ||
         isPhoneCallSessionId(turn.voiceSessionId) ||
-        openAiConnections.get(turn.voiceSessionId)?.sessionChannel === "phone_call"
+        connection?.sessionChannel === "phone_call"
       ) {
         void enqueueSanitizedPhoneTurn(turn);
         return;

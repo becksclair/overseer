@@ -128,6 +128,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { composerSendBlock } from "./attachment-policy.ts";
 import {
   createDesktopPhoneCallLiveApi,
+  holdsUpdate,
   startPhoneCallLivePolling,
 } from "./desktop-phone-call-live.ts";
 import { createDesktopPhoneInboxApi } from "./desktop-phone-inbox.ts";
@@ -635,14 +636,15 @@ const btwDrawer = mountBtwDrawer(btwDrawerRoot, {
   },
   onOpenChange: () => reportDesktopIdleState(),
 });
-let phoneCallLiveActive = false;
+let phoneCallHoldsUpdate = false;
 const desktopPhoneCallLiveApi = createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive);
 const phoneCallPanel = mountPhoneCallPanel(element("#phone-call-panel-root"), {
   ...desktopPhoneCallLiveApi,
   async getActiveCall() {
     const snapshot = await desktopPhoneCallLiveApi.getActiveCall();
-    if (phoneCallLiveActive !== snapshot.active) {
-      phoneCallLiveActive = snapshot.active;
+    const holds = holdsUpdate(snapshot);
+    if (phoneCallHoldsUpdate !== holds) {
+      phoneCallHoldsUpdate = holds;
       reportDesktopIdleState();
     }
     return snapshot;
@@ -650,7 +652,8 @@ const phoneCallPanel = mountPhoneCallPanel(element("#phone-call-panel-root"), {
 });
 startPhoneCallLivePolling({
   refresh: () => phoneCallPanel.refresh(),
-  isEnabled: () => !document.hidden,
+  // A hidden window has to hear that the call is over, or it would hold the update up until shown.
+  isEnabled: () => !document.hidden || phoneCallHoldsUpdate,
 });
 const desktopPhoneInboxApi = createDesktopPhoneInboxApi(window.overseer.phoneInbox);
 const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInboxApi, {
@@ -724,7 +727,7 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
   let busyReason: string | undefined;
   if (running || activity !== "idle") {
     busyReason = "voice-call";
-  } else if (phoneCallLiveActive) {
+  } else if (phoneCallHoldsUpdate) {
     busyReason = "phone-call";
   } else if (
     stopTarget() !== undefined ||
