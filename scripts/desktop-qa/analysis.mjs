@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { openConversation } from "./conversation.mjs";
 
-function installPageStandIns() {
+export function installPageStandIns() {
   class Channel extends EventTarget {
     readyState = "connecting";
     send() {}
