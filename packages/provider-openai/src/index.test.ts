@@ -1892,7 +1892,9 @@ describe("OpenAiLiveGateway", () => {
         .appends("thinking")
         .slice(before)
         .map((frame) => String(frame.content));
-      expect(parts.join("")).toContain(both);
+      const quoted = parts.map((part) => /^This reached you while [^“]*“(.*)”$/su.exec(part)?.[1]);
+      expect(quoted.length).toBeGreaterThan(1);
+      expect(quoted.join("")).toBe(both);
       expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
     });
 
