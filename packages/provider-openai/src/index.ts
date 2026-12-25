@@ -818,7 +818,12 @@ type DialogueTurn = {
   /** Wall-clock timestamp (`Date.now()`) when this turn finished. */
   finishedAt?: number;
   screenConnectionEpoch?: number;
-  androidScreen?: AndroidScreenOffer;
+  /** The phone screen that was on offer when this was said. Alone it says nothing of the turn. */
+  screenOffer?: AndroidScreenOffer;
+  /** Something other than that offer could be looked at too, so the judge says which it is about. */
+  otherView?: true;
+  /** What the judge took a turn with such a choice to be about. */
+  offeredScreen?: "yes" | "unclear";
   /** Finished with the camera on, so a visual question in it is for the camera. */
   camera?: true;
   /** Already looked into for something worth knowing. */
@@ -938,7 +943,7 @@ type OpenTurn = {
   folded?: string[];
   /** True when a screen capture was armed while this user turn was in progress. */
   armedCapture?: VisualArm;
-  androidScreen?: AndroidScreenOffer;
+  screenOffer?: AndroidScreenOffer;
   visualCleared?: boolean;
   /** Desktop answers stay out of both the transcript and operator context. */
   visualAnswer?: "visual" | "desktop";
@@ -2436,7 +2441,17 @@ export class OpenAiLiveGateway {
         call.idleNudges = [...swapFrom.idleNudges];
         call.recentDesktopAction = swapFrom.recentDesktopAction;
         call.visualArm = swapFrom.visualArm;
-        call.androidScreenOffer = swapFrom.androidScreenOffer;
+        const offer = swapFrom.androidScreenOffer;
+        if (offer) {
+          // The new session has not heard of it, and has to know what a later Clear is about.
+          call.androidScreenOffer = offer;
+          call.androidScreenNotice = { signal: offer.signal };
+          this.sendAndroidScreenNotice(
+            call,
+            offer.signal,
+            openAiPrompts(call.locale).androidScreenOfferNote,
+          );
+        }
         call.lastTranscriptAt = Date.now();
         const nextCall = call;
         if (nextCall.muteController.desiredMuted !== swapFrom.muteController.desiredMuted) {
@@ -3749,17 +3764,15 @@ export class OpenAiLiveGateway {
         event.tool_call_id)
     )
       turn.desktopSpeech.unconfirmed = true;
-    if (role === "user" && call.androidScreenOffer && !turn.androidScreen && event.delta.trim()) {
-      turn.androidScreen = call.androidScreenOffer;
-      call.androidScreenOffer = undefined;
-    }
+    // It stays on offer until a turn needs it, so small talk does not use it up.
+    if (role === "user" && event.delta.trim()) turn.screenOffer ??= call.androidScreenOffer;
     if (answering && turn.exchanges?.includes(answering) === false) {
       // Without a pause these words can finish the last answer or begin the next one.
       const startMs = Math.max(Number(event.start_ms) || 0, turn.startMs + 1);
       turn.ranOn ??= { length: turn.text.length, startMs, endMs: turn.endMs };
       turn.exchanges.push(answering);
     }
-    if (role === "user" && this.maySeeScreen(call))
+    if (role === "user" && this.maySeeOther(call))
       turn.inSight = { camera: turn.inSight?.camera || this.cameraOn(call) };
     turn.text += event.delta;
     turn.heardAt = Date.now();
@@ -3982,10 +3995,7 @@ export class OpenAiLiveGateway {
         : undefined;
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
     const camera =
-      role === "user" &&
-      !armedCapture &&
-      !turn.androidScreen &&
-      (this.cameraOn(call) || !!turn.inSight?.camera);
+      role === "user" && !armedCapture && (this.cameraOn(call) || !!turn.inSight?.camera);
     if (camera) {
       // The microphone can open just before the camera comes on, and the words come after.
       if (!call.desktopWork && !call.desktopSpeech?.finished)
@@ -3995,8 +4005,7 @@ export class OpenAiLiveGateway {
     const phoneLocked =
       call.sessionChannel === "phone_call" &&
       this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
-    const desktopSpeech =
-      !phoneLocked && !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
+    const desktopSpeech = !phoneLocked && !armedCapture ? turn.desktopSpeech : undefined;
     if (role === "assistant" && call.activeSpokenAnalysisReadout) {
       call.activeSpokenAnalysisReadout = undefined;
     }
@@ -4027,7 +4036,7 @@ export class OpenAiLiveGateway {
       !phoneLocked &&
       role === "user" &&
       !armedCapture &&
-      (canInspect || !!turn.androidScreen || !!desktopSpeech);
+      (canInspect || !!turn.screenOffer || !!desktopSpeech);
     const screenConnectionEpoch = provisionalVisual
       ? this.opts.snapshotConnectionEpoch?.(call.voiceSessionId)
       : undefined;
@@ -4048,7 +4057,12 @@ export class OpenAiLiveGateway {
           }
         : {}),
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
-      ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
+      ...(turn.screenOffer
+        ? {
+            screenOffer: turn.screenOffer,
+            ...((canInspect || desktopSpeech) && { otherView: true }),
+          }
+        : {}),
       ...(camera && !desktopSpeech ? { camera } : {}),
       sources: role === "user" ? [] : isVisualAssistant ? "kept-out" : call.sources.current,
     };
@@ -4649,6 +4663,9 @@ export class OpenAiLiveGateway {
       desktop?.mode === "on" && !prior && turn.assistantAsked
         ? this.recentDesktopAction(call, desktop)
         : undefined;
+    const offered = turn.provisionalVisual && turn.screenOffer;
+    // The turn itself is a copy at the end, and may be the first one since.
+    const firstSince = dialogue.findIndex(({ screenOffer }) => offered && screenOffer === offered);
     return {
       dialogue: prior
         ? [...prior, turn.text].map((text) => ({ role: "user" as const, text }))
@@ -4659,7 +4676,12 @@ export class OpenAiLiveGateway {
         ? { ownerBriefingCovers: call.ownerBriefingCovers }
         : {}),
       ...(turn.camera ? { cameraOn: true } : {}),
-      ...(turn.androidScreen ? { screenOffered: true } : {}),
+      ...(offered ? { screenOffered: true } : {}),
+      ...(offered &&
+        turn.otherView && {
+          saidSinceOffer: firstSince < 0 ? 1 : dialogue.length - firstSince,
+          ...(!desktop && !turn.camera && { computerShared: true }),
+        }),
       ...(desktop
         ? {
             desktopMode: desktop.mode,
@@ -4687,6 +4709,7 @@ export class OpenAiLiveGateway {
     let phrase: DesktopPhrase | undefined;
     let choice: string | undefined;
     turn.knownPlans = false;
+    turn.offeredScreen = undefined;
     const input: TurnIntentRequest = {
       ...request,
       onKnownPlans: () => {
@@ -4697,6 +4720,9 @@ export class OpenAiLiveGateway {
       },
       onLookupMode: (mode) => {
         turn.lookupMode = mode;
+      },
+      onOfferedScreen: (about) => {
+        turn.offeredScreen = about;
       },
       onAnswer: (answer) => {
         choice = answer?.choice;
@@ -4748,6 +4774,7 @@ export class OpenAiLiveGateway {
       verdict === "cancel" ||
       verdict === "hangup" ||
       verdict === "analysis" ||
+      turn.offeredScreen === "unclear" ||
       (verdict === "unsure" && !mayLook)
       ? verdict
       : "visual";
@@ -4781,6 +4808,7 @@ export class OpenAiLiveGateway {
         settledBy: answer?.settledBy,
         needsScreen: answer?.needsScreen,
         operatesScreen: answer?.operatesScreen,
+        shown: answer?.shown,
         latencyMs: Math.round(performance.now() - started),
         input,
       });
@@ -4842,7 +4870,8 @@ export class OpenAiLiveGateway {
     this.noteJudging(call, speech);
     try {
       const intent = await judge();
-      speech.judgment?.verdict.resolve(intent);
+      // For the Mac a look at the phone is only an aside.
+      speech.judgment?.verdict.resolve(turn.offeredScreen === "yes" ? "none" : intent);
       delegationId ??= ids.shift();
       folded.push(...ids);
       return { intent: this.judgedForCamera(call, turn, input, intent), delegationId };
@@ -5026,10 +5055,9 @@ export class OpenAiLiveGateway {
   }
 
   private needsScreenJudge(call: ActiveCall, turn: DialogueTurn): boolean {
-    const { provisionalVisual, unsettled, androidScreen, analysis } = turn;
+    const { provisionalVisual, unsettled, analysis } = turn;
     if (this.isForgotten(call, turn)) return false;
-    // Offering the phone's screen for a turn already says that it is about the screen.
-    return !!provisionalVisual && !!unsettled && !isPlaced(turn) && !androidScreen && !analysis;
+    return !!provisionalVisual && !!unsettled && !isPlaced(turn) && !analysis;
   }
 
   /**
@@ -5130,12 +5158,17 @@ export class OpenAiLiveGateway {
 
   /** Whether the call could show her something, so that open words may turn out to be about it. */
   private maySeeScreen(call: ActiveCall): boolean {
+    return !!call.open.user?.screenOffer || this.maySeeOther(call);
+  }
+
+  /** The same without a phone screen on offer, which only a turn about it may use. */
+  private maySeeOther(call: ActiveCall): boolean {
     const { voiceSessionId, sessionChannel, open } = call;
     if (sessionChannel === "phone_call" && this.opts.isPhoneAuthLocked?.(voiceSessionId) === true)
       return false;
-    const { desktopSpeech, androidScreen, armedCapture, inSight } = open.user ?? {};
+    const { desktopSpeech, armedCapture, inSight } = open.user ?? {};
     return (
-      !!(desktopSpeech || androidScreen || armedCapture || inSight) ||
+      !!(desktopSpeech || armedCapture || inSight) ||
       (!!this.opts.onVisualQuestion &&
         (this.cameraOn(call) || (this.opts.canInspectScreen?.(voiceSessionId) ?? true)))
     );
@@ -5898,6 +5931,17 @@ export class OpenAiLiveGateway {
     folded?: string[],
   ): boolean {
     if (!turn.provisionalVisual) return false;
+    if (intent === "visual" && turn.offeredScreen === "yes") {
+      if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech)
+        this.endDesktopSpeech(call, "resume");
+      turn.desktopSpeech = undefined;
+      // An earlier question can have used the screen meanwhile. Nothing else shows what she means.
+      const gone = !turn.screenOffer;
+      this.claimVisualTurn(call, turn, "voice", delegationId, folded, undefined, gone);
+      if (gone && !delegationId)
+        this.append(call, "thinking", undefined, openAiPrompts(call.locale).visualClearedNote);
+      return true;
+    }
     const speech = turn.desktopSpeech;
     if (speech) {
       const current = call.desktopSpeech === speech;
@@ -6051,8 +6095,10 @@ export class OpenAiLiveGateway {
       this.claimVisualTurn(call, turn, "voice", delegationId, folded);
       return true;
     }
-    // An unrelated phone turn follows ordinary Android routing even when the classifier abstains.
-    if (turn.androidScreen || intent !== "unsure") this.promoteNonVisualTurn(call, turn);
+    // With only the phone's screen to look at, an unrelated turn follows ordinary Android routing
+    // even when the classifier abstains.
+    if ((turn.screenOffer && !turn.otherView) || intent !== "unsure")
+      this.promoteNonVisualTurn(call, turn);
     return false;
   }
 
@@ -6062,20 +6108,25 @@ export class OpenAiLiveGateway {
     if (!turn.provisionalVisual || this.isForgotten(call, turn)) return;
     turn.provisionalVisual = false;
     this.settleEligibility(turn);
-    if (turn.androidScreen) {
-      turn.androidScreen.finish();
+    const signal = turn.screenOffer?.signal;
+    if (signal && !signal.aborted) {
+      const { androidScreenNotNeeded, androidScreenUnclear } = openAiPrompts(call.locale);
       this.sendAndroidScreenNotice(
         call,
-        turn.androidScreen.signal,
-        openAiPrompts(call.locale).androidScreenNotNeeded,
+        signal,
+        turn.offeredScreen === "unclear" ? androidScreenUnclear : androidScreenNotNeeded,
       );
-      turn.androidScreen = undefined;
     }
     if (isPlaced(turn)) return this.recordAnswers(call, turn);
     turn.visual = false;
     if (turn.startMs !== undefined) this.memoryObserver?.turnOrdinary(call, turn.startMs);
     this.publish(call, turn, false);
     this.recordAnswers(call, turn);
+  }
+
+  /** The phone screen a look for this turn goes to. Beside another view only its judge can tell. */
+  private offeredTo(turn: DialogueTurn): AndroidScreenOffer | undefined {
+    return !turn.otherView || turn.offeredScreen === "yes" ? turn.screenOffer : undefined;
   }
 
   private claimVisualTurn(
@@ -6089,11 +6140,16 @@ export class OpenAiLiveGateway {
     references?: readonly string[],
   ): void {
     call.sources.add("kept-out");
+    const androidScreen = route === "voice" ? this.offeredTo(turn) : undefined;
+    if (androidScreen) {
+      // The phone gives its text once. Words heard since then were not said to another screen.
+      if (call.androidScreenOffer === androidScreen) call.androidScreenOffer = undefined;
+      for (const other of [...call.dialogue, call.open.user])
+        if (other !== turn && other?.screenOffer === androidScreen) other.screenOffer = undefined;
+    }
     const snapshotGeneration = armedCapture?.generation;
     const connectionEpoch =
-      turn.androidScreen?.connectionEpoch ??
-      armedCapture?.connectionEpoch ??
-      turn.screenConnectionEpoch;
+      androidScreen?.connectionEpoch ?? armedCapture?.connectionEpoch ?? turn.screenConnectionEpoch;
     const wasVisual = Boolean(turn.visual);
     turn.provisionalVisual = false;
     this.settleEligibility(turn);
@@ -6115,17 +6171,17 @@ export class OpenAiLiveGateway {
     const delegationIds = new Set<string>();
     if (delegationId) delegationIds.add(delegationId);
     for (const id of folded ?? []) delegationIds.add(id);
-    const camera = route === "voice" && turn.camera;
+    const camera = route === "voice" && !androidScreen && turn.camera;
     const state: VisualTurnState = {
       turnId,
       ...(camera && { camera }),
       delegationIds,
       answered: false,
-      androidScreen: turn.androidScreen,
+      androidScreen,
       desktopMode,
       desktopAction: route === "desktop",
       ...(desktopMode && { request: turn.text }),
-      ...(!desktopMode && !camera && !turn.androidScreen && { asked: turn }),
+      ...(!desktopMode && !camera && !androidScreen && { asked: turn }),
       connectionEpoch,
       references,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
@@ -6146,12 +6202,12 @@ export class OpenAiLiveGateway {
         }
       }
     }
-    if (cleared || turn.androidScreen?.signal.aborted) {
-      turn.androidScreen?.finish();
+    if (cleared || androidScreen?.signal.aborted) {
+      androidScreen?.finish();
       this.invalidateVisualTurn(call, state);
       return;
     }
-    turn.androidScreen?.signal.addEventListener(
+    androidScreen?.signal.addEventListener(
       "abort",
       () => {
         if (!state.answered && !state.failed && !state.cleared)
@@ -6218,7 +6274,7 @@ export class OpenAiLiveGateway {
                 state.desktopPlace = place;
             },
           }),
-          ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
+          ...(androidScreen && { androidScreen }),
           ...(camera && {
             camera,
             transcriptAnchors: call.dialogue.flatMap((entry) =>
@@ -6388,24 +6444,23 @@ export class OpenAiLiveGateway {
     )
       return false;
     call.androidScreenNotice = { signal: offer.signal };
-    if (call.open.user?.text.trim() && !call.open.user.androidScreen) {
-      call.open.user.androidScreen = offer;
-    } else {
-      call.androidScreenOffer = offer;
-      offer.signal.addEventListener(
-        "abort",
-        () => {
-          if (call.androidScreenOffer !== offer) return;
-          call.androidScreenOffer = undefined;
-          this.sendAndroidScreenNotice(
-            call,
-            offer.signal,
-            openAiPrompts(call.locale).visualClearedNote,
-          );
-        },
-        { once: true },
-      );
-    }
+    call.androidScreenOffer = offer;
+    if (call.open.user?.text.trim()) call.open.user.screenOffer = offer;
+    offer.signal.addEventListener(
+      "abort",
+      () => {
+        // Analysis may have moved the call to another session since.
+        const now = this.calls.get(voiceSessionId);
+        if (now?.androidScreenOffer !== offer) return;
+        now.androidScreenOffer = undefined;
+        this.sendAndroidScreenNotice(
+          now,
+          offer.signal,
+          openAiPrompts(now.locale).visualClearedNote,
+        );
+      },
+      { once: true },
+    );
     this.sendAndroidScreenNotice(
       call,
       offer.signal,
@@ -6454,7 +6509,6 @@ export class OpenAiLiveGateway {
         !call.desktopWork &&
         !call.visualArm &&
         !user?.armedCapture &&
-        !user?.androidScreen &&
         (speech.finished ||
           (user?.desktopSpeech === speech &&
             (user.delegationId || !(speech.local || speech.provider))))
@@ -6468,7 +6522,7 @@ export class OpenAiLiveGateway {
       this.endDesktopSpeech(call, "cancel");
       call.recentDesktopAction = undefined;
       if (speech?.ordinaryOnly === "cutOff") return this.finishTurn(call, "user");
-      if (user?.desktopSpeech && !user.androidScreen && !user.armedCapture) {
+      if (user?.desktopSpeech && !user.armedCapture) {
         // Drop unfinished words with the revoked grant, before a fresh onset.
         clearTimeout(user.timer);
         call.sources.add("kept-out");
@@ -9394,7 +9448,7 @@ export class OpenAiLiveGateway {
       call.pendingSwapTimer = undefined;
     }
     call.androidScreenOffer?.finish();
-    for (const turn of call.dialogue) turn.androidScreen?.finish();
+    for (const turn of call.dialogue) turn.screenOffer?.finish();
     call.reconnectAbort.abort();
     for (const timer of [
       call.reconnectTimer,
