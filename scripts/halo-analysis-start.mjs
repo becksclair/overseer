@@ -21,6 +21,7 @@ export function installCalls(catalogItem) {
     background: () => emit("SecureCredential", "foregroundLost", {}),
     foreground: () => emit("SecureCredential", "foregroundReady", { resuming: true }),
     connects: [],
+    uploads: [],
     sent: [],
     receive: (message) => control(message),
     /** The network goes, and the native side finds it again. */
@@ -70,6 +71,7 @@ export function installCalls(catalogItem) {
       throw Object.assign(new Error("Gone"), { code: "HTTP_409" });
     if (qa.outdated) throw Object.assign(new Error("Not found"), { code: "HTTP_404" });
     const { code, answer } = await window.readConversation(kind, request);
+    await qa.slowRead?.(kind, request);
     if (code) throw Object.assign(new Error("Refused"), { code });
     return answer;
   };
@@ -128,7 +130,10 @@ export function installCalls(catalogItem) {
     },
     getSessionCatalogItem: ({ sessionId }) => ({ ...qa.catalogItem, sessionId }),
     disconnectControl: () => ({ closed: true }),
-    uploadChatAttachment: ({ filename }) => ({ attachment: { id: `upload-${filename}` } }),
+    uploadChatAttachment({ filename }) {
+      qa.uploads.push({ filename, sessionId: session.sessionId });
+      return { attachment: { id: `upload-${filename}` } };
+    },
     async sendControl({ message }) {
       const request = JSON.parse(message);
       qa.sent.push(request);
@@ -149,6 +154,11 @@ export function installCalls(catalogItem) {
           await event("TaskAccepted", { title: payload.instruction, submission }, { taskId });
         }
         if (!qa.losesAnswers) control({ type: "command", commandId, duplicate: taken.duplicate });
+      }
+      if (request.type === "SessionReset") {
+        await qa.holdReset;
+        const { commandId } = request;
+        control({ type: "command", commandId, outcome: { status: "succeeded" } });
       }
       if (request.type === "phone_inbox.request" && request.action === "get")
         control({
