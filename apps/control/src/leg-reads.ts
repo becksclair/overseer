@@ -72,7 +72,7 @@ export const onLegWithdrawn = (database: Database, take: (sessionId: string) => 
 type Knowers = {
   /** A call was told it, on this connection. */
   call: (call: { sessionId: string; providerSessionId: string }) => void;
-  /** A Brain thread had read it of another session. */
+  /** A Brain thread had read it. */
   thread: (threadId: string) => void;
 };
 const knowers = new WeakMap<Database, Knowers>();
@@ -107,8 +107,8 @@ export function inOneTransaction<T>(database: Database, work: () => T): T {
 
 /**
  * Records what a thread is about to open, together with what that work was given by others. Of what is
- * the session's own, only a recap is recorded, which can be found to be kept out later. What the work
- * may never have been given stays uncertain.
+ * the session's own, only recaps and the words of its calls are recorded, which can be found to be
+ * kept out later. What the work may never have been given stays uncertain.
  */
 export function recordLegReads(
   database: Database,
@@ -132,7 +132,7 @@ export function recordLegReads(
   `);
   database.transaction(() => {
     for (const { pointerId, parentSessionId, ...work } of opened) {
-      const isRecap = work.kind === "episode" || work.kind === "live_fork";
+      const isRecorded = ["episode", "live_fork", "said"].includes(work.kind);
       record.run(
         sessionId,
         threadId,
@@ -140,7 +140,7 @@ export function recordLegReads(
         parentSessionId,
         pointerId,
         workThread(work),
-        Number(isRecap),
+        Number(isRecorded),
       );
     }
   })();
@@ -195,12 +195,13 @@ function withdraw(database: Database, where: string, param: string): void {
           thread_id: string;
           after_sequence: number;
           uncertain: number;
-          isForeign: number;
+          /** Whether it is more than the words of calls of the session itself. */
+          isNews: number;
         },
         [string]
       >(`
         SELECT session_id, thread_id, min(after_sequence) AS after_sequence,
-          min(uncertain) AS uncertain, max(source_session_id <> session_id) AS isForeign
+          min(uncertain) AS uncertain, max(source_session_id <> session_id OR pointer_id NOT GLOB 'said:*') AS isNews
         FROM leg_reads WHERE ${where} GROUP BY thread_id
       `)
       .all(param);
@@ -212,7 +213,7 @@ function withdraw(database: Database, where: string, param: string): void {
       thread_id: threadId,
       after_sequence,
       uncertain,
-      isForeign,
+      isNews,
     } of threads) {
       const [, kind, refId = ""] = isWorkThread.exec(threadId) ?? [];
       if (kind === "call") {
@@ -235,7 +236,7 @@ function withdraw(database: Database, where: string, param: string): void {
           .run(param, threadId);
       } else {
         cutThread(database, threadId, after_sequence);
-        if (isForeign) knowers.get(database)?.thread(threadId);
+        if (isNews) knowers.get(database)?.thread(threadId);
       }
       told.set(threadId, { sessionId, threadId, ...(kind === "subagent" && { helper: refId }) });
     }

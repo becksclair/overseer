@@ -60,7 +60,7 @@ export function recordCallReads(
   const { sessionId, providerSessionId } = call;
   const others = new Set(sources);
   others.delete(sessionId);
-  if (others.size === 0) return;
+  if (others.size === 0 && given.length === 0) return;
   const listed = JSON.stringify([...others]);
   inOneTransaction(database, () => {
     database
@@ -70,11 +70,7 @@ export function recordCallReads(
       `)
       .run(sessionId, providerSessionId, listed);
     if (hasLegReads(database))
-      recordLegReads(
-        database,
-        { sessionId, threadId: callThread(providerSessionId) },
-        given.filter(({ parentSessionId }) => others.has(parentSessionId)),
-      );
+      recordLegReads(database, { sessionId, threadId: callThread(providerSessionId) }, given);
     if (!readAt) return;
     const isCleared = database
       .query(`
@@ -88,13 +84,12 @@ export function recordCallReads(
 }
 
 const isStillShared = (database: Database, readerId: string, piece: Opened) =>
-  piece.parentSessionId === readerId ||
-  (isSaidPointer(piece.pointerId)
+  isSaidPointer(piece.pointerId)
     ? isSaidShared(database, piece)
     : new ContextPointerStore(database, { ensureSchema: false }).getVisiblePointer(
         readerId,
         piece.pointerId,
-      ) !== null);
+      ) !== null;
 
 /** The connections of a call, by one of them. One without known usage is its own call. */
 const connectionsOf = (database: Database, { sessionId, providerSessionId }: Told): string[] => [
@@ -204,7 +199,7 @@ export function limitCallsThatHeard(database: Database, sourceSessionId: string)
 }
 
 /**
- * A thread lost something that it had read of another session. The calls that are up and gave it work
+ * A thread lost something that it had read. The calls that are up and gave it work
  * may have heard it in an answer.
  */
 export function limitCallsServedBy(database: Database, threadId: string): void {

@@ -145,6 +145,46 @@ describe("what is taken back", () => {
   });
 });
 
+/** That a request has what a call said, without the turns that were about a screen. */
+const expectTheRest = (text: string) => {
+  for (const words of ["crossword", "marigold"]) expect(text).not.toContain(words);
+  expect(count(text, "Owner: Then we need stamps.")).toBe(1);
+};
+describe("a call of the session itself", () => {
+  test("loses the words that turn out to be about a screen, also where it was made", async () => {
+    const { work, onMac, onPhone, callOn } = await devices();
+    let [mac, phone] = [await onMac(), await onPhone()];
+    await callOn(MAC, mac.socket.epoch, [
+      ["user", "Read me the crossword."],
+      ["assistant", "Seven down is marigold."],
+      ["user", "Then we need stamps."],
+    ]);
+    const [told] = await mac.say("m1", "Good morning", [], []);
+    for (const words of ["crossword", "marigold", "stamps"]) expect(told!.text).toContain(words);
+    const turns = [
+      ["user", "Read me the crossword."],
+      ["assistant", "Seven down is marigold."],
+    ] as const;
+    for (const [index, [role, text]] of turns.entries())
+      await work.runtime.recordVoiceTurn({
+        voiceSessionId: MAC,
+        providerSessionId: `rtc_${MAC}`,
+        role,
+        text,
+        startMs: index * 1_000,
+        visual: true,
+      });
+    const [later] = await mac.say("m2", "What was that?", [], []);
+    expectTheRest(later!.text);
+    const [elsewhere] = await phone.say("p1", "What do we need?", [], []);
+    expectTheRest(elsewhere!.text);
+    await work.restart();
+    [mac, phone] = [await onMac(), await onPhone()];
+    const [restarted] = await mac.say("m3", "And now?", [], []);
+    expectTheRest(restarted!.text);
+  });
+});
+
 describe("a call that starts", () => {
   test("knows what was typed on another device minutes ago", async () => {
     const { onMac, onPhone, callOn, told } = await devices();

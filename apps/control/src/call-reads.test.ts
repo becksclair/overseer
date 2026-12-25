@@ -227,6 +227,30 @@ test("the recap of a dropped connection goes, since it was written from the whol
   expect(ledger.contextPointers.listPointers(CALLER)).toEqual([]);
 });
 
+test("a recap of its own session reaches it too, and later words of that session do not", () => {
+  connect("first", "call");
+  const recap = saveCall(ledger, CALLER, "kayak");
+  const words = { pointerId: `said:${CALLER}:1`, kind: "said", refId: `said:${CALLER}:1` };
+  recordLegReads(ledger.database, { sessionId: CALLER, threadId: `${CALLER}/1` }, [
+    { ...words, parentSessionId: CALLER },
+  ]);
+  delegate("first");
+  recordCallReads(
+    ledger.database,
+    { sessionId: CALLER, providerSessionId: "first" },
+    [],
+    undefined,
+    recapPieces(ledger.database, [recap.refId]),
+  );
+  // A thread that loses words of a call takes nothing from the call that said them.
+  withdrawPointer(ledger.database, words.pointerId);
+  // The recap stays open to its own session.
+  withdrawPointer(ledger.database, recap.pointerId, true);
+  expect(limited()).toEqual([]);
+  withdrawPointer(ledger.database, recap.pointerId);
+  expect(limited()).toEqual(["first"]);
+});
+
 /** A daemon over the ledger, with a call that is up in the other session. */
 async function withCall(options: LiveCallOptions = {}) {
   const daemon = await liveCalls(ledger, CALLER, options);
@@ -234,46 +258,62 @@ async function withCall(options: LiveCallOptions = {}) {
   return daemon;
 }
 
-test.each([
-  ["the list of recent pointers", "Active & recent context pointers", true],
-  ["what was looked up for its words", "[Silent context pointer peek", true],
-  ["a recap that came while it was up", "Recent calls & open loops", true],
-  ["nothing, because it was never sent", "", false],
-])("the daemon records that a call was told %s", async (_what, start, isTold) => {
-  const recap = saveCall(ledger, SOURCE, "kayak");
-  const sent: string[] = [];
-  const providerSessionId = "live-leg";
-  const { runtime, close } = await withCall({
-    addBackground({ brief, isCurrent }) {
-      if (!start || !brief.startsWith(start) || isCurrent?.() === false) return;
-      // The rest of it may never arrive.
-      sent.push(brief);
-    },
-  });
-  try {
-    new CallEpisodeStore(ledger.database).save({
-      episodeId: recap.refId,
-      voiceSessionId: SOURCE,
-      providerSessionId: "workshop-leg",
-      startedAt: recap.createdAt,
-      endedAt: recap.createdAt,
-      registerArc: "friendly",
-      summary: "They hid the kayak.",
-      openLoops: [],
-      topics: ["kayak"],
-      turnCount: 2,
-      source: "deterministic",
+test.each(
+  [
+    ["the list of recent pointers", "Active & recent context pointers", true],
+    ["what was looked up for its words", "[Silent context pointer peek", true],
+    ["a recap that came while it was up", "Recent calls & open loops", true],
+    ["nothing, because it was never sent", "", false],
+  ].flatMap(
+    ([what, start, isTold]) =>
+      [
+        [what, start, isTold, "reset"],
+        [what, start, isTold, "kept out"],
+      ] as [string, string, boolean, string][],
+  ),
+)(
+  "the daemon records that a call was told %s (sent as %p: %p), and its source is %s",
+  async (_what, start, isTold, how) => {
+    const recap = saveCall(ledger, SOURCE, "kayak");
+    const sent: string[] = [];
+    const providerSessionId = "live-leg";
+    const { runtime, close } = await withCall({
+      addBackground({ brief, isCurrent }) {
+        if (!start || !brief.startsWith(start) || isCurrent?.() === false) return;
+        // The rest of it may never arrive.
+        sent.push(brief);
+      },
     });
-    const call = { voiceSessionId: CALLER, providerSessionId };
-    runtime.handleOpenAiContextCompacted(call);
-    runtime.handleOpenAiMemoryRecall({ ...call, conversation: "Her: What about the kayak?" });
-    await until(() => !isTold || sent.some((brief) => brief.includes("kayak")));
-    reset(ledger, SOURCE);
-    expect(limited()).toEqual(isTold ? [providerSessionId] : []);
-  } finally {
-    await close();
-  }
-});
+    try {
+      new CallEpisodeStore(ledger.database).save({
+        episodeId: recap.refId,
+        voiceSessionId: SOURCE,
+        providerSessionId: "workshop-leg",
+        startedAt: recap.createdAt,
+        endedAt: recap.createdAt,
+        registerArc: "friendly",
+        summary: "They hid the kayak.",
+        openLoops: [],
+        topics: ["kayak"],
+        turnCount: 2,
+        source: "deterministic",
+      });
+      const call = { voiceSessionId: CALLER, providerSessionId };
+      runtime.handleOpenAiContextCompacted(call);
+      runtime.handleOpenAiMemoryRecall({ ...call, conversation: "Her: What about the kayak?" });
+      await until(() => !isTold || sent.some((brief) => brief.includes("kayak")));
+      if (how === "reset") reset(ledger, SOURCE);
+      else {
+        withdrawPointer(ledger.database, saveCall(ledger, SOURCE, "lantern").pointerId);
+        expect(limited()).toEqual([]);
+        withdrawPointer(ledger.database, recap.pointerId);
+      }
+      expect(limited()).toEqual(isTold ? [providerSessionId] : []);
+    } finally {
+      await close();
+    }
+  },
+);
 
 test.each<[string, boolean, Sources]>([
   ["says that its sources are unknown", true, "unknown"],
