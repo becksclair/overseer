@@ -10277,7 +10277,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const sources = joinSources(formatted.map((item) => item.sources ?? []));
     // What someone else claimed is no memory of the owner's.
     const isClaimed = !areNamed(sources) || sources.length > 0;
-    if (isClaimed && connection) connection.privateStartup = true;
     lane.talk.memoryBriefs.push({ brief, sources, isAllowed });
     console.log(`Mid-call memory recall injected ${formatted.length} item(s)`);
     options.openAiRealtime.addBackground({
@@ -10285,7 +10284,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       providerSessionId: call.providerSessionId,
       brief,
       onSent,
-      isCurrent: () => current() && isAllowed(),
+      isCurrent: () => {
+        if (!current() || !isAllowed()) return false;
+        if (isClaimed && connection) connection.privateStartup = true;
+        return true;
+      },
       trust: isClaimed ? "untrusted" : "owner_memory",
       sources,
     });
@@ -10336,8 +10339,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           : computePointerIndexDelta(connection.pointerSnapshot, index.snapshot);
       const brief = delta && !delta.truncated ? delta.text : index.text;
       if (brief) {
-        if (index.hasUntrusted) connection.privateStartup = true;
-        if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         const { pointerBinding } = connection;
         const worded = named.filter(
@@ -10360,7 +10361,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   named.flatMap(({ pointerId, parentSessionId }) =>
                     index.titled.has(pointerId) ? parentSessionId : [],
                   ),
-                ) && limitByWords(call, worded)
+                ) &&
+                noteWords(connection, call, worded, {
+                  isPrivate: index.hasUntrusted,
+                  isOfOthers: index.titled.size > 0,
+                })
               );
             // It waited while a leg was cleared. What she may see now is told from the start.
             if (connection.pointerSnapshot) {
@@ -10400,13 +10405,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, "unrecorded"));
 
   /**
-   * Asked last before their words are sent, since what is never sent limits nothing. Always true, so
-   * that it can end a check of whether to send.
+   * Asked last before the words of pointers are sent, since what is never sent makes no call private
+   * and limits nothing. Always true, so that it can end a check of whether to send.
    */
-  const limitByWords = (
+  const noteWords = (
+    connection: OpenAiConnection,
     { voiceSessionId, providerSessionId }: CallIdentity,
     pointers: readonly ContextPointer[],
+    { isPrivate, isOfOthers }: { isPrivate: boolean; isOfOthers: boolean },
   ): true => {
+    if (isPrivate) connection.privateStartup = true;
+    if (isOfOthers) connection.heardOthers = true;
     if (pointers.some(saysUnknown)) limitUnrecorded(voiceSessionId, providerSessionId);
     return true;
   };
@@ -10453,12 +10462,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const connection = openAiConnections.get(sessionId);
         if (connection?.ambient?.slots !== slots) return;
         const { providerSessionId } = connection;
-        if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
         const { source, items, isNews } = message;
         const found = ambientSources(ledger.database, sessionId, source, items);
         // A recap that says it is unknown is told as at the start of a call.
-        const isUnrecorded = source === "episodes" && found === "unknown";
+        const isUnrecorded = !withdraws && source === "episodes" && found === "unknown";
         const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
@@ -10488,6 +10496,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 noteTold({ voiceSessionId: sessionId, providerSessionId }, recapsOf(items));
               // Only now is it sure to be sent, and a limit holds for the whole call.
               if (isNoted && isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
+              if (isNoted && !withdraws && message.trust !== "owner_memory")
+                connection.privateStartup = true;
               return isNoted;
             }
             // What it was made from is outdated, perhaps only in part.
@@ -10815,9 +10825,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const key = JSON.stringify(hits.map(({ pointer }) => [pointer.pointerId, pointer.updatedAt]));
     if (connection.deliveredPeeks?.has(key)) return;
     const isPrivate = hits.some((hit) => hit.privateContext);
-    if (isPrivate) connection.privateStartup = true;
-    if (hits.some(({ pointer }) => pointer.parentSessionId !== call.voiceSessionId))
-      connection.heardOthers = true;
+    const isOfOthers = hits.some(({ pointer }) => pointer.parentSessionId !== call.voiceSessionId);
     const found = hits.map(({ pointer }) => pointer);
     const { pointerBinding } = connection;
     options.openAiRealtime?.addBackground?.({
@@ -10834,7 +10842,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             noteTold(
               call,
               found.map(({ parentSessionId }) => parentSessionId),
-            ) && limitByWords(call, found)
+            ) && noteWords(connection, call, found, { isPrivate, isOfOthers })
           );
         // Asked again before it is dropped, it must not send the rest twice.
         if (connection.deliveredPeeks?.delete(key))
