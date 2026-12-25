@@ -116,7 +116,9 @@ import {
 import {
   computePointerIndexDelta,
   pointerSources,
+  saysUnknown,
   renderLivePointerIndex,
+  type ContextPointer,
   type PointerIndexSnapshot,
 } from "./context-pointers.ts";
 import { refreshScopedPointers } from "./context-pointer-sources.ts";
@@ -7727,10 +7729,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ...priorDialogueAge(),
               });
               // Before any reply: what it was given from before labels stays out of memory.
-              if (isUnrecorded)
-                setLimit(() =>
-                  limitCall(ledger.database, sessionId, call.providerSessionId, "unrecorded"),
-                );
+              if (isUnrecorded) limitUnrecorded(sessionId, call.providerSessionId);
               try {
                 const priorProviderSessionIds =
                   existingConnection?.providerSessionIds ??
@@ -10335,6 +10334,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (index.titled.size > 0) connection.heardOthers = true;
         const named = recent.filter(({ pointerId }) => index.snapshot.entries.has(pointerId));
         const { pointerBinding } = connection;
+        const worded = toldPointers(
+          call,
+          named.filter(
+            (pointer) =>
+              pointer.parentSessionId === call.voiceSessionId ||
+              index.titled.has(pointer.pointerId),
+          ),
+        );
         options.openAiRealtime.addBackground({
           isCurrent() {
             if (
@@ -10365,10 +10372,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           trust: index.hasUntrusted ? "untrusted" : "owner_memory",
           sources: asCarried(
             joinSources(
-              named.map((pointer) => {
+              worded.map((pointer) => {
                 const sources = pointerSources(pointer);
-                if (pointer.parentSessionId === call.voiceSessionId) return sources;
-                return index.titled.has(pointer.pointerId) ? lentSources(sources) : [];
+                return pointer.parentSessionId === call.voiceSessionId
+                  ? sources
+                  : lentSources(sources);
               }),
             ),
           ),
@@ -10378,6 +10386,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     } catch (error) {
       options.onError?.(error);
     }
+  };
+
+  /**
+   * What is from before sources were recorded, or says that it is unknown, is told as before and
+   * names nothing. It only keeps the replies of the call out of memory.
+   */
+  const limitUnrecorded = (sessionId: string, providerSessionId: string) =>
+    setLimit(() => limitCall(ledger.database, sessionId, providerSessionId, "unrecorded"));
+
+  /** The pointers whose words a live call is given, as it is told what they draw on. */
+  const toldPointers = (
+    { voiceSessionId, providerSessionId }: { voiceSessionId: string; providerSessionId: string },
+    pointers: readonly ContextPointer[],
+  ): readonly ContextPointer[] => {
+    if (pointers.some(saysUnknown)) limitUnrecorded(voiceSessionId, providerSessionId);
+    return pointers.map((pointer) =>
+      saysUnknown(pointer) ? { ...pointer, sources: undefined } : pointer,
+    );
   };
 
   /** What a private call knows. Recovered media keeps it, unless the session changed hands. */
@@ -10425,7 +10451,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (message.trust !== "owner_memory") connection.privateStartup = true;
         noteBriefed(connection, message.texts);
         const { source, items, isNews } = message;
-        const sources = ambientSources(ledger.database, sessionId, source, items);
+        const found = ambientSources(ledger.database, sessionId, source, items);
+        // A recap that says it is unknown is told as at the start of a call.
+        const isUnrecorded = source === "episodes" && found === "unknown";
+        if (isUnrecorded) limitUnrecorded(sessionId, providerSessionId);
+        const sources = isUnrecorded ? [] : found;
         options.openAiRealtime?.addBackground?.({
           voiceSessionId: sessionId,
           providerSessionId,
@@ -10783,6 +10813,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       connection.heardOthers = true;
     const found = hits.map(({ pointer }) => pointer);
     const { pointerBinding } = connection;
+    const worded = toldPointers(call, found);
     options.openAiRealtime?.addBackground?.({
       isCurrent() {
         if (
@@ -10814,7 +10845,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       volatile: true,
       trust: isPrivate ? "untrusted" : "owner_memory",
       sources: joinSources(
-        found.map((pointer) =>
+        worded.map((pointer) =>
           sourcesOfPointer(pointer, pointer.trust, pointer.parentSessionId !== call.voiceSessionId),
         ),
       ),
