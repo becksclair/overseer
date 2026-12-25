@@ -140,10 +140,10 @@ The installer discovers the paired iPad UDID and local Apple Development team, w
 
 The updater tells you through the Phone inbox of the daemon on Svartal, which alerts the companion phone, the iPad and the Mac. The notification itself says only to open Overseer. The inbox item names the reason, what to do and when the app expires.
 
-- A lost or expired Apple account in Xcode is reported as soon as a build finds it.
-- Everything else is reported only once less than a day is left: a build that fails, an iPad on which Overseer is in use, and an iPad that the updater cannot reach or install on. For the last one the reason is not certain, so the item quotes what `devicectl` reported.
+- An Apple account that Xcode no longer has is reported as soon as a build finds it, and once more when less than a day is left.
+- Everything else is reported only once less than a day is left: a build that fails, an iPad on which Overseer is running, a build that cannot be installed, and an iPad that the updater cannot reach. Where the cause is not known, the item says so. It always quotes what was reported.
 
-Each problem is reported once, and a different one is reported again. A signing problem is taken back when a longer signature is built. The others are taken back when it is on the iPad. Until the daemon takes a report, the Mac also shows a banner, at most every six hours for one problem.
+Each problem is reported once for a signature, and a different one is reported again. A signing problem is taken back when a longer signature is built. The others are taken back when it is on the iPad. Until the daemon takes a report, the Mac also shows a banner, at most every six hours for one problem.
 
 The updater runs from the checkout on Svartal and the daemon comes with the Overseer release. Either can be updated first: an older daemon refuses the report, so the banner stays.
 

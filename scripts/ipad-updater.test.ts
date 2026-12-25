@@ -1,7 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { DeviceHealthReport } from "../packages/protocol/src/phone-inbox.ts";
 import { $ } from "bun";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -747,14 +747,29 @@ const noAccount = () =>
       "",
     ),
   );
+const temporary: string[] = [];
+const temporaryDirectory = async (name: string) => {
+  const directory = await mkdtemp(join(tmpdir(), name));
+  temporary.push(directory);
+  return directory;
+};
+afterEach(async () => {
+  for (const directory of temporary.splice(0))
+    await rm(directory, { recursive: true, force: true });
+});
+
 /** The updater with a build about to expire, and a daemon that takes its reports. */
-async function updater(daysLeft: number) {
-  const directory = await mkdtemp(join(tmpdir(), "overseer-ipad-alerts-"));
+async function updater(daysLeft: number, stateFile = "warning") {
+  const directory = await temporaryDirectory("overseer-ipad-alerts-");
+  const statePath = join(directory, stateFile);
   const world = {
     now: NOW,
     build: undefined as Error | undefined,
     device: undefined as Error | undefined,
     isDaemonDown: false,
+    /** The daemon saves a report, and its answer comes too late. */
+    isDaemonLate: false,
+    install: undefined as Error | undefined,
     /** Overseer is open on the iPad, in a call. */
     isInUse: false,
     /** The app was renewed without the updater, which finds the newer profile. */
@@ -762,6 +777,8 @@ async function updater(daysLeft: number) {
   };
   const reports: DeviceHealthReport[] = [];
   const banners: string[] = [];
+  /** What happened, in the order it happened. */
+  const events: string[] = [];
   const expires = NOW + daysLeft * DAY_SEC;
   let app = makeInstalled("10.3.0", OLD_URL);
   let built = app.bundleVersion;
@@ -791,19 +808,23 @@ async function updater(daysLeft: number) {
     },
     verifyCandidate: async () => world.now + 7 * DAY_SEC,
     installApp: async () => {
+      if (world.install) throw world.install;
+      events.push("installed");
       app = { ...app, bundleVersion: built, url: NEW_URL };
       return NEW_URL;
     },
   });
   await deps.writeReceipt({ ...(await deps.readReceipt())!, expires });
   const alerts = renewalAlerts({
-    statePath: join(directory, "warning"),
+    statePath,
     deviceName: "Skadi",
     nowSec: () => world.now,
     log: (message) => logs.push(message),
     report: async (report) => {
       if (world.isDaemonDown) throw new Error("The daemon did not answer");
       reports.push(report);
+      events.push(report.alert ? "reported" : "taken back");
+      if (world.isDaemonLate) throw new Error("The operation timed out");
     },
     banner: async (text) => void banners.push(text),
   });
@@ -815,9 +836,18 @@ async function updater(daysLeft: number) {
       await syncAndAlert({ mode: "sync", force: false, deviceName: "Skadi" }, deps, alerts);
     }
   };
-  return { world, reports, banners, attempts, expires, deps };
+  return { world, reports, banners, events, attempts, expires, deps, statePath, logs };
 }
 
+/** The reports as the inbox has them: a key that is there already adds nothing. */
+const inbox = (reports: DeviceHealthReport[]) => {
+  const items = new Map<string, string>();
+  for (const { key, alert } of reports) {
+    if (!alert) items.delete(key);
+    else if (!items.has(key)) items.set(key, alert.summary);
+  }
+  return [...items.keys()].map((key) => key.split(":")[1]!);
+};
 const told = (reports: DeviceHealthReport[]) =>
   reports.map(({ key, alert }) => `${alert ? "told" : "taken back"} ${key.split(":")[1]}`);
 
@@ -829,7 +859,7 @@ describe("telling the owner that the app cannot be renewed", () => {
 
     expect(reports).toHaveLength(1);
     const { key, alert } = reports[0]!;
-    expect(key).toBe("ipad-renewal:account");
+    expect(key).toBe(`ipad-renewal:account:${expires}`);
     expect(alert!.title).toBe("Overseer on Skadi cannot be renewed");
     expect(alert!.summary).toContain("Settings → Accounts");
     expect(alert!.summary).toContain("No Accounts: Add a new account in Accounts settings.");
@@ -840,11 +870,11 @@ describe("telling the owner that the app cannot be renewed", () => {
   });
 
   test("it is told as soon as a build finds it, however long the app has left", async () => {
-    const { world, reports, attempts, deps } = await updater(6);
+    const { world, reports, attempts, deps, expires } = await updater(6);
     deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
     world.build = noAccount();
     await attempts();
-    expect(reports.map(({ key }) => key)).toEqual(["ipad-renewal:account"]);
+    expect(reports.map(({ key }) => key)).toEqual([`ipad-renewal:account:${expires}`]);
   });
 
   test("renewal that works again takes the alert back, and a new problem is told again", async () => {
@@ -853,10 +883,7 @@ describe("telling the owner that the app cannot be renewed", () => {
     await attempts(2);
     world.build = undefined;
     await attempts(3);
-    expect(reports.map(({ key, alert }) => [key, !!alert])).toEqual([
-      ["ipad-renewal:account", true],
-      ["ipad-renewal:account", false],
-    ]);
+    expect(told(reports)).toEqual(["told account", "taken back account"]);
 
     // The next signature is about to expire, and the account is gone again.
     world.now += 6 * DAY_SEC;
@@ -927,8 +954,8 @@ describe("telling the owner that the app cannot be renewed", () => {
     await attempts(3);
     expect(told(reports)).toEqual([
       "told device",
-      "told account",
-      "taken back account",
+      "told account-last-day",
+      "taken back account-last-day",
       "told busy",
     ]);
 
@@ -945,7 +972,7 @@ describe("telling the owner that the app cannot be renewed", () => {
 
     world.now += DAY_SEC;
     await attempts(4);
-    expect(reports.map(({ key }) => key)).toEqual(["ipad-renewal:build"]);
+    expect(told(reports)).toEqual(["told build"]);
     expect(reports[0]!.alert!.summary).toContain("Command CompileSwift failed");
   });
 
@@ -969,6 +996,137 @@ describe("telling the owner that the app cannot be renewed", () => {
     expect(reports).toHaveLength(1);
   });
 
+  test("a report that was saved but answered late is taken back with the rest", async () => {
+    const { world, reports, attempts } = await updater(1.9);
+    world.build = noAccount();
+    world.isDaemonLate = true;
+    await attempts();
+    world.isDaemonLate = false;
+    world.build = undefined;
+    await attempts(2);
+    expect(inbox(reports)).toEqual([]);
+
+    // The next loss is about another signature, so it is a new item with its own date.
+    world.now += 6 * DAY_SEC;
+    world.build = noAccount();
+    await attempts(2);
+    const keys = reports.filter(({ alert }) => alert).map(({ key }) => key);
+    expect(new Set(keys).size).toBe(2);
+    expect(inbox(reports)).toEqual(["account-last-day"]);
+  });
+
+  test("a report that could not be taken back does not count as told any more", async () => {
+    const { world, reports, banners, attempts, deps } = await updater(1.9);
+    // The build is signed and waits for the iPad, so the signature in force stays the same.
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.isInUse = true;
+    world.build = noAccount();
+    await attempts();
+    world.isDaemonDown = true;
+    world.build = undefined;
+    await attempts();
+    world.isDaemonDown = false;
+    world.build = noAccount();
+    await attempts();
+    expect(told(reports)).toEqual(["told account", "told account"]);
+    expect(banners).toEqual([]);
+  });
+
+  test("an early word on the account is followed by one reminder on the last day", async () => {
+    const { world, reports, attempts, deps } = await updater(6);
+    deps.fetchStableRelease = async () => makeStable("10.4.0", COMMIT_B);
+    world.build = noAccount();
+    await attempts(4);
+    world.now += 5.5 * DAY_SEC;
+    await attempts(8);
+    expect(told(reports)).toEqual(["told account", "told account-last-day"]);
+  });
+
+  test.each([
+    "fatal: authentication failed for a package repository",
+    'error: No signing certificate "iOS Development" found',
+  ])("a lost account is not claimed for: %s", async (said) => {
+    const { world, reports, attempts } = await updater(1.9);
+    world.build = new Error(`xcodebuild failed (65): ${said}`);
+    await attempts(4);
+    expect(reports).toEqual([]);
+
+    world.now += DAY_SEC;
+    await attempts(2);
+    expect(told(reports)).toEqual(["told build"]);
+    expect(reports[0]!.alert!.summary).toContain("the cause is not known");
+    expect(reports[0]!.alert!.summary).toContain(said);
+  });
+
+  test("an app that is only known to be running is not said to be in use", async () => {
+    const { world, reports, attempts, deps } = await updater(0.5);
+    world.isInUse = true;
+    deps.queryDaemonActivity = async () => null;
+    await attempts();
+    const { summary } = reports[0]!.alert!;
+    expect(summary).toContain("because Overseer is running on Skadi.");
+    expect(summary).toContain("daemon activity unavailable");
+    expect(summary).not.toContain("is in use");
+  });
+
+  test("an install that fails is not an iPad that cannot be reached", async () => {
+    const { world, reports, attempts } = await updater(0.5);
+    world.device = unreachable();
+    await attempts(2);
+    world.device = undefined;
+    world.install = new Error("devicectl install app failed (1): whatever it printed");
+    await attempts(2);
+    expect(told(reports)).toEqual(["told device", "told install"]);
+    expect(reports[1]!.alert!.summary).toContain("Svartal reached Skadi but could not install");
+    expect(reports[1]!.alert!.summary).toContain("whatever it printed");
+  });
+
+  test("alerts are taken back after the install, so the daemon cannot hold it up", async () => {
+    const { world, events, attempts } = await updater(1.9);
+    world.build = noAccount();
+    await attempts();
+    world.build = undefined;
+    await attempts();
+    expect(events).toEqual(["reported", "installed", "taken back"]);
+  });
+
+  test("a state file that cannot be written does not stop the renewal", async () => {
+    // Nothing can be saved in a folder that is not there.
+    const { world, reports, events, attempts, logs } = await updater(0.5, "missing/warning");
+    world.isInUse = true;
+    await attempts();
+    expect(told(reports)).toEqual(["told busy"]);
+    expect(logs.join("\n")).toContain("Could not save what the owner was told");
+    world.isInUse = false;
+    await attempts();
+    expect(events).toContain("installed");
+  });
+
+  test("a state file that turns read-only does not stop the renewal", async () => {
+    const { world, events, attempts, statePath } = await updater(0.5);
+    world.isInUse = true;
+    await attempts();
+    await chmod(statePath, 0o400);
+    world.isInUse = false;
+    // The take-back fails, so what was told has to be saved again.
+    world.isDaemonDown = true;
+    await attempts();
+    expect(events).toContain("installed");
+  });
+
+  test("two problems that take turns do not take turns at the banner", async () => {
+    const { world, banners, attempts } = await updater(0.5);
+    world.isDaemonDown = true;
+    for (let round = 0; round < 4; round++) {
+      world.isInUse = true;
+      world.device = undefined;
+      await attempts();
+      world.device = unreachable();
+      await attempts();
+    }
+    expect(banners).toHaveLength(2);
+  });
+
   test("a signature that succeeds does not bring the banner back at every run", async () => {
     const { world, banners, attempts } = await updater(0.5);
     world.isInUse = true;
@@ -979,7 +1137,7 @@ describe("telling the owner that the app cannot be renewed", () => {
 });
 
 test("a report goes to the daemon on this Mac, and only its yes counts as told", async () => {
-  const home = await mkdtemp(join(tmpdir(), "overseer-ipad-report-"));
+  const home = await temporaryDirectory("overseer-ipad-report-");
   await mkdir(join(home, ".overseer"));
   const seen: unknown[] = [];
   let status = 200;
@@ -1000,5 +1158,4 @@ test("a report goes to the daemon on this Mac, and only its yes counts as told",
   expect(seen).toEqual([["/v1/phone-inbox/device-health", "Bearer test-token", report]]);
   status = 404;
   await expect(reportToDaemon(url, report, home)).rejects.toThrow("404");
-  await rm(home, { recursive: true });
 });
