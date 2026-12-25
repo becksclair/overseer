@@ -312,6 +312,7 @@ export class ObjectiveWakes {
       at: this.#isoNow(),
       author: authorOf(run, result),
       chosen: run.chosen,
+      hasEndedIt: run.hasEndedIt,
       ...(outcome === "completed"
         ? { outcome, text: result.saw, evidence: result.evidence }
         : { outcome, text: result.reason }),

@@ -353,28 +353,29 @@ export class ObjectiveStore {
 
   /**
    * Records what became of a look, once for each run, and when the next one is. Whatever was decided
-   * meanwhile about how it goes on stands. A failed look is tried again, and says nothing about what
-   * it looked for.
+   * meanwhile about how it goes on stands, and one that ended keeps what it ended with. A failed look
+   * is tried again, and says nothing about what it looked for.
    */
   recordCheck(id: string, check: CheckRecord): void {
     inOneTransaction(this.#database, () => {
       const current = this.read(id);
       if (!current || current.lastCheck?.runId === check.runId) return;
       const now = this.#now().toISOString();
-      const { runId, outcome, author } = check;
-      const isKept = !authorTurns(author).some((turn) => !isReadable(this.#database, turn));
+      const { runId, outcome } = check;
+      const isRemoved = authorTurns(check.author).some((turn) => !isReadable(this.#database, turn));
+      const isDiscarded = !isObjectiveOpen(current) && !check.hasEndedIt;
+      const text = isDiscarded ? DISCARDED : isRemoved ? "" : check.text;
+      const evidence = isDiscarded ? [] : check.evidence;
+      const author = isDiscarded || isRemoved ? DAEMON : check.author;
       const known = new Set(current.evidence.map((fact) => fact.id));
       const saw = learned(
-        {
-          text: isKept ? check.text : "",
-          evidence: check.evidence?.filter((cited) => known.has(cited)),
-        },
-        stamper(isKept ? author : DAEMON, check.at, current.evidence),
+        { text, evidence: evidence?.filter((cited) => known.has(cited)) },
+        stamper(author, check.at, current.evidence),
       );
       const { failedChecks = 0, ...rest } = current;
       const checked: Objective = {
         ...rest,
-        lastCheck: { ...saw, ...(!isKept && { isRemoved: true }), runId, outcome },
+        lastCheck: { ...saw, ...(!text && isRemoved && { isRemoved: true }), runId, outcome },
         ...(outcome === "failed" && { failedChecks: failedChecks + 1 }),
         updatedAt: now,
         updatedBy: "overseer",
@@ -571,7 +572,11 @@ export type CheckRecord = {
   isInterrupted?: boolean;
   /** The wakes that this run decided on, with undefined for one that it left out. */
   chosen?: readonly (string | undefined)[];
+  /** It ended the objective itself. */
+  hasEndedIt?: boolean;
 };
+
+const DISCARDED = "The objective ended before this check did, so the check was discarded";
 
 /** Whether the wake that a run was claimed for still stands. Any later decision has another time. */
 export const isDue = (objective: Objective, dueAt: string): boolean =>

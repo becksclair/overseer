@@ -684,6 +684,34 @@ describe("an interruption", () => {
     }
   });
 
+  const DISCARDED = "The objective ended before this check did, so the check was discarded";
+  test("a result that comes after the owner stopped it is not written into it", async () => {
+    const { create, runs, store, read } = world();
+    const id = await create(hourly);
+    const result = { text: "Not needed" };
+    store.end(id, { expectedRevision: 1, state: "stopped", result }, owner);
+    await settle();
+    await runs[0]!.finish(saw("Members only"));
+    expect(read(id)).toMatchObject({
+      state: "stopped",
+      result,
+      lastCheck: { by: "overseer", outcome: "completed", text: DISCARDED },
+    });
+    expect(JSON.stringify(read(id))).not.toContain("Members only");
+  });
+
+  test("a result that could not be saved is not written after the owner stopped it", async () => {
+    const { create, runs, store, read, refuseWrites, reconcile } = world();
+    const id = await create(hourly);
+    const writeAgain = refuseWrites("objectives");
+    await runs[0]!.finish(failed("The page did not load"));
+    writeAgain();
+    const result = { text: "Not needed" };
+    store.end(id, { expectedRevision: 1, state: "stopped", result }, owner);
+    await reconcile();
+    expect(read(id)).toMatchObject({ state: "stopped", lastCheck: { text: DISCARDED } });
+  });
+
   test("a run that ends the objective can still say so", async () => {
     const { create, runs, read, at } = world();
     const id = await create(hourly);
