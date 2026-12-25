@@ -499,8 +499,8 @@ export async function proveCallsWithOthers(
     assert(!said.includes(word), `"${word}" stays on the screen`);
 }
 
-/** The desktop app keeps one connection, and moves it between conversations. */
-export async function proveCallsStayInTheirConversation(page) {
+/** The search shortcut, the badge of the inbox, and a brief on a connection that comes and goes. */
+export async function proveDesktopKeysAndBriefs(page) {
   // Where the shortcut of a Mac is Cmd+F, Ctrl+F belongs to the text field.
   const search = page.locator(".chat-search");
   for (const [platform, key, opens] of [
@@ -529,7 +529,6 @@ export async function proveCallsStayInTheirConversation(page) {
   }
   await page.setViewportSize({ width: 1194, height: 834 });
 
-  const cards = page.locator(".chat-timeline .chat-call");
   const { call } = conversation();
   const failed = page.locator('[data-call-id="failed"]');
   await page.evaluate(
@@ -540,69 +539,13 @@ export async function proveCallsStayInTheirConversation(page) {
   await page.evaluate(() => window.qaCall.drop());
   await failed.getByRole("button", { name: "Try again" }).waitFor();
 
-  // A connection that opens after the owner started a new conversation brings nothing into it.
-  const connects = await page.evaluate(() => window.qaCall.connects.length);
-  await page.evaluate(() => {
-    window.qaCall.hold = new Promise((resolve) => (window.qaCall.release = resolve));
-  });
+  // The app connects again by itself, and only then asks for the brief.
+  await page.evaluate(() => (window.qaCall.sent.length = 0));
+  await page.evaluate(() => window.qaCall.restore());
   await failed.getByRole("button", { name: "Try again" }).click();
-  await page.waitForFunction((count) => window.qaCall.connects.length > count, connects);
-  await page.evaluate(() => document.querySelector("#new-session").click());
-  await cards.first().waitFor({ state: "detached" });
-  await page.evaluate(() => window.qaCall.release());
-  await page.waitForTimeout(300);
-  assert.equal(await cards.count(), 0, "Calls of another conversation stay out of a new one");
-  assert.equal(await page.locator(".chat-timeline [data-row-id]").count(), 0);
-
-  // Coming back for its results fetches the whole conversation, not only what is new.
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await page.getByRole("button", { name: "Check results", exact: true }).click();
-  await cards.first().waitFor({ state: "attached" });
-  assert.equal(await page.evaluate(() => window.qaCall.connects.at(-1).afterSequence), 0);
-
-  // So does the next message, after the conversation could not be loaded.
-  await page.evaluate(() => {
-    document.querySelector("#new-session").click();
-    window.qaCall.refuse = "The service is away";
-  });
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await page.locator(".session-row").first().click();
-  await page.getByText("The service is away").first().waitFor();
-  await page.evaluate(() => (window.qaCall.refuse = undefined));
-  await page.locator("#task-form textarea").fill("Is anyone there?");
-  await page.keyboard.press("Enter");
-  await cards.first().waitFor({ state: "attached" });
-  assert.equal(await page.evaluate(() => window.qaCall.connects.at(-1).afterSequence), 0);
-
-  // A conversation whose deletion failed opens no connection, so the old one stays. Its calls do not.
-  const other = page.locator('[data-call-id="bikes"]');
-  await other.waitFor({ state: "attached" });
-  await page.evaluate(() => {
-    const [session] = window.qaCall.sessions;
-    const scope = { kind: "session", sessionId: "half-deleted" };
-    window.qaCall.sessions.push({
-      ...session,
-      sessionId: scope.sessionId,
-      library: { title: "Half deleted", state: "ready" },
-      deletion: {
-        deletionOperationId: "deletion",
-        scope,
-        state: "failed",
-        sessionCount: 1,
-        targetCount: 1,
-        counts: { pending: 0, "verified-absent": 0, failed: 1, indeterminate: 0 },
-      },
-    });
-    window.qaCall.event(
-      "TaskCompleted",
-      { summary: "" },
-      { taskId: "refresh", source: "operator" },
-    );
-  });
-  await page.getByRole("button", { name: "Sessions", exact: true }).click();
-  await page.locator(".session-row").filter({ hasText: "Half deleted" }).click();
-  await cards.first().waitFor({ state: "detached" });
-  await page.evaluate(() => window.qaCall.setInbox(window.qaCall.inbox));
-  await page.waitForTimeout(300);
-  assert.equal(await cards.count(), 0, "Calls stay out of a conversation that is not theirs");
+  await page.waitForFunction(() =>
+    window.qaCall.sent.some(
+      ({ type, callId }) => type === "session.call.brief" && callId === "failed",
+    ),
+  );
 }

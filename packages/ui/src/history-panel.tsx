@@ -25,6 +25,8 @@ export type HistoryApi = {
   retry(deletionOperationId: string): Promise<unknown>;
   /** Sends the command and resolves with its outcome. It rejects with words for the owner. */
   change(change: HistoryChange): Promise<unknown>;
+  /** Whether deleting everything also takes what was said on the owner's other devices. */
+  deletesAllDevices?: boolean;
   /** Why nothing can be changed now, for example during a call. */
   blocked?(): string | undefined;
 };
@@ -78,14 +80,16 @@ function describe(item: SessionCatalogItem) {
 
 const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
 
-function question(asking: Asking) {
+const everythingOf = ({ deletesAllDevices }: HistoryApi) =>
+  `everything from ${deletesAllDevices ? "all your devices" : "this device"}`;
+
+function question(asking: Asking, api: HistoryApi) {
   if (asking.action === "reset")
     return "Reset this part? Everything stays in your chat, but your assistant starts fresh and no longer uses what was said in it.";
   const { sessionCount, targetCount } = asking.preview;
-  const what = asking.item
-    ? "this part"
-    : `everything from this device, ${plural(sessionCount, "part")}`;
-  const others = asking.item ? "" : " What you said on your other devices stays.";
+  const what = asking.item ? "this part" : `${everythingOf(api)}, ${plural(sessionCount, "part")}`;
+  const others =
+    asking.item || api.deletesAllDevices ? "" : " What you said on your other devices stays.";
   const threads = targetCount ? ` ${plural(targetCount, "work thread")} will be removed too.` : "";
   return `Delete ${what}? It disappears from all your devices and cannot be brought back.${others}${threads}`;
 }
@@ -214,7 +218,7 @@ export function HistoryPanel({
 
   const answers = (what: Asking) => (
     <div role="group" aria-label={what.action === "reset" ? "Reset" : "Delete"}>
-      <p>{question(what)}</p>
+      <p>{question(what, api)}</p>
       <div className="standing-actions">
         <Button variant="destructive" disabled={busy} onClick={() => void confirm(what)}>
           {what.action === "reset" ? "Reset" : "Delete for good"}
@@ -244,7 +248,10 @@ export function HistoryPanel({
         <h2 id="history-title">History</h2>
       </div>
       <p>
-        Your conversation is kept in parts. Here you can reset or delete those from this device.
+        Your conversation is kept in parts. Here you can reset or delete those from{" "}
+        {api.deletesAllDevices
+          ? "your computers. Deleting everything also takes what was said on your other devices."
+          : "this device."}
       </p>
       {offline && <p role="status">Your history is out of reach right now. Trying again…</p>}
       {error && <p role="alert">{error}</p>}
@@ -321,9 +328,7 @@ export function HistoryPanel({
                 disabled={busy || !!asking || !(status.deleteAllEligible || canRetryAll)}
                 onClick={() => void (canRetryAll ? retry(allRetry) : askToDelete())}
               >
-                {canRetryAll
-                  ? "Try to delete everything again"
-                  : "Delete everything from this device"}
+                {canRetryAll ? "Try to delete everything again" : `Delete ${everythingOf(api)}`}
               </Button>
             </>
           )}

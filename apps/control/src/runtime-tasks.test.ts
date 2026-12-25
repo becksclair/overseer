@@ -571,6 +571,7 @@ describe("sending work back to the operator", () => {
     "approved in vain",
     "approved in vain for a task that is kept out",
     "approved in vain while the answer was written",
+    "approved in vain while the call waited for new media",
     "approved for a call of the operator's own",
     "answered after its task",
     "answered before a Reset",
@@ -710,6 +711,18 @@ describe("sending work back to the operator", () => {
             expect(openAiRealtime.watched.at(-1)!.brief).toContain("The owner approved the card");
             return;
           }
+          if (ending.endsWith("new media")) {
+            const dropped = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+              method: "DELETE",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId: "voice-1",
+                connectionEpoch: session.connectionEpoch,
+                reason: "media-recovery",
+              }),
+            });
+            expect(dropped.ok).toBeTrue();
+          }
           cameTo.resolve("not_run");
           await until(() => openAiRealtime.watched.length === 3);
           const { key, brief, toSay } = openAiRealtime.watched.at(-1)!;
@@ -717,13 +730,17 @@ describe("sending work back to the operator", () => {
           expect(brief).toStartWith("Not sent, although the owner approved it");
           expect(brief).toContain('"mara@example.com"');
           expect(toSay!()).toStartWith(`${brief} No card waits for them now.`);
+          // The call still waits for new media, and the news is for the connection that follows.
+          if (ending.endsWith("new media")) return;
 
           if (ending !== "approved in vain" && !isKeptOut) {
             // Its answer says what was true before the tap, and she is to say that answer.
             await finish("The email still waits for your approval");
-            expect(openAiRealtime.watched.at(-1)!.brief).toContain(
-              "written before its author knew",
-            );
+            expect(openAiRealtime.watched.at(-1)).toMatchObject({
+              brief: expect.stringContaining("written before its author knew"),
+              // It is about a result this connection is handed.
+              thisConnectionOnly: true,
+            });
             return;
           }
 
@@ -882,6 +899,9 @@ describe("sending work back to the operator", () => {
     const whenSending = () => told().at(-1)?.standing?.whenSending;
     try {
       await until(() => facts().length === 1);
+      // Each new connection is told these afresh.
+      await until(() => openAiRealtime.watched.some(({ key }) => key === "plugins"));
+      for (const fact of openAiRealtime.watched) expect(fact.thisConnectionOnly).toBeTrue();
       expect(facts()[0]).toContain(`through "Fastmail" needs the owner's approval`);
       expect(facts()[0]).toContain("Preparing a draft takes no approval.");
       expect(facts()[0]).toContain("A connected screen can show the card now.");

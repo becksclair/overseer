@@ -52,8 +52,6 @@ import type { Findable } from "./search.tsx";
 import { createTableEdits } from "../table-edits.ts";
 import "./timeline.css";
 
-export { readOnlyReason, showReadOnlyHistory } from "./read-only-history.ts";
-export { libraryRowText, resumeCandidate, sessionRow } from "./session-rows.ts";
 export { mountChatPreferences, readChatPreferences } from "./preferences.tsx";
 
 export type { ChatAsset, ChatTimelineOptions, ChatTimelineRow, GithubPreview } from "./model.ts";

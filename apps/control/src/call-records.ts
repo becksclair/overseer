@@ -3,6 +3,7 @@ import { spokenRichReply } from "@overseer/operator-contract/display";
 import { voiceTurnLeg, type SessionCall } from "@overseer/protocol";
 import { readCleared } from "./call-limits.ts";
 import { isEligibleEpisodeText, migrateCallEpisodeStore } from "./call-episodes.ts";
+import { canBeRolledBack } from "./settled-reads.ts";
 
 type RecordRow = {
   call_id: string;
@@ -257,6 +258,7 @@ export class CallRecords {
   #answers(sessionId: string, legs?: string): GivenAnswer[] {
     const sessions = handedOver.get(this.#database) ?? new Map<string, never>();
     handedOver.set(this.#database, sessions);
+    const isSettled = !canBeRolledBack(this.#database);
     const known: Map<string, GivenAnswer | null> = sessions.get(sessionId) ?? new Map();
     const rows = this.#database
       .query<HandoverRow, string[]>(`
@@ -267,12 +269,12 @@ export class CallRecords {
         ORDER BY d.terminal_event_sequence
       `)
       .all(sessionId, ...(legs ? [legs] : []));
-    if (rows.length) sessions.set(sessionId, known);
+    if (rows.length && isSettled) sessions.set(sessionId, known);
     return rows.flatMap((row) => {
       let answer = known.get(row.id);
       if (answer === undefined) {
         answer = this.#answer(sessionId, row);
-        known.set(row.id, answer);
+        if (isSettled) known.set(row.id, answer);
       }
       return answer ?? [];
     });

@@ -4716,7 +4716,15 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
         const message = record.message as AgentMessage;
         const said = spoken(message);
         const calls = record.neverRan ? [] : startedCalls(message);
-        if (said) return { ...record, message: said, ...(calls.length && { removed: { calls } }) };
+        // A prompt is left with the words alone, so it no longer has what came with it.
+        const isStripped = message.role === "user" && { isStripped: true };
+        if (said)
+          return {
+            ...record,
+            message: said,
+            ...isStripped,
+            ...(calls.length && { removed: { calls } }),
+          };
         const sources = new Set<string>();
         rememberSource(sources, message, nonce);
         const labels = messageSources(message);
@@ -4765,6 +4773,30 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
     if (written !== payload) changed.set(index, written);
   }
   return { from, changed };
+}
+
+/**
+ * Whether a thread still has what came with a prompt, by its command, or a tool result, by its
+ * call. Undefined while the thread has neither on record, as for a prompt that still waits.
+ */
+export function keepsDelivery(
+  records: readonly BrainTranscriptRecord[],
+  id: string,
+): boolean | undefined {
+  // The latest one counts, since a provider can use the ID of a call again.
+  for (const { kind, payload } of records.toReversed()) {
+    if (kind !== "message") continue;
+    const record = JSON.parse(payload) as {
+      commandId?: string;
+      isStripped?: boolean;
+      message?: AgentMessage;
+      removed?: Removed;
+    };
+    if (record.removed?.result?.id === id) return false;
+    if (record.message?.role === "toolResult" && record.message.toolCallId === id) return true;
+    if (record.message?.role === "user" && record.commandId === id) return !record.isStripped;
+  }
+  return undefined;
 }
 
 /** Rebuilds a thread's state from its records. */

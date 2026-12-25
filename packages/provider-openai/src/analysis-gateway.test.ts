@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
 import { ownClock } from "@overseer/test-support/clock";
 import { formatAnalysisReadoutCommentary } from "./analysis-voice.ts";
 import {
@@ -2692,4 +2693,77 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
     gateway.closeCall("sess-takeaway-gw");
   });
+});
+
+test("what she still has to say goes over to a new connection, and is said once", async () => {
+  const sockets: FakeSocket[] = [];
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    onFunctionCall: () => {},
+    timing: { userTurnGapMs: 15, assistantTurnGapMs: 15 },
+    fetch: async () =>
+      Response.json({
+        session: { id: `live_${sockets.length + 1}` },
+        transport: { sdp: "v=0\r\n" },
+      }),
+    socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  const connect = (analysisSwap?: "enter" | "exit", swapGeneration?: number) =>
+    gateway.createCall({
+      voiceSessionId: "sess-say",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      ...(analysisSwap && { analysisSwap, swapGeneration }),
+      persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+    });
+  const goToAnalysis = async (active: boolean, swapGeneration: number) => {
+    gateway.setAnalysisMode("sess-say", active, { source: "ui" });
+    await connect(active ? "enter" : "exit", swapGeneration);
+  };
+  /** The connections on which she was given the words to say, one entry for each time. */
+  const saidOn = () =>
+    sockets.flatMap((socket, index) =>
+      socket.sent
+        .filter(
+          ({ type, content }) =>
+            type === "session.commentary.append" && content === "Not sent. Tell them.",
+        )
+        .map(() => index),
+    );
+
+  await connect();
+  await Bun.sleep(10);
+  sockets[0]!.emit({
+    type: "session.input_transcript.delta",
+    event_id: "ev-1",
+    delta: "I tapped Send.",
+    start_ms: 0,
+    end_ms: 500,
+  });
+  gateway.noteWatch({
+    voiceSessionId: "sess-say",
+    providerSessionId: "live_1",
+    key: "card:1",
+    brief: "Not sent.",
+    bare: true,
+    toSay: () => "Not sent. Tell them.",
+  });
+  expect(saidOn()).toEqual([]);
+
+  await goToAnalysis(true, 1);
+  await Bun.sleep(300);
+  expect(saidOn()).toEqual([]);
+
+  await goToAnalysis(false, 2);
+  await until(() => saidOn().length > 0);
+  await goToAnalysis(true, 3);
+  await goToAnalysis(false, 4);
+  await Bun.sleep(300);
+  expect(saidOn()).toEqual([2]);
+  gateway.closeAll();
 });

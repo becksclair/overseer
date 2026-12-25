@@ -7,6 +7,7 @@ import type { ConversationCard, DraftMessage, PhoneInboxItem } from "@overseer/p
 import { HeldByApproval } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { cardAnswer, type CardAnswer, type RetiredCardKind } from "./card-answers.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
@@ -450,6 +451,64 @@ const phoneAgain = async (work: Work) => {
   await until(() => pocket.received("conversation.cards").length > 0);
   return pocket;
 };
+
+describe("every kind of card that can open", () => {
+  type Kind = CardAnswer["kind"];
+  // A kind without an entry fails the type check. One that no other device shows needs a reason.
+  const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string, rule: string) => Call> = {
+    plugin: (file) => send("Ana", `overseer-file:${file}`),
+    coding: () => ["delegate_coding", { task: "Fix the formatter." }],
+    action: (_, ruleId) => ["remove_watch_rule", { ruleId }],
+    draft: () => [
+      "draft_message",
+      { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
+    ],
+    create: () => [
+      "create_reminder",
+      { title: "Tulips", dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" },
+    ],
+  };
+  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string) => Call> = {
+    pause: (reminderId) => ["pause_reminder", { reminderId }],
+    move: (reminderId) => ["move_reminder", { reminderId, dueAt: "2099-02-03T18:00:00+01:00" }],
+  };
+
+  test.each(Object.entries(OPENED_BY))("shows on another device: %s", async (kind, call) => {
+    const { work, watchRules, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const file = await desk.upload("menu.txt", "Menu");
+    work.follow([call(file, watchRules.addRule({ name: "Parcels", action: "badge" }).id)]);
+    const input = task("mac", desk.socket.epoch, "first", "Do it");
+    input.payload.attachmentIds.push(file);
+    desk.socket.send(input);
+    const card = await pocket.sees();
+    const answer =
+      card.kind === "draft"
+        ? pocket.respond(card, "DraftRespond", { action: "send" }, "send")
+        : pocket.approval(card);
+    expect(cardAnswer(answer as never)?.kind).toBe(kind as Kind);
+  });
+
+  test.each(Object.entries(NEVER_OPENED))("is not this one: %s", async (_, call) => {
+    const { work, mac } = await devices();
+    const desk = await mac();
+    const { reminder } = work.ledger.reminders.create(
+      {
+        title: "Water the tulips",
+        dueAt: "2099-01-03T18:00:00+01:00",
+        timezone: "Europe/Madrid",
+        clientRequestId: "tulips",
+      },
+      Date.now(),
+    );
+    work.follow([call(reminder.id)]);
+    desk.socket.send(task("mac", desk.socket.epoch, "change", "Change the tulips"));
+    const opened = () => /"state":"pending"/u.test(JSON.stringify(desk.socket.messages));
+    await until(() => outcomes(work.ledger, "mac").length > 0 || opened());
+    expect(opened()).toBe(false);
+  });
+});
 
 describe("work whose card waits", () => {
   const draft: Call = [

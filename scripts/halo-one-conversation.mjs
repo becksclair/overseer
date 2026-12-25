@@ -1,12 +1,14 @@
-// Opens the built phone and iPad client on the owner's one conversation, which a stand-in daemon in
-// this process serves as the contract says.
+// Opens a built client on the owner's one conversation, which a stand-in daemon in this process
+// serves as the contract says.
 import assert from "node:assert/strict";
 import { createFakeConversation } from "../packages/ui/src/chat/conversation-fixture.ts";
 import { cardLine, purchase } from "./halo-owner-cards.mjs";
 
 export const OWN = "sample";
-const MAC = "mac";
+const OTHER = "other";
 const NEXT = "sample-2";
+export const PHONE = { kind: "phone", name: "Pixel" };
+export const MAC = { kind: "desktop", name: "Studio Mac" };
 
 /** Nine in the morning, that many days ago. */
 const morning = (daysAgo) => {
@@ -14,22 +16,22 @@ const morning = (daysAgo) => {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, 9).getTime();
 };
 
-/** A conversation of some days on a phone and a computer, which goes on today. */
-export function sampleConversation() {
+/** A conversation of some days on this device and on another one, which goes on today. */
+export function sampleConversation(own = PHONE, other = MAC) {
   const daemon = createFakeConversation({ leg: { sessionId: OWN }, now: morning(400) });
-  daemon.device({ sessionId: OWN, kind: "phone", name: "Pixel" });
-  daemon.device({ sessionId: MAC, kind: "desktop", name: "Studio Mac" });
+  daemon.device({ sessionId: OWN, ...own });
+  daemon.device({ sessionId: OTHER, ...other });
   for (let day = 1; day <= 45; day++) {
     if (day === 10) daemon.clock = morning(3);
     daemon.ask(
-      day % 3 ? OWN : MAC,
+      day % 3 ? OWN : OTHER,
       `When is low water on day ${day}?`,
       `Low water on day ${day} is at ten past four.`,
     );
   }
   daemon.clock = morning(1);
   daemon.ask(
-    MAC,
+    OTHER,
     "Compare the two ferries to Islay",
     "The one to **Port Ellen** is faster by car.",
   );
@@ -126,6 +128,16 @@ export async function serveConversation(page, daemon) {
   return served;
 }
 
+const inBothModes = (page, { theme, picture, name }) =>
+  async function shot(what) {
+    for (const mode of ["light", "dark"]) {
+      await theme(mode);
+      await page.waitForTimeout(500);
+      await picture(`${name}-${what}-${mode}`);
+    }
+  };
+
+/** Shows the history section, which has no way back into an old conversation. */
 export async function openHistory(page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const history = page.locator("[data-open-history]");
@@ -142,7 +154,10 @@ export async function openHistory(page) {
 }
 
 /** One conversation: at its newest message, without a choice, on a good and on a bad connection. */
-export async function proveOneConversation(page, { served, theme, picture, name }) {
+export async function proveOneConversation(
+  page,
+  { served, theme, picture, name, own = PHONE, elsewhere = MAC, connection = "#connection" },
+) {
   const { daemon } = served;
   const chat = page.locator(".chat-timeline").first();
   const input = page.locator("#task-form textarea");
@@ -151,14 +166,8 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   const says = (text) => chat.getByText(text).last().waitFor();
   /** The open chat covers it on a phone. */
   const headerSays = (text) =>
-    page.locator("#connection").filter({ hasText: text }).waitFor({ state: "attached" });
-  const shot = async (what) => {
-    for (const mode of ["light", "dark"]) {
-      await theme(mode);
-      await page.waitForTimeout(500);
-      await picture(`${name}-${what}-${mode}`);
-    }
-  };
+    page.locator(connection).filter({ hasText: text }).waitFor({ state: "attached" });
+  const shot = inBothModes(page, { theme, picture, name });
   const sentTasks = () =>
     page.evaluate(() =>
       window.qaCall.sent
@@ -222,10 +231,10 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   assert.equal(await live.count(), 0);
   assert(!(await page.locator("#cancel").isVisible()), "Nothing is left to stop");
 
-  // What the computer adds comes in, and what waits there can be answered here.
-  daemon.ask(MAC, "Book the car on the nine o'clock", undefined);
+  // What the other device adds comes in, and what waits there can be answered here.
+  daemon.ask(OTHER, "Book the car on the nine o'clock", undefined);
   daemon.add(
-    MAC,
+    OTHER,
     "TaskApprovalRequired",
     {
       approvalId: "pay",
@@ -235,7 +244,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     { taskId: "Book the car on the nine o'clock" },
   );
   await says("Pay 38 pounds for the car");
-  await page.getByText("on Studio Mac").first().waitFor();
+  await page.getByText(`on ${elsewhere.name}`).first().waitFor();
   await shot("elsewhere");
   const cards = cardLine(page);
   await cards.show([{ ...purchase(), taskId: "Book the car on the nine o'clock" }]);
@@ -265,7 +274,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await input.fill("Half a thou");
   await shot("offline");
   assert.deepEqual(await sentTasks(), []);
-  daemon.ask(MAC, "Said while the phone was away", "And answered there.");
+  daemon.ask(OTHER, "Said while this device was away", "And answered there.");
   await page.evaluate(() => window.qaCall.restore());
   await says("And answered there.");
   await headerSays("Online");
@@ -291,7 +300,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await says("Half a thought, now whole");
   assert.deepEqual(await sentTasks(), ["Half a thought, now whole"]);
 
-  // The computer has an Overseer from before the shared conversation, until it is updated.
+  // The daemon is one from before the shared conversation, until it is updated.
   await page.addInitScript(() => {
     if (localStorage.getItem("qa-outdated")) window.qaCall.outdated = true;
   });
@@ -313,10 +322,10 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   const startedAt = new Date(daemon.clock + 1_000).toISOString();
   const endedAt = new Date(daemon.clock + 120_000).toISOString();
   const brief = { state: "ready", text: "The harbour office was asked about the tide." };
-  daemon.call(MAC, { callId: "tide-call", legs: ["tide-voice"], startedAt, endedAt, brief });
+  daemon.call(OTHER, { callId: "tide-call", legs: ["tide-voice"], startedAt, endedAt, brief });
   await chat.locator('[data-call-id="tide-call"] .chat-call-open').click();
   await page.locator(".chat-call-view").waitFor();
-  daemon.delete(MAC);
+  daemon.delete(OTHER);
   await page.locator(".chat-call-view").waitFor({ state: "detached" });
   assert.equal(await chat.evaluate((element) => element.inert), false);
   await chat.getByText("And answered there.").waitFor({ state: "detached" });
@@ -349,7 +358,10 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await input.fill("And a shop");
   await answer();
   await draft("A very long story\n\nAnd a shop");
-  await page.locator("#dismiss-result").click();
+  await page.getByText("This message is too long.").waitFor();
+  // A computer says it in the chat.
+  const dismiss = page.locator("#dismiss-result");
+  if (await dismiss.isVisible()) await dismiss.click();
   await input.fill("");
 
   // The answer to a message is lost, the app is closed, and the conversation goes on elsewhere and
@@ -367,7 +379,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   const [{ taskId }] = worked();
   daemon.add(OWN, "AssistantTurnFinal", { turnId: taskId, text: "Both are booked." }, { taskId });
   daemon.add(OWN, "TaskCompleted", {}, { taskId });
-  daemon.device({ sessionId: NEXT, kind: "phone", name: "Pixel" });
+  daemon.device({ sessionId: NEXT, ...own });
   daemon.leg = { sessionId: NEXT };
   for (let bus = 1; bus <= 60; bus++) daemon.ask(NEXT, `When does bus ${bus} go?`, "At noon.");
   await page.reload();
@@ -423,16 +435,21 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   await page.locator("#jump-latest").click();
   await says("Part 90.");
 
-  // The history section, which has no way back into an old conversation.
   await openHistory(page);
   await shot("history");
+}
+
+/**
+ * The device is removed, once with a request that is refused and once with its connection. It
+ * keeps nothing, neither what waits nor what was typed, and shows only how to pair it again.
+ */
+export async function proveRemoval(page, look) {
+  const input = page.locator("#task-form textarea");
+  const chat = page.locator(".chat-timeline").first();
   await page
     .getByRole("button", { name: /^(?:Back|Call)$/ })
     .first()
     .click();
-
-  // The device is removed, once with a request that is refused and once with its connection. It
-  // keeps nothing, neither what waits nor what was typed, and shows only how to pair it again.
   const isForgotten = async () => {
     await page.getByText("was removed from Overseer").waitFor();
     await page.locator("#scan").waitFor();
@@ -468,12 +485,12 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     window.qaCall.foreground();
   });
   await isForgotten();
-  await shot("removed");
+  await inBothModes(page, look)("removed");
   await page.reload();
   await page.locator("#scan").waitFor();
 
   await page.locator("#scan").click();
-  await says("Part 90.");
+  await chat.getByText("Part 90.").last().waitFor();
   assert.equal(await input.inputValue(), "");
   await writePrivately();
   await page.evaluate(() => window.qaCall.revoke());

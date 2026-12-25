@@ -67,7 +67,7 @@ export function createConversationFeed({
   const { database } = ledger;
 
   const legs = new Map<string, Happened>();
-  /** The session of each event, in the order in which they came. */
+  /** The session of each event, in the order in which they were reported first. */
   const events = new Map<string, string>();
   const calls = new Map<string, UnsettledCall>();
   /** The legs whose cards may have changed. */
@@ -142,16 +142,41 @@ export function createConversationFeed({
     const others = devices.filter((listener) => !reading.has(listener));
     const elsewhere = (sessionId: string) =>
       others.filter((listener) => listener.sessionId !== sessionId);
-    for (const [eventId, sessionId] of events) {
+    for (const [eventId, sessionId] of asCommitted()) {
       tellEvent(sessionId, eventId, elsewhere(sessionId));
       events.delete(eventId);
     }
+    // What is left was rolled back.
+    events.clear();
     for (const [key, [sessionId, callId]] of calls) {
       tellCall(sessionId, callId, elsewhere(sessionId));
       calls.delete(key);
     }
     if (cards.size) tellCards?.(cards);
     cards.clear();
+  }
+
+  /**
+   * The events that wait and are in the ledger. Each leg has its turns where it was reported, and its
+   * events take them in their order there: one that was rolled back can have come again since.
+   */
+  function asCommitted(): [eventId: string, sessionId: string][] {
+    if (!events.size) return [];
+    const committed = new Map<string, string[]>();
+    for (const [eventId, sessionId] of database
+      .query(`
+        SELECT event_id, session_id FROM session_events
+        WHERE event_id IN (SELECT value FROM json_each(?)) ORDER BY session_id, sequence
+      `)
+      .values(JSON.stringify([...events.keys()])) as [string, string][]) {
+      const ofLeg = committed.get(sessionId);
+      if (ofLeg) ofLeg.push(eventId);
+      else committed.set(sessionId, [eventId]);
+    }
+    return Array.from(events.values()).flatMap((sessionId) => {
+      const eventId = committed.get(sessionId)?.shift();
+      return eventId === undefined ? [] : [[eventId, sessionId]];
+    });
   }
 
   function whoReadsAgain(sessionId: string, happened: Happened): Again | undefined {

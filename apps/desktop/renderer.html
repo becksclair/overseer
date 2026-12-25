@@ -136,40 +136,6 @@
         ></span>
       </div>
 
-      <aside id="sessions-panel" aria-labelledby="session-library-title">
-        <div class="section-heading">
-          <h2 id="session-library-title">Sessions</h2>
-          <button id="new-session" type="button">New session</button>
-          <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
-            <svg class="panel-close__back" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M19 12H5m7 7-7-7 7-7" />
-            </svg>
-            <svg class="panel-close__close" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m6 6 12 12M18 6 6 18" />
-            </svg>
-          </button>
-        </div>
-        <p class="session-library__status" id="session-library-status" aria-live="polite">
-          Loading sessions…
-        </p>
-        <div class="session-list" id="session-list"></div>
-        <div id="recorded-topics" hidden>
-          <button class="button" id="load-recorded-topics" type="button">
-            Browse recorded topics
-          </button>
-          <div id="recorded-topic-picker" hidden>
-            <select id="recorded-topic" aria-label="Topic for next voice call"></select>
-          </div>
-          <p class="session-library__status" id="recorded-topic-status" aria-live="polite"></p>
-        </div>
-        <button class="button" id="load-more-sessions" type="button" hidden>Load more</button>
-        <div class="session-library__actions">
-          <button class="button button--danger" id="delete-all-sessions" type="button" disabled>
-            Delete all
-          </button>
-        </div>
-      </aside>
-
       <aside
         id="phone-line-settings-section"
         class="devices-panel phone-line-panel phone-line-section"
@@ -461,7 +427,7 @@
         </form>
       </aside>
 
-      <section class="voice-stage" data-halo-layout="full" aria-label="Voice session">
+      <section class="voice-stage" data-halo-layout="full" aria-label="Voice">
         <span
           id="analysis-mode-live"
           class="computer-use-sr-only"
@@ -638,7 +604,7 @@
         <div class="chat-drawer__content" id="chat-drawer-content">
           <div class="conversation" aria-hidden="true">
             <section class="timeline" id="timeline" aria-live="polite">
-              <div class="empty">No text messages in this voice session yet.</div>
+              <div class="empty" hidden>Nothing has been said yet. Write or start a call.</div>
             </section>
             <button
               class="jump-latest"
@@ -649,30 +615,12 @@
             >
               <span id="jump-latest-icon" aria-hidden="true"></span>
             </button>
-            <button id="resume-last-thread" type="button" hidden>
-              <svg
-                class="resume-chip__icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-                <path d="M3 3v5h5" />
-                <path d="M12 7v5l3 2" />
-              </svg>
-              <span class="resume-chip__action">Resume</span>
-              <span class="resume-chip__title"></span>
-            </button>
           </div>
 
           <section class="settings-panel" aria-labelledby="settings-section-title" tabindex="-1">
             <div class="halo-section-heading">
               <h2 id="settings-section-title">Voice &amp; replies</h2>
-              <span id="settings-scope">New sessions</span>
+              <span id="settings-scope">Next time you talk</span>
               <output class="settings-status" id="settings-status">Loading…</output>
             </div>
             <div data-settings-page="voice">
@@ -700,7 +648,7 @@
                   >Operator effort <span class="api-term">operator.options</span
                   ><select id="settings-effort"></select
                 ></label>
-                <div class="settings-note">Applies to new sessions.</div>
+                <div class="settings-note">Applies the next time you talk.</div>
               </form>
             </div>
             <section
@@ -1055,9 +1003,10 @@
           <h2 id="command-title">Imported commands and skills</h2>
           <div id="command-content" aria-live="polite"></div>
           <p id="command-disclosure" hidden>
-            Insert creates an editable draft. Send shares it with this session’s operator and model,
-            including T3 when selected. History and configured memory capture can retain it. Normal
-            tools and approvals apply. Only share text you trust and have permission to use.
+            Insert creates an editable draft. Send shares it with the operator and model of this
+            conversation, including T3 when selected. History and configured memory capture can
+            retain it. Normal tools and approvals apply. Only share text you trust and have
+            permission to use.
           </p>
           <div class="approval-actions">
             <button type="button" class="button" id="command-cancel">Cancel</button>
@@ -1183,20 +1132,6 @@
           </div>
         </div>
       </dialog>
-      <dialog class="lifecycle-dialog" id="lifecycle-dialog">
-        <form method="dialog" class="lifecycle-dialog__content">
-          <span class="eyebrow" id="lifecycle-dialog-eyebrow">Confirm</span>
-          <h2 id="lifecycle-dialog-title">Confirm session action</h2>
-          <p id="lifecycle-dialog-message"></p>
-          <p class="lifecycle-dialog__error" id="lifecycle-dialog-error" aria-live="assertive"></p>
-          <div class="approval-actions">
-            <button class="button" value="cancel">Cancel</button>
-            <button class="button button--danger" id="lifecycle-dialog-confirm" value="confirm">
-              Confirm
-            </button>
-          </div>
-        </form>
-      </dialog>
     </main>
     <div id="problem-report-root"></div>
     <nav id="settings-rail" aria-label="Settings sections" hidden>
@@ -1214,6 +1149,7 @@
       <button type="button" data-section="voice">Voice &amp; replies</button>
       <button type="button" data-section="standing" data-open-standing>Instructions</button>
       <button type="button" data-section="workers" data-open-workers>Worker models</button>
+      <button type="button" data-section="history" data-open-history>History</button>
       <h3>This device</h3>
       <button type="button" data-section="chat">Chat appearance</button>
       <button type="button" data-section="camera">Camera</button>

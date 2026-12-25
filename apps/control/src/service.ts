@@ -207,13 +207,7 @@ import {
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
 import { DaemonDrafts, notifyDaemonDraftsChanged, type DraftTransport } from "./daemon-drafts.ts";
-import {
-  DaemonReminderMoves,
-  DaemonReminderPauses,
-  moveReminderTool,
-  pauseReminderTool,
-  type ReminderCardReport,
-} from "./daemon-reminder-pauses.ts";
+import { DaemonReminderMoves, DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
 import { DaemonReminderCreates, createReminderTool } from "./daemon-reminder-creates.ts";
 import {
   combineOperatorToolBindings,
@@ -346,7 +340,12 @@ import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
 import { CardAlerts, type CardAlertTiming } from "./card-alerts.ts";
-import { cardAnswer, type CardAnswer, createCardAnswers } from "./card-answers.ts";
+import {
+  cardAnswer,
+  type CardAnswer,
+  createCardAnswers,
+  type RetiredCardKind,
+} from "./card-answers.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
 import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
@@ -372,7 +371,8 @@ import {
   type VoiceCallEndRequest,
   type VoiceCallToolEvent,
 } from "./voice-call-tools.ts";
-import { saveReminder, saveReminderTool, saveReminderToolName } from "./voice-reminders.ts";
+import { changeReminder, reminderChangeTools } from "./reminder-changes.ts";
+import { saveReminder, saveReminderTool } from "./voice-reminders.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -672,10 +672,6 @@ export type ControlServiceOptions = {
   /** The sessions with a call that is up, starting or reconnecting. */
   callsUp?: () => readonly string[];
   cardAlertTiming?: CardAlertTiming;
-  /** A reminder's card has gone up for a tool that waits on it, or has come to something. */
-  onReminderCard?: (
-    card: ReminderCardReport & { sessionId: string; taskId: string; approvalId: string },
-  ) => void;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
@@ -2158,13 +2154,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
     if (!owner) return [];
     const { connectionEpoch } = owner;
     const scope = daemonToolScope(sessionId);
-    const daemonCards = [
-      { kind: "action" as const, card: scope && codingApprovals.currentCard(scope) },
-      { kind: "action" as const, card: pluginApprovals.currentCard(owner) },
-      { kind: "action" as const, card: daemonTools.currentCard(owner, scope) },
-      { kind: "draft" as const, card: drafts.currentCard(owner, scope) },
-      { kind: "reminder.create" as const, card: reminderCreates.currentCard(owner, scope) },
-    ].flatMap(({ kind, card }) => {
+    // Every kind that can open is here, or the owner's other devices would not know that it waits.
+    const kept = {
+      coding: { kind: "action", card: scope && codingApprovals.currentCard(scope) },
+      plugin: { kind: "action", card: pluginApprovals.currentCard(owner) },
+      action: { kind: "action", card: daemonTools.currentCard(owner, scope) },
+      draft: { kind: "draft", card: drafts.currentCard(owner, scope) },
+      create: { kind: "reminder.create", card: reminderCreates.currentCard(owner, scope) },
+    } satisfies Record<Exclude<CardAnswer["kind"], RetiredCardKind>, object>;
+    const daemonCards = Object.values(kept).flatMap(({ kind, card }) => {
       if (card?.state !== "pending") return [];
       const cardId = "draftId" in card ? card.draftId : card.approvalId;
       return {
@@ -7394,20 +7392,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
       // The owner's own voice call: not the phone line, another person's or a sandbox.
       const ownCall = ownerToolsAllowed && allowVoicePlugins;
-      // A typed request from their desktop, or a call from it, may ask to change a reminder.
-      const changesReminders =
-        !ephemeralReplay && (desktopBrain || (ownCall && hasDesktopBrainOwner(sessionId)));
       const localBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId, true);
       const procedures =
         trigger === "user" && hasDesktopBrainOwner(sessionId, true)
           ? options.procedureDiscovery
           : undefined;
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
-      // A pause must be shown to be approved, so only an owner client that renders its card gets it.
-      const ownerShowsReminderPauses = () =>
-        cardsReachOwner(sessionId, dispatchId, "reminderPauseCards");
-      const pauseTool =
-        changesReminders && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
       // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderCreates = () =>
         cardsReachOwner(sessionId, dispatchId, "reminderCreateCards");
@@ -7415,10 +7405,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
           ? createReminderTool
           : undefined;
-      // A move is offered alongside creation, and only to an owner client that renders its card.
-      const ownerShowsReminderMoves = () =>
-        ownerShowsReminderCreates() && cardsReachOwner(sessionId, dispatchId, "reminderMoveCards");
-      const moveTool = changesReminders && ownerShowsReminderMoves() ? moveReminderTool : undefined;
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
       const desktopBrainTools = desktopBrain
@@ -7492,10 +7478,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === TOOL_SEARCH_TOOL_NAME ||
           PUBLIC_WEB_TOOL_NAMES.some((webName) => webName === name) ||
           name === draftMessageToolName ||
-          name === pauseReminderTool.name ||
           name === createReminderTool.name ||
-          name === moveReminderTool.name ||
-          name === saveReminderToolName ||
+          name === saveReminderTool.name ||
+          reminderChangeTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7517,26 +7502,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
         : offered;
       function refreshCards() {
         cardsChanged(sessionId);
-      }
-      /** Shows a reminder's card and waits for it, reporting when it goes up and what it comes to. */
-      async function awaitReminderCard(
-        changes: DaemonReminderPauses | DaemonReminderMoves,
-        taskId: string,
-        approvalId: string,
-        wait: Parameters<DaemonReminderPauses["awaitDecision"]>[1],
-      ) {
-        const report = () => {
-          const card = changes.report(approvalId);
-          if (card) options.onReminderCard?.({ sessionId, taskId, approvalId, ...card });
-        };
-        refreshCards();
-        report();
-        try {
-          return await changes.awaitDecision(approvalId, wait);
-        } finally {
-          refreshCards();
-          report();
-        }
       }
       // Privileged local Node REPL worker binds ONLY to direct owner desktop Brain turns,
       // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
@@ -7737,18 +7702,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ? options.ownerWeb?.(allowVoicePlugins ? sessionId : undefined)
           : undefined;
       // The owner decided that this needs no card on their own voice call (ADR 0003).
-      const saveTool = ownCall
-        ? saveReminderTool([
-            ...(pauseTool ? (["paused"] as const) : []),
-            ...(moveTool ? (["moved"] as const) : []),
-          ])
-        : undefined;
+      const saveTool = ownCall ? saveReminderTool : undefined;
+      // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
+      const changeTools =
+        ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
+          ? reminderChangeTools
+          : [];
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
       const outlivesCall = (name: string) =>
         jobContinues() &&
-        ([saveTool, pauseTool, moveTool].some((tool) => tool?.name === name) ||
+        (name === saveTool?.name ||
+          changeTools.some((tool) => tool.name === name) ||
           [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
             group?.tools.some((tool) => tool.name === name),
           ));
@@ -7771,10 +7737,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...binding.tools,
           ...standing.tools,
           ...(draftTool ? [draftTool] : []),
-          ...(pauseTool ? [pauseTool] : []),
           ...(createTool ? [createTool] : []),
-          ...(moveTool ? [moveTool] : []),
           ...(saveTool ? [saveTool] : []),
+          ...changeTools,
           ...(callReminders?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
@@ -7802,6 +7767,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!jobContinues()) return denied;
             return saveReminder(reminders, args, `voice:${dispatchId}:${call.toolCallId}`);
           }
+          const changeTool = changeTools.find((tool) => tool.name === name);
+          if (changeTool)
+            return jobContinues() ? changeReminder(reminders, changeTool.name, args) : denied;
           if (callReminders?.tools.some((tool) => tool.name === name)) {
             if (!jobContinues()) return denied;
             const result = await callReminders.invoke(name, args, call);
@@ -7902,31 +7870,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
               refreshCards();
             }
           }
-          if (pauseTool && name === pauseTool.name) {
-            const scope =
-              cardsContinue() && ownerShowsReminderPauses() && daemonToolScope(sessionId);
-            if (!scope) return denied;
-            const parsed = pauseTool.inputSchema.safeParse(args);
-            if (!parsed.success)
-              return { kind: "denied", reason: "Invalid reminder pause arguments" };
-            const pause = reminderPauses.propose(scope, parsed.data.reminderId);
-            if (pause === "uncertain")
-              return {
-                kind: "denied",
-                reason: "The previous reminder change's outcome is unknown",
-              };
-            if (pause === "unavailable")
-              return {
-                kind: "denied",
-                reason:
-                  "That reminder can't be paused now: it isn't an active reminder, or it is already due",
-              };
-            // The model can't approve its own pause; it hears the owner's outcome.
-            return await awaitReminderCard(reminderPauses, scope.taskId, pause.approvalId, {
-              signal: call.signal,
-              isCurrent: () => jobContinues() && ownerShowsReminderPauses(),
-            });
-          }
           if (createTool && name === createTool.name) {
             const scope =
               cardsContinue() && ownerShowsReminderCreates() && daemonToolScope(sessionId);
@@ -7952,39 +7895,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             } finally {
               refreshCards();
             }
-          }
-          if (moveTool && name === moveTool.name) {
-            const scope =
-              cardsContinue() && ownerShowsReminderMoves() && daemonToolScope(sessionId);
-            if (!scope) return denied;
-            const parsed = moveTool.inputSchema.safeParse(args);
-            if (!parsed.success)
-              return {
-                kind: "denied",
-                reason: `Invalid reminder move: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`,
-              };
-            const move = reminderMoves.propose(
-              scope,
-              parsed.data.reminderId,
-              Date.parse(parsed.data.dueAt),
-            );
-            if (move === "uncertain")
-              return {
-                kind: "denied",
-                reason: "The previous reminder change's outcome is unknown",
-              };
-            if (move === "unavailable")
-              return {
-                kind: "denied",
-                reason:
-                  "That reminder can't be moved there: it must be an active one-off reminder that " +
-                  "hasn't fired, and the new time must be a different instant in the future",
-              };
-            // The model can't approve its own move; it hears the owner's outcome.
-            return await awaitReminderCard(reminderMoves, scope.taskId, move.approvalId, {
-              signal: call.signal,
-              isCurrent: () => jobContinues() && ownerShowsReminderMoves(),
-            });
           }
           if (memory?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;

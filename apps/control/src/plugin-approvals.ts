@@ -10,6 +10,8 @@ import {
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
+import { keepsDelivery } from "@overseer/brain-operator";
+import { isDeepStrictEqual } from "node:util";
 import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { HIDDEN_CONTROL_CHARS, LINE_BREAK_CHARS } from "./approval-display.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -87,8 +89,14 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
   state: "waiting" | "approved" | AllowedCallOutcome;
   /** Since when it stands like this. */
   since: number;
-  /** The state in which the operator last heard of it, and when. */
-  told?: { state: OwnerCard["state"]; at: number };
+  /** What a later card shares one of if it asks for the same again. No model reads it. */
+  matches: readonly unknown[];
+  /**
+   * The state in which the operator last heard of it, and when. `by` is the prompt's command or the
+   * tool call that carried it there, and `isInDoubt` says that the thread may not have it: it is
+   * not known to be recorded yet, or the thread was cut since.
+   */
+  told?: { state: OwnerCard["state"]; at: number; by?: string; isInDoubt?: true };
 };
 
 /** Whether the owner approved something that did not come about, or may not have. */
@@ -124,14 +132,32 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
     .join("\n");
 }
 
-export type OwnerCardNews = { text: string; taskIds: string[]; accepted: () => void };
+/** `accepted` takes the command of the prompt, or the tool call, that carries the text. */
+export type OwnerCardNews = { text: string; taskIds: string[]; accepted: (by: string) => void };
 
-/** Whether two cards of a conversation ask for the same, as far as names tell them apart. */
+/** Whether two cards of a conversation ask for the same. */
 const isSame = (one: OwnerCard, other: OwnerCard) =>
   one.threadGeneration === other.threadGeneration &&
   one.plugin === other.plugin &&
   one.tool === other.tool &&
-  one.to === other.to;
+  one.matches.some((match) => other.matches.some((theirs) => isDeepStrictEqual(match, theirs)));
+
+/**
+ * The saved draft, or whatever else the plugin's review reads, stays itself when it is changed and
+ * tried again. A message can also be saved anew, and then it says the same to the same people. A
+ * call without either is its arguments.
+ */
+function matchesOf(
+  subject: readonly unknown[] | undefined,
+  message: OutgoingMessage | undefined,
+  args: Record<string, unknown>,
+): unknown[] {
+  const saved = subject ? [{ subject }] : [];
+  if (!message) return subject ? saved : [{ args }];
+  // These two tell of the draft's past and of its cleaning, not what the message is.
+  const content = { ...message, hiddenCharacters: undefined, mayAlreadyBeSent: undefined };
+  return [...saved, { content }];
+}
 
 function recipients(message: OutgoingMessage): string | undefined {
   const names =
@@ -213,15 +239,10 @@ export class PluginApprovals {
     private readonly ledger: Ledger,
     private readonly onChange?: (change: PluginApprovalChange) => void,
   ) {
-    // A thread that was cut may have lost what it heard of a card, so it hears of it again. Not of
-    // one under way: a call of the operator's own stays like that for good.
     this.#unsubscribe = onLegReadsWithdrawn(ledger.database, ({ threadId }) => {
       for (const card of [...this.#cards.values()].flat())
-        if (
-          card.state !== "approved" &&
-          brainThreadId(card.sessionId, card.threadGeneration) === threadId
-        )
-          delete card.told;
+        if (card.told?.by && brainThreadId(card.sessionId, card.threadGeneration) === threadId)
+          card.told.isInDoubt = true;
     });
   }
 
@@ -255,11 +276,30 @@ export class PluginApprovals {
   }
 
   /**
+   * The cards, after forgetting what a cut took from the thread. A delivery that the thread has not
+   * recorded yet stays in doubt: a waiting prompt keeps what it says of a card.
+   */
+  #checked(sessionId: string, threadGeneration: number): readonly OwnerCard[] {
+    const cards = this.cards(sessionId, threadGeneration);
+    if (!cards.some(({ told }) => told?.isInDoubt)) return cards;
+    const records = this.ledger.brainTranscripts.transcripts.load(
+      brainThreadId(sessionId, threadGeneration),
+    );
+    for (const card of cards) {
+      if (!card.told?.isInDoubt) continue;
+      const isKept = keepsDelivery(records, card.told.by!);
+      if (isKept === false) delete card.told;
+      else if (isKept) delete card.told.isInDoubt;
+    }
+    return cards;
+  }
+
+  /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
    * result, which says with what.
    */
   news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
-    const cards = this.cards(sessionId, threadGeneration).filter(
+    const cards = this.#checked(sessionId, threadGeneration).filter(
       ({ state, told }) => state !== "done" && state !== told?.state,
     );
     if (!cards.length) return;
@@ -267,9 +307,12 @@ export class PluginApprovals {
     return {
       text: ownerCardsBrief(cards),
       taskIds: cards.map(({ taskId }) => taskId),
-      accepted: () => {
+      accepted: (by) => {
         const at = Date.now();
-        cards.forEach((card, index) => (card.told = { state: states[index]!, at }));
+        // In doubt until the thread has it: a cut may already have passed while it was on its way.
+        cards.forEach(
+          (card, index) => (card.told = { state: states[index]!, at, by, isInDoubt: true }),
+        );
       },
     };
   }
@@ -279,7 +322,7 @@ export class PluginApprovals {
    * `writtenAt`. What was done it learns from its worker.
    */
   unknownAt(sessionId: string, threadGeneration: number, writtenAt: number): boolean {
-    return this.cards(sessionId, threadGeneration).some(({ state, since, told }) => {
+    return this.#checked(sessionId, threadGeneration).some(({ state, since, told }) => {
       if (since > writtenAt) return true;
       return state !== "done" && !(told?.state === state && told.at <= writtenAt);
     });
@@ -339,6 +382,7 @@ export class PluginApprovals {
       message,
       files,
       details,
+      subject,
       refuse,
       answered,
       outcome: callOutcome,
@@ -452,7 +496,8 @@ export class PluginApprovals {
       };
       const others = this.cards(session, threadGeneration);
       const since = Date.now();
-      const shown: OwnerCard = { ...about, at: since, since, state: "waiting" };
+      const matches = matchesOf(subject, message, toolArgs);
+      const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         // One that is still under way says nothing yet, and may end while this card is up.

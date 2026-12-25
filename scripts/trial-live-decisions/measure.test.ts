@@ -17,7 +17,7 @@ function prediction(source: string, at: number, choice: string, confidence: numb
   return { source, at, answers: [answer] };
 }
 
-test("the input trigger borrows the active task question and keeps the task out of its choices", async () => {
+test("the input trigger borrows the active task questions and keeps the task out of its choices", async () => {
   const { trigger, item } = await activeQuestion("simulated work");
   expect(trigger).toMatchObject({
     type: "decisions",
@@ -33,6 +33,11 @@ test("the input trigger borrows the active task question and keeps the task out 
             { value: "none" },
             { value: "standing_instructions" },
           ],
+        },
+        {
+          type: "choice",
+          name: "called_off",
+          choices: [{ value: "reminder" }, { value: "other" }, { value: "nothing" }],
         },
       ],
     },
@@ -65,6 +70,19 @@ test("an early cancel and a late stale result cannot beat the final delta", asyn
   expect(sample.rows.map((r) => r.intent)).toEqual(["cancel", "steer"]);
   expect(sample.rows[0]).toMatchObject({ choice: "cancel", confidence: 1 });
   expect(sample.rows.at(-1)?.answerMs).toBe(200);
+});
+
+test("the trigger's second answer counts as it does in a call", async () => {
+  const last = prediction("last", 1200, "cancel", 0.9);
+  for (const [choice, intent] of [
+    ["reminder", "steer"],
+    ["other", "cancel"],
+  ] as const) {
+    const calledOff = { ...last.answers[0]!, name: "called_off", choice };
+    const answers = [...last.answers, calledOff];
+    const sample = await measure(1000, words, [{ ...last, answers }], post);
+    expect(sample.trigger).toBe(intent);
+  }
 });
 
 test("a missing or refused final result earns no latency credit", async () => {

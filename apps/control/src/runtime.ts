@@ -893,6 +893,7 @@ export type OperatorRuntimeOptions = Omit<
       standing?: { whenSending?: string };
       bare?: boolean;
       toSay?: () => string | undefined;
+      thisConnectionOnly?: boolean;
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -1924,6 +1925,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerRevision?: number;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  /** News of what she watches reaches a call that is up, or that waits for new media. */
+  const takesNews = (connection: OpenAiConnection | undefined): connection is OpenAiConnection =>
+    connection?.state === "ready" || connection?.pendingMediaReplacement === true;
   /** The call of a connection, if its device or an earlier connection names one. */
   const knownCallId = ({
     voiceCallId,
@@ -3736,6 +3740,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         brief: controlPrompts(sessionLocale(claimed.sessionId)).olderThanCardBrief,
         sources: [],
         bare: true,
+        // About the result handed to this connection.
+        thisConnectionOnly: true,
       });
     try {
       await realtime.sendFunctionOutput({
@@ -4762,8 +4768,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
-      accepted() {
-        cards?.accepted();
+      /** `by` is the command of the prompt that carried it. */
+      accepted(by: string) {
+        cards?.accepted(by);
         results?.accepted();
       },
     };
@@ -5111,7 +5118,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   },
                 }),
               });
-              if (result.kind === "accepted") news?.accepted();
+              if (result.kind === "accepted") news?.accepted(cued.commandId);
             }
           } catch (error) {
             note("dispatch.failed", { task: claimed.commandId, error });
@@ -5583,7 +5590,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else {
         ledger.clearFollowupSend(action.commandId);
         if (result.kind === "accepted") {
-          news?.accepted();
+          news?.accepted(action.commandId);
           (task.acceptedFollowups ??= []).push(action.commandId);
           if (voiceSteerTools) task.foregroundToolsClosed = false;
         }
@@ -6265,7 +6272,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // What the event is about, so a newer update replaces one not yet heard.
         const key = `${event.source}:${event.subjectId || event.title || event.kind}`;
         for (const [voiceSessionId, conn] of openAiConnections) {
-          if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
+          if (!takesNews(conn) || sessionTrustTier(voiceSessionId) !== "owner") continue;
           options.openAiRealtime?.noteWatch?.({
             voiceSessionId,
             providerSessionId: conn.providerSessionId,
@@ -6704,7 +6711,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       cardAlertTiming: options.jobAlertTiming,
       onPluginApproval: (change) => {
         const connection = openAiConnections.get(change.sessionId);
-        if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
+        if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
         const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
         if (change.threadGeneration !== threadGeneration) return;
         const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
@@ -6725,19 +6732,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (since.state === "waiting") return approvalCardBrief(change, "new card");
             },
           }),
-        });
-      },
-      onReminderCard: ({ sessionId, taskId: askedIn, approvalId, ...card }) => {
-        const connection = openAiConnections.get(sessionId);
-        if (connection?.state !== "ready" || sessionTrustTier(sessionId) !== "owner") return;
-        options.openAiRealtime?.noteWatch?.({
-          voiceSessionId: sessionId,
-          providerSessionId: connection.providerSessionId,
-          // A card each: one replaced by another still says what became of it.
-          key: `reminder-card:${approvalId}`,
-          brief: controlPrompts(sessionLocale(sessionId)).reminderCardBrief(card),
-          sources: recordedSources(ledger.database, sessionId, askedIn),
-          bare: true,
         });
       },
       onApprovalScreen: (sessionId) => {
@@ -8804,6 +8798,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       brief,
       sources: [],
       ...(standing && { standing }),
+      // A new connection is told how things stand then.
+      thisConnectionOnly: true,
     });
     if (noted) notedBriefs[key].set(connection, brief);
   }
@@ -13304,6 +13300,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneTurnQueues.clear();
       activePhoneCalls.clear();
       await service.close();
+      conversationReader.close();
       hasClosed = true;
       if (ownsLedger) ledger.close();
     },

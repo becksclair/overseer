@@ -1,15 +1,9 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { OwningClientSession, ProblemReportRequest, VoiceProvider } from "@overseer/protocol";
+import type { OwningClientSession, ProblemReportRequest } from "@overseer/protocol";
+import type { ControlBootstrap } from "./control-bootstrap.ts";
 
 type Listener = (message: string) => void;
 type Identity = { sessionId: string; connectionEpoch: number };
-type ControlBootstrap = {
-  mode: "start" | "resume";
-  sessionId: string;
-  provider: VoiceProvider;
-  clientId: string;
-  afterSequence: number;
-};
 
 async function problemReportReply(
   pending: Promise<{ available: boolean; reason?: string; body?: unknown }>,
@@ -62,7 +56,6 @@ if (regionOverlay) {
       dcid?: OwningClientSession["openaiDataChannelId"],
       options?: {
         supportsAnalysisSwap?: boolean;
-        forkPointerId?: string;
         desktopAttemptId?: string;
         analysisSwap?: "enter" | "exit";
         swapGeneration?: number;
@@ -180,6 +173,7 @@ if (regionOverlay) {
     },
     service: {
       health: () => ipcRenderer.invoke("service-health"),
+      address: () => ipcRenderer.invoke("service-address"),
     },
     bubble: {
       enter: (epoch: number) => ipcRenderer.invoke("voice-bubble-enter", epoch),
@@ -269,15 +263,15 @@ if (regionOverlay) {
         ipcRenderer.invoke("usage-call", sessionId, callId),
       monthly: (month?: string) => ipcRenderer.invoke("usage-monthly", month),
     },
+    conversation: {
+      page: (options: { limit: number; before?: string }) =>
+        ipcRenderer.invoke("conversation-page", options),
+      updates: (after: string) => ipcRenderer.invoke("conversation-updates", after),
+    },
     history: {
-      recordedTopics: (sessionId: string) =>
-        ipcRenderer.invoke("history-recorded-topics", sessionId),
       page: (options?: { limit?: number; cursor?: string }) =>
         ipcRenderer.invoke("history-catalog-page", options),
       status: () => ipcRenderer.invoke("history-catalog-status"),
-      item: (sessionId: string) => ipcRenderer.invoke("history-catalog-item", sessionId),
-      messages: (sessionId: string, beforeSequence?: number) =>
-        ipcRenderer.invoke("history-messages", sessionId, beforeSequence),
       preview: (clientId: string, scope: unknown) =>
         ipcRenderer.invoke("history-deletion-preview", clientId, scope),
       retry: (clientId: string, deletionOperationId: string) =>
@@ -301,6 +295,7 @@ if (regionOverlay) {
     },
     attachments: {
       pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),
+      upload: (uploadId: string) => ipcRenderer.invoke("attachments-upload", uploadId),
       remove: (attachmentId: string) => ipcRenderer.invoke("attachments-remove", attachmentId),
       onUpdate: (listener: (update: unknown) => void) => {
         const handler = (_event: Electron.IpcRendererEvent, update: unknown) => listener(update);

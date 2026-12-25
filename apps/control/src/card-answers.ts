@@ -20,6 +20,11 @@ import { pluginApprovalPrefix, type PluginApprovals } from "./plugin-approvals.t
 
 type DraftCommand = Extract<CommandEnvelope, { type: "DraftRespond" | "DraftEdit" }>;
 type CardKind = "draft" | "pause" | "create" | "move" | "coding" | "plugin" | "action";
+/**
+ * Nothing opens these any more: a reminder is paused or moved without a card. An app that sends the
+ * answer to an earlier one again still gets its receipt.
+ */
+export type RetiredCardKind = "pause" | "move";
 /** An answer to a card that the daemon keeps itself. */
 export type CardAnswer =
   | { kind: "draft"; command: DraftCommand }
