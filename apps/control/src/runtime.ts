@@ -98,7 +98,8 @@ import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-
 import { callLimit, limitCall, readCleared } from "./call-limits.ts";
 import { forgetCallReads, recapSessions, recordCallReads } from "./call-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
-import { callLegs, CallRecords } from "./call-records.ts";
+import { callLegs, CallRecords, type Told } from "./call-records.ts";
+import { judgeToldAnswers } from "./told-answers.ts";
 import {
   buildDeterministicCallEpisode,
   CallEpisodeStore,
@@ -2367,6 +2368,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(assistantName ? { assistantName } : {}),
       },
       sources: [...tasksById.keys(), ...turnIds],
+      // Of work that may not be summarized, no model gets an answer to judge either.
+      answers: callRecords
+        .given(sessionId, [...legs])
+        .filter((answer) => tasksById.has(answer.taskId)),
     };
   };
   const trackRefine = (
@@ -2411,7 +2416,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const cleared = readCleared(ledger.database, sessionId);
     if (endedAt <= cleared.at) return;
-    const { conversation, sources } = callConversation(
+    const { conversation, sources, answers } = callConversation(
       sessionId,
       new Set([
         ...(connection.providerSessionIds ?? []),
@@ -2448,16 +2453,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!refiner || closing) return;
     const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
     const isCurrent = () => readCleared(ledger.database, sessionId).at < baseline.startedAt;
-    const job = refineCallEpisodeWithBrain({
+    const request = {
       usageCall,
       brain: refiner.brain,
       model: refiner.model,
-      baseline,
       ...conversation,
       mayAsk: isCurrent,
       signal: episodeRefinerAbort.signal,
-    })
-      .then((refined) => {
+    };
+    const verdicts = judgeToldAnswers({ ...request, answers });
+    const job = refineCallEpisodeWithBrain({ ...request, baseline })
+      .then(async (refined) => {
         if (!refined || closing) return;
         // Never recreate a deleted episode, even if a session ID was reused during refinement.
         if (
@@ -2473,15 +2479,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         // What was asked before a Reset still becomes the brief, which only the owner reads.
         if (refined.episode && isCurrent())
           saveIndexedEpisode(refined.episode, connection, sources);
-        if (refined.ownerBrief && call) saveCallBrief(sessionId, call, refined.ownerBrief);
+        if (refined.ownerBrief && call)
+          saveCallBrief(sessionId, call, refined.ownerBrief, await verdicts);
       })
       .catch(() => undefined);
     trackRefine(job, usageCall);
   };
-  /** Saves what was written about these legs, unless the call recovered since and has more to tell. */
-  const saveCallBrief = (sessionId: string, { callId, legs }: SessionCall, brief: string) => {
+  /**
+   * Saves what was written about these legs, unless the call recovered since and has more to tell.
+   * The verdicts go with the brief, so the card changes once.
+   */
+  const saveCallBrief = (
+    sessionId: string,
+    { callId, legs }: SessionCall,
+    brief: string,
+    told?: Told,
+  ) => {
     const call = sessionCall(sessionId, callId);
-    if (call?.legs.join() === legs.join()) callRecords.saveBrief(sessionId, callId, brief);
+    if (call?.legs.join() === legs.join()) callRecords.saveBrief(sessionId, callId, brief, told);
   };
   /** Writes the brief a call is missing. It changes only the card, never her own recap. */
   const retryCallBrief = (sessionId: string, callId: string) => {
@@ -2491,7 +2506,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       publishCall(sessionId, callId);
       return;
     }
-    const { conversation } = callConversation(sessionId, new Set(call.legs), {
+    const { conversation, answers } = callConversation(sessionId, new Set(call.legs), {
       startedAt: call.startedAt,
       endedAt: call.endedAt,
     });
@@ -2508,18 +2523,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     callRecords.adopt(sessionId, call);
     const usageCall = { voiceSessionId: sessionId, logicalCallId: callId };
-    const job = refineCallEpisodeWithBrain({
+    const request = {
       usageCall,
       brain: refiner.brain,
       model: refiner.model,
-      baseline,
       ...conversation,
       mayAsk: () => readCleared(ledger.database, sessionId).at < call.startedAt,
       signal: episodeRefinerAbort.signal,
-    })
-      .then((refined) => {
+    };
+    const job = Promise.all([
+      refineCallEpisodeWithBrain({ ...request, baseline }),
+      judgeToldAnswers({ ...request, answers }),
+    ])
+      .then(([refined, told]) => {
         if (refined?.ownerBrief && !closing && mayBriefSession(sessionId))
-          saveCallBrief(sessionId, call, refined.ownerBrief);
+          saveCallBrief(sessionId, call, refined.ownerBrief, told);
       })
       .catch(() => undefined);
     trackRefine(job, usageCall);
@@ -3575,7 +3593,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         claimed.providerSessionId,
         claimed.providerCallId,
       );
-      publishCall(claimed.sessionId, callIdForUsage(openAi));
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&

@@ -543,6 +543,15 @@ export function formatEpisodesForBriefing(
 
 export type EpisodeRefinerBrain = OneShotBrain;
 
+/** What was said on a call, one line for each turn a model may read. */
+export const callTranscriptLines = (
+  turns: readonly CallEpisodeTurnInput[],
+  assistantName: string,
+): string[] =>
+  turns
+    .filter((turn) => isEligibleEpisodeText(turn.text))
+    .map((turn) => `${turn.role === "user" ? "Bex" : assistantName}: ${cleanLine(turn.text)}`);
+
 function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale): string {
   if (locale === "es-ES") {
     return [
@@ -604,9 +613,7 @@ export async function refineCallEpisodeWithBrain(input: {
 }): Promise<RefinedCallEpisode | undefined> {
   const locale: VoiceLocale = input.locale ?? "en";
   const assistantName = input.assistantName?.trim() || (locale === "es-ES" ? "Marta" : "Kate");
-  const cleanTurns = input.turns
-    .filter((turn) => isEligibleEpisodeText(turn.text))
-    .map((turn) => `${turn.role === "user" ? "Bex" : assistantName}: ${cleanLine(turn.text)}`);
+  const cleanTurns = callTranscriptLines(input.turns, assistantName);
   if (cleanTurns.length < 2) return undefined;
 
   const nonce = randomUUID().replaceAll("-", "");
