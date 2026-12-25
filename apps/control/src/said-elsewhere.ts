@@ -110,6 +110,8 @@ type Entry = {
   note: string;
   /** Whether the words themselves are in it, and not only a note in their place. */
   isGiven: boolean;
+  /** Whether a note names its handle, because nobody recorded what it drew on. */
+  isNamed?: true;
   isSpoken: boolean;
   /** Without those of the owner's own words, which draw on nothing. */
   sources: Sources;
@@ -334,6 +336,7 @@ function toEntries(
         ...entry,
         text: `You: ${unrecorded(message.createdAt)}`,
         isGiven: false,
+        isNamed: true,
       };
     return { ...entry, text: `You: ${words}`, sources: isOwn ? drawn : lentSources(drawn) };
   });
@@ -341,6 +344,9 @@ function toEntries(
 
 const notRepeated = (at: string) =>
   `(Nothing recorded what this reply drew on, so it is not repeated here. peek_context opens it: ${handleOf(at, at)})`;
+/** Said once, however many there are. */
+const NOT_REPEATED_COST =
+  "Open a reply that is not repeated here whenever it helps. The one thing that changes is that your later replies in this thread are not saved to long-term memory.";
 
 /** A message that is too long keeps its beginning, and says what is missing and how to read it. */
 function shorten(entry: Entry, limit: number, more: (left: number, handle: string) => string) {
@@ -631,6 +637,7 @@ export function readSaidElsewhere(
             : []),
         ]
       : []),
+    ...(entries.some(({ isNamed }) => isNamed) ? [NOT_REPEATED_COST] : []),
     render(entries, clock).text,
     "--- END WHAT WAS SAID ELSEWHERE ---",
   ].join("\n");

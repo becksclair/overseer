@@ -291,6 +291,10 @@ test("a reply from before sources were recorded is named, and opens on request",
   const late = threadOf(MAC).ask()!;
   expect(late.text).not.toContain("blue pot");
   expect(late.sources).toEqual([{ kind: "session", isCarried: true }]);
+  // What opening one changes is said once, and that it is hers to open.
+  expect(
+    late.text.match(/Open a reply that is not repeated here whenever it helps\./g),
+  ).toHaveLength(1);
   const [handle] = /said_\w+/.exec(late.text)!;
   expect(await pointerTools(ledger, MAC).peek(handle!)).toMatchObject({
     kind: "ok",
