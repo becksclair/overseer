@@ -547,6 +547,63 @@ type TaskSnapshotRow = {
   summary: string | null;
 };
 
+/** Which turns a task takes along, newest first, and how to read them for the call that asked. */
+type TailPick = { turns: string[]; older: number; callId?: string; isSpoken: boolean };
+/** As stored. What was read when it was asked for, and what to read again as it is sent. */
+type StoredTail = TaskSteerTranscriptTail & { from?: TailPick };
+
+function parseStoredTail(json: string): StoredTail {
+  const { from, ...tail } = JSON.parse(json) as { from?: TailPick };
+  return { ...taskSteerTranscriptTailSchema.parse(tail), ...(from && { from }) };
+}
+
+/** The newest of these turns that fit a transcript tail. `older` turns were not even read. */
+function fitTranscriptTail(
+  newestFirst: readonly TaskSteerTranscriptTail["items"][number][],
+  older: number,
+) {
+  const fitted: TaskSteerTranscriptTail["items"] = [];
+  let includedUtf8Bytes = 0;
+  let truncatedItems = older;
+  for (const [index, { role, text: said }] of newestFirst.entries()) {
+    const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
+    if (remaining <= 0) {
+      truncatedItems += newestFirst.length - index;
+      break;
+    }
+    const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
+    const text = truncateUtf8(said, limit);
+    if (text !== said) truncatedItems += 1;
+    fitted.push({ role, text });
+    includedUtf8Bytes += utf8Bytes(text);
+    if (
+      includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
+      index + 1 < newestFirst.length
+    ) {
+      truncatedItems += newestFirst.length - index - 1;
+      break;
+    }
+  }
+  const items = fitted.toReversed();
+  return {
+    schemaVersion: 1,
+    tag: "task_steer_transcript_tail",
+    untrusted: true,
+    possiblyStale: true,
+    ingestionPolicy: "exclude",
+    order: "chronological",
+    items,
+    metrics: {
+      maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
+      maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
+      maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
+      includedItems: items.length,
+      includedUtf8Bytes,
+      truncatedItems,
+    },
+  } as const;
+}
+
 type TaskDispatchRow = {
   command_id: string;
   session_id: string;
@@ -4511,12 +4568,13 @@ export class Ledger {
      */
     {
       queued = false,
-      transcriptTail: frozenTail,
+      transcriptTailOf,
       desktop = false,
       needsOwner = false,
     }: {
       queued?: boolean;
-      transcriptTail?: TaskSteerTranscriptTail;
+      /** The command whose transcript this one takes along. */
+      transcriptTailOf?: string;
       desktop?: boolean;
       needsOwner?: boolean;
     } = {},
@@ -4563,16 +4621,16 @@ export class Ledger {
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
       }
-      const transcriptTail =
-        frozenTail ??
-        (command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
-          ? this.buildTaskSteerTranscriptTailInside(
+      const transcriptTail = transcriptTailOf
+        ? this.storedTail(transcriptTailOf)?.stored
+        : command.type === "TaskSteer" && command.payload.includeTranscriptTail === true
+          ? this.pickTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
               this.askingCallId(command.sessionId, finalDelegation),
               command.source === "openai",
             )
-          : undefined);
+          : undefined;
 
       const taskAttachments =
         command.type === "TaskSteer"
@@ -7561,10 +7619,11 @@ export class Ledger {
         FROM command_receipts WHERE command_id = ?
       `)
       .get(row.command_id);
-    const transcriptTail =
-      row.transcript_tail_json === null
-        ? undefined
-        : taskSteerTranscriptTailSchema.parse(JSON.parse(row.transcript_tail_json));
+    let transcriptTail: TaskSteerTranscriptTail | undefined;
+    if (row.transcript_tail_json !== null) {
+      const { from: _, ...tail } = parseStoredTail(row.transcript_tail_json);
+      transcriptTail = tail;
+    }
     return {
       commandId: row.command_id,
       sessionId: row.session_id,
@@ -7677,14 +7736,14 @@ export class Ledger {
     return this.usage.logicalCallForLeg(sessionId, providerSessionId) ?? providerSessionId;
   }
 
-  private buildTaskSteerTranscriptTailInside(
+  private pickTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
     /** The call that asks. It keeps what it said itself. */
     callId?: string,
     /** Only what is spoken on the call also gets what was said in it since a Reset. */
     isSpoken = false,
-  ): TaskSteerTranscriptTail {
+  ): StoredTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
         SELECT context_start_sequence
@@ -7718,59 +7777,91 @@ export class Ledger {
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
 
+    const from = {
+      turns: candidates.map(({ eventId }) => eventId),
+      older: eligibleCount - candidates.length,
+      ...(callId !== undefined && { callId }),
+      isSpoken,
+    };
+    return { ...this.readTailInside(sessionId, candidates, from), from };
+  }
+
+  /** What the picked turns, newest first, may give to the call that asked, as things stand now. */
+  private readTailInside(
+    sessionId: string,
+    turns: readonly Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }>[],
+    { older, callId }: TailPick,
+  ): TaskSteerTranscriptTail {
     const hidden = new Set(
-      candidates.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
+      turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
-    const newestFirst: TaskSteerTranscriptTail["items"] = [];
-    let includedUtf8Bytes = 0;
-    let truncatedItems = eligibleCount - candidates.length;
-    for (const [index, event] of candidates.entries()) {
-      const remaining = TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes - includedUtf8Bytes;
-      if (remaining <= 0) {
-        truncatedItems += candidates.length - index;
-        break;
-      }
-      const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
-      const said = hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text;
-      const text = truncateUtf8(said, limit);
-      if (text !== said) truncatedItems += 1;
-      newestFirst.push({
+    const tail = fitTranscriptTail(
+      turns.map((event) => ({
         role: event.type === "UserTurnFinal" ? "user" : "assistant",
-        text,
-      });
-      includedUtf8Bytes += utf8Bytes(text);
-      if (
-        includedUtf8Bytes === TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes &&
-        index + 1 < candidates.length
-      ) {
-        truncatedItems += candidates.length - index - 1;
-        break;
-      }
-    }
-    const items = newestFirst.toReversed();
+        text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
+      })),
+      older,
+    );
     const sources = eventSources(
       this.database,
       sessionId,
-      candidates.slice(0, items.length).filter((event) => !hidden.has(event)),
+      turns.slice(0, tail.items.length).filter((event) => !hidden.has(event)),
     );
-    return taskSteerTranscriptTailSchema.parse({
-      schemaVersion: 1,
-      tag: "task_steer_transcript_tail",
-      untrusted: true,
-      possiblyStale: true,
-      ingestionPolicy: "exclude",
-      order: "chronological",
-      ...(sources && { sources }),
-      items,
-      metrics: {
-        maxItems: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-        maxItemUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes,
-        maxUtf8Bytes: TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxUtf8Bytes,
-        includedItems: items.length,
-        includedUtf8Bytes,
-        truncatedItems,
-      },
-    });
+    return taskSteerTranscriptTailSchema.parse({ ...tail, ...(sources && { sources }) });
+  }
+
+  private storedTail(commandId: string) {
+    const row = this.database
+      .query<{ sessionId: string; json: string | null }, [string]>(`
+        SELECT session_id AS sessionId, transcript_tail_json AS json
+        FROM task_dispatches WHERE command_id = ?
+      `)
+      .get(commandId);
+    return row?.json ? { sessionId: row.sessionId, stored: parseStoredTail(row.json) } : undefined;
+  }
+
+  /**
+   * The transcript that a waiting task takes along. Its turns were picked when it was asked for. Ask
+   * for their words and labels right before sending, since both can have changed since.
+   */
+  transcriptTailNow(commandId: string): TaskSteerTranscriptTail | undefined {
+    const task = this.storedTail(commandId);
+    if (!task) return;
+    const { from, ...tail } = task.stored;
+    // One written before the turns were kept cannot be checked, so it gives no reply.
+    if (!from)
+      return taskSteerTranscriptTailSchema.parse({
+        ...fitTranscriptTail(
+          tail.items.toReversed().map(({ role, text }) => ({
+            role,
+            text: role === "assistant" ? REPLY_NOT_SHOWN : text,
+          })),
+          tail.metrics.truncatedItems,
+        ),
+        sources: tail.sources,
+      });
+    const cleared = readCleared(
+      this.database,
+      task.sessionId,
+      from.isSpoken ? from.callId : undefined,
+    );
+    const turns = this.database
+      .query<{ envelope_json: string }, [string, string]>(`
+        SELECT envelope_json FROM session_events
+        WHERE session_id = ? AND event_id IN (SELECT value FROM json_each(?))
+          AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+        ORDER BY sequence DESC
+      `)
+      .all(task.sessionId, JSON.stringify(from.turns))
+      .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
+      .filter(
+        (
+          event,
+        ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
+          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+          !cleared.hides(event),
+      );
+    return this.readTailInside(task.sessionId, turns, from);
   }
 
   /**
