@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import type {
   ConversationControlMessage,
+  ConversationPage,
   EventEnvelope,
   SessionCall,
   Sources,
@@ -107,8 +108,22 @@ function lock() {
 }
 
 const textOf = ({ payload }: EventEnvelope) => JSON.stringify(payload);
+/**
+ * A call without a brief has none, whether or not one can still be asked for. That changes with the
+ * last words of the call and with a Reset, and a device that asks in vain gets the card again.
+ */
 const cardOf = ({ callId, brief, answers }: SessionCall) =>
-  JSON.stringify([callId, brief, answers]);
+  JSON.stringify([callId, brief.state === "missing" ? { state: "none" } : brief, answers]);
+
+/** Each leg has its events in their order and none twice, also after what came before. */
+function expectInOrder(events: readonly EventEnvelope[], last = new Map<string, number>()) {
+  for (const { sessionId, sequence } of events) {
+    expect(sequence).toBeGreaterThan(last.get(sessionId) ?? 0);
+    last.set(sessionId, sequence);
+  }
+}
+const expectOnce = (names: readonly string[]) =>
+  expect(names.filter((name, index) => names.indexOf(name) !== index)).toEqual([]);
 
 /** The chat of a device, as its app keeps it. */
 class Device {
@@ -117,6 +132,8 @@ class Device {
   readonly events = new Map<string, string>();
   readonly cards = new Map<string, string>();
   #through: string | undefined;
+  /** The last event of each leg that it was told of on this connection. */
+  readonly #told = new Map<string, number>();
 
   constructor(
     readonly reader: Reader,
@@ -133,15 +150,19 @@ class Device {
 
   connect() {
     this.isConnected = true;
+    this.#told.clear();
     this.catchUp();
     return this;
   }
 
   /** Reads what it missed, or everything if that no longer is enough. */
   catchUp() {
+    const came = new Map<string, number>();
     for (let hasMore = this.#through !== undefined; hasMore;) {
       const updates = conversation.updates(this.reader, this.#through!);
       if (updates.state !== "current") break;
+      expectInOrder(updates.events, came);
+      expectOnce(updates.calls.map(({ sessionId, call }) => `${sessionId} ${call.callId}`));
       this.#add(updates.events, updates.calls);
       ({ hasMore, through: this.#through } = updates);
       if (!hasMore) return;
@@ -154,12 +175,23 @@ class Device {
     this.cards.clear();
     this.#through = undefined;
     let before: string | undefined;
+    const pages: ConversationPage[] = [];
     do {
       const page = from.page(this.reader, { before, limit: 100 });
+      pages.push(page);
+      expectInOrder(page.events);
+      expectInOrder(page.open);
       this.#add([...page.events, ...page.open], page.calls);
       this.#through ??= page.through;
       before = page.before ?? undefined;
     } while (before);
+    // A page further down can have what is still open again.
+    expectOnce(pages.flatMap(({ events }) => events.map(({ eventId }) => eventId)));
+    expectOnce(
+      pages.flatMap(({ calls }) =>
+        calls.map(({ sessionId, call }) => `${sessionId} ${call.callId}`),
+      ),
+    );
   }
 
   #add(
@@ -179,6 +211,10 @@ class Device {
    */
   open(): string[] {
     const messages = this.inbox.splice(0);
+    expectInOrder(
+      messages.flatMap((message) => (message.type === "conversation.event" ? message.event : [])),
+      this.#told,
+    );
     if (messages.some(({ type }) => type === "conversation.reload")) this.read(conversation);
     else
       for (const message of messages)
@@ -194,6 +230,13 @@ class Device {
 }
 
 const phone = () => new Device({ deviceId: PHONE }, "phone").connect();
+
+/** A thread of the Brain gets a record that is of no interest here. */
+const think = (sessionId: string, generation: number) =>
+  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${generation}`, {
+    kind: "message",
+    payload: JSON.stringify({ message: { role: "user", content: "Go on", timestamp: 1 } }),
+  });
 
 /** Says something in a leg and tells of it, as the daemon does inside of the transaction. */
 function say(
@@ -270,6 +313,37 @@ describe("a device in another leg", () => {
     await settle();
     expect(other.open()).toEqual(["reload"]);
     expect(other.events.size).toBe(0);
+  });
+
+  test("reads again once a secret was asked for before a Reset, though it is recorded later", async () => {
+    say("desk", "words");
+    reset(ledger, "desk");
+    think("desk", 2);
+    say("desk", "later");
+    const other = phone();
+    await settle();
+    other.open();
+    expect([...other.events.keys()]).toEqual(["words", "later"]);
+    const { through } = conversation.page(other.reader);
+    askForSecret(ledger, "desk", { generation: 1 });
+    expect(conversation.updates(other.reader, through)).toEqual({ state: "reload" });
+    await settle();
+    expect(other.open()).toEqual(["reload"]);
+    expect([...other.events.keys()]).toEqual(["later"]);
+  });
+
+  test("gets the events of a leg in their order, also one that was rolled back at first", async () => {
+    const other = phone();
+    abandon(() => say("desk", "first"));
+    say("desk", "second");
+    say("desk-two", "elsewhere");
+    say("desk", "first");
+    await settle();
+    expect(other.inbox).toMatchObject([
+      { event: { eventId: "second" } },
+      { event: { eventId: "first" } },
+      { event: { eventId: "elsewhere" } },
+    ]);
   });
 
   test("reads again once a Reset shows it more", async () => {
@@ -458,8 +532,82 @@ test("what is told of a turn does not follow the length of its leg", async () =>
 });
 
 /**
+ * What was typed in the legs and what is known of it, by this test's own account. It says who has to
+ * see it without asking any of the code that decides that.
+ */
+class Account {
+  readonly #typed = new Map<string, { sessionId: string; generation: number; known: Sources[] }>();
+  readonly #legs = new Map<
+    string,
+    { generation: number; isWithheld: boolean; asked: Set<number> }
+  >();
+  readonly #answers = new Map<string, { sessionId: string; callId: string; isTold: boolean }>();
+
+  leg(sessionId: string) {
+    let leg = this.#legs.get(sessionId);
+    if (!leg)
+      this.#legs.set(sessionId, (leg = { generation: 1, isWithheld: false, asked: new Set() }));
+    return leg;
+  }
+  type(sessionId: string, eventId: string) {
+    const { generation } = this.leg(sessionId);
+    this.#typed.set(eventId, { sessionId, generation, known: [] });
+  }
+  label(source: string, sources: Sources) {
+    this.#typed.get(source)?.known.push(sources);
+  }
+  reset(sessionId: string) {
+    const leg = this.leg(sessionId);
+    leg.generation++;
+    leg.isWithheld = false;
+  }
+  /** Once its verdict is in. */
+  answer(sessionId: string, callId: string, taskId: string, isTold: boolean) {
+    this.#answers.set(taskId, { sessionId, callId, isTold });
+  }
+
+  static isHeldBy({ deviceId }: Reader, sessionId: string) {
+    const holder = sessionId.startsWith("phone")
+      ? PHONE
+      : sessionId === "tablet"
+        ? TABLET
+        : undefined;
+    return holder === deviceId;
+  }
+
+  /** The typed messages that a device has to see, as long as these legs are there. */
+  typedFor(reader: Reader, legs: readonly string[]): string[] {
+    return [...this.#typed].flatMap(([eventId, { sessionId, generation, known }]) => {
+      if (!legs.includes(sessionId)) return [];
+      const leg = this.leg(sessionId);
+      const isSecret =
+        leg.asked.has(generation) || (leg.isWithheld && leg.generation === generation);
+      const isFree = known.length > 0 && known.every((sources) => Array.isArray(sources));
+      return Account.isHeldBy(reader, sessionId) || !isSecret || isFree ? eventId : [];
+    });
+  }
+
+  /** The answers that stand on cards which a device sees as they are, and those it has to see. */
+  answersFor(reader: Reader, legs: readonly string[], cards: Record<string, string>) {
+    const due = [...this.#answers].filter(([, { sessionId }]) => {
+      const { isWithheld, asked } = this.leg(sessionId);
+      return (
+        legs.includes(sessionId) &&
+        (Account.isHeldBy(reader, sessionId) || (!isWithheld && !asked.size))
+      );
+    });
+    return {
+      expected: due.flatMap(([taskId, { isTold }]) => (isTold ? taskId : [])),
+      shown: due.flatMap(([taskId, { sessionId, callId }]) =>
+        cards[`${sessionId} ${callId}`]?.includes(`"end-${taskId}"`) ? taskId : [],
+      ),
+    };
+  }
+}
+
+/**
  * Whatever happens in whatever order, each device ends up with what somebody sees who reads the
- * conversation for the first time.
+ * conversation for the first time, and that is what the account of the test says.
  */
 test.each([1, 2, 3, 4, 5, 6, 7, 8])(
   "devices agree with the ledger, whatever happens (%i)",
@@ -471,6 +619,7 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
       new Device({ deviceId: PHONE }, "phone"),
       new Device({ deviceId: TABLET }, "tablet"),
     ];
+    const account = new Account();
     const own = new Set(all.map(({ sessionId }) => sessionId));
     let legs = ["desk", "desk-two", "phone", "phone-two", "tablet"];
     const records = new CallRecords(ledger.database);
@@ -479,6 +628,7 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
     const limits: { sessionId: string; connection: string; turnId: string }[] = [];
     const deletions: (() => void)[] = [];
     const links: (() => void)[] = [];
+    const briefs: (() => void)[] = [];
     let unlock: (() => void) | undefined;
     let count = 0;
 
@@ -491,6 +641,57 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
       feed.call(sessionId, connection);
     }
     for (const sessionId of legs) call(sessionId);
+
+    /** A call that was given two answers. Which of them she told is known with its brief. */
+    function answer(sessionId: string) {
+      const connection = `call-${++count}`;
+      connectCall(ledger, sessionId, connection, new Date().toISOString());
+      connections.push({ sessionId, connection });
+      feed.call(sessionId, connection);
+      const asked = ["one", "two"].map((name) => {
+        const taskId = `asked-${count}-${name}`;
+        const text = `Answer ${pick(1_000)}`;
+        const last = ledger.sessionEventSequence(sessionId);
+        delegate(ledger, sessionId, connection, taskId, last + 3);
+        const about = { taskId, source: "operator" } as const;
+        for (const event of [
+          { type: "TaskAccepted", payload: { title: "A question" } },
+          { type: "AssistantTurnFinal", payload: { turnId: taskId, text } },
+          { type: "TaskCompleted", eventId: `end-${taskId}`, payload: { summary: text } },
+        ] as const)
+          feed.event(append(ledger, sessionId, { ...about, ...event }));
+        sources.push({ sessionId, source: taskId });
+        return taskId;
+      });
+      records.end(sessionId, connection, new Date().toISOString(), false);
+      feed.call(sessionId, connection);
+      briefs.push(() => {
+        const told = Object.fromEntries(asked.map((taskId) => [taskId, pick(2) === 1]));
+        records.saveBrief(sessionId, connection, "They talked.", told);
+        for (const taskId of asked) account.answer(sessionId, connection, taskId, told[taskId]!);
+        feed.call(sessionId, connection);
+      });
+    }
+
+    /** Something typed, which belongs to no call or request. */
+    function type(sessionId = one(legs), eventId = `typed-${++count}`) {
+      say(sessionId, eventId, { text: `Words ${pick(1_000)}` });
+      account.type(sessionId, eventId);
+      sources.push({ sessionId, source: eventId });
+      if (pick(2)) judge(sessionId, eventId, one<Sources>([[], "kept-out", [{ kind: "web" }]]));
+    }
+    function judge(sessionId: string, source: string, verdict: Sources) {
+      label(sessionId, source, verdict);
+      account.label(source, verdict);
+    }
+    function withhold(sessionId: string) {
+      ledger.conversation.withhold(sessionId);
+      account.leg(sessionId).isWithheld = true;
+    }
+    function ask(sessionId: string, generation = account.leg(sessionId).generation) {
+      askForSecret(ledger, sessionId, { generation });
+      account.leg(sessionId).asked.add(generation);
+    }
 
     /** One thing that is said or done, with what is known of it by then. */
     function speak(isKept = true) {
@@ -550,11 +751,26 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
         });
         mark(eventId);
       }
-      if (pick(12) === 0) ledger.conversation.withhold(sessionId);
+      if (pick(12) > 0) return;
+      if (isKept) withhold(sessionId);
+      else ledger.conversation.withhold(sessionId);
     }
 
     const actions: [weight: number, () => void][] = [
       [30, () => speak()],
+      [16, () => type()],
+      [
+        4,
+        () => {
+          // It is tried again after something else was said.
+          const [sessionId, eventId] = [one(legs), `typed-${++count}`];
+          abandon(() => say(sessionId, eventId));
+          type(sessionId);
+          type(sessionId, eventId);
+        },
+      ],
+      [4, () => answer(one(legs))],
+      [4, () => briefs.pop()?.()],
       [
         8,
         () => {
@@ -572,7 +788,7 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
         () => {
           const source = one(sources);
           if (source && legs.includes(source.sessionId))
-            label(source.sessionId, source.source, one<Sources>([[], "kept-out"]));
+            judge(source.sessionId, source.source, one<Sources>([[], "kept-out"]));
         },
       ],
       [
@@ -598,7 +814,22 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
             clearTurn(ledger.database, limit.sessionId, limit.connection, limit.turnId);
         },
       ],
-      [4, () => askForSecret(ledger, one(legs))],
+      [4, () => ask(one(legs))],
+      [
+        4,
+        () => {
+          // A thread can still ask for one after the Reset that ended it.
+          const sessionId = one(legs);
+          ask(sessionId, 1 + pick(account.leg(sessionId).generation));
+        },
+      ],
+      [
+        8,
+        () => {
+          const sessionId = one(legs);
+          think(sessionId, account.leg(sessionId).generation);
+        },
+      ],
       [
         2,
         () => {
@@ -610,13 +841,20 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
           recordLegReads(ledger.database, thread, [
             { pointerId, parentSessionId: other, kind: "episode", refId: "harbour" },
           ]);
-          askForSecret(ledger, sessionId);
+          ask(sessionId);
           withdrawPointer(ledger.database, pointerId);
         },
       ],
-      [3, () => ledger.conversation.withhold(one(legs))],
+      [3, () => withhold(one(legs))],
       [2, () => abandon(() => ledger.conversation.withhold(one(legs)))],
-      [4, () => reset(ledger, one(legs))],
+      [
+        4,
+        () => {
+          const sessionId = one(legs);
+          reset(ledger, sessionId);
+          account.reset(sessionId);
+        },
+      ],
       [2, () => call(one(legs))],
       [
         1,
@@ -685,6 +923,28 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
     ];
     const total = actions.reduce((sum, [weight]) => sum + weight, 0);
 
+    /** Compares the chat of a device with a first read, and that with the account of this test. */
+    function compare(step: number, device: Device) {
+      device.open();
+      const fresh = new Device(device.reader, "");
+      devices.pop();
+      fresh.read(conversationReader(ledger));
+      const [events, cards] = device.chat;
+      // The chat of its own leg comes over another way.
+      const [theirs, theirCards] = fresh.chat;
+      const sessions = sessionOfEvents();
+      for (const [eventId, text] of Object.entries(theirs!))
+        if (sessions.get(eventId) === device.sessionId) events![eventId] = text;
+      for (const [name, card] of Object.entries(theirCards!))
+        if (name.startsWith(`${device.sessionId} `)) cards![name] = card;
+      expect([step, events, cards]).toEqual([step, theirs, theirCards] as never);
+
+      const typed = Object.keys(theirs!).filter((eventId) => eventId.startsWith("typed-"));
+      expect([step, typed]).toEqual([step, account.typedFor(device.reader, legs).toSorted()]);
+      const { expected, shown } = account.answersFor(device.reader, legs, theirCards!);
+      expect([step, shown]).toEqual([step, expected]);
+    }
+
     for (let step = 0; step < 250; step++) {
       tick();
       let at = pick(total);
@@ -699,28 +959,21 @@ test.each([1, 2, 3, 4, 5, 6, 7, 8])(
 
       while (retries.length) tryAgain();
       await settle();
-      for (const device of all) {
-        if (!device.isConnected) continue;
-        device.open();
-        const fresh = new Device(device.reader, "");
-        devices.pop();
-        fresh.read(conversationReader(ledger));
-        const [events, cards] = device.chat;
-        // The chat of its own leg comes over another way.
-        const [theirs, theirCards] = fresh.chat;
-        for (const [eventId, text] of Object.entries(theirs!))
-          if (ownEvents().get(eventId) === device.sessionId) events![eventId] = text;
-        for (const [name, card] of Object.entries(theirCards!))
-          if (name.startsWith(`${device.sessionId} `)) cards![name] = card;
-        expect([step, events, cards]).toEqual([step, theirs, theirCards] as never);
-      }
+      for (const device of all) if (device.isConnected) compare(step, device);
+    }
+    await settle();
+    while (retries.length) tryAgain();
+    await settle();
+    for (const device of all) {
+      if (!device.isConnected) device.connect();
+      compare(250, device);
     }
     for (const error of errors) expect(String(error)).toContain("database is locked");
   },
 );
 
 /** The session of each event. */
-const ownEvents = () =>
+const sessionOfEvents = () =>
   new Map(
     ledger.database.query("SELECT event_id, session_id FROM session_events").values() as [
       string,

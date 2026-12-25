@@ -224,9 +224,9 @@ export class SharedView {
     this.#secrets = new SecretStretches(database);
   }
 
-  /** Takes in what is reported from now on. */
-  listen(): void {
-    onLegChanged(this.#database, (sessionId, change) => {
+  /** Takes in what is reported from now on. Returns how to stop. */
+  listen(): () => void {
+    return onLegChanged(this.#database, (sessionId, change) => {
       if (typeof change === "string" || !this.#views.has(sessionId)) return;
       let reported = this.#reported.get(sessionId);
       if (!reported)

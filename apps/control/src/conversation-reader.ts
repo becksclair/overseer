@@ -26,6 +26,7 @@ import {
 import { CHAT_MESSAGE_EVENT_SQL } from "./ledger-projections.ts";
 import { hasLegs, isShownLeg } from "./main-conversation.ts";
 import { HEARD } from "./secret-stretches.ts";
+import { canBeRolledBack, readAtOnce } from "./settled-reads.ts";
 import { indexAfter, SharedView, type LegView, type ViewedLeg } from "./shared-view.ts";
 
 /** A device of the owner, by its enrollment. The desktop has none. */
@@ -200,21 +201,22 @@ class Read {
     this.#known = known;
     this.#reader = reader;
     const conversationId = options.conversationId();
+    // SQLite looks a leg up by its name only where the query always has one.
+    const byName = sessionId === undefined ? "" : "AND leg.session_id = ?";
     this.legs =
       conversationId === undefined || !hasLegs(this.#database)
         ? []
         : this.#database
-            .query<Leg, [string, string | null]>(`
+            .query<Leg, string[]>(`
               SELECT leg.rowid AS row, leg.session_id AS sessionId,
                 s.last_event_sequence AS last, leg.withheld,
                 leg.cleared_through_sequence AS cleared, s.android_device_id AS deviceId,
                 ${HEARD("s.session_id")}
               FROM conversation_legs leg JOIN sessions s ON s.session_id = leg.session_id
-              WHERE leg.conversation_id = ?1 AND (?2 IS NULL OR leg.session_id = ?2)
-                AND ${isShownLeg("leg")}
+              WHERE leg.conversation_id = ? ${byName} AND ${isShownLeg("leg")}
               ORDER BY leg.rowid
             `)
-            .all(conversationId, sessionId ?? null);
+            .all(conversationId, ...(sessionId === undefined ? [] : [sessionId]));
   }
 
   /** What the reader gets of a leg, or undefined if that is all of it. */
@@ -591,12 +593,17 @@ class Read {
 export class ConversationReader {
   readonly #options: Options;
   readonly #known: Known;
-  #isReading = false;
+  readonly #stopListening: () => void;
 
   constructor(options: Options) {
     this.#options = options;
     this.#known = { times: new Map(), shared: new SharedView(options.database) };
-    this.#known.shared.listen();
+    this.#stopListening = this.#known.shared.listen();
+  }
+
+  /** Nothing is read after this. The ledger can go on without the reader. */
+  close(): void {
+    this.#stopListening();
   }
 
   /** Goes over the whole history once, so that the first page after a start does not have to. */
@@ -701,10 +708,9 @@ export class ConversationReader {
       if (kept.some(({ hidden }) => hidden.some((event) => this.#known.shared.isTakenBack(event))))
         return { state: "reload" };
 
+      const connected = read.connectedSince(then.calls);
       // Each part before the last one leaves these to the next.
-      const unsettled = hasMore
-        ? []
-        : [...then.open, ...next.open, ...read.connectedSince(then.calls)];
+      const unsettled = hasMore ? [] : [...then.open, ...next.open, ...connected];
       const events = read.envelopes(batch);
       const calls = kept.flatMap(({ leg, hidden }) => {
         const { sessionId, row } = leg;
@@ -715,9 +721,14 @@ export class ConversationReader {
           ),
         );
         for (const [session, callId] of unsettled) if (session === sessionId) changed.add(callId);
-        if (!then.last.has(row))
+        // The calls of a leg that is new here, but for those that the last part has anyway.
+        if (!then.last.has(row)) {
+          const later = new Set(
+            connected.flatMap(([session, callId]) => (session === sessionId ? callId : [])),
+          );
           for (const callId of read.connected().get(sessionId)?.calls.keys() ?? [])
-            changed.add(callId);
+            if (!later.has(callId)) changed.add(callId);
+        }
         return read.callsNamed(leg, changed).map((call) => ({ sessionId, call }));
       });
       const updates: ConversationUpdates = {
@@ -858,24 +869,17 @@ export class ConversationReader {
    */
   #reading<T>(reader: Reader, sessionId: string | undefined, work: (read: Read) => T): T {
     const { database } = this.#options;
-    const known =
-      database.inTransaction && !this.#isReading
-        ? { times: new Map(), shared: new SharedView(database) }
-        : this.#known;
-    const wasReading = this.#isReading;
-    this.#isReading = known === this.#known;
-    try {
-      return database.transaction(() => {
-        const read = new Read(this.#options, known, reader, sessionId);
-        if (sessionId === undefined) {
-          const sessions = new Set(read.legs.map((leg) => leg.sessionId));
-          known.shared.keepOnly(sessions);
-          for (const id of known.times.keys()) if (!sessions.has(id)) known.times.delete(id);
-        }
-        return work(read);
-      })();
-    } finally {
-      this.#isReading = wasReading;
-    }
+    const known = canBeRolledBack(database)
+      ? { times: new Map(), shared: new SharedView(database) }
+      : this.#known;
+    return readAtOnce(database, () => {
+      const read = new Read(this.#options, known, reader, sessionId);
+      if (sessionId === undefined) {
+        const sessions = new Set(read.legs.map((leg) => leg.sessionId));
+        known.shared.keepOnly(sessions);
+        for (const id of known.times.keys()) if (!sessions.has(id)) known.times.delete(id);
+      }
+      return work(read);
+    });
   }
 }

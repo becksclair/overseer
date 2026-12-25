@@ -47,22 +47,27 @@ export type StretchedLeg = {
   withheld: number;
   /** The last event before the last Reset. */
   cleared: number;
-  /** The last record of the Brain's threads, by the generation of its thread and its number there. */
-  heard: number | null;
-  heardSequence: number | null;
+  /** How far each thread of the Brain goes, as `HEARD` has it. */
+  heard: string;
 };
 
-/** The columns that say how far the threads of a session go. */
-export const HEARD = (session: string) => {
-  const last = (column: string) => `(
-    SELECT ${column} FROM brain_transcript_entries heard WHERE heard.voice_session_id = ${session}
-    ORDER BY heard.thread_generation DESC, heard.sequence DESC LIMIT 1)`;
-  return `${last("heard.thread_generation")} AS heard, ${last("heard.sequence")} AS heardSequence`;
-};
+/**
+ * The number of the last record in each thread of a session, by its generation. A thread can still
+ * get one after a Reset has begun the next.
+ */
+export const HEARD = (session: string) => `(
+  SELECT json_group_object(generation, last) FROM (
+    SELECT thread.thread_generation AS generation, (
+      SELECT max(entry.sequence) FROM brain_transcript_entries entry
+      WHERE entry.voice_session_id = thread.voice_session_id
+        AND entry.thread_generation = thread.thread_generation) AS last
+    FROM operator_thread_bindings thread WHERE thread.voice_session_id = ${session}
+  ) WHERE last IS NOT NULL) AS heard`;
 
-type Known = { generation: number; sequence: number; asked: ReadonlySet<number> };
+/** The generations in which a secret was asked for, among the records up to `heard`. */
+type Known = { heard: string; asked: ReadonlySet<number> };
 
-const NOTHING_HEARD: Known = { generation: 0, sequence: 0, asked: new Set() };
+const NOTHING_HEARD: Known = { heard: "{}", asked: new Set() };
 
 /**
  * Where in each leg a secret was opened. A Reset ends that for what comes after it, but what the
@@ -96,26 +101,27 @@ export class SecretStretches {
    * No event has to follow a request, so this goes by the records alone. They are only ever added
    * to, and what is cut from one keeps the names of its tools.
    */
-  #asked({ sessionId, heard, heardSequence }: StretchedLeg): ReadonlySet<number> {
+  #asked({ sessionId, heard }: StretchedLeg): ReadonlySet<number> {
     const known = this.#known.get(sessionId) ?? NOTHING_HEARD;
-    if (heard === null || heardSequence === null) return NOTHING_HEARD.asked;
-    if (known.generation === heard && known.sequence === heardSequence) return known.asked;
+    if (known.heard === heard) return known.asked;
     const added = this.#database
-      .query<{ generation: number }, [string, number, number, string, string, string]>(`
-        SELECT DISTINCT e.thread_generation AS generation FROM brain_transcript_entries e
-        WHERE e.voice_session_id = ? AND (e.thread_generation, e.sequence) > (?, ?)
+      .query<{ generation: number }, string[]>(`
+        SELECT DISTINCT e.thread_generation AS generation
+        FROM json_each(?) thread CROSS JOIN brain_transcript_entries e
+        WHERE e.voice_session_id = ? AND e.thread_generation = CAST(thread.key AS INTEGER)
+          AND e.sequence > COALESCE(json_extract(?, '$."' || thread.key || '"'), 0)
           AND ${ASKS_FOR_SECRET("e", "?")}
       `)
       .all(
+        heard,
         sessionId,
-        known.generation,
-        known.sequence,
+        known.heard,
         OP_RESOLVE_SECRET_TOOL_NAME,
         OP_RESOLVE_SECRET_TOOL_NAME,
         OP_RESOLVE_SECRET_TOOL_NAME,
       );
     const asked = new Set([...known.asked, ...added.map((row) => row.generation)]);
-    this.#known.set(sessionId, { generation: heard, sequence: heardSequence, asked });
+    this.#known.set(sessionId, { heard, asked });
     return asked;
   }
 
