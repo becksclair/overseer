@@ -172,6 +172,14 @@ test("does not take a right code for a slip", () => {
     for (const text of heard) expect(misread(said!, text)).toHaveLength(1);
 });
 
+test("takes another spelling of a letter's word for the same word", () => {
+  const kate = "J for Juliet, W for Whiskey, A for Alpha, K for Kilo.";
+  const marta = "Equis de Xilófono, ka de Kilo, be de Barcelona.";
+  expect(misread(kate, "Juliett, Whisky, Alfa, Kilo.")).toEqual([]);
+  expect(misread(marta, "Silófono, Quilo, Barcelona.")).toEqual([]);
+  expect(misread(kate, "Juliett, Whisky, Bravo, Kilo.")).toHaveLength(1);
+});
+
 test("hears a booking reference with few digits or none", () => {
   const kate = "It's H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango.";
   const marta = "Equis siete, ka, pe de París, te de Toledo, eme de Madrid.";

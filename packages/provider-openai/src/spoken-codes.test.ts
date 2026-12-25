@@ -34,7 +34,7 @@ test("gives each letter that a phone line garbles its word", () => {
     "Fridge 5WB2203K7 (say it as: five W, B for Bravo, two two, zero three, K seven), ticket HJK-408 (say it as: H J K, dash four zero eight)",
   );
   expect(withSpokenCodes("Nevera 5WB2203K7", "es-ES")).toBe(
-    "Nevera 5WB2203K7 (se dice así: cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres, ka siete)",
+    "Nevera 5WB2203K7 (se dice así: cinco, uve doble de Washington, be de Barcelona, dos dos, cero tres, ka de Kilo, siete)",
   );
 });
 
@@ -75,10 +75,10 @@ test("spells a code of letters only where it is marked as one", () => {
   const brief = "Rebecca's bookings: HBNVDT and CEMENT. ACME sent the cement for MARTA.";
   expect(withSpokenCodes(brief)).toBe(brief);
   expect(withMarkedCodes(brief, ["HBNVDT", "CEMENT"])).toBe(
-    "Rebecca's bookings: HBNVDT (say it as: H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango) and CEMENT (say it as: C for Charlie, E for Echo, M for Mike, E for Echo, N for November, T for Tango). ACME sent the cement for MARTA.",
+    "Rebecca's bookings: HBNVDT (say it as: H for Hotel, B for Bravo, N for November, V for Victor, D for Delta, T for Tango) and CEMENT (say it as: C for Charlie, E for Echo, M for Mike, E for Echo, N for November, T for Tango). ACME sent the cement for MARTA.",
   );
   expect(withMarkedCodes("Localizador X7KPTM.", ["X7KPTM"], "es-ES")).toBe(
-    "Localizador X7KPTM (se dice así: equis siete, ka, pe de París, te de Toledo, eme de Madrid).",
+    "Localizador X7KPTM (se dice así: equis de Xilófono, siete, ka de Kilo, pe de París, te de Toledo, eme de Madrid).",
   );
 });
 
@@ -87,28 +87,54 @@ const spelt = (code: string, codes = [code]) =>
 
 test("spells a marked code however it is written", () => {
   expect(spelt("hbn vdt")).toBe(
-    "hbn vdt (say it as: H, B for Bravo, N for November, V for Victor, D for Delta, T for Tango)",
+    "hbn \u2060vdt (say it as: H for Hotel, B for Bravo, N for November, V for Victor, D for Delta, T for Tango)",
   );
   expect(spelt("#AB/1234")).toBe(
     "#AB/1234 (say it as: A, B for Bravo, slash, one two, three four)",
   );
   expect(spelt("HB/VD", ["HB", "VD"])).toBe(
-    "HB (say it as: H, B for Bravo)/VD (say it as: V for Victor, D for Delta)",
+    "HB (say it as: H for Hotel, B for Bravo)/VD (say it as: V for Victor, D for Delta)",
   );
-  expect(spelt("Iberia/HBK", ["HBK"])).toBe("Iberia/HBK (say it as: H, B for Bravo, K)");
+  expect(spelt("Iberia/HBK", ["HBK"])).toBe(
+    "Iberia/HBK (say it as: H for Hotel, B for Bravo, K for Kilo)",
+  );
   expect(spelt("ES0021000000000001AA0F")).toContain("(say it as: E for Echo, S for Sierra,");
   expect(spelt("RES-408")).toBe(withSpokenCodes("RES-408"));
+  // A no-break space from a web page is no part of a code.
+  expect(withSpokenCodes("Pedido\u00a000745218\u00a0(pagado)")).toContain("(say it as: zero zero");
+  expect(withMarkedCodes("PNR\u00a0HBNVDT", ["HBNVDT"])).toContain("(say it as: H for Hotel,");
   expect(spelt("+44 20 7946 0001")).toContain("(say it as: plus four four,");
-  for (const code of ["123456 HBN", "0075 1234", "AB1234 567890"])
+  for (const code of ["123456 HBN", "123456 hbn", "123456 HBN/2", "0075 1234", "AB1234 567890"])
     expect(withSpokenCodes(spelt(code))).toBe(spelt(code));
-  for (const code of ["PEÑA", "(+*", "AB_12", "AB.123", "A+", "https://example.com/HBK"])
+  for (const code of ["PEÑA", "(+*", "AB_12", "AB.123", "A+", "+AB123", "https://example.com/HBK"])
     expect(spelt(code, [code, "HBK"])).toBe(code);
   for (const other of ["HBKS", "HBK@example.com", "HBK-123456", "€4567.50"])
     expect(spelt(other, ["HBK", "4567"])).toBe(other);
+});
+
+test("gives every letter a word in a code that is mostly letters", () => {
+  expect(spelt("VE3GDP")).toBe(
+    "VE3GDP (say it as: V for Victor, E for Echo, three, G for Golf, D for Delta, P for Papa)",
+  );
+  expect(spelt("QAUXBL")).toBe(
+    "QAUXBL (say it as: Q for Quebec, A for Alpha, U for Uniform, X for X-ray, B for Bravo, L for Lima)",
+  );
+  // These come through without words, and an order number is mostly digits.
+  expect(spelt("KLXJRQ")).toBe("KLXJRQ (say it as: K L X J R Q)");
+  expect(spelt("5WB2203K7")).toContain("five W, B for Bravo, two two");
+  for (const letter of "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    for (const language of ["en", "es-ES"] as const) {
+      const words = withMarkedCodes(`${letter}TT`, [`${letter}TT`], language);
+      const [, word = ""] = / (?:for|de) (\p{Lu}[\p{L}-]+)/u.exec(words)!;
+      expect(word.normalize("NFD")[0]).toBe(letter);
+    }
 });
 
 test("puts the words beside a code once", () => {
   const marked = withMarkedCodes("Order 5WB2203K7, booking B4DV2N.", ["5WB2203K7", "B4DV2N"]);
   expect(marked.match(/say it as/g)).toHaveLength(2);
   expect(withSpokenCodes(marked)).toBe(marked);
+  expect(
+    withSpokenCodes(withMarkedCodes("Booking 00745218 PNR HBNVDT", ["HBNVDT"])).match(/say it as/g),
+  ).toHaveLength(2);
 });

@@ -62,7 +62,9 @@ export const SPANISH_LETTERS = new Map(
   ),
 );
 
-const byInitial = (words: string) => new Map(words.split(" ").map((word) => [word[0]!, word]));
+const byInitial = (words: string) =>
+  new Map(words.split(" ").map((word) => [plainLetter(word[0]!), word]));
+const plainLetter = (letter: string) => letter.normalize("NFD")[0]!;
 /**
  * A word for each letter that a phone line turns into another: said bare, GTC came out as GPC and
  * MNF as MNS. With its word beside it, the letter survives even when its own name does not.
@@ -72,15 +74,31 @@ const LETTER_WORDS: Record<VoiceLocale, Map<string, string>> = {
     "Bravo Charlie Delta Echo Foxtrot Golf Mike November Papa Sierra Tango Victor Zulu",
   ),
   "es-ES": byInitial(
-    "Barcelona Cáceres Dinamarca España Francia Granada Madrid Navarra París Sevilla Toledo Valencia Washington",
+    "Barcelona Cáceres Dinamarca España Francia Granada Kilo Madrid Navarra París Sevilla Toledo Valencia Washington",
+  ),
+};
+
+/**
+ * The other letters come through on their own, but not between words: "H, B for Bravo" was heard as
+ * "H for Bravo", and "K, P for Papa" as "K for Papa". So a code that is mostly letters has a word
+ * for each of them.
+ */
+const OTHER_WORDS: Record<VoiceLocale, Map<string, string>> = {
+  en: byInitial(
+    "Alpha Hotel India Juliet Kilo Lima Oscar Quebec Romeo Uniform Whiskey X-ray Yankee",
+  ),
+  "es-ES": byInitial(
+    "Ávila Huelva Italia Jaén Lugo Oviedo Quito Roma Uruguay Xilófono Yate Zaragoza",
   ),
 };
 
 /** Web and email addresses, and paths. Codes inside them are not read out on their own. */
 const ADDRESS = String.raw`(?<!\S)\S*(?:://|@|/)\S*`;
+/** An invisible sign that holds a marked code together where it is written with a space. */
+const JOINER = "\u2060";
 /** Not an amount, or part of a longer word or code. */
-const STARTS = String.raw`(?<![\p{L}\p{N}_.,+-]|[€$£] ?)`;
-const ENDS = String.raw`(?![\p{L}\p{N}_%€$£]|[.,:]\d|-[\p{L}\d]| ?(?:€|%|EUR\b|euros?\b))`;
+const STARTS = String.raw`(?<![\p{L}\p{N}_.,+${JOINER}-]|[€$£] ?)`;
+const ENDS = String.raw`(?![\p{L}\p{N}_%€$£]| ?${JOINER}|[.,:]\d|-[\p{L}\d]| ?(?:€|%|EUR\b|euros?\b))`;
 /** A phone number, or a run of capitals, digits and hyphens. */
 const CODE = String.raw`${STARTS}(?:\+?\d{2,4}(?: \d{2,4}){2,4}|\+\d{1,3} ?\d{6,12}|[A-Z0-9]+(?:-[A-Z0-9]+)*)${ENDS}`;
 const TOKENS = new RegExp(`${ADDRESS}|(${CODE})`, "gu");
@@ -145,13 +163,15 @@ function isCode(token: string): boolean {
 }
 
 /** A group as it is said. A letter with its word stands on its own: "five, B for Bravo". */
-function aloud(group: string, locale: VoiceLocale): string {
+function aloud(group: string, locale: VoiceLocale, lettered: boolean): string {
   const { words, spelled } = SPOKEN[locale];
   let said = "";
   let apart = false;
   for (const character of group) {
     const name = words[character] ?? character;
-    const word = LETTER_WORDS[locale].get(character);
+    const word =
+      LETTER_WORDS[locale].get(character) ??
+      (lettered ? OTHER_WORDS[locale].get(character) : undefined);
     if (said) said += word || apart ? ", " : " ";
     said += word ? spelled(name, word) : name;
     apart = word !== undefined;
@@ -179,7 +199,9 @@ export function withMarkedCodes(
   // A sign without a name would be left out, and the words would then be another code.
   const signs = new Map(
     codes.flatMap((code): [string, string][] => {
-      const plain = /^#?(\+?[A-Z0-9]+(?:[ /-][A-Z0-9]+)*)$/u.exec(code.toUpperCase())?.[1];
+      const plain = /^#?((?:\+(?=\d))?[A-Z0-9]+(?:[ /-][A-Z0-9]+)*)$/u.exec(
+        code.toUpperCase(),
+      )?.[1];
       return plain ? [[code, plain.replaceAll("/", " / ")]] : [];
     }),
   );
@@ -192,7 +214,11 @@ export function withMarkedCodes(
     .join("|");
   const marked = new RegExp(String.raw`(?<!\S)\S*(?:://|@)\S*|${STARTS}(${written})${ENDS}`, "gu");
   return text.replaceAll(marked, (match, code: string | undefined, at: number) =>
-    code ? withWords(text, at, code, signs.get(code)!, locale) : match,
+    code
+      ? withWords(text, at, code, signs.get(code)!, locale).replace(code, (found) =>
+          found.replaceAll(" ", ` ${JOINER}`),
+        )
+      : match,
   );
 }
 
@@ -205,9 +231,11 @@ function withWords(
   locale: VoiceLocale,
 ): string {
   const { label } = SPOKEN[locale];
-  // A marked code can go on after a space, with its words at the end.
-  const [rest] = /^(?: [A-Z0-9-]+)*/u.exec(text.slice(at + code.length))!;
-  if (text.startsWith(` (${label}: `, at + code.length + rest.length)) return code;
-  const said = groups(signs).map((group) => aloud(group, locale));
+  if (text.startsWith(` (${label}: `, at + code.length)) return code;
+  const letters = signs.replaceAll(/[^A-Z]/gu, "");
+  const lettered =
+    letters.length > signs.replaceAll(/\D/gu, "").length &&
+    [...letters].some((letter) => LETTER_WORDS[locale].has(letter));
+  const said = groups(signs).map((group) => aloud(group, locale, lettered));
   return `${code} (${label}: ${said.join(", ")})`;
 }

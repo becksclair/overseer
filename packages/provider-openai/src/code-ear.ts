@@ -135,7 +135,18 @@ function numberAt(
 }
 
 /** X-ray, Xray and "x ray" are one word. */
-const plain = (word: string) => word.toLowerCase().replace(/[\s-]/gu, "");
+/** Other ways to write some of the words that go with a letter, without accents. */
+const SAME_WORD: Record<string, string> = {
+  alfa: "alpha",
+  juliett: "juliet",
+  whisky: "whiskey",
+  quilo: "kilo",
+  silofono: "xilofono",
+};
+const plain = (word: string) => {
+  const written = word.toLowerCase().replace(/[\s-]/gu, "");
+  return SAME_WORD[written] ?? written;
+};
 const SPELLED_BY = /^(?:for|like|de|como)$/u;
 /**
  * The letters a word at `index` stands for: "RES", "uve doble", "eme de Madrid". The last of them
