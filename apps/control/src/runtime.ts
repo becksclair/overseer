@@ -59,7 +59,7 @@ import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { linkWork, unlinkWork } from "./main-conversation.ts";
+import { keepsTaskOut, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -2199,8 +2199,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const event of ledger.replay(sessionId, 0).events) {
       if (throughSequence !== undefined && event.sequence > throughSequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
-        excludedTaskIds.add(event.taskId);
-        tasksById.delete(event.taskId);
+        if (keepsTaskOut(event)) {
+          excludedTaskIds.add(event.taskId);
+          tasksById.delete(event.taskId);
+        }
         continue;
       }
       // A job asked for before the call can finish or fail during it, and needs its name.

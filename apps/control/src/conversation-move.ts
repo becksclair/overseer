@@ -7,7 +7,7 @@ import {
   createConversationTables,
   createMainConversation,
   EVENT_TASK,
-  EXCLUDED,
+  KEEPS_TASK_OUT,
   hasMainConversation,
   isPhoneLineSessionId,
   linkWork,
@@ -244,7 +244,7 @@ function linkEarlierWork(database: Database, sessionId: string): void {
           -- What was already private when the call ended was left out of its recap.
           WHERE found.source IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
-            WHERE hidden.session_id = r.voice_session_id AND ${EXCLUDED("hidden")}
+            WHERE hidden.session_id = r.voice_session_id AND ${KEEPS_TASK_OUT("hidden")}
               AND hidden.created_at <= r.ended_at
               AND found.source IN (hidden.event_id, ${EVENT_TASK("hidden")}))
         `)

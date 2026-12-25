@@ -226,6 +226,13 @@ test("a recap is told to nobody once a task in it is kept out of memory", async 
     ["paddle", "Compare paddles"],
   ] as const)
     append(ledger, "voice-1", { type: "TaskAccepted", payload: { title }, taskId });
+  // What she shows for a task is hidden by itself, and takes nothing else along.
+  append(ledger, "voice-1", {
+    type: "TaskDisplay",
+    payload: { text: "", assets: [] },
+    taskId: "kayak",
+    ingestionPolicy: "exclude",
+  });
   await openAiCall(runtime, "DELETE", { connectionEpoch });
 
   const briefed = async () => {

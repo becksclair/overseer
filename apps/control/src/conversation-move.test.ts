@@ -17,6 +17,7 @@ import { Ledger } from "./ledger.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
+  append,
   excludeTask,
   exchange,
   pointerTools,
@@ -51,6 +52,17 @@ const texts = (ledger: Ledger) =>
   ledger.database
     .query("SELECT session_id, text FROM archived_transcripts ORDER BY session_id")
     .all();
+
+/** What is stored of each pointer and archive, without the identities the move made up. */
+const stored = (ledger: Ledger) => ({
+  pointers: ledger.database
+    .query(`
+      SELECT parent_session_id, kind, ref_id, title, summary, kept_out FROM context_pointers
+      ORDER BY parent_session_id, kind, ref_id
+    `)
+    .all(),
+  texts: texts(ledger),
+});
 
 function using<T>(path: string, read: (ledger: Ledger) => T): T {
   const ledger = new Ledger(path);
@@ -347,6 +359,37 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     } finally {
       ledger.close();
     }
+  });
+
+  test("what was hidden only for what it showed comes back with the upgrade", () => {
+    const { path } = oldLedger();
+    const expected = using(path, (ledger) => {
+      append(ledger, "kate-pending", {
+        type: "TaskDisplay",
+        payload: { text: "", assets: [] },
+        taskId: "task-kayak",
+        ingestionPolicy: "exclude",
+      });
+      excludeTask(ledger, "kate-queued", "task-trampoline");
+      excludeTask(ledger, "kate-helpers", "task-later");
+      const current = stored(ledger);
+      // As schema 83 left it: the display hid the recap and the archive of its session.
+      ledger.database.exec(`
+        UPDATE context_pointers SET kept_out = 1 WHERE pointer_id = 'ptr_kayak0000001';
+        UPDATE context_pointers SET summary = 'Without the request'
+          WHERE parent_session_id = 'kate-pending' AND kind = 'archived_session';
+        DELETE FROM archived_transcripts WHERE session_id = 'kate-pending';
+        PRAGMA user_version = 83;
+      `);
+      return current;
+    });
+
+    using(path, (ledger) => {
+      expect(stored(ledger)).toEqual(expected);
+      expect(JSON.stringify(expected.texts)).toContain("Order the crimson kayak");
+      expect(JSON.stringify(expected.texts)).not.toContain("trampoline");
+      expect(expected.pointers).toContainEqual(expect.objectContaining({ kept_out: 1 }));
+    });
   });
 
   test("a task that a test adds never has the ID of an old one", () => {

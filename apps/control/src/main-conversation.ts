@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import type { EventEnvelope } from "@overseer/protocol";
 import {
   createLegReads,
   inOneTransaction,
@@ -24,16 +25,30 @@ export const EXCLUDED = (event: string) =>
   `json_extract(${event}.envelope_json, '$.ingestionPolicy') = 'exclude'`;
 
 /**
- * Whether an event may be read outside its own session. One event kept out of memory keeps out its
- * whole task. Expects the event and its leg under these names. The index is named because SQLite
- * would otherwise read the whole session again for every event.
+ * Whether an event keeps its whole task out of what is read elsewhere. What a task shows is always
+ * marked, for itself alone: the display, or the note in its place when nothing could be shown.
+ */
+export const KEEPS_TASK_OUT = (event: string) => `${EXCLUDED(event)}
+  AND ${event}.event_type <> 'TaskDisplay'
+  AND NOT (${event}.event_type = 'TaskProgress' AND ${event}.event_id GLOB '*:display')`;
+
+/** The same for an event that was read. */
+export const keepsTaskOut = (event: EventEnvelope) =>
+  event.ingestionPolicy === "exclude" &&
+  event.type !== "TaskDisplay" &&
+  !(event.type === "TaskProgress" && event.eventId.endsWith(":display"));
+
+/**
+ * Whether an event may be read outside its own session: not if it is kept out of memory itself, or
+ * something of its task keeps the task out. Expects the event and its leg under these names. The
+ * index is named because SQLite would otherwise read the whole session again for every event.
  */
 export const isSharedEvent = (event: string, leg: string) => `
   ${leg}.withheld = 0 AND ${event}.sequence > ${leg}.cleared_through_sequence
   AND json_extract(${event}.envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
   AND NOT EXISTS (SELECT 1
     FROM session_events private_event INDEXED BY session_events_kept_out
-    WHERE private_event.session_id = ${event}.session_id AND ${EXCLUDED("private_event")}
+    WHERE private_event.session_id = ${event}.session_id AND ${KEEPS_TASK_OUT("private_event")}
       AND ${EVENT_TASK("private_event")} = ${EVENT_TASK(event)})`;
 
 /**
@@ -58,7 +73,7 @@ export const isPrivateWork = (
   WHERE w.session_id = ${sessionId} AND w.kind = ${kind} AND w.ref_id = ${refId} AND ${among} AND (
     w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
     OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
-      WHERE hidden.session_id = w.session_id AND ${EXCLUDED("hidden")}
+      WHERE hidden.session_id = w.session_id AND ${KEEPS_TASK_OUT("hidden")}
         AND ${EVENT_TASK("hidden")} = w.source)))`;
 
 /** The same for a pointer, given its own columns. */

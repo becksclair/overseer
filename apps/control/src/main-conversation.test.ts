@@ -859,3 +859,97 @@ describe("shared history", () => {
       expect(() => ledger.conversationHistory({ kind: "admin" }, { limit })).toThrow("limit");
   });
 });
+
+/** What another session hears of that call, and what its own session takes into a fork. */
+async function told(epoch: number, pointerId: string) {
+  const { threadGeneration, contextEpoch } = ledger.operatorGeneration("monday")!;
+  const { snapshot } = ledger.captureContextSnapshot({
+    snapshotId: `snapshot-${threadGeneration}`,
+    voiceSessionId: "monday",
+    connectionEpoch: epoch,
+    expectedThreadGeneration: threadGeneration,
+    expectedContextEpoch: contextEpoch,
+  });
+  return {
+    history: historyText().join("\n"),
+    recap: JSON.stringify(await pointerTools(ledger, "friday").peek(pointerId)),
+    snapshot: JSON.stringify(snapshot.tasks),
+  };
+}
+
+describe("showing something", () => {
+  const caption = "The marzipan manual";
+  const shown = {
+    "a file she picked": {
+      eventId: "shown:manual",
+      type: "TaskDisplay",
+      payload: { text: caption, assets: [] },
+    },
+    "a picture from the coding thread": {
+      eventId: "t3:manual:display",
+      type: "TaskDisplay",
+      payload: { text: caption, assets: [] },
+    },
+    "the note for what could not be shown": {
+      eventId: "t3:manual:display",
+      type: "TaskProgress",
+      payload: { message: `${caption} (unavailable)` },
+    },
+  };
+
+  /** A call of `monday` with one request that showed something, and the recap of that call. */
+  function showManual(display: (typeof shown)[keyof typeof shown]) {
+    const epoch = startSession(ledger, "monday");
+    startSession(ledger, "friday");
+    const from = new Date(Date.now() - 1_000).toISOString();
+    append(ledger, "monday", {
+      type: "TaskAccepted",
+      payload: {
+        title: "Find the beekeeping manual",
+        submission: { text: "Find the beekeeping manual", attachments: [] },
+      },
+      taskId: "manual",
+    });
+    append(ledger, "monday", {
+      ...display,
+      taskId: "manual",
+      ingestionPolicy: "exclude",
+    } as never);
+    for (const [type, payload] of [
+      ["AssistantTurnFinal", { turnId: "manual-turn", text: "The manual is on your screen." }],
+      ["TaskCompleted", { summary: "Showed the beekeeping manual." }],
+    ] as const)
+      append(ledger, "monday", { type, payload, taskId: "manual" } as never);
+    const call = saveCall(ledger, "monday", "beekeeping", { at: from });
+    linkWork(ledger.database, { sessionId: "monday", kind: "episode", refId: call.refId }, [
+      "manual",
+    ]);
+    ledger.database.run("UPDATE context_pointers SET completed_at = ? WHERE pointer_id = ?", [
+      new Date(Date.now() + 1_000).toISOString(),
+      call.pointerId,
+    ]);
+    return { epoch, call };
+  }
+
+  test.each(Object.keys(shown) as (keyof typeof shown)[])(
+    "%s is hidden alone, and the request it belongs to is not",
+    async (name) => {
+      const { epoch, call } = showManual(shown[name]);
+
+      const { history, recap, snapshot } = await told(epoch, call.pointerId);
+      expect(history).toContain("Find the beekeeping manual");
+      expect(history).toContain("The manual is on your screen.");
+      expect(recap).toContain("Showed the beekeeping manual.");
+      expect(snapshot).toContain("Showed the beekeeping manual.");
+      expect([history, recap, snapshot].join()).not.toContain("marzipan");
+    },
+  );
+
+  test("a task that is kept out stays out, whatever it showed", async () => {
+    const { epoch, call } = showManual(shown["a file she picked"]);
+    excludeTask(ledger, "monday", "manual");
+
+    const { history, recap, snapshot } = await told(epoch, call.pointerId);
+    expect([history, recap, snapshot].join()).not.toContain("manual");
+  });
+});

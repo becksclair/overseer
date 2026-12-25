@@ -29,6 +29,7 @@ import {
   type PointerSalienceTier,
 } from "./context-pointers.ts";
 import { readArchivedText } from "./conversation-archive.ts";
+import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
 import { lentSources } from "./source-labels.ts";
@@ -1217,15 +1218,14 @@ export function createSqliteContextPointerResolvers(options: {
     let hasProviderScopedEvents = false;
 
     if (tableExists("session_events")) {
-      // Collect every taskId tainted by ANY excluded event in this session so partial task outcomes never leak.
+      // The tasks of this session that are kept out whole, so partial task outcomes never leak.
       const excludedTaskIds = new Set<string>();
       const taintedTaskRows = options.database
         .query<{ task_id: string | null }, [string]>(
-          `SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
-           FROM session_events
-           WHERE session_id = ?
-             AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') = 'exclude'
-             AND json_extract(envelope_json, '$.taskId') IS NOT NULL`,
+          `SELECT DISTINCT ${EVENT_TASK("e")} AS task_id
+           FROM session_events e
+           WHERE e.session_id = ? AND ${KEEPS_TASK_OUT("e")}
+             AND ${EVENT_TASK("e")} IS NOT NULL`,
         )
         .all(sessionId);
       for (const row of taintedTaskRows) {
