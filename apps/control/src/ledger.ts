@@ -7572,6 +7572,7 @@ export class Ledger {
       if (!taskState) throw new Error("Unable to count snapshot tasks");
       const snapshot = this.buildContextSnapshot(
         request,
+        boundary,
         session.last_event_sequence,
         dialogueRows,
         dialogueCount,
@@ -7657,8 +7658,23 @@ export class Ledger {
     return { session, boundary: row.context_start_sequence };
   }
 
+  private hasUserTurnBetween(sessionId: string, after: number, before: number): boolean {
+    return (
+      this.database
+        .query<{ found: number }, [string, number, number]>(`
+          SELECT 1 AS found FROM session_events
+          WHERE session_id = ? AND sequence > ? AND sequence < ?
+            AND event_type = 'UserTurnFinal'
+            AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') != 'exclude'
+          LIMIT 1
+        `)
+        .get(sessionId, after, before) !== null
+    );
+  }
+
   private buildContextSnapshot(
     request: ContextSnapshotRequest,
+    boundary: number,
     capturedThroughSequence: number,
     dialogueEvents: EventEnvelope[],
     dialogueCount: number,
@@ -7671,26 +7687,31 @@ export class Ledger {
     );
     const dialogue: ContextSnapshot["dialogue"] = [];
     let dialogueBytes = 0;
-    let dialogueTruncated = dialogueCount - dialogueCandidates.length;
-    for (const [index, event] of dialogueCandidates.entries()) {
-      if (dialogue.length >= CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems) {
-        dialogueTruncated += dialogueCandidates.length - index;
-        break;
-      }
+    let shortened: ContextSnapshot["dialogue"][number] | undefined;
+    for (const event of dialogueCandidates.slice(0, CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems)) {
       const remaining = CONTEXT_SNAPSHOT_LIMITS.dialogue.maxUtf8Bytes - dialogueBytes;
-      if (remaining <= 0) {
-        dialogueTruncated += dialogueCandidates.length - index;
-        break;
-      }
+      if (remaining <= 0) break;
       const text = truncateUtf8(event.payload.text, remaining);
-      if (text !== event.payload.text) dialogueTruncated += 1;
-      dialogue.push({
+      const item = {
         sequence: event.sequence,
-        role: event.type === "UserTurnFinal" ? "user" : "assistant",
+        role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
         text,
-      });
+      };
+      if (text !== event.payload.text) shortened = item;
+      dialogue.push(item);
       dialogueBytes += utf8Bytes(text);
     }
+    // The budget can cut between a question and its answer. Leave the answer out with it.
+    const oldest = dialogue.at(-1);
+    const oldestUser = dialogue.findLastIndex(({ role }) => role === "user");
+    if (
+      oldest?.role === "assistant" &&
+      oldestUser >= 0 &&
+      this.hasUserTurnBetween(request.voiceSessionId, boundary, oldest.sequence)
+    )
+      for (const { text } of dialogue.splice(oldestUser + 1)) dialogueBytes -= utf8Bytes(text);
+    const dialogueTruncated =
+      dialogueCount - dialogue.length + (shortened && dialogue.includes(shortened) ? 1 : 0);
 
     const tasks: ContextSnapshot["tasks"] = [];
     let taskBytes = 0;

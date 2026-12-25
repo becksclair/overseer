@@ -2764,7 +2764,7 @@ describe("brain driver", () => {
           send() {},
           close() {},
         }),
-        // Exercise the common order where the assistant logs first.
+        // Exercise the common order where the assistant finishes first.
         timing: {
           userTurnGapMs: 20,
           assistantTurnGapMs: 5,
@@ -2831,8 +2831,8 @@ describe("brain driver", () => {
           .replay(sessionId, 0)
           .events.filter((e) => e.eventId.startsWith("voice:"));
         expect(turns.map((e) => e.eventId)).toEqual([
-          "voice:synthetic-provider:assistant:160",
           "voice:synthetic-provider:user:100",
+          "voice:synthetic-provider:assistant:160",
         ]);
         expect(turns.map((e) => e.ingestionPolicy)).toEqual(["eligible", "eligible"]);
         expect(queued()).toHaveLength(0);

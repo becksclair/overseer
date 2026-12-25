@@ -496,6 +496,48 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
+  test.each([
+    ["the number of turns", "", 11],
+    ["their size", "é".repeat(500), 11],
+  ])("never cuts between a question and its answer because of %s", (_limit, padding, most) => {
+    const ledger = t3Ledger(":memory:");
+    const epoch = startBoundSession(
+      ledger,
+      "session-1",
+      "openai",
+      "desktop",
+      operatorBinding("session-1", "opencode-1"),
+      DEFAULT_VOICE_SETTINGS,
+    );
+    const say = (role: "User" | "Assistant", text: string) =>
+      ledger.appendEvent("session-1", epoch, {
+        eventId: `${role}-${text}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        type: `${role}TurnFinal`,
+        payload: { turnId: `${role}-${text}`, text: text + padding },
+      });
+    const roles = (snapshotId: string) => {
+      const { dialogue, metrics } = ledger.captureContextSnapshot(
+        snapshotRequest(epoch, { snapshotId }),
+      ).snapshot;
+      return { roles: dialogue.map(({ role }) => role), metrics: metrics.dialogue };
+    };
+    say("Assistant", "greeting");
+    say("User", "0");
+    // Something she says on her own is kept while nothing before it was cut.
+    expect(roles("start").roles).toEqual(["user", "assistant"]);
+    for (let index = 1; index <= 7; index++) {
+      say("Assistant", `${index}`);
+      say("User", `${index}`);
+    }
+    const cut = roles("cut");
+    expect(cut.roles.at(-1)).toBe("user");
+    expect(cut.roles).toHaveLength(most);
+    expect(cut.metrics).toMatchObject({ includedItems: most, truncatedItems: 16 - most });
+    ledger.close();
+  });
+
   test("projects failed and cancelled tasks without their unsafe payload text", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(

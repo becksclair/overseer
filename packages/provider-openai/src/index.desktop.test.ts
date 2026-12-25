@@ -55,6 +55,7 @@ async function fixture(
     /** The judge's raw choice, when it differs from the intent it maps to. */
     answer: undefined as string | undefined,
     waiting: undefined as "approval" | "question" | undefined,
+    screen: "unsure" as "ordinary" | "screen" | "unsure",
   };
   const statuses: Parameters<NonNullable<LiveGatewayOptions["onDesktopStatus"]>>[0][] = [];
   const turns: LiveTurn[] = [];
@@ -121,6 +122,7 @@ async function fixture(
         request.onAnswer?.({ choice: state.answer, confidence: 1, probabilities: {} });
       return state.classify ? state.classify(request) : state.intent;
     },
+    judgeScreen: async () => state.screen,
   });
   calls.push(gateway);
   await gateway.createCall({
@@ -4484,4 +4486,48 @@ test("superseded desktop predecessor hangup still emits end_voice_call via the s
   expect(
     f.sent.some((msg) => msg.type === "session.thinking.append" && msg.delegation_id === "hang-2"),
   ).toBe(true);
+});
+
+for (const screen of ["ordinary", "screen"] as const)
+  for (const mode of ["read", "on"] as const)
+    for (const hungUp of [false, true])
+      test(`words the judge fails on follow the screen judge, with her answer after them (${screen}, ${mode}, ${hungUp ? "hung up" : "during the call"})`, async () => {
+        const f = await fixture(mode, "desktop", 15, 12, 120_000, 40);
+        // The classifier failed: unsure, without an answer.
+        f.state.intent = "unsure";
+        f.state.screen = screen;
+        f.emit({
+          type: "session.input_transcript.delta",
+          delta: "My sister lands on Friday.",
+          start_ms: 100,
+          end_ms: 200,
+        });
+        f.emit({
+          type: "session.output_transcript.delta",
+          delta: "Oh, lovely.",
+          start_ms: 300,
+          end_ms: 400,
+        });
+        await Bun.sleep(25);
+        expect(f.turns).toEqual([]);
+        if (hungUp) await f.gateway.closeCall(session.voiceSessionId, { hungUp });
+        else await Bun.sleep(80);
+        const kept = f.turns.filter(({ visual }) => !visual).map(({ text }) => text);
+        expect(kept).toEqual(
+          screen === "ordinary" ? ["My sister lands on Friday.", "Oh, lovely."] : [],
+        );
+        expect(f.work).toEqual([]);
+      });
+
+test("her answer goes with words that a change of Computer Use throws away", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 60);
+  f.emit({ type: "session.input_audio.speech_started" });
+  f.speak("Open the COBALT file");
+  f.emit({ type: "session.output_transcript.delta", delta: "COBALT, on it.", start_ms: 300 });
+  await Bun.sleep(25);
+  f.state.mode = undefined;
+  f.state.epoch++;
+  f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  await Bun.sleep(80);
+  expect(f.turns.filter(({ visual }) => !visual)).toEqual([]);
 });
