@@ -401,6 +401,17 @@ button:active:not(:disabled) {
 .chat-drawer:not([data-mode="split"]) .plan-checklist[data-collapsed] {
   max-width: calc(50vw - 3.25rem);
 }
+.chat-drawer__title {
+  top: 4px;
+}
+.chat-drawer[data-open="true"]:not([data-mode="split"]):has(#search-chat:not([hidden])) {
+  .plan-checklist-host:has([data-collapsed]) {
+    left: calc(max(0.75rem, env(safe-area-inset-left)) + 0.4rem + 44px);
+  }
+  .plan-checklist[data-collapsed] {
+    max-width: calc(50vw - 3.65rem - 44px);
+  }
+}
 .chat-drawer[data-open="true"]:not([data-mode="split"]) #unlock-phone-call {
   position: static;
   flex: none;

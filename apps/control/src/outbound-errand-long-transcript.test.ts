@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -172,7 +173,7 @@ async function createLongCallFixture() {
     events,
   });
   if (!wrapUp) throw new Error("Expected long call wrap-up result");
-  return { ledger, orchestrator, dialed, wrapUp, events, longTurnText };
+  return { ledger, dbPath, orchestrator, dialed, wrapUp, events, longTurnText };
 }
 
 describe("outbound errand long transcript preservation with SQLite", () => {
@@ -261,6 +262,27 @@ describe("outbound errand long transcript preservation with SQLite", () => {
     );
     expect(purged.purgedInboxCount).toBe(1);
     expect(ledger.phoneErrands.listInboxItems({ includeExpired: true })).toHaveLength(0);
+  });
+
+  test("the scrubbed transcript exists in its inbox item only, and is gone with it", async () => {
+    const { ledger, dbPath } = await createLongCallFixture();
+    const database = new Database(dbPath, { readonly: true });
+    cleanups.push(() => database.close());
+    const tables = database
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
+      .all();
+    // Prompts, recaps, pointers and memory are made from the others.
+    const holding = (words: string) =>
+      tables
+        .map(({ name }) => name)
+        .filter((name) =>
+          JSON.stringify(database.query(`SELECT * FROM "${name}"`).all()).includes(words),
+        );
+    expect(holding("Seguimiento 100 sin cambios.")).toEqual(["phone_inbox_items"]);
+    ledger.phoneErrands.removeInboxItem(
+      ledger.phoneErrands.listInboxItems({ nowIso: NOW })[0]!.itemId,
+    );
+    expect(holding("Seguimiento 100 sin cambios.")).toEqual([]);
   });
 
   test("deletes the single long-transcript inbox item cleanly", async () => {

@@ -169,6 +169,7 @@ import {
   mountDraftCard,
   mountPhoneCallPanel,
   mountPhoneInbox,
+  showOutsideCalls,
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountPausedReminders,
@@ -556,6 +557,10 @@ phoneInboxHost = createAndroidPhoneInboxHost({
       hasConversation: (sessionId) =>
         thread.identity?.sessionId === sessionId ||
         catalog.some((item) => item.sessionId === sessionId),
+      onSnapshot: showOutsideCalls(
+        () => thread.identity?.sessionId,
+        (calls) => chatTimeline.setOutsideCalls(calls),
+      ),
     }),
   checkEligibility: phoneInboxEligible,
   ...(phoneInboxNotifications ? { notifications: phoneInboxNotifications } : {}),
@@ -1188,6 +1193,7 @@ const seenReporter = createSeenReporter({
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,
+  searchButton: $("#search-chat"),
   resolveAssetUrl: assetUrl,
   downloadAsset: (asset) => {
     const sessionId = thread.target?.sessionId;

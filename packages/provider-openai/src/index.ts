@@ -1047,6 +1047,8 @@ type ActiveCall = {
   analysisOrder?: Promise<void>;
   /** Tracks whether provider VAD most recently reported user speech_stopped for the active utterance. */
   userSpeechStopped?: boolean;
+  /** The caller's last turn ended inside a sound note, like "[laugh". */
+  insideSoundNote?: boolean;
   pendingAnalysisInstructions?: Array<{
     content: string;
     scene?: boolean;
@@ -3775,6 +3777,22 @@ export class OpenAiLiveGateway {
     if (call.open.assistant) this.finishTurn(call, "assistant", "interrupted");
   }
 
+  /**
+   * The transcriber writes sounds like "[laugh ]" between the words, and a turn can end inside one.
+   * What is left of it is closed here and taken off the next turn. After "[laugh Yes, please" the
+   * transcriber may only have forgotten the end, so everything there stays as it is. A pause inside the
+   * word itself, "[la" and "ugh ]", is not repaired: "ugh" may be a word of its own.
+   */
+  private withWholeSoundNotes(call: ActiveCall, turn: OpenTurn): string {
+    let text = turn.text.trim();
+    if (!text) return text;
+    // Without any words, work that was handed over with this turn would have no request.
+    if (call.insideSoundNote && text.startsWith("]") && (text !== "]" || !turn.delegationId))
+      text = text.slice(1).trimStart();
+    call.insideSoundNote = text.lastIndexOf("[") > text.lastIndexOf("]");
+    return text.replace(/\[[^\s[\]]+$/u, "$&]");
+  }
+
   private finishTurn(
     call: ActiveCall,
     role: "user" | "assistant",
@@ -3807,7 +3825,7 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
-    const text = turn.text.trim();
+    const text = role === "user" ? this.withWholeSoundNotes(call, turn) : turn.text.trim();
     if (!text || recall || turn.analysis || call.privateExit || turn.analysisForgotten)
       this.discardOverlap(call, turn);
     if (role === "user" && (!text || recall))
@@ -8516,17 +8534,27 @@ export class OpenAiLiveGateway {
     /** Only for what is worded here. */
     const deliver = (kind: "commentary" | "thinking" | "conclude", content: string) =>
       send(kind, id, content, []);
+    const prompts = openAiPrompts(call.locale);
+    const outputPrompts = prompts.functionOutput;
     const deliverResult = (summary: string) => {
       // Live rejects appends over 500 tokens. A byte is a conservative token bound.
-      // Only the last part should trigger speech and release the native delegation.
-      const parts = splitText(summary, APPEND_TOKENS);
+      // Only the last part should trigger speech and release the native delegation. The silent
+      // ones look like background, so the last part says that they are the same result.
+      const room =
+        byteLength(summary) > APPEND_TOKENS
+          ? APPEND_TOKENS - byteLength(outputPrompts.lastPart(summary.length, ""))
+          : APPEND_TOKENS;
+      const parts = splitText(summary, room);
       const final = parts.pop()!;
       const { sources = "unknown" } = input;
       for (const part of parts) send("thinking", undefined, part, sources);
-      send("commentary", id, final, sources);
+      send(
+        "commentary",
+        id,
+        parts.length ? outputPrompts.lastPart(parts.length + 1, final) : final,
+        sources,
+      );
     };
-    const prompts = openAiPrompts(call.locale);
-    const outputPrompts = prompts.functionOutput;
     const spoken = (value: unknown) => withSpokenCodes(trimmed(value), call.locale);
     const told = (result: string) => {
       call.results.push(clip(result, 300, prompts.cutShort));

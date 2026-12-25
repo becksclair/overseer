@@ -153,6 +153,7 @@ export {
   type PhoneInboxProps,
   type PhoneInboxTarget,
 } from "./phone-inbox.tsx";
+export { showOutsideCalls } from "./outside-calls.ts";
 export {
   describePhoneDecisionUrgency,
   PhoneDecisionCard,

@@ -309,6 +309,45 @@ test("each caller turn starts with its first words when Live announces no voice"
   expect(starts.at(-1)).toBe("voice");
 });
 
+test.each([
+  [
+    "cut before its end",
+    ["Sunny. [laugh", "] Hey, did Nora write?"],
+    ["Sunny. [laugh]", "Hey, did Nora write?"],
+  ],
+  ["alone, and never closed", ["[chuckle", "Right."], ["[chuckle]", "Right."]],
+  ["whole", ["[laugh ]Exactly.", "Yes. [sigh]"], ["[laugh ]Exactly.", "Yes. [sigh]"]],
+  ["left open before speech", ["[laugh Yes, please", "Thanks"], ["[laugh Yes, please", "Thanks"]],
+  ["closed by the next turn", ["[laugh Yes, please", "] Thanks"], ["[laugh Yes, please", "Thanks"]],
+  [
+    "only a bracket",
+    ["Row 4 [spare]", "] is the key I mean"],
+    ["Row 4 [spare]", "] is the key I mean"],
+  ],
+  ["with nothing after it", ["[laugh", " ]", "Bye"], ["[laugh]", "Bye"]],
+  ["closed once", ["[laugh", "Yes", "] Bye"], ["[laugh]", "Yes", "] Bye"]],
+])("a sound note in the transcript, %s", async (_name, said, turns) => {
+  const live = harness({ timing: { userTurnGapMs: 20 } });
+  await live.start();
+  for (const text of said) {
+    live.say(text);
+    await Bun.sleep(60);
+  }
+  expect(live.turns.map(({ text }) => text)).toEqual(turns);
+  expect(live.classified.map(({ last }) => last)).toEqual(turns);
+});
+
+test("work handed over with only the end of a sound note is still done", async () => {
+  const live = harness({ intent: "delegate" });
+  await live.start();
+  live.say("[laugh");
+  await Bun.sleep(100);
+  live.say("]");
+  live.delegate("item_1");
+  await Bun.sleep(100);
+  expect(live.calls.map(({ providerCallId }) => providerCallId)).toContain("item_1");
+});
+
 describe("what memory may keep of a call", () => {
   test("speech that overlaps, a sound in an answer and a turn cut short are all kept", async () => {
     const r = dialogueHarness();
@@ -1684,7 +1723,10 @@ describe("OpenAiLiveGateway", () => {
     expect(earlier.every((frame) => frame.delegation_id === null)).toBe(true);
     const parts = [...earlier, ...spoken].map((frame) => frame.content as string);
     expect(parts.every((part) => Buffer.byteLength(part) <= 500)).toBe(true);
-    expect(parts.join("")).toBe(summary);
+    // Only the last part is given to say, so it has to say that the silent ones are the same result.
+    const [, tail] = parts.at(-1)!.split(/Its last part: /u);
+    expect(parts.at(-1)).toContain(`came in ${parts.length} parts`);
+    expect([...parts.slice(0, -1), tail].join("")).toBe(summary);
   });
 
   test("passes a wrap-up question to the voice model with a silent cue to yield the floor", async () => {

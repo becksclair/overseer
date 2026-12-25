@@ -10,7 +10,12 @@ import {
   settingsCapabilitiesSchema,
 } from "../packages/protocol/src/index.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
-import { proveCallCards, proveCallsStayInTheirConversation } from "./halo-call-cards.mjs";
+import {
+  proveCallCards,
+  proveCallsStayInTheirConversation,
+  proveCallsWithOthers,
+  proveChatSearch,
+} from "./halo-call-cards.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -122,10 +127,17 @@ function installDesktop(data) {
   let epoch = 0;
   const session = data.getSessionCatalogPage.sessions[0];
   const qa = (window.qaCall = {
+    sessions: data.getSessionCatalogPage.sessions,
     history: [],
     sent: [],
     connects: [],
     hold: undefined,
+    refuse: undefined,
+    /** What the phone inbox has from now on. */
+    setInbox(snapshot) {
+      qa.inbox = snapshot;
+      qa.receive({ type: "phone_inbox.changed" });
+    },
     drop: () => dropped(JSON.stringify({ connected: false })),
     receive: (message) => receive(JSON.stringify(message)),
     event: (type, payload, extra) =>
@@ -159,6 +171,7 @@ function installDesktop(data) {
     async connect({ sessionId, provider, afterSequence }) {
       qa.connects.push({ sessionId, afterSequence });
       await qa.hold;
+      if (qa.refuse) throw new Error(qa.refuse);
       qa.receive({
         type: "session",
         sessionId,
@@ -194,7 +207,7 @@ function installDesktop(data) {
         if (name === "appearance.set") return void (window.chosenAppearance = value);
         if (path[0] === "control" && control[path[1]]) return control[path[1]](value);
         if (/^on[A-Z]/.test(path.at(-1))) return () => {};
-        const body = available[name];
+        const body = name === "phoneInbox.getSnapshot" ? qa.inbox : available[name];
         return Promise.resolve(
           body
             ? { available: true, body: structuredClone(body) }
@@ -412,12 +425,13 @@ try {
   await page.evaluate(() => localStorage.clear());
   await page.reload();
   await page.emulateMedia({ reducedMotion: "no-preference" });
+  const phone = { press: (item) => item.tap(), theme: theme(page), picture: shot };
   await proveCallCards(page, {
     open: () => page.locator("#resume-last-thread").tap(),
-    press: (item) => item.tap(),
-    theme: theme(page),
-    picture: shot,
+    ...phone,
   });
+  await proveChatSearch(page, phone);
+  await proveCallsWithOthers(page, { ...phone, endAccess: true });
 
   const desktop = await browser.newPage({
     viewport: { width: 1194, height: 834 },
@@ -481,12 +495,13 @@ try {
   await desktop.reload();
   await desktop.setViewportSize({ width: 1194, height: 834 });
   await desktop.emulateMedia({ reducedMotion: "no-preference" });
+  const window = { press: (item) => item.click(), theme: theme(desktop), picture };
   await proveCallCards(desktop, {
     open: () => desktop.locator("#resume-last-thread").click(),
-    press: (item) => item.click(),
-    theme: theme(desktop),
-    picture,
+    ...window,
   });
+  await proveChatSearch(desktop, window);
+  await proveCallsWithOthers(desktop, window);
   await proveCallsStayInTheirConversation(desktop);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "phone, iPad and desktop passed. Screenshots in", output);

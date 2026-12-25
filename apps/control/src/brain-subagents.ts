@@ -2301,9 +2301,9 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * How long to wait for workers. The time the owner takes over an approval card does not count,
-   * but if the owner adds to the request meanwhile, the wait ends so the Brain can act on it. The
-   * card stays up: what was added may not concern it.
+   * How long to wait for workers. The time the owner takes over an approval card does not count.
+   * If the owner adds to the request meanwhile, the wait ends so the Brain can read it: it may call
+   * the work off. The workers carry on, and a card stays up, since it may not concern them.
    */
   #waitLimit(live: readonly LiveSubagent[], timeoutMs: number, ownerAdded = () => false) {
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -2312,10 +2312,9 @@ export class BrainSubagentCoordinator {
     const timer = setInterval(
       () => {
         const now = performance.now();
-        const asking = live.some((entry) => entry.awaitingApproval > 0);
-        if (!asking) left -= now - last;
+        if (!live.some((entry) => entry.awaitingApproval > 0)) left -= now - last;
         last = now;
-        if (left <= 0 || (asking && ownerAdded())) resolve();
+        if (left <= 0 || ownerAdded()) resolve();
       },
       Math.min(200, timeoutMs),
     );

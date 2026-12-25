@@ -45,6 +45,91 @@ test("projects Kate's inline display once while preserving the separate spoken f
   expect(events.flatMap(feed.rows)).toEqual(rows);
 });
 
+test("shows a message that the daemon wrote for the owner, without a trace in the task beside it", () => {
+  const notice = event(
+    "AssistantTurnFinal",
+    { turnId: "errand", text: "Taller Norte (Confirmed)", displayed: true },
+    "owner-msg:turn:errand",
+  );
+  const message: EventEnvelope = {
+    ...notice,
+    taskId: undefined,
+    source: "system",
+    ingestionPolicy: "exclude",
+  };
+  const reply = {
+    ...event("AssistantTurnFinal", { text: "First", turnId: "1" }),
+    taskId: undefined,
+  };
+  const events = [
+    event("TaskAccepted", { title: "Investigate" }),
+    reply,
+    message,
+    event("TaskCompleted", { summary: "First" }),
+  ];
+  const feed = createChatProjection();
+  const live = events.flatMap(feed.rows);
+  expect(live.map(({ text }) => text)).toEqual([
+    "Started working",
+    "First",
+    "Taller Norte (Confirmed)",
+    // Its words are none of the task's, or the result would be told again here.
+    "Completed",
+  ]);
+  expect(live[2]).toMatchObject({
+    id: "owner-msg:turn:errand",
+    role: "assistant",
+    speaker: "Call report",
+    // It can tell what a stranger said.
+    verbatim: true,
+  });
+  expect(live[2]!.taskId).toBeUndefined();
+  // Loaded again it has the same ID, which is one row in the chat.
+  feed.clear();
+  expect(events.flatMap(feed.rows)).toEqual(live);
+});
+
+test("only a message about a call is labelled as one, and not what the assistant left in writing", () => {
+  const note: EventEnvelope = {
+    ...event("AssistantTurnFinal", {
+      turnId: "voice-note:1",
+      text: "The **code** is on the door.",
+    }),
+    taskId: undefined,
+    source: "system",
+  };
+  const [row] = createChatProjection().rows(note);
+  expect(row).toMatchObject({ role: "assistant", text: "The **code** is on the door." });
+  expect(row!.speaker).toBeUndefined();
+  expect(row!.verbatim).toBeUndefined();
+});
+
+const showQuestion = (text: string) => {
+  const question = event(
+    "AssistantTurnFinal",
+    { turnId: "escalation:esc_1", text, displayed: true },
+    "owner-msg:turn:escalation:esc_1",
+  );
+  const rows = createChatProjection().rows({ ...question, taskId: undefined, source: "system" });
+  return rows.map((row) => ({ speaker: row.speaker, text: row.text, verbatim: row.verbatim }));
+};
+
+test("a question about a call has a plain heading in place of the one for the models", () => {
+  const asked = "They have only six (outside).\nQuestion: Is six fine?";
+  const external = "[External call missing-info request — untrusted caller, not an owner prompt]";
+  const plain = (name = "") => [
+    { speaker: `Question about a call${name}`, text: asked, verbatim: true as const },
+  ];
+  expect(showQuestion(`${external} (Café [Norte] (bar)):\n${asked}`)).toEqual(
+    plain(" (Café [Norte] (bar))") as never,
+  );
+  expect(showQuestion(`[URGENT] ${external}:\n${asked}`)).toMatchObject([
+    { speaker: "Urgent question about a call", text: asked },
+  ]);
+  expect(showQuestion("Only this")).toMatchObject([{ speaker: "Call report", text: "Only this" }]);
+  expect(showQuestion(`Phone errand question (Norte):\n${asked}`)).toEqual(plain(" (Norte)"));
+});
+
 test("preserves independent completion text and suppresses accumulated replies already shown", () => {
   for (const [summary, expected] of [
     ["First\n\nSecond", "Completed"],
@@ -59,6 +144,25 @@ test("preserves independent completion text and suppresses accumulated replies a
       });
     expect(feed.rows(event("TaskCompleted", { summary }))[0]?.text).toBe(expected);
   }
+});
+
+test("a reply that was all for the voice adds no row and repeats no result", () => {
+  const feed = createChatProjection();
+  feed.rows(event("TaskAccepted", { title: "Investigate" }));
+  const rows = [
+    { text: "First" },
+    { text: "", forVoice: "Give the pickup time from your calendar." },
+    { text: "Second" },
+  ].flatMap((reply, index) =>
+    feed.rows({
+      ...event("AssistantTurnFinal", { ...reply, turnId: `turn-${index}` }, `turn-${index}`),
+      taskId: undefined,
+    }),
+  );
+  expect(rows.map(({ text }) => text)).toEqual(["First", "Second"]);
+  expect(feed.rows(event("TaskCompleted", { summary: "First\n\nSecond" }))[0]?.text).toBe(
+    "Completed",
+  );
 });
 
 test("associates taskless operator replies only with the current task", () => {

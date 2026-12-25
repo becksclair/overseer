@@ -248,7 +248,21 @@
             <span id="chat-drawer-label">Conversation</span>
           </span>
         </button>
-        <h2 class="chat-drawer__heading">Conversation</h2>
+        <div class="chat-drawer__title">
+          <h2 class="chat-drawer__heading">Conversation</h2>
+          <button
+            id="search-chat"
+            type="button"
+            title="Search this conversation"
+            aria-label="Search this conversation"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-4-4" />
+            </svg>
+          </button>
+        </div>
         <button id="unlock-phone-call" type="button" hidden>Verify my call</button>
         <div id="phone-inbox-root" hidden></div>
         <div id="chat-drawer-content" class="chat-drawer__content">

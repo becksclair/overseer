@@ -1,7 +1,10 @@
 import { renderWorkLabel } from "../chat-events.ts";
 import type { TimeDivider } from "./model.ts";
 
-export function formatDividerLabel(divider: TimeDivider, now: Date = new Date()): string {
+export function formatDividerLabel(
+  divider: Pick<TimeDivider, "at" | "newDay">,
+  now: Date = new Date(),
+): string {
   const date = new Date(divider.at);
   const day = divider.newDay
     ? date.toLocaleDateString(undefined, {

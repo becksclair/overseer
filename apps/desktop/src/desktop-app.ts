@@ -1,12 +1,7 @@
 import { mountBrainModel } from "@overseer/ui/operator-picker";
 import { createVoiceDefaults, settingsScope, settingsScopeFeed } from "@overseer/ui/voice-defaults";
 import { bindVoiceDefaults } from "@overseer/ui/voice-defaults-form";
-import {
-  DEFAULT_VOICE_PROVIDER,
-  sessionModelSchema,
-  withoutApparition,
-  apparitionFallback,
-} from "@overseer/protocol";
+import { DEFAULT_VOICE_PROVIDER, sessionModelSchema } from "@overseer/protocol";
 import {
   libraryRowText,
   readOnlyReason,
@@ -110,6 +105,7 @@ import {
   lastPersona,
   mountReminderStrip,
   rememberPersona,
+  showOutsideCalls,
   type PlanChecklistPanelApi,
 } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
@@ -141,7 +137,7 @@ import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
 import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
-import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
+import { bubbleCaption, createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
   createOpenAiEventChannel,
   liveInterruptInstruction,
@@ -627,6 +623,11 @@ const phoneInbox = mountPhoneInbox(element("#phone-inbox-root"), desktopPhoneInb
   input: taskInput,
   hasAttachments: () => composerAttachments.size > 0,
   openLink: (url) => void window.overseer.openLink(url),
+  onSnapshot: showOutsideCalls(
+    // The connection can still be the one of the conversation before.
+    () => [identity?.sessionId, shownSessionId].find((id) => id === sessionSelection.sessionId),
+    (calls) => chatTimeline.setOutsideCalls(calls),
+  ),
 });
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
@@ -1538,6 +1539,7 @@ const seenReporter = createSeenReporter({
 });
 const chatTimeline = mountChatTimeline(timeline, {
   composer: taskForm,
+  searchButton: element("#search-chat"),
   resolveAssetUrl: assetUrl,
   githubPreview: (href) => window.overseer.githubPreview(href),
   assistantName: "Kate",
@@ -2654,8 +2656,11 @@ async function discardComposerAttachments() {
   );
 }
 
+/** The conversation whose events the chat shows. */
+let shownSessionId: string | undefined;
 function clearTimeline(message = "Start or resume a voice session.") {
   chatTimeline.clear(message);
+  shownSessionId = undefined;
   planChecklist.setSession(undefined);
   presentCaption(undefined, undefined);
   chatProjection.clear();
@@ -3345,6 +3350,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
+  shownSessionId = event.sessionId;
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
   if (
@@ -3364,12 +3370,8 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
         event.taskId !== undefined &&
         event.taskId === pendingSubmissionTaskId,
     });
-    if (row.text && row.role !== "activity")
-      void bubbleClient
-        .setText(
-          row.role === "assistant" ? withoutApparition(row.text) || apparitionFallback : row.text,
-        )
-        .catch(reportBubblePresentationError);
+    const caption = bubbleCaption(row);
+    if (caption) void bubbleClient.setText(caption).catch(reportBubblePresentationError);
   }
   seenReporter.received(event.sessionId, event.sequence);
   const started = heldTasks.apply(event);
@@ -3800,8 +3802,11 @@ async function startControl(options: { reconnect?: boolean; replayAll?: boolean 
   const mode = options.reconnect ? "resume" : sessionSelection.mode === "new" ? "start" : "resume";
   const sessionId = sessionSelection.sessionId;
   if (!sessionId) throw new Error("No session is selected for control connection");
+  // The cursor counts what this app has received, which an empty chat no longer shows.
   const afterSequence =
-    mode === "resume" && !options.replayAll ? readSessionCursor(localStorage, sessionId) : 0;
+    mode === "resume" && !options.replayAll && shownSessionId === sessionId
+      ? readSessionCursor(localStorage, sessionId)
+      : 0;
   if (mode === "start") {
     await voiceDefaults.settled();
     if (sessionSelection.sessionId !== sessionId) throw new Error("Selected conversation changed");
@@ -5082,6 +5087,17 @@ taskInput.addEventListener("keydown", (event) => {
 });
 
 jumpLatestButton.addEventListener("click", () => chatTimeline.jumpToLatest());
+document.addEventListener("keydown", (event) => {
+  // On a Mac, Ctrl+F moves the cursor.
+  const [command, other] = navigator.platform.startsWith("Mac")
+    ? [event.metaKey, event.ctrlKey]
+    : [event.ctrlKey, event.metaKey];
+  if (event.key !== "f" || !command || other || event.altKey || event.shiftKey) return;
+  if (!element("#search-chat").checkVisibility({ visibilityProperty: true })) return;
+  if (document.querySelector("dialog:modal")) return;
+  event.preventDefault();
+  chatTimeline.search();
+});
 
 addAttachmentButton.addEventListener("click", async () => {
   setChatDrawer(true);

@@ -40,6 +40,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { Button } from "./button.tsx";
 import { ChatMarkdown } from "./chat/timeline.tsx";
 import { WhatsAppAudioPlayer, WhatsAppClips, type LoadWhatsAppClip } from "./whatsapp-audio.tsx";
+import { TRANSCRIPT_ROLE_LABELS } from "./outside-calls.ts";
 import { PhoneDecisionCard, type PhoneDecisionReplyHandler } from "./phone-decision-card.tsx";
 
 export type PhoneInboxActionResult = {
@@ -125,13 +126,6 @@ const STATE_LABELS: Record<PhoneInboxItemState, string> = {
   acted: "Handled",
   dismissed: "Dismissed",
   expired: "Expired",
-};
-
-const TRANSCRIPT_ROLE_LABELS: Record<PhoneLineTranscriptEntry["role"], string> = {
-  caller: "Caller",
-  assistant: "Assistant",
-  whisper: "Whisper",
-  system: "System",
 };
 
 type ItemOperation =
@@ -1302,6 +1296,8 @@ type InboxChat = {
   /** Whether this app knows that conversation. A job from another device can belong to one it lacks. */
   hasConversation?(sessionId: string): boolean;
   openLink?(url: string): void;
+  /** What the inbox shows from now on, or nothing once this device may no longer see it. */
+  onSnapshot?(snapshot: PhoneInboxSnapshot | null): void;
 };
 
 export function mountPhoneInbox(
@@ -1389,6 +1385,7 @@ export function mountPhoneInbox(
         focusedItemId: focus.focusedItemId,
       };
       render();
+      chat?.onSnapshot?.(next);
     } catch (failure) {
       if (disposed || seq !== requestSeq) return;
       state = {
@@ -1475,6 +1472,7 @@ export function mountPhoneInbox(
     rootInstance?.unmount();
     clips.keep(new Set());
     rootInstance = null;
+    chat?.onSnapshot?.(null);
   };
 
   async function handleReply(

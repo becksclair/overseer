@@ -23,6 +23,11 @@ export function installCalls(catalogItem) {
     history: [],
     sent: [],
     receive: (message) => control(message),
+    /** What the phone inbox has from now on. `null` ends this device's access to it. */
+    setInbox(snapshot) {
+      qa.inbox = snapshot;
+      control({ type: "phone_inbox.changed" });
+    },
     dropMedia: () => emit("NativeOpenAiMedia", "state", { id: qa.peer, state: "failed" }),
   });
   const control = (message) =>
@@ -58,7 +63,7 @@ export function installCalls(catalogItem) {
         sessionId,
         provider,
         connectionEpoch: ++epoch,
-        recipientId: "ipad",
+        recipientId: "android:test",
         owner: "android",
         threadGeneration: 1,
         contextEpoch: 1,
@@ -78,6 +83,14 @@ export function installCalls(catalogItem) {
     sendControl({ message }) {
       const request = JSON.parse(message);
       qa.sent.push(request);
+      if (request.type === "phone_inbox.request" && request.action === "get")
+        control({
+          type: "phone_inbox.response",
+          requestId: request.requestId,
+          ...(qa.inbox
+            ? { ok: true, action: "get", snapshot: qa.inbox }
+            : { ok: false, reason: "Not available on this device." }),
+        });
       if (request.type === "analysis-mode.set") {
         qa.requests.push(request.active);
         const { requestId, active } = request;

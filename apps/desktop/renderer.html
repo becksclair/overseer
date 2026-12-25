@@ -619,7 +619,21 @@
             <span class="chat-drawer__waiting">Your answer is needed</span>
           </span>
         </button>
-        <h2 class="halo-conversation-heading">Conversation</h2>
+        <div class="chat-drawer__title">
+          <h2 class="halo-conversation-heading">Conversation</h2>
+          <button
+            id="search-chat"
+            type="button"
+            title="Search this conversation"
+            aria-label="Search this conversation"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-4-4" />
+            </svg>
+          </button>
+        </div>
         <div id="phone-inbox-root"></div>
         <div class="chat-drawer__content" id="chat-drawer-content">
           <div class="conversation" aria-hidden="true">

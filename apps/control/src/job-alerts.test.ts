@@ -26,6 +26,7 @@ import {
   taskCommand,
   voiceTask,
 } from "./runtime-fixture.ts";
+import { voiceNoteTag } from "./voice-note.ts";
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -273,6 +274,16 @@ describe("a delegated job", () => {
     operatorFinish(job.operator, "done");
     await job.settled();
     expect(jobs(job.runtime.ledger)[0]!.summary).toBe(table);
+  });
+
+  test("gives the owner what was left for the voice when the call ended before it", async () => {
+    const job = await delegated();
+    const tag = voiceNoteTag("voice-1");
+    operatorReply(job.operator, "reply", `<${tag}>Lunch is at noon.</${tag}>`);
+    await job.hangUp();
+    operatorFinish(job.operator, "done");
+    await job.settled();
+    expect(jobs(job.runtime.ledger)).toMatchObject([{ summary: "Lunch is at noon." }]);
   });
 
   test("tells a failure and a result that needs the owner apart, and drops a cancelled job", async () => {
