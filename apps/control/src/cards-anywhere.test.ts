@@ -1,0 +1,956 @@
+/**
+ * A card of one part of the conversation, on the owner's other devices. Real sockets against the
+ * real daemon, with scripted models and a made-up plugin that counts what reached it.
+ */
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { ConversationCard, DraftMessage, PhoneInboxItem } from "@overseer/protocol";
+import { HeldByApproval } from "@overseer/provider-openai";
+import { until } from "@overseer/test-support";
+import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { cardAnswer, type CardAnswer, type RetiredCardKind } from "./card-answers.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import type { Ledger } from "./ledger.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { type Call, type Card, send, startTypedWork } from "./typed-work-fixture.ts";
+import { WatchRulesBroker } from "./watch-rules.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
+import { createCodingWorkerLane } from "./worker-lane.ts";
+
+useBrainDaemon();
+afterEach(() => void setSystemTime());
+
+const FILE = Buffer.from("Menu").toString("base64");
+const HOUR = 60 * 60_000;
+const ALL_CARDS = {
+  actionApprovalCards: 1,
+  pluginApprovalCards: 1,
+  messageApprovalCards: 1,
+  draftCards: 1,
+  reminderPauseCards: 1,
+  reminderCreateCards: 1,
+  reminderMoveCards: 1,
+  conversationCards: 1,
+};
+type Work = Awaited<ReturnType<typeof startTypedWork>>;
+
+/** One of the owner's devices, with its own part of the conversation. */
+async function device(work: Work, sessionId: string, deviceId?: string, cards: object = ALL_CARDS) {
+  const owner = await work.owner(sessionId, deviceId, cards);
+  return {
+    ...owner,
+    ...cardScreen(owner.socket, sessionId, deviceId ? "android" : "desktop"),
+    async left() {
+      owner.socket.close();
+      await until(() => !work.runtime.appConnected(sessionId));
+    },
+  };
+}
+type Device = Awaited<ReturnType<typeof device>>;
+
+function codingLane(ledger: Ledger, jobs: string[]) {
+  const lane = createCodingWorkerLane({
+    ledger,
+    host: {
+      binding: async () => ({
+        instanceId: "claudeAgent",
+        projectId: "fixture-project",
+        model: "claude-haiku-5-5",
+        namespace: "fixture",
+        canSend: true,
+      }),
+      launch: async () => "thread",
+      async send(_thread, text, _id, commit) {
+        commit?.();
+        jobs.push(text);
+      },
+      interrupt: async () => {},
+      read: async () => ({ status: "idle", running: false }),
+    },
+  });
+  onCleanup(() => lane[Symbol.dispose]());
+  void lane.start();
+  return lane;
+}
+
+async function devices(options: Partial<OperatorRuntimeOptions> = {}) {
+  const sentDrafts: DraftMessage[] = [];
+  /** The coding jobs that were started. */
+  const jobs: string[] = [];
+  const work = await startTypedWork((ledger) => ({
+    watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
+    codingWorkers: codingLane(ledger, jobs),
+    revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
+    judgeJob: async () => ({ told: false, stands: "done" }),
+    jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+    draftTransport: {
+      channel: "Post",
+      async send(draft) {
+        sentDrafts.push(draft);
+        return { status: "sent", messageRef: `post-${sentDrafts.length}` };
+      },
+    },
+    ...options,
+  }));
+  enrollPhone(work.ledger, "phone");
+  enrollPhone(work.ledger, "tablet", "b".repeat(43));
+  return {
+    work,
+    sentDrafts,
+    jobs,
+    watchRules: new WatchRulesBroker({ store: new WatchRuleStore(work.ledger.database) }),
+    mac: () => device(work, "mac"),
+    phone: (cards?: object) => device(work, "pocket", "phone", cards),
+    tablet: (cards?: object) => device(work, "table", "tablet", cards),
+  };
+}
+
+/**
+ * Asks for something that a plugin only does with approval, and waits for its card. A helper that
+ * is not waited for asks after the turn that started it.
+ */
+async function ask(work: Work, on: Device, isWaitedFor = true) {
+  const id = await on.upload("menu.txt", "Menu");
+  const [name, args] = send("Ana", `overseer-file:${id}`);
+  work.follow([[name, { ...args, ...(!isWaitedFor && { wait: false }) }]]);
+  const input = task(on.sessionId, on.socket.epoch, "send", "Order the menu for Ana");
+  input.payload.attachmentIds.push(id);
+  on.socket.send({ ...input, source: on.sessionId === "mac" ? "desktop" : "android" });
+  return (await on.card()) as Card;
+}
+/** Deletes the part of the conversation that a device holds, as its app does. */
+async function deletePart({ runtime, ledger }: Work, { socket, sessionId }: Device) {
+  const preview = await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-client-id": `client-${sessionId}` },
+    body: JSON.stringify({ scope: { kind: "session", sessionId } }),
+  });
+  const { confirmationToken } = await preview.json();
+  socket.send({
+    ...command(sessionId, socket.epoch, "delete"),
+    type: "HistoryDeleteSession",
+    payload: { targetSessionId: sessionId, confirmationToken },
+  });
+  await until(() => !ledger.actionSession(sessionId));
+}
+const isDone = (work: Work, id = "send") => until(() => work.state(id) === "completed");
+const quiet = () => Bun.sleep(150);
+
+describe("a card is answered on whichever device the owner has", () => {
+  test("asked on the Mac, which is gone, and approved on the phone", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk);
+    await desk.left();
+
+    const card = await pocket.sees(approvalId);
+    expect(card).toMatchObject({
+      sessionId: "mac",
+      taskId: "task-send",
+      device: { kind: "desktop" },
+      kind: "action",
+      card: { state: "pending", args: { plugin: "messenger", summary: expect.any(String) } },
+    });
+    const answer = pocket.approval(card);
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({
+      type: "command",
+      duplicate: false,
+      outcome: { status: "succeeded" },
+    });
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+    expect(outcomes(work.ledger, "mac")).toMatchObject([{ type: "TaskCompleted" }]);
+    await pocket.noneOpen();
+    expect(pocket.shown().decided).toMatchObject([
+      { sessionId: "mac", cardId: approvalId, outcome: "approved", device: { name: "Fixture" } },
+    ]);
+  });
+
+  test("asked on the phone, which is gone, and approved on the Mac", async () => {
+    const { work, mac, phone } = await devices();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, pocket);
+    await pocket.left();
+    // A device that comes later gets what waits as well.
+    const desk = await mac();
+    const card = await desk.sees(approvalId);
+    expect(card).toMatchObject({ sessionId: "pocket", device: { name: "Fixture" } });
+    desk.elsewhere(desk.approval(card));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+    expect(outcomes(work.ledger, "pocket")).toMatchObject([{ type: "TaskCompleted" }]);
+    expect(desk.shown().decided).toMatchObject([
+      { outcome: "approved", device: { kind: "desktop" } },
+    ]);
+  });
+
+  test("a card goes up while its device is gone", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const id = await desk.upload("menu.txt", "Menu");
+    const finish = work.keepBusy();
+    work.follow([send("Ana", `overseer-file:${id}`)]);
+    const input = task("mac", desk.socket.epoch, "send", "Order the menu for Ana");
+    input.payload.attachmentIds.push(id);
+    desk.socket.send(input);
+    await until(() => work.requests.length > 0);
+    await desk.left();
+    finish();
+    pocket.elsewhere(pocket.approval(await pocket.sees()));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+  });
+
+  test("a helper asks after its turn, the Mac goes, and the phone approves", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk, false);
+    await isDone(work);
+    await desk.left();
+    const answer = pocket.approval(await pocket.sees(approvalId));
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ outcome: { status: "succeeded" } });
+    await until(() => work.received.length > 0, "the approved action");
+    await pocket.noneOpen();
+    expect(work.received).toEqual([FILE]);
+  });
+
+  test("the phone answers while it is connected to an earlier part of its own", async () => {
+    const { work, mac } = await devices();
+    const desk = await mac();
+    const visiting = await device(work, "earlier", "phone", { ...ALL_CARDS, visit: true });
+    const { approvalId } = await ask(work, desk);
+    const answer = visiting.approval(await visiting.sees(approvalId));
+    visiting.elsewhere(answer);
+    expect(await visiting.reply(answer)).toMatchObject({ type: "command" });
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+  });
+
+  test("a reminder of the Mac is approved on the phone", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const reminder = {
+      title: "Water the tulips",
+      dueAt: "2099-01-03T18:00:00+01:00",
+      timezone: "Europe/Madrid",
+    };
+    work.follow([["create_reminder", reminder]]);
+    desk.socket.send(task("mac", desk.socket.epoch, "remind", "Remind me of the tulips"));
+    const card = await pocket.sees();
+    expect(card).toMatchObject({
+      kind: "reminder.create",
+      card: { title: "Water the tulips", dueAt: expect.any(String) },
+    });
+    await desk.left();
+    pocket.elsewhere(pocket.approval(card));
+    await isDone(work, "remind");
+    expect(work.ledger.reminders.scheduled().map(({ title }) => title)).toEqual([
+      "Water the tulips",
+    ]);
+  });
+
+  test("coding work of the Mac is approved on the phone, for as long as any card waits", async () => {
+    const { work, jobs, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const note = await desk.upload("notes.txt", "Fix the formatter");
+    work.follow([["delegate_coding", { task: "Fix the formatter." }]]);
+    const input = task("mac", desk.socket.epoch, "code", "Do what the notes say");
+    input.payload.attachmentIds.push(note);
+    desk.socket.send(input);
+    const card = await pocket.sees();
+    expect(card).toMatchObject({ kind: "action", card: { tool: "delegate_coding" } });
+    const { expiresAt } = card.card as { expiresAt: number };
+    expect(expiresAt - Date.now()).toBeGreaterThan(0.9 * HOUR);
+    await desk.left();
+    pocket.elsewhere(pocket.approval(card));
+    await isDone(work, "code");
+    expect(jobs).toEqual(["Fix the formatter."]);
+  });
+
+  test("a call that runs on one device goes on while the card is answered on another", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const card = await ask(work, pocket);
+    await openCall(work.runtime, "pocket", pocket.socket.epoch);
+    desk.elsewhere(desk.approval(await desk.sees(card.approvalId)));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+    // The call's own device hears it as well.
+    await until(() => {
+      const cards = pocket.received<{ type: "action.approval"; approval: unknown }>(
+        "action.approval",
+      );
+      return cards.at(-1)?.approval === null;
+    });
+    expect(pocket.shown().decided).toMatchObject([
+      { sessionId: "pocket", outcome: "approved", device: { kind: "desktop" } },
+    ]);
+  });
+});
+
+describe("one card has one answer", () => {
+  test("both answer at the same moment, and the second learns what the first decided", async () => {
+    const { work, mac, phone, tablet } = await devices();
+    const desk = await mac();
+    const [pocket, table] = [await phone(), await tablet()];
+    const { approvalId } = await ask(work, desk);
+    const [onPhone, onTablet] = [await pocket.sees(approvalId), await table.sees(approvalId)];
+    const [yes, no] = [pocket.approval(onPhone), table.approval(onTablet, "deny")];
+    pocket.elsewhere(yes);
+    table.elsewhere(no);
+    const replies = [await pocket.reply(yes), await table.reply(no)];
+    expect(replies.map(({ type }) => type).toSorted()).toEqual(["command", "conversation.decided"]);
+    await isDone(work);
+
+    const wasApproved = replies[0]!.type === "command";
+    expect(work.received).toEqual(wasApproved ? [FILE] : []);
+    const outcome = wasApproved ? "approved" : "declined";
+    expect(replies.find(({ decision }) => decision)?.decision).toMatchObject({
+      cardId: approvalId,
+      outcome,
+      device: { name: "Fixture" },
+    });
+    for (const each of [desk, pocket, table]) {
+      await each.noneOpen();
+      expect(each.shown().decided).toMatchObject([{ cardId: approvalId, outcome }]);
+    }
+  });
+
+  test("the device that asked is told as well when it answers too late", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const card = await ask(work, desk);
+    pocket.elsewhere(pocket.approval(await pocket.sees(card.approvalId), "deny"));
+    await isDone(work);
+    desk.approve(card);
+    expect(await desk.reply({ commandId: `approve-${card.approvalId}` })).toMatchObject({
+      type: "conversation.decided",
+      decision: { outcome: "declined", device: { name: "Fixture" } },
+    });
+    expect(desk.socket.errors).toEqual([]);
+    expect(work.received).toEqual([]);
+  });
+
+  test("an answer sent again after a lost connection gets the first receipt", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk);
+    const answer = pocket.approval(await pocket.sees(approvalId));
+    pocket.elsewhere(answer);
+    await pocket.left();
+    await isDone(work);
+
+    const back = await phone();
+    back.elsewhere(answer);
+    expect(await back.reply(answer)).toMatchObject({
+      type: "command",
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+    back.elsewhere(answer, true);
+    expect(await back.reply(answer, 2)).toMatchObject({ duplicate: true });
+    expect(work.received).toEqual([FILE]);
+  });
+
+  test("a lookup answers nothing", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk);
+    const answer = pocket.approval(await pocket.sees(approvalId));
+    pocket.elsewhere(answer, true);
+    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    expect(pocket.shown().open).toHaveLength(1);
+    expect(work.received).toEqual([]);
+  });
+});
+
+/** A card that waits on the phone's screen, and an answer to it that was not sent yet. */
+async function waiting() {
+  const { work, mac, phone } = await devices();
+  const desk = await mac();
+  const pocket = await phone();
+  const { approvalId } = await ask(work, desk);
+  return { work, desk, pocket, answer: pocket.approval(await pocket.sees(approvalId)) };
+}
+
+describe("an answer that comes after the card is over does nothing", () => {
+  test("it expired", async () => {
+    const { work, pocket, answer } = await waiting();
+    setSystemTime(new Date(Date.now() + 1.1 * HOUR));
+    await pocket.noneOpen();
+    pocket.elsewhere(answer);
+    const { type, decision } = await pocket.reply(answer);
+    expect([type, decision?.outcome]).toEqual(["conversation.decided", "closed"]);
+    expect(decision).not.toHaveProperty("device");
+    await isDone(work);
+    expect(work.received).toEqual([]);
+  });
+
+  test("the owner reset that part", async () => {
+    const { work, desk, pocket, answer } = await waiting();
+    // Work that still runs refuses a Reset, so it is stopped first.
+    desk.cancel("send");
+    await until(() => work.state("send") === "cancelled");
+    desk.socket.send(reset("mac", desk.socket.epoch, "reset", 1));
+    await until(() => work.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+    await pocket.noneOpen();
+    pocket.elsewhere(answer);
+    expect((await pocket.reply(answer)).type).not.toBe("command");
+    await quiet();
+    expect(work.received).toEqual([]);
+  });
+
+  test("the owner deleted that part", async () => {
+    const { work, desk, pocket, answer } = await waiting();
+    desk.cancel("send");
+    await until(() => work.state("send") === "cancelled");
+    await deletePart(work, desk);
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    await quiet();
+    expect(work.received).toEqual([]);
+    const later = await phoneAgain(work);
+    expect(later.shown()).toEqual({ open: [], withheld: [], decided: [] });
+  });
+
+  test("the request was cancelled", async () => {
+    const { work, desk, pocket, answer } = await waiting();
+    desk.cancel("send");
+    await pocket.noneOpen();
+    pocket.elsewhere(answer);
+    expect((await pocket.reply(answer)).type).not.toBe("command");
+    expect(work.received).toEqual([]);
+  });
+
+  test("the daemon restarted while it waited", async () => {
+    const { work, answer } = await waiting();
+    await work.restart();
+    const pocket = await phoneAgain(work);
+    pocket.elsewhere(answer);
+    expect((await pocket.reply(answer)).type).not.toBe("command");
+    await quiet();
+    expect(pocket.shown().open).toEqual([]);
+    expect(work.received).toEqual([]);
+  });
+});
+const phoneAgain = async (work: Work) => {
+  const pocket = await device(work, "pocket", "phone");
+  await until(() => pocket.received("conversation.cards").length > 0);
+  return pocket;
+};
+
+describe("every kind of card that can open", () => {
+  type Kind = CardAnswer["kind"];
+  // A kind without an entry fails the type check. One that no other device shows needs a reason.
+  const OPENED_BY: Record<Exclude<Kind, RetiredCardKind>, (file: string, rule: string) => Call> = {
+    plugin: (file) => send("Ana", `overseer-file:${file}`),
+    coding: () => ["delegate_coding", { task: "Fix the formatter." }],
+    action: (_, ruleId) => ["remove_watch_rule", { ruleId }],
+    draft: () => [
+      "draft_message",
+      { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
+    ],
+    create: () => [
+      "create_reminder",
+      { title: "Tulips", dueAt: "2099-01-03T18:00:00+01:00", timezone: "Europe/Madrid" },
+    ],
+  };
+  const NEVER_OPENED: Record<RetiredCardKind, (reminderId: string) => Call> = {
+    pause: (reminderId) => ["pause_reminder", { reminderId }],
+    move: (reminderId) => ["move_reminder", { reminderId, dueAt: "2099-02-03T18:00:00+01:00" }],
+  };
+
+  test.each(Object.entries(OPENED_BY))("shows on another device: %s", async (kind, call) => {
+    const { work, watchRules, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const file = await desk.upload("menu.txt", "Menu");
+    work.follow([call(file, watchRules.addRule({ name: "Parcels", action: "badge" }).id)]);
+    const input = task("mac", desk.socket.epoch, "first", "Do it");
+    input.payload.attachmentIds.push(file);
+    desk.socket.send(input);
+    const card = await pocket.sees();
+    const answer =
+      card.kind === "draft"
+        ? pocket.respond(card, "DraftRespond", { action: "send" }, "send")
+        : pocket.approval(card);
+    expect(cardAnswer(answer as never)?.kind).toBe(kind as Kind);
+  });
+
+  test.each(Object.entries(NEVER_OPENED))("is not this one: %s", async (_, call) => {
+    const { work, mac } = await devices();
+    const desk = await mac();
+    const { reminder } = work.ledger.reminders.create(
+      {
+        title: "Water the tulips",
+        dueAt: "2099-01-03T18:00:00+01:00",
+        timezone: "Europe/Madrid",
+        clientRequestId: "tulips",
+      },
+      Date.now(),
+    );
+    work.follow([call(reminder.id)]);
+    desk.socket.send(task("mac", desk.socket.epoch, "change", "Change the tulips"));
+    const opened = () => /"state":"pending"/u.test(JSON.stringify(desk.socket.messages));
+    await until(() => outcomes(work.ledger, "mac").length > 0 || opened());
+    expect(opened()).toBe(false);
+  });
+});
+
+describe("work whose card waits", () => {
+  const draft: Call = [
+    "draft_message",
+    { recipient: { name: "Ana", address: "ana@example.test" }, subject: "Hi", body: "At six?" },
+  ];
+
+  test.each([
+    ["a message", draft],
+    ["coding work", ["delegate_coding", { task: "Fix the formatter." }] as Call],
+  ])("says what holds up later requests, while %s waits after its device left", async (_, call) => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const note = await desk.upload("notes.txt", "Notes");
+    work.follow([call]);
+    const input = task("mac", desk.socket.epoch, "first", "Do what the notes say");
+    input.payload.attachmentIds.push(note);
+    desk.socket.send(input);
+    await pocket.sees();
+    await desk.left();
+
+    await pocket.leave("later", "Plan the month", []);
+    const { events } = work.ledger.replay("pocket", 0);
+    expect(events.find(({ type }) => type === "TaskProgress")?.payload).toEqual({
+      message: "Waiting for its turn. Earlier work needs your approval.",
+    });
+    await openCall(work.runtime, "pocket", pocket.socket.epoch);
+    const spoken = work.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "pocket",
+      providerSessionId: "rtc_pocket",
+      providerCallId: "spoken",
+      name: "delegate_to_operator",
+      instruction: "Plan the week",
+    });
+    await expect(spoken).rejects.toBeInstanceOf(HeldByApproval);
+  });
+
+  test.each(["a message", "a watch rule"])(
+    "ends at once when its part becomes a phone call, for %s",
+    async (what) => {
+      const { work, sentDrafts, watchRules, mac, phone } = await devices();
+      const desk = await mac();
+      const pocket = await phone();
+      const rule = watchRules.addRule({ name: "Parcels", action: "badge" });
+      const isRule = what === "a watch rule";
+      work.follow([isRule ? ["remove_watch_rule", { ruleId: rule.id }] : draft]);
+      const words = "Tidy up";
+      pocket.socket.send({
+        ...task("pocket", pocket.socket.epoch, "tidy", words),
+        source: "android",
+      });
+      await desk.sees();
+      await work.phoneCall("pocket", pocket.socket.epoch);
+      await desk.noneOpen();
+      await until(() => work.state("tidy") !== "active");
+      expect(sentDrafts).toEqual([]);
+      expect(watchRules.findRule(rule.id)).toBeDefined();
+    },
+  );
+});
+
+describe("a draft of another device", () => {
+  const message = {
+    recipient: { name: "Ana", address: "ana@example.test" },
+    subject: "Saturday",
+    body: "Shall we meet at six?",
+  };
+  type Draft = Extract<ConversationCard, { kind: "draft" }>;
+  type Pending = Extract<Draft["card"], { state: "pending" }>;
+
+  async function drafted() {
+    const { work, sentDrafts, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    work.follow([["draft_message", message]]);
+    desk.socket.send(task("mac", desk.socket.epoch, "write", "Write to Ana"));
+    const waits = (await pocket.sees()) as Draft;
+    return { work, sentDrafts, desk, pocket, waits, card: waits.card as Pending };
+  }
+  const sending = (from: Device, waits: Draft, { draftId, revision, revisionHash }: Pending) =>
+    from.respond(
+      waits,
+      "DraftRespond",
+      { draftId, revision, revisionHash, action: "send" },
+      `send-${revision}`,
+    );
+
+  test("is changed and sent from the phone as it stands there", async () => {
+    const { work, sentDrafts, desk, pocket, waits, card } = await drafted();
+    expect(card).toMatchObject({ ...message, revision: 1 });
+    const { draftId, revision, revisionHash } = card;
+    const edit = pocket.respond(
+      waits,
+      "DraftEdit",
+      { draftId, baseRevision: revision, revisionHash, subject: "Sunday", body: "At seven?" },
+      "edit",
+    );
+    pocket.elsewhere(edit);
+    expect(await pocket.reply(edit)).toMatchObject({ type: "command" });
+    const edited = () => pocket.shown().open[0]?.card as Pending | undefined;
+    await until(() => edited()?.revision === 2);
+    // The Mac still has the first text on its screen, and approves that one.
+    const stale = desk.respond(
+      waits,
+      "DraftRespond",
+      { draftId, revision, revisionHash, action: "send" },
+      "stale",
+    );
+    desk.socket.send(stale);
+    expect(await desk.reply(stale)).toMatchObject({ type: "error" });
+    expect(sentDrafts).toEqual([]);
+
+    const approve = sending(pocket, waits, edited()!);
+    pocket.elsewhere(approve);
+    expect(await pocket.reply(approve)).toMatchObject({ outcome: { status: "succeeded" } });
+    await isDone(work, "write");
+    expect(sentDrafts).toMatchObject([{ subject: "Sunday", body: "At seven?" }]);
+  });
+
+  test("changed on the Mac, it refuses an approval of what the phone showed before", async () => {
+    const { work, sentDrafts, desk, pocket, waits, card } = await drafted();
+    const { draftId, revision, revisionHash } = card;
+    desk.socket.send(
+      desk.respond(
+        waits,
+        "DraftEdit",
+        { draftId, baseRevision: revision, revisionHash, body: "Another text" },
+        "edit",
+      ),
+    );
+    await until(() => (pocket.shown().open[0]?.card as Pending | undefined)?.revision === 2);
+    const approve = sending(pocket, waits, card);
+    pocket.elsewhere(approve);
+    expect(await pocket.reply(approve)).toMatchObject({ type: "error" });
+    expect(work.state("write")).toBe("active");
+    expect(sentDrafts).toEqual([]);
+  });
+});
+
+describe("who sees and answers nothing", () => {
+  test("a phone that was removed between the card and the answer", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk);
+    const answer = pocket.approval(await pocket.sees(approvalId));
+    // Its connection is still up.
+    work.ledger.revokeAndroidDevice("phone");
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    const before = pocket.received("conversation.cards").length;
+    desk.approve({ approvalId, taskId: "task-send", state: "pending" }, "deny");
+    await isDone(work);
+    await quiet();
+    expect(pocket.received("conversation.cards")).toHaveLength(before);
+    expect(work.received).toEqual([]);
+  });
+
+  test("the cards of a device that was removed close, and nobody can answer them", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, pocket);
+    const answer = desk.approval(await desk.sees(approvalId));
+    const { port } = work.runtime;
+    const removed = await fetch(`http://127.0.0.1:${port}/v1/android/devices/phone`, {
+      method: "DELETE",
+    });
+    expect(removed.status).toBe(200);
+    await desk.noneOpen();
+    desk.elsewhere(answer);
+    expect((await desk.reply(answer)).type).not.toBe("command");
+    await until(() => work.state("send") !== "active");
+    expect(work.received).toEqual([]);
+  });
+
+  test("an older app gets no cards of others, and cannot answer them", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const { conversationCards: _none, ...older } = ALL_CARDS;
+    const [pocket, table] = [await phone(older), await device(work, "table", "tablet")];
+    const { approvalId } = await ask(work, desk);
+    const answer = pocket.approval(await table.sees(approvalId));
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    expect(pocket.received("conversation.cards")).toEqual([]);
+    expect(work.received).toEqual([]);
+  });
+
+  test("a phone call, which someone else speaks on", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    await work.phoneCall("pocket", pocket.socket.epoch);
+    const { approvalId } = await ask(work, desk);
+    await quiet();
+    expect(pocket.shown().open).toEqual([]);
+    const { connectionEpoch } = work.ledger.currentSessionConnection("mac")!;
+    const answer = pocket.approval({
+      sessionId: "mac",
+      cardId: approvalId,
+      taskId: "task-send",
+      connectionEpoch,
+    } as ConversationCard);
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    expect(work.received).toEqual([]);
+  });
+
+  test("a persona that others talk to", async () => {
+    const { work, mac, tablet } = await devices();
+    const desk = await mac();
+    const settings = work.ledger.defaultSettings().settings;
+    const guest = { ...settings, persona_id: "kate-public" };
+    work.ledger.startSessionConnection("table", "openai", "android", guest, "tablet");
+    const table = await tablet();
+    const { approvalId } = await ask(work, desk);
+    await quiet();
+    expect(table.shown()).toEqual({ open: [], withheld: [], decided: [] });
+    const { connectionEpoch } = work.ledger.currentSessionConnection("mac")!;
+    const answer = table.approval({
+      sessionId: "mac",
+      cardId: approvalId,
+      taskId: "task-send",
+      connectionEpoch,
+    } as ConversationCard);
+    table.elsewhere(answer);
+    expect(await table.reply(answer)).toMatchObject({ type: "error" });
+    expect(work.received).toEqual([]);
+  });
+
+  test("an answer that names another kind of sender, or another task", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    const { approvalId } = await ask(work, desk);
+    const answer = pocket.approval(await pocket.sees(approvalId));
+    for (const [commandId, change] of [
+      ["as-desktop", { source: "desktop" }],
+      ["as-operator", { source: "operator" }],
+      ["other-task", { taskId: "task-other" }],
+    ] as const) {
+      pocket.elsewhere({ ...answer, ...change, commandId, eventId: commandId });
+      expect(await pocket.reply({ commandId })).toMatchObject({ type: "error" });
+    }
+    expect(work.state("send")).toBe("active");
+    expect(work.received).toEqual([]);
+  });
+});
+
+/** The notifications of the Mac's app, which its owner touched this many seconds ago. */
+async function onMac({ runtime }: Work, idle: number, cards = "1") {
+  const desktop = "0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11";
+  const query = new URLSearchParams({ desktop, idle: String(idle), cards });
+  const { current } = await (
+    await fetch(`http://127.0.0.1:${runtime.port}/v1/alerts?${query}`)
+  ).json();
+  return current as string[];
+}
+
+describe("a card alerts the owner", () => {
+  test("on the Mac they are using, until they see it there", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    expect(await onMac(work, 1)).toEqual([]);
+    const { approvalId } = await ask(work, pocket);
+    await desk.sees(approvalId);
+    await until(async () => (await onMac(work, 1)).length === 1);
+    // The older app on another Mac could not open it.
+    expect(await onMac(work, 1, "0")).toEqual([]);
+
+    desk.socket.send({ type: "conversation.attention", here: true, cards: [approvalId] });
+    await until(async () => (await onMac(work, 1)).length === 0);
+    expect(work.state("send")).toBe("active");
+    expect(work.received).toEqual([]);
+  });
+});
+
+/** Phones that a push can wake, once they have a token. */
+async function phones() {
+  const pushes: string[] = [];
+  const all = await devices({ phoneInboxPush: async (token) => void pushes.push(token) });
+  const call = (deviceId: string | undefined, path: string, method = "GET", body?: object) =>
+    fetch(`http://127.0.0.1:${all.work.runtime.port}${path}`, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        ...(deviceId && { "x-client-id": `android:${deviceId}` }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  const own = "/v1/android/devices/self";
+  return {
+    ...all,
+    pushes,
+    /** What the phone's app gets when a push wakes it. */
+    async alerts(deviceId: string) {
+      const response = await call(deviceId, `${own}/inbox-notifications?cards=1`);
+      return response.ok
+        ? ((await response.json()) as {
+            current: string[];
+            items: { itemId: string }[];
+            reminders: unknown[];
+          })
+        : response.status;
+    },
+    async canBeWoken(deviceId: string) {
+      const token = { token: `${deviceId}-token` };
+      expect((await call(deviceId, `${own}/handoff-token`, "PUT", token)).status).toBe(204);
+    },
+    async setRoles(roles: object) {
+      const path = "/v1/settings/phone-line";
+      const {
+        revision,
+        hasOwnerPassphrase: _,
+        updatedAt: __,
+        ...rest
+      } = await (await call(undefined, path)).json();
+      const saved = await call(undefined, path, "PUT", {
+        ...rest,
+        ...roles,
+        expectedRevision: revision,
+      });
+      expect(saved.status).toBe(200);
+    },
+    /** The inbox as the app reads it to find what a notification is about. */
+    async inbox({ socket, received }: Device) {
+      const requestId = crypto.randomUUID();
+      socket.send({ type: "phone_inbox.request", requestId, action: "get" });
+      type Response = { type: string; requestId: string; items?: PhoneInboxItem[] };
+      const found = () =>
+        received<Response>("phone_inbox.response").find((one) => one.requestId === requestId);
+      await until(() => found() !== undefined, "the inbox");
+      return JSON.stringify(found());
+    },
+  };
+}
+
+describe("the owner's phones", () => {
+  test("each alert them to a card, and one without the errands gets nothing else", async () => {
+    const { work, mac, tablet, pushes, alerts, canBeWoken, setRoles, inbox } = await phones();
+    await setRoles({ outboundCompanionDeviceId: "phone" });
+    await canBeWoken("phone");
+    await canBeWoken("tablet");
+    const at = new Date().toISOString();
+    work.ledger.phoneErrands.upsertInboxItem({
+      itemId: "ferns",
+      dedupeKey: "job:ferns",
+      kind: "job_result",
+      job: { status: "finished" },
+      priority: "high",
+      state: "unread",
+      title: "The ferns are watered",
+      summary: "The ferns are watered",
+      lockScreenSummary: "A result is ready",
+      agreements: [],
+      openItems: [],
+      actions: [],
+      deepLink: "overseer://phone-inbox/ferns",
+      createdAt: at,
+      updatedAt: at,
+      expiresAt: new Date(Date.now() + HOUR).toISOString(),
+    });
+
+    const { approvalId } = await ask(work, await mac());
+    await until(() => pushes.includes("tablet-token"), "a push to the other phone");
+    const other = await alerts("tablet");
+    expect(other).toMatchObject({ items: [expect.anything()], reminders: [] });
+    expect(JSON.stringify(await alerts("phone"))).toContain("ferns");
+    expect(JSON.stringify(other)).not.toContain("ferns");
+
+    // The app finds the card by the item that its notification names, and it can be answered there.
+    const second = await tablet();
+    const { itemId } = (other as { items: { itemId: string }[] }).items[0]!;
+    const read = await inbox(second);
+    expect(read).toContain(itemId);
+    expect(read).toContain(approvalId);
+    expect(read).not.toContain("ferns");
+    second.elsewhere(second.approval(await second.sees(approvalId)));
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+    expect(await alerts("tablet")).toMatchObject({ current: [], items: [] });
+    expect(await alerts("phone")).toMatchObject({ current: ["item:ferns"] });
+  });
+
+  test("do not alert them if one carries the assistant's line, cannot be woken or was removed", async () => {
+    const { work, mac, phone, pushes, alerts, canBeWoken, setRoles } = await phones();
+    expect(await alerts("tablet")).toBe(403);
+    await canBeWoken("phone");
+    await canBeWoken("tablet");
+    await setRoles({ fullLineDeviceId: "tablet" });
+    const { approvalId } = await ask(work, await mac());
+    await until(() => pushes.length > 0, "a push to the phone");
+    expect(new Set(pushes)).toEqual(new Set(["phone-token"]));
+    expect(await alerts("tablet")).toBe(403);
+    expect(await alerts("phone")).toMatchObject({ items: [expect.anything()] });
+
+    await (await phone()).sees(approvalId);
+    work.ledger.revokeAndroidDevice("phone");
+    expect(await alerts("phone")).toBe(403);
+  });
+});
+
+describe("a card of a part where a secret was opened", () => {
+  test("is not repeated elsewhere once it may tell the secret, says where it can be answered, and is answered there", async () => {
+    const { work, mac, phone } = await devices();
+    const desk = await mac();
+    const pocket = await phone();
+    work.ledger.conversation.withhold("mac");
+    const card = await ask(work, desk);
+    // Nothing it was made from is secret, so it is whole here, until its work reads something that is.
+    await pocket.sees(card.approvalId);
+    recordTaskSources(work.ledger.database, "mac", "task-send", "kept-out");
+    await until(() => pocket.shown().withheld.length > 0);
+    const { cardId } = pocket.shown().withheld[0]!;
+    expect(pocket.shown()).toEqual({
+      open: [],
+      withheld: [
+        { sessionId: "mac", cardId: card.approvalId, isConnected: true, device: expect.anything() },
+      ],
+      decided: [],
+    });
+    expect(JSON.stringify(pocket.received("conversation.cards").at(-1))).not.toContain("messenger");
+
+    const { connectionEpoch } = work.ledger.currentSessionConnection("mac")!;
+    const answer = pocket.approval({
+      sessionId: "mac",
+      cardId,
+      taskId: "task-send",
+      connectionEpoch,
+    } as ConversationCard);
+    pocket.elsewhere(answer);
+    expect(await pocket.reply(answer)).toMatchObject({ type: "error" });
+    expect(work.received).toEqual([]);
+
+    await desk.left();
+    await until(() => pocket.shown().withheld[0]?.isConnected === false);
+    const back = await mac();
+    back.approve(await back.card());
+    await isDone(work);
+    expect(work.received).toEqual([FILE]);
+  });
+});

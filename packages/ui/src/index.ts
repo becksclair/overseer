@@ -72,6 +72,7 @@ export { mountProblemReporter } from "./problem-reporter";
 export { mountReminderStrip } from "./reminder-strip";
 export { mountActionApprovalCard } from "./action-approval-card";
 export { createApprovalFiles } from "./approval-files";
+export { mountOwnerCards, type OwnCard } from "./owner-cards";
 export { mountDraftCard, type DraftCardActions } from "./draft-card";
 export { mountReminderPauseCard } from "./reminder-pause-card";
 export { mountReminderCreateCard } from "./reminder-create-card";

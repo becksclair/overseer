@@ -14,6 +14,7 @@ import { connect, daemonParts, onCleanup, outcomes, RecordingT3 } from "./brain-
 import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import type { Ledger } from "./ledger.ts";
 import { installMessenger } from "./messenger-plugin-fixture.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
@@ -32,7 +33,11 @@ const phoneClient = (deviceId: string) => `android:${deviceId}`;
  * with scripted models and a made-up messaging plugin. The owner is on the desktop, or on the
  * enrolled phone that `owner` names.
  */
-export async function startTypedWork(runtimeOptions: Partial<OperatorRuntimeOptions> = {}) {
+export async function startTypedWork(
+  runtimeOptions:
+    | Partial<OperatorRuntimeOptions>
+    | ((ledger: Ledger) => Partial<OperatorRuntimeOptions>) = {},
+) {
   const { directory, openLedger, start } = await daemonParts((request) => {
     const client = request.headers.get("x-client-id");
     return client?.startsWith("android:")
@@ -45,6 +50,7 @@ export async function startTypedWork(runtimeOptions: Partial<OperatorRuntimeOpti
   onCleanup(() => model.stop());
   const ledger = openLedger("brain");
   const messenger = await installMessenger(directory, ledger);
+  const extra = typeof runtimeOptions === "function" ? runtimeOptions(ledger) : runtimeOptions;
 
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
@@ -110,7 +116,7 @@ export async function startTypedWork(runtimeOptions: Partial<OperatorRuntimeOpti
       brainSubagents: coordinator,
       openAiRealtime: new FakePhoneRealtime(),
       recoveryRetryMs: 50,
-      ...runtimeOptions,
+      ...extra,
     }));
   }
   await startDaemon();

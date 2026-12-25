@@ -285,6 +285,7 @@ select {
     .question,
     #action-approval-root,
     #draft-card-root,
+    #owner-cards-root,
     #reminder-pause-root,
     #reminder-create-root,
     #reminder-move-root
@@ -553,6 +554,18 @@ select {
 
 #cancel-task:disabled {
   display: none;
+}
+
+/* The chat goes on behind these cards, and the drawer ends below the head of the call. */
+#owner-cards-root {
+  margin-bottom: 0.5rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1.2rem;
+  padding: 0.5rem;
+  background: var(--t3-card);
+}
+:root[data-shell="phone"] #owner-cards-root {
+  max-height: calc(100dvh - var(--titlebar-height) - var(--call-head-height, 108px) - 9rem);
 }
 
 .approval,

@@ -37,6 +37,7 @@ import {
   sampleConversation,
   serveConversation,
 } from "./halo-one-conversation.mjs";
+import { proveCardAlert, proveCardsAnywhere } from "./halo-owner-cards.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -258,6 +259,7 @@ try {
       picture: (what) =>
         place.screenshot({ path: join(output, `${engine.name()}-one-${name}-${what}.png`) }),
       closeSettings: () => closeSettings(place),
+      elsewhere: { ...PHONE, sessionId: "phone" },
     });
     await place.close();
   };
@@ -266,9 +268,12 @@ try {
     proveOnDesktop(proveLegs, "desktop-narrow", { width: 420, height: 640 }),
     proveOnDesktop(proveUnsent, "desktop", { width: 1194, height: 834 }),
     proveOnDesktop(provePatience, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveCardsAnywhere, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveCardAlert, "desktop", { width: 1194, height: 834 }),
+    proveOnDesktop(proveCardsAnywhere, "desktop-narrow", { width: 420, height: 640 }),
     proveDesktopPlace("desktop", { width: 1194, height: 834 }),
     proveDesktopPlace("desktop-narrow", { width: 420, height: 640 }),
-    ...[proveWithRemoval, proveNothingIsLost].flatMap((prove) => [
+    ...[proveWithRemoval, proveNothingIsLost, proveCardsAnywhere].flatMap((prove) => [
       provePlace(prove, "phone", { width: 393, height: 852 }, installAndroid),
       provePlace(prove, "ipad", { width: 1194, height: 834 }),
     ]),

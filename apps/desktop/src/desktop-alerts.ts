@@ -118,6 +118,8 @@ export function startDesktopAlerts(options: {
     path: string,
     init?: { method: string; headers: Record<string, string>; body: string },
   ): Promise<unknown>;
+  /** For how long nobody has used the computer, so that a card alerts the owner where they are. */
+  idleSeconds(): number;
   notifications: AlertNotifications;
   saved: ReturnType<typeof savedAlerts>;
   open(target: AlertTarget): void;
@@ -176,7 +178,9 @@ export function startDesktopAlerts(options: {
   }
 
   async function check() {
-    const result = (await options.request(`/v1/alerts${query}`)) as ControlResult;
+    // It shows the cards of every device.
+    const state = `&cards=1&idle=${options.idleSeconds()}`;
+    const result = (await options.request(`/v1/alerts${query}${state}`)) as ControlResult;
     if (stopped || !result.available) return;
     const pending = result.body as Pending;
     const current = new Set(pending.current);

@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { displayableTitle, namedZone, reminderDueAt } from "./daemon-reminder-creates.ts";
 import {
+  cardHolder,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonApprovalCommand,
   type DaemonToolOwner,
@@ -256,7 +258,7 @@ class DaemonReminderChanges {
         // A card closes before the slot it would change, or move to, arrives: after that it can
         // only be stale.
         const expiresAt = Math.min(
-          now + CHANGE_LIFETIME_MS,
+          now + cardLifetime(scope, CHANGE_LIFETIME_MS),
           reminder.nextDueAt,
           target ?? Infinity,
         );
@@ -272,7 +274,7 @@ class DaemonReminderChanges {
             approvalId,
             scope.dispatchId,
             scope.sessionId,
-            scope.ownerId,
+            cardHolder(scope),
             key,
             proposal.action,
             reminderId,
@@ -311,7 +313,7 @@ class DaemonReminderChanges {
         WHERE change.session_id = ? AND change.owner_id = ?
         ORDER BY change.seq DESC LIMIT 1
       `)
-      .get(owner.sessionId, owner.ownerId);
+      .get(owner.sessionId, cardHolder(owner));
     if (!row || row.action !== action || row.status === "superseded") return null;
     if (row.status === "pending") {
       const now = this.now();
@@ -494,7 +496,7 @@ class DaemonReminderChanges {
       row.status === "superseded" ||
       row.session_id !== owner.sessionId ||
       row.session_id !== command.sessionId ||
-      row.owner_id !== owner.ownerId
+      row.owner_id !== cardHolder(owner)
     )
       throw new Error(`${LABEL[action]} is stale or unavailable`);
     return this.receiptFor(command, row);

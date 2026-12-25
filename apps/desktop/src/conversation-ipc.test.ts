@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import type { ConversationUpdates, EventEnvelope } from "@overseer/protocol";
+import {
+  parseCommandEnvelope,
+  type ConversationCard,
+  type ConversationUpdates,
+  type EventEnvelope,
+} from "@overseer/protocol";
 import { createConversationIpc } from "./conversation-ipc.ts";
 
 const event = (sessionId: string) => ({ sessionId }) as EventEnvelope;
@@ -8,6 +13,23 @@ const seen = (sessionId: string, throughSequence = 2) => ({
   type: "conversation.seen" as const,
   sessionId,
   throughSequence,
+});
+const answer = (sessionId: string) => ({
+  type: "conversation.answer" as const,
+  command: parseCommandEnvelope({
+    protocolVersion: 1,
+    sessionId,
+    provider: "openai",
+    connectionEpoch: 1,
+    eventId: "desktop:one",
+    commandId: "one",
+    source: "desktop",
+    ingestionPolicy: "eligible",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    type: "ApprovalRespond",
+    taskId: "errand",
+    payload: { approvalId: "lamps", decision: "approve" },
+  }),
 });
 const brief = (sessionId: string) => ({
   type: "session.call.brief" as const,
@@ -75,6 +97,21 @@ test("only a leg that the daemon has shown opens files and takes messages", asyn
   ipc.received({ type: "conversation.event", event: event("car") });
   ipc.connected("own");
   expect(shown()).toHaveLength(7);
+
+  expect(ipc.answer(answer("spare-phone"))).toBeUndefined();
+  ipc.received({
+    type: "conversation.cards",
+    open: [{ sessionId: "spare-phone" } as ConversationCard],
+    withheld: [{ sessionId: "secret", cardId: "bank", isConnected: true }],
+    decided: [],
+  });
+  expect(ipc.has("spare-phone")).toBe(true);
+  expect(ipc.has("secret")).toBe(false);
+  expect(ipc.answer(answer("spare-phone"))).toEqual(answer("spare-phone"));
+  expect(ipc.answer({ ...answer("spare-phone"), lookup: true })).toMatchObject({ lookup: true });
+  expect(ipc.answer({ type: "conversation.answer", command: { type: "ApprovalRespond" } })).toBe(
+    undefined,
+  );
 
   expect(ipc.seen(seen("phone"), "mac")).toEqual(seen("phone"));
   expect(ipc.brief(brief("phone"))).toEqual(brief("phone"));

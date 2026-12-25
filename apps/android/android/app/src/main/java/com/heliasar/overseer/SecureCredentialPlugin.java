@@ -90,6 +90,7 @@ public class SecureCredentialPlugin extends Plugin {
         "phone_line.active_call.get", "phone_line.active_call.whisper", "phone_line.active_call.hangup",
         "phone_line.active_call.take_over",
         "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief", "conversation.seen",
+        "conversation.answer", "conversation.attention",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "client.live_video.stats"
     );

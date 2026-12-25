@@ -994,7 +994,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Timing of job alerts, shortened in tests. */
   /** How long work that she asked for as she hung up waits for earlier work to finish. */
   lastWordsWaitMs?: number;
-  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number };
+  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number; firstWaitMs?: number };
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**
@@ -2768,6 +2768,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const markPhoneCall = (sessionId: string) => {
     phoneCallSessions.add(sessionId);
     ledger.conversation.leave(sessionId);
+    service.leftConversation(sessionId);
   };
   const activePhoneCalls = new Map<string, ActivePhoneCallRuntimeRecord>();
   const isPhoneCallSessionId = (sessionId: string): boolean => {
@@ -4310,14 +4311,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         type: "TaskProgress",
         payload: {
           message: heldByApproval()
-            ? "Waiting for its turn. Earlier work needs your approval on your phone or tablet."
+            ? "Waiting for its turn. Earlier work needs your approval."
             : "Waiting for its turn",
         },
       },
     ];
   };
 
-  /** The task that holds the operator while its card waits for the owner's phone or tablet. */
+  /** The task that holds the operator while its card waits for the owner. */
   const heldByApproval = () => {
     const holder = slot.task;
     if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
@@ -4327,11 +4328,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   /**
    * What a held request's turn starts with, or undefined while its owner is not there for it. One
-   * typed on a phone or tablet runs while they are away. A phone call in the same conversation is
-   * not its owner.
+   * typed on a phone or tablet runs while they are away. One typed on the desktop waits for it,
+   * because its tools are chosen at the start. A phone call in the same conversation is not its
+   * owner.
    */
   const heldRequest = (task: TaskDispatch) => {
     if (!task.needsOwner) return {};
+    if (
+      !ledger.actionSession(task.sessionId)?.deviceId &&
+      !service.currentDaemonToolContext(task.sessionId)
+    )
+      return;
     const scope = service.daemonToolScopeForDispatch(task.sessionId, {
       taskId: task.taskId,
       dispatchId: task.commandId,
@@ -4535,6 +4542,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     });
 
+  /** Whether a call of this session is up, starting or reconnecting. */
+  function isCallUp(sessionId: string): boolean {
+    const connection = openAiConnections.get(sessionId);
+    const creating = creatingOpenAiCalls.get(sessionId);
+    return Boolean(
+      connection?.state === "ready" ||
+      (connection?.pendingMediaReplacement && connection.recovery) ||
+      (creating && !creating.ended),
+    );
+  }
+
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const jobAlerts = new JobAlerts({
     ledger,
@@ -4544,15 +4562,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
         }
       : undefined,
-    callActive: (sessionId) => {
-      const connection = openAiConnections.get(sessionId);
-      const creating = creatingOpenAiCalls.get(sessionId);
-      return Boolean(
-        connection?.state === "ready" ||
-        (connection?.pendingMediaReplacement && connection.recovery) ||
-        (creating && !creating.ended),
-      );
-    },
+    callActive: isCallUp,
     appConnected: (sessionId) => service.appConnected(sessionId),
     workers: (sessionId, jobId) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
@@ -4560,7 +4570,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
-    approval: (sessionId, task, dispatch) => service.waitingApproval(sessionId, task, dispatch),
     onError: options.onError,
     ...options.jobAlertTiming,
   });
@@ -4568,7 +4577,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   const settleOnHangup = (sessionId: string) => {
     closeQuietLane(sessionId);
     // The caller finishes closing first, so the call no longer counts as up.
-    queueMicrotask(() => jobAlerts.changed(sessionId));
+    queueMicrotask(() => {
+      jobAlerts.changed(sessionId);
+      service.callEnded(sessionId);
+    });
     const connection = openAiConnections.get(sessionId);
     if (connection) delete connection.surroundings;
     try {
@@ -5290,6 +5302,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         claimed,
         ledger.transitionTaskDispatch(claimed.commandId, "dispatching", "active"),
       );
+      // The operator can ask before its receipt arrives, and no other device shows that until now.
+      service.cardsMoved(claimed.sessionId);
       return;
     }
     if (result.kind === "indeterminate") {
@@ -5422,10 +5436,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       }
     }
+    // What was answered no longer waits on any device, unless the operator refuses the answer.
+    service.cardsMoved(claimed.sessionId);
     const outcome = await controlTask(claimed, task);
-    // An answered question no longer waits on the phone.
     if (outcome === "accepted") jobAlerts.changed(claimed.sessionId, claimed.taskId);
     return outcome;
+  };
+
+  /** The operator refused the owner's answer, so its request waits again, also where it had gone. */
+  const reopenRequest = (task: ActiveTask, { commandId, requestId }: DurableOperatorAction) => {
+    const waiting = ledger.projectedTaskRequest(task.sessionId, task.taskId);
+    if (!requestId || waiting?.requestId !== requestId) return;
+    const { type, payload, ingestionPolicy } = waiting.event;
+    append(task, {
+      eventId: `asked-again:${commandId}`,
+      source: "operator",
+      ingestionPolicy,
+      type,
+      payload,
+    } as EventDraft);
   };
 
   /** Sends a claimed control action for the task holding the operator, and records its answer. */
@@ -5541,6 +5570,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         type: "TaskProgress",
         payload: { message: safeFailure(result) },
       });
+      reopenRequest(task, claimed);
       const deferredFailure = failuresDuringAbort.get(task.taskId);
       failuresDuringAbort.delete(task.taskId);
       if (deferredFailure)
@@ -6188,7 +6218,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!slot.free) {
         answer(
           heldByApproval()
-            ? "Earlier work is waiting for your approval on your phone or tablet. I haven't started a new desktop action."
+            ? "Earlier work is waiting for your approval. I haven't started a new desktop action."
             : "The previous task is still settling. I haven't started a new desktop action.",
         );
         run.finish();
@@ -6618,6 +6648,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ledger,
       onSeen: (sessionId, throughSequence) => {
         jobAlerts.seen(sessionId, throughSequence);
+        service.cardsSeen(sessionId, throughSequence);
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
       showFiles,
@@ -6754,9 +6785,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
-      onApprovalWaiting: (sessionId) => jobAlerts.changed(sessionId),
+      callsUp: () =>
+        [...new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()])].filter(isCallUp),
+      cardAlertTiming: options.jobAlertTiming,
       onPluginApproval: (change) => {
-        jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
         const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
@@ -6784,7 +6816,6 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         });
       },
       onApprovalScreen: (sessionId) => {
-        jobAlerts.changed(sessionId);
         const connection = openAiConnections.get(sessionId);
         if (connection)
           noteSendApproval(sessionId, connection).catch((error: unknown) =>
@@ -9839,6 +9870,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // A Cancel may have settled it while the receipts were read.
       if (!isActive(task)) return;
       Object.assign(task, ledger.transitionTaskDispatch(task.commandId, "indeterminate", "active"));
+      service.cardsMoved(task.sessionId);
     }
     // As the send-back's own progress event would have recorded, had it been written. Its reply
     // is kept: a Cancel can withhold that event, and the retry's answer may already be saved.
@@ -10091,6 +10123,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
   jobAlerts.start();
+  service.resumeCardAlerts();
+  // A question outlives a restart, also on the devices that did not ask it.
+  if (slot.task) service.cardsMoved(slot.task.sessionId);
 
   /** Commit and dispatch a control command the user gave by voice for the active task. */
   const commitVoiceControl = async (
@@ -11920,19 +11955,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         recordTold(task, ledger.operatorGeneration(call.voiceSessionId)?.driver, [
           askedSources(ledger.database, call.voiceSessionId, call.providerSessionId),
         ]);
-        const answered = await commitVoiceControl(call, connection.connectionEpoch, task, {
-          type: "QuestionRespond",
-          payload: {
-            questionId: waiting.requestId,
-            answers,
-          },
-        });
+        const isOpen = () => {
+          const open = ledger.pendingTaskRequest(task.sessionId, task.taskId);
+          return open?.requestId === waiting.requestId;
+        };
+        // Meanwhile it can have been answered on a screen.
+        const answered = isOpen()
+          ? await commitVoiceControl(call, connection.connectionEpoch, task, {
+              type: "QuestionRespond",
+              payload: {
+                questionId: waiting.requestId,
+                answers,
+              },
+            })
+          : "rejected";
         // Refused outright: the question may still be open, so it is asked again and her next
         // answer is claimed again. Only once, since T3 also refuses a question already answered
         // in T3 Code, and never over a newer question the operator asked meanwhile.
         const refused = answered === "rejected" && isActive(task);
         const askAgain =
-          refused && task.question === undefined && task.refusedQuestionId !== waiting.requestId;
+          refused &&
+          isOpen() &&
+          task.question === undefined &&
+          task.refusedQuestionId !== waiting.requestId;
         if (askAgain) {
           task.question = waiting;
           task.refusedQuestionId = waiting.requestId;
@@ -12147,7 +12192,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       foregroundTools:
         toolContext && (isCurrentCall() || (call.afterHangUp && ownerHolds()))
           ? {
-              scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
+              scope: {
+                ...toolContext,
+                taskId: delegatedTaskId,
+                dispatchId: commandId,
+                requestEpoch: service.keptRequestEpoch(voiceSessionId, commandId),
+              },
               trigger: "read-only",
               allowVoicePlugins: !externalPhoneSession,
               isCurrent: isCurrentCall,

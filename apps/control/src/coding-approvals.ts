@@ -2,6 +2,8 @@ import type { CodingApproval } from "@overseer/protocol";
 import { TOOL_INTENT_LIMITS, type ToolIntentJudge } from "@overseer/provider-openai";
 import type { CodingWorkerTarget } from "@overseer/t3-operator";
 import {
+  APPROVAL_LIFETIME_MS,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonApprovalCommand,
   type DaemonToolScope,
@@ -141,7 +143,7 @@ export class CodingApprovals {
         state: "pending",
         taskId: scope.taskId,
         approvalId: codingApprovalPrefix + crypto.randomUUID(),
-        expiresAt: Date.now() + 120_000,
+        expiresAt: Date.now() + cardLifetime(scope, APPROVAL_LIFETIME_MS),
         target: { projectId, instanceId, model, reasoningEffort },
         reason:
           sources.length === 1 && sources[0] === "batch"
@@ -175,8 +177,7 @@ export class CodingApprovals {
 
   respond(command: DaemonApprovalCommand, scope: DaemonToolScope | undefined, lookup: boolean) {
     const { approvalId, decision, response } = command.payload;
-    if (response !== undefined || command.source !== "desktop")
-      throw new Error("Use the desktop coding card");
+    if (response !== undefined) throw new Error("Use the coding card");
     const receipt = this.ledger.commandResult(command);
     if (receipt) return receipt;
     const pending = this.#pending.get(command.sessionId);

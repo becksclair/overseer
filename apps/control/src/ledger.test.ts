@@ -3146,7 +3146,7 @@ describe("SQLite ledger", () => {
           questions: [{ header: "Choice", question: "Which one?", options: [] }],
         },
       });
-      expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("question");
+      expect(ledger.resumePrompt("session-1")?.eventId).toBe("question");
       ledger.appendTaskEvent("command-1", {
         ...operator,
         eventId: "cancelled",
@@ -3156,7 +3156,7 @@ describe("SQLite ledger", () => {
       ledger.commitCommand(command(epoch, { commandId: "command-2", eventId: "steer-2" }), () => [
         accepted("accepted-second"),
       ]);
-      expect(ledger.androidResumePrompt("session-1")).toBeNull();
+      expect(ledger.resumePrompt("session-1")).toBeNull();
       expect(ledger.sessionCatalogSession("device", "session-1", true)?.library?.state).toBe(
         "working",
       );
@@ -3200,7 +3200,7 @@ describe("SQLite ledger", () => {
         expect(
           ledger.sessionCatalogPage("device", { library: true }).sessions[0]?.library?.state,
         ).toBe("approval");
-        expect(ledger.androidResumePrompt("session-1")?.eventId).toBe("approval");
+        expect(ledger.resumePrompt("session-1")?.eventId).toBe("approval");
         ledger.commitCommand(
           command(epoch, {
             eventId: "reply-event",
@@ -3223,7 +3223,7 @@ describe("SQLite ledger", () => {
             payload: { message: "Reply unavailable" },
           });
         }
-        expect(ledger.androidResumePrompt("session-1")?.eventId ?? null).toBe(
+        expect(ledger.resumePrompt("session-1")?.eventId ?? null).toBe(
           outcome === "failed" ? "approval" : null,
         );
         const expected = outcome === "failed" ? "approval" : "working";

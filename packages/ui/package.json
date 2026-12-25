@@ -30,6 +30,7 @@
     "./draft": "./src/chat/draft.ts",
     "./outbox": "./src/chat/outbox.ts",
     "./own-work": "./src/chat/own-work.ts",
+    "./attention": "./src/chat/attention.ts",
     "./seen-reporter": "./src/chat/seen-reporter.ts",
     "./web-link": "./src/chat/web-link.ts",
     "./waiting-messages": "./src/waiting-messages.ts",

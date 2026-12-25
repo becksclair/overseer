@@ -519,7 +519,7 @@
   display: none;
 }
 .chat-drawer[data-open="false"]:has(
-    :is(.question, .approval)[data-visible="true"],
+    :is(.question, .approval, #owner-cards-root)[data-visible="true"],
     :is(
       #action-approval-root,
       #draft-card-root,

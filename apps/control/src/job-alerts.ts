@@ -1,12 +1,8 @@
 import type { Database } from "bun:sqlite";
-import {
-  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
-  PHONE_INBOX_SUMMARY_MAX,
-  type EventEnvelope,
-  type PhoneInboxItem,
-} from "@overseer/protocol";
+import type { EventEnvelope, PhoneInboxItem } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
 import { readCleared, type Cleared } from "./call-limits.ts";
+import { saveJobItem } from "./job-items.ts";
 import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import { wholeReply } from "./voice-note.ts";
@@ -58,12 +54,6 @@ type JobAlertsOptions = {
   /** Whether an app has this conversation open now. */
   appConnected: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
-  /** The card of a typed request that waits for the owner's answer now, and whether they left. */
-  approval?: (
-    sessionId: string,
-    taskId: string,
-    commandId: string,
-  ) => { approvalId: string; reason: string; away: boolean } | undefined;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
   startDelayMs?: number;
@@ -72,15 +62,13 @@ type JobAlertsOptions = {
 /**
  * Puts the outcome of a job that the owner delegated by voice, or typed on their phone or tablet,
  * into the phone inbox, from where it alerts a locked phone, unless they were given it on the call
- * or on a screen. What the job asks them goes the same way. A job is checked only once no call is up, because until then it can still
- * be told there.
+ * or on a screen. A job is checked only once no call is up, because until then it can still be told
+ * there. What it asks them meanwhile is left to `CardAlerts`.
  */
 export class JobAlerts {
   readonly #database: Database;
   readonly #seenWaiters = new Set<() => void>();
   readonly #checks = new Map<string, { again: boolean }>();
-  /** Approvals live no longer than the daemon, so neither does the note that one was announced. */
-  readonly #announced = new Set<string>();
   #start: ReturnType<typeof setTimeout> | undefined;
   #closed = false;
 
@@ -116,7 +104,7 @@ export class JobAlerts {
     );
   }
 
-  /** A call ended, a job or a worker finished, or a job asked something. */
+  /** A call ended, or a job or a worker finished. */
   changed(sessionId: string, taskId?: string): void {
     if (this.#closed) return;
     const rows = this.#database
@@ -176,61 +164,7 @@ export class JobAlerts {
       ledger.delegationForTask(sessionId, taskId) ?? ledger.taskOutcome(sessionId, taskId);
     if (!job) return;
     const { terminalEventSequence: terminalSequence, commandId } = job;
-    const waitingCard = () => this.options.approval?.(sessionId, taskId, commandId);
-    const card = waitingCard();
-    const request = terminalSequence ? null : ledger.projectedTaskRequest(sessionId, taskId);
-    // A question that was answered, or that the job went past, is no longer open.
-    const asked = request?.event.sequence;
-    for (const item of this.#unread(sessionId)) {
-      if (!item.dedupeKey.startsWith(`job:${taskId}:`)) continue;
-      const open = item.dedupeKey.startsWith(`job:${taskId}:card:`)
-        ? item.dedupeKey === `job:${taskId}:card:${card?.approvalId}`
-        : item.job?.eventSequence === asked;
-      if (!open) ledger.phoneErrands.markInboxItemReviewed(item.itemId, "acted");
-    }
-    if (callActive(sessionId)) return;
-
-    if (card) {
-      if (this.#announced.has(card.approvalId) || !card.away) return;
-      // A connection that drops for a moment comes back by itself.
-      await this.#pause(this.options.seenWaitMs ?? SEEN_WAIT_MS);
-      if (this.#closed || callActive(sessionId)) return;
-      const still = waitingCard();
-      if (still?.approvalId !== card.approvalId || !still.away) return;
-      this.#announced.add(card.approvalId);
-      this.#save(
-        this.#subject(row),
-        "needs_decision",
-        `${card.reason}\n\nOpen the conversation to approve or deny it. Nothing is done until you answer.`,
-        undefined,
-        `card:${card.approvalId}`,
-      );
-      return;
-    }
-
-    if (!terminalSequence) {
-      if (!request || request.event.sequence <= row.asked_sequence) return;
-      // The question may have been heard on the call, but the job still waits for the answer.
-      const seen = await this.#wasSeen(row, request.event.sequence);
-      if (this.#closed || callActive(sessionId)) return;
-      const still = ledger.projectedTaskRequest(sessionId, taskId);
-      if (still?.event.sequence !== request.event.sequence) return;
-      this.#database.transaction(() => {
-        this.#database.run("UPDATE job_alerts SET asked_sequence = ? WHERE task_id = ?", [
-          request.event.sequence,
-          taskId,
-        ]);
-        if (!seen)
-          this.#save(
-            this.#subject(row),
-            "needs_decision",
-            questionText(request.event),
-            request.event.sequence,
-          );
-      })();
-      return;
-    }
-
+    if (!terminalSequence || callActive(sessionId)) return;
     const terminal = this.#event(sessionId, terminalSequence);
     const settle = (item?: () => void) =>
       this.#database.transaction(() => {
@@ -303,36 +237,14 @@ export class JobAlerts {
     status: NonNullable<PhoneInboxItem["job"]>["status"],
     text: string,
     eventSequence?: number,
-    about = String(eventSequence ?? "workers"),
   ) {
-    const itemId = crypto.randomUUID();
-    const now = Date.now();
-    const at = new Date(now).toISOString();
-    this.options.ledger.phoneErrands.upsertInboxItem({
-      itemId,
-      kind: "job_result",
-      priority: "high",
-      state: "unread",
+    saveJobItem(this.options.ledger.phoneErrands, {
       sessionId,
-      title: shorten(title, 160, "…"),
-      summary: shorten(
-        text,
-        PHONE_INBOX_SUMMARY_MAX,
-        "…\n\nThis is only the beginning. The rest is in the conversation.",
-      ),
-      job: { status, ...(eventSequence && { eventSequence }) },
-      lockScreenSummary:
-        status === "needs_decision"
-          ? "A job needs your decision."
-          : status === "failed"
-            ? "A job could not be finished."
-            : "A job is finished.",
-      actions: [],
-      deepLink: `overseer://phone-inbox/${itemId}`,
-      createdAt: at,
-      updatedAt: at,
-      expiresAt: new Date(now + PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS).toISOString(),
-      dedupeKey: `job:${key}:${about}`,
+      dedupeKey: `job:${key}:${eventSequence ?? "workers"}`,
+      title,
+      text,
+      status,
+      ...(eventSequence && { eventSequence }),
     });
   }
 
@@ -411,20 +323,4 @@ export class JobAlerts {
     clearTimeout(timer);
     this.#seenWaiters.delete(resolve);
   }
-}
-
-function questionText(event: EventEnvelope): string {
-  if (event.type === "TaskQuestion")
-    return event.payload.questions
-      .map(({ question, options }) =>
-        [question, ...options.map(({ label }) => `• ${label}`)].join("\n"),
-      )
-      .join("\n\n");
-  return event.type === "TaskApprovalRequired" ? event.payload.prompt : "";
-}
-
-/** Cuts at a whole character and says that it did. */
-function shorten(text: string, max: number, note: string): string {
-  if (text.length <= max) return text;
-  return text.slice(0, max - note.length).replace(/\p{Surrogate}$/u, "") + note;
 }

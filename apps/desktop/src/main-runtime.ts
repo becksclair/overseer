@@ -117,6 +117,7 @@ import {
 import { validateDesktopAnalysisSelectMessage } from "./analysis-mode-ui.ts";
 import {
   approvalFileRequestSchema,
+  conversationAttentionSchema,
   btwAskCommandSchema,
   btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
@@ -711,6 +712,7 @@ function installAlerts(window: BrowserWindow) {
       stop = startDesktopAlerts({
         installationId,
         request: controlHttpRequest,
+        idleSeconds: () => powerMonitor.getSystemIdleTime(),
         saved: savedAlerts(path.join(app.getPath("userData"), "alerts-waiting.json")),
         notifications: {
           create: (options) => new Notification(options),
@@ -1918,7 +1920,11 @@ ipcMain.handle("control-connect", async (event, request) => {
       void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
-    if (message?.type === "conversation.event" || message?.type === "conversation.call")
+    if (
+      message?.type === "conversation.event" ||
+      message?.type === "conversation.call" ||
+      message?.type === "conversation.cards"
+    )
       conversationIpc.received(message);
     if (message?.type === "computer-use.state") {
       const compact = resolveBubbleCompactFromControlMessage(message, {
@@ -1935,7 +1941,11 @@ ipcMain.handle("control-connect", async (event, request) => {
     ) {
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
-    if (message?.type === "command" && typeof message.commandId === "string") {
+    // An answer that came too late was taken by another device before, and is as good as received.
+    if (
+      (message?.type === "command" || message?.type === "conversation.decided") &&
+      typeof message.commandId === "string"
+    ) {
       const pending = record.pending.get(message.commandId);
       if (pending) {
         clearTimeout(pending.timer);
@@ -2013,6 +2023,7 @@ ipcMain.handle("control-connect", async (event, request) => {
           reminderPauseCards: 1,
           reminderCreateCards: 1,
           reminderMoveCards: 1,
+          conversationCards: 1,
           ...(isSupportedDesktop
             ? {
                 desktopMapActions: 1,
@@ -2069,7 +2080,7 @@ ipcMain.handle("control-send", (event, message) => {
   }
   if (message?.type === "approval.file.request") {
     const parsed = approvalFileRequestSchema.safeParse(message);
-    if (!parsed.success || parsed.data.sessionId !== record.identity?.sessionId)
+    if (!parsed.success || !conversationIpc.has(parsed.data.sessionId))
       return { sent: false, reason: "The approval is no longer on screen." };
     return sendControlFrame(record.socket, parsed.data);
   }
@@ -2082,6 +2093,16 @@ ipcMain.handle("control-send", (event, message) => {
     const seen = conversationIpc.seen(message, record.identity?.sessionId);
     if (!seen) return { sent: false, reason: "invalid report of what was read" };
     return sendControlFrame(record.socket, seen);
+  }
+  if (message?.type === "conversation.answer") {
+    const answer = conversationIpc.answer(message);
+    if (!answer) return { sent: false, reason: "The card is no longer on screen." };
+    return sendControlFrame(record.socket, answer);
+  }
+  if (message?.type === "conversation.attention") {
+    const attention = conversationAttentionSchema.safeParse(message);
+    if (!attention.success) return { sent: false, reason: "invalid report of what is on screen" };
+    return sendControlFrame(record.socket, attention.data);
   }
   if (message?.type === "analysis-mode.select" || message?.type === "analysis-mode.action") {
     const validated = validateDesktopAnalysisSelectMessage(message, record.identity);

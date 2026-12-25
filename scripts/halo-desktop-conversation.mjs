@@ -65,10 +65,10 @@ export function installDesktop(data) {
     /** What the history section lists. */
     parts: data.getSessionCatalogPage.sessions,
     /** Something of this computer's own leg, which the daemon numbers and keeps. */
-    async event(type, payload, extra) {
+    async event(type, payload, extra, more) {
       const event = await window.addToConversation(connected, type, payload, extra);
       if (isUp && !qa.losesAnswers)
-        qa.receive({ type: "event", event: { ...event, connectionEpoch: epoch } });
+        qa.receive({ type: "event", event: { ...event, connectionEpoch: epoch }, ...more });
     },
   });
   const upload = (filename) =>
@@ -144,7 +144,10 @@ export function installDesktop(data) {
         persona,
         livePersona: { provider: "openai", voice: "marin" },
       });
-      await qa.event("SessionReady", { owner: "desktop", resumed: true });
+      const pendingPrompt = await window.openPrompt(sessionId);
+      await qa.event("SessionReady", { owner: "desktop", resumed: true }, undefined, {
+        pendingPrompt,
+      });
       return { available: true };
     },
     async "control.send"(message) {
