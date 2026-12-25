@@ -74,6 +74,31 @@ export const isSharedEvent = (event: string, leg: string, keepsOut: (hidden: str
       AND ${EVENT_TASK("private_event")} = ${EVENT_TASK(event)})`;
 
 /**
+ * What the owner reads of their own conversation, on any of their devices. `isSharedEvent` keeps
+ * things from memory and later models: what a Reset cleared, what was seen on a camera or a screen,
+ * and what the owner took out of memory. None of that is a secret from the owner, so nothing here
+ * asks for it. Only the legs that are being deleted are gone for them too, and what an objective
+ * works out stays in its own place. The phone line and public personas have no leg.
+ */
+export const isShownLeg = (leg: string) => `${leg}.kind <> 'objective' AND NOT EXISTS (
+  SELECT 1 FROM deletion_operation_sessions frozen
+  JOIN deletion_operations o ON o.deletion_operation_id = frozen.deletion_operation_id
+  WHERE frozen.session_id = ${leg}.session_id AND o.state <> 'finalized')`;
+
+/**
+ * The one exception: in a leg where a secret was opened, another device of the owner shows only
+ * what is known to be free of it. The device that holds the leg shows all of it. Nobody recorded
+ * what an `unknown` text drew on, so it may repeat the secret.
+ */
+export const isFreeOfSecrets = (
+  database: Database,
+  sessionId: string,
+  { eventId, taskId }: { eventId: string; taskId?: string | null | undefined },
+): boolean =>
+  areNamed(recordedSources(database, sessionId, taskId ?? eventId)) &&
+  !(taskId && recordedSources(database, sessionId, eventId) === "kept-out");
+
+/**
  * What a piece of work drew on, by the names its pointer has: a helper, a coding thread, a routine
  * run or the recap of a call. A recap is an `episode`, also when its pointer can be forked.
  */
@@ -338,6 +363,11 @@ export const isPhoneLineSessionId = (sessionId: string) => sessionId.startsWith(
 export class MainConversation {
   readonly #database: Database;
   #id: string | undefined;
+  /**
+   * Told inside the transaction that takes something out of what the owner's devices show: a whole
+   * leg, or what other devices show of one in which a secret was opened.
+   */
+  onTakenOut?: (sessionIds: readonly string[], from: "all" | "other devices") => void;
 
   constructor(database: Database) {
     this.#database = database;
@@ -373,6 +403,7 @@ export class MainConversation {
       this.#database.query("DELETE FROM conversation_legs WHERE session_id = ?").run(sessionId);
       purgeArchivedTranscripts(this.#database, [sessionId]);
       withdrawLeg(this.#database, sessionId);
+      this.onTakenOut?.([sessionId], "all");
     });
   }
 
@@ -439,8 +470,9 @@ export class MainConversation {
   withhold(sessionId: string): void {
     if (!this.id) return;
     inOneTransaction(this.#database, () => {
-      this.#withhold(sessionId);
+      const isNew = this.#withhold(sessionId);
       withdrawLeg(this.#database, sessionId);
+      if (isNew) this.onTakenOut?.([sessionId], "other devices");
     });
   }
 
@@ -449,11 +481,14 @@ export class MainConversation {
     if (!this.id) return;
     for (const sessionId of sessionIds) this.#withhold(sessionId);
     withdrawDeletedLegs(this.#database, sessionIds);
+    this.onTakenOut?.(sessionIds, "all");
   }
 
-  #withhold(sessionId: string): void {
-    this.#database
-      .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
-      .run(sessionId);
+  #withhold(sessionId: string): boolean {
+    return (
+      this.#database
+        .query("UPDATE conversation_legs SET withheld = 1 WHERE session_id = ? AND withheld = 0")
+        .run(sessionId).changes > 0
+    );
   }
 }

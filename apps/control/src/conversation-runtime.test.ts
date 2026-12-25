@@ -1,0 +1,359 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  conversationControlMessageSchema,
+  conversationPageSchema,
+  conversationUpdatesSchema,
+  type ConversationControlMessage,
+  type ConversationPage,
+} from "@overseer/protocol";
+import { arrival, roundTrip } from "@overseer/test-support";
+import { connectCall } from "./conversation-fixture.ts";
+import { Ledger } from "./ledger.ts";
+import { IdleOperatorManager } from "./live-context-test-support.ts";
+import {
+  append,
+  beginDeletion,
+  enrollPhone,
+  exchange,
+  reset,
+  revokePhone,
+  startSession,
+} from "./main-conversation-fixture.ts";
+import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { createOperatorRuntime } from "./runtime.ts";
+import { recordSources } from "./source-labels.ts";
+
+let ledger: Ledger;
+let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
+let sockets: WebSocket[];
+beforeEach(async () => {
+  ledger = new Ledger(":memory:");
+  sockets = [];
+  for (const device of ["phone", "tablet"]) enrollPhone(ledger, device);
+  runtime = await createOperatorRuntime({
+    ledger,
+    port: 0,
+    operators: new IdleOperatorManager(),
+    phoneLineControl: new PhoneLineControlBridge({ authorizedDeviceId: "phone" }),
+    authenticate(request) {
+      const deviceId = request.headers.get("x-device");
+      return deviceId ? { kind: "device", deviceId } : { kind: "admin" };
+    },
+  });
+});
+afterEach(async () => {
+  for (const socket of sockets) socket.close();
+  await runtime.close();
+  ledger.close();
+});
+
+const headersOf = (device?: string): Record<string, string> =>
+  device ? { "x-device": device } : {};
+const get = (path: string, device?: string) =>
+  fetch(`http://127.0.0.1:${runtime.port}${path}`, { headers: headersOf(device) });
+async function page(device?: string, query = ""): Promise<ConversationPage> {
+  const response = await get(`/v1/conversation${query}`, device);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toContain("no-store");
+  return conversationPageSchema.parse(await response.json());
+}
+async function updates(through: string, device?: string) {
+  const response = await get(
+    `/v1/conversation/updates?after=${encodeURIComponent(through)}`,
+    device,
+  );
+  return conversationUpdatesSchema.parse(await response.json());
+}
+
+/** A device whose app is connected to a session. */
+async function connect(
+  sessionId: string,
+  {
+    device,
+    mode = "start",
+    ...init
+  }: { device?: string; mode?: "start" | "resume"; sessionChannel?: string } = {},
+) {
+  const Socket = WebSocket as unknown as new (
+    url: string,
+    options: Bun.WebSocketOptions,
+  ) => WebSocket;
+  const socket = new Socket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+    headers: headersOf(device),
+  });
+  sockets.push(socket);
+  const messages: Record<string, unknown>[] = [];
+  const ready = Promise.withResolvers<void>();
+  socket.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(String(data));
+    messages.push(message);
+    if (message.event?.type === "SessionReady" && !message.replay) ready.resolve();
+    if (message.type === "error") ready.reject(new Error(JSON.stringify(message)));
+  });
+  socket.addEventListener("open", () =>
+    socket.send(
+      JSON.stringify({
+        type: mode,
+        sessionId,
+        provider: "openai",
+        owner: device ? "android" : "desktop",
+        ...(mode === "resume" && { afterSequence: 0 }),
+        ...init,
+      }),
+    ),
+  );
+  await arrival(ready.promise, `the session ${sessionId}`);
+  return {
+    socket,
+    messages,
+    send: (message: object) => socket.send(JSON.stringify(message)),
+    /** What came of the other legs, once everything sent so far is here. */
+    async others(): Promise<ConversationControlMessage[]> {
+      await roundTrip(socket);
+      return messages
+        .splice(0)
+        .filter(({ type }) => String(type).startsWith("conversation."))
+        .map((message) => conversationControlMessageSchema.parse(message));
+    },
+    async errors() {
+      await roundTrip(socket);
+      return messages.splice(0).filter(({ type }) => type === "error");
+    },
+  };
+}
+
+/** Adds an event and tells the devices, as the daemon does with each. */
+function tell(sessionId: string, event: Parameters<typeof append>[2]) {
+  const added = append(ledger, sessionId, event);
+  runtime.publish(added);
+  return added;
+}
+const turn = (sessionId: string, text: string, eventId: string = crypto.randomUUID()) =>
+  tell(sessionId, { eventId, type: "UserTurnFinal", payload: { turnId: eventId, text } });
+
+describe("GET /v1/conversation", () => {
+  test("names the leg, and connecting to it misses nothing", async () => {
+    const { leg } = await page("phone");
+    expect(leg).toMatchObject({ provider: "openai", mode: "start", afterSequence: 0 });
+    expect(await Promise.all([page("phone"), page("phone")])).toMatchObject([{ leg }, { leg }]);
+    expect((await page()).leg.sessionId).not.toBe(leg.sessionId);
+
+    await connect(leg.sessionId, { device: "phone" });
+    exchange(ledger, leg.sessionId, "Question", "Answer");
+    const next = await page("phone");
+    expect(next.leg).toEqual({ ...leg, mode: "resume", afterSequence: 4 });
+    expect(next.events.map(({ sequence }) => sequence)).toEqual([2, 3, 4]);
+  });
+
+  test("reads without taking a leg from its owner", async () => {
+    await connect("desk");
+    exchange(ledger, "desk", "Question", "Answer");
+    const before = ledger.database.query("SELECT * FROM sessions").all();
+    const { through, events } = await page("phone");
+    expect(events).toHaveLength(3);
+    expect(await updates(through, "phone")).toMatchObject({ state: "current", events: [] });
+    expect(ledger.database.query("SELECT * FROM sessions").all()).toEqual(before);
+    expect(ledger.currentSessionConnection("desk")?.connectionEpoch).toBe(1);
+  });
+
+  test.each([
+    ["?limit=0", 400],
+    ["?limit=101", 400],
+    ["?limit=ten", 400],
+    ["?limit=1&limit=2", 400],
+    ["?before=nonsense", 400],
+    ["?after=1", 400],
+    ["/updates", 400],
+    ["/updates?after=", 400],
+    ["?limit=100", 200],
+  ])("answers %s with %i", async (query, status) => {
+    expect((await get(`/v1/conversation${query}`)).status).toBe(status);
+  });
+
+  test("is only read, and only by the owner's devices", async () => {
+    const url = `http://127.0.0.1:${runtime.port}/v1/conversation`;
+    expect((await fetch(url, { method: "POST" })).status).toBe(405);
+    expect(await updates("nonsense")).toEqual({ state: "reload" });
+  });
+});
+
+describe("each of the owner's devices", () => {
+  test("hears what comes in the other legs, and its own only once", async () => {
+    const desk = await connect("desk");
+    const phone = await connect("phone-leg", { device: "phone" });
+    await Promise.all([desk.others(), phone.others()]);
+
+    const event = turn("phone-leg", "Hello from the phone");
+    expect(await desk.others()).toEqual([
+      {
+        type: "conversation.event",
+        event,
+        device: { sessionId: "phone-leg", name: "Test phone" },
+      },
+    ]);
+    expect(await phone.others()).toEqual([]);
+    expect(phone.messages).toEqual([]);
+    turn("desk", "Hello from the desk");
+    expect(await phone.others()).toMatchObject([
+      { type: "conversation.event", device: { sessionId: "desk", kind: "desktop" } },
+    ]);
+    // Nothing of a chat.
+    tell("desk", {
+      type: "SessionReady",
+      source: "system",
+      payload: { owner: "desktop", resumed: true },
+    });
+    expect(await phone.others()).toEqual([]);
+  });
+
+  test("hears what a page has not, and together they are everything", async () => {
+    await connect("desk");
+    const phone = await connect("phone-leg", { device: "phone" });
+    const first = turn("desk", "One");
+    const { events, through } = await page("phone");
+    const second = turn("desk", "Two");
+    const heard = (await phone.others()).flatMap((message) =>
+      message.type === "conversation.event" ? [message.event] : [],
+    );
+    expect(events).toEqual([first]);
+    expect(heard).toEqual([first, second]);
+    expect(await updates(through, "phone")).toMatchObject({
+      events: [{ eventId: second.eventId }],
+    });
+  });
+
+  test("hears of a call in another leg, and asks for its brief", async () => {
+    connectCallOnPhone();
+    const desk = await connect("desk");
+    const { calls } = await page();
+    expect(calls).toMatchObject([{ sessionId: "phone-leg", call: { callId: "call" } }]);
+    await desk.others();
+    desk.send({ type: "session.call.brief", sessionId: "phone-leg", callId: "call" });
+    expect(await desk.others()).toEqual([
+      {
+        type: "conversation.call",
+        ...calls[0]!,
+        device: { sessionId: "phone-leg", name: "Test phone" },
+      },
+    ]);
+    desk.send({ type: "session.call.brief", sessionId: "phone-leg", callId: "unknown" });
+    expect(await desk.errors()).toHaveLength(1);
+  });
+
+  test("marks another leg as read, and acknowledges nothing for its owner", async () => {
+    const phone = await connect("phone-leg", { device: "phone" });
+    const desk = await connect("desk");
+    const { sequence } = turn("phone-leg", "Hello");
+    ledger.database.run(
+      `INSERT INTO job_alerts (task_id, session_id, created_at) VALUES ('job', 'phone-leg', '')`,
+    );
+    const seen = () =>
+      ledger.database.query("SELECT seen_sequence AS seen FROM job_alerts").get() as {
+        seen: number;
+      };
+    const cursors = () => ledger.database.query("SELECT * FROM client_cursors").all();
+    const before = cursors();
+    desk.send({ type: "conversation.seen", sessionId: "phone-leg", throughSequence: 99 });
+    expect(await desk.errors()).toEqual([]);
+    expect(seen()).toEqual({ seen: sequence });
+    expect(cursors()).toEqual(before);
+    expect(ledger.currentSessionConnection("phone-leg")?.connectionEpoch).toBe(1);
+
+    for (const sessionId of ["desk", "unknown"]) {
+      desk.send({ type: "conversation.seen", sessionId, throughSequence: 1 });
+      expect(await desk.errors()).toHaveLength(1);
+    }
+    expect(await phone.errors()).toEqual([]);
+  });
+
+  test("reads again after a deletion, but not after a Reset", async () => {
+    await connect("desk");
+    await connect("old", { device: "tablet" });
+    const phone = await connect("phone-leg", { device: "phone" });
+    turn("desk", "Hello");
+    await phone.others();
+    reset(ledger, "desk");
+    expect(await phone.others()).toEqual([]);
+    startSession(ledger, "gone");
+    beginDeletion(ledger, "desk", "gone");
+    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
+  });
+
+  test("is shown nothing of a secret that another one opened", async () => {
+    const desk = await connect("desk");
+    const second = await connect("second-window");
+    const phone = await connect("phone-leg", { device: "phone" });
+    turn("desk", "Hello", "before");
+    recordSources(ledger.database, "desk", "before", []);
+    await Promise.all([desk.others(), second.others(), phone.others()]);
+
+    ledger.conversation.withhold("desk");
+    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
+    expect(await second.others()).toEqual([]);
+
+    turn("desk", "It is 1234", "secret");
+    // What was kept back before is not known yet, so the first one makes sure.
+    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
+    expect((await page("phone")).events.map(({ eventId }) => eventId)).toEqual(["before"]);
+    turn("desk", "It is 5678", "another");
+    expect(await phone.others()).toEqual([]);
+    expect((await second.others()).map(({ type }) => type)).toEqual([
+      "conversation.event",
+      "conversation.event",
+    ]);
+
+    const free = append(ledger, "desk", {
+      eventId: "free",
+      type: "UserTurnFinal",
+      payload: { turnId: "free", text: "Thanks" },
+    });
+    recordSources(ledger.database, "desk", "free", []);
+    runtime.publish(free);
+    expect(await phone.others()).toMatchObject([
+      { type: "conversation.event", event: { eventId: "free" } },
+    ]);
+    recordSources(ledger.database, "desk", "another", []);
+    turn("desk", "More", "more");
+    expect(await phone.others()).toEqual([{ type: "conversation.reload" }]);
+  });
+});
+
+test("the phone line, a public persona and a revoked phone get nothing", async () => {
+  await connect("desk");
+  const line = await connect("phone-line-native-1", {
+    device: "phone",
+    sessionChannel: "phone_call",
+  });
+  const phone = await connect("phone-leg", { device: "phone" });
+  const guest = await connect("guest", { device: "tablet" });
+  ledger.conversation.leave("guest");
+  await Promise.all([line.others(), phone.others(), guest.others()]);
+
+  turn("desk", "Between us");
+  expect(await phone.others()).toHaveLength(1);
+  expect(await line.others()).toEqual([]);
+  expect(await guest.others()).toEqual([]);
+  for (const stranger of [line, guest]) {
+    stranger.send({ type: "conversation.seen", sessionId: "desk", throughSequence: 1 });
+    expect(await stranger.errors()).toHaveLength(1);
+  }
+
+  revokePhone(ledger, "phone");
+  turn("desk", "Between us two");
+  expect(await phone.others()).toEqual([]);
+  expect((await get("/v1/conversation", "phone")).status).toBe(403);
+  // What is said on the line is not part of the chat.
+  turn("phone-line-native-1", "A caller");
+  expect((await page()).events.map(({ sessionId }) => sessionId)).toEqual(["desk", "desk"]);
+});
+
+/** A call in the leg of the phone, on which something was said. */
+function connectCallOnPhone() {
+  startSession(ledger, "phone-leg", { device: "phone" });
+  connectCall(ledger, "phone-leg", "call", new Date().toISOString());
+  append(ledger, "phone-leg", {
+    eventId: "voice:call:user:1",
+    type: "UserTurnFinal",
+    payload: { turnId: "said", text: "Are you there?" },
+  });
+}
