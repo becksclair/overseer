@@ -1391,7 +1391,6 @@ function extractStructuredOutcomeFromTranscript(
     orderOrDetails: active.brief.orderOrDetails,
     theUsual: active.brief.theUsual,
     preferredTime: active.brief.preferredTime,
-    openingHours: active.brief.openingHours,
     escalated: active.escalated,
     lastEscalationQuestion: active.lastEscalation?.question,
     callbackDeadlineAt: active.policy?.callbackDeadlineAt,
@@ -1955,7 +1954,6 @@ function callbackAnswers(
     orderOrDetails: matchedErrand.brief?.orderOrDetails,
     theUsual: matchedErrand.brief?.theUsual,
     preferredTime: matchedErrand.brief?.preferredTime,
-    openingHours: matchedErrand.brief?.openingHours,
     callbackDeadlineAt: matchedErrand.policy?.callbackDeadlineAt,
     phoneSessionId,
     isCallback: true,
@@ -2089,6 +2087,7 @@ function googlePlaceHours(place: GooglePlaceHours): string | undefined {
   const parts: string[] = [];
   if (place.businessStatus === "CLOSED_PERMANENTLY") return "Permanently closed";
   if (place.businessStatus === "CLOSED_TEMPORARILY") parts.push("Temporarily closed");
+  if (place.businessStatus === "FUTURE_OPENING") parts.push("Not open yet");
 
   const upcoming = (place.currentOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
   for (const { date } of place.currentOpeningHours?.specialDays ?? []) {
@@ -2099,10 +2098,10 @@ function googlePlaceHours(place: GooglePlaceHours): string | undefined {
     if (hours) parts.push(`${weekday} ${at.toISOString().slice(0, 10)}: ${hours}`);
   }
 
+  const usual = (place.regularOpeningHours?.weekdayDescriptions ?? []).map(splitWeekday);
+  if (!usual.length && upcoming.length) parts.push("Next seven days only");
   const week: { from?: string; to?: string; hours: string }[] = [];
-  for (const [day, hours] of (place.regularOpeningHours?.weekdayDescriptions ?? []).map(
-    splitWeekday,
-  )) {
+  for (const [day, hours] of usual.length ? usual : upcoming) {
     const previous = week.at(-1);
     if (day && previous?.from && previous.hours === hours) previous.to = day;
     else week.push({ from: day, hours });

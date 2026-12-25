@@ -4784,6 +4784,12 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(
       (await googleHours({ ...pharmacy, businessStatus: "CLOSED_TEMPORARILY" })).hours,
     ).toStartWith("Temporarily closed; ");
+    expect(
+      (await googleHours({ ...pharmacy, businessStatus: "FUTURE_OPENING" })).hours,
+    ).toStartWith("Not open yet; ");
+    expect((await googleHours({ ...pharmacy, regularOpeningHours: undefined })).hours).toBe(
+      `Friday 2026-12-25: Closed; Next seven days only; Monday–Thursday: ${split}; Friday: Closed; Saturday: 10:00 AM – 2:00 PM; Sunday: Closed`,
+    );
     expect((await googleHours({ ...pharmacy, businessStatus: "CLOSED_PERMANENTLY" })).hours).toBe(
       "Permanently closed",
     );
