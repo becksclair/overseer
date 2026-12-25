@@ -223,7 +223,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       const undone = sendsMessage ? "It has not been sent." : "It has not run.";
       const unseen = `If they say that they tapped ${sendsMessage ? "Send" : "it"}, it is this same tap and not another try: the card showed them nothing of this.`;
       const say = toSay
-        ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard this from you, it is of use to them now, with what could be done about it, in your own words.`
+        ? `${toSay === "new card" ? " A new card for it came up since and is not answered yet." : " No card waits for them now."} Unless they have heard it from you, it is of use to them now, with what could be done, in your own words.`
         : "";
       // What came of it goes first, so that a shortened restatement still says it.
       switch (state) {
@@ -243,7 +243,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         case "done":
           return `The owner approved it and the plugin has answered: ${subject}. What it said is in the task's result.`;
         case "not_run":
-          return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It came to nothing before it reached the plugin. ${unseen} That approval is used up, and another try needs a new card.${say}`;
+          return `${sendsMessage ? "Not sent" : "Not done"}, although the owner approved it: ${subject}. It never reached the plugin. ${unseen} That approval is used up. If they want another try, you can have a new card put up for it.${say}`;
         case "refused":
           return `The owner approved it and the plugin answered with an error: ${subject}. ${unseen} What the plugin said is in the task's result.${say}`;
         case "unknown":

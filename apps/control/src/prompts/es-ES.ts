@@ -125,7 +125,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         case "done":
           return `Lo ha aprobado y el plugin ha respondido: ${subject}. Lo que dijo está en el resultado de la tarea.`;
         case "not_run":
-          return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. Se quedó en nada antes de llegar al plugin. ${unseen} Esa aprobación ya está gastada, y otro intento necesita una tarjeta nueva.${say}`;
+          return `${sendsMessage ? "No se ha enviado" : "No se ha hecho"}, aunque lo había aprobado: ${subject}. No llegó al plugin. ${unseen} Esa aprobación ya está gastada. Si quiere otro intento, puedes hacer que le salga una tarjeta nueva.${say}`;
         case "refused":
           return `Lo ha aprobado y el plugin ha respondido con un error: ${subject}. ${unseen} Lo que dijo el plugin está en el resultado de la tarea.${say}`;
         case "unknown":
