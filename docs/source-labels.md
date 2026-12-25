@@ -36,9 +36,10 @@ A finished reply is saved with its labels, unless its context holds something ke
 - A stretch ends before one speaker's words pass 1,500 bytes, which leaves room in one document for the envelope and the line with the sources. It also ends when the call does, by a hangup, a crash or a lost connection. A single turn that is longer is split like any long reply.
 - `hindsight_speech_positions` says for each session how far each speaker is saved. It moves in the same commit as the receipt. The owner's record goes first, so after a crash between the two, the owner's position still marks where the stretch ends. The next start saves the rest and nothing twice.
 - Each turn is judged by what the ledger says right before its record is sent. A turn is left out if it is excluded, displayed, tied to a task, `kept-out` or `unknown`. The other turns of the stretch are saved.
-- Words that may be about the screen are excluded in the ledger until the judge decides. While a turn is still being judged, no stretch of that call is saved, so that one that turns out to be ordinary is not missed. The request that opens Analysis Mode is excluded once it is recognized.
+- Words that may be about the screen are excluded in the ledger until the judge decides. While a turn is still being judged, no stretch of that call is saved, so that one that turns out to be ordinary is not missed. This also holds for calls that have ended, each until its own last words are judged. When nothing is open any more, saving starts again without waiting for new words. The request that opens Analysis Mode is excluded once it is recognized, together with what the assistant already answered to it.
 - Only a leg of the main conversation is saved like this. The phone line is none, and a session that a phone call used is none any more. Public personas, a withheld conversation and one that is being deleted are dropped as in Brain chat.
-- After a Reset, a call that goes on stays out until it ends, because it still knows what was cleared.
+- After a Reset, a call that goes on stays out until it ends, because it still knows what was cleared. Once a call holds something `kept-out` or `unknown`, only the owner's words are saved until it ends.
+- Both hold for the whole call, not for one connection. When the media drops or the daemon restarts, the connection that takes over has a new provider ID, and its history does not show what the last one saw. So `hindsight_call_limits` records for each connection what came up on it, at the moment it does: for a Reset in the same commit, for a source when it reaches the context. The connections of a call share its ID in `voice_call_usage`. One that takes over starts as `kept-out` if any of them has a limit, and every reading of a stretch checks them again. The next call has another ID.
 
 **A task from a call** can be in memory twice: as said on the call, and as the request and the finished answer that the Brain saves. That is not avoided. A duplicate is better than a loss.
 
@@ -108,7 +109,7 @@ One additive step after the existing backup. Old pointers and recaps stay unknow
 
 An answer that was waiting to be saved during the update is saved as a claim of the sources that its thread had read by then. What the old version kept out stays out. Old messages do not name their requests, so those that still wait are dropped if any task of the conversation was excluded since the last Reset. The old version gave every plugin result the same fence name, `portable-mcp`, also that of a camera, so such a result is `unknown`.
 
-Spoken turns are saved from the moment of the update: the position of every session starts at its current end. The queue of the old version is dropped with what still waited in it. A ledger whose move to the main conversation failed has no positions, and saves no speech until the move succeeds.
+Spoken turns are saved from the moment of the update: the position of every session starts at its current end. The queue of the old version is dropped with what still waited in it. The old version did not record what a call had seen. So if one goes on across the update, only the owner's words are saved from it, and nothing if it began before the last Reset. A ledger whose move to the main conversation failed has no positions, and saves no speech until the move succeeds.
 
 ## Commits
 
