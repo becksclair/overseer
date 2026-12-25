@@ -268,11 +268,13 @@ export function createCodingWorkerLane(options: {
       (fresh ? fresh.authorized() : row(job.job_id)?.send_text === job.send_text);
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
+    let earlier = job.delivery_unknown;
     const thread = threadOf(job);
     try {
       await settle(
         host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
           if (!authorized()) throw new StaleInstruction();
+          earlier = row(job.job_id)!.delivery_unknown;
           // From here on the thread may know what the task asked, and show it in all it says later.
           if (fresh)
             inOneTransaction(database, () => {
@@ -308,7 +310,8 @@ export function createCodingWorkerLane(options: {
     }
     inOneTransaction(database, () => {
       settleDelivery(database, thread, outcome === "sent");
-      update(job.job_id, { send_id: null, send_text: null });
+      // A Cancel during the send called this one unknown, and now its outcome is known after all.
+      update(job.job_id, { send_id: null, send_text: null, delivery_unknown: earlier });
     });
     return outcome;
   }

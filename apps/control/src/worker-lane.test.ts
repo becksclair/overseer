@@ -1819,3 +1819,26 @@ test("a Cancel leaves an instruction of another request to be sent again", async
   await lane.start();
   expect(local.names()).toEqual(["launch", "send", "send"]);
 });
+
+test.each([
+  { failure: undefined, unknown: 0 },
+  { failure: "definite", unknown: 0 },
+  { failure: "ambiguous", unknown: 1 },
+] as const)(
+  "a Cancel during a send leaves it unknown only without an answer (%o)",
+  async ({ failure, unknown }) => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const lane = await local.lane();
+    if (failure) local.fail.send = failure;
+    local.during.send = () => request.cancel();
+    await lane
+      .bind(local.scope(), () => true)!
+      .invoke("delegate_coding", { task: "Fix it" }, call("start"));
+    expect(
+      local.ledger.database
+        .query("SELECT send_id, send_text, delivery_unknown FROM coding_worker_jobs")
+        .all(),
+    ).toEqual([{ send_id: null, send_text: null, delivery_unknown: unknown }]);
+  },
+);
