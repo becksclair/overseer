@@ -184,7 +184,7 @@ export type ExcerptRange = { from: number; to: number; total: number };
  */
 export type ContextPointerPeekResolvers = {
   /** All of an archived session that may be read now, in order. */
-  readArchivedSession?: (pointer: ContextPointer) => string;
+  readArchivedSession?: (pointer: ContextPointer) => string | undefined;
   readEpisode?: (pointer: ContextPointer, options: PeekReadOptions) => PeekEpisodeSlice | undefined;
   readSubagent?: (
     pointer: ContextPointer,

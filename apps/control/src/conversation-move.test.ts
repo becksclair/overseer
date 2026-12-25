@@ -14,9 +14,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { Ledger } from "./ledger.ts";
+import { recordLegReads } from "./leg-reads.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import {
   excludeTask,
+  exchange,
   pointerTools,
   reset,
   saveCall,
@@ -299,6 +301,42 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
       const answer = JSON.stringify(await opening);
       expect(answer).toContain("bakery");
       expect(answer).not.toContain("trampoline");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("an archive holds what was there at the move, and not what came later", async () => {
+    const { path } = oldLedger();
+    const ledger = new Ledger(path);
+    try {
+      startSession(ledger, "today");
+      const { peek, search } = pointerTools(ledger, "today");
+      const archive = ledger.contextPointers.getByRef(
+        "kate-queued",
+        "archived_session",
+        "kate-queued",
+      )!;
+      const { pointerId } = archive;
+      const thread = { sessionId: "today", threadId: "today/1" };
+      recordLegReads(ledger.database, thread, [archive]);
+      const reads = () => ledger.database.query("SELECT 1 FROM leg_reads").all().length;
+      const before = JSON.stringify(await peek(pointerId));
+      ledger.resumeSessionConnection("kate-queued", "openai", "desktop");
+      const taskId = exchange(ledger, "kate-queued", "Order the xylophone", "Ordered");
+      const opened = async () => JSON.stringify(await peek(pointerId));
+      expect(await opened()).toContain("bakery");
+      expect(await opened()).not.toContain("xylophone");
+      expect(before).toContain("bakery");
+      expect(JSON.stringify(await search("xylophone"))).not.toContain(pointerId);
+
+      // It has none of that task, so keeping the task out takes nothing back of what was read.
+      expect(reads()).toBe(1);
+      excludeTask(ledger, "kate-queued", taskId);
+      expect(reads()).toBe(1);
+      expect(await opened()).toContain("bakery");
+      excludeTask(ledger, "kate-queued", "task-trampoline");
+      expect(reads()).toBe(0);
     } finally {
       ledger.close();
     }

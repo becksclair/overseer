@@ -46,12 +46,22 @@ function readSharedRecaps(database: Database, sessionId: string, endedBy: string
     }));
 }
 
+/** What a session holds from before the move. What came later is read through its own pointers. */
+type ArchivedLeg = { sessionId: string; through: number; endedBy: string };
+
+const findArchivedLeg = (database: Database, sessionId: string) =>
+  database
+    .query<ArchivedLeg, [string]>(`
+      SELECT session_id AS sessionId, archived_through_sequence AS through, joined_at AS endedBy
+      FROM conversation_legs WHERE session_id = ? AND archived_through_sequence > 0
+    `)
+    .get(sessionId);
+
 const readArchive = (
   database: Database,
-  sessionId: string,
-  { through, endedBy }: { through?: number; endedBy?: string } = {},
+  { sessionId, through, endedBy }: ArchivedLeg,
 ): Archive => ({
-  recaps: readSharedRecaps(database, sessionId, endedBy ?? "~"),
+  recaps: readSharedRecaps(database, sessionId, endedBy),
   messages: readSharedMessages(database, sessionId, through),
 });
 
@@ -66,13 +76,16 @@ const passages = ({ recaps, messages }: Archive): { label: string; text: string 
 ];
 
 /** An archived session as another leg may read it now, whole and without its secrets. */
-export const readArchivedText = (database: Database, sessionId: string): string =>
-  scrubPointerText(
-    passages(readArchive(database, sessionId))
+export function readArchivedText(database: Database, sessionId: string): string | undefined {
+  const leg = findArchivedLeg(database, sessionId);
+  if (!leg) return undefined;
+  return scrubPointerText(
+    passages(readArchive(database, leg))
       .map(({ label, text }) => `${label}: ${text}`)
       .join("\n"),
     { preserveNewlines: true },
   );
+}
 
 /**
  * Writes the pointer and the search text of an archived session from what it shares up to its last
@@ -80,15 +93,14 @@ export const readArchivedText = (database: Database, sessionId: string): string 
  * the events cannot be read. The session is then withheld.
  */
 export function writeArchive(database: Database, sessionId: string): boolean {
-  const leg = database
-    .query<{ through: number; joined_at: string; assistant: string | null }, [string]>(`
-      SELECT leg.archived_through_sequence AS through, leg.joined_at,
-        json_extract(persona.snapshot_json, '$.displayName') AS assistant
-      FROM conversation_legs leg JOIN session_persona_snapshots persona USING (session_id)
-      WHERE leg.session_id = ? AND leg.archived_through_sequence > 0
+  const leg = findArchivedLeg(database, sessionId);
+  if (!leg) return true;
+  const persona = database
+    .query<{ name: string | null }, [string]>(`
+      SELECT json_extract(snapshot_json, '$.displayName') AS name
+      FROM session_persona_snapshots WHERE session_id = ?
     `)
     .get(sessionId);
-  if (!leg) return true;
 
   const pointers = new ContextPointerStore(database, { ensureSchema: false });
   const existing = pointers.getByRef(sessionId, "archived_session", sessionId);
@@ -97,7 +109,7 @@ export function writeArchive(database: Database, sessionId: string): boolean {
   const remove = () => existing && pointers.deletePointer(existing.pointerId);
   let archive: Archive;
   try {
-    archive = readArchive(database, sessionId, { through: leg.through, endedBy: leg.joined_at });
+    archive = readArchive(database, leg);
   } catch {
     remove();
     new MainConversation(database).withhold(sessionId);
@@ -114,7 +126,7 @@ export function writeArchive(database: Database, sessionId: string): boolean {
   const opening = messages.find((message) => message.role === "user") ?? first;
   const [from, to] = [first.createdAt.slice(0, 10), last.createdAt.slice(0, 10)];
   const summary = [
-    `Earlier conversation with ${leg.assistant?.trim() || "Overseer"}, ${from === to ? from : `${from} to ${to}`}.`,
+    `Earlier conversation with ${persona?.name?.trim() || "Overseer"}, ${from === to ? from : `${from} to ${to}`}.`,
     ...(recaps.length > 0 ? recaps.map((recap) => recap.summary) : [last.text]),
   ].join(" ");
   pointers.upsertPointer({
@@ -128,7 +140,7 @@ export function writeArchive(database: Database, sessionId: string): boolean {
     // Nothing recorded which outside sources an old reply drew on, so it is read inside a fence.
     trust: "untrusted_external",
     // Later than any Reset before the move. The next one hides it.
-    createdAt: leg.joined_at,
+    createdAt: leg.endedBy,
     now: last.createdAt,
     ...(existing && { lastTouchedAt: existing.lastTouchedAt }),
   });
@@ -156,7 +168,7 @@ export function restoreArchiveSearch(database: Database): void {
   createConversationTables(database);
   // An archive without a pointer shares nothing.
   for (const leg of database
-    .query<{ sessionId: string; through: number; endedBy: string }, []>(`
+    .query<ArchivedLeg, []>(`
       SELECT leg.session_id AS sessionId, leg.archived_through_sequence AS through,
         leg.joined_at AS endedBy
       FROM conversation_legs leg JOIN context_pointers cp
@@ -168,7 +180,7 @@ export function restoreArchiveSearch(database: Database): void {
     .all()) {
     let archive: Archive;
     try {
-      archive = readArchive(database, leg.sessionId, leg);
+      archive = readArchive(database, leg);
     } catch {
       new MainConversation(database).withhold(leg.sessionId);
       continue;
