@@ -27,6 +27,7 @@
     "./chat": "./src/chat/timeline.tsx",
     "./seen-reporter": "./src/chat/seen-reporter.ts",
     "./web-link": "./src/chat/web-link.ts",
+    "./waiting-messages": "./src/waiting-messages.ts",
     "./chat-events": "./src/chat-events.ts"
   },
   "dependencies": {

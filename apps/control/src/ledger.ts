@@ -546,7 +546,7 @@ type OperatorActionRow = {
 };
 
 export type TaskDispatchState =
-  /** Held, by her choice, until T3 Code answers; it does not take the one-task slot. */
+  /** Held until T3 Code answers or its turn comes; it does not take the one-task slot. */
   | "queued"
   | "pending"
   | "dispatching"
@@ -570,8 +570,10 @@ export type TaskDispatch = {
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
-  /** When she chose to hold it until T3 Code answers. A claim of it that sent nothing waits again. */
+  /** Since when it is held. A claim of it that sent nothing waits again. */
   queuedAt?: string;
+  /** The owner typed it while the operator was busy: its turn needs the connection they own then. */
+  needsOwner?: true;
 };
 
 export type DelegationInput = {
@@ -3934,6 +3936,7 @@ export class Ledger {
     outcome: CommandOutcome,
     completedAt: string,
     desktop = false,
+    needsOwner = false,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -3959,7 +3962,9 @@ export class Ledger {
                 ? { requiresDriveSelection: true }
                 : { requiresContactSelection: true }),
           }
-        : command;
+        : needsOwner
+          ? { ...command, needsOwnerConnection: true }
+          : command;
     this.database
       .query(`
         INSERT INTO command_receipts (
@@ -4301,14 +4306,20 @@ export class Ledger {
     finalDelegation?: DelegationInput,
     actorId?: string,
     /**
-     * A TaskSteer she chose to hold until T3 Code answers, with the transcript tail frozen when she
-     * first asked for it.
+     * A TaskSteer that is held: until T3 Code answers, with the transcript tail frozen when she
+     * first asked for it, or until its turn comes, for one the owner typed (`needsOwner`).
      */
     {
       queued = false,
       transcriptTail: frozenTail,
       desktop = false,
-    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail; desktop?: boolean } = {},
+      needsOwner = false,
+    }: {
+      queued?: boolean;
+      transcriptTail?: TaskSteerTranscriptTail;
+      desktop?: boolean;
+      needsOwner?: boolean;
+    } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
     if (
@@ -4409,7 +4420,7 @@ export class Ledger {
         })),
       };
       const completedAt = new Date().toISOString();
-      this.insertCommandReceipt(command, hash, outcome, completedAt, desktop);
+      this.insertCommandReceipt(command, hash, outcome, completedAt, desktop, needsOwner);
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
         this.database
@@ -4624,13 +4635,6 @@ export class Ledger {
         (row.bound_command_id !== null && row.bound_command_id !== commandId)
       )
         throw new Error("Attachment is missing, unauthorized, stale, or already submitted");
-      if (
-        this.operatorGeneration(sessionId)?.driver === "brain" &&
-        (row.mime.startsWith("audio/") || row.mime.startsWith("video/"))
-      )
-        throw new Error(
-          "Brain accepts UTF-8 text, PDFs with text, and still images. Remove audio or video before sending.",
-        );
       return row;
     });
     if (rows.reduce((total, row) => total + row.size_bytes, 0) > MAX_ATTACHMENT_TOTAL_BYTES)
@@ -4808,7 +4812,7 @@ export class Ledger {
     });
   }
 
-  /** The queued tasks, oldest first: the order they are sent in once T3 answers. */
+  /** The queued tasks, oldest first: the order they are sent in. */
   queuedTaskDispatches(): TaskDispatch[] {
     return this.database
       .query<TaskDispatchRow, []>(
@@ -7271,8 +7275,12 @@ export class Ledger {
 
   private mapDispatch(row: TaskDispatchRow): TaskDispatch {
     const receipt = this.database
-      .query<{ eligible: number; lookup: TaskDispatch["requiredLookup"] | null }, [string]>(`
+      .query<
+        { eligible: number; needsOwner: number; lookup: TaskDispatch["requiredLookup"] | null },
+        [string]
+      >(`
         SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible,
+               json_extract(envelope_json, '$.needsOwnerConnection') IS 1 AS needsOwner,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
@@ -7300,6 +7308,7 @@ export class Ledger {
       updatedAt: row.updated_at,
       ...(row.completed_at ? { completedAt: row.completed_at } : {}),
       ...(row.queued_at ? { queuedAt: row.queued_at } : {}),
+      ...(receipt?.needsOwner && { needsOwner: true }),
     };
   }
 

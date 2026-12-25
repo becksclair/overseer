@@ -24,6 +24,7 @@ import {
   createHeldTasks,
   mountWorkStatus,
 } from "@overseer/ui/chat-events";
+import { createWaitingMessages } from "@overseer/ui/waiting-messages";
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
@@ -63,6 +64,7 @@ import {
   sessionPlanSuccessResultSchema,
   settingsCapabilitiesSchema,
   voiceCallEndedControlMessageSchema,
+  waitingTasksControlMessageSchema,
 } from "@overseer/protocol";
 import type {
   ActionApprovalControlMessage,
@@ -560,8 +562,12 @@ let stagedReminderPause: ReminderPauseControlMessage | undefined;
 let stagedReminderCreate: ReminderCreateControlMessage | undefined;
 let stagedReminderMove: ReminderMoveControlMessage | undefined;
 let activeTaskId: string | undefined;
-/** Requests held until T3 Code answers: they leave the composer free, and Stop can end each. */
+/** Requests that wait: they leave the composer free, and Stop can end each. */
 const heldTasks = createHeldTasks();
+const WAITING_SESSION_KEY = "overseer.waiting-session";
+/** The conversation that still had messages waiting when the app was last closed. */
+let leftWaiting = localStorage.getItem(WAITING_SESSION_KEY);
+const renderWaitingMessages = createWaitingMessages(element("#waiting-messages"), cancelTask);
 let pendingSubmissionTaskId: string | undefined;
 type ComposerAttachment = ComposerFenceFile & {
   uploadId: string;
@@ -1377,7 +1383,10 @@ phoneLineForm.addEventListener("submit", (event) => {
 });
 function setServiceStatus(online: boolean) {
   // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
-  if (online && statusLabel.dataset.online !== "true") reminderStrip.refresh();
+  if (online && statusLabel.dataset.online !== "true") {
+    reminderStrip.refresh();
+    if (leftWaiting) void refreshSessionCatalog().catch(() => {});
+  }
   statusLabel.textContent = online ? "Online" : "Offline";
   statusLabel.dataset.online = String(online);
   statusLabel.dataset.healthy = String(online);
@@ -1398,11 +1407,11 @@ async function refreshServiceStatus() {
   try {
     const { online } = await window.overseer.service.health();
     setServiceStatus(online);
-    if (online && !identity && activeTaskId && !running) {
+    if (online && !identity && heldTasks.stopTarget(activeTaskId) && !running) {
       // An unacknowledged command may already be reconciling over a new socket.
-      const taskId = activeTaskId;
+      const taskId = heldTasks.stopTarget(activeTaskId);
       await controlCommandTask;
-      if (activeTaskId === taskId && !running && !identity)
+      if (heldTasks.stopTarget(activeTaskId) === taskId && !running && !identity)
         await ensureComposerControl().catch(() => {
           // Retry on the next daemon health check while this task still needs its result.
         });
@@ -2525,17 +2534,23 @@ function updateComposerAvailability() {
     (item) => item.state === "ready",
   ).length;
   const deleting = Boolean(selectedCatalogItem()?.deletion);
-  const canCompose = !activeTaskId && !deleting;
+  // A message sent while she works waits its turn. A lookup does not.
+  const canCompose = !submittingTask() && !deleting;
   const btwQuestion = parseBtwCommand(taskInput.value);
   const canBtw = btwQuestion !== null && !deleting;
+  const hasText = taskInput.value.trim().length > 0;
+  const waiting = heldTasks.list();
+  renderWaitingMessages(waiting);
+  if (identity && waiting.length) localStorage.setItem(WAITING_SESSION_KEY, identity.sessionId);
+  else if (identity?.sessionId === localStorage.getItem(WAITING_SESSION_KEY))
+    localStorage.removeItem(WAITING_SESSION_KEY);
   const thinking =
     !!activeTaskId && !!identity && !pendingApproval && !pendingQuestion
       ? (chatProjection.caption(activeTaskId) ?? "Thinking")
       : undefined;
   presentCaption(activeTaskId, thinking, running);
-  sendTaskButton.hidden = !!activeTaskId && !canBtw;
+  sendTaskButton.hidden = !!activeTaskId && !canBtw && !(canCompose && hasText);
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
-  const hasText = taskInput.value.trim().length > 0;
   // `/btw` side questions stay available while a foreground turn is running.
   taskInput.disabled = deleting;
   commandButton.disabled = !commandScope();
@@ -2595,7 +2610,10 @@ function renderAttachments() {
   if (sendBlock && [...composerAttachments.values()].some((item) => item.state === "failed")) {
     const hint = document.createElement("p");
     hint.className = "attachment-hint";
-    hint.textContent = sendBlock;
+    const reasons = [...composerAttachments.values()].flatMap(({ state, filename, error }) =>
+      state === "failed" && error && error !== CONNECTION_CHANGED ? [`${filename}: ${error}.`] : [],
+    );
+    hint.textContent = [...reasons, sendBlock].join(" ");
     attachmentList.append(hint);
   }
   renderedAttachmentIds = new Set(composerAttachments.keys());
@@ -2633,6 +2651,7 @@ function clearTimeline(message = "Start or resume a voice session.") {
   chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
   activeTaskId = undefined;
+  pendingSubmissionTaskId = undefined;
   heldTasks.clear();
   pendingApproval = undefined;
   pendingQuestion = undefined;
@@ -3020,10 +3039,21 @@ async function refreshSessionCatalog() {
     await resolveSelectedCatalogRecord();
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) {
       renderSessionCatalog();
+      reopenWaitingConversation();
     }
   } catch (error) {
     if (canCommitSessionCatalogRefresh(sessionCatalogRequestFence, started.request)) throw error;
   }
+}
+
+/** A waiting message runs only while its owner is connected, so a relaunch goes back to it. */
+function reopenWaitingConversation() {
+  const item = catalogState().sessions.find(({ sessionId }) => sessionId === leftWaiting);
+  leftWaiting = null;
+  const idle = !identity && !running && !openingComposer && !taskInput.value.trim();
+  if (!item?.hasOutstandingWork || !idle) return;
+  openCatalogItem(item);
+  taskInput.focus();
 }
 
 async function loadMoreSessionCatalog() {
@@ -3252,11 +3282,17 @@ function queueCommand<T>(send: () => Promise<T>) {
   return operation;
 }
 
-async function delegate(submit: (taskId: string) => Promise<unknown>) {
+/** Whether a message is on its way that the daemon has not accepted yet. */
+function submittingTask() {
+  return pendingSubmissionTaskId !== undefined;
+}
+
+async function delegate(submit: (taskId: string) => Promise<unknown>, canWait = false) {
   await ensureComposerControl();
-  if (activeTaskId) throw new Error("The operator is already handling a task");
+  if (submittingTask() || (activeTaskId && !canWait))
+    throw new Error("The operator is already handling a task");
   const taskId = crypto.randomUUID();
-  activeTaskId = taskId;
+  activeTaskId ??= taskId;
   pendingSubmissionTaskId = taskId;
   updateComposerAvailability();
   chatTimeline.jumpToLatest();
@@ -3272,6 +3308,7 @@ async function delegate(submit: (taskId: string) => Promise<unknown>) {
 
 function clearTaskState(taskId: string | undefined) {
   if (!taskId) return;
+  if (pendingSubmissionTaskId === taskId) pendingSubmissionTaskId = undefined;
   actionApprovalCard.clearPending(taskId);
   draftCard.clearPending(taskId);
   reminderPauseCard.clearPending(taskId);
@@ -3352,6 +3389,7 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
     }
     case "TaskAccepted":
       if (!event.payload.queued) activeTaskId = event.taskId;
+      else if (activeTaskId === event.taskId) activeTaskId = undefined;
       if (event.taskId && event.taskId === pendingSubmissionTaskId) {
         pendingSubmissionTaskId = undefined;
         taskInput.value = "";
@@ -3529,6 +3567,9 @@ window.overseer.control.onMessage((raw) => {
     } else if (message.type === "PluginsChanged") {
       const parsed = pluginsChangedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
+    } else if (message.type === "waiting_tasks") {
+      heldTasks.restore(waitingTasksControlMessageSchema.parse(message).tasks);
+      updateComposerAvailability();
     } else if (message.type === "session.plan") {
       const parsed = sessionPlanControlMessageSchema.parse(message);
       planChecklist.updatePlan(parsed.sessionId, parsed.plan);
@@ -4709,15 +4750,19 @@ loadMoreSessionsButton.addEventListener("click", () => {
 });
 
 interruptButton.addEventListener("click", interruptSpeech);
+async function cancelTask(taskId: string) {
+  try {
+    await ensureComposerControl();
+    if (activeTaskId === taskId || heldTasks.list().some((task) => task.taskId === taskId))
+      await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
+  } catch (error) {
+    showError(error);
+    throw error;
+  }
+}
 cancelButton.addEventListener("click", () => {
   const taskId = heldTasks.stopTarget(activeTaskId);
-  if (!taskId) return;
-  void ensureComposerControl()
-    .then(async () => {
-      if (heldTasks.stopTarget(activeTaskId) === taskId)
-        await sendCommand("TaskCancel", { reason: "Cancelled from desktop" }, taskId);
-    })
-    .catch(showError);
+  if (taskId) cancelTask(taskId).catch(() => {});
 });
 
 const contactDialog = element<HTMLDialogElement>("#contact-dialog");
@@ -4878,7 +4923,11 @@ lookConfirm.addEventListener("click", () => {
 async function submitComposer(instruction: string, attachmentIds: string[]) {
   const lookup = lookupCommand(instruction, window.overseer.localCommands, !!attachmentIds.length);
   if (!lookup)
-    return delegate((taskId) => sendCommand("TaskSteer", { instruction, attachmentIds }, taskId));
+    return delegate(
+      (taskId) => sendCommand("TaskSteer", { instruction, attachmentIds }, taskId),
+      true,
+    );
+  if (activeTaskId) throw new Error(`Send ${lookup} again once she is done. It cannot wait.`);
 
   const owner = await ensureComposerControl();
   if (

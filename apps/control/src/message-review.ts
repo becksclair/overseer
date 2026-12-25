@@ -144,10 +144,19 @@ export function describeSendReviews(
 /** Attached files by their place in the message, for as long as its card is up. */
 export type ReviewedFiles = ReadonlyMap<number, Uint8Array>;
 
-const PREVIEWS = new Map<string | undefined, "image" | "audio">([
+const PREVIEWS = new Map<string | undefined, "image" | "audio" | "video">([
   ["image/jpeg", "image"],
   ["image/png", "image"],
+  ["audio/flac", "audio"],
+  ["audio/mp4", "audio"],
+  ["audio/mpeg", "audio"],
   ["audio/ogg", "audio"],
+  ["audio/wav", "audio"],
+  ["audio/webm", "audio"],
+  ["video/mp4", "video"],
+  ["video/ogg", "video"],
+  ["video/quicktime", "video"],
+  ["video/webm", "video"],
 ]);
 
 /** The file the card can show, once it is proven to be the one the review names. */

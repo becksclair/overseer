@@ -2021,7 +2021,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           pluginApprovalCards: 1,
           messageApprovalCards: 1,
           chatApprovalCards: 1,
-          approvalFilePreviews: 1,
+          approvalFilePreviews: 2,
           draftCards: 1,
           reminderPauseCards: 1,
           reminderCreateCards: 1,

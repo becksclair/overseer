@@ -21,7 +21,7 @@ function startMessenger() {
         {
           description: "Attach a photo. data_base64 is never a path.",
           inputSchema: {
-            media: z.object({ mime_type: z.string(), data_base64: z.string().max(2_000_000) }),
+            media: z.object({ mime_type: z.string(), data_base64: z.string().max(14_000_000) }),
             to: z.string().optional(),
             caption: z.string(),
           },

@@ -261,6 +261,12 @@
           <form id="task-form" class="task-form">
             <div id="action-approval-root" hidden></div>
             <div id="draft-card-root" hidden></div>
+            <ul
+              id="waiting-messages"
+              class="waiting-messages"
+              aria-label="Waiting messages"
+              hidden
+            ></ul>
             <div id="picked-files" aria-live="polite" hidden></div>
             <button
               type="button"
@@ -291,7 +297,7 @@
                   <circle cx="15.5" cy="8.5" r="1.5" />
                   <path d="m3 16 5-5 10 10" />
                 </svg>
-                Photos
+                Photos and videos
               </button>
               <button type="button" id="open-files">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -332,7 +338,7 @@
                 </button>
               </div>
             </div>
-            <input type="file" accept="image/*" multiple id="chat-photos" hidden />
+            <input type="file" accept="image/*,video/*" multiple id="chat-photos" hidden />
             <input type="file" multiple id="chat-files" hidden />
             <textarea
               id="task"

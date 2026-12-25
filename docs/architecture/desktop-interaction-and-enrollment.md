@@ -14,12 +14,12 @@ Questions and approvals open the text drawer because their original structured c
 
 ## Chat attachments
 
-In a T3 session, type a message and attach up to **five files**, at most **10 MiB each** and **20 MiB total**. Both clients preserve file order.
+Type a message and attach up to **five files**, at most **10 MiB each** and **20 MiB total**. Both clients preserve file order.
 
 - **Desktop** uploads on selection. Electron's main process keeps local paths out of the renderer. Uploading or failed files block Send, even if other files are ready. Remove failed files and add them again if needed. Removing a ready file requests deletion of its upload.
 - **Android** uploads the selected files one by one when you press Send. If any upload fails, submission stops and the draft stays in the composer.
 
-**Brain** sessions allow uploads but refuse messages with files when you press Send. The daemon accepts no task and leaves the uploads unbound. Both clients keep the draft. Remove all files to send just the text, or select them again in a T3 session. Changing the default operator leaves the current session generation unchanged.
+**Brain** sessions accept the same files. She reads text, PDFs with text and still images, and passes any file on unread, audio and video included. A message typed while she is busy waits its turn with its files. Both clients list it above the composer with a Cancel button. In a T3 session, wait for the running task first. Changing the default operator leaves the current session generation unchanged.
 
 The daemon accepts PNG, JPEG, GIF, WebP, AVIF, PDF, audio (WAV, MP3, Ogg, FLAC, M4A, WebM), video (MP4, WebM, Ogg, QuickTime) and UTF-8 text or source without NUL bytes (`text/plain`). It checks file signatures and uses the filename to distinguish some containers, such as `.weba` and `.ogv`. HEIC and unrecognized binary files are rejected.
 

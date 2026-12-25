@@ -11,22 +11,27 @@ export function operatorTask(event: EventEnvelope): string | undefined {
   if (event.type === "TaskProgress" && event.payload.started) return event.taskId;
 }
 
+/** A request that waits, and how it begins. */
+export type HeldTask = { taskId: string; title: string };
+
 /**
- * The requests a session holds until T3 Code answers, oldest first. They do not hold the
- * operator, so they never block new work; each stays cancellable until it starts.
+ * The requests a session holds until T3 Code answers or their turn comes, oldest first. They do
+ * not hold the operator, so they never block new work; each stays cancellable until it starts.
  */
 export function createHeldTasks() {
-  const held: string[] = [];
+  const held: HeldTask[] = [];
+  const position = (taskId: string) => held.findIndex((task) => task.taskId === taskId);
   return {
     /** Tracks one event, and returns the held task it started, if it started one. */
     apply(event: EventEnvelope): string | undefined {
       const taskId = event.taskId;
       if (taskId === undefined) return;
       if (event.type === "TaskAccepted") {
-        if (event.payload.queued && !held.includes(taskId)) held.push(taskId);
+        if (event.payload.queued && position(taskId) < 0)
+          held.push({ taskId, title: event.payload.title ?? "Message" });
         return;
       }
-      const index = held.indexOf(taskId);
+      const index = position(taskId);
       if (index < 0) return;
       const started = operatorTask(event) === taskId;
       const ended =
@@ -37,7 +42,12 @@ export function createHeldTasks() {
       return started ? taskId : undefined;
     },
     /** The task Stop cancels: the running one, otherwise the newest held request. */
-    stopTarget: (running: string | undefined) => running ?? held.at(-1),
+    stopTarget: (running: string | undefined): string | undefined => running ?? held.at(-1)?.taskId,
+    list: (): readonly HeldTask[] => held,
+    /** Adds what already waited when this client connected. */
+    restore(tasks: readonly HeldTask[]) {
+      for (const task of tasks) if (position(task.taskId) < 0) held.push(task);
+    },
     clear: () => void held.splice(0),
   };
 }
@@ -92,8 +102,9 @@ export function createChatProjection() {
         ];
       case "TaskAccepted": {
         const submission = event.payload.submission;
-        const accepted = activity("Started working");
-        if (!submission || (!submission.text && !submission.attachments.length)) return [accepted];
+        // A held request says why it waits, and that it started, as progress.
+        const accepted = event.payload.queued ? [] : [activity("Started working")];
+        if (!submission || (!submission.text && !submission.attachments.length)) return accepted;
         return [
           {
             ...key,
@@ -113,7 +124,7 @@ export function createChatProjection() {
                     : "file",
             })),
           },
-          accepted,
+          ...accepted,
         ];
       }
       case "TaskProgress": {

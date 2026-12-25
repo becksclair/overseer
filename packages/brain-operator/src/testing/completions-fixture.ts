@@ -107,7 +107,7 @@ export function startCompletionsFixture() {
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
-      // A held answer waits, with nothing sent, until the fixture stops.
+      // A held answer waits, with nothing sent, until it is released or the fixture stops.
       if (held) await held.promise;
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
       const { usage, finishReason, toolCall } = ending;
@@ -202,9 +202,13 @@ export function startCompletionsFixture() {
     pace(ms: number) {
       delayMs = ms;
     },
-    /** Holds every answer, unsent, until the fixture stops. */
+    /** Holds every answer, unsent, until the returned function runs or the fixture stops. */
     hold() {
       held ??= Promise.withResolvers<void>();
+      return () => {
+        held?.resolve();
+        held = undefined;
+      };
     },
     /** Resolves when a request arrives; each request resolves one waiter, in order. */
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),

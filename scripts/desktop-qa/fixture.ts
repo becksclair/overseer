@@ -8,7 +8,8 @@ import {
   FIREWORKS_PROVIDER,
 } from "../../packages/brain-operator/src/index";
 import { SessionPlanStore } from "../../apps/control/src/session-plan-store";
-import { Ledger } from "../../apps/control/src/ledger";
+import type { CommandEnvelope } from "../../packages/protocol/src/index";
+import { type EventDraft, Ledger } from "../../apps/control/src/ledger";
 import { brainChoice } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
@@ -16,6 +17,8 @@ import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
 import type { BrainSubagentCoordinator } from "../../apps/control/src/brain-subagents";
 import { WorkerProfileSettingsStore } from "../../apps/control/src/worker-profiles";
 import { WhatsAppAudioReader } from "../../apps/control/src/whatsapp-audio";
+import clip from "./clip.mp4" with { type: "file" };
+import toneFile from "./tone.mp3" with { type: "file" };
 import voiceNote from "./voice-note.ogg" with { type: "file" };
 
 const [database, marker] = process.argv.slice(2);
@@ -34,6 +37,20 @@ const outcome = (data: unknown, isError = false) => ({
   durationMs: 1,
 });
 const permissions = process.argv.includes("--permissions");
+
+/** One message asks to send media and keeps her busy, and what follows waits its turn. */
+const media = process.argv.includes("--media");
+let busy = false;
+let authorizeSend: Parameters<BrainSubagentCoordinator["bind"]>[0]["authorizePluginCall"];
+const event = (command: CommandEnvelope, type: string, payload: object) =>
+  ({
+    eventId: `${type}:${command.commandId}`,
+    source: "operator",
+    ingestionPolicy: "eligible",
+    taskId: command.taskId ?? command.commandId,
+    type,
+    payload,
+  }) as EventDraft;
 
 let active: DaemonToolScope | undefined;
 const effects: string[] = [];
@@ -266,7 +283,13 @@ const service = createControlService({
   brainChoices: () => brains,
   brainSubagents: process.argv.includes("--workers")
     ? ({ profiles } as BrainSubagentCoordinator)
-    : undefined,
+    : media
+      ? ({
+          bind(context) {
+            authorizeSend = context.authorizePluginCall;
+          },
+        } as Partial<BrainSubagentCoordinator> as BrainSubagentCoordinator)
+      : undefined,
   codingWorkers,
   apparition: apparition
     ? {
@@ -341,7 +364,45 @@ const service = createControlService({
         },
       }
     : undefined,
+  holdTask: (command) =>
+    media && busy && command.type === "TaskSteer"
+      ? [
+          event(command, "TaskAccepted", {
+            title: command.payload.instruction.slice(0, 120),
+            queued: true,
+          }),
+          event(command, "TaskProgress", { message: "Waiting for its turn" }),
+        ]
+      : undefined,
   async afterCommit(command, result, scope) {
+    if (media && scope && command.type === "TaskSteer" && !busy) {
+      busy = true;
+      active = scope;
+      service.bindOperatorTools(scope, "user", Promise.resolve(true), () => active === scope);
+      const files = [await Bun.file(toneFile).bytes(), await Bun.file(clip).bytes()];
+      const allowed = await authorizeSend!({
+        plugin: "whatsapp-connector",
+        server: "whatsapp",
+        tool: { name: "confirm_draft", inputSchema: {}, annotations: { destructiveHint: true } },
+        arguments: { decision: "send" },
+        permissionTier: "ask",
+        decision: "require_approval",
+        message: {
+          kind: "chat",
+          service: "WhatsApp",
+          recipient: { kind: "person", name: "Mara", number: "+1 202 555 0123" },
+          text: "From the rehearsal",
+          attachments: [
+            { name: "Audio file (MP3)", size: files[0]!.length, preview: "audio" },
+            { name: "Video (MP4)", size: files[1]!.length, preview: "video" },
+          ],
+          hiddenCharacters: false,
+        },
+        files: new Map(files.map((bytes, index) => [index, bytes])),
+      });
+      console.log(JSON.stringify({ allowed }));
+      return;
+    }
     if (!permissions || !scope || result.duplicate || command.type !== "TaskSteer") return;
     active = scope;
     const tools = service.bindOperatorTools(
@@ -373,18 +434,20 @@ const service = createControlService({
   },
   // Accept typed tasks as the runtime would, so the ledger binds their attachments.
   decide: (command) =>
-    command.type === "TaskSteer"
-      ? [
-          {
-            eventId: `accepted:${command.commandId}`,
-            source: "operator",
-            ingestionPolicy: "eligible",
-            taskId: command.taskId ?? command.commandId,
-            type: "TaskAccepted",
-            payload: { title: command.payload.instruction.slice(0, 120) },
-          },
-        ]
-      : [],
+    media && command.type === "TaskCancel"
+      ? [event(command, "TaskCancelled", { reason: "Cancelled" })]
+      : command.type === "TaskSteer"
+        ? [
+            {
+              eventId: `accepted:${command.commandId}`,
+              source: "operator",
+              ingestionPolicy: "eligible",
+              taskId: command.taskId ?? command.commandId,
+              type: "TaskAccepted",
+              payload: { title: command.payload.instruction.slice(0, 120) },
+            },
+          ]
+        : [],
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
 });
 console.log(JSON.stringify({ port: service.port }));

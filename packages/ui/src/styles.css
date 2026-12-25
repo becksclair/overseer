@@ -12,6 +12,59 @@
 @import "./phone-inbox.css";
 @import "./phone-decision-card.css";
 
+.waiting-messages {
+  display: grid;
+  gap: 0.15rem;
+  grid-column: 1 / -1;
+  max-height: 7rem;
+  margin: 0;
+  padding: 0.15rem 0.35rem 0.15rem 0.6rem;
+  overflow-y: auto;
+  font-size: 0.8125rem;
+  list-style: none;
+
+  &[hidden] {
+    display: none;
+  }
+
+  li {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  button {
+    flex: none;
+    min-height: 2rem;
+    padding: 0 0.6rem;
+    border: 0;
+    border-radius: 999px;
+    color: var(--t3-foreground);
+    background: var(--t3-input);
+    font: inherit;
+    cursor: pointer;
+
+    &:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+  }
+}
+
+.waiting-messages__label {
+  flex: none;
+  color: var(--t3-foreground-secondary);
+}
+
+.waiting-messages__text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .action-approval-card {
   display: grid;
   gap: 0.6rem;
@@ -120,6 +173,15 @@
     border-radius: 0.6rem;
     background: var(--t3-input);
   }
+}
+
+.action-approval-card__video {
+  display: block;
+  width: 100%;
+  max-height: 14rem;
+  margin-top: 0.35rem;
+  border-radius: 0.6rem;
+  background: #000;
 }
 
 .action-approval-card__preview-problem {

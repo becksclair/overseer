@@ -809,12 +809,14 @@ const attached = (bytes: string, mimeType: string) => ({
   data: Buffer.from(bytes).toString("base64"),
 });
 
-test("the card can show an attached picture or voice note, and only while it is up", async () => {
+test("the card can show an attached picture, recording or video, and only while it is up", async () => {
   await using mail = await mailbox();
   const files = [
     attached("picture", "image/png"),
     attached("note", "audio/ogg"),
     attached("page", "application/pdf"),
+    attached("clip", "video/mp4"),
+    attached("song", "audio/mpeg"),
   ];
   mail.state.chat = { ...syntheticChatDraft(), attachments: files };
   // A worker that reads the draft itself neither asks for the files nor gets to see them.
@@ -827,6 +829,8 @@ test("the card can show an attached picture or voice note, and only while it is 
     { name: "PNG image", size: 7, preview: "image" },
     { name: "PNG image", size: 4, preview: "audio" },
     { name: "PNG image", size: 4 },
+    { name: "PNG image", size: 4, preview: "video" },
+    { name: "PNG image", size: 4, preview: "audio" },
   ]);
   const shown = (index: number, id = card.approvalId) => {
     const file = mail.file(id, index);
