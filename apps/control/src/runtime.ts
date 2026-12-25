@@ -1809,6 +1809,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     abort: AbortController;
     drained: Promise<void>;
     retryHangup?: () => Promise<void>;
+    startedAtIso: string;
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   // A final DELETE can overtake a POST whose body is still arriving. A resume
@@ -4542,6 +4543,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return undefined;
     });
 
+  /** The sessions with a call in any state. */
+  const callSessions = () => [
+    ...new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()]),
+  ];
   /** Whether a call of this session is up, starting or reconnecting. */
   function isCallUp(sessionId: string): boolean {
     const connection = openAiConnections.get(sessionId);
@@ -6785,8 +6790,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
-      callsUp: () =>
-        [...new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()])].filter(isCallUp),
+      callsUp: () => callSessions().filter(isCallUp),
+      liveCalls: () =>
+        callSessions()
+          .filter(hasLiveCall)
+          .map((sessionId) => ({
+            sessionId,
+            startedAt: (creatingOpenAiCalls.get(sessionId) ?? openAiConnections.get(sessionId))
+              ?.startedAtIso,
+          })),
       cardAlertTiming: options.jobAlertTiming,
       onPluginApproval: (change) => {
         const connection = openAiConnections.get(change.sessionId);
@@ -7452,6 +7464,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ...(analysisSwap ? { analysisSwap } : {}),
               abort: new AbortController(),
               drained: drained.promise,
+              startedAtIso: new Date().toISOString(),
             };
             creatingOpenAiCalls.set(sessionId, creation);
             const hadPhoneCallBefore = phoneCallSessions.has(sessionId);

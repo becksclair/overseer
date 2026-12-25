@@ -158,13 +158,80 @@ test("a request in the queue goes on after a restart", async () => {
   release();
 });
 
-test("a restart would end a call on another computer, however long it lasts", async () => {
-  const { work, takeOver, losesWork } = await onTheMac({ openAiRealtime: new FakePhoneRealtime() });
+test("a restart would end a call on another computer, until it is silent for an hour", async () => {
+  const { work, takeOver, losesWork, silence } = await onTheMac({
+    openAiRealtime: new FakePhoneRealtime(),
+  });
   const other = await takeOver();
   await openCall(work.runtime, "mac", other.epoch);
+  const start = Date.now();
+  silence();
   expect(await losesWork()).toBe(true);
-  setSystemTime(new Date(Date.now() + 2 * HOUR));
+  // The daemon was never told that it ended.
+  setSystemTime(new Date(start + 1.1 * HOUR));
+  expect(await losesWork()).toBe(false);
+
+  // One of two hours, in which they talk.
+  setSystemTime(new Date(start + 1.5 * HOUR));
+  work.ledger.appendEvent("mac", other.epoch, {
+    type: "UserTurnFinal",
+    eventId: "turn",
+    source: "openai",
+    ingestionPolicy: "eligible",
+    payload: { turnId: "turn", text: "Is it open?" },
+  });
+  setSystemTime(new Date(start + 2 * HOUR));
   expect(await losesWork()).toBe(true);
+});
+
+test("a call that did not start holds no update while its hang-up is unconfirmed", async () => {
+  const starting = Promise.withResolvers<never>();
+  const entered = Promise.withResolvers<void>();
+  const realtime = new FakePhoneRealtime();
+  realtime.createCall = () => {
+    entered.resolve();
+    return starting.promise;
+  };
+  const { work, takeOver, losesWork } = await onTheMac({ openAiRealtime: realtime });
+  const other = await takeOver();
+  const call = openCall(work.runtime, "mac", other.epoch).then(
+    () => "up",
+    () => "failed",
+  );
+  await entered.promise;
+  expect(await losesWork()).toBe(true);
+  starting.reject(
+    Object.assign(new Error("The hang-up was not confirmed"), {
+      code: "provider-hangup-unconfirmed",
+      retryHangup: async () => {},
+    }),
+  );
+  expect(await call).toBe("failed");
+  expect(await losesWork()).toBe(false);
+});
+
+test("a clock that is set back does not extend the hour, and what goes on still counts", async () => {
+  const { work, ask, losesWork } = await onTheMac();
+  const start = Date.now();
+  setSystemTime(new Date(start + 3 * HOUR));
+  const release = work.keepBusy();
+  ask("first");
+  await until(() => work.requests.length > 0);
+  expect(await losesWork()).toBe(true);
+  setSystemTime(new Date(start + 3 * HOUR - 60_000));
+  expect(await losesWork()).toBe(true);
+  setSystemTime(new Date(start));
+  expect(await losesWork()).toBe(false);
+
+  work.ledger.appendTaskEvent("first", {
+    type: "TaskProgress",
+    eventId: "progress",
+    source: "operator",
+    ingestionPolicy: "eligible",
+    payload: { message: "Still looking" },
+  });
+  expect(await losesWork()).toBe(true);
+  release();
 });
 
 test("a restart would end the answer to a side question", async () => {

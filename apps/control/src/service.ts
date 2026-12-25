@@ -353,7 +353,7 @@ import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
-import { restartEndsWork } from "./restart-loss.ts";
+import { type LiveCall, restartEndsWork } from "./restart-loss.ts";
 import {
   parseOptionalCallerNumber,
   parseOptionalOutboundBrief,
@@ -674,6 +674,8 @@ export type ControlServiceOptions = {
   onApprovalScreen?: (sessionId: string) => void;
   /** The sessions with a call that is up, starting or reconnecting. */
   callsUp?: () => readonly string[];
+  /** The calls that a restart would end. One whose hang-up the provider has yet to confirm is none. */
+  liveCalls?: () => readonly LiveCall[];
   cardAlertTiming?: CardAlertTiming;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
@@ -4172,9 +4174,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
         const losesWork =
-          !!options.callsUp?.().length ||
           !!options.btw?.isActive?.() ||
-          restartEndsWork(ledger.database, nowMs, (sessionId) =>
+          restartEndsWork(ledger.database, nowMs, options.liveCalls?.() ?? [], (sessionId) =>
             // A question does not expire, so it holds nothing up by itself.
             openCards(sessionId).some(({ card }) => "expiresAt" in card),
           );
