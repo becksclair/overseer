@@ -765,6 +765,42 @@ describe("alerts on the iPad and the desktop app", () => {
   });
 });
 
+describe("a device that needs the owner", () => {
+  const REPORT = "/v1/phone-inbox/device-health";
+  const desktop = `/v1/alerts?desktop=${crypto.randomUUID()}`;
+
+  test("a report reaches the owner once, and goes when it is settled", async () => {
+    const { ledger, other: iPad, call } = start();
+    const alert = {
+      title: "Overseer on Skadi cannot be renewed",
+      summary: "Sign into your Apple account in Xcode.",
+      expiresAt: inHours(48),
+    };
+    const report = (body: object, identity = "admin") =>
+      call(identity, REPORT, "POST", { key: "ipad-renewal:account", ...body });
+    const items = () => ledger.phoneErrands.getInboxSnapshot().items;
+
+    expect((await report({ alert }, iPad)).status).toBe(403);
+    expect((await report({ alert: { title: "Only a title" } })).status).toBe(400);
+    expect((await report({ alert })).status).toBe(200);
+    expect(items()).toMatchObject([
+      { kind: "device_health", priority: "high", state: "unread", ...alert },
+    ]);
+    const [{ itemId }] = items() as [PhoneInboxItem];
+    expect((await json(call("admin", desktop))).items).toEqual([
+      expect.objectContaining({ itemId }),
+    ]);
+
+    // Saying it again is not a second alert.
+    await report({ alert });
+    expect(items()).toMatchObject([{ itemId }]);
+
+    expect((await report({ alert: null })).status).toBe(200);
+    expect(items()).toEqual([]);
+    expect((await json(call("admin", desktop))).current).toEqual([]);
+  });
+});
+
 describe("phone inbox notification requests", () => {
   const NOTIFICATIONS = "/v1/android/devices/self/inbox-notifications";
   const TOKEN = "/v1/android/devices/self/handoff-token";

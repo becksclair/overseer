@@ -17,6 +17,7 @@ import {
   phoneInboxSnapshotSchema,
   whatsappAudioSchema,
   speakerAttributedFactSchema,
+  type DeviceHealthReport,
   type PhoneDecisionCard,
   type PhoneDecisionOption,
   type PhoneDecisionReplyRequest,
@@ -1848,6 +1849,38 @@ export class PhoneErrandStore {
 
       this.#inboxChanged();
       return effectiveItem;
+    });
+  }
+
+  /** Puts what a device needs from the owner in the inbox once, or takes it out again. */
+  reportDeviceHealth({ key, alert }: DeviceHealthReport): void {
+    const dedupeKey = `device-health:${key}`;
+    this.#runTx(() => {
+      if (!alert) {
+        this.#database.query("DELETE FROM phone_inbox_items WHERE dedupe_key = ?").run(dedupeKey);
+        this.#inboxChanged();
+        return;
+      }
+      // Said again, it keeps what the owner did with it.
+      const isThere = this.#database
+        .query("SELECT 1 FROM phone_inbox_items WHERE dedupe_key = ?")
+        .get(dedupeKey);
+      if (isThere) return;
+      const itemId = `inbox_${randomUUID()}`;
+      const now = new Date().toISOString();
+      this.upsertInboxItem({
+        itemId,
+        kind: "device_health",
+        priority: "high",
+        state: "unread",
+        ...alert,
+        lockScreenSummary: "A device needs your attention.",
+        actions: [],
+        deepLink: `overseer://phone-inbox/${itemId}`,
+        createdAt: now,
+        updatedAt: now,
+        dedupeKey,
+      });
     });
   }
 
