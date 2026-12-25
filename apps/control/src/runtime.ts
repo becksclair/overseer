@@ -2098,6 +2098,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ) => {
     const turns: CallEpisodeTurnInput[] = [];
     const tasksById = new Map<string, CallEpisodeTaskInput>();
+    const taskTitles = new Map<string, string | undefined>();
     const excludedTaskIds = new Set<string>();
     const askedInCall = new Map<string, boolean>();
     /** Last words can ask for work after the call closed, so what was asked aloud goes by its leg. */
@@ -2117,6 +2118,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         tasksById.delete(event.taskId);
         continue;
       }
+      // A job asked for before the call can finish or fail during it, and needs its name.
+      if (event.taskId && event.type === "TaskAccepted")
+        taskTitles.set(event.taskId, event.payload.title);
       const leg = voiceTurnLeg(event.eventId);
       if (
         (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
@@ -2136,7 +2140,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           (event.createdAt >= startedAt && event.createdAt <= endedAt) ||
           wasAskedInCall(event.taskId))
       ) {
-        const existing = tasksById.get(event.taskId) ?? { status: "accepted" };
+        const existing = tasksById.get(event.taskId) ?? {
+          status: "accepted",
+          title: taskTitles.get(event.taskId),
+        };
         if (event.type === "TaskAccepted") {
           existing.title = event.payload.title;
           existing.status = "accepted";
@@ -2261,7 +2268,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
           return;
-        saveIndexedEpisode(refined.episode, connection);
+        if (refined.episode) saveIndexedEpisode(refined.episode, connection);
         if (refined.ownerBrief && call) saveCallBrief(sessionId, call, refined.ownerBrief);
       })
       .catch(() => undefined);

@@ -267,9 +267,9 @@ describe("call episode summaries", () => {
       const refined = await refine([`${advice}.`]);
       expect(sent).toContain(`${assistantName}: ${turns[1]!.text}`);
       expect(sent).toContain(turns.at(-1)!.text);
-      expect(refined!.episode.summary).toBe(`They went over the afternoon. ${label}${advice}.`);
+      expect(refined!.episode!.summary).toBe(`They went over the afternoon. ${label}${advice}.`);
       const [line] = formatEpisodesForBriefing(
-        [refined!.episode],
+        [refined!.episode!],
         Date.parse("2026-12-24T12:15:00.000Z"),
         locale,
       );
@@ -277,12 +277,79 @@ describe("call episode summaries", () => {
       expect(line).toContain(label + advice);
 
       for (const nothing of [[], [" "], null, "none"])
-        expect((await refine(nothing))!.episode.summary).toBe("They went over the afternoon.");
-      const wordy = (await refine(Array.from({ length: 9 }, () => reasons)))!.episode;
+        expect((await refine(nothing))!.episode!.summary).toBe("They went over the afternoon.");
+      const wordy = (await refine(Array.from({ length: 9 }, () => reasons)))!.episode!;
       expect(wordy.source).toBe("synthesized");
       expect(wordy.summary.length).toBeLessThanOrEqual(CALL_EPISODE_MAX_SUMMARY_CHARS);
     },
   );
+
+  test("a recap field that is wrong costs neither the brief nor the other fields", async () => {
+    const turns = [
+      { role: "user" as const, text: "Which ferry should I take to Port Ellen?" },
+      { role: "assistant" as const, text: "The nine o'clock one leaves you the afternoon." },
+    ];
+    const baseline = buildDeterministicCallEpisode({
+      voiceSessionId: "sess-fields",
+      providerSessionId: "live-fields",
+      startedAt: "2026-12-24T12:00:00.000Z",
+      endedAt: "2026-12-24T12:05:00.000Z",
+      turns,
+    })!;
+    const good = {
+      summary: "They settled the ferry.",
+      openLoops: ["Pick a hotel"],
+      topics: ["ferry"],
+      registerArc: "task",
+      ownerBrief: "You settled on the nine o'clock ferry.",
+    };
+    const refine = (wrong: object) =>
+      refineCallEpisodeWithBrain({
+        brain: {
+          async createEphemeral() {
+            return {
+              async events() {
+                return (async function* () {
+                  yield { kind: "assistant-text", text: JSON.stringify({ ...good, ...wrong }) };
+                  yield { kind: "completed" };
+                })();
+              },
+              async dispatch() {
+                return { kind: "accepted" };
+              },
+            } as unknown as OperatorContract;
+          },
+          async discard() {},
+        },
+        model: { instanceId: "brain", model: "test", options: [] },
+        baseline,
+        turns,
+      });
+
+    const loops = ["One", "Two", "Three", "Four", "Five"];
+    for (const [wrong, kept] of [
+      [{ openLoops: loops }, { openLoops: loops.slice(0, 4) }],
+      [{ openLoops: ["Pick a hotel", 7, " "] }, { openLoops: ["Pick a hotel"] }],
+      [{ openLoops: "none" }, { openLoops: [] }],
+      [{ topics: null }, { topics: [] }],
+      [{ registerArc: "cheerful" }, { registerArc: baseline.registerArc }],
+    ] as const) {
+      const refined = await refine(wrong);
+      const { ownerBrief, ...recap } = good;
+      expect(refined!.ownerBrief).toBe(ownerBrief);
+      expect(refined!.episode).toMatchObject({ ...recap, ...kept, source: "synthesized" });
+    }
+
+    const long = await refine({ summary: "x".repeat(421), openLoops: ["y".repeat(141)] });
+    expect(long!.ownerBrief).toBe(good.ownerBrief);
+    expect(long!.episode!.summary).toStartWith("xxx");
+    expect(long!.episode!.openLoops[0]).toStartWith("yyy");
+
+    // Without words for the recap the baseline stands, and the owner still gets the brief.
+    for (const summary of [null, " ", "[chuckle]"])
+      expect(await refine({ summary })).toEqual({ ownerBrief: good.ownerBrief });
+    expect(await refine({ summary: "", ownerBrief: "" })).toBeUndefined();
+  });
 
   test("localizes deterministic summaries and the Marta synthesis prompt for es-ES", async () => {
     const esEpisode = buildDeterministicCallEpisode({
@@ -362,8 +429,8 @@ describe("call episode summaries", () => {
     expect(capturedPrompt).toContain('"ownerBrief"');
     expect(capturedPrompt).toContain("Marta");
     expect(capturedPrompt).not.toContain("Kate");
-    expect(refined?.episode.summary).toContain("Marta");
-    expect(refined?.episode.source).toBe("synthesized");
+    expect(refined?.episode?.summary).toContain("Marta");
+    expect(refined?.episode?.source).toBe("synthesized");
     // A reply without a usable brief still gives her the recap.
     expect(refined?.ownerBrief).toBeUndefined();
   });
@@ -429,5 +496,6 @@ describe("call episode summaries", () => {
     });
     expect(sentPrompt).not.toContain(REDACTED_PASSPHRASE_MARKER);
     expect(sentPrompt).not.toContain("Unlock vault");
+    expect(sentPrompt).toContain("- [completed] task");
   });
 });
