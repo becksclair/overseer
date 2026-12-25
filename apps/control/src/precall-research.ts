@@ -1,4 +1,4 @@
-import type { PhoneErrandMandate } from "@overseer/protocol";
+import { PHONE_ERRAND_OPENING_HOURS_MAX_CHARS, type PhoneErrandMandate } from "@overseer/protocol";
 import {
   recallPhoneContext,
   reconcileHindsightWithObsidian,
@@ -899,7 +899,10 @@ async function ingestPublicWebHits(
       ? truncateChars(collapseWhitespace(await scrubStrict(raw.venueName, scrubOpts)), 200)
       : undefined;
     const openingHours = raw.openingHours
-      ? truncateChars(collapseWhitespace(await scrubStrict(raw.openingHours, scrubOpts)), 240)
+      ? truncateChars(
+          collapseWhitespace(await scrubStrict(raw.openingHours, scrubOpts)),
+          PHONE_ERRAND_OPENING_HOURS_MAX_CHARS,
+        )
       : undefined;
     const address = raw.address
       ? truncateChars(collapseWhitespace(await scrubStrict(raw.address, scrubOpts)), 240)

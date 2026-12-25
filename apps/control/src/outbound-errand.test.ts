@@ -458,6 +458,27 @@ async function createNowWriter(vault: string, asyncScrubber?: (text: string) => 
   return writer;
 }
 
+async function googleHours(place: object) {
+  let request: RequestInit | undefined;
+  const source = createPlacesWebResearchSource({
+    googlePlacesApiKey: "test-places-key",
+    fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+      request = init;
+      return Response.json({ places: [place] });
+    }) as unknown as typeof fetch,
+  });
+  const [hit] = await source(
+    {
+      goal: "Ask about a prescription",
+      venueName: "Farmacia Sol",
+      referencesTheUsual: false,
+      emailReceiptKeywords: [],
+    },
+    AbortSignal.timeout(5_000),
+  );
+  return { hours: hit?.openingHours, request };
+}
+
 describe("outbound errand cross-language and cross-persona dispatch", () => {
   test("resolves Spanish venues to marta-public with custom surname and matching configured voice", () => {
     const defaultMarta = resolveOutboundTargetPersona({
@@ -4731,6 +4752,41 @@ describe("Wave 4A security and correctness regressions", () => {
     expect(dialed.brief.theUsual).toBe("1x Kebab mixto sin cebolla");
     expect(dialed.brief.renderedPrompt).not.toContain("Poisoned Order");
     expect(corroboratedControl.placeCalls).toEqual([KEBAB_NUMBER]);
+  });
+
+  test("Google hours cover the whole week, special dates and closures", async () => {
+    const days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    const split = "9:00 AM – 2:00 PM, 5:00 – 8:30 PM";
+    const usual = (day: string) =>
+      day === "Saturday" ? "10:00 AM – 2:00 PM" : day === "Sunday" ? "Closed" : split;
+    const pharmacy = {
+      displayName: { text: "Farmacia Sol" },
+      internationalPhoneNumber: "+34 912 345 678",
+      regularOpeningHours: { weekdayDescriptions: days.map((day) => `${day}: ${usual(day)}`) },
+      currentOpeningHours: {
+        weekdayDescriptions: days.map(
+          (day) => `${day}: ${day === "Friday" ? "Closed" : usual(day)}`,
+        ),
+        specialDays: [{ date: { year: 2026, month: 12, day: 25 } }],
+      },
+    };
+    const { hours, request } = await googleHours(pharmacy);
+    expect(hours).toBe(
+      `Friday 2026-12-25: Closed; Monday–Friday: ${split}; Saturday: 10:00 AM – 2:00 PM; Sunday: Closed`,
+    );
+    expect(new Headers(request?.headers).get("x-goog-fieldmask")).toContain(
+      "places.currentOpeningHours",
+    );
+
+    expect((await googleHours({ ...pharmacy, currentOpeningHours: undefined })).hours).toStartWith(
+      "Monday–Friday:",
+    );
+    expect(
+      (await googleHours({ ...pharmacy, businessStatus: "CLOSED_TEMPORARILY" })).hours,
+    ).toStartWith("Temporarily closed; ");
+    expect((await googleHours({ ...pharmacy, businessStatus: "CLOSED_PERMANENTLY" })).hours).toBe(
+      "Permanently closed",
+    );
   });
 
   test("single uncorroborated public_web snippet requires confirmation while structured Places, multi-domain web, Hindsight, and Obsidian autodial cleanly", async () => {
