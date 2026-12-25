@@ -38,6 +38,8 @@ export type FixtureRequest = {
   serviceTier: string | undefined;
   /** Signed reasoning items replayed in the input, by their encrypted content, oldest first. */
   signedReasoning: string[];
+  /** Each message in the input after the system prompt, as `role: text`. */
+  dialogue: string[];
   /** Everything the request sent, apart from what the assistant said before. */
   unspoken: string;
 };
@@ -133,6 +135,10 @@ export function startCodexSseFixture() {
         signedReasoning: input
           .filter((i) => i.type === "reasoning" && typeof i.encrypted_content === "string")
           .map((i) => i.encrypted_content as string),
+        dialogue: input.slice(1).flatMap((item) => {
+          const text = item.role && lastUser([{ ...item, role: "user" }]);
+          return text ? [`${item.role}: ${text}`] : [];
+        }),
         unspoken: JSON.stringify(input.filter((i) => i.role !== "assistant")),
       });
       // Recorded first, so a request the provider refuses still shows what it asked for.

@@ -1229,6 +1229,15 @@ function syntheticCompactionMessage(
   };
 }
 
+/** A summary can leave out what was done, so the traces in what it covers go on beside it. */
+function coveredTrace(covered: readonly AgentMessage[], timestamp: number): AgentMessage[] {
+  const removed = covered.flatMap((message) => traces.get(message) ?? []);
+  if (!removed.length) return [];
+  const calls = removed.flatMap((trace) => trace.calls);
+  const isStopped = removed.some((trace) => trace.isStopped);
+  return [traceMessage({ calls, isStopped }, "summary", timestamp)];
+}
+
 const EMPTY_USAGE: Usage = {
   input: 0,
   output: 0,
@@ -1638,7 +1647,7 @@ class BrainOperator implements OperatorContract {
           }
           if (this.#attachments) {
             const { blocks, tokens, images } = this.#attachments;
-            const context = this.#withDialogue(ctx);
+            const context = this.#withDialogue(m, ctx);
             // A call to a tool this turn does not have leaves its refusal after the owner's message.
             const at = context.messages.findLastIndex((message) => message.role === "user");
             const asked = context.messages[at];
@@ -1688,7 +1697,7 @@ class BrainOperator implements OperatorContract {
             );
           }
           if (deps.budget || !this.#compactionEnabled()) {
-            return deps.models.streamSimple(m, this.#withDialogue(ctx), streamOptions);
+            return deps.models.streamSimple(m, this.#withDialogue(m, ctx), streamOptions);
           }
           return this.#streamWithOverflowRetry(m, ctx, streamOptions);
         });
@@ -2480,13 +2489,15 @@ class BrainOperator implements OperatorContract {
           standingInstructions,
         });
       this.#steered.clear();
-      this.#settleCut();
-      if (this.#terminal && !this.#storageLost)
+      if (this.#terminal)
         this.#emit(
           this.#terminal.kind === "cancelled"
             ? this.#terminal
             : { ...this.#terminal, lastPromptId: this.#lastPromptId },
+          { isTerminal: true },
         );
+      // The records say how the run ended, so the context follows them only now.
+      this.#settleCut();
     }
     // Still "running" while the credential is checked, so new prompts queue behind this work.
     while (this.#queued.length && !this.#closed && !this.#storageLost) {
@@ -2602,8 +2613,17 @@ class BrainOperator implements OperatorContract {
             );
         }
         if (this.#isCut) {
-          // What a cut run still says or does never reaches the thread. The prompt that began it
-          // does, and a steer that it did not record becomes a run of its own.
+          // What a cut run still says never reaches the thread, and it starts no more tools. How the
+          // ones under way ended does, and so does the prompt that began it. A steer that it did not
+          // record becomes a run of its own.
+          if (message.role === "toolResult") {
+            try {
+              this.#record("message", { removed: { result: resultOf(message) } satisfies Removed });
+            } catch (error) {
+              this.#lose();
+              throw error;
+            }
+          }
           if (message.role !== "user" || this.#steered.has(message)) return;
           Object.assign(message, this.#withoutResults.get(message));
         }
@@ -3011,6 +3031,7 @@ class BrainOperator implements OperatorContract {
     const compacted: AgentMessage[] = [
       ...(prefixSystem ? [prefixSystem] : []),
       summaryMessage,
+      ...coveredTrace(messages.slice(0, cutIndex), compactedMs),
       ...toKeep,
     ];
     const tokensAfter = estimateMessagesTokens(compacted);
@@ -3077,7 +3098,18 @@ class BrainOperator implements OperatorContract {
 
   // Decorate a copy at the provider boundary. Pi history, compaction and the durable
   // transcript keep the original message, including during an overflow retry.
-  #withDialogue(context: Parameters<MutableModels["streamSimple"]>[1]) {
+  #withDialogue(model: Model<any>, context: Parameters<MutableModels["streamSimple"]>[1]) {
+    // GPT doubts a trace in the owner's role. Other models get it there, where its text says whose
+    // it is: Claude's adapter would move a system message behind the next request.
+    if (hasSystemMessagesInPlace(model) && context.messages.some(isTrace))
+      context = {
+        ...context,
+        messages: context.messages.map((message) =>
+          isTrace(message)
+            ? { role: "system", content: userText(message), timestamp: message.timestamp }
+            : message,
+        ),
+      };
     const rules = this.#standingInstructions?.();
     if (rules) {
       context = {
@@ -3125,7 +3157,7 @@ class BrainOperator implements OperatorContract {
         let emittedStart = false;
         const inner = this.#deps.models.streamSimple(
           model,
-          this.#withDialogue(activeContext),
+          this.#withDialogue(model, activeContext),
           streamOptions,
         );
         let overflowError: AssistantMessage | undefined;
@@ -3256,8 +3288,8 @@ class BrainOperator implements OperatorContract {
    * run is stopped and, once Pi is idle, the committed records decide its outcome as a restart
    * would, under the same stable ID.
    */
-  #emit(event: OperatorEvent, options: { commandIds?: string[] } = {}) {
-    if (this.#isCut) return;
+  #emit(event: OperatorEvent, options: { commandIds?: string[]; isTerminal?: boolean } = {}) {
+    if (this.#isCut && !options.isTerminal) return;
     try {
       this.#record("event", {
         event,
@@ -3374,22 +3406,26 @@ class BrainOperator implements OperatorContract {
 
   /**
    * Closes work the records leave open: a run with no outcome, or prompts admitted that no run
-   * took up. It fails, durably and with a stable ID, and nothing is sent again. Prompts accepted
-   * but never in the context join it in the same record, so a later retry sees them.
+   * took up. It fails, or was stopped by a cut, durably and with a stable ID, and nothing is sent
+   * again. Prompts accepted but never in the context join it in the same record, so a later retry
+   * sees them.
    */
   #recover(restored: ReturnType<typeof restore>) {
     if (!restored.open) return;
-    const failed: OperatorEvent = {
-      kind: "failed",
+    const ids = {
       eventId: `${this.target.threadId}:interrupted:${restored.open}`,
       threadId: this.target.threadId,
-      message: "The brain run was interrupted before it answered",
     };
+    // Other prompts that waited are closed by the same event, and those were not cut.
+    const isCut = restored.isRunCut && !restored.unstarted.length;
+    const ended: OperatorEvent = isCut
+      ? { kind: "cancelled", ...ids, reason: "source-withdrawn" }
+      : { kind: "failed", ...ids, message: "The brain run was interrupted before it answered" };
     try {
       this.#record("interrupted", {
         commandIds: restored.unstarted,
         runOpen: restored.runOpen,
-        event: failed,
+        event: ended,
         messages: restored.undelivered,
       });
       const added = restored.undelivered.map(({ message }) => message);
@@ -3403,6 +3439,13 @@ class BrainOperator implements OperatorContract {
         if (!restored.eligible.has(commandId) || background || personalRead(message))
           this.#excluded = true;
       }
+      if (isCut) {
+        const { messages, allMessages } = restore(
+          this.#deps.transcripts?.load(this.target.threadId) ?? [],
+        );
+        this.#agent.state.messages = messages;
+        this.#indexRestoredSequences(allMessages);
+      }
     } catch {
       // Not durable: reported anyway so nobody waits, and recorded under this ID once it can be.
       this.#storageLost = true;
@@ -3410,9 +3453,9 @@ class BrainOperator implements OperatorContract {
     }
     // Reported once: whoever waited for this work already has it, and a later recovery that
     // records it must not hand it to whatever work holds the thread by then.
-    const silent = this.#reported.has(failed.eventId);
-    this.#reported.add(failed.eventId);
-    this.#publish(failed, { boundary: !restored.runOpen, silent });
+    const silent = this.#reported.has(ended.eventId);
+    this.#reported.add(ended.eventId);
+    this.#publish(ended, { boundary: !restored.runOpen, silent });
   }
 }
 
@@ -3695,7 +3738,7 @@ export function firstPrivateRead(
       if (kind === "compaction") continue;
       if (parsed.removed) {
         if (parsed.removed.personal) return sequence;
-        continue;
+        if (!parsed.message) continue;
       }
       const messages: AgentMessage[] =
         kind === "interrupted"
@@ -4111,6 +4154,8 @@ type RecordKind =
 const RECOVERY_RETRY_MS = 250;
 
 const TERMINAL_KINDS = new Set(["completed", "failed", "cancelled"]);
+const isStoppedByCut = (event?: OperatorEvent) =>
+  event?.kind === "cancelled" && event.reason === "source-withdrawn";
 
 /** What a thread's committed records say about its latest run. */
 export type BrainRunReceipt = {
@@ -4141,8 +4186,84 @@ export function brainRunReceipt(records: BrainTranscriptRecord[]): BrainRunRecei
   };
 }
 
-/** Stands in a record for what a cut took out. It says only what later answers must respect. */
-type Removed = { personal?: true; sources?: string[] };
+type ToolOutcome = "finished" | "failed" | "unknown";
+
+/**
+ * Stands in a record for what a cut took out. It says what later answers must respect, and which
+ * tools were called, because an answer without them reads as if nothing had been done.
+ */
+type Removed = {
+  personal?: true;
+  sources?: string[];
+  calls?: { id: string; name: string }[];
+  result?: { id: string; outcome: ToolOutcome };
+};
+
+/** A refused call never ran. One that only broke off may have taken effect. */
+function resultOf(message: Extract<AgentMessage, { role: "toolResult" }>) {
+  const [first] = message.content;
+  const hasBrokenOff = first?.type === "text" && first.text === TOOL_FAILED;
+  const outcome: ToolOutcome = !message.isError ? "finished" : hasBrokenOff ? "unknown" : "failed";
+  return { id: message.toolCallId, outcome };
+}
+
+/** What a turn did before it was cut, and whether the cut stopped it. */
+type Trace = { calls: { id: string; name: string; outcome: ToolOutcome }[]; isStopped: boolean };
+
+/** The messages in a context that carry a trace. */
+const traces = new WeakMap<AgentMessage, Trace>();
+const isTrace = (message: AgentMessage) => traces.has(message);
+const hasSystemMessagesInPlace = ({ api, compat }: Model<any>) =>
+  api !== "anthropic-messages" &&
+  !!compat &&
+  "supportsMidConvoSystemMessages" in compat &&
+  compat.supportsMidConvoSystemMessages === true;
+
+/** `again` is for a thread that already has a trace above, which said the rest. */
+function traceText({ calls, isStopped }: Trace, place: "turn" | "again" | "summary"): string {
+  const counts = new Map<string, number>();
+  for (const { name, outcome } of calls) {
+    const call = `${name} (${outcome})`;
+    counts.set(call, (counts.get(call) ?? 0) + 1);
+  }
+  const list = [...counts].map(([call, count]) => (count > 1 ? `${call} x${count}` : call));
+  const parts = ["This note is from the daemon, not from the owner."];
+  if (list.length) {
+    const where = place === "summary" ? "earlier in this conversation" : "for the request above";
+    parts.push(`Tools you called ${where}: ${list.join(", ")}.`);
+    if (place === "again") parts.push("As above, only their details were removed.");
+    else
+      parts.push(
+        "Their details were removed at the owner's request, but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.",
+      );
+    if (calls.some(({ outcome }) => outcome === "unknown"))
+      parts.push("Unknown means that it may or may not have taken effect.");
+  }
+  if (isStopped)
+    parts.push(
+      `${place === "summary" ? "A request there" : "That request"} was stopped, because something it was using was removed. The owner was told and may ask again. Do not resume it yourself.`,
+    );
+  return `[System update: ${parts.join(" ")}]`;
+}
+
+function traceMessage(
+  trace: Trace,
+  place: Parameters<typeof traceText>[1],
+  timestamp: number,
+): AgentMessage {
+  const content = [{ type: "text" as const, text: traceText(trace, place) }];
+  const message: AgentMessage = { role: "user", content, timestamp };
+  traces.set(message, trace);
+  return message;
+}
+
+/** The tools that an answer called. Those of a broken off answer were never started. */
+const startedCalls = (message: AgentMessage) =>
+  message.role === "assistant" && message.stopReason !== "aborted" && message.stopReason !== "error"
+    ? message.content.flatMap((part) =>
+        part.type === "toolCall" ? [{ id: part.id, name: part.name }] : [],
+      )
+    : [];
 
 /** A message as it was said, without what was added to it or done for it; undefined if nothing was. */
 function spoken(message: AgentMessage): AgentMessage | undefined {
@@ -4182,8 +4303,9 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
       from = index;
     break;
   }
-  const before = restore(records.slice(0, from)).allMessages;
-  const nonce = recordedNonce(before[0]);
+  const before = restore(records.slice(0, from));
+  const nonce = recordedNonce(before.allMessages[0]);
+  const { runOpen } = restore(records);
 
   const cut = (kind: string, record: Record<string, unknown>): unknown => {
     if (record.removed) return record;
@@ -4191,12 +4313,15 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
       case "message": {
         const message = record.message as AgentMessage;
         const said = spoken(message);
-        if (said) return { ...record, message: said };
+        const calls = startedCalls(message);
+        if (said) return { ...record, message: said, ...(calls.length && { removed: { calls } }) };
         const sources = new Set<string>();
         rememberSource(sources, message, nonce);
         const removed: Removed = {
           ...(personalRead(message) && { personal: true }),
           ...(sources.size && { sources: [...sources] }),
+          ...(calls.length && { calls }),
+          ...(message.role === "toolResult" && { result: resultOf(message) }),
         };
         return { removed };
       }
@@ -4217,7 +4342,9 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
       }
       case "compaction":
         // One that covers only what came before the cut still holds.
-        return (record.firstKeptSequence as number) <= before.length + 1 ? record : { removed: {} };
+        return (record.firstKeptSequence as number) <= before.settled + 1
+          ? record
+          : { removed: {} };
       default:
         return record;
     }
@@ -4226,14 +4353,17 @@ export function cutRecords(records: readonly BrainTranscriptRecord[], count: num
   const changed = new Map<number, string>();
   for (let index = from; index < records.length; index++) {
     const { kind, payload } = records[index]!;
-    const written = JSON.stringify(cut(kind, JSON.parse(payload)));
+    const record = cut(kind, JSON.parse(payload)) as Record<string, unknown>;
+    // The run may never get to say that it was stopped, if the daemon ends first.
+    if (runOpen && index === records.length - 1) record.isRunCut = true;
+    const written = JSON.stringify(record);
     if (written !== payload) changed.set(index, written);
   }
   return { from, changed };
 }
 
 /** Rebuilds a thread's state from its records. */
-function restore(records: BrainTranscriptRecord[]) {
+function restore(records: readonly BrainTranscriptRecord[]) {
   const allMessages: AgentMessage[] = [];
   /** Admitted prompts by command, with their record number. */
   const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
@@ -4259,6 +4389,17 @@ function restore(records: BrainTranscriptRecord[]) {
   let openRun = 0;
   let openRunTook: string[] = [];
   let runStart = 0;
+  let cutAt = 0;
+  /** What was removed since the last answer or request, until it is clear how that turn ended. */
+  let trace: Trace = { calls: [], isStopped: false };
+  let hasTrace = false;
+  const settleTrace = () => {
+    if (!trace.calls.length && !trace.isStopped) return;
+    const timestamp = allMessages.at(-1)?.timestamp ?? 0;
+    allMessages.push(traceMessage(trace, hasTrace ? "again" : "turn", timestamp));
+    trace = { calls: [], isStopped: false };
+    hasTrace = true;
+  };
   // Recovery reconstructs new objects. Apply the same exclusion as a live
   // cancellation, including prompts never sent before the process stopped.
   const abandonDesktop = () => {
@@ -4291,11 +4432,16 @@ function restore(records: BrainTranscriptRecord[]) {
   };
   records.forEach((record, index) => {
     const payload = JSON.parse(record.payload) as Record<string, unknown>;
+    if (payload.isRunCut) cutAt = index + 1;
     const removed = payload.removed as Removed | undefined;
     if (removed) {
       if (removed.personal) excluded = true;
       removedSources.push(...(removed.sources ?? []));
-      return;
+      for (const call of removed.calls ?? []) trace.calls.push({ ...call, outcome: "unknown" });
+      const { result } = removed;
+      const call = result && trace.calls.findLast(({ id }) => id === result.id);
+      if (call) call.outcome = result.outcome;
+      if (!payload.message) return;
     }
     switch (record.kind as RecordKind) {
       case "message":
@@ -4306,6 +4452,8 @@ function restore(records: BrainTranscriptRecord[]) {
         ) {
           providerSessionId = payload.providerSessionId;
         }
+        // A turn that went on to other tools has one trace for all of them.
+        if (!removed && (payload.message as AgentMessage).role !== "system") settleTrace();
         deliver(payload.message as AgentMessage, payload.commandId);
         return;
       case "compaction":
@@ -4355,6 +4503,8 @@ function restore(records: BrainTranscriptRecord[]) {
         if (TERMINAL_KINDS.has(event.kind)) {
           if (event.kind !== "completed") abandonDesktop();
           openRun = 0;
+          if (isStoppedByCut(event)) trace.isStopped = true;
+          settleTrace();
         }
         return;
       }
@@ -4367,16 +4517,21 @@ function restore(records: BrainTranscriptRecord[]) {
           message: AgentMessage;
         }>) ?? []) {
           if (desktop.has(item.commandId)) abandonedDesktop.push(item.message);
+          settleTrace();
           deliver(item.message, item.commandId);
         }
         for (const id of (payload.commandIds as string[] | undefined) ?? []) consumed.add(id);
         if (!payload.runOpen) run = [];
         if (payload.event) run.push(payload.event as OperatorEvent);
+        if (isStoppedByCut(payload.event as OperatorEvent | undefined)) trace.isStopped = true;
+        settleTrace();
         openRun = 0;
         return;
     }
   });
   abandonDesktop();
+  const settled = allMessages.length;
+  settleTrace();
   // Reconstruct the effective Pi message list from the latest non-destructive compaction record
   // while keeping every security invariant derived from the full raw history above.
   let messages: AgentMessage[] = allMessages;
@@ -4394,6 +4549,7 @@ function restore(records: BrainTranscriptRecord[]) {
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
       syntheticCompactionMessage(latestCompaction.summary, restoreNonce, summaryTs),
+      ...coveredTrace(allMessages.slice(0, firstKeptIndex), summaryTs),
       ...allMessages.slice(firstKeptIndex),
     ];
   }
@@ -4404,6 +4560,8 @@ function restore(records: BrainTranscriptRecord[]) {
   return {
     messages,
     allMessages,
+    /** How many messages there are without the trace of a turn that has not ended yet. */
+    settled,
     lastCompactedMs,
     providerSessionId,
     admitted: [...admitted.keys(), ...aborts],
@@ -4419,6 +4577,8 @@ function restore(records: BrainTranscriptRecord[]) {
     run,
     open: closing ? open : 0,
     runOpen: openRun > 0,
+    /** That run was stopped by a cut, but the daemon ended before it could say so. */
+    isRunCut: openRun > 0 && cutAt >= openRun,
     unstarted: unstarted.map(([id]) => id),
     /**
      * Prompts accepted but never in the context: the open run's own, whose turn the daemon had

@@ -32,6 +32,8 @@ export type MessagesRequest = {
   /** Every top-level field the request sent, so an unexpected one shows up. */
   fields: string[];
   roles: string[];
+  /** Each message with text, as `role: text`. */
+  dialogue: string[];
   lastUserText: string;
   /** The effort marker at the end of the conversation, which a foreground Brain request carries. */
   effort: unknown;
@@ -89,6 +91,7 @@ export function startAnthropicFixture() {
         headers: [...req.headers.keys()].toSorted(),
         fields: Object.keys(body).toSorted(),
         roles: messages.map((m) => String(m.role)),
+        dialogue: messages.flatMap((m) => (text(m) ? [`${m.role}: ${text(m)}`] : [])),
         lastUserText,
         effort: (messages.at(-1) as { output_config?: { effort?: unknown } } | undefined)
           ?.output_config?.effort,

@@ -84,6 +84,11 @@ afterEach(async () => {
   ledger.close();
 });
 
+const reopen = async (options: Parameters<typeof open>[0]) => {
+  await brain.close();
+  await open(options);
+};
+
 const tools = (): OperatorToolBinding => {
   const sessionId = parseThreadId(operator.target.threadId).voiceSessionId;
   const pointers = createContextPointerToolBinding({
@@ -201,6 +206,15 @@ const share = (summary = `They planned the ${SECRET}.`) => {
 type Shared = ReturnType<typeof share>;
 const peek = ({ pointer }: Pick<Shared, "pointer">) =>
   call("peek_context", { pointerId: pointer.pointerId });
+
+/** What the daemon tells about the calls that were removed, and nothing else of the request. */
+const traced = () => lastRequest().dialogue.filter((line) => line.startsWith("developer: [System"));
+const MEANING =
+  "Their details were removed at the owner's request, but the calls did happen and what you said about them stands. Do not repeat one because its details are missing. If you need a detail, check with a tool or ask.";
+const STOPPED =
+  "was stopped, because something it was using was removed. The owner was told and may ask again. Do not resume it yourself.";
+const trace = (text: string) =>
+  `developer: [System update: This note is from the daemon, not from the owner. ${text}]`;
 
 const waysToHide: [string, (shared: Shared) => unknown][] = [
   ["is cleared", () => reset(ledger, "source")],
@@ -355,6 +369,115 @@ test.each([
   ]);
 });
 
+describe("the trace of what was done", () => {
+  test("names the tools of each turn and how they ended, and nothing that they held", async () => {
+    await ask("Morning");
+    fixture.answerTools("Done.");
+    const { pointer } = share();
+    fixture.callToolsFor("Open it and tell them", [
+      { name: "peek_context", args: { pointerId: pointer.pointerId } },
+      { name: "note", args: { text: "lantern" } },
+      { name: "note", args: { text: "lantern again" } },
+      { name: "peek_context", args: { pointerId: "ptr_invented00001" } },
+    ]);
+    slow = () => "a lantern answer";
+    await ask("Open it and tell them");
+    slow = () => {
+      throw new Error("The line went dead");
+    };
+    await call("note", { text: "lantern" });
+    await ask("Thanks");
+
+    reset(ledger, "source");
+    await ask("And now?");
+    const expected = [
+      "user: Morning",
+      "assistant: Echo: Morning",
+      "user: Open it and tell them",
+      trace(
+        `Tools you called for the request above: peek_context (finished), note (finished) x2, peek_context (failed). ${MEANING}`,
+      ),
+      "assistant: Done.",
+      expect.stringContaining("user: Please go on"),
+      trace(
+        "Tools you called for the request above: note (unknown). As above, only their details were removed. Unknown means that it may or may not have taken effect.",
+      ),
+      "assistant: Done.",
+      "user: Thanks",
+      "assistant: Echo: Thanks",
+      "user: And now?",
+    ];
+    expect(lastRequest().dialogue).toEqual(expected);
+    for (const words of ["lantern", "ptr_invented00001", "line went dead", SECRET])
+      expect(lastRequest().unspoken).not.toContain(words);
+
+    await reopen({});
+    await ask("And after a restart?");
+    expect(lastRequest().dialogue).toEqual([
+      ...expected,
+      "assistant: Echo: And now?",
+      "user: And after a restart?",
+    ]);
+  });
+
+  test("grows with a second cut that begins earlier", async () => {
+    startSession(ledger, "third");
+    fixture.answerTools("Looked.");
+    await call("search_pointers", { query: "nothing" });
+    await peek({ pointer: saveCall(ledger, "third", "orchard") });
+    await call("note", { text: "An orchard" });
+    await peek(share());
+    reset(ledger, "source");
+    await ask("Next");
+    expect(traced()).toEqual([
+      trace(`Tools you called for the request above: peek_context (finished). ${MEANING}`),
+    ]);
+    reset(ledger, "third");
+    await ask("Okay");
+    const again = (name: string) =>
+      trace(
+        `Tools you called for the request above: ${name} (finished). As above, only their details were removed.`,
+      );
+    expect(traced()).toEqual([
+      trace(`Tools you called for the request above: peek_context (finished). ${MEANING}`),
+      again("note"),
+      again("peek_context"),
+    ]);
+    // The first turn read nothing of another session.
+    expect(lastRequest().toolOutputs).toHaveLength(1);
+  });
+
+  test("goes on beside every summary, whatever the summary says", async () => {
+    fixture.answerTools("Looked.");
+    await peek(share());
+    await call("note", { text: "Water the ferns" });
+    reset(ledger, "source");
+    await reopen(compacting(async () => "They talked."));
+    const beside = trace(
+      `Tools you called earlier in this conversation: peek_context (finished), note (finished). ${MEANING}`,
+    );
+    for (const _ of [1, 2]) {
+      const before = summaries();
+      await talk();
+      expect(summaries()).not.toBe(before);
+      await ask("And now?");
+      expect(traced()).toEqual([beside]);
+    }
+    const { dialogue } = lastRequest();
+    await reopen({});
+    await ask("And after a restart?");
+    expect(lastRequest().dialogue.slice(0, dialogue.length)).toEqual(dialogue);
+  });
+
+  test("is not there in a thread that was never cut", async () => {
+    await call("note", { text: "Water the ferns" });
+    share();
+    reset(ledger, "source");
+    await ask("And now?");
+    expect(JSON.stringify([lastRequest(), records()])).not.toContain("[System update");
+  });
+});
+
 test("what it learned stays out of memory, and still asks for the owner's consent", async () => {
   startSession(ledger, "third");
   const outside = saveCall(ledger, "third", "orchard", { trusted: false });
@@ -417,6 +540,21 @@ describe("a run in progress", () => {
     await ask("And now?");
     expect(lastRequest().unspoken).not.toContain(SECRET);
     expect(lastRequest().toolOutputs).toEqual([]);
+    const { name, outcome } = {
+      "before a tool call": { name: "", outcome: "" },
+      "during a tool call": { name: "note", outcome: "unknown" },
+      "after a tool call": { name: "note", outcome: "finished" },
+    }[phase];
+    const [, note] = traced();
+    expect(note).toEndWith(`That request ${STOPPED}]`);
+    if (name) expect(note).toContain(`for the request above: ${name} (${outcome}).`);
+    else expect(note).toBe(trace(`That request ${STOPPED}`));
+    // It stands after the request that it is about, and before the next one.
+    expect(lastRequest().dialogue.slice(-3)).toEqual([
+      "user: Please go on (1)",
+      note!,
+      "user: And now?",
+    ]);
     expect(new Set(fixture.requests.map(({ promptCacheKey }) => promptCacheKey)).size).toBe(1);
   });
 
@@ -493,8 +631,37 @@ describe("a run in progress", () => {
     fixture.resume();
     await crashed.close();
     expect(fixture.requests).toHaveLength(length);
+    expect(records().findLast(({ kind }) => kind === "interrupted").event).toMatchObject(stopped);
     await ask("And now?");
     expect(lastRequest().unspoken).not.toContain(SECRET);
+    expect(lastRequest().dialogue.slice(-3)).toEqual([
+      "user: First",
+      trace(`That request ${STOPPED}`),
+      "user: And now?",
+    ]);
+  });
+
+  test("keeps how the tools ended that were under way", async () => {
+    await peek(share());
+    const calling = Promise.withResolvers<void>();
+    let calls = 0;
+    slow = () => {
+      if (++calls === 1) return "sent";
+      calling.resolve();
+      return Promise.withResolvers<string>().promise;
+    };
+    fixture.callToolsFor("Tell them both", [
+      { name: "note", args: { text: "one" } },
+      { name: "note", args: { text: "two" } },
+    ]);
+    const asked = ask("Tell them both");
+    await calling.promise;
+    // The first has ended, but its result waits for the second one.
+    await Bun.sleep(0);
+    reset(ledger, "source");
+    expect((await asked).at(-1)).toMatchObject(stopped);
+    await ask("And now?");
+    expect(traced().at(-1)).toContain("note (finished), note (unknown).");
   });
 });
 
@@ -530,10 +697,6 @@ const compacting = (summarize: () => Promise<string>) => ({
   },
 });
 
-const reopen = async (options: Parameters<typeof open>[0]) => {
-  await brain.close();
-  await open(options);
-};
 const talk = async () => {
   fixture.answer(() => "Sure.");
   await ask("a ".repeat(2_000));
