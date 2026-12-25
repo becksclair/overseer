@@ -1511,6 +1511,26 @@ describe("OpenAiLiveGateway", () => {
     ]);
     expect(live.appends("commentary")).toBeEmpty();
     expect(live.appends("instructions")).toBeEmpty();
+    // Two tool calls waiting on one card report it twice over.
+    note(long);
+    expect(live.appends("thinking")).toHaveLength(2);
+  });
+
+  test("a card's state survives a compaction, and the cut is marked", async () => {
+    const live = harness();
+    await live.start();
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      key: "reminder-card:1",
+      brief: `Waiting for an answer: ${"a card to water the plants ".repeat(12)}`,
+      bare: true,
+    });
+    for (const usage_ratio of [0.92, 0.31])
+      live.push({ type: "session.usage.updated", context_window: { usage_ratio } });
+    const restated = live.appends("instructions").at(-1)!.content as string;
+    expect(restated).toContain("Latest watch update: Waiting for an answer");
+    expect(restated).toMatch(/… \S[^\n]*\nstate>>>$/u);
   });
 
   test("a rule Overseer enforces is told as one, once she stops speaking", async () => {

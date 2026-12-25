@@ -178,8 +178,8 @@ export { OPENAI_LIVE_MODEL } from "./live-http.ts";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
 /** Commentary and context appends take up to 500 tokens; stay well inside that. */
 const MAX_APPEND_CHARS = 1_600;
-/** What one full append can cost. */
-const APPEND_TOKENS = 500;
+/** What one full append can cost. A byte is a conservative token bound, so also a note's most bytes. */
+export const APPEND_TOKENS = 500;
 const CONTEXT_TOKENS = 128_000;
 /** Live replaces its history with a short one past this share of the context. */
 const COMPACTION_RATIO = 0.9;
@@ -2997,7 +2997,7 @@ export class OpenAiLiveGateway {
           ...[...call.watchFacts.values()]
             .filter(({ standing }) => !standing)
             .slice(-2)
-            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, ""))),
+            .map(({ brief }) => prompts.compactionWatchUpdate(clip(brief, 150, prompts.cutShort))),
         ]);
       const spoken = state(call.results.map((result) => withSpokenCodes(result, call.locale)));
       return byteLength(spoken) <= MAX_APPEND_CHARS ? spoken : state(call.results);
@@ -7067,6 +7067,8 @@ export class OpenAiLiveGateway {
     const brief = input.bare ? trimmed(input.brief) : trimmed(input.brief).slice(0, 600);
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS);
     if (!brief || !key) return false;
+    // The same fact again, as when two tool calls wait on one card, is not said twice.
+    if (input.bare && call.watchFacts.get(key)?.brief === brief) return true;
     this.supersedeWatch(call, key);
     call.watchFacts.delete(key);
     call.watchFacts.set(key, {

@@ -257,19 +257,29 @@ test("a reminder is paused from a call only once its card is pressed", async () 
 });
 
 const changes = {
-  pause: { tool: "pause_reminder", asked: "pause the reminder “Call Ilse”", done: "paused" },
+  pause: { tool: "pause_reminder", asked: 'pause the reminder titled "Call Ilse"', done: "paused" },
   move: {
     tool: "move_reminder",
-    asked: "move the reminder “Call Ilse” to Saturday, 3 January 2099 at 19:00",
+    asked:
+      'move the reminder titled "Call Ilse" to Saturday, 3 January 2099 at 19:00 (Europe/Madrid)',
     done: "moved",
   },
 } as const;
 const endings = {
   approved: { heard: "The owner approved and it is done" },
   declined: { heard: "The owner declined, so nothing changed" },
-  "approved too late": { heard: "the change failed and was not made" },
+  "approved too late": { heard: "Answered, and the change was not made" },
+  // The database refuses to record the decline, so the card is settled as failed.
+  "declined but not recorded": { heard: "Answered, and the change was not made" },
+  // Nothing can be settled, so the card stays claimed by an answer nobody can name.
+  "answered but never settled": { heard: "Answered, but it is not known whether" },
   "left unanswered": { heard: "Closed without an answer" },
 } as const;
+
+/** Makes the database refuse a card's step, as a full disk would. */
+const refuseStatus = (ledger: Ledger, when: string) =>
+  ledger.database.run(`CREATE TRIGGER refused BEFORE UPDATE OF status ON daemon_reminder_pauses
+    WHEN ${when} BEGIN SELECT RAISE(ABORT, 'full'); END`);
 
 for (const [action, { tool, asked, done }] of Object.entries(changes))
   for (const [ending, { heard }] of Object.entries(endings))
@@ -291,28 +301,40 @@ for (const [action, { tool, asked, done }] of Object.entries(changes))
       const card = await pendingCard(job.inbox, action as keyof typeof changes);
       // While the card is open she is told that it waits, and not that anything happened.
       expect(notes().map(({ brief }) => brief)).toEqual([
-        `Waiting for an answer, nothing has changed yet: a card on the owner's screen asks to ${asked}. Only the buttons on the card can approve it, a spoken yes cannot.`,
+        `Waiting for an answer, nothing has changed yet: a card in the Overseer app asks to ${asked}. It is in the conversation there, and while that is closed the app shows "Your answer is needed" instead. Only the card's buttons can approve it, a spoken yes cannot.`,
       ]);
 
-      // The job is stopped while the card is still open.
-      if (ending === "left unanswered") run.abort();
-      else {
-        if (ending === "approved too late")
-          job.ledger.reminders.update(
-            reminder!.id,
-            { revision: reminder!.revision, title: "Call Ilse back" },
-            Date.now(),
-          );
-        job.press(card, ending === "declined" ? "deny" : "approve");
-      }
+      if (ending === "approved too late")
+        job.ledger.reminders.update(
+          reminder!.id,
+          { revision: reminder!.revision, title: "Call Ilse back" },
+          Date.now(),
+        );
+      if (ending === "declined but not recorded") refuseStatus(job.ledger, "NEW.status = 'denied'");
+      if (ending === "answered but never settled")
+        refuseStatus(job.ledger, "OLD.status = 'claimed'");
+
+      if (ending !== "left unanswered")
+        job.press(card, ending.startsWith("declined") ? "deny" : "approve");
+      if (ending === "answered but never settled")
+        await until(
+          () =>
+            job.ledger.database
+              .query<{ status: string }, []>("SELECT status FROM daemon_reminder_pauses")
+              .get()?.status === "claimed",
+        );
+      // The job is stopped while the card is still open, or before it could be settled.
+      if (ending === "left unanswered" || ending === "answered but never settled") run.abort();
+
       expect(await answer).toMatchObject(
-        ending === "approved"
-          ? { outcome: done }
-          : ending === "declined"
-            ? { outcome: "denied" }
-            : ending === "approved too late"
-              ? { outcome: "stale" }
-              : { kind: "denied" },
+        {
+          approved: { outcome: done },
+          declined: { outcome: "denied" },
+          "approved too late": { outcome: "stale" },
+          "declined but not recorded": { outcome: "failed" },
+          "answered but never settled": { kind: "denied" },
+          "left unanswered": { kind: "denied" },
+        }[ending as keyof typeof endings],
       );
       expect(notes()).toHaveLength(2);
       expect(notes()[1]!.brief).toContain(heard);
