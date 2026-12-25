@@ -972,7 +972,7 @@ test("the turn judge distinguishes UI interaction from inspection and rejects an
   for (const body of bodies.slice(0, 2))
     expect(JSON.stringify(body)).toContain("describing what they are looking at");
   // Beside running Mac work there is no second opinion on whether to look.
-  expect(bodies.map((body) => body.questions.length)).toEqual([3, 1, 2]);
+  expect(bodies.map((body) => body.questions.length)).toEqual([4, 2, 3]);
   expect(JSON.stringify(bodies[0])).toContain("Filler alone means none");
   expect(JSON.stringify(bodies[1])).toContain("leave something as it is cancels");
   expect(JSON.stringify(bodies[1])).toContain("separate goal independently");
@@ -2590,7 +2590,7 @@ test("off-mode window questions route once with their native handoff and no comp
   }
   expect(requests).toHaveLength(4);
   for (const { questions } of requests) {
-    expect(questions).toHaveLength(4);
+    expect(questions).toHaveLength(5);
     expect(questions[1]?.choices.map((c) => c.value)).toEqual(["ordinary", "fresh", "poll"]);
     expect(questions[0]?.instructions).not.toContain("handoff");
     expect(questions[0]?.choices.map((c) => c.value)).not.toContain("delegate");
@@ -3116,7 +3116,7 @@ test("the classifier sees the current utterance alone after the reference, even 
       expect(roles.slice(-3)).toEqual(["user", "developer", "user"]);
       expect(body.input.at(-1).content).toEqual([{ type: "input_text", text: spoken }]);
       expect(JSON.stringify(body.input.at(-3))).toContain(prior);
-      expect(body.questions).toHaveLength(1);
+      expect(body.questions).toHaveLength(2);
       return Response.json({ answers: [{ choice: "none", confidence: 0.98 }] });
     }) as typeof fetch,
   });

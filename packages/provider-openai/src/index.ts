@@ -4834,6 +4834,7 @@ export class OpenAiLiveGateway {
         needsScreen: answer?.needsScreen,
         operatesScreen: answer?.operatesScreen,
         shown: answer?.shown,
+        calledOff: answer?.calledOff,
         latencyMs: Math.round(performance.now() - started),
         input,
       });
