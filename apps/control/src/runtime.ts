@@ -492,14 +492,18 @@ const forSpeaking = (replies: readonly Reply[]) =>
 
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
+/** The notes that replies already told to the call carried. */
+const notesTold = (task: ActiveTask) =>
+  task.replies?.slice(0, task.spokenReplies ?? 0).flatMap(({ forVoice }) => forVoice ?? []) ?? [];
+
 /**
  * The notes that nobody has been given: no reply already told to the call carried them, and the
  * result that the owner reads does not hold them. Whatever ends the task asks here.
  */
 const notesOwed = (task: ActiveTask) => {
-  const told = task.replies?.slice(0, task.spokenReplies ?? 0).map(({ forVoice }) => forVoice);
+  const told = notesTold(task);
   return [...(task.voiceNotes ?? [])]
-    .filter((owed) => !told?.includes(owed) && !task.replyText?.includes(owed))
+    .filter((owed) => !told.includes(owed) && !task.replyText?.includes(owed))
     .join("\n\n");
 };
 
@@ -8731,12 +8735,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let verdict: Awaited<ReturnType<ReplyJudge>> = "complete";
     if (options.judgeReply && !task.askedForRest && canPromptAgain(task))
       try {
+        // A note is the voice's while a call can still be given it, or once it was. With neither,
+        // it is part of what the owner reads, and nobody answers what it asks for.
+        const listening = listeningCall(task);
+        const left = listening ? voiceNotesOf(task) : notesTold(task).join("\n\n");
         verdict = await options.judgeReply(
           {
             asked: [task.instruction, ...(task.additions ?? [])],
-            reply: task.replyText!,
+            reply: listening ? task.replyText! : wholeReply(task.replyText, notesOwed(task)),
             // Said apart, or the judge asks the operator for what the voice is about to answer.
-            leftToVoice: voiceNotesOf(task) || undefined,
+            leftToVoice: left || undefined,
           },
           taskUsageCall(task),
         );
