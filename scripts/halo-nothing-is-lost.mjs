@@ -40,8 +40,11 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
     page.evaluate((broken) => {
       if (broken.includes("database"))
         IDBObjectStore.prototype.put = function () {
-          this.transaction.abort();
-          throw new DOMException("Aborted", "AbortError");
+          throw new DOMException("No copy", "DataCloneError");
+        };
+      if (broken.includes("removal"))
+        IDBObjectStore.prototype.clear = function () {
+          throw new DOMException("Read only", "ReadOnlyError");
         };
       if (broken.includes("texts"))
         Storage.prototype.setItem = () => {
@@ -60,7 +63,7 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
             all.addEventListener("error", () => reject(all.error));
             all.addEventListener("success", () => {
               open.result.close();
-              resolve(all.result.flat().map(({ text }) => text));
+              resolve(all.result.map(({ text }) => text));
             });
           });
         }),
@@ -149,7 +152,7 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   await typed("");
 
   // It is cancelled while the database fails, and stays cancelled.
-  await breakStorage("database");
+  await breakStorage("database", "removal");
   await waiting.getByRole("button", { name: "Cancel" }).click();
   await waiting.getByText("Only once").waitFor({ state: "detached" });
   await restart({ offline: true });
@@ -342,6 +345,62 @@ export async function proveNothingIsLost(page, { served, name, picture, theme })
   await isStored("And the timetable");
   await call("restore");
   await until(() => worked("And the timetable").length === 1, "It goes");
+
+  // Seven messages, each with as many files as are allowed, are more than a browser stores at once.
+  const heavy = Array.from({ length: 7 }, (_, at) => `Film ${at + 1}`);
+  await call("drop");
+  for (const text of heavy) {
+    await page.evaluate((film) => {
+      const picked = new DataTransfer();
+      for (const part of ["a", "b"])
+        picked.items.add(new File([new Uint8Array(10 * 1024 * 1024)], `${film}${part}.mp4`));
+      const field = document.querySelector("#chat-files");
+      // The app takes files only after its own button.
+      field.click = () => {};
+      document.querySelector("#open-files").click();
+      field.files = picked.files;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    }, text);
+    await page.locator("#picked-files").getByText(`${text}b.mp4 ×`).waitFor();
+    await send(text);
+    await isStored(text);
+  }
+  await restart({ offline: true });
+  await waiting.getByText("Film 7").waitFor();
+  assert.deepEqual(await stored(), heavy);
+  await online();
+  await until(() => worked("Film 7").length === 1, "All of them go");
+  const films = Array.from(
+    served.commands.values(),
+    (command) => JSON.parse(command).payload,
+  ).filter(({ instruction }) => heavy.includes(instruction));
+  assert.deepEqual(
+    films.map(({ instruction }) => instruction),
+    heavy,
+  );
+  for (const { instruction, attachmentIds } of films)
+    assert.deepEqual(attachmentIds, [`upload-${instruction}a.mp4`, `upload-${instruction}b.mp4`]);
+
+  // A message whose files cannot be stored says so while it waits, and still goes with them.
+  // What was stored before that stays.
+  await call("drop");
+  await send("Stored in time");
+  await isStored("Stored in time");
+  await breakStorage("database");
+  await pick();
+  await send("Only as long as the app is open");
+  await waiting.getByText("Its files could not be stored.").waitFor();
+  assert.deepEqual(await stored(), ["Stored in time"]);
+  for (const mode of ["light", "dark"]) {
+    await theme(mode);
+    await page.waitForTimeout(500);
+    await picture(`${name}-unstored-file-${mode}`);
+  }
+  await call("restore");
+  await until(() => worked("Only as long as the app is open").length === 1, "It goes");
+  assert.deepEqual(worked("Only as long as the app is open")[0].payload.attachmentIds, [
+    "upload-map.txt",
+  ]);
 
   // Files that were not sent do not survive closing the app, and nothing goes without them unnoticed.
   // Two of them have the same name.

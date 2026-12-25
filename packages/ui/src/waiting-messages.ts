@@ -10,7 +10,7 @@ export function createWaitingMessages(
 ) {
   let shown = "";
 
-  function row({ taskId, title, isEnding }: HeldTask) {
+  function row({ taskId, title, isEnding, isLosingFiles }: HeldTask) {
     const item = document.createElement("li");
     const label = document.createElement("span");
     label.className = "waiting-messages__label";
@@ -31,12 +31,22 @@ export function createWaitingMessages(
       });
     });
     item.append(label, text, button);
+    if (isLosingFiles) {
+      const note = document.createElement("span");
+      note.className = "waiting-messages__note";
+      note.textContent = "Its files could not be stored. Keep the app open until it is sent.";
+      item.append(note);
+    }
     return item;
   }
 
   return (held: readonly HeldTask[]) => {
     // Typing redraws the composer often. The same rows stay, with their focus.
-    const next = held.map(({ taskId, isEnding }) => `${taskId} ${isEnding === true}`).join();
+    const next = held
+      .map(({ taskId, isEnding, isLosingFiles }) =>
+        [taskId, isEnding === true, isLosingFiles === true].join(" "),
+      )
+      .join();
     if (next === shown) return;
     shown = next;
     list.replaceChildren(...held.map(row));
