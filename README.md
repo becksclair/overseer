@@ -1540,6 +1540,20 @@ model through `memory_recall`. The check cancels both model replies, removes its
 profile, and reports only the result or failing phase. A failed check may already have
 written the turn. Never run this probe against production.
 
+A second check covers replies that draw on what other people wrote. It saves four invented texts
+and reads them back. The line that names their sources has to survive, and no claim may turn up as
+a fact about the owner, in recall or on the owner card. It refuses to run without the same six
+settings.
+
+```sh
+bun --no-env-file scripts/check-claim-memory.ts
+bun --no-env-file scripts/check-claim-memory.ts --read "$RUN_ID"
+```
+
+The service derives some memories later. Read again after a while with the ID that the first run
+printed. A development grant may not be allowed to read the owner card. The check then says so, and
+you have to look at the card with the tools of the service.
+
 #### Stock MCP fixtures
 
 For a disposable loopback Hindsight service, set `OVERSEER_HINDSIGHT_MCP_URL` to its
