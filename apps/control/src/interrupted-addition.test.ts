@@ -420,6 +420,57 @@ test.each([false, true])(
   },
 );
 
+test.each(["in time", "too late for its run"])(
+  "what a task has read is on record once it uses a tool, also for an addition (%s)",
+  async (arrival) => {
+    const sending = gate();
+    // Nothing is said about what was read, so only the tool can tell.
+    const running = await runningTask({ says: "", sendAddition: () => sending.wait() });
+    const { fixture, ledger, owner } = running;
+    /** What the newest task has on record after its next tool. The answer to that waits. */
+    const onRecord = async (send: () => unknown) => {
+      const { length } = fixture.requests;
+      fixture.pause({ after: 1 });
+      await send();
+      await fixture.paused();
+      expect(fixture.requests).toHaveLength(length + 2);
+      const newest = ledger.database
+        .query<{ task_id: string }, []>(
+          "SELECT task_id FROM task_dispatches ORDER BY rowid DESC LIMIT 1",
+        )
+        .get()!;
+      return recordedSources(ledger.database, SESSION, newest.task_id);
+    };
+    const read = [{ kind: "calendar" }, { kind: "session" }];
+    const isRunOver = () =>
+      ledger.brainTranscripts.transcripts
+        .load(`${SESSION}/1`)
+        .some(({ payload }) => payload.includes('"kind":"failed"'));
+    try {
+      for (const text of [ADDITION, NEXT]) fixture.callToolFor(text, "list_watch_rules");
+      const added = running.add();
+      const add = async () => {
+        sending.open();
+        await added;
+      };
+      await sending.reached;
+      if (arrival === "in time") await add();
+      fixture.resume();
+      if (arrival !== "in time") await until(isRunOver);
+      expect(await onRecord(add)).toMatchObject(read);
+
+      fixture.answerTools("Done.");
+      fixture.resume();
+      await until(() => endings(ledger).length === 1);
+      // A new request can pass on what an earlier one read.
+      const next = () => owner.send(task(SESSION, owner.epoch, "next", NEXT));
+      expect(await onRecord(next)).toMatchObject(read);
+    } finally {
+      await running.close();
+    }
+  },
+);
+
 test.each([false, true])(
   "a restart in the middle of an answer keeps what the owner said, once (excluded: %p)",
   async (isExcluded) => {

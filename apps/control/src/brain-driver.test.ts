@@ -7,6 +7,7 @@ import type { FixtureRequest } from "@overseer/brain-operator/testing";
 import { kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { z } from "zod";
 import { stoppedClock } from "@overseer/test-support/clock";
 import { until } from "@overseer/test-support";
 import { FIREWORKS_1017_MODEL, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
@@ -42,9 +43,11 @@ import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { FakePhoneRealtime, openCall, toolDefinition } from "./phone-runtime-fixture.ts";
 import { Ledger } from "./ledger.ts";
+import { excludeTask } from "./main-conversation-fixture.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { type OperatorRuntimeOptions } from "./runtime.ts";
+import { recordedSources } from "./source-labels.ts";
 import { startBoundSession } from "./test-support.ts";
 import { TaskEffortChoices } from "./task-effort-choice.ts";
 import {
@@ -3019,6 +3022,86 @@ describe("brain driver", () => {
         expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(kate);
       } finally {
         await next.runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test.each(["at once", "after a retry", "in two parts"] as const)(
+    "what she answers in the chat from a message is saved with its source, as one request (%s)",
+    async (scenario) => {
+      const sessionId = "chat";
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => void errors.push(e);
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }), {
+        bind: () => ({
+          tools: [
+            { name: fastmailReadToolName, description: "Mail", inputSchema: z.strictObject({}) },
+          ],
+          invoke: async () => ({
+            kind: "untrusted",
+            source: "fastmail",
+            data: { subject: "The ferns arrive on Friday" },
+          }),
+        }),
+      });
+      const ledger = openLedger("brain");
+      const memory = configureHindsight(
+        ledger.database,
+        bank.environment,
+        error,
+        "development",
+        bank.transport.bind(bank),
+      )!;
+      const stop = startLedgerCapture(ledger, memory, error);
+      const asked = "When do the ferns arrive?";
+      fixture.callToolFor(asked, fastmailReadToolName);
+      // An empty answer after reading fails the first attempt, which is then sent back.
+      const first = scenario === "after a retry" ? [] : ["On Friday."];
+      fixture.answerTools(first[0] ?? "");
+      fixture.answer(() => "They come on Friday.");
+      const replies = scenario === "at once" ? first : [...first, "They come on Friday."];
+      const { runtime } = await start(ledger, undefined, true, async () =>
+        scenario === "in two parts" ? "partial" : "complete",
+      );
+      const owner = await connect(runtime.port!, sessionId, { type: "start", owner: "desktop" });
+      try {
+        owner.send(task(sessionId, owner.epoch, "read", asked));
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        expect(outcomes(ledger, sessionId)[0]!.type).toBe("TaskCompleted");
+        expect(answeredBy(fixture)).toEqual(
+          Array.from({ length: scenario === "at once" ? 2 : 3 }, () => "kate"),
+        );
+        // What was read is still there in full when its request goes on.
+        for (const { toolOutputs } of fixture.requests.slice(1))
+          expect(toolOutputs).toEqual([expect.stringContaining("The ferns arrive on Friday")]);
+
+        const { taskId } = outcomes(ledger, sessionId)[0]!;
+        expect(recordedSources(ledger.database, sessionId, taskId!)).toMatchObject([
+          { kind: "mail" },
+        ]);
+        const turns = captured(ledger, sessionId);
+        expect(turns).toMatchObject([
+          { role: "user", text: asked, sources: [] },
+          ...replies.map((text) => ({ role: "assistant", text, sources: [{ kind: "mail" }] })),
+        ]);
+        await until(() => bank.records.length === turns.length || errors.length > 0);
+        expect(errors).toEqual([]);
+        const saved = bank.records.flatMap(({ author, text }) =>
+          author === "kate-dev" ? [text] : [],
+        );
+        expect(saved.map((text) => text.split("\n").slice(1).join("\n"))).toEqual(replies);
+        for (const text of saved) expect(text).toContain('{"kind":"mail"');
+
+        // Every answer names the request, so the owner can still keep all of it out of memory.
+        excludeTask(ledger, sessionId, taskId!);
+        expect(captured(ledger, sessionId)).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await memory.close();
+        await runtime.close();
         ledger.close();
       }
     },

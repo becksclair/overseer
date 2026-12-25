@@ -51,6 +51,7 @@ export const cancel = (epoch: number, taskId: string) => ({
  */
 export async function runningTask({
   first = FIRST,
+  says = "Looked at it.",
   sendAddition,
   refuses,
   answered,
@@ -58,6 +59,8 @@ export async function runningTask({
   options,
 }: {
   first?: string;
+  /** What the Brain says once it has read the surprise. */
+  says?: string;
   sendAddition?: (text: string, context?: OperatorDispatchContext) => unknown;
   /** The additions that the Brain turns down. */
   refuses?: (text: string) => boolean;
@@ -111,7 +114,7 @@ export async function runningTask({
       ...(instruction && { instruction }),
     } as Parameters<typeof runtime.handleOpenAiFunctionCall>[0]);
 
-  fixture.answerTools("Looked at it.");
+  fixture.answerTools(says);
   fixture.callToolFor(FIRST, "peek_context", { pointerId });
   fixture.pause({ after: 1 });
   beforeFirst?.(ledger);

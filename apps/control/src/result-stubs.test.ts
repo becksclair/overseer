@@ -1,5 +1,5 @@
 /** What the Brain read from outside stays in full only while the request or the call lasts. */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
@@ -208,6 +208,36 @@ describe("a result from outside", () => {
     fixture.resume();
     const { toolOutputs } = await ask("Try it again", undefined, { continues: "prompt-1" });
     expect(toolOutputs).toEqual([expect.stringContaining(TEXT)]);
+    const [stub] = (await ask("And where?")).toolOutputs;
+    expect(pointerIn(stub!)).toBeDefined();
+  });
+
+  test("stays in full for its request when an addition read it after the run had failed", async () => {
+    const asked = Promise.withResolvers<void>();
+    const fail = Promise.withResolvers<never>();
+    const spy = spyOn(globalThis, "fetch").mockImplementationOnce((async () => {
+      asked.resolve();
+      return fail.promise;
+    }) as unknown as typeof fetch);
+    const controller = new AbortController();
+    const events = await operator.events(controller.signal);
+    const prompt = { kind: "prompt", ingestionPolicy: "eligible" } as const;
+    try {
+      await operator.dispatch({ ...prompt, commandId: "first", text: "Look" }, { tools: tools() });
+      await asked.promise;
+      fixture.callToolFor("Read it too", "read_chat");
+      await operator.dispatch(
+        { ...prompt, commandId: "added", text: "Read it too", delivery: "steer" },
+        { voiceSteerTools: tools(), continues: "first" },
+      );
+      fail.reject(new TypeError("fetch failed"));
+      for await (const { kind } of events) if (kind === "completed") controller.abort();
+    } finally {
+      spy.mockRestore();
+    }
+    const [full] = fixture.requests.at(-1)!.toolOutputs;
+    expect(full).toContain(TEXT);
+    expect((await ask("Go on", undefined, { continues: "first" })).toolOutputs).toEqual([full!]);
     const [stub] = (await ask("And where?")).toolOutputs;
     expect(pointerIn(stub!)).toBeDefined();
   });
