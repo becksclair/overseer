@@ -4569,9 +4569,8 @@ export class Ledger {
           ? this.buildTaskSteerTranscriptTailInside(
               command.sessionId,
               commandSession.last_event_sequence,
-              command.source === "openai"
-                ? this.askingCallId(command.sessionId, finalDelegation)
-                : undefined,
+              this.askingCallId(command.sessionId, finalDelegation),
+              command.source === "openai",
             )
           : undefined);
 
@@ -7681,8 +7680,10 @@ export class Ledger {
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
-    /** The call that asks. It keeps what it said itself, and what was said in it since a Reset. */
+    /** The call that asks. It keeps what it said itself. */
     callId?: string,
+    /** Only what is spoken on the call also gets what was said in it since a Reset. */
+    isSpoken = false,
   ): TaskSteerTranscriptTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7702,7 +7703,7 @@ export class Ledger {
       binding.context_start_sequence,
       capturedThroughSequence,
       TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItems,
-      readCleared(this.database, sessionId, callId),
+      readCleared(this.database, sessionId, isSpoken ? callId : undefined),
     ).filter(
       (event): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
         event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal",

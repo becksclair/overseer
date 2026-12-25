@@ -552,21 +552,30 @@ const handOver = (providerCallId: string, providerSessionId = call.providerSessi
     instruction: "Report readiness",
   });
 
+/** The owner types a request that takes the words of the call along. */
+const typeRequest = (connectionEpoch: number) => {
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  const payload = { ...steer.payload, includeTranscriptTail: true };
+  sockets.at(-1)!.socket.send(JSON.stringify({ ...steer, payload }));
+};
+
 const completed = () =>
   ledger.replay("voice-1", 0).events.filter(({ type }) => type === "TaskCompleted").length;
 
-/** The words of the call that the work she hands over is given. */
-const handedTail = async (providerCallId: string, leg?: string) => {
+/** The words of the call that a request is given. The work is then finished. */
+const tailOf = async (turn: string, ask: () => unknown) => {
   const before = operator.actions.length;
-  await handOver(providerCallId, leg);
+  await ask();
   await until(() => operator.actions.length > before);
   const sent = operator.actions.at(-1)!;
   const finished = completed();
-  operatorReply(operator, `${providerCallId}-reply`, "Ready, submarine and all.");
-  operatorFinish(operator, providerCallId);
+  operatorReply(operator, `${turn}-reply`, "Ready, submarine and all.");
+  operatorFinish(operator, turn);
   await until(() => completed() > finished);
   return JSON.stringify(sent.kind === "prompt" && sent.transcriptTail?.items);
 };
+const handedTail = (providerCallId: string, leg?: string) =>
+  tailOf(providerCallId, () => handOver(providerCallId, leg));
 
 const dialogueOf = (index: number) =>
   realtime.created[index]!.contextSnapshot.dialogue.map(({ text }) => text).toReversed();
@@ -661,7 +670,7 @@ test("a call on the phone line gets nothing of what an earlier call saw", async 
 
 test("a call that drops and comes back keeps what she saw in it", async () => {
   const connectionEpoch = await lookAtTheCamera();
-  await handOver("report");
+  typeRequest(connectionEpoch);
   await until(() => operator.actions.length > 0);
   expect(JSON.stringify(operator.actions[0])).toContain("A marzipan submarine.");
 
@@ -831,34 +840,22 @@ test("a recap of unrecorded material keeps the replies of a call that hears it o
   ).toEqual([{ cause: "unrecorded" }]);
 });
 
-test("a request spoken on a call takes its words to a T3 worker, with their sources", async () => {
-  ledger.operatorDriver = "t3";
-  operator.target.projectId = "/project";
-  await lookAtTheCamera();
-  await handOver("report");
-  await until(() => operator.actions.length > 0);
-  expect(JSON.stringify(operator.actions[0])).toContain("A marzipan submarine.");
-  const [{ taskId }] = ledger.database
-    .query<{ taskId: string }, []>("SELECT task_id AS taskId FROM delegations")
-    .all() as [{ taskId: string }];
-  expect(recordedSources(ledger.database, "voice-1", taskId)).toBe("kept-out");
-});
-
-test("a request typed during a call reads it as any later reader does", async () => {
-  ledger.operatorDriver = "t3";
-  operator.target.projectId = "/project";
-  const connectionEpoch = await lookAtTheCamera();
-  const steer = taskCommand("voice-1", connectionEpoch, "steer");
-  sockets
-    .at(-1)!
-    .socket.send(
-      JSON.stringify({ ...steer, payload: { ...steer.payload, includeTranscriptTail: true } }),
-    );
-  await until(() => operator.actions.length > 0);
-  expect(JSON.stringify(operator.actions[0])).toContain(NOT_SHOWN);
-  expect(JSON.stringify(operator.actions[0])).not.toContain("submarine");
-  expect(recordedSources(ledger.database, "voice-1", steer.taskId!)).toEqual([]);
-});
+test.each(["spoken", "typed"])(
+  "a request %s during a call takes its words to a T3 worker, with their sources",
+  async (how) => {
+    ledger.operatorDriver = "t3";
+    operator.target.projectId = "/project";
+    const connectionEpoch = await lookAtTheCamera();
+    if (how === "typed") typeRequest(connectionEpoch);
+    else await handOver("report");
+    await until(() => operator.actions.length > 0);
+    expect(JSON.stringify(operator.actions[0])).toContain("A marzipan submarine.");
+    const [{ task_id: taskId }] = ledger.database
+      .query<{ task_id: string }, []>("SELECT task_id FROM task_dispatches")
+      .all() as [{ task_id: string }];
+    expect(recordedSources(ledger.database, "voice-1", taskId)).toBe("kept-out");
+  },
+);
 
 test.each([
   { said: "only what has sources", old: false, expected: [] },
@@ -984,11 +981,15 @@ test("a call with a look and a Reset gives neither to anything that comes later"
   const own = await handedTail("report");
   expect(own).toContain("A pistachio airship.");
   expect(own).not.toContain("marzipan");
+  // What is typed is not said on the call, so of one that had a Reset it gets only what work answered.
+  expect(await tailOf("typed", () => typeRequest(connectionEpoch))).toBe(
+    JSON.stringify([{ role: "assistant", text: "Ready, submarine and all." }]),
+  );
   await openAiCall(runtime, "DELETE", { connectionEpoch });
 
   const episode = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
   // Work asked for since the Reset keeps its title, and no result.
-  expect(episode.summary).toBe(`Completed: Report readiness. ${PARTIAL}`);
+  expect(episode.summary).toBe(`Completed: Report readiness; Report readiness. ${PARTIAL}`);
   // No word of it was read, so it draws on nothing, which is not the same as unknown.
   expect(episode.sources).toEqual([]);
 
