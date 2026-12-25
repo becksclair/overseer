@@ -78,6 +78,6 @@ The `chat` thread of an existing session begins in the same way, from its presen
 ## Waits for "one chat on every device"
 
 - One `chat` thread for the whole main conversation instead of one per session. Until then sessions wait for each other within a lane, as now.
-- Cards on whichever device the owner uses, and typing on one while another holds the work.
+- Typing on one device while another holds the work. Cards already come to whichever device the owner uses ([ADR 0005](adr/0005-one-continuous-conversation.md), section 6).
 - Removing Reset. Until then it clears both lanes.
 - Telling her a helper's result without a new message.

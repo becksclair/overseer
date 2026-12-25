@@ -226,10 +226,16 @@ export class AcknowledgementFailed extends Error {
   }
 }
 
-/** The operator is held by other work, which waits for the owner to answer a card on their device. */
+/**
+ * The operator is held by other work, which waits for the owner to answer a card. It is open on every
+ * device of theirs, or `isElsewhere` only on another one than this call's, because of a secret.
+ */
 export class HeldByApproval extends Error {
-  constructor(taskId: string) {
-    super(`Operator is waiting for an approval of task ${taskId} on the owner's phone or tablet`);
+  constructor(
+    taskId: string,
+    readonly isElsewhere = false,
+  ) {
+    super(`Operator is waiting for an approval of task ${taskId}`);
   }
 }
 
@@ -7254,7 +7260,7 @@ export class OpenAiLiveGateway {
         name === "steer_operator"
           ? openAiPrompts(call.locale).steerFailed
           : error instanceof HeldByApproval
-            ? openAiPrompts(call.locale).delegateHeldByApproval
+            ? openAiPrompts(call.locale).delegateHeldByApproval(error.isElsewhere)
             : openAiPrompts(call.locale).delegateFailed;
       if (delegationId) this.tell(call, delegationId, failure);
       else this.append(call, "commentary", undefined, failure, []);

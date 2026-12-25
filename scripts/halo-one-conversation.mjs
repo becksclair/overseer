@@ -111,6 +111,20 @@ export async function serveConversation(page, daemon) {
   await page.exposeFunction("followLeg", (sessionId) => {
     served.daemon.leg = { sessionId };
   });
+  /** What of this leg still waits for the owner, which the daemon says with each connection. */
+  await page.exposeFunction("openPrompt", (sessionId) => {
+    const events = served.daemon.eventsOf(sessionId, 0);
+    const asked = events.findLast(({ type }) =>
+      ["TaskQuestion", "TaskApprovalRequired"].includes(type),
+    );
+    const isOver = events.some(
+      ({ type, taskId, sequence }) =>
+        taskId === asked?.taskId &&
+        sequence > asked?.sequence &&
+        ["TaskAccepted", "TaskCompleted", "TaskFailed", "TaskCancelled"].includes(type),
+    );
+    return asked && !isOver ? asked : null;
+  });
   // Takes each command once, and knows it again only over its own leg and as it was.
   await page.exposeFunction("takeCommand", (command, sessionId, isLookup) => {
     const { commands } = served;

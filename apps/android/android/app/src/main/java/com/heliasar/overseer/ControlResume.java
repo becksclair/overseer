@@ -42,7 +42,7 @@ final class ControlResume {
             .put("provider", provider).put("owner", "android").put("afterSequence", sequence)
             .put("actionApprovalCards", 1).put("pluginApprovalCards", 1)
             .put("messageApprovalCards", 1).put("chatApprovalCards", 1)
-            .put("approvalFilePreviews", 2).put("draftCards", 1)
+            .put("approvalFilePreviews", 2).put("draftCards", 1).put("conversationCards", 1)
             .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
         if (visit) message.put("visit", true);
         // The phone can join for text and actions while the same call still uses wrist audio.

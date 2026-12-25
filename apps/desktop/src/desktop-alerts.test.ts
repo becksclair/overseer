@@ -38,6 +38,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
   const state = {
     allowed: true,
     receiptsArrive: true,
+    idleSeconds: 4,
     reminders: [vet],
     current: ["reminder:vet"],
     extra: {} as object,
@@ -53,6 +54,7 @@ function setup(history: string[] = [], saved: Alert[] = []) {
     startDesktopAlerts({
       saved: { load: async () => saved, save: (alerts) => void (state.saved = alerts) },
       installationId: "mac",
+      idleSeconds: () => state.idleSeconds,
       request: async (path, init) => {
         requests.push(path);
         if (init) {
@@ -106,7 +108,7 @@ describe("desktop alerts", () => {
       { id: "reminder:vet", title: "Reminder", body: "Call the vet" },
     ]);
     expect([...reported]).toEqual(["reminder:vet"]);
-    expect(requests[0]).toBe("/v1/alerts?desktop=mac");
+    expect(requests[0]).toBe("/v1/alerts?desktop=mac&cards=1&idle=4");
     created[0]!.listeners.get("click")!();
     expect(opened).toEqual([{ reminderId: "vet" }]);
 

@@ -1274,3 +1274,95 @@
   outline: 2px solid var(--t3-focus);
   outline-offset: 1px;
 }
+
+/* Cards of the owner's other devices, and what was decided there. They scroll as one. */
+#owner-cards-root {
+  display: grid;
+  gap: 0.6rem;
+  max-height: calc(100dvh - 12rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+#owner-cards-root[hidden] {
+  display: none;
+}
+
+.owner-card {
+  display: grid;
+  gap: 0.3rem;
+
+  .action-approval-card {
+    max-height: none;
+  }
+}
+
+.owner-card__place {
+  margin: 0;
+  padding: 0 1rem;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.8125rem;
+}
+
+.owner-card__close {
+  justify-self: end;
+}
+
+.question-card form {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.question-card fieldset {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.question-card legend {
+  padding: 0 0 0.35rem;
+}
+
+.question-card label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.question-card label > span {
+  display: grid;
+  gap: 0.1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.question-card small {
+  color: var(--t3-foreground-secondary);
+}
+
+.question-card :is(input[type="radio"], input[type="checkbox"]) {
+  flex: none;
+  width: auto;
+  min-height: auto;
+  margin: 0;
+  accent-color: var(--t3-primary);
+}
+
+.question-card input[type="text"] {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 0.6rem;
+  background: var(--t3-input);
+  color: var(--t3-foreground);
+  font: inherit;
+}
+
+.question-card input:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}

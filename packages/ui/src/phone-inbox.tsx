@@ -1,14 +1,15 @@
-import type {
-  PhoneDecisionReplyRequest,
-  PhoneDecisionReplyResponse,
-  PhoneInboxAction,
-  PhoneInboxActionKind,
-  PhoneInboxItem,
-  PhoneInboxItemKind,
-  PhoneInboxItemState,
-  PhoneInboxPriority,
-  PhoneInboxSnapshot,
-  PhoneLineTranscriptEntry,
+import {
+  alertedCard,
+  type PhoneDecisionReplyRequest,
+  type PhoneDecisionReplyResponse,
+  type PhoneInboxAction,
+  type PhoneInboxActionKind,
+  type PhoneInboxItem,
+  type PhoneInboxItemKind,
+  type PhoneInboxItemState,
+  type PhoneInboxPriority,
+  type PhoneInboxSnapshot,
+  type PhoneLineTranscriptEntry,
 } from "@overseer/protocol";
 import {
   AlertTriangle,
@@ -317,6 +318,7 @@ export function PhoneInboxItemCard({
   onDraftReply,
   onLoadAudio,
 }: PhoneInboxItemCardProps) {
+  const isClosedCard = item.state === "acted" && alertedCard(item) !== undefined;
   const canOpenConversation = item.job && item.sessionId && onOpenConversation;
   const [busyOperation, setBusyOperation] = useState<"action" | "review" | "delete" | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
@@ -445,7 +447,9 @@ export function PhoneInboxItemCard({
         <div className="phone-inbox__item-title-group">
           <span className="phone-inbox__kind" data-kind={item.kind}>
             {kindIcon(item.kind)}
-            <span>{item.job ? JOB_LABELS[item.job.status] : KIND_LABELS[item.kind]}</span>
+            <span>
+              {item.job && !isClosedCard ? JOB_LABELS[item.job.status] : KIND_LABELS[item.kind]}
+            </span>
           </span>
           <span className="phone-inbox__priority" data-priority={item.priority}>
             {PRIORITY_LABELS[item.priority]}
@@ -467,7 +471,11 @@ export function PhoneInboxItemCard({
       <h3 className="phone-inbox__item-title" dir="auto">
         {item.title}
       </h3>
-      {item.job ? (
+      {isClosedCard ? (
+        <p className="phone-inbox__summary">
+          This does not wait for you any more. It was answered, or it ended without an answer.
+        </p>
+      ) : item.job ? (
         <JobResult text={item.summary} openLink={openLink} />
       ) : (
         <p className="phone-inbox__summary" dir="auto">

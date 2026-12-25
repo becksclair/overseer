@@ -50,6 +50,7 @@ export function createConversationFeed({
   ledger,
   conversation,
   listeners,
+  tellCards,
   retry = tryLater,
   onError,
 }: {
@@ -57,6 +58,8 @@ export function createConversationFeed({
   conversation: ConversationReader;
   /** Those that hold the current connection of their session. */
   listeners: () => Iterable<Listener>;
+  /** Shows the cards of these legs as they are now. */
+  tellCards?: ((sessionIds: ReadonlySet<string>) => void) | undefined;
   /** Runs something again after this many failures, and returns how to call that off. */
   retry?: (run: () => void, failures: number) => () => void;
   onError?: ((error: unknown) => void) | undefined;
@@ -67,11 +70,13 @@ export function createConversationFeed({
   /** The session of each event, in the order in which they were reported first. */
   const events = new Map<string, string>();
   const calls = new Map<string, UnsettledCall>();
+  /** The legs whose cards may have changed. */
+  const cards = new Set<string>();
   /** The legs because of which devices have to read again. */
   const reloads = new Map<string, Again>();
-  const isWaiting = () => legs.size + events.size + calls.size + reloads.size > 0;
+  const isWaiting = () => legs.size + events.size + calls.size + reloads.size + cards.size > 0;
   function forget() {
-    for (const queue of [legs, events, calls, reloads]) queue.clear();
+    for (const queue of [legs, events, calls, reloads, cards]) queue.clear();
   }
 
   let isDue = false;
@@ -115,6 +120,7 @@ export function createConversationFeed({
     // These come first, so what is known of the legs is up to date for all that follows.
     for (const [sessionId, happened] of legs) {
       const again = whoReadsAgain(sessionId, happened);
+      if (again) cards.add(sessionId);
       if (again && reloads.get(sessionId) !== "all") reloads.set(sessionId, again);
       legs.delete(sessionId);
     }
@@ -146,6 +152,8 @@ export function createConversationFeed({
       tellCall(sessionId, callId, elsewhere(sessionId));
       calls.delete(key);
     }
+    if (cards.size) tellCards?.(cards);
+    cards.clear();
   }
 
   /**
@@ -224,6 +232,11 @@ export function createConversationFeed({
     /** The card is read when it is told of, so of several changes in a row only the last counts. */
     call(sessionId: string, callId: string): void {
       calls.set(callKey(sessionId, callId), [sessionId, callId]);
+      schedule();
+    },
+    /** These are not part of the history, and a device that reads again gets none of them there. */
+    cards(sessionId: string): void {
+      cards.add(sessionId);
       schedule();
     },
     close(): void {

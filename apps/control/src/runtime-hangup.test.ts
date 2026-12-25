@@ -211,6 +211,9 @@ test("what needs a card, a screen or the call itself ends with the call", async 
     "search_pointers",
   ]);
   expect(job.offered()).toContain("end_voice_call");
+  // Their cards would be on no other device.
+  for (const retired of ["pause_reminder", "move_reminder"])
+    expect(job.offered()).not.toContain(retired);
   expect(job.offered()).toContain("add_standing_instruction");
 });
 

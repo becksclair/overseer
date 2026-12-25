@@ -557,7 +557,9 @@ export function migrateBrainEvidence(db: Database) {
   `);
 }
 
-const reference = (scope: DaemonToolScope) => `brain:${sha256(daemonToolScopeKey(scope))}`;
+/** Names one task of one app, as the ledger knows both. Who else may answer its cards is no part. */
+const reference = ({ holder: _holder, requestEpoch: _requestEpoch, ...task }: DaemonToolScope) =>
+  `brain:${sha256(daemonToolScopeKey(task))}`;
 const actionId = (ref: string, id: string) => sha256(JSON.stringify([ref, id]));
 
 /** Wrap only the local owner's foreground registry. Stamping cannot change a tool's result. */

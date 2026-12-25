@@ -618,6 +618,30 @@ test("a card outlives the turn that asked, and the worker can then check but not
   expect(mail.state.saved).toBe(0);
 });
 
+test("the card of an action that sends no message outlives the turn too, until the owner is gone", async () => {
+  await using mail = await mailbox();
+  const asked = async () => {
+    mail.state.current = true;
+    const deleting = mail.run('return await tools.mail.delete_email({ id: "D-1" });');
+    const { approvalId } = await mail.card();
+    mail.state.current = false;
+    // It is looked at again and again while it waits.
+    await Bun.sleep(250);
+    expect((await mail.card()).approvalId).toBe(approvalId);
+    return { deleting, approvalId };
+  };
+  const approved = await asked();
+  mail.answer(approved.approvalId, "approve");
+  expect((await approved.deleting).ok).toBeTrue();
+  expect(mail.state.deleted).toEqual(["D-1"]);
+
+  const left = await asked();
+  mail.state.ownerStays = false;
+  expect((await left.deleting).error?.message).toContain("withdrawn before the owner answered");
+  expect(() => mail.answer(left.approvalId, "approve")).toThrow("stale");
+  expect(mail.state.deleted).toEqual(["D-1"]);
+});
+
 test("the owner can take longer to read than the script and the connection would last", async () => {
   await using mail = await mailbox({ scriptMs: 1_000, idleTtlMs: 200 });
   using timers = stoppedClock();
@@ -1350,14 +1374,16 @@ for (const locale of ["en", "es-ES"] as const) {
       ["unknown", undefined],
     ] as const) {
       for (const toSay of [undefined, "no card", "new card"] as const) {
-        const about = { ...card, state, ...(earlier && { earlier }) };
-        // The name stays a label inside its quotes, and a long one is what gets cut.
-        const quoted = /"(?:\\.|[^"\\])*"/u.exec(told({ ...about, to: "Nora Lind" }, toSay))![0];
-        expect(quoted).toBe('"Nora Lind"');
-        expect(told({ ...about, to }, toSay)).not.toMatch(/[”«\n]/u);
-        const long = told({ ...about, to: "🪴".repeat(250) }, toSay);
-        expect(Buffer.byteLength(long)).toBeLessThanOrEqual(500);
-        expect(long).toContain('…"');
+        for (const onlyHere of [false, true]) {
+          const about = { ...card, state, onlyHere, ...(earlier && { earlier }) };
+          // The name stays a label inside its quotes, and a long one is what gets cut.
+          const quoted = /"(?:\\.|[^"\\])*"/u.exec(told({ ...about, to: "Nora Lind" }, toSay))![0];
+          expect(quoted).toBe('"Nora Lind"');
+          expect(told({ ...about, to }, toSay)).not.toMatch(/[”«\n]/u);
+          const long = told({ ...about, to: "🪴".repeat(250) }, toSay);
+          expect(Buffer.byteLength(long)).toBeLessThanOrEqual(500);
+          expect(long).toContain('…"');
+        }
       }
     }
   });

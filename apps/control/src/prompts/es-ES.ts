@@ -98,7 +98,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "La entrada es estado estructurado fiable, no una petición de la usuaria. Cuéntale qué ha salido como lo harías en conversación: en español peninsular natural, breve, en primera persona y empezando por la respuesta en sí. No anuncies etiquetas de estado como «tarea completada» o «verificación superada», y menciona comprobaciones solo cuando la entrada las incluya. No menciones ni lo atribuyas a un backend, operador, traspaso, delegación, herramienta, componente, agente ni rol interno. No añadas ningún dato que no venga en la entrada.",
   watchedUpdateBrief: (source, kind, detail) =>
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier }, toSay) =>
+  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
     withQuotedTitle(to ?? "", (quoted) => {
       const subject = sendsMessage
         ? `el mensaje ${to ? `para ${quoted} ` : ""}por ${quotedLabel(plugin)}`
@@ -120,7 +120,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
               unreadable: unsure,
               unknown: unsure,
             }[earlier];
-          return `A la espera de su respuesta: tiene en pantalla una tarjeta de aprobación con ${subject}, completo. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}. Esta es una pregunta nueva, aún sin responder: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
+          return `A la espera de su respuesta: una tarjeta de aprobación con ${subject}, completo, está abierta ${onlyHere ? "solo en este dispositivo, por un secreto" : "allí donde tenga Overseer abierto"}. ${undone} Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.${before ? ` Ya aprobó otra tarjeta para lo mismo, y ${before}. Esta es una pregunta nueva: si responde, lo sabrás al momento. Si dice que ya le dio, fue a la anterior.` : ""}`;
         }
         case "approved":
           return `Ha aprobado la tarjeta con ${subject}. Está en marcha y aún no se sabe si ha salido bien.`;
@@ -145,6 +145,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     "El resultado que llega ahora se escribió antes de saber lo último de la tarjeta de aprobación. Donde no coincidan, vale lo que se te ha dicho de la tarjeta.",
   blockedSendNote: (senders, screen) => {
     const fact = {
+      later:
+        "antes espera su aprobación en una tarjeta de la app de Overseer, que ahora no tiene abierta en ningún dispositivo. La tarjeta se abre en el primero en que la abra",
       no_screen:
         "no puede salir por ahora: necesita su aprobación en una tarjeta de la app de Overseer y ninguna pantalla conectada puede mostrarla",
       outdated_app:
@@ -160,12 +162,14 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       ? " Preparar un borrador no la requiere."
       : "";
     const rule = (message: string) =>
-      `${message} requiere su aprobación en pantalla: cuando está listo se abre ahí una tarjeta con el texto exacto. Solo se aprueba con sus botones, no de viva voz.${draft}`;
+      `${message} requiere su aprobación: cuando está listo se abre una tarjeta con el texto exacto en todos sus dispositivos con Overseer abierto. Solo se aprueba con sus botones, no de viva voz.${draft}`;
     switch (screen) {
       case "ready":
         return `${rule(`Cada mensaje por ${names}`)} Ahora hay una pantalla conectada que puede mostrar la tarjeta.`;
+      case "later":
+        return `${rule(`Cada mensaje por ${names}`)} Ahora no lo tiene abierto en ninguno: la tarjeta espera, hasta una hora, al primero en que lo abra. Quizá no lo sepa.`;
       case "no_screen":
-        return `Ahora no puede salir ningún mensaje por ${names}, porque ninguna pantalla conectada puede mostrar una tarjeta de aprobación. ${rule("Cada uno")} No queda ninguna tarjeta esperando: cuando tenga Overseer abierto en una que pueda, hay que volver a pedirlo. Quizá no lo sepa al pedirlo, y si no, se entera solo al acabar la tarea.`;
+        return `Ahora no puede salir ningún mensaje por ${names}, porque ninguna pantalla conectada puede mostrar una tarjeta de aprobación. ${rule("Cada uno")} No queda ninguna tarjeta esperando: cuando tenga Overseer abierto en una que pueda, hay que volver a pedirlo. Quizá no lo sepa al pedirlo.`;
       case "outdated_app":
         return `${rule(`Cada mensaje por ${names}`)} La app de Overseer que usa es una versión antigua que quizá no pueda mostrar la tarjeta. En ese caso no se puede enviar nada hasta que actualice la app.`;
     }

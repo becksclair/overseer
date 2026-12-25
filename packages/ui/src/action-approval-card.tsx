@@ -409,10 +409,13 @@ export function ActionApprovalCard({
   approval,
   respond,
   files,
+  decided,
 }: {
   approval: ActionApproval;
   respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
   files?: Pick<ApprovalFiles, "load">;
+  /** What was decided elsewhere. It takes the place of the buttons. */
+  decided?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const payloadId = useId();
@@ -444,7 +447,13 @@ export function ActionApprovalCard({
     }
   }
 
-  const actions = <ApprovalActions state={{ busy, expired, error }} onDecide={decide} />;
+  const actionsWith = (labels?: Record<ApprovalDecision, string>) =>
+    decided ? (
+      <p role="status">{decided}</p>
+    ) : (
+      <ApprovalActions state={{ busy, expired, error }} onDecide={decide} labels={labels} />
+    );
+  const actions = actionsWith();
 
   if (approval.tool === "remove_watch_rule") {
     return (
@@ -490,11 +499,7 @@ export function ActionApprovalCard({
         ) : (
           <EmailDetails message={message} loadFile={loadFile} />
         )}
-        <ApprovalActions
-          state={{ busy, expired, error }}
-          onDecide={decide}
-          labels={{ deny: "Don't send", approve: "Send" }}
-        />
+        {actionsWith({ deny: "Don't send", approve: "Send" })}
       </section>
     );
   }

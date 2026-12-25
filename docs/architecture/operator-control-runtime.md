@@ -73,6 +73,21 @@ A connected device also hears of the other legs on its control connection: `conv
 
 The owner sees more of the conversation than later models are told. A Reset, visual context and what was kept out of memory hide nothing here. After a secret was opened in a leg, the device that holds it still sees all of it, and the others see only what is known to be free of the secret. That stays so after a Reset for everything up to it, and for a request or call that goes on. What comes later is shown as a whole again. The daemon finds the generations with a secret by the requests for it in the Brain's threads, so a refused request counts too. A call loses its brief on the other devices only if something of that call is kept back. Legs that are being deleted, objectives, the phone line and public personas are not part of it. `GET /v1/sessions/:id/assets/:id` follows the same rules: a device may open a file of another device's leg if its chat shows that file. That is checked again right before the file goes out.
 
+#### Cards on every device
+
+Since 25 December 2026 the owner approves on the device they are at (ADR 0005, section 6). A client that sends `conversationCards: 1` hears of the cards of the other legs on its control connection. Its own cards keep their messages, so an app without the capability works as before and is never sent a card or an alert that it cannot open.
+
+- `conversation.cards` is a complete snapshot, in parts while `more` is true: `open` cards with the session, connection epoch and task they belong to, `withheld` ones with only the place where they wait, and `decided` ones with the outcome and the device. It follows `SessionReady` and is sent again after each change.
+- `conversation.answer` carries the usual `ApprovalRespond`, `DraftRespond`, `DraftEdit` or `QuestionRespond` command, addressed to the session of the card. With `lookup: true` it only asks what became of an earlier answer. The daemon checks right before the effect that the sender is an active device of the owner which may see this card now, and that the card still is what was shown. The command then takes the same path as one from the device that holds the session, with the same receipt.
+- `conversation.decided` answers a command that came too late, with what was decided before and where.
+- `conversation.attention` says whether the owner is at this device and which cards are in view. The Mac counts as in use with its window in front and input within the last minute, or during a call. A card behind Settings or a dialog is not in view.
+
+The alert of a card goes to the device in use first. If the card is not seen there within 20 seconds, or no device is in use, it goes to the enrolled phones, once each. The phone that carries the assistant's line gets none. The answer, the expiry and the end of the request take the alerts away.
+
+Cards of a leg are withdrawn by a Reset, a deletion, a phone call in it and the removal of its device. After a restart of the daemon a request that waited on a card has ended, and its card is not open any more.
+
+The scope of a request names the owner's side of it apart from the connection. Two rules read it. The cards, the approved call, helpers that already run and the final answer need the request to be still the owner's in the same generation, on any connection. Tools that read, start or change something without a card also need the app that asked to be the last one that had the conversation, known by its `X-Client-Id`. An app that sends none cannot be told from another one, so its reconnect counts as a takeover. Camera, screen, snapshots, desktop control, phone actions and the tools of a call compare the connection itself and end with it. So do lookups for a contact, a Drive file or a window that the owner has just picked.
+
 ### Desktop conversation
 
 The Electron main process owns authenticated HTTP and WebSocket access. The sandboxed renderer receives only parsed pages, updates and results, and never a credential. It opens at the newest page and connects to the session in `leg`. The renderer keeps the last event of each session that the app has acted on and asks the control connection for what follows, so reading the chat never hides an event from the rest of the app.

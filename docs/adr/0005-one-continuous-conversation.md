@@ -155,7 +155,20 @@ This is a separate decision with its own tests, because it changes the rule that
 - **Main model:** GPT-6.1 Terra at Medium, or Claude Sonnet at Medium or High. A blind comparison on the same conversations decides.
 - **Changing model** starts a new internal thread generation from the saved history, summary and pointers. The owner sees no break.
 - **Own lane:** the main thread does not share the foreground task slot. Long jobs, Mac control and attachments go to workers on a model that supports them. Turning Mac control off must apply to a lane, not to the whole daemon.
-- **Devices:** the owner's enrolled devices share the history. Approvals, screens, calls and device tools stay bound to the device that holds them. A revoked device loses everything at once.
+- **Devices:** the owner's enrolled devices share the history. Approvals go to the device the owner is at, as amended below. Screens, cameras, microphones, calls and tools that act on one machine stay bound to that machine. A revoked device loses everything at once.
+
+#### Amended on 25 December 2026: approvals come to the owner
+
+Approvals were bound to the device that asked, and a phone only said that one waited on the Mac. The owner decided: "Purchase approvals should come to the device where I am at. I should be able to approve purchases from my phone too."
+
+- **One rule for every card.** Purchases and other plugin actions, messages, drafts with their edits, reminders, coding approvals and questions show in full, with working buttons, on every active device that reads the conversation. A card never appears shortened with a button to approve it.
+- **One card, one ID, one effect.** The first answer counts. The others close, and say what was decided and where. The daemon checks the device, the card and what was shown at the moment of the answer. A changed draft or an expired card refuses an old answer. The receipts of the ledger stay the authority, so an answer that is sent again returns the first receipt.
+- **The asking device may be gone.** A card can go up and be answered while that device sleeps or is closed. The work goes on once.
+- **The alert goes to the device in use:** the one with a running call, or a Mac whose owner is at it now. Otherwise it goes to the phones the owner carries, and also there when the card was not seen in time. An answer takes all alerts down. A tap opens the card and decides nothing.
+- **An opened secret keeps a card at its device,** if the work that asks may repeat the secret. The others say plainly where it waits.
+- **Only the owner's consent travels.** Someone else on a call, a public persona, the phone line, an objective and a revoked device see and answer nothing. A spoken yes approves nothing by itself, as before.
+
+A request therefore keeps its cards and its way to an end when a connection ends, and also when another computer takes the conversation over. What it may read and do by itself belongs to the app that asked. A reconnect of that app keeps it, for example to read memory for a request that still runs. Four things end it: a Reset, a takeover by another computer, a phone call in that part of the conversation, and the removal of the device. After a takeover the request may still make the call that was approved, wait for helpers that already run, and tell the result. It starts nothing new and reads nothing more. A Reset, such a call and a removal end its cards too.
 
 ### 7. Forgetting
 
@@ -173,7 +186,7 @@ A request that is using the source at that moment stops and is not sent again. T
 
 - Calls with other people keep the `external_phone` fence. They receive a short task brief and return an outcome.
 - Public personas learn nothing private.
-- One exact approval covers one exact effect.
+- One exact approval covers one exact effect, on whichever device it was given.
 - A task reaches the operator at most once.
 - A client's connection alone never grants a revoked or different device any authority.
 - Instructions are never interpreted with patterns or keywords.

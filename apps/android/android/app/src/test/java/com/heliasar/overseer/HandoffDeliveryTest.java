@@ -31,7 +31,9 @@ public class HandoffDeliveryTest {
         Buffer body = new Buffer();
         if (request.body() != null) request.body().writeTo(body);
         String sent = body.readUtf8();
+        String query = request.url().encodedQuery();
         events.add(request.method() + " " + request.url().encodedPath()
+            + (query == null ? "" : "?" + query)
             + (sent.isEmpty() || sent.equals("{}") ? "" : " " + sent));
         return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
             .code(ack ? 204 : 200).message("OK")
@@ -93,13 +95,13 @@ public class HandoffDeliveryTest {
             events.add("show");
             return List.of("item:one");
         });
-        assertEquals(List.of("GET " + inbox, "show", "POST " + inbox + "/ack {\"keys\":[\"item:one\"]}"),
+        assertEquals(List.of("GET " + inbox + "?cards=1", "show", "POST " + inbox + "/ack {\"keys\":[\"item:one\"]}"),
             events);
 
         events.clear();
         // Notifications are turned off, so nothing was shown and the daemon keeps it pending.
         HandoffWorker.deliverInbox(client, device, () -> 0, (pending, read) -> List.of());
-        assertEquals(List.of("GET " + inbox), events);
+        assertEquals(List.of("GET " + inbox + "?cards=1"), events);
     }
 
     @Test public void asksAgainForAnInboxThatChangedWhileTheResponseWasOnItsWay() throws Exception {
@@ -114,7 +116,7 @@ public class HandoffDeliveryTest {
             }
             return shown.apply(read) ? List.of("card:one:2") : null;
         }));
-        assertEquals(List.of("GET " + inbox, "GET " + inbox,
+        assertEquals(List.of("GET " + inbox + "?cards=1", "GET " + inbox + "?cards=1",
             "POST " + inbox + "/ack {\"keys\":[\"card:one:2\"]}"), events);
 
         events.clear();

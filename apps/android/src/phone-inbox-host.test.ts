@@ -472,6 +472,40 @@ describe("createAndroidPhoneInboxHost", () => {
     expect(mounts[0]!.controller.open).toHaveBeenCalledTimes(2);
   });
 
+  it("goes to the card that a notification is about, or to its item once the card is gone", async () => {
+    const client = makeClient();
+    const item = {
+      ...itemSnapshot.items[0]!,
+      kind: "job_result" as const,
+      state: "unread" as "unread" | "acted",
+      dedupeKey: "job:tea:card:lamps",
+    };
+    client.getSnapshot = mock(async () => ({ ...itemSnapshot, items: [item] }));
+    const { mount, mounts } = makeMount();
+    let isWaiting = true;
+    const showCard = mock((_cardId: string) => isWaiting);
+    const host = createAndroidPhoneInboxHost({
+      root: makeRoot(),
+      client,
+      mount,
+      checkEligibility: () => true,
+      showCard,
+    });
+    // The button on the notification does not decide the card either.
+    for (const action of ["open", "yes"])
+      expect(await host.openNotificationTarget({ action, itemId: "item-1" })).toBe(true);
+    expect(showCard.mock.calls).toEqual([["lamps"], ["lamps"]]);
+    expect(mounts[0]!.controller.open).not.toHaveBeenCalled();
+
+    // It was answered on another device before the tap.
+    isWaiting = false;
+    item.state = "acted";
+    expect(await host.openNotificationTarget({ action: "open", itemId: "item-1" })).toBe(true);
+    expect(mounts[0]!.controller.open).toHaveBeenCalledWith({ itemId: "item-1" });
+    for (const act of [client.reply, client.review, client.remove])
+      expect(act).not.toHaveBeenCalled();
+  });
+
   it("tells a target it could not check apart from one that is gone", async () => {
     const client = makeClient();
     client.getSnapshot = mock().mockRejectedValue(new Error("timed out"));

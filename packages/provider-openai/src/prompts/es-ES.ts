@@ -457,8 +457,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   steerFailed:
     "Eso no ha llegado al trabajo en curso y no se ha iniciado nada nuevo. Díselo en pocas palabras y que puede volver a pedirlo cuando acabe.",
   delegateFailed: "Esa petición no se ha podido iniciar.",
-  delegateHeldByApproval:
-    "Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en el móvil o la tableta. Díselo en pocas palabras y que puede volver a pedirlo cuando haya respondido allí.",
+  delegateHeldByApproval: (isElsewhere) =>
+    `Esa petición no se ha podido iniciar, porque un trabajo anterior espera su aprobación en una tarjeta. ${isElsewhere ? "Por un secreto, la tarjeta solo se abre en el dispositivo desde el que lo pidió, no en este" : "La tarjeta está también en la conversación del dispositivo que está usando"}. Díselo en pocas palabras y que puede volver a pedirlo cuando la haya respondido.`,
   workStarted:
     "El trabajo de su última petición ya ha empezado. No digas su resultado hasta que se informe.",
 };

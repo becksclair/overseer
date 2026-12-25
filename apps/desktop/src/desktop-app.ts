@@ -15,6 +15,7 @@ import {
   type Unstored,
 } from "@overseer/ui/outbox";
 import { createOwnWork } from "@overseer/ui/own-work";
+import { createAttentionReporter } from "@overseer/ui/attention";
 import { createSeenReporter } from "@overseer/ui/seen-reporter";
 import {
   createCaptionPresenter,
@@ -40,6 +41,7 @@ import type {
 } from "@overseer/protocol";
 import {
   actionApprovalControlMessageSchema,
+  alertedCard,
   analysisCompanionControlMessageSchema,
   analysisReadoutControlMessageSchema,
   analysisSelectResultControlMessageSchema,
@@ -100,6 +102,8 @@ import {
   mountAnalysisCompanion,
   mountBtwDrawer,
   mountDraftCard,
+  mountOwnerCards,
+  type OwnCard,
   mountHistoryPanel,
   type HistoryChange,
   mountReminderPauseCard,
@@ -156,7 +160,6 @@ import {
 import { hasInboundAudioStarted, untilCallEnds, waitForMicrophoneAccess } from "./call-media.ts";
 import { createCommandDelivery, type SendResult } from "./command-delivery.ts";
 import { readAnswer } from "./conversation-answer.ts";
-import { createLastAnswer, openPrompt, type OpenPrompt } from "./open-prompt.ts";
 import { createOtherComputer, HAS_CONVERSATION, IS_IN_CALL } from "./other-computer.ts";
 import { commandChooser } from "./command-chooser.ts";
 import { createAnalysisModeController, requireAnalysisState } from "./analysis-mode-ui.ts";
@@ -299,6 +302,55 @@ const DAEMON_LOOKUP_COPY = [
 ] as const;
 const reminderMoveRoot = element<HTMLElement>("#reminder-move-root");
 const reminderMoveCard = mountReminderMoveCard(reminderMoveRoot, respondToApproval);
+/** The cards of the owner's other devices, and what they decided there about one of this one. */
+const ownerCardsRoot = element<HTMLElement>("#owner-cards-root");
+/** The last card of this computer's own leg in each place. */
+const ownCards = new Map<HTMLElement, { cardId: string; hide(): void }>();
+/** Shows one, unless it is on the screen already what another device decided about it. */
+function showOwnCard<Card extends { state: string }>(
+  root: HTMLElement,
+  place: { show(card: Card | null): void },
+  card: Card | null,
+  own: OwnCard | null,
+) {
+  if (own && card?.state === "pending") {
+    ownCards.set(root, { cardId: own.cardId, hide: () => place.show(null) });
+    ownerCards.own(own);
+  }
+  const isTold = !!own && card?.state === "resolved" && ownerCards.tells(own.cardId);
+  place.show(isTold ? null : card);
+  attention.check();
+  if (card && !isTold) setChatDrawer(true);
+  reportDesktopIdleState();
+}
+/** The cards that wait on this screen, as far as the owner can see them. */
+const cardsInView = () => [
+  ...Array.from(ownCards).flatMap(([root, { cardId }]) => (root.hidden ? [] : cardId)),
+  ...[pendingQuestion?.questionId, pendingApproval?.approvalId].filter((id) => id !== undefined),
+  ...ownerCards.shown().cards,
+];
+/** Goes to a card that waits for the owner, of any part of the conversation. */
+function showWaitingCard(cardId: string): boolean {
+  if (!ownerCards.focus(cardId) && !cardsInView().includes(cardId)) return false;
+  setChatDrawer(true);
+  return true;
+}
+const ownerCards = mountOwnerCards(ownerCardsRoot, {
+  source: "desktop",
+  files: approvalFiles,
+  send: (message) => window.overseer.control.send(message),
+  onNew: () => setChatDrawer(true),
+  onDecidedElsewhere(cardId) {
+    for (const own of ownCards.values()) if (own.cardId === cardId) own.hide();
+    if ([pendingQuestion?.questionId, pendingApproval?.approvalId].includes(cardId))
+      showPrompt(undefined);
+  },
+  onChange() {
+    conversation.cards(ownerCards.shown());
+    attention.check();
+    reportDesktopIdleState();
+  },
+});
 const draftCardRoot = element<HTMLElement>("#draft-card-root");
 const draftCard = mountDraftCard(draftCardRoot, {
   async respond(pending, action) {
@@ -676,8 +728,8 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     busyReason = "phone-call";
   } else if (
     stopTarget() !== undefined ||
-    pendingApproval !== undefined ||
-    pendingQuestion !== undefined ||
+    // Another computer that took over can answer them.
+    ((pendingApproval ?? pendingQuestion) !== undefined && !otherComputer.isResting) ||
     stagedActionApproval !== undefined ||
     stagedDraftCard !== undefined ||
     stagedReminderPause !== undefined ||
@@ -685,6 +737,7 @@ function currentDesktopIdleSnapshot(): DesktopIdleSnapshot {
     stagedReminderMove !== undefined ||
     !actionApprovalRoot.hidden ||
     !draftCardRoot.hidden ||
+    ownerCards.holdsApp() ||
     !reminderPauseRoot.hidden ||
     !reminderCreateRoot.hidden ||
     !reminderMoveRoot.hidden ||
@@ -1454,17 +1507,21 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) desktopOrbStandbyPaused = false;
   syncDesktopOrb();
   seenReporter.check();
+  attention.check();
   otherComputer.read();
 });
 window.addEventListener("blur", () => {
   desktopWindowFocused = false;
   syncDesktopOrb();
+  attention.check();
 });
 window.addEventListener("focus", () => {
   desktopWindowFocused = true;
   desktopOrbStandbyPaused = false;
   syncDesktopOrb();
   seenReporter.check();
+  lastInputAt = Date.now();
+  attention.check();
   if (otherComputer.isResting) otherComputer.used();
   else void legConnection.check();
 });
@@ -1515,6 +1572,32 @@ const seenReporter = createSeenReporter({
     return (await window.overseer.control.send(seen)).sent;
   },
 });
+/** Without any input for this long, the owner may have left the computer. */
+const AT_COMPUTER_MS = 60_000;
+let lastInputAt = Date.now();
+const attention = createAttentionReporter({
+  isHere: () =>
+    desktopWindowFocused &&
+    !document.hidden &&
+    (running || Date.now() - lastInputAt < AT_COMPUTER_MS),
+  cards: () =>
+    chatDrawer.dataset.open === "true" &&
+    !document.documentElement.dataset.panel &&
+    !document.querySelector("dialog[open]")
+      ? cardsInView()
+      : [],
+  send: (message) => window.overseer.control.send(message),
+});
+// Settings and dialogs cover the cards. `toggle` does not bubble.
+document.addEventListener("overseer-panel-change", () => attention.check());
+document.addEventListener("toggle", () => attention.check(), true);
+function noteInput() {
+  const wasAway = Date.now() - lastInputAt >= AT_COMPUTER_MS;
+  lastInputAt = Date.now();
+  if (wasAway) attention.check();
+}
+for (const eventName of ["pointerdown", "pointermove", "wheel", "keydown"] as const)
+  window.addEventListener(eventName, noteInput, { passive: true });
 const chatTimeline = mountChatTimeline(timeline, {
   composer: taskForm,
   searchButton: element("#search-chat"),
@@ -1592,7 +1675,6 @@ const conversation = createConversation({
       else if (type === "TaskCompleted" || type === "TaskFailed" || type === "TaskCancelled")
         dropTask(taskId);
     }
-    showPrompt(openPrompt(events, lastAnswer.get()));
     // Of a part that was deleted nothing more may be reported.
     seenReporter.clear();
     updateComposerAvailability();
@@ -1605,7 +1687,6 @@ const conversation = createConversation({
     renderStatus();
   },
 });
-const lastAnswer = createLastAnswer(localStorage);
 /** The leg that `ownWork` and the open question are about. */
 let workOf: string | undefined;
 /** The last event of each leg that came over a connection to it. */
@@ -1773,11 +1854,23 @@ window.overseer.alerts.onOpen((target) => {
     return;
   }
   setChatDrawer(true);
-  phoneInbox.open(target);
+  void openAlert(target).catch(showError);
 });
+/** A notification leads to what it is about. Nothing is decided by that. */
+async function openAlert(target: { itemId: string } | { cardId: string }) {
+  if ("itemId" in target) {
+    const snapshot = await desktopPhoneInboxApi.getSnapshot().catch(() => undefined);
+    const item = snapshot?.items.find(({ itemId }) => itemId === target.itemId);
+    const cardId = item && alertedCard(item);
+    if (cardId !== undefined && showWaitingCard(cardId)) return;
+  }
+  phoneInbox.open(target);
+}
 /** Goes to where a job belongs in the conversation. */
 async function showInChat(sessionId: string, item: PhoneInboxItem) {
   closePanel();
+  const cardId = alertedCard(item);
+  if (cardId !== undefined && showWaitingCard(cardId)) return;
   setChatDrawer(true);
   const found = await conversation.find({
     sessionId,
@@ -1868,6 +1961,7 @@ function setChatDrawer(open: boolean, focus = false) {
   } else {
     phoneInbox.close();
   }
+  attention.check();
   syncDesktopOrb();
   if (open && focus) requestAnimationFrame(() => taskInput.focus());
 }
@@ -2734,6 +2828,8 @@ function dropCards() {
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
   reminderMoveCard.show(null);
+  ownerCards.disconnected();
+  attention.disconnected();
 }
 
 function closePanel() {
@@ -2741,15 +2837,23 @@ function closePanel() {
   document.dispatchEvent(new CustomEvent("overseer-panel-change"));
 }
 
+type OpenPrompt = Extract<EventEnvelope, { type: "TaskQuestion" | "TaskApprovalRequired" }>;
 /** Shows what waits for the owner's answer, or takes it away. */
 function showPrompt(event: OpenPrompt | undefined) {
   const taskId = event?.taskId;
-  const isShown =
-    event?.type === "TaskQuestion" &&
-    pendingQuestion?.questionId === event.payload.questionId &&
-    pendingQuestion.taskId === taskId;
+  const own =
+    event?.type === "TaskQuestion"
+      ? { cardId: event.payload.questionId, kind: "question" as const, card: event.payload }
+      : event && {
+          cardId: event.payload.approvalId,
+          kind: "approval" as const,
+          card: event.payload,
+        };
+  // The daemon sends its own approvals as cards.
+  if (own?.kind === "approval" && isDaemonApprovalId(own.cardId)) return;
+  const shownId = pendingQuestion?.questionId ?? pendingApproval?.approvalId;
   // An answer that was begun stays.
-  if (isShown) return;
+  if (own?.cardId === shownId && (pendingQuestion ?? pendingApproval)?.taskId === taskId) return;
   pendingQuestion =
     taskId && event?.type === "TaskQuestion"
       ? { questionId: event.payload.questionId, taskId, questions: event.payload.questions }
@@ -2758,7 +2862,11 @@ function showPrompt(event: OpenPrompt | undefined) {
     taskId && event?.type === "TaskApprovalRequired"
       ? { approvalId: event.payload.approvalId, taskId }
       : undefined;
-  if (event) setChatDrawer(true);
+  if (own) {
+    ownerCards.own(own);
+    setChatDrawer(true);
+  }
+  attention.check();
   if (pendingApproval && event) approvalPrompt.textContent = event.payload.prompt;
   approval.dataset.visible = String(!!pendingApproval);
   renderQuestion();
@@ -2822,6 +2930,7 @@ async function dropConnection() {
   await window.overseer.control.disconnect();
   identity = undefined;
   isCaughtUp = false;
+  dropCards();
   conversation.lost();
   computerUse.reset(true);
   syncCamera();
@@ -2951,12 +3060,6 @@ function applyToOwnWork(event: EventEnvelope) {
       // Of a request that begins anew, nothing from before waits any more.
       takeBackPrompt(event.taskId);
       break;
-    case "TaskQuestion":
-      showPrompt(event);
-      break;
-    case "TaskApprovalRequired":
-      if (!isDaemonApprovalId(event.payload.approvalId)) showPrompt(event);
-      break;
     case "TaskCompleted":
     case "TaskFailed":
     case "TaskCancelled":
@@ -2971,7 +3074,8 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   if (event.type === "SessionOwnerChanged") computerUse.reset(true);
-  received.set(event.sessionId, event.sequence);
+  const isNew = event.sequence > (received.get(event.sessionId) ?? 0);
+  if (isNew) received.set(event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   if (conversation.event(event)) {
     for (const row of bubbleProjection.rows(event)) {
@@ -3005,6 +3109,11 @@ function handleControlEvent(event: EventEnvelope, replay = false) {
       }
       break;
     }
+    case "TaskQuestion":
+    case "TaskApprovalRequired":
+      // The connection says itself what still waits from before it.
+      if (!replay && isNew) showPrompt(event);
+      break;
     case "TaskDisplay":
       if (!replay && event.payload.assets.length) setChatDrawer(true);
       break;
@@ -3020,9 +3129,8 @@ function receiveActionApproval(message: ActionApprovalControlMessage) {
   }
   const { sessionId, connectionEpoch, approval: card } = message;
   if (identity?.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
-  actionApprovalCard.show(card);
-  if (card) setChatDrawer(true);
-  reportDesktopIdleState();
+  const own = card && { cardId: card.approvalId, kind: "action" as const, card };
+  showOwnCard(actionApprovalRoot, actionApprovalCard, card, own);
 }
 
 function receiveDraftCard(message: DraftCardControlMessage) {
@@ -3033,9 +3141,8 @@ function receiveDraftCard(message: DraftCardControlMessage) {
   }
   const { sessionId, connectionEpoch, draft } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
-  draftCard.show(draft);
-  if (draft) setChatDrawer(true);
-  reportDesktopIdleState();
+  const own = draft && { cardId: draft.draftId, kind: "draft" as const, card: draft };
+  showOwnCard(draftCardRoot, draftCard, draft, own);
 }
 
 function receiveReminderCreate(message: ReminderCreateControlMessage) {
@@ -3046,9 +3153,12 @@ function receiveReminderCreate(message: ReminderCreateControlMessage) {
   }
   const { sessionId, connectionEpoch, create } = message;
   if (identity.sessionId !== sessionId || identity.connectionEpoch !== connectionEpoch) return;
-  reminderCreateCard.show(create);
-  if (create) setChatDrawer(true);
-  reportDesktopIdleState();
+  const own = create && {
+    cardId: create.approvalId,
+    kind: "reminder.create" as const,
+    card: create,
+  };
+  showOwnCard(reminderCreateRoot, reminderCreateCard, create, own);
 }
 
 function receiveReminderMove(message: ReminderMoveControlMessage) {
@@ -3085,12 +3195,15 @@ window.overseer.control.onMessage((raw) => {
       return;
     }
     if (btwClient.handleMessage(message) || approvalFiles.handleMessage(message)) return;
+    if (!visiting && ownerCards.handleMessage(message)) return;
     if (message.type === "session") {
       const connected = owningClientSessionSchema.parse(message);
       if (connecting?.sessionId !== connected.sessionId) return;
       identity = connected;
       if (visiting) return connecting.resolve(connected);
       lastIdentity = connected;
+      ownerCards.connected(connected.sessionId);
+      attention.connected();
       void conversation
         .connected(connected.sessionId)
         .then(() => {
@@ -3241,9 +3354,11 @@ window.overseer.control.onMessage((raw) => {
         ...(parsed.reason ? { reason: parsed.reason } : {}),
       };
       void queueSessionStop(callGeneration, endedEvent);
-    } else if (message.type === "event")
+    } else if (message.type === "event") {
+      const pending = message.pendingPrompt as OpenPrompt | null | undefined;
       handleControlEvent(message.event as EventEnvelope, message.replay === true);
-    else if (message.type === "error") {
+      if (pending !== undefined && !visiting) showPrompt(pending ?? undefined);
+    } else if (message.type === "error") {
       const error = message.error as { code?: string; message?: string } | undefined;
       if (error?.code === CONTROL_CALL_ELSEWHERE.code) return refuseForCall();
       const messageText = error?.message ?? "Control request failed";
@@ -4790,6 +4905,7 @@ async function submitLookup(
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
+  ownerCards.settle();
   const instruction = taskInput.value.trim();
   const btwQuestion = parseBtwCommand(instruction);
   if (btwQuestion !== null) {
@@ -4866,7 +4982,6 @@ async function answerApproval(decision: "approve" | "deny") {
   if (!pendingApproval) return;
   const { approvalId, taskId } = pendingApproval;
   await sendCommand("ApprovalRespond", { approvalId, decision }, taskId);
-  lastAnswer.set(approvalId);
   if (pendingApproval?.approvalId === approvalId) showPrompt(undefined);
   reportDesktopIdleState();
 }
@@ -4895,7 +5010,6 @@ async function answerQuestion() {
       { questionId: pending.questionId, answers },
       pending.taskId,
     );
-    lastAnswer.set(pending.questionId);
     if (
       pendingQuestion?.questionId === pending.questionId &&
       pendingQuestion.taskId === pending.taskId

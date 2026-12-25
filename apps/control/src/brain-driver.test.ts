@@ -198,7 +198,6 @@ describe("brain driver", () => {
       { type: "start", owner },
       owner === "android" ? `android:${deviceId}` : "original",
     );
-    let replacement: Awaited<ReturnType<typeof connect>> | undefined;
     try {
       const args = scenario === "invalid" ? '{"model":"forged"}' : "{}";
       socket.send({
@@ -207,13 +206,13 @@ describe("brain driver", () => {
       });
       if (scenario === "handoff") {
         await reached.promise;
-        replacement = await connect(
-          runtime.port!,
-          "forced",
-          { type: "resume", owner },
-          "replacement",
-        );
-        expect(replacement.epoch).toBe(socket.epoch + 1);
+        runtime.appendEvent("forced", socket.epoch, {
+          eventId: "handed-over",
+          source: "system",
+          ingestionPolicy: "eligible",
+          type: "SessionOwnerChanged",
+          payload: { owner: "none" },
+        });
         release.resolve();
       }
       await until(() => outcomes(ledger, "forced").length === 1);
@@ -228,7 +227,6 @@ describe("brain driver", () => {
       expect(invocations()).toBe(0);
     } finally {
       release.resolve();
-      replacement?.close();
       socket.close();
       await runtime.close();
       ledger.close();
@@ -813,6 +811,7 @@ describe("brain driver", () => {
     const scope = {
       sessionId,
       ownerId,
+      ...(owner === "desktop" && { holder: "desktop" as const }),
       taskId: "task-read",
       dispatchId: "read",
       threadGeneration: 1,
@@ -1323,6 +1322,7 @@ describe("brain driver", () => {
       const scope = {
         sessionId,
         ownerId,
+        ...(owner === "desktop" && { holder: "desktop" as const }),
         taskId: "task-read",
         dispatchId: "read",
         threadGeneration: 1,
@@ -1572,6 +1572,7 @@ describe("brain driver", () => {
       const scope = {
         sessionId,
         ownerId,
+        ...(owner === "desktop" && { holder: "desktop" as const }),
         taskId: "task-read",
         dispatchId: "read",
         threadGeneration: 1,

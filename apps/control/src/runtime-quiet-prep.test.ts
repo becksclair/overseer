@@ -1548,8 +1548,12 @@ describe("a typed task's effort choice", () => {
       fixture,
       calls,
       choices,
-      async open(owner: "desktop" | "android" = "desktop", mode: "start" | "resume" = "start") {
-        inbox = await Inbox.open(url);
+      async open(
+        owner: "desktop" | "android" = "desktop",
+        mode: "start" | "resume" = "start",
+        app = "studio",
+      ) {
+        inbox = await Inbox.open(url, { "x-client-id": app });
         inbox.socket.send(
           JSON.stringify({ type: mode, sessionId: SESSION, provider: "openai", owner }),
         );
@@ -1725,21 +1729,25 @@ describe("a typed task's effort choice", () => {
     }
   });
 
-  test("an owner who reconnects during the probe gets no pick; the task goes at the default", async () => {
+  test.each([
+    ["the same app reconnects", "high", "studio"],
+    ["another computer takes over", "low", "laptop"],
+  ])("when %s during the probe, the request goes on at %s effort", async (_, effort, app) => {
     const probe = Promise.withResolvers<void>();
     const d = await daemon({ probe: () => probe.promise });
     try {
       await d.open();
       await d.type("effort-1", "Say hello");
       await until(() => d.choices.lookup("effort-1")?.state === "reserved");
-      // A new connection epoch: the dispatch's owner scope is no longer current.
-      await d.open("desktop", "resume");
+      await d.open("desktop", "resume", app);
       probe.resolve();
-      await until(() => d.choices.lookup("effort-1")?.state === "none");
-      expect(d.choices.lookup("effort-1")).toEqual({ state: "none", reason: "cancelled" });
-      expect(d.calls.picks).toHaveLength(0);
       await until(() => ended(d.events()));
-      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual(["low"]);
+      const isPicked = effort === "high";
+      expect(d.choices.lookup("effort-1")).toMatchObject(
+        isPicked ? { state: "chosen", name: "deep" } : { state: "none", reason: "cancelled" },
+      );
+      expect(d.calls.picks).toHaveLength(isPicked ? 1 : 0);
+      expect(d.fixture.requests.map((r) => r.reasoningEffort)).toEqual([effort]);
     } finally {
       await d.close();
     }

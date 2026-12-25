@@ -21,7 +21,9 @@ export function mountComposerAttachments(
   let pendingPicker: HTMLInputElement | undefined;
 
   // Both popovers open above what is being written, not above a card that waits for an answer.
-  const cards = form.querySelectorAll(":scope > :is(#action-approval-root, #draft-card-root)");
+  const cards = form.querySelectorAll(
+    ":scope > :is(#action-approval-root, #draft-card-root, #owner-cards-root)",
+  );
   new ResizeObserver(() => {
     // Resizing the drawer also resizes observed ancestors of the composer.
     // Apply after delivery, especially when leaving the tablet layout.

@@ -3721,7 +3721,7 @@ export class Ledger {
     return summaries;
   }
 
-  androidResumePrompt(sessionId: string) {
+  resumePrompt(sessionId: string) {
     return this.androidThreadStates([sessionId]).get(sessionId)?.prompt ?? null;
   }
 
@@ -4596,12 +4596,15 @@ export class Ledger {
       transcriptTailOf,
       desktop = false,
       needsOwner = false,
+      isElsewhere = false,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
       transcriptTailOf?: string;
       desktop?: boolean;
       needsOwner?: boolean;
+      /** An answer from another device, which was checked. This session may have reconnected since. */
+      isElsewhere?: boolean;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4641,7 +4644,7 @@ export class Ledger {
       const commandSession = this.session(command.sessionId);
       if (commandSession.provider !== command.provider)
         throw new Error(`Provider mismatch for ${command.sessionId}`);
-      if (commandSession.connection_epoch !== command.connectionEpoch) {
+      if (!isElsewhere && commandSession.connection_epoch !== command.connectionEpoch) {
         throw new Error(
           `Stale connection epoch ${command.connectionEpoch}; current epoch is ${commandSession.connection_epoch}`,
         );
@@ -4669,6 +4672,15 @@ export class Ledger {
           : [];
 
       const decided = decide(command);
+      // Two devices can answer the same request. The operator gets the first answer it takes.
+      const request =
+        command.type === "ApprovalRespond"
+          ? command.payload.approvalId
+          : command.type === "QuestionRespond"
+            ? command.payload.questionId
+            : undefined;
+      if (request && this.answerTo(command.sessionId, command.taskId!, request))
+        throw new Error("This request was already answered");
       // A Cancel also calls off what the request still waits to tell a coding job.
       const dropped =
         command.type === "TaskCancel"
@@ -4790,11 +4802,7 @@ export class Ledger {
             command.sessionId,
             command.taskId!,
             kind,
-            command.type === "ApprovalRespond"
-              ? command.payload.approvalId
-              : command.type === "QuestionRespond"
-                ? command.payload.questionId
-                : null,
+            request ?? null,
             command.type === "QuestionRespond" ? JSON.stringify(command.payload.answers) : null,
             completedAt,
             completedAt,
@@ -5055,26 +5063,34 @@ export class Ledger {
   }
 
   /**
-   * The connection that a request typed on an enrolled phone or tablet came in on, while the same
-   * owner still has the conversation. A release or a handoff since then ends it for good.
+   * The connection that a request of the owner came in on, typed or spoken, while the same kind of
+   * device still has the session. A release or a handoff since then ends it for good.
    */
-  typedDeviceRequestEpoch(sessionId: string, commandId: string): number | undefined {
+  ownerRequestEpoch(
+    sessionId: string,
+    commandId: string,
+    owner: "android" | "desktop",
+  ): number | undefined {
     return this.database
-      .query<{ epoch: number }, [string, string]>(`
+      .query<{ epoch: number }, [string, string, string]>(`
         SELECT dispatch.connection_epoch AS epoch
         FROM task_dispatches dispatch
         JOIN command_receipts receipt ON receipt.command_id = dispatch.command_id
         JOIN session_events accepted ON accepted.event_id = 'accepted:' || dispatch.command_id
         WHERE dispatch.command_id = ?2 AND dispatch.session_id = ?1
-          AND receipt.envelope_json ->> '$.source' = 'android'
+          AND receipt.envelope_json ->> '$.source' IN (?3, 'openai')
+          -- What was picked on the desktop is only looked up while that app is connected.
+          AND COALESCE(receipt.envelope_json ->> '$.requiresWindowSelection',
+            receipt.envelope_json ->> '$.requiresDriveSelection',
+            receipt.envelope_json ->> '$.requiresContactSelection') IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM session_events INDEXED BY session_events_type
             WHERE session_id = ?1 AND event_type IN ('SessionReady', 'SessionOwnerChanged')
               AND sequence > accepted.sequence
-              AND envelope_json ->> '$.payload.owner' IS NOT 'android'
+              AND envelope_json ->> '$.payload.owner' IS NOT ?3
           )
       `)
-      .get(sessionId, commandId)?.epoch;
+      .get(sessionId, commandId, owner)?.epoch;
   }
 
   /** The latest request that a task ID was used for, and the event that ended it. */
@@ -8740,14 +8756,17 @@ export class Ledger {
   projectedTaskRequest(sessionId: string, taskId: string) {
     const request = projectPendingTaskRequest(this.database, sessionId, taskId);
     if (!request) return null;
-    const action = this.database
+    return this.answerTo(sessionId, taskId, request.requestId) ? null : request;
+  }
+
+  /** The answer to a request of the operator. One that it refused is none. */
+  private answerTo(sessionId: string, taskId: string, requestId: string) {
+    return this.database
       .query<{ command_id: string }, [string, string, string]>(`
         SELECT command_id FROM operator_actions
         WHERE session_id = ? AND task_id = ? AND request_id = ? AND state != 'failed' LIMIT 1
       `)
-      .get(sessionId, taskId, request.requestId);
-    if (action) return null;
-    return request;
+      .get(sessionId, taskId, requestId);
   }
 
   private session(sessionId: string): SessionRow {

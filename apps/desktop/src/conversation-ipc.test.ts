@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
-import type { ConversationUpdates, EventEnvelope } from "@overseer/protocol";
-import { createConversationIpc } from "./conversation-ipc.ts";
+import {
+  parseCommandEnvelope,
+  type ConversationCard,
+  type ConversationUpdates,
+  type EventEnvelope,
+} from "@overseer/protocol";
+import { createConversationIpc, takenCommand } from "./conversation-ipc.ts";
 
 const event = (sessionId: string) => ({ sessionId }) as EventEnvelope;
 
@@ -8,6 +13,31 @@ const seen = (sessionId: string, throughSequence = 2) => ({
   type: "conversation.seen" as const,
   sessionId,
   throughSequence,
+});
+const answer = (sessionId: string) => ({
+  type: "conversation.answer" as const,
+  command: parseCommandEnvelope({
+    protocolVersion: 1,
+    sessionId,
+    provider: "openai",
+    connectionEpoch: 1,
+    eventId: "desktop:one",
+    commandId: "one",
+    source: "desktop",
+    ingestionPolicy: "eligible",
+    createdAt: "2026-12-01T10:00:00.000Z",
+    type: "ApprovalRespond",
+    taskId: "errand",
+    payload: { approvalId: "lamps", decision: "approve" },
+  }),
+});
+const file = (sessionId: string) => ({
+  type: "approval.file.request" as const,
+  requestId: "4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d11",
+  sessionId,
+  approvalId: "daemon:plugin:4f3c1c0e-7a52-4c8e-9d1b-2a6f0b7e5d11",
+  index: 0,
+  offset: 0,
 });
 const brief = (sessionId: string) => ({
   type: "session.call.brief" as const,
@@ -65,8 +95,10 @@ test("only a leg that the daemon has shown opens files and takes messages", asyn
   const shown = () =>
     ["mac", "phone", "tablet", "watch", "ipad", "car", "own"].filter((id) => ipc.has(id));
   expect(shown()).toEqual([]);
-  expect(ipc.seen(seen("phone"), "mac")).toBeUndefined();
-  expect(ipc.brief(brief("phone"))).toBeUndefined();
+  const goes = (message: object) => ipc.forward(message, "mac");
+  const refused = { reason: expect.any(String) };
+  for (const message of [seen("phone"), brief("phone"), answer("phone"), file("phone")])
+    expect(goes(message)).toEqual(refused);
 
   await ipc.page({ limit: 40 });
   expect(shown()).toEqual(["mac", "phone", "tablet", "watch"]);
@@ -76,12 +108,34 @@ test("only a leg that the daemon has shown opens files and takes messages", asyn
   ipc.connected("own");
   expect(shown()).toHaveLength(7);
 
-  expect(ipc.seen(seen("phone"), "mac")).toEqual(seen("phone"));
-  expect(ipc.brief(brief("phone"))).toEqual(brief("phone"));
-  // The connection to the own leg has its own way to say this.
-  expect(ipc.seen(seen("mac"), "mac")).toBeUndefined();
-  expect(ipc.seen(seen("phone", -1), "mac")).toBeUndefined();
-  expect(ipc.brief({ ...brief("phone"), callId: "" })).toBeUndefined();
+  expect(goes(answer("spare-phone"))).toEqual(refused);
+  ipc.received({
+    type: "conversation.cards",
+    open: [{ sessionId: "spare-phone" } as ConversationCard],
+    withheld: [{ sessionId: "secret", cardId: "bank", isConnected: true }],
+    decided: [],
+  });
+  expect(ipc.has("spare-phone")).toBe(true);
+  expect(ipc.has("secret")).toBe(false);
+  const lookup = { ...answer("spare-phone"), lookup: true };
+  for (const frame of [
+    answer("spare-phone"),
+    lookup,
+    file("spare-phone"),
+    seen("phone"),
+    brief("phone"),
+  ])
+    expect(goes(frame)).toEqual({ frame });
+
+  for (const wrong of [
+    { type: "conversation.answer", command: { type: "ApprovalRespond" } },
+    { ...file("phone"), index: -1 },
+    // The connection to the own leg has its own way to say this.
+    seen("mac"),
+    seen("phone", -1),
+    { ...brief("phone"), callId: "" },
+  ])
+    expect(goes(wrong)).toEqual(refused);
 });
 
 test("a position that is gone, or no answer, shows no leg", async () => {
@@ -94,4 +148,20 @@ test("a position that is gone, or no answer, shows no leg", async () => {
   expect(await ipc.updates("1:0")).toEqual({ available: true, body: gone });
   expect(await ipc.page({ limit: 40 })).toEqual({ available: false, reason: "control HTTP 503" });
   expect(ipc.has("mac")).toBe(false);
+});
+
+test("the daemon hears what the owner has in front of them, and other messages go their own way", () => {
+  const { ipc } = setup();
+  const frame = { type: "conversation.attention" as const, here: true, cards: ["lamps"] };
+  expect(ipc.forward(frame, "mac")).toEqual({ frame });
+  expect(ipc.forward({ ...frame, here: "yes" }, "mac")).toEqual({ reason: expect.any(String) });
+  for (const other of [undefined, null, {}, { type: "TaskSteer", sessionId: "mac" }])
+    expect(ipc.forward(other, "mac")).toBeUndefined();
+});
+
+test("an answer that another device was faster with waits for no receipt", () => {
+  for (const type of ["command", "conversation.decided"])
+    expect(takenCommand({ type, commandId: "one" })).toBe("one");
+  expect(takenCommand({ type: "error", commandId: "one" })).toBeUndefined();
+  expect(takenCommand({ type: "command" })).toBeUndefined();
 });

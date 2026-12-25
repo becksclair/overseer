@@ -3,6 +3,8 @@ import type { ReminderCreateCard } from "@overseer/protocol";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
+  cardHolder,
+  cardLifetime,
   daemonToolScopeKey,
   type DaemonApprovalCommand,
   type DaemonToolOwner,
@@ -197,7 +199,7 @@ export class DaemonReminderCreates {
         }
         if (runAt <= now) return "elapsed";
         const approvalId = `${REMINDER_CREATE_PREFIX}${randomUUID()}`;
-        const expiresAt = Math.min(now + CREATE_LIFETIME_MS, runAt);
+        const expiresAt = Math.min(now + cardLifetime(scope, CREATE_LIFETIME_MS), runAt);
         this.database
           .query(
             `INSERT INTO daemon_reminder_creates
@@ -209,7 +211,7 @@ export class DaemonReminderCreates {
             approvalId,
             scope.dispatchId,
             scope.sessionId,
-            scope.ownerId,
+            cardHolder(scope),
             key,
             input.title,
             runAt,
@@ -238,7 +240,7 @@ export class DaemonReminderCreates {
         WHERE proposal.session_id = ? AND proposal.owner_id = ?
         ORDER BY proposal.seq DESC LIMIT 1
       `)
-      .get(owner.sessionId, owner.ownerId);
+      .get(owner.sessionId, cardHolder(owner));
     if (!row || row.status === "superseded") return null;
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
@@ -397,7 +399,7 @@ export class DaemonReminderCreates {
       row.status === "superseded" ||
       row.session_id !== owner.sessionId ||
       row.session_id !== command.sessionId ||
-      row.owner_id !== owner.ownerId
+      row.owner_id !== cardHolder(owner)
     )
       throw new Error("Reminder create is stale or unavailable");
     return this.receiptFor(command, row);

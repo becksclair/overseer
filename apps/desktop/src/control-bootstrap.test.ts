@@ -18,8 +18,25 @@ test("the daemon hears whether the conversation goes on in the leg of a connecti
     owner: "desktop",
     afterSequence: 7,
   };
-  expect(frame(bootstrap)).toEqual(goesOn);
-  expect(frame({ ...bootstrap, visit: true })).toEqual({ ...goesOn, visit: true });
+  expect(frame(bootstrap)).toMatchObject(goesOn);
+  expect(frame(bootstrap)).not.toHaveProperty("visit");
+  expect(frame({ ...bootstrap, visit: true })).toMatchObject({ ...goesOn, visit: true });
+});
+
+test("the daemon hears that the window shows every kind of card, also of other devices", () => {
+  expect(frame(bootstrap)).toMatchObject({
+    actionApprovalCards: 1,
+    codingApprovalCards: 1,
+    pluginApprovalCards: 1,
+    messageApprovalCards: 1,
+    chatApprovalCards: 1,
+    approvalFilePreviews: 2,
+    draftCards: 1,
+    reminderPauseCards: 1,
+    reminderCreateCards: 1,
+    reminderMoveCards: 1,
+    conversationCards: 1,
+  });
 });
 
 test("a connection for something else is refused", () => {

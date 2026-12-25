@@ -68,11 +68,11 @@ export async function proveConversation({ page, daemon, marker, useTheme, resize
     await input.press("Enter");
   };
 
-  // It opens at the newest message, with what waits on the phone and no way to choose.
+  // It opens at the newest message, with the card of the phone and no way to choose a part.
   await says(`Run ${marker}.`);
   assert(await page.locator("#jump-latest").isHidden(), "The app opens at the newest message");
-  await page.getByText("Waiting for your approval on Pixel").waitFor();
-  assert(await page.locator("#approve").isHidden(), "Only the phone has the buttons");
+  const card = page.locator("#owner-cards-root .action-approval-card");
+  await card.getByText("38.00 GBP").waitFor();
   for (const name of ["New", "Resume", "Sessions"])
     assert.equal(await page.getByRole("button", { name, exact: true }).count(), 0);
   // The screen of a macOS guest has 792 points left for a window.
@@ -80,6 +80,15 @@ export async function proveConversation({ page, daemon, marker, useTheme, resize
   await shot("wide");
   await resize(520, 720);
   await shot("newest");
+
+  // The phone asked and is gone. The owner approves here, and the car is booked once.
+  await card.getByRole("button", { name: "Allow once" }).click();
+  await card.getByText("Approved.").waitFor();
+  await says("The car is booked.");
+  assert.deepEqual(daemon.bookings, [true]);
+  await shot("approved");
+  await page.locator("#owner-cards-root").getByRole("button", { name: "Close" }).click();
+  await card.waitFor({ state: "hidden" });
 
   await send("Is there a dog fee?");
   await says("Noted: Is there a dog fee?");

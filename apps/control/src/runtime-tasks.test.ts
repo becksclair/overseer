@@ -1070,12 +1070,8 @@ describe("sending work back to the operator", () => {
 
       inbox.socket.close();
       await until(() => facts().length === 3);
-      expect(facts()[2]).toContain(
-        'No message can go out through "WhatsApp" now, because no connected screen can show an approval card.',
-      );
-      expect(facts()[2]).toContain("No card waits for later");
-      expect(whenSending()).toContain("no connected screen can show one");
-      expect(facts()[2]).toContain("otherwise finds out only when the work ends");
+      expect(facts()[2]).toContain("None has it open now, so the card waits");
+      expect(whenSending()).toContain("The card opens on the first one that does");
 
       senders = [];
       changed();
@@ -1095,7 +1091,7 @@ describe("sending work back to the operator", () => {
         name: letter.repeat(48),
         draftsFreely: true,
       }));
-      for (const screen of ["ready", "no_screen", "outdated_app"] as const) {
+      for (const screen of ["ready", "later", "no_screen", "outdated_app"] as const) {
         // `noteWatch` cuts a longer one, and the end says why it is worth telling the owner.
         expect(
           controlPrompts(locale).sendApprovalBrief(senders, screen).length,
@@ -3145,6 +3141,62 @@ describe("sending work back to the operator", () => {
         instruction: "And the biggest file",
       });
       expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", delivery: "steer" });
+    } finally {
+      await close();
+    }
+  });
+
+  test("what she says adds to the work if a screen answered the question meanwhile", async () => {
+    const operator = new FakeOperator();
+    const picking = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<undefined[]>();
+    const { runtime, inbox, session, voiceCall, openAiRealtime, close } = await voiceTask(
+      operator,
+      {
+        pickAnswers: () => {
+          picking.resolve();
+          return answered.promise;
+        },
+      },
+    );
+    try {
+      operator.emit({
+        kind: "question",
+        eventId: "name:question",
+        requestId: "name",
+        threadId: "operator-session",
+        prompt: "Which name?",
+        questions: [{ header: "Name", question: "Which name?", options: [] }],
+        verbatim: {},
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      const said = runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        name: "steer_operator",
+        providerCallId: "spoken",
+        instruction: "Use the new name.",
+      });
+      await picking.promise;
+      const { taskId } = runtime.ledger
+        .replay("voice-1", 0)
+        .events.find(({ type }) => type === "TaskQuestion")!;
+      inbox.socket.send(
+        JSON.stringify({
+          ...taskCommand("voice-1", session.connectionEpoch, "on-screen"),
+          taskId,
+          type: "QuestionRespond",
+          payload: { questionId: "name", answers: [["Tulip"]] },
+        }),
+      );
+      await until(() => operator.actions.some(({ kind }) => kind === "question"));
+      answered.resolve([undefined]);
+      await said;
+      const actions = operator.actions.slice(1);
+      expect(actions).toMatchObject([
+        { kind: "question", answers: [["Tulip"]] },
+        { kind: "prompt", delivery: "steer" },
+      ]);
+      expect(JSON.stringify(actions[1])).toContain("Use the new name.");
     } finally {
       await close();
     }

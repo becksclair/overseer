@@ -1,9 +1,19 @@
 import {
   CONVERSATION_PAGE_MAX_LIMIT,
+  approvalFileRequestSchema,
   callBriefRequestSchema,
+  commandEnvelopeSchema,
+  conversationAnswerSchema,
+  conversationAttentionSchema,
   conversationSeenSchema,
+  type ApprovalFileRequest,
+  type CallBriefRequest,
+  type ConversationAnswer,
+  type ConversationAttention,
+  type ConversationCardsMessage,
   type ConversationControlMessage,
   type ConversationPage,
+  type ConversationSeen,
   type ConversationUpdates,
 } from "@overseer/protocol";
 
@@ -25,6 +35,18 @@ const sessionIds = (entries: readonly { sessionId: string }[]) =>
   entries.map(({ sessionId }) => sessionId);
 
 type Outcome = { available: boolean; body?: unknown };
+
+/** A message of the window as it goes to the daemon, or why it does not. */
+type Forwarded =
+  | {
+      frame:
+        | ApprovalFileRequest
+        | CallBriefRequest
+        | ConversationSeen
+        | ConversationAnswer
+        | ConversationAttention;
+    }
+  | { reason: string };
 
 /**
  * The window's way to the one conversation. The credential stays in the main process, which opens
@@ -48,10 +70,12 @@ export function createConversationIpc<Result extends Outcome>(
     connected(sessionId: string) {
       legs.add(sessionId);
     },
-    /** What the connection says about other legs. */
-    received(message: ConversationControlMessage) {
+    /** What the connection says about other legs. Everything else teaches it nothing. */
+    received(message: ConversationControlMessage | ConversationCardsMessage) {
       if (message.type === "conversation.event") legs.add(message.event.sessionId);
       else if (message.type === "conversation.call") legs.add(message.sessionId);
+      else if (message.type === "conversation.cards")
+        for (const leg of sessionIds(message.open)) legs.add(leg);
     },
 
     async page(options: unknown) {
@@ -72,15 +96,56 @@ export function createConversationIpc<Result extends Outcome>(
       );
     },
 
-    /** What the owner read of a leg that this window is not connected to. */
-    seen(message: unknown, own: string | undefined) {
-      const { data } = conversationSeenSchema.safeParse(message);
-      return data && data.sessionId !== own && legs.has(data.sessionId) ? data : undefined;
-    },
-    /** A request to write the summary of a call again. */
-    brief(message: unknown) {
-      const { data } = callBriefRequestSchema.safeParse(message);
-      return data && legs.has(data.sessionId) ? data : undefined;
+    /**
+     * What the window says about the conversation, as it goes to the daemon. Nothing about another
+     * leg goes out that the daemon has not shown here. `own` is the leg this window is connected to.
+     */
+    forward(message: unknown, own: string | undefined): Forwarded | undefined {
+      const { type } = (message ?? {}) as { type?: unknown };
+      switch (type) {
+        case "approval.file.request": {
+          const { data } = approvalFileRequestSchema.safeParse(message);
+          return data && legs.has(data.sessionId)
+            ? { frame: data }
+            : { reason: "The approval is no longer on screen." };
+        }
+        // To write the summary of a call again.
+        case "session.call.brief": {
+          const { data } = callBriefRequestSchema.safeParse(message);
+          return data && legs.has(data.sessionId)
+            ? { frame: data }
+            : { reason: "The call is not in this conversation." };
+        }
+        // The connection to the own leg has its own way to say this.
+        case "conversation.seen": {
+          const { data } = conversationSeenSchema.safeParse(message);
+          return data && data.sessionId !== own && legs.has(data.sessionId)
+            ? { frame: data }
+            : { reason: "invalid report of what was read" };
+        }
+        // The answer to a card of another leg, or the question what became of it.
+        case "conversation.answer": {
+          const { data } = conversationAnswerSchema.safeParse(message);
+          const command = data && commandEnvelopeSchema.safeParse(data.command).data;
+          return command && legs.has(command.sessionId)
+            ? { frame: { ...data, command } }
+            : { reason: "The card is no longer on screen." };
+        }
+        case "conversation.attention": {
+          const { data } = conversationAttentionSchema.safeParse(message);
+          return data ? { frame: data } : { reason: "invalid report of what is on screen" };
+        }
+      }
     },
   };
+}
+
+/**
+ * The command that the daemon has taken with this message. An answer that came too late was taken by
+ * another device before, and is as good as received.
+ */
+export function takenCommand(message: { type?: unknown; commandId?: unknown }): string | undefined {
+  const { type, commandId } = message;
+  if (type !== "command" && type !== "conversation.decided") return;
+  return typeof commandId === "string" ? commandId : undefined;
 }
