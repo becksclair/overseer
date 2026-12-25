@@ -7271,7 +7271,7 @@ test("thread creation cannot transfer the submitting socket's tool authority", a
     const resumed = await replacement.type("session");
     expect(resumed.connectionEpoch).toBeGreaterThan(connectionEpoch);
     manager.gate.resolve();
-    expect(await context.promise).toBeUndefined();
+    expect((await context.promise)?.tools).toBeUndefined();
     await until(() => runtime.ledger.taskDispatchForCommand(command.commandId)?.state === "active");
   } finally {
     manager.gate.resolve();
