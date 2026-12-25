@@ -67,6 +67,8 @@ async function startDaemon() {
       join(home, "sessions.sqlite"),
       marker,
       ...(conversation || carryOn ? ["--conversation"] : []),
+      // This card holds the fixture's only place for work until it is answered.
+      ...(conversation ? ["--phone-card"] : []),
       ...(apparition ? ["--apparition"] : []),
       ...(permissions ? ["--permissions"] : []),
       ...(phoneInbox ? ["--phone-inbox"] : []),

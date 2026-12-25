@@ -84,6 +84,7 @@ if (codingWorkers) await codingWorkers.start();
 /** One conversation of a phone and this computer. The daemon can be stopped and started again. */
 const conversation = process.argv.includes("--conversation");
 const isRestart = ledger.database.query("SELECT 1 FROM sessions WHERE session_id = ?").get(marker);
+const hasPhoneCard = process.argv.includes("--phone-card") && !isRestart;
 /** A part of this computer from before the one that it goes on with. */
 const earlierEpoch =
   conversation && !isRestart
@@ -127,36 +128,38 @@ if (conversation && !isRestart) {
     ledger.appendEvent("qa-earlier-leg", earlierEpoch, draft);
   for (let day = 1; day <= 60; day++)
     ask(day % 2 === 0, `When does the ferry go on day ${day}?`, `On day ${day} it goes at nine.`);
-  // The phone asks for a car and leaves. Its card opens once the service runs.
-  ledger.appendEvent("qa-phone-leg", phoneEpoch, {
-    eventId: crypto.randomUUID(),
-    source: "system",
-    ingestionPolicy: "eligible",
-    type: "SessionReady",
-    payload: { owner: "android", resumed: false },
-  });
-  ledger.commitCommand(
-    {
-      protocolVersion: 1,
-      sessionId: "qa-phone-leg",
-      provider: "openai",
-      connectionEpoch: phoneEpoch,
+  if (hasPhoneCard) {
+    // The phone asks for a car and leaves. Its card opens once the service runs.
+    ledger.appendEvent("qa-phone-leg", phoneEpoch, {
       eventId: crypto.randomUUID(),
-      commandId: "qa-car",
-      taskId: "qa-car",
-      source: "android",
+      source: "system",
       ingestionPolicy: "eligible",
-      createdAt: new Date().toISOString(),
-      type: "TaskSteer",
-      payload: { instruction: "Book the car", attachmentIds: [] },
-    },
-    (command) => [
+      type: "SessionReady",
+      payload: { owner: "android", resumed: false },
+    });
+    ledger.commitCommand(
       {
-        ...event(command, "TaskAccepted", { title: "Book the car" }),
-        eventId: `accepted:${command.commandId}`,
+        protocolVersion: 1,
+        sessionId: "qa-phone-leg",
+        provider: "openai",
+        connectionEpoch: phoneEpoch,
+        eventId: crypto.randomUUID(),
+        commandId: "qa-car",
+        taskId: "qa-car",
+        source: "android",
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        payload: { instruction: "Book the car", attachmentIds: [] },
       },
-    ],
-  );
+      (command) => [
+        {
+          ...event(command, "TaskAccepted", { title: "Book the car" }),
+          eventId: `accepted:${command.commandId}`,
+        },
+      ],
+    );
+  }
   ask(false, "Which ferry is the last one?", `The last one goes at eleven. Run ${marker}.`);
 }
 if (apparition) {
@@ -550,7 +553,7 @@ const service = createControlService({
   authenticate: (request) => request.headers.get("authorization") === `Bearer ${token}`,
 });
 console.log(JSON.stringify({ port: service.port }));
-if (conversation && !isRestart) {
+if (hasPhoneCard) {
   const car = { taskId: "qa-car", dispatchId: "qa-car" };
   const scope = service.daemonToolScopeForDispatch("qa-phone-leg", car)!;
   active = scope;
