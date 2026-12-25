@@ -130,6 +130,7 @@ import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
+  HeldByApproval,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
 } from "@overseer/provider-openai";
@@ -3470,9 +3471,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ingestionPolicy: command.ingestionPolicy,
         taskId: taskId(command),
         type: "TaskProgress",
-        payload: { message: "Waiting for its turn" },
+        payload: {
+          message: heldByApproval()
+            ? "Waiting for its turn. Earlier work needs your approval on your phone or tablet."
+            : "Waiting for its turn",
+        },
       },
     ];
+  };
+
+  /** The task that holds the operator while its card waits for the owner's phone or tablet. */
+  const heldByApproval = () => {
+    const holder = slot.task;
+    if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
+      return;
+    return holder.taskId;
   };
 
   /**
@@ -10548,6 +10561,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         includeTranscriptTail: !externalPhoneSession,
       },
     };
+    const holder = externalPhoneSession ? undefined : heldByApproval();
+    if (holder) throw new HeldByApproval(holder);
     ledger.commitCommand(command, decide, service.publish, {
       delegationId,
       sessionId: call.voiceSessionId,

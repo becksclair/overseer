@@ -28,6 +28,8 @@ import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operat
 export type Call = [name: string, args?: Record<string, unknown>];
 export type Card = { approvalId: string; state: string; taskId: string };
 
+const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
+
 /** The client name of an enrolled phone or tablet, which its connections share. */
 const phoneClient = (deviceId: string) => `android:${deviceId}`;
 
@@ -131,7 +133,7 @@ export async function startTypedWork(runtimeOptions: Partial<OperatorRuntimeOpti
     model.answer(() => (next ? "" : "Done"));
   });
 
-  async function owner(sessionId: string, deviceId?: string) {
+  async function owner(sessionId: string, deviceId?: string, cards: object = CARDS) {
     const source = deviceId ? "android" : "desktop";
     const from = <T extends object>(sent: T) => ({ ...sent, source });
     const events = (id: string) =>
@@ -139,7 +141,6 @@ export async function startTypedWork(runtimeOptions: Partial<OperatorRuntimeOpti
     const clientId = deviceId ? phoneClient(deviceId) : `client-${sessionId}`;
     if (!ledger.operatorGeneration(sessionId))
       ledger.startSessionConnection(sessionId, "openai", source, undefined, deviceId);
-    const cards = { actionApprovalCards: 1, pluginApprovalCards: 1, messageApprovalCards: 1 };
     const init = { type: "resume", owner: source, ...cards };
     const { port } = runtime!;
     const socket = await connect(port!, sessionId, init, clientId);

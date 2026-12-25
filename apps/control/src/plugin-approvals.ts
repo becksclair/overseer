@@ -176,6 +176,8 @@ export class PluginApprovals {
        * for them, until it is answered, cancelled or expires.
        */
       ownerReturns?: () => boolean;
+      /** Whether that owner has left now, rather than being there with an app that shows no cards. */
+      ownerAway?: () => boolean;
       onDecision?: (entry: {
         plugin: string;
         server: string;
@@ -228,7 +230,7 @@ export class PluginApprovals {
       if (decision === "allow") return settle(valid() ? "approved" : "over");
       const look = (): PluginApprovalScreen => {
         const now = screen(message);
-        return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
+        return now === "no_screen" && options.ownerAway?.() ? "ready" : now;
       };
       const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
@@ -295,10 +297,7 @@ export class PluginApprovals {
         let settled = false;
         const lost = (): PluginApprovalOutcome | undefined => {
           if (!valid()) return "withdrawn";
-          if (Date.now() >= card.expiresAt)
-            return screen(message) === "no_screen" && options.ownerReturns?.()
-              ? "away"
-              : "unanswered";
+          if (Date.now() >= card.expiresAt) return options.ownerAway?.() ? "away" : "unanswered";
           const now = look();
           if (now === "ready") return undefined;
           if (now === "outdated_app" && options.ownerReturns?.()) return now;

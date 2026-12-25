@@ -55,12 +55,12 @@ type JobAlertsOptions = {
   /** Whether an app has this conversation open now. */
   appConnected: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
-  /** The card of a typed request that waits for the owner's answer now. */
+  /** The card of a typed request that waits for the owner's answer now, and whether they left. */
   approval?: (
     sessionId: string,
     taskId: string,
     commandId: string,
-  ) => { approvalId: string; reason: string } | undefined;
+  ) => { approvalId: string; reason: string; away: boolean } | undefined;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
   startDelayMs?: number;
@@ -188,11 +188,12 @@ export class JobAlerts {
     if (callActive(sessionId)) return;
 
     if (card) {
-      if (this.#announced.has(card.approvalId) || this.options.appConnected(sessionId)) return;
+      if (this.#announced.has(card.approvalId) || !card.away) return;
       // A connection that drops for a moment comes back by itself.
       await this.#pause(this.options.seenWaitMs ?? SEEN_WAIT_MS);
-      if (this.#closed || callActive(sessionId) || this.options.appConnected(sessionId)) return;
-      if (waitingCard()?.approvalId !== card.approvalId) return;
+      if (this.#closed || callActive(sessionId)) return;
+      const still = waitingCard();
+      if (still?.approvalId !== card.approvalId || !still.away) return;
       this.#announced.add(card.approvalId);
       this.#save(
         this.#subject(row),

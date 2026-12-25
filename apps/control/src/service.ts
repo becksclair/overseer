@@ -1806,6 +1806,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       keptRequestEpoch(expected.sessionId, expected.dispatchId) !== undefined
     );
   }
+  /** Whether the owner of this typed request has left, with no connection of theirs open. */
   function ownerAway(sessionId: string, dispatchId: string): boolean {
     return (
       !targetFor(ledger.actionSession(sessionId), false)?.socket &&
@@ -7182,6 +7183,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ownerTrusted() &&
                 (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
+              ownerAway: () =>
+                ownerTrusted() && ownerReturns(expected) && ownerAway(sessionId, dispatchId),
             },
           )
         : undefined;
@@ -7924,11 +7927,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     waitingApproval(sessionId: string, taskId: string, dispatchId: string) {
       const scope = daemonToolScopeForDispatch(sessionId, { taskId, dispatchId });
       if (scope?.requestEpoch === undefined) return;
-      const plugin = pluginApprovals.currentCard(scope);
-      if (plugin?.taskId === taskId) return plugin;
       const active = daemonToolScope(sessionId);
-      const card = active?.dispatchId === dispatchId && daemonTools.currentCard(scope, active);
-      return card && card.state === "pending" ? card : undefined;
+      const plugin = pluginApprovals.currentCard(scope);
+      const card =
+        plugin?.taskId === taskId
+          ? plugin
+          : active?.dispatchId === dispatchId && daemonTools.currentCard(scope, active);
+      if (!card || card.state !== "pending") return;
+      return { ...card, away: ownerAway(sessionId, dispatchId) };
     },
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {

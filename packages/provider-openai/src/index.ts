@@ -222,6 +222,13 @@ export class AcknowledgementFailed extends Error {
   }
 }
 
+/** The operator is held by other work, which waits for the owner to answer a card on their device. */
+export class HeldByApproval extends Error {
+  constructor(taskId: string) {
+    super(`Operator is waiting for an approval of task ${taskId} on the owner's phone or tablet`);
+  }
+}
+
 export type FunctionCall = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -6859,7 +6866,9 @@ export class OpenAiLiveGateway {
       const failure =
         name === "steer_operator"
           ? openAiPrompts(call.locale).steerFailed
-          : openAiPrompts(call.locale).delegateFailed;
+          : error instanceof HeldByApproval
+            ? openAiPrompts(call.locale).delegateHeldByApproval
+            : openAiPrompts(call.locale).delegateFailed;
       if (delegationId) this.tell(call, delegationId, failure);
       else this.append(call, "commentary", undefined, failure);
     }

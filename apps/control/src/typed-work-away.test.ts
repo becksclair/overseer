@@ -3,8 +3,10 @@
  * connection, and an approval it needs waits for them. What ends it otherwise still does.
  */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { HeldByApproval } from "@overseer/provider-openai";
 import { enrollPhone, outcomes, until, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
 import { type Card, send, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -182,6 +184,59 @@ test("a phone action needed while the phone is away says so, and is not taken fo
   await until(() => away.state("next") === "completed");
   expect(away.lastRequest()).toContain("Open this conversation in a supported Overseer app.");
   expect(away.lastRequest()).not.toContain("the request they belonged to has ended");
+}, 20_000);
+
+test("the card alerts when they leave, even if an older connection of theirs is still open", async () => {
+  const away = await phoneWork();
+  const older = await away.open();
+  const owner = await away.open();
+  await away.ask(owner);
+  await owner.card();
+  owner.socket.close();
+  await until(() => away.alerts().length === 1);
+  expect(away.alerts()).toMatchObject([{ job: { status: "needs_decision" } }]);
+  expect(away.runtime.appConnected(away.sessionId)).toBe(true);
+  older.socket.close();
+}, 20_000);
+
+test("an app that is open and cannot show the card does not count as away", async () => {
+  const away = await phoneWork();
+  const owner = await away.work.owner(away.sessionId, PHONE, {});
+  await away.ask(owner);
+  await until(() => away.state("send") === "completed");
+  expect(away.lastRequest()).toContain("no connected screen can show an approval card");
+  expect(away.received).toEqual([]);
+}, 20_000);
+
+test("what is asked elsewhere meanwhile learns that the phone's approval holds it up", async () => {
+  const away = await leftWithCard();
+  const { runtime, ledger } = away;
+  const desk = await away.work.owner("desk");
+  await openCall(runtime, "desk", desk.socket.epoch);
+  const say = (providerCallId: string) =>
+    runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "desk",
+      providerSessionId: "rtc_desk",
+      providerCallId,
+      name: "delegate_to_operator",
+      instruction: "Plan the week",
+    });
+  await expect(say("held")).rejects.toBeInstanceOf(HeldByApproval);
+  expect(ledger.delegationForProviderCall("desk", "rtc_desk", "held")).toBeNull();
+
+  await desk.leave("typed", "Plan the month", []);
+  const notice = ledger
+    .replay("desk", 0)
+    .events.find(({ type, taskId }) => type === "TaskProgress" && taskId === "task-typed");
+  expect(notice?.payload).toEqual({
+    message: "Waiting for its turn. Earlier work needs your approval on your phone or tablet.",
+  });
+
+  const back = await away.open();
+  back.approve(away.card, "deny");
+  await until(() => away.state("typed") === "completed");
+  await say("free");
+  expect(ledger.delegationForProviderCall("desk", "rtc_desk", "free")).not.toBeNull();
 }, 20_000);
 
 /** A card is open and the owner has left. */

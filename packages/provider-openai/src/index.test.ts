@@ -3,6 +3,7 @@ import { ownClock } from "@overseer/test-support/clock";
 import type { ContextSnapshot, OpenAiSpeechEagerness } from "@overseer/protocol";
 import {
   AcknowledgementFailed,
+  HeldByApproval,
   createAnswerPicker,
   formatLiveDialogueHistory,
   createTandemPicker,
@@ -2422,6 +2423,21 @@ describe("OpenAiLiveGateway", () => {
     ]);
     await Bun.sleep(80);
     expect(live.appends("commentary")).toHaveLength(1);
+  });
+
+  test.each([
+    ["en", "waiting for her approval on her phone"],
+    ["es-ES", "espera su aprobación en el móvil"],
+  ] as const)("says that a waiting approval holds up new work in %s", async (locale, reason) => {
+    const live = harness({ language: locale });
+    await live.start();
+    live.state.callError = new HeldByApproval("task-1");
+    live.say("Do the thing.");
+    live.delegate("item_1");
+    await Bun.sleep(40);
+    expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_1", content: expect.stringContaining(reason) },
+    ]);
   });
 
   test("says so when what she says while work runs could not be passed on to it", async () => {
