@@ -19,6 +19,7 @@ import {
   results,
   search,
 } from "./brain-test-fixture.ts";
+import { reset } from "../main-conversation-fixture.ts";
 import { recordSources } from "../source-labels.ts";
 import { correctionRecorded, markCorrectionToolName as mark } from "./brain-learning-tools.ts";
 import { procedureDiscovery } from "./discovery.ts";
@@ -90,6 +91,24 @@ test("a Brain task that is kept out of what later models read is not learned fro
     .get()!;
   recordSources(ledger.database, sessionId, taskId, "kept-out");
   expect(await nextBrainEvidence(db, latest)).toBeNull();
+});
+
+test("after a Reset, work from before it and work that is kept out are both not learned from", async () => {
+  const { db, ledger, run } = setup();
+  const told = await run("Check the session voice", [voice]);
+  const keptOut = await run("Check the current model", [model]);
+  const { task_id: taskId } = ledger.database
+    .query<{ task_id: string }, [string]>(
+      "SELECT task_id FROM task_dispatches WHERE command_id = ?",
+    )
+    .get(keptOut)!;
+  recordSources(ledger.database, sessionId, taskId, "kept-out");
+  const all = { sessionId, ownerId };
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: keptOut })).toBeNull();
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: told })).not.toBeNull();
+  reset(ledger, sessionId);
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: keptOut })).toBeNull();
+  expect(await nextBrainEvidence(db, { ...all, dispatchId: told })).toBeNull();
 });
 
 test("the stamped reads stand for the request, in recorded order, whatever the wording", async () => {
