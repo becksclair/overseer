@@ -76,7 +76,7 @@ Brain runs the reasoning loop inside `overseerd`. Approval cards confirm one exa
 
 ## Operator configuration
 
-Voice and typed tasks run inside `overseerd`. T3 connects on demand for [coding jobs](#delegate-coding-to-stock-t3), reports, thread inspection and legacy history cleanup. A T3 sign-in is optional for voice.
+Voice and typed tasks run inside `overseerd`. What the owner types outside a call, Kate answers herself, with the identity that she also has on calls. During a call the Brain only does the legwork for her voice. T3 connects on demand for [coding jobs](#delegate-coding-to-stock-t3), reports, thread inspection and legacy history cleanup. A T3 sign-in is optional for voice.
 
 `overseerd` talks to T3 as an approved MCP client. On a Mac with Overseer installed in Applications, run the bundled sign-in command and approve **Overseer** in T3 Code with Full access.
 

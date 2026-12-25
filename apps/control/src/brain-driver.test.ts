@@ -3,6 +3,7 @@
  * loopback SSE fixture, and a recording T3 double that is offline unless a test binds to it.
  */
 import { describe, expect, spyOn, test } from "bun:test";
+import { kateTextPrompt } from "@overseer/personas";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -2779,6 +2780,86 @@ describe("brain driver", () => {
         owner.close();
         await stop();
         await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
+  test.each(["sky", "marta", "base"])(
+    "she answers what is typed outside a call herself, and works for her voice otherwise (%s)",
+    async (persona_id) => {
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      fixture.answer(() => "Done.");
+      const ledger = openLedger("brain");
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "synthetic",
+        fetch: async () =>
+          Response.json({ session: { id: "synthetic-provider" }, transport: { sdp: "v=0\r\n" } }),
+        socketFactory: async () => ({
+          on: (event, handler) => void (event === "open" && queueMicrotask(handler)),
+          send() {},
+          close() {},
+        }),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+      });
+      const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
+        openAiRealtime: gateway,
+      });
+      const sessionId = "chat";
+      ledger.startSessionConnection(sessionId, "openai", "desktop", { ...SETTINGS, persona_id });
+      const owner = await connect(runtime.port!, sessionId);
+      const signal = async (method: "POST" | "DELETE") => {
+        const { status } = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, connectionEpoch: owner.epoch, sdp: "v=0\r\n" }),
+        });
+        expect(status).toBe(200);
+      };
+      /** The system prompt of the request that `send` leads to. */
+      const promptOf = async (send: () => unknown) => {
+        const done = outcomes(ledger, sessionId).length;
+        await send();
+        await until(() => outcomes(ledger, sessionId).length > done);
+        return fixture.requests.at(-1)!.instructions.join("\n");
+      };
+      const typed = (id: string) =>
+        promptOf(() => owner.send(task(sessionId, owner.epoch, id, "Say done")));
+      const legwork = "You are Overseer's operator brain.";
+      // Base is a neutral voice with no one behind it, so its chat stays as it was.
+      const kate = persona_id === "base" ? legwork : kateTextPrompt();
+      try {
+        expect(await typed("before")).toStartWith(kate);
+        await signal("POST");
+        expect(await typed("during")).toStartWith(legwork);
+        const spoken = await promptOf(() =>
+          runtime.handleOpenAiFunctionCall({
+            voiceSessionId: sessionId,
+            providerSessionId: "synthetic-provider",
+            providerCallId: "spoken",
+            name: "delegate_to_operator",
+            instruction: "Say done aloud",
+          }),
+        );
+        expect(spoken).toStartWith(legwork);
+        expect(spoken).not.toContain("You are Kate");
+        await signal("DELETE");
+        expect(await typed("after")).toStartWith(kate);
+      } finally {
+        owner.close();
+        await runtime.close();
+      }
+
+      // Typed just before the daemon stopped, and sent by the next one without its connection.
+      ledger.commitCommand(task(sessionId, owner.epoch, "left", "Say done"));
+      const next = await start(ledger);
+      try {
+        await until(() =>
+          outcomes(ledger, sessionId).some(({ commandId }) => commandId === "left"),
+        );
+        expect(fixture.requests.at(-1)!.instructions.join("\n")).toStartWith(kate);
+      } finally {
+        await next.runtime.close();
         ledger.close();
       }
     },

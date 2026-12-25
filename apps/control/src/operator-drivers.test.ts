@@ -17,7 +17,12 @@ import {
   startCompletionsFixture,
 } from "@overseer/brain-operator/testing/completions";
 import { fixtureAnthropicCredentials } from "@overseer/brain-operator/testing/anthropic";
-import { OPENAI_LIVE_CALL_RULES, OPERATOR_RUNTIME_CONTRACT } from "@overseer/personas";
+import {
+  OPENAI_LIVE_CALL_RULES,
+  OPERATOR_RUNTIME_CONTRACT,
+  kateTextPrompt,
+  loadBundledPersonas,
+} from "@overseer/personas";
 import {
   chosenBrainSpeed,
   DEFAULT_OPERATOR_SETTINGS,
@@ -32,6 +37,7 @@ import {
   BRAIN_PROJECT_ID,
   brainCapabilitiesFor,
   brainEffortOverride,
+  brainChatPrompt,
   brainForegroundPrompt,
   brainFromEnvironment,
   brainSpeedLookup,
@@ -857,6 +863,23 @@ describe("a brain generation's system prompt", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("the chat prompt is Kate with the owner's guidance, and none of the operator's", () => {
+  const sky = loadBundledPersonas().get("sky");
+  const chat = brainChatPrompt("Keep receipts.", true, true);
+  const legwork = brainForegroundPrompt(sky, "Keep receipts.", true, true);
+  expect(chat).toStartWith(kateTextPrompt());
+  // Everything between who is speaking and the limits is the same guidance.
+  const guidance = legwork.slice(
+    legwork.indexOf("Owner guidance"),
+    legwork.indexOf("Act only within the authority"),
+  );
+  expect(guidance).toContain("Keep receipts.");
+  expect(chat).toContain(guidance);
+  expect(chat).toContain("```editable-table");
+  for (const part of [sky.raw.operator, "operator brain", "never impersonate", "read back"])
+    expect(chat).not.toContain(part);
 });
 
 describe("the Ollama Cloud quietPrep route", () => {

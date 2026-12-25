@@ -1799,6 +1799,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? callIdForUsage(connection)
       : undefined;
   };
+  /**
+   * Whether Kate answers this request herself, in the chat. What a call hands over is legwork for
+   * her voice: it has a delegation, or brings what was just said. So is anything typed during a
+   * call, when only the voice speaks. The ledger tells them apart, so it holds after a restart too.
+   */
+  const isOwnerChat = (task: TaskDispatch) =>
+    isPrivateConversation(task.sessionId) &&
+    !liveCallId(task.sessionId) &&
+    !task.transcriptTail &&
+    !ledger.delegationForTask(task.sessionId, task.taskId);
   /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
   const mayBriefSession = (sessionId: string) => {
     const generation = ledger.operatorGeneration(sessionId);
@@ -4494,6 +4504,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             } else {
               const effort = taskEffort(claimed, operator);
               const usageCall = taskUsageCall(claimed);
+              const isChat =
+                driverOf(operator.target) === "brain" && !lookup && isOwnerChat(claimed);
               const binding = withToolDiagnostics(tools, claimed);
               if (
                 driverOf(operator.target) === "brain" &&
@@ -4509,6 +4521,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 effort ||
                 readResults ||
                 byReference ||
+                isChat ||
                 currentTrustTier === "external_phone"
                   ? await operator.dispatch(cued, {
                       ...(readResults && { background: readResults }),
@@ -4516,6 +4529,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                       ...(currentTrustTier === "owner" &&
                         foregroundTools &&
                         !lookup && { standingInstructions: () => ownerRules(claimed.sessionId) }),
+                      ...(isChat && { isChat }),
                       ...(binding && { tools: binding }),
                       ...(byReference && {
                         uploads: {
