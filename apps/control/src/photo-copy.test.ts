@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { heicToJpeg, isHeic } from "./heic.ts";
 import { photoCopy } from "./image-fit.ts";
+import { handedFilesRule, withPhotoCopies } from "./worker-files.ts";
 import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
 
 const start = (brand: string) => Buffer.from(`\0\0\0\x20ftyp${brand}`, "latin1");
@@ -45,14 +46,32 @@ describe.skipIf(!sharp)("a copy to send as a photo", () => {
     });
   });
 
+  test("is made smaller until it fits", async () => {
+    const photo = await phonePhoto(3000, 4000);
+    const copy = (await photoCopy(photo, { maxBytes: 40_000 }))!;
+    expect(copy.bytes.byteLength).toBeLessThanOrEqual(40_000);
+    expect(copy.width).toBeLessThan(2000);
+    await expect(photoCopy(photo, { maxBytes: 100 })).rejects.toThrow("too large");
+  });
+
+  test("leaves out what a JPEG carries beside its picture", async () => {
+    const plain = await solid(300, 400).jpeg().toBuffer();
+    const comment = Buffer.from("\xff\xfe\0\x06home", "latin1");
+    const noted = Buffer.concat([plain.subarray(0, 2), comment, plain.subarray(2)]);
+    // Like a motion photo, which has its video after the picture.
+    const motion = Buffer.concat([plain, Buffer.from("video of the same moment")]);
+    for (const jpeg of [noted, motion]) {
+      const copy = (await photoCopy(jpeg))!;
+      expect(Buffer.from(copy.bytes).toString("latin1")).not.toMatch(/home|video/);
+    }
+  });
+
   test("is not made where the original will do, or where there is no still picture", async () => {
     expect(await photoCopy(await solid(300, 400).jpeg().toBuffer())).toBeUndefined();
     expect(await photoCopy(await solid(300, 400).png().toBuffer())).toBeUndefined();
     expect(await photoCopy(await solid(5000, 100).gif().toBuffer())).toBeUndefined();
-    expect(
-      await photoCopy(Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>")),
-    ).toBeUndefined();
-    expect(await photoCopy(Buffer.from("no picture"))).toBeUndefined();
+    const drawing = '<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="9"/>';
+    expect(await photoCopy(Buffer.from(drawing))).toBeUndefined();
   });
 
   test.skipIf(!decodesHeic)("can be made of HEIC", async () => {
@@ -68,9 +87,26 @@ test("tells HEIC from what shares its container", () => {
   expect(isHeic(new Uint8Array(2))).toBe(false);
 });
 
-test("a HEIC file that cannot be read, or not made small enough, gives nothing", async () => {
-  expect(await heicToJpeg(Buffer.from("\0\0\0\x18ftypheic\0\0\0\0mif1", "latin1"), 1e6)).toBe(
-    undefined,
+test("a HEIC file that cannot be read is an error, not a missing copy", async () => {
+  const broken = Buffer.from("\0\0\0\x18ftypheic\0\0\0\0mif1", "latin1");
+  await expect(heicToJpeg(broken)).rejects.toThrow();
+  await expect(photoCopy(broken)).rejects.toThrow();
+});
+
+test("says when a picture could not be made ready, to the worker and to her", async () => {
+  await expect(photoCopy(HEIC_PHOTO, { sharpModulePath: "/nowhere" })).rejects.toThrow(
+    "unavailable",
   );
-  expect(await heicToJpeg(HEIC_PHOTO, 10)).toBeUndefined();
+  const file = {
+    ref: "overseer-file:1",
+    name: "a.heic",
+    location: "a.heic",
+    mime: "image/heic",
+    bytes: 3,
+    base64: "AAAA",
+  };
+  const [handed, ...more] = await withPhotoCopies([file]);
+  expect(more).toEqual([]);
+  expect(handed?.noPhoto).toContain("hold where it was taken");
+  expect(handedFilesRule([handed!])).toContain("Do not send it as a photo unless");
 });

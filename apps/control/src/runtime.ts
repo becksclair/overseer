@@ -11682,7 +11682,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     /** Whether this session may hold what its background workers found. */
     canHoldWorkerResults: canPeekContext,
-    readUpload: (sessionId: string, id: string) => service.attachments.submitted(sessionId, id),
+    readUpload: (sessionId: string, id: string) =>
+      service.attachments.submitted(sessionId, id, true),
     /** A worker finished, was corrected or lost access to what it read. */
     workerResultsChanged(sessionId: string) {
       // A call that is still starting holds it and says it once she can be told.

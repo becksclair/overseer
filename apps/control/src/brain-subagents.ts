@@ -1603,9 +1603,13 @@ export class BrainSubagentCoordinator {
         requestedTier: chosen?.requestedTier,
         taskId,
       });
-      const photoCopies = handed.flatMap(({ name, photo }) =>
-        photo ? [{ name, width: photo.width, height: photo.height, original: photo.original }] : [],
-      );
+      const photoCopies = handed
+        .filter(({ photo, noPhoto }) => photo ?? noPhoto)
+        .map(({ name, photo, noPhoto }) =>
+          photo
+            ? { name, width: photo.width, height: photo.height, original: photo.original }
+            : { name, failed: noPhoto },
+        );
       const madeCopies = photoCopies.length > 0 && { photoCopies };
       if (input.wait === false) {
         const record = this.#options.store.get(agentId);

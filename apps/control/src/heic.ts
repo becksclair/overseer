@@ -1,12 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-const LIMITS = { env: {}, timeout: 30_000 };
-const SIPS_TO_JPEG = ["-s", "format", "jpeg", "-s", "formatOptions"];
+const LIMITS = { env: {}, timeout: 8_000 };
 
 /** A still picture in the format that iPhones and many other phones save. */
 export function isHeic(bytes: Uint8Array): boolean {
@@ -15,27 +14,22 @@ export function isHeic(bytes: Uint8Array): boolean {
 }
 
 /**
- * The same picture as a full-size JPEG of at most `maxBytes`, with the details the camera stored.
- * It uses the system's own decoder: `sips` on a Mac, `heif-dec` of libheif on Linux. Undefined if
- * that is missing, cannot read the file or cannot make it small enough.
+ * The same picture as a full-size JPEG, by the system's own decoder: `sips` on a Mac, `heif-dec` of
+ * libheif on Linux. Throws if that is missing or cannot read the file.
  */
-export async function heicToJpeg(
-  bytes: Uint8Array,
-  maxBytes: number,
-): Promise<Uint8Array | undefined> {
+export async function heicToJpeg(bytes: Uint8Array): Promise<Uint8Array> {
   const folder = await mkdtemp(join(tmpdir(), "overseer-heic-"));
   try {
     const [from, to] = [join(folder, "photo.heic"), join(folder, "photo.jpg")];
     await writeFile(from, bytes, { mode: 0o600 });
-    for (const quality of ["95", "85", "70"]) {
-      await (process.platform === "darwin"
-        ? run("/usr/bin/sips", [...SIPS_TO_JPEG, quality, from, "--out", to], LIMITS)
-        : run("/usr/bin/heif-dec", ["--quiet", "-q", quality, from, to], LIMITS));
-      const jpeg = await readFile(to);
-      if (jpeg.byteLength <= maxBytes) return jpeg;
-    }
-  } catch {
-    return undefined;
+    if (process.platform === "darwin") {
+      const options = ["-s", "format", "jpeg", "-s", "formatOptions", "95"];
+      await run("/usr/bin/sips", [...options, from, "--out", to], LIMITS);
+    } else await run("/usr/bin/heif-dec", ["--quiet", "-q", "95", from, to], LIMITS);
+    // A file with several pictures gives one numbered file for each.
+    const [first] = (await readdir(folder)).filter((name) => name.endsWith(".jpg")).toSorted();
+    if (!first) throw new Error("The HEIC file holds no picture.");
+    return await readFile(join(folder, first));
   } finally {
     await rm(folder, { recursive: true, force: true });
   }

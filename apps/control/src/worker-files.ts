@@ -9,7 +9,8 @@ import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { photoCopy } from "./image-fit.ts";
+import { note } from "./diagnostic-note.ts";
+import { photoCopy, type PhotoCopy } from "./image-fit.ts";
 import { readPublicPdf } from "./public-web-pdf.ts";
 
 export const FIND_FILES_TOOL_NAME = "find_files";
@@ -312,6 +313,8 @@ export type HandedFile = {
     height: number;
     original: { width: number; height: number };
   };
+  /** Why a picture that needs such a copy has none. */
+  noPhoto?: string;
 };
 
 const SCHEME = "overseer-file:";
@@ -380,13 +383,26 @@ export async function handFiles(
   return { files };
 }
 
+const NO_PHOTO =
+  "Overseer could not make a copy of this picture for sending it as a photo. It may be too large for that, lie on its side, or hold where it was taken.";
+
 /** The files, each picture that needs it followed by a copy that can go out as a photo. */
 export async function withPhotoCopies(files: readonly HandedFile[]): Promise<HandedFile[]> {
   const all: HandedFile[] = [];
   for (const file of files) {
+    if (!file.mime.startsWith("image/")) {
+      all.push(file);
+      continue;
+    }
+    let copy: PhotoCopy | undefined;
+    try {
+      copy = await photoCopy(Buffer.from(file.base64, "base64"));
+    } catch (error) {
+      note("files.no_photo_copy", { mime: file.mime, bytes: file.bytes, error });
+      all.push({ ...file, noPhoto: NO_PHOTO });
+      continue;
+    }
     all.push(file);
-    if (!file.mime.startsWith("image/")) continue;
-    const copy = await photoCopy(Buffer.from(file.base64, "base64"));
     if (!copy) continue;
     const { bytes, mime, ...size } = copy;
     all.push({
@@ -402,9 +418,12 @@ export async function withPhotoCopies(files: readonly HandedFile[]): Promise<Han
   return all;
 }
 
-const describeFile = ({ ref, name, mime, bytes, photo }: HandedFile) => {
+const describeFile = ({ ref, name, mime, bytes, photo, noPhoto }: HandedFile) => {
   // Quoted, because a file can carry any text in its name.
-  if (!photo) return `- ${ref} is ${JSON.stringify(name)} (${mime}, ${bytes} bytes)`;
+  const line = `- ${ref} is ${JSON.stringify(name)} (${mime}, ${bytes} bytes)`;
+  if (noPhoto)
+    return `${line}. ${noPhoto} Do not send it as a photo unless the job accepts that. Say so in your answer instead.`;
+  if (!photo) return line;
   const { of, width, height, original } = photo;
   const smaller = width < original.width || height < original.height;
   return (

@@ -597,25 +597,34 @@ test.skipIf(!sharp)(
 );
 
 test.skipIf(!sharp || !decodesHeic)(
-  "a HEIC photo is kept as a JPEG of the same size",
+  "a HEIC photo can go out as a photo or as it is",
   async () => {
     const uploads = await startUploads();
     const owner = await uploads.owner("heic");
     const response = await owner.post("IMG_2.HEIC", new Uint8Array(HEIC_PHOTO));
-    expect(await response.json()).toMatchObject({
-      attachment: { filename: "IMG_2 (from HEIC).jpg", mime: "image/jpeg" },
-    });
-    const id = await owner.upload("IMG_2.HEIC", new Uint8Array(HEIC_PHOTO));
-    const turn = owner.say("heic", "Send this", [id], [send("Ana", `overseer-file:${id}`)]);
-    owner.approve(await owner.card());
+    const { attachment } = (await response.json()) as { attachment: { id: string } };
+    // The apps get a picture that they can show.
+    expect(attachment).toMatchObject({ filename: "IMG_2.HEIC.jpg", mime: "image/jpeg" });
+    const ref = `overseer-file:${attachment.id}`;
+
+    const turn = owner.say("heic", "Send this", [attachment.id], [send("Ana", ref)]);
+    const card = await owner.card();
+    owner.approve(card);
     await turn;
-    expect(await lookOf(Buffer.from(uploads.received[0]!, "base64"))).toMatchObject({
+    expect(uploads.workers[0]?.prompt).toContain(`${ref} is "IMG_2.HEIC" (image/heic`);
+    const again = owner.say("whole", "In full quality", [], [send("Ana, the original", ref)]);
+    owner.approve(await owner.card(card));
+    await again;
+
+    const [photo, original] = uploads.received;
+    expect(await lookOf(Buffer.from(photo!, "base64"))).toMatchObject({
       format: "jpeg",
       width: 64,
       height: 96,
       exif: undefined,
       redOnTop: true,
     });
+    expect(original).toBe(HEIC_PHOTO.toString("base64"));
   },
   30_000,
 );
