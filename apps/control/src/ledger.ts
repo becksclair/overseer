@@ -1635,13 +1635,13 @@ export class Ledger {
     if (version < 84) this.database.exec("PRAGMA user_version = 84");
     // Steps 85, 87 and 88 write archives, so what that takes is there first: the columns that have
     // been added since, and a search table that a later start would otherwise restore. That can take
-    // something back, so what calls were told of it is on record before.
-    if (version < 88)
+    // something back, so step 89 comes before them: it records what calls were told.
+    if (version < 89)
       this.transaction(() => {
         const hasSearch = tableExists(this.database, "archived_transcripts");
         createConversationTables(this.database);
         createCallTold(this.database);
-        if (!hasSearch) restoreArchiveSearch(this.database);
+        if (version < 88 && !hasSearch) restoreArchiveSearch(this.database);
       });
     if (version < 85)
       this.transaction(() => {
@@ -1664,6 +1664,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
+    if (version < 89) this.database.exec("PRAGMA user_version = 89");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */

@@ -3,12 +3,12 @@ import { voiceTurnLeg } from "@overseer/protocol";
 import { limitCall, moveLimits } from "./call-limits.ts";
 import { ContextPointerStore } from "./context-pointers.ts";
 import { type Opened, type Withdrawal, withdrawPointer, workThread } from "./leg-reads.ts";
-import { tableExists } from "./main-conversation.ts";
+import { hasMainConversation, tableExists } from "./main-conversation.ts";
 import { isSaidPointer, rangesOf, saidPiece, withdrawSaidOnCall } from "./said-reads.ts";
 import { callOf, relabelSince } from "./source-labels.ts";
 
 /**
- * Schema 88. What the words that a call was told came from. A call cannot lose what it knows, so
+ * Schema 89. What the words that a call was told came from. A call cannot lose what it knows, so
  * once one of these is taken back, less of what it says is told on. The rows are written right
  * before the words go out and stay as they are, whatever is read later. A call that lost its
  * connection or its daemon keeps them, because it can go on. One that hung up has none.
@@ -48,7 +48,7 @@ export function createCallTold(database: Database): void {
 }
 
 /**
- * The versions before schema 88 did not write down what a call was told by the work that it asked
+ * The versions before schema 89 did not write down what a call was told by the work that it asked
  * for. This does, for the calls that can go on after the upgrade. Ask before anything is taken back,
  * since a thread that loses what it read no longer shows that the call was told of it.
  */
@@ -97,13 +97,23 @@ export function carryWorkTold(database: Database): void {
   `);
 }
 
+const isUpgraded = (database: Database) =>
+  database
+    .query<{ version: number }, []>("SELECT user_version AS version FROM pragma_user_version")
+    .get()!.version >= 89;
+
 /** Databases known to have the table, which is never removed. */
 const ready = new WeakSet<Database>();
-/** Without the main conversation no call is told of another session, and there is no table. */
+/**
+ * Without the main conversation no call is told of another session, and there is no table. With it, a
+ * missing table would hide what calls were told, so that is an error once the upgrade made it.
+ */
 function hasCallTold(database: Database): boolean {
   if (ready.has(database)) return true;
   const isThere = tableExists(database, "call_told");
   if (isThere) ready.add(database);
+  else if (isUpgraded(database) && hasMainConversation(database))
+    throw new Error("The ledger has no record of what calls were told");
   return isThere;
 }
 

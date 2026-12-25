@@ -297,7 +297,8 @@ const speak = (leg: string, role: "user" | "assistant", at: number, text: string
 };
 const hangUp = (callId = "call") => calls.end(CALLER, callId, new Date().toISOString(), false);
 
-describe("the upgrade from a version that recorded only what a call was told directly", () => {
+// Both recorded only what a call was told directly.
+describe.each([87, 88])("the upgrade from schema %i", (from) => {
   let path: string;
   beforeEach(() => {
     const directory = mkdtempSync(join(tmpdir(), "call-reads-upgrade-"));
@@ -325,8 +326,8 @@ describe("the upgrade from a version that recorded only what a call was told dir
         source_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
         PRIMARY KEY (session_id, provider_session_id, source_session_id)
       ) STRICT, WITHOUT ROWID;
-      ALTER TABLE conversation_legs DROP COLUMN archived_held_back;
-      PRAGMA user_version = 87;
+      ${from === 87 ? "ALTER TABLE conversation_legs DROP COLUMN archived_held_back;" : ""}
+      PRAGMA user_version = ${from};
     `);
     for (const { leg, source } of direct)
       ledger.database.query("INSERT INTO call_reads VALUES (?, ?, ?)").run(CALLER, leg, source);
@@ -348,16 +349,18 @@ describe("the upgrade from a version that recorded only what a call was told dir
       upgrade([{ leg: "first", source: objective(SOURCE, "Hide the kayak").refId }]),
   };
 
-  test.each(Object.keys(ways))("a Reset still reaches an open call if %s", (how) => {
-    connect("first", "call");
-    ways[how]!();
-    // It does not matter how often the ledger was opened since.
-    open();
-    connect("second", "call");
-    expect(limited()).toEqual([]);
-    reset(ledger, SOURCE);
-    expect(limited()).toEqual(["first", "second"]);
-  });
+  test.each(Object.keys(ways).flatMap((how) => [1, 2].map((times) => [how, times] as const)))(
+    "a Reset still reaches an open call if %s, opened %i times since",
+    (how, times) => {
+      connect("first", "call");
+      ways[how]!();
+      if (times === 2) open();
+      connect("second", "call");
+      expect(limited()).toEqual([]);
+      reset(ledger, SOURCE);
+      expect(limited()).toEqual(["first", "second"]);
+    },
+  );
 
   test("a call that the daemon ended as it stopped can go on, so it counts", () => {
     connect("first", "call");
@@ -401,7 +404,7 @@ describe("the upgrade from a version that recorded only what a call was told dir
   });
 
   // Nothing says when it was told, so every reply on it can repeat it.
-  test.each(["at the upgrade", "later"])(
+  test.each(from === 87 ? ["at the upgrade", "later"] : ["later"])(
     "a recap that is found to be kept out %s holds back all of her replies on the call",
     (when) => {
       exchange(ledger, CALLER, "Buy candles", "Added.");
@@ -424,6 +427,19 @@ describe("the upgrade from a version that recorded only what a call was told dir
       expect([limited(), heldBackAfter("first")]).toEqual([[], before]);
     },
   );
+});
+
+test("a ledger without the record of what calls were told is not taken for one where nothing was", () => {
+  connect("first", "call");
+  const damaged = new Ledger(":memory:");
+  damaged.database.exec("DROP TABLE call_told");
+  try {
+    expect(() =>
+      recordCallTold(damaged.database, { sessionId: CALLER, callId: "call" }, [recapOf(SOURCE)]),
+    ).toThrow("no record of what calls were told");
+  } finally {
+    damaged.close();
+  }
 });
 
 const saveEpisode = (recap: ReturnType<typeof saveCall>, providerSessionId: string) =>
