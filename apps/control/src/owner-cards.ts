@@ -18,7 +18,6 @@ export type CardListener = Reader & {
   send: (message: string) => void;
 };
 
-export type OpenCard = Omit<ConversationCard, "device">;
 type Snapshot = Omit<Extract<ConversationCardsMessage, { type: "conversation.cards" }>, "type">;
 
 /** A card that the reader's screen shows whole, or that only says where to answer it. */
@@ -67,7 +66,7 @@ export class OwnerCards {
       ledger: Ledger;
       conversation: ConversationReader;
       /** The cards that wait in a leg now, whether or not its device is connected. */
-      read: (sessionId: string) => readonly OpenCard[];
+      read: (sessionId: string) => readonly ConversationCard[];
       isConnected: (sessionId: string) => boolean;
       listeners: () => Iterable<CardListener>;
       onError?: ((error: unknown) => void) | undefined;
@@ -178,7 +177,7 @@ export class OwnerCards {
   }
 
   /** Nothing of a card with a secret goes to the others, because a part could pass for all of it. */
-  #seenBy(reader: CardListener, card: OpenCard): Seen | undefined {
+  #seenBy(reader: CardListener, card: ConversationCard): Seen | undefined {
     const { sessionId, cardId, taskId } = card;
     const isWhole = this.options.conversation.showsTask(reader, sessionId, taskId);
     if (isWhole === undefined) return;

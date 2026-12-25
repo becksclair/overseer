@@ -272,6 +272,7 @@ import {
   phoneDecisionReplyRequestSchema,
   deviceHealthReportSchema,
   phoneInboxWsRequestSchema,
+  type PhoneInboxItem,
   type PhoneInboxSnapshot,
   type PhoneInboxWsResponse,
   phoneDecisionReplyResponseSchema,
@@ -304,6 +305,8 @@ import {
   callBriefRequestSchema,
   type CardDecision,
   conversationAnswerSchema,
+  conversationAttentionSchema,
+  type ConversationCard,
   type ConversationCardsMessage,
   conversationSeenSchema,
   type CallCostUpdatedControlMessage,
@@ -341,9 +344,10 @@ import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-so
 import { createVoicePreviewer, type GenerateVoicePreview } from "./voice-preview.ts";
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import { handleObjectiveRoute, matchObjectiveRoute } from "./objective-routes.ts";
+import { CardAlerts, type CardAlertTiming } from "./card-alerts.ts";
 import { cardAnswer, type CardAnswer, createCardAnswers } from "./card-answers.ts";
 import { createConversationFeed } from "./conversation-feed.ts";
-import { answeredCard, type CardListener, type OpenCard, OwnerCards } from "./owner-cards.ts";
+import { answeredCard, type CardListener, OwnerCards } from "./owner-cards.ts";
 import type { ConversationReader, Reader } from "./conversation-reader.ts";
 import { handleConversationRoute, matchConversationRoute } from "./conversation-routes.ts";
 import { readableConversation } from "./main-conversation.ts";
@@ -662,8 +666,9 @@ export type ControlServiceOptions = {
   onPluginApproval?: (change: PluginApprovalChange) => void;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
   onApprovalScreen?: (sessionId: string) => void;
-  /** The cards that wait in a session may have changed. */
-  onCards?: (sessionId: string) => void;
+  /** The sessions with a call that is up, starting or reconnecting. */
+  callsUp?: () => readonly string[];
+  cardAlertTiming?: CardAlertTiming;
   /** A reminder's card has gone up for a tool that waits on it, or has come to something. */
   onReminderCard?: (
     card: ReminderCardReport & { sessionId: string; taskId: string; approvalId: string },
@@ -917,6 +922,8 @@ const MOVES_CARDS: ReadonlySet<EventEnvelope["type"]> = new Set([
   "HistoryDeleted",
 ]);
 
+/** Nobody's, so it holds no part of the conversation. */
+const NO_DEVICE: Reader = { deviceId: "" };
 const readerOf = (auth: AuthPrincipal): Reader =>
   auth.kind === "device" ? { deviceId: auth.deviceId } : {};
 const sessionCallMessage = (sessionId: string, call: SessionCall) =>
@@ -959,6 +966,16 @@ function splitInboxSnapshot(
     })),
     { snapshot: { ...snapshot, items: last } },
   ];
+}
+
+/** An open phone app posts what is unread here as notifications. */
+function withoutItems(
+  snapshot: PhoneInboxSnapshot,
+  leaveOut: (item: PhoneInboxItem) => boolean,
+): PhoneInboxSnapshot {
+  const items = snapshot.items.filter((item) => !leaveOut(item));
+  const unreadCount = items.filter(({ state }) => state === "unread").length;
+  return { ...snapshot, items, unreadCount };
 }
 
 const privateJson = (value: unknown) =>
@@ -1763,6 +1780,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         .filter(({ deviceId }) => receivesErrands(deviceId))
         .map(({ deviceId }) => ({ deviceId, token: handoffs.tokenForDevice(deviceId) })),
     push: options.phoneInboxPush,
+    isFor: (item, deviceId) => cardAlerts.isFor(item, deviceId),
     takeDownDelayMs: options.phoneInboxTakeDownDelayMs,
     onError: options.onError,
   });
@@ -2117,7 +2135,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
   const cardOwner = (sessionId: string) => daemonToolOwner(sessionId) ?? awayContext(sessionId);
   /** The cards that wait in a session now, whether or not the device that holds it is connected. */
-  function openCards(sessionId: string): OpenCard[] {
+  function openCards(sessionId: string): ConversationCard[] {
     const owner = isOwnersSession(sessionId) ? cardOwner(sessionId) : undefined;
     if (!owner) return [];
     const { connectionEpoch } = owner;
@@ -2133,7 +2151,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ].flatMap(({ kind, card }) => {
       if (card?.state !== "pending") return [];
       const cardId = "draftId" in card ? card.draftId : card.approvalId;
-      return { sessionId, connectionEpoch, cardId, taskId: card.taskId, kind, card } as OpenCard;
+      return {
+        sessionId,
+        connectionEpoch,
+        cardId,
+        taskId: card.taskId,
+        kind,
+        card,
+      } as ConversationCard;
     });
     const taskId = scope?.taskId;
     const request = taskId && ledger.projectedTaskRequest(sessionId, taskId);
@@ -2141,7 +2166,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     const { kind, requestId: cardId, event } = request;
     return [
       ...daemonCards,
-      { sessionId, connectionEpoch, cardId, taskId, kind, card: event.payload } as OpenCard,
+      { sessionId, connectionEpoch, cardId, taskId, kind, card: event.payload } as ConversationCard,
     ];
   }
   const ownerCards =
@@ -2164,8 +2189,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
   /** The same for a change that the device which holds the session hears of by itself. */
   function cardsMoved(sessionId: string): void {
     ownerCards?.changed(sessionId);
-    options.onCards?.(sessionId);
+    cardAlerts.changed(sessionId);
   }
+  const cardAlerts = new CardAlerts({
+    ledger,
+    read: openCards,
+    isShared: ({ sessionId, taskId }) =>
+      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === true,
+    isOnOlderApp(sessionId) {
+      const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+      return !!socket && !socket.data.conversationCards;
+    },
+    phone: () =>
+      options.phoneInboxPush &&
+      ledger
+        .androidDevices()
+        .find(({ deviceId }) => receivesErrands(deviceId) && handoffs.tokenForDevice(deviceId))
+        ?.deviceId,
+    callsUp: () => options.callsUp?.() ?? [],
+    onChange: () => inboxDelivery.wake(),
+    onError: options.onError,
+    ...options.cardAlertTiming,
+  });
 
   const answerCard = createCardAnswers({
     drafts,
@@ -2685,6 +2730,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       notifyDecisionWaiters();
       ownerCards?.refresh();
+      cardAlerts.revoked(deviceId);
       return json(revoked);
     } catch (error) {
       return requestFailure(error, "invalid_request");
@@ -4168,7 +4214,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
           recipientId = `desktop:${desktop.data}`;
         }
         const ack = url.pathname !== alertPath;
-        if (!ack && request.method === "GET")
+        if (!ack && request.method === "GET") {
+          const idle = z.coerce
+            .number()
+            .nonnegative()
+            .safeParse(url.searchParams.get("idle") ?? NaN);
+          cardAlerts.asked(recipientId, {
+            showsCards: url.searchParams.get("cards") === "1",
+            idleMs: idle.data && idle.data * 1_000,
+          });
           return json({
             ...inboxDelivery.fetch(recipientId),
             // What the iPad schedules by itself, and how it tells which of it has come due.
@@ -4179,6 +4233,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               scheduled: ledger.reminders.upcoming(SCHEDULED_ALERTS),
             }),
           });
+        }
         if (ack && request.method === "POST") {
           let body: unknown;
           try {
@@ -5579,6 +5634,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           });
           notifyDecisionWaiters();
           if (!closed) {
+            cardAlerts.gone(socket);
             cardsChanged(closedData.sessionId);
             options.onApprovalScreen?.(closedData.sessionId);
           }
@@ -6457,7 +6513,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     data.phoneUnlock === challenge,
                 );
                 if (challenge) data.phoneUnlock = challenge;
-                for (const part of splitInboxSnapshot(store.getInboxSnapshot()))
+                const { deviceId } = data.principal;
+                const isAlertElsewhere = (item: PhoneInboxItem) =>
+                  item.state === "unread" && !cardAlerts.isFor(item, deviceId);
+                for (const part of splitInboxSnapshot(
+                  withoutItems(store.getInboxSnapshot(), isAlertElsewhere),
+                ))
                   send({
                     ...envelope,
                     ok: true,
@@ -6573,6 +6634,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const command = parseCommandEnvelope(sent);
             commandId = command.commandId;
             await answerElsewhere(socket, command, lookup);
+            return;
+          }
+          if (value?.type === "conversation.attention") {
+            const attention = conversationAttentionSchema.parse(value);
+            const listener = cardListener(socket);
+            if (listener) cardAlerts.attention(socket, listener.deviceId, attention);
             return;
           }
           if (value?.type === "session.call.brief") {
@@ -8299,17 +8366,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
     daemonToolScopeForDispatch,
     keptRequestEpoch,
     /** The card of this typed request that waits for its owner, whether or not they are there. */
+    /** Now a card can alert them, or a question that she could have asked on the call. */
+    callEnded: (sessionId: string) => cardAlerts.changed(sessionId),
+    cardsSeen: (sessionId: string, throughSequence: number) =>
+      cardAlerts.seen(sessionId, throughSequence),
+    /** Follows the alerts that an earlier run of the daemon left. */
+    resumeCardAlerts: () => cardAlerts.start(),
     waitingApproval(sessionId: string, taskId: string, dispatchId: string) {
-      const scope = daemonToolScopeForDispatch(sessionId, { taskId, dispatchId });
-      if (scope?.requestEpoch === undefined) return;
-      const active = daemonToolScope(sessionId);
-      const plugin = pluginApprovals.currentCard(scope);
-      const card =
-        plugin?.taskId === taskId
-          ? plugin
-          : active?.dispatchId === dispatchId && daemonTools.currentCard(scope, active);
-      if (!card || card.state !== "pending") return;
-      return { ...card, away: ownerAway(sessionId, dispatchId) };
+      if (keptRequestEpoch(sessionId, dispatchId) === undefined) return;
+      return openCards(sessionId).find(
+        (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
+      )?.card;
     },
     ownerCardNews: (sessionId: string, threadGeneration: number) =>
       pluginApprovals.news(sessionId, threadGeneration),
@@ -8776,6 +8843,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       conversationFeed?.close();
       stopInboxChanges();
       inboxDelivery.close();
+      cardAlerts.close();
       options.desktopAccess?.close();
       options.camera?.closeAll();
       codingApprovals.close();

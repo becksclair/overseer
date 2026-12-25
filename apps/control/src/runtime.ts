@@ -957,7 +957,7 @@ export type OperatorRuntimeOptions = Omit<
   /** Timing of job alerts, shortened in tests. */
   /** How long work that she asked for as she hung up waits for earlier work to finish. */
   lastWordsWaitMs?: number;
-  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number };
+  jobAlertTiming?: { seenWaitMs?: number; startDelayMs?: number; firstWaitMs?: number };
   /** How long a reply waits for the work to finish before it is spoken as a partial result. */
   partialReplyDelayMs?: number;
   /**
@@ -4327,6 +4327,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return undefined;
     });
 
+  /** Whether a call of this session is up, starting or reconnecting. */
+  function isCallUp(sessionId: string): boolean {
+    const connection = openAiConnections.get(sessionId);
+    const creating = creatingOpenAiCalls.get(sessionId);
+    return Boolean(
+      connection?.state === "ready" ||
+      (connection?.pendingMediaReplacement && connection.recovery) ||
+      (creating && !creating.ended),
+    );
+  }
+
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const jobAlerts = new JobAlerts({
     ledger,
@@ -4336,15 +4347,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return options.judgeJob!(input, dispatch ? taskUsageCall(dispatch) : undefined);
         }
       : undefined,
-    callActive: (sessionId) => {
-      const connection = openAiConnections.get(sessionId);
-      const creating = creatingOpenAiCalls.get(sessionId);
-      return Boolean(
-        connection?.state === "ready" ||
-        (connection?.pendingMediaReplacement && connection.recovery) ||
-        (creating && !creating.ended),
-      );
-    },
+    callActive: isCallUp,
     appConnected: (sessionId) => service.appConnected(sessionId),
     workers: (sessionId, jobId) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
@@ -4352,7 +4355,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ? options.brainSubagents.jobWorkers(sessionId, generation, jobId)
         : { running: false, finished: [] };
     },
-    approval: (sessionId, task, dispatch) => service.waitingApproval(sessionId, task, dispatch),
     onError: options.onError,
     ...options.jobAlertTiming,
   });
@@ -4360,7 +4362,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const settleOnHangup = (sessionId: string) => {
     closeQuietLane(sessionId);
     // The caller finishes closing first, so the call no longer counts as up.
-    queueMicrotask(() => jobAlerts.changed(sessionId));
+    queueMicrotask(() => {
+      jobAlerts.changed(sessionId);
+      service.callEnded(sessionId);
+    });
     const connection = openAiConnections.get(sessionId);
     if (connection) delete connection.surroundings;
     try {
@@ -6351,6 +6356,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ledger,
       onSeen: (sessionId, throughSequence) => {
         jobAlerts.seen(sessionId, throughSequence);
+        service.cardsSeen(sessionId, throughSequence);
         for (const tell of seenListeners) tell(sessionId, throughSequence);
       },
       showFiles,
@@ -6487,9 +6493,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
-      onCards: (sessionId) => jobAlerts.changed(sessionId),
+      callsUp: () =>
+        [...new Set([...openAiConnections.keys(), ...creatingOpenAiCalls.keys()])].filter(isCallUp),
+      cardAlertTiming: options.jobAlertTiming,
       onPluginApproval: (change) => {
-        jobAlerts.changed(change.sessionId);
         const connection = openAiConnections.get(change.sessionId);
         if (connection?.state !== "ready" || sessionTrustTier(change.sessionId) !== "owner") return;
         const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
@@ -6528,7 +6535,6 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onApprovalScreen: (sessionId) => {
-        jobAlerts.changed(sessionId);
         const connection = openAiConnections.get(sessionId);
         if (connection)
           noteSendApproval(sessionId, connection).catch((error: unknown) =>
@@ -9762,6 +9768,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       deliverTerminalCallback(terminal).catch((error: unknown) => options.onError?.(error));
   }
   jobAlerts.start();
+  service.resumeCardAlerts();
 
   /** Commit and dispatch a control command the user gave by voice for the active task. */
   const commitVoiceControl = async (

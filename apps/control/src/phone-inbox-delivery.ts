@@ -1,5 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS, type ReminderItem } from "@overseer/protocol";
+import {
+  PHONE_INBOX_DEFAULT_UNREVIEWED_TTL_MS,
+  type PhoneInboxItem,
+  type ReminderItem,
+} from "@overseer/protocol";
 import type { PhoneErrandStore } from "./phone-errand-store.ts";
 
 /**
@@ -52,6 +56,8 @@ export class PhoneInboxDelivery {
       dueReminders?: () => readonly ReminderItem[];
       /** The enrolled phones that may read the owner's errands, with their push tokens. */
       recipients: () => readonly Recipient[];
+      /** Whether an entry alerts this device, and not only another one of the owner's. */
+      isFor?: (item: PhoneInboxItem, deviceId: string) => boolean;
       push?: PhoneInboxPush;
       takeDownDelayMs?: number;
       onError?: (error: unknown) => void;
@@ -72,6 +78,7 @@ export class PhoneInboxDelivery {
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&
+        this.options.isFor?.(item, deviceId) !== false &&
         (item.priority === "high" || item.priority === "critical"),
     );
     return {
