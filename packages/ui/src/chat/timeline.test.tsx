@@ -375,6 +375,13 @@ test("the timeline keeps one card per call, forgets it on clear and yields to th
   expect(ended).toContain("Writing the brief…");
   expect(handle.awaitingCall()).toBe(true);
   expect(ended).not.toContain("On call");
+  // A lost connection never leaves the card writing.
+  handle.stopAwaitingBriefs();
+  expect(await html()).not.toContain("Writing the brief…");
+  expect(handle.awaitingCall()).toBe(false);
+  handle.setCall({ ...started, callId: "call-2" });
+  handle.endLiveCalls({ briefDue: true });
+  expect(await html()).toContain("Writing the brief…");
 
   handle.setThinking("Searching");
   expect(await html()).toContain('class="chat-thinking"');

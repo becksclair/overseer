@@ -10,7 +10,7 @@ import {
   settingsCapabilitiesSchema,
 } from "../packages/protocol/src/index.ts";
 import { installCalls, proveAnalysisStart } from "./halo-analysis-start.mjs";
-import { proveCallCards } from "./halo-call-cards.mjs";
+import { proveCallCards, proveCallsStayInTheirConversation } from "./halo-call-cards.mjs";
 
 const pages = {
   "mobile.invalid": resolve("apps/android/dist"),
@@ -117,12 +117,16 @@ function installDesktop(data) {
     "history.status": data.getSessionCatalogStatus,
   };
   let receive;
+  let dropped;
   let sequence = 10;
   let epoch = 0;
   const session = data.getSessionCatalogPage.sessions[0];
   const qa = (window.qaCall = {
     history: [],
     sent: [],
+    connects: [],
+    hold: undefined,
+    drop: () => dropped(JSON.stringify({ connected: false })),
     receive: (message) => receive(JSON.stringify(message)),
     event: (type, payload, extra) =>
       qa.receive({
@@ -148,7 +152,13 @@ function installDesktop(data) {
       receive = listener;
       return () => {};
     },
-    async connect({ sessionId, provider }) {
+    onStatus: (listener) => {
+      dropped = listener;
+      return () => {};
+    },
+    async connect({ sessionId, provider, afterSequence }) {
+      qa.connects.push({ sessionId, afterSequence });
+      await qa.hold;
       qa.receive({
         type: "session",
         sessionId,
@@ -477,6 +487,7 @@ try {
     theme: theme(desktop),
     picture,
   });
+  await proveCallsStayInTheirConversation(desktop);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "phone, iPad and desktop passed. Screenshots in", output);
 } finally {

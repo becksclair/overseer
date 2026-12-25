@@ -51,6 +51,8 @@ export interface ChatTimelineOptions {
   onPinnedChange?: (pinned: boolean) => void;
   /** Submit an edited `editable-table` card back into the conversation. */
   onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
+  /** Shows what was said without a way to change it or to send it again. */
+  readOnly?: boolean;
   assistantName?: string;
   /** Asks for the missing brief of a call. The changed call arrives through `setCall`. */
   onRetryBrief?: (callId: string) => Promise<void>;

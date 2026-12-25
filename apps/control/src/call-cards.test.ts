@@ -263,7 +263,7 @@ describe("call cards", () => {
       await owner.call("POST");
       host.say("assistant", "Hello?");
       await owner.call("DELETE");
-      await until(() => owner.card()?.endedAt);
+      await until(() => owner.card()?.endedAt && owner.card()!.brief.state !== "writing");
       expect(owner.card()!.brief).toEqual({ state: "none" });
 
       await owner.call("POST");
@@ -272,11 +272,132 @@ describe("call cards", () => {
       await owner.call("DELETE");
       await until(() => owner.card()?.legs[0] === "live_2" && owner.card()!.endedAt);
       expect(owner.card()!.brief).toEqual({ state: "none" });
+      const before = owner.cards().length;
       owner.send({ type: "session.call.brief", sessionId: SESSION, callId: owner.card()!.callId });
-      await until(() => owner.cards().length >= 6);
+      await until(() => owner.cards().length > before);
       expect(host.requests).toEqual([]);
     } finally {
       await stop(host);
+    }
+  });
+
+  test("a call kept out of memory stays out when a restarted daemon recovers it", async () => {
+    const ledger = new Ledger(":memory:");
+    const desktopAttemptId = crypto.randomUUID();
+    const host = await daemon(ledger);
+    const owner = await host.connect();
+    await owner.call("POST", { desktopAttemptId });
+    talk(host);
+    new CallRecords(ledger.database).exclude(SESSION);
+    await host.runtime.close();
+
+    // The new daemon no longer knows what the old one excluded.
+    const next = await daemon(ledger);
+    try {
+      const back = await next.connect("resume");
+      await back.call("POST", { desktopAttemptId });
+      next.say("user", "Book the ferry then.");
+      next.say("assistant", "Booked for nine.");
+      await back.call("DELETE", { desktopAttemptId });
+      await until(() => back.card()?.legs.length === 2 && back.card()!.endedAt);
+      expect(back.card()!.brief).toEqual({ state: "none" });
+      expect(next.requests).toEqual([]);
+      expect(next.runtime.callEpisodes.listRecent()).toEqual([]);
+    } finally {
+      await next.runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("leaving memory keeps the briefs that were already written", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+      host.exclude(SESSION);
+      new CallRecords(host.ledger.database).exclude(SESSION);
+      expect((await host.connect("resume")).card()!.brief).toEqual({ state: "ready", text: BRIEF });
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a late retry never replaces the brief of a call that recovered since", async () => {
+    const ledger = new Ledger(":memory:");
+    const desktopAttemptId = crypto.randomUUID();
+    const host = await daemon(ledger);
+    const owner = await host.connect();
+    await owner.call("POST", { desktopAttemptId });
+    talk(host);
+    await host.runtime.close();
+
+    const next = await daemon(ledger);
+    const late = Promise.withResolvers<void>();
+    try {
+      const back = await next.connect("resume");
+      next.replyWith(async () => {
+        await late.promise;
+        return { summary: RECAP, ownerBrief: "Only the first half." };
+      });
+      back.send({ type: "session.call.brief", sessionId: SESSION, callId: desktopAttemptId });
+      await until(() => next.requests.length === 1);
+
+      next.replyWith(written);
+      await back.call("POST", { desktopAttemptId });
+      next.say("user", "Book the ferry then.");
+      next.say("assistant", "Booked for nine.");
+      await back.call("DELETE", { desktopAttemptId });
+      await until(() => back.card()?.brief.state === "ready");
+      const before = back.cards().length;
+      late.resolve();
+      await until(() => back.cards().length > before);
+      expect(back.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+    } finally {
+      await next.runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a brief covers the work of its own call, also across a restart", async () => {
+    const ledger = new Ledger(":memory:");
+    const desktopAttemptId = crypto.randomUUID();
+    const typedTask = (epoch: number, title: string) =>
+      ledger.appendEvent(SESSION, epoch, {
+        eventId: crypto.randomUUID(),
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskAccepted",
+        taskId: `task-${title}`,
+        payload: { title },
+      });
+    const host = await daemon(ledger);
+    const owner = await host.connect();
+    typedTask(owner.epoch, "Before the call");
+    await Bun.sleep(5);
+    await owner.call("POST", { desktopAttemptId });
+    talk(host);
+    typedTask(owner.epoch, "In the first half");
+    await host.runtime.close();
+
+    const next = await daemon(ledger);
+    try {
+      const back = await next.connect("resume");
+      await back.call("POST", { desktopAttemptId });
+      next.say("user", "Book the ferry then.");
+      next.say("assistant", "Booked for nine.");
+      typedTask(back.epoch, "In the second half");
+      await back.call("DELETE", { desktopAttemptId });
+      await until(() => back.card()?.brief.state === "ready");
+      expect(next.requests).toHaveLength(1);
+      expect(next.requests[0]).toContain("In the first half");
+      expect(next.requests[0]).toContain("In the second half");
+      expect(next.requests[0]).not.toContain("Before the call");
+    } finally {
+      await next.runtime.close();
+      ledger.close();
     }
   });
 

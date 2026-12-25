@@ -613,6 +613,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   let effectiveOptions: ChatTimelineOptions = options;
   let serial = 0;
   let reportedPinned = true;
+  let reportedLatest = true;
   let thinking: string | undefined;
   let onStage = false;
   let hydrated = false;
@@ -623,10 +624,18 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
   const chat = createFollower(container, reportPinned);
   const reading = () => (opened && !opened.leaving ? opened : undefined);
   const shown = () => reading()?.follower ?? chat;
+  /** Whether the newest row is in view. An open transcript shows it only during its call. */
+  function atLatest() {
+    const reader = reading();
+    return shown().pinned() && !(reader && calls.get(reader.callId)?.endedAt);
+  }
+  /** Also reports going back to the chat from the end of a transcript, which was pinned as well. */
   function reportPinned() {
     const next = shown().pinned();
-    if (next === reportedPinned) return;
+    const latest = atLatest();
+    if (next === reportedPinned && latest === reportedLatest) return;
     reportedPinned = next;
+    reportedLatest = latest;
     options.onPinnedChange?.(next);
     if (!options.onPinnedChange) render();
   }
@@ -723,7 +732,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
                   rows={callTranscript(rows, call)}
                   calls={[]}
                   empty={call.endedAt ? "Nothing was said on this call." : "Nothing said yet."}
-                  options={{ ...effectiveOptions, composer: undefined }}
+                  options={{ ...effectiveOptions, composer: undefined, readOnly: true }}
                   follow={opened.follower.follow}
                   jump={opened.follower.jump}
                   pinned={opened.follower.pinned()}
@@ -795,10 +804,25 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
     /** Whether a card still waits for the daemon: for its call to end, or for its brief. */
     awaitingCall: () =>
       Array.from(calls.values()).some((call) => !call.endedAt || call.brief.state === "writing"),
-    /** Their voice stopped here. The daemon's own account replaces this once it is reachable. */
-    endLiveCalls() {
+    /**
+     * Their voice stopped here. The daemon's own account replaces this once it is reachable, and
+     * `briefDue` says that it will be asked for.
+     */
+    endLiveCalls({ briefDue = false } = {}) {
       for (const call of calls.values())
-        if (!call.endedAt) calls.set(call.callId, { ...call, endedAt: new Date().toISOString() });
+        if (!call.endedAt)
+          calls.set(call.callId, {
+            ...call,
+            endedAt: new Date().toISOString(),
+            ...(briefDue && { brief: { state: "writing" } }),
+          });
+      render();
+    },
+    /** The daemon is out of reach, so a brief it still writes has to be asked for again. */
+    stopAwaitingBriefs() {
+      for (const call of calls.values())
+        if (call.brief.state === "writing")
+          calls.set(call.callId, { ...call, brief: { state: "missing" } });
       render();
     },
     /** `onStage`: the call stage shows this status, so the transcript does not repeat it. */
@@ -832,11 +856,7 @@ export function mountChatTimeline(container: HTMLElement, options: ChatTimelineO
       chat.reset();
       render();
     },
-    /** Whether the newest row is in view. An open transcript shows it only during its call. */
-    atLatest() {
-      const reader = reading();
-      return shown().pinned() && !(reader && calls.get(reader.callId)?.endedAt);
-    },
+    atLatest,
     jumpToLatest: () => shown().jump(),
     destroy() {
       disposed = true;

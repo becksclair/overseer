@@ -70,6 +70,16 @@ test("renders a valid editable-table fence as an interactive card and keeps inva
   expect(html).toContain('aria-label="Row 1, Column 1"');
   expect(html).toContain(">Submit to Kate</button>");
 
+  // A call's transcript shows the same table without a way to edit or send it.
+  const readOnly = renderToStaticMarkup(
+    <ChatMarkdown
+      row={{ role: "assistant", text: "```editable-table\n| Task |\n| --- |\n| Draft |\n```" }}
+      options={{ readOnly: true }}
+    />,
+  );
+  expect(readOnly).toContain("<td>Draft</td>");
+  expect(readOnly).not.toMatch(/<input|Submit/);
+
   const invalid = render("```editable-table\nnot a table\n```");
   expect(invalid).not.toContain("editable-table-card");
   expect(invalid).toContain("Copy code");

@@ -165,4 +165,61 @@ export async function proveCallCards(page, { open, press, picture, theme }) {
   await press(view.getByRole("button", { name: "Back to the chat" }));
   await view.waitFor({ state: "detached" });
   await chat.getByText("Typed during the call").waitFor();
+
+  // A result that arrives behind a finished transcript is seen once the owner goes back to it.
+  await receive(call("live", ["leg-4"], 236, 240, { state: "ready", text: "You said hello." }));
+  await live.getByText("You said hello.").waitFor();
+  await chat.evaluate((element) => (element.scrollTop = element.scrollHeight));
+  await page.waitForTimeout(80);
+  await press(live.locator(".chat-call-open"));
+  await view.waitFor();
+  const seen = () =>
+    page.evaluate(() =>
+      Math.max(
+        ...window.qaCall.sent
+          .filter((item) => item.type === "ClientAck" && item.payload.seen)
+          .map((item) => item.payload.throughSequence),
+      ),
+    );
+  await event(typed("The timetable did not change.", 241, "assistant"));
+  await page.waitForTimeout(200);
+  const behind = await seen();
+  await press(view.getByRole("button", { name: "Back to the chat" }));
+  await view.waitFor({ state: "detached" });
+  await page.waitForTimeout(200);
+  assert.equal(await seen(), behind + 1, "Going back to the chat shows its newest result");
+}
+
+/** The desktop app keeps one connection, and moves it between conversations. */
+export async function proveCallsStayInTheirConversation(page) {
+  const cards = page.locator(".chat-timeline .chat-call");
+  const { call } = conversation();
+  const failed = page.locator('[data-call-id="failed"]');
+  await page.evaluate(
+    (item) => window.qaCall.receive(item),
+    call("failed", ["leg-3"], 120, 124, { state: "writing" }),
+  );
+  await failed.getByText("Writing the brief…").waitFor();
+  await page.evaluate(() => window.qaCall.drop());
+  await failed.getByRole("button", { name: "Try again" }).waitFor();
+
+  // A connection that opens after the owner started a new conversation brings nothing into it.
+  const connects = await page.evaluate(() => window.qaCall.connects.length);
+  await page.evaluate(() => {
+    window.qaCall.hold = new Promise((resolve) => (window.qaCall.release = resolve));
+  });
+  await failed.getByRole("button", { name: "Try again" }).click();
+  await page.waitForFunction((count) => window.qaCall.connects.length > count, connects);
+  await page.evaluate(() => document.querySelector("#new-session").click());
+  assert.equal(await cards.count(), 0);
+  await page.evaluate(() => window.qaCall.release());
+  await page.waitForTimeout(300);
+  assert.equal(await cards.count(), 0, "Calls of another conversation stay out of a new one");
+  assert.equal(await page.locator(".chat-timeline [data-row-id]").count(), 0);
+
+  // Coming back for its results fetches the whole conversation, not only what is new.
+  await page.getByRole("button", { name: "Sessions", exact: true }).click();
+  await page.getByRole("button", { name: "Check results", exact: true }).click();
+  await cards.first().waitFor({ state: "attached" });
+  assert.equal(await page.evaluate(() => window.qaCall.connects.at(-1).afterSequence), 0);
 }

@@ -180,6 +180,7 @@ import {
   voiceTurnId,
   voiceTurnLeg,
   type VoiceSettings,
+  type SessionCall,
 } from "@overseer/protocol";
 import type {
   OperatorAction,
@@ -422,6 +423,9 @@ const quietContextKey = (conversation: string): string =>
   createHash("sha256").update(conversation.replace(/\s+/gu, " ").trim()).digest("hex");
 
 type CallIdentity = Pick<FunctionCall, "voiceSessionId" | "providerSessionId">;
+
+/** Bounds one call of a conversation that goes on. */
+type CallBounds = { startedAt: string; endedAt: string; throughSequence?: number };
 
 type CallLocality = {
   locality: string;
@@ -1774,8 +1778,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     phoneCallTools?: OperatorToolBinding;
     phoneObservation?: PhoneCallObservation;
     pendingMediaReplacement?: boolean;
-    /** When the media dropped, until a new leg replaces it or the call ends. */
-    lostAtMs?: number;
+    /** Runs from when the media dropped until the call ends or can no longer recover. */
+    recovery?: ReturnType<typeof setTimeout>;
     capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
     surroundings?: CallSurroundings;
@@ -1819,9 +1823,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const liveCallId = (sessionId: string) => {
     const connection = openAiConnections.get(sessionId);
     if (!connection) return;
-    const recovering =
-      connection.lostAtMs !== undefined && Date.now() - connection.lostAtMs < CALL_RECOVERY_MS;
-    return connection.state === "ready" || recovering ? callIdForUsage(connection) : undefined;
+    return connection.state === "ready" || connection.recovery
+      ? callIdForUsage(connection)
+      : undefined;
   };
   /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
   const mayBriefSession = (sessionId: string) => {
@@ -1858,14 +1862,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
     }
   };
-  /** The card waits for a recovery, and shows the call as ended if none comes. */
+  /** The call waits for a recovery. If none comes, its card shows it as ended and alerts go out. */
   const callMediaLost = (sessionId: string, connection: OpenAiConnection) => {
-    connection.lostAtMs = Date.now();
-    const callId = callIdForUsage(connection);
-    setTimeout(() => publishCall(sessionId, callId), CALL_RECOVERY_MS).unref?.();
+    clearTimeout(connection.recovery);
+    connection.recovery = setTimeout(() => {
+      delete connection.recovery;
+      publishCall(sessionId, callIdForUsage(connection));
+      jobAlerts.changed(sessionId);
+    }, CALL_RECOVERY_MS);
+    connection.recovery.unref?.();
   };
   const endCallCard = (sessionId: string, connection: OpenAiConnection, briefDue: boolean) => {
-    delete connection.lostAtMs;
+    clearTimeout(connection.recovery);
+    delete connection.recovery;
     const callId = callIdForUsage(connection);
     try {
       callRecords.end(
@@ -2081,19 +2090,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
     }
   };
-  /** What was said and worked on in one call. `through` bounds a call that others followed. */
+  /** What was said and worked on in one call. Work that began in it is followed past its end. */
   const callConversation = (
     sessionId: string,
     legs: ReadonlySet<string>,
-    startedAt: string | undefined,
-    through: { sequence?: number; at?: string } = {},
+    { startedAt, endedAt, throughSequence }: CallBounds,
   ) => {
     const turns: CallEpisodeTurnInput[] = [];
     const tasksById = new Map<string, CallEpisodeTaskInput>();
     const excludedTaskIds = new Set<string>();
-    const startedAtMs = startedAt ? Date.parse(startedAt) : 0;
+    const askedInCall = new Map<string, boolean>();
+    /** Last words can ask for work after the call closed, so what was asked aloud goes by its leg. */
+    const wasAskedInCall = (id: string) => {
+      let asked = askedInCall.get(id);
+      if (asked === undefined) {
+        const delegation = ledger.delegationForTask(sessionId, id);
+        asked = delegation !== null && legs.has(delegation.providerSessionId);
+        askedInCall.set(id, asked);
+      }
+      return asked;
+    };
     for (const event of ledger.replay(sessionId, 0).events) {
-      if (through.sequence !== undefined && event.sequence > through.sequence) break;
+      if (throughSequence !== undefined && event.sequence > throughSequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
         excludedTaskIds.add(event.taskId);
         tasksById.delete(event.taskId);
@@ -2114,10 +2132,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       } else if (
         event.taskId &&
         !excludedTaskIds.has(event.taskId) &&
-        (!Number.isFinite(startedAtMs) ||
-          startedAtMs <= 0 ||
-          Date.parse(event.createdAt) >= startedAtMs - 1_000) &&
-        (tasksById.has(event.taskId) || !through.at || event.createdAt <= through.at)
+        (tasksById.has(event.taskId) ||
+          (event.createdAt >= startedAt && event.createdAt <= endedAt) ||
+          wasAskedInCall(event.taskId))
       ) {
         const existing = tasksById.get(event.taskId) ?? { status: "accepted" };
         if (event.type === "TaskAccepted") {
@@ -2189,22 +2206,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const gen = ledger.operatorGeneration(sessionId);
     if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration)) return;
     const callId = callIdForUsage(connection);
+    if (callRecords.isPrivate(sessionId, callId)) return;
+    // A call that outlived a daemon restart began before this connection, and has legs it never saw.
+    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    const startedAt = call?.startedAt ?? connection.startedAtIso;
+    const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const conversation = callConversation(
       sessionId,
       new Set([
         connection.providerSessionId,
         ...(connection.providerSessionIds ?? []),
-        // A call that outlived a daemon restart also has legs this connection never saw.
-        ...(sessionCalls(sessionId).find((call) => call.callId === callId)?.legs ?? []),
+        ...(call?.legs ?? []),
       ]),
-      connection.startedAtIso,
-      { sequence: connection.closedThroughSequence },
+      { startedAt: startedAt ?? "", endedAt, throughSequence: connection.closedThroughSequence },
     );
-    const endedAt = new Date(connection.closedAtMs ?? Date.now()).toISOString();
     const baseline = buildDeterministicCallEpisode({
       voiceSessionId: sessionId,
       providerSessionId: connection.providerSessionId,
-      startedAt: connection.startedAtIso ?? conversation.turns[0]?.createdAt ?? endedAt,
+      startedAt: startedAt ?? conversation.turns[0]?.createdAt ?? endedAt,
       endedAt,
       deviceKind: connection.callDevice?.kind,
       registerArc: endingRegister ?? "friendly",
@@ -2243,15 +2262,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (gen && options.isSessionExcludedFromHindsight?.(sessionId, gen.threadGeneration))
           return;
         saveIndexedEpisode(refined.episode, connection);
-        // A leg that recovered meanwhile has more to tell, and its own brief to come.
-        const current = openAiConnections.get(sessionId);
-        const resumed =
-          current && current !== connection && callIdForUsage(current) === usageCall.logicalCallId;
-        if (refined.ownerBrief && !resumed)
-          callRecords.saveBrief(sessionId, callId, refined.ownerBrief);
+        if (refined.ownerBrief && call) saveCallBrief(sessionId, call, refined.ownerBrief);
       })
       .catch(() => undefined);
     trackRefine(job, usageCall);
+  };
+  /** Saves what was written about these legs, unless the call recovered since and has more to tell. */
+  const saveCallBrief = (sessionId: string, { callId, legs }: SessionCall, brief: string) => {
+    const call = sessionCalls(sessionId).find((item) => item.callId === callId);
+    if (call?.legs.join() === legs.join()) callRecords.saveBrief(sessionId, callId, brief);
   };
   /** Writes the brief a call is missing. It changes only the card, never her own recap. */
   const retryCallBrief = (sessionId: string, callId: string) => {
@@ -2261,8 +2280,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       publishCall(sessionId, callId);
       return;
     }
-    const conversation = callConversation(sessionId, new Set(call.legs), call.startedAt, {
-      at: call.endedAt,
+    const conversation = callConversation(sessionId, new Set(call.legs), {
+      startedAt: call.startedAt,
+      endedAt: call.endedAt,
     });
     const baseline = buildDeterministicCallEpisode({
       voiceSessionId: sessionId,
@@ -2287,7 +2307,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     })
       .then((refined) => {
         if (refined?.ownerBrief && !closing && mayBriefSession(sessionId))
-          callRecords.saveBrief(sessionId, callId, refined.ownerBrief);
+          saveCallBrief(sessionId, call, refined.ownerBrief);
       })
       .catch(() => undefined);
     trackRefine(job, usageCall);
@@ -3857,7 +3877,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const creating = creatingOpenAiCalls.get(sessionId);
       return Boolean(
         connection?.state === "ready" ||
-        connection?.pendingMediaReplacement ||
+        (connection?.pendingMediaReplacement && connection.recovery) ||
         (creating && !creating.ended),
       );
     },

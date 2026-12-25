@@ -85,11 +85,25 @@ export class CallRecords {
       .run(endedAt, Number(isPrivate), sessionId, callId);
   }
 
-  /** The session left memory, so none of its calls may be summarized any more. */
+  /**
+   * The session left memory, so nothing more may be written about its calls. What was written before
+   * stays: opening one secret leaves memory too, and must not cost a long conversation its briefs.
+   */
   exclude(sessionId: string) {
     this.#database
       .query("UPDATE call_records SET private = 1 WHERE voice_session_id = ?")
       .run(sessionId);
+  }
+
+  /** Whether a call was kept out of memory. A daemon that restarted knows it only from here. */
+  isPrivate(sessionId: string, callId: string): boolean {
+    return (
+      this.#database
+        .query(
+          "SELECT 1 FROM call_records WHERE voice_session_id = ? AND call_id = ? AND private = 1",
+        )
+        .get(sessionId, callId) !== null
+    );
   }
 
   /** Gives a call from before this table a record, so that its brief can be saved. */
@@ -102,10 +116,13 @@ export class CallRecords {
       .run(sessionId, call.callId, call.startedAt, call.endedAt);
   }
 
-  /** Does nothing once the session was deleted, even if its ID was used again. */
+  /** Does nothing for a private call, or once the session was deleted. */
   saveBrief(sessionId: string, callId: string, brief: string) {
     this.#database
-      .query("UPDATE call_records SET brief = ? WHERE voice_session_id = ? AND call_id = ?")
+      .query(`
+        UPDATE call_records SET brief = ?
+        WHERE voice_session_id = ? AND call_id = ? AND private = 0
+      `)
       .run(brief, sessionId, callId);
   }
 
@@ -206,10 +223,10 @@ function briefOf(
   // The baseline recap quotes lines, so only one the Brain wrote can stand in for a brief.
   const saved = record ? record.brief : episode?.source === "synthesized" ? episode.summary : null;
   if (saved) return { state: "ready", text: saved };
+  if (!now.canWrite || record?.private) return { state: "none" };
+  // Before the count: the last words of the call may still be on their way.
+  if (now.writing(callId)) return { state: "writing" };
   // An older call without a recap may have been kept out of memory. Nothing recorded why.
-  const possible = record
-    ? !record.private && userTurns > 0 && turns > 1
-    : episode !== undefined && userTurns > 0 && turns > 1;
-  if (!possible || !now.canWrite) return { state: "none" };
-  return { state: now.writing(callId) ? "writing" : "missing" };
+  const possible = (record ?? episode) !== undefined && userTurns > 0 && turns > 1;
+  return { state: possible ? "missing" : "none" };
 }
