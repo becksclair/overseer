@@ -643,6 +643,46 @@ test("a closed answer begins with its first words, and shows a sign for links an
   }
 });
 
+test("a window that gets smaller stays at the end, and only the reader leaves it", async () => {
+  const listeners = new Set<() => void>();
+  const container = {
+    textContent: "",
+    classList: { add() {}, remove() {} },
+    addEventListener: (type: string, listener: () => void) =>
+      type === "scroll" && listeners.add(listener),
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ top: 0, bottom: 400 }),
+    clientHeight: 400,
+    scrollHeight: 1_000,
+    scrollTop: 0,
+  };
+  const scrolled = () => listeners.forEach((listener) => listener());
+  renderedElements.length = 0;
+  const handle = mountChatTimeline(container as unknown as HTMLElement);
+  await Promise.resolve();
+  const { follower } = (renderedElements.at(-1) as React.ReactElement<{ follower: Follower }>)
+    .props;
+  follower.follow();
+  expect(container.scrollTop).toBe(600);
+
+  // The browser tells about that move only once the window is smaller again.
+  container.clientHeight = 300;
+  scrolled();
+  expect(follower.pinned()).toBe(true);
+  follower.follow();
+  expect(container.scrollTop).toBe(700);
+
+  container.scrollTop = 500;
+  scrolled();
+  expect(follower.pinned()).toBe(false);
+  container.scrollTop = 700;
+  scrolled();
+  expect(follower.pinned()).toBe(true);
+  handle.destroy();
+});
+
 test("opening an answer keeps it in place, and closing it follows the chat again", async () => {
   const container = {
     textContent: "",
