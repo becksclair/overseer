@@ -215,7 +215,7 @@ export type OpenAiLivePrompts = {
   readonly acknowledgeUnknown: string;
   readonly steerFailed: string;
   readonly delegateFailed: string;
-  readonly delegateHeldByApproval: string;
+  readonly delegateHeldByApproval: (isElsewhere: boolean) => string;
   readonly workStarted: string;
 };
 
@@ -688,8 +688,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   steerFailed:
     "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done.",
   delegateFailed: "That request could not be started.",
-  delegateHeldByApproval:
-    "That request could not be started, because earlier work is waiting for her approval on her phone or tablet. Tell her so in a few words, and that she can ask again once she has answered it there.",
+  delegateHeldByApproval: (isElsewhere) =>
+    `That request could not be started, because earlier work is waiting for her approval on a card. ${isElsewhere ? "Because of a secret, the card opens only on the device she asked from, not on this one" : "The card is in the conversation on the device she is using, too"}. Tell her so in a few words, and that she can ask again once she has answered it.`,
   workStarted:
     "Work on her last request has now started. Do not state its result until it is reported.",
 };

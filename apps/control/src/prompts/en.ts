@@ -52,12 +52,13 @@ export interface ControlPrompts {
   readonly terminalResultResponseInstructions: string;
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /**
-   * State of the approval card on the owner's screen, for a voice model that cannot see it. `toSay`:
+   * State of an approval card, for a voice model that cannot see it. Every device of the owner with
+   * the app open shows it, or `onlyHere` just the one that asked, because of a secret. `toSay`:
    * worded for her to say at the next pause, when what the owner approved did not come about. With
    * "new card", another one for the same is up by then.
    */
   readonly approvalCardBrief: (
-    change: PluginApprovalChange,
+    change: PluginApprovalChange & { onlyHere?: boolean },
     toSay?: "no card" | "new card",
   ) => string;
   /** Goes ahead of a result whose author did not know yet what came of a card. */
@@ -214,7 +215,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
   terminalResultResponseInstructions:
     "The input is trusted structured status, not a user request. Tell the user what came of it the way you would in conversation: briefly, in the first person, leading with the answer itself. Do not announce a status label such as 'task completed' or 'verification passed', and mention checks only when the input reports them. Do not mention or attribute it to a backend, operator, handoff, delegation, tool, component, agent, or internal role. Do not add any facts absent from the input.",
   watchedUpdateBrief: (source, kind, detail) => `Watched ${source} update (${kind}): ${detail}`,
-  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier }, toSay) =>
+  approvalCardBrief: ({ plugin, tool, sendsMessage, to, state, earlier, onlyHere }, toSay) =>
     withQuotedTitle(to ?? "", (quoted) => {
       const subject = sendsMessage
         ? `the message ${to ? `to ${quoted} ` : ""}through ${quotedLabel(plugin)}`
@@ -237,7 +238,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
               unreadable: unsure,
               unknown: unsure,
             }[earlier];
-          return `Waiting for an answer: an approval card with ${subject}, in full, is on the owner's screen. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}. This is a new question, still unanswered: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
+          return `Waiting for an answer: an approval card with ${subject}, in full, is open ${onlyHere ? "only on this device, because of a secret" : "wherever they have Overseer open"}. ${undone} Only the buttons on the card can approve it, a spoken yes cannot.${before ? ` They approved an earlier card for the same, and ${before}. This is a new question: you hear of an answer at once. A tap they speak of was on the earlier card.` : ""}`;
         }
         case "approved":
           return `The owner approved the card with ${subject}. It is under way and whether it worked is not known yet.`;
@@ -262,6 +263,8 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "The result that comes now was written before its author knew the latest about the approval card. Where they differ, what you were told about the card is what holds.",
   blockedSendNote: (senders, screen) => {
     const fact = {
+      later:
+        "first waits for the owner's approval on a card in the Overseer app, which none of their devices has open now. The card opens on the first one that does",
       no_screen:
         "cannot go out for now: it needs the owner's approval on a card in the Overseer app, and no connected screen can show one",
       outdated_app:
@@ -276,12 +279,14 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
       ? " Preparing a draft takes no approval."
       : "";
     const rule = (message: string) =>
-      `${message} needs the owner's approval on a screen: a card with the exact message opens there once it is ready. Only its buttons approve it, a spoken yes cannot.${draft}`;
+      `${message} needs the owner's approval: once it is ready, a card with the exact message opens on every device of theirs with Overseer open. Only its buttons approve it, a spoken yes cannot.${draft}`;
     switch (screen) {
       case "ready":
         return `${rule(`Every message through ${names}`)} A connected screen can show the card now.`;
+      case "later":
+        return `${rule(`Every message through ${names}`)} None has it open now, so the card waits, for up to an hour, for the first one that does. The owner may not realise this.`;
       case "no_screen":
-        return `No message can go out through ${names} now, because no connected screen can show an approval card. ${rule("Each one")} No card waits for later: once Overseer is open on a screen that can show it, the send has to be asked for again. The owner may not realise this when asking, and otherwise finds out only when the work ends.`;
+        return `No message can go out through ${names} now, because no connected screen can show an approval card. ${rule("Each one")} No card waits for later: once Overseer is open on a screen that can show it, the send has to be asked for again. The owner may not realise this when asking.`;
       case "outdated_app":
         return `${rule(`Every message through ${names}`)} The Overseer app in use is an older version that may not be able to show the card. Then nothing can be sent until that app is updated.`;
     }

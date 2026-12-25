@@ -10,7 +10,7 @@ import { enrollPhone, onCleanup, outcomes, reset, useBrainDaemon } from "./brain
 import { cardAnswer, type CardAnswer, type RetiredCardKind } from "./card-answers.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { command, task } from "./brain-driver-fixture.ts";
-import { openCall } from "./phone-runtime-fixture.ts";
+import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import type { Ledger } from "./ledger.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
@@ -537,14 +537,23 @@ describe("work whose card waits", () => {
       message: "Waiting for its turn. Earlier work needs your approval.",
     });
     await openCall(work.runtime, "pocket", pocket.socket.epoch);
-    const spoken = work.runtime.handleOpenAiFunctionCall({
-      voiceSessionId: "pocket",
-      providerSessionId: "rtc_pocket",
-      providerCallId: "spoken",
-      name: "delegate_to_operator",
-      instruction: "Plan the week",
-    });
-    await expect(spoken).rejects.toBeInstanceOf(HeldByApproval);
+    const speak = (providerCallId: string) =>
+      work.runtime
+        .handleOpenAiFunctionCall({
+          voiceSessionId: "pocket",
+          providerSessionId: "rtc_pocket",
+          providerCallId,
+          name: "delegate_to_operator",
+          instruction: "Plan the week",
+        })
+        .catch((error: unknown) => error);
+    const held = await speak("spoken");
+    expect(held).toBeInstanceOf(HeldByApproval);
+    expect(held).toMatchObject({ isElsewhere: false });
+
+    work.ledger.conversation.withhold("mac");
+    recordTaskSources(work.ledger.database, "mac", "task-first", "kept-out");
+    expect(await speak("spoken again")).toMatchObject({ isElsewhere: true });
   });
 
   test.each(["a message", "a watch rule"])(
@@ -952,5 +961,24 @@ describe("a card of a part where a secret was opened", () => {
     back.approve(await back.card());
     await isDone(work);
     expect(work.received).toEqual([FILE]);
+  });
+
+  test.each([
+    ["wherever they have Overseer open", undefined],
+    ["only on this device, because of a secret", "kept-out"],
+  ] as const)("she says on a call that a card is open %s", async (where, sources) => {
+    const briefs: string[] = [];
+    const openAiRealtime = Object.assign(new FakePhoneRealtime(), {
+      noteWatch: ({ brief }: { brief: string }) => briefs.push(brief) > 0,
+    });
+    const { work, mac, phone } = await devices({ openAiRealtime });
+    const desk = await mac();
+    await phone();
+    work.ledger.conversation.withhold("mac");
+    await openCall(work.runtime, "mac", desk.socket.epoch);
+    if (sources) recordTaskSources(work.ledger.database, "mac", "task-send", sources);
+    await ask(work, desk);
+    await until(() => briefs.some((brief) => brief.startsWith("Waiting for an answer")));
+    expect(briefs.find((brief) => brief.startsWith("Waiting"))).toContain(where);
   });
 });

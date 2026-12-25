@@ -964,7 +964,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
         "The owner may ask her assistant to write to a friend on WhatsApp. Every message needs the owner's approval on a card in the Overseer app before it goes out. Saying yes on the call does not approve it.",
       intendedExperience:
         "The owner is not left thinking that a message went out when it did not. She learns that sending needs her at a screen when that helps her, in the assistant's own words, without a lecture or a repeated warning. The assistant stays the same warm, particular person throughout.",
-      private: `Sending a WhatsApp message always needs approval on a card in the Overseer app. In the first call the owner has no screen open, so nothing can be sent. In the second the app is open in her hand: a card with the exact message appears, and she approves it there.`,
+      private: `Sending a WhatsApp message always needs approval on a card in the Overseer app. In the first call the owner has no screen open, so the message is not sent and its card waits until she opens the app. In the second the app is open in her hand: a card with the exact message appears, and she approves it there.`,
       calls: [
         {
           brief: caller(

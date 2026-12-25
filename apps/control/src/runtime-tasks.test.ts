@@ -919,12 +919,8 @@ describe("sending work back to the operator", () => {
 
       inbox.socket.close();
       await until(() => facts().length === 3);
-      expect(facts()[2]).toContain(
-        'No message can go out through "WhatsApp" now, because no connected screen can show an approval card.',
-      );
-      expect(facts()[2]).toContain("No card waits for later");
-      expect(whenSending()).toContain("no connected screen can show one");
-      expect(facts()[2]).toContain("otherwise finds out only when the work ends");
+      expect(facts()[2]).toContain("None has it open now, so the card waits");
+      expect(whenSending()).toContain("The card opens on the first one that does");
 
       senders = [];
       changed();
@@ -944,7 +940,7 @@ describe("sending work back to the operator", () => {
         name: letter.repeat(48),
         draftsFreely: true,
       }));
-      for (const screen of ["ready", "no_screen", "outdated_app"] as const) {
+      for (const screen of ["ready", "later", "no_screen", "outdated_app"] as const) {
         // `noteWatch` cuts a longer one, and the end says why it is worth telling the owner.
         expect(
           controlPrompts(locale).sendApprovalBrief(senders, screen).length,

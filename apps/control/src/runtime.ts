@@ -4257,7 +4257,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const holder = slot.task;
     if (!holder || !service.waitingApproval(holder.sessionId, holder.taskId, holder.commandId))
       return;
-    return holder.taskId;
+    return holder;
   };
 
   /**
@@ -6715,12 +6715,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const { threadGeneration } = ledger.operatorGeneration(change.sessionId) ?? {};
         if (change.threadGeneration !== threadGeneration) return;
         const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
+        const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
         options.openAiRealtime?.noteWatch?.({
           voiceSessionId: change.sessionId,
           providerSessionId: connection.providerSessionId,
           // A card each, so that what became of one outlasts the next.
           key: `approval-card:${change.approvalId}`,
-          brief: approvalCardBrief(change),
+          brief: approvalCardBrief({ ...change, onlyHere }),
           sources: recordedSources(ledger.database, change.sessionId, change.taskId),
           bare: true,
           // The owner tapped Send and takes it for done.
@@ -12034,7 +12035,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
     };
     const holder = externalPhoneSession ? undefined : heldByApproval();
-    if (holder) throw new HeldByApproval(holder);
+    if (holder) {
+      const isElsewhere =
+        holder.sessionId !== call.voiceSessionId &&
+        service.isWithheldTask(holder.sessionId, holder.taskId);
+      throw new HeldByApproval(holder.taskId, isElsewhere);
+    }
     ledger.commitCommand(command, decide, service.publish, {
       delegationId,
       sessionId: call.voiceSessionId,

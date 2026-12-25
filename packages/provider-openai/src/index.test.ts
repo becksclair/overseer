@@ -2729,19 +2729,32 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test.each([
-    ["en", "waiting for her approval on her phone"],
-    ["es-ES", "espera su aprobación en el móvil"],
-  ] as const)("says that a waiting approval holds up new work in %s", async (locale, reason) => {
-    const live = harness({ language: locale });
-    await live.start();
-    live.state.callError = new HeldByApproval("task-1");
-    live.say("Do the thing.");
-    live.delegate("item_1");
-    await Bun.sleep(40);
-    expect(live.appends("commentary")).toMatchObject([
-      { delegation_id: "item_1", content: expect.stringContaining(reason) },
-    ]);
-  });
+    [
+      "en",
+      false,
+      "waiting for her approval on a card. The card is in the conversation on the device she is using",
+    ],
+    ["en", true, "the card opens only on the device she asked from, not on this one"],
+    [
+      "es-ES",
+      false,
+      "espera su aprobación en una tarjeta. La tarjeta está también en la conversación",
+    ],
+    ["es-ES", true, "la tarjeta solo se abre en el dispositivo desde el que lo pidió"],
+  ] as const)(
+    "says what holds up new work in %s (card elsewhere: %s)",
+    async (locale, isElsewhere, reason) => {
+      const live = harness({ language: locale });
+      await live.start();
+      live.state.callError = new HeldByApproval("task-1", isElsewhere);
+      live.say("Do the thing.");
+      live.delegate("item_1");
+      await Bun.sleep(40);
+      expect(live.appends("commentary")).toMatchObject([
+        { delegation_id: "item_1", content: expect.stringContaining(reason) },
+      ]);
+    },
+  );
 
   test("says so when what she says while work runs could not be passed on to it", async () => {
     const live = harness({ intent: "steer" });

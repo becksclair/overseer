@@ -1374,14 +1374,16 @@ for (const locale of ["en", "es-ES"] as const) {
       ["unknown", undefined],
     ] as const) {
       for (const toSay of [undefined, "no card", "new card"] as const) {
-        const about = { ...card, state, ...(earlier && { earlier }) };
-        // The name stays a label inside its quotes, and a long one is what gets cut.
-        const quoted = /"(?:\\.|[^"\\])*"/u.exec(told({ ...about, to: "Nora Lind" }, toSay))![0];
-        expect(quoted).toBe('"Nora Lind"');
-        expect(told({ ...about, to }, toSay)).not.toMatch(/[”«\n]/u);
-        const long = told({ ...about, to: "🪴".repeat(250) }, toSay);
-        expect(Buffer.byteLength(long)).toBeLessThanOrEqual(500);
-        expect(long).toContain('…"');
+        for (const onlyHere of [false, true]) {
+          const about = { ...card, state, onlyHere, ...(earlier && { earlier }) };
+          // The name stays a label inside its quotes, and a long one is what gets cut.
+          const quoted = /"(?:\\.|[^"\\])*"/u.exec(told({ ...about, to: "Nora Lind" }, toSay))![0];
+          expect(quoted).toBe('"Nora Lind"');
+          expect(told({ ...about, to }, toSay)).not.toMatch(/[”«\n]/u);
+          const long = told({ ...about, to: "🪴".repeat(250) }, toSay);
+          expect(Buffer.byteLength(long)).toBeLessThanOrEqual(500);
+          expect(long).toContain('…"');
+        }
       }
     }
   });

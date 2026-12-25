@@ -59,8 +59,11 @@ const refusals: Record<Exclude<PluginApprovalOutcome, "approved">, string> = {
 /** Whether the owner's screen can show a card now or, if not, why the owner cannot be asked. */
 export type PluginApprovalScreen = "ready" | "no_screen" | "outdated_app" | "busy";
 
-/** The same for a message that is yet to be written, whatever card is up meanwhile. */
-export type MessageApprovalScreen = Exclude<PluginApprovalScreen, "busy">;
+/**
+ * The same for a message that is yet to be written, whatever card is up meanwhile. With `later` its
+ * card waits for the first device that opens the app.
+ */
+export type MessageApprovalScreen = Exclude<PluginApprovalScreen, "busy"> | "later";
 
 /** A plugin that shows the owner each message before it sends one. */
 export type ApprovedSender = { name: string; draftsFreely: boolean };
@@ -114,7 +117,7 @@ function ownerCardsBrief(cards: readonly OwnerCard[]): string {
         : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
       const time = new Date(at).toISOString();
       if (state === "waiting")
-        return `Since ${time} a card with ${what} has been on the owner's screen. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
+        return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
       const became = {
         approved: "The call is under way.",
         done: "The plugin answered it, and the worker reports with what.",

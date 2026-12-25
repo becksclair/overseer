@@ -2106,8 +2106,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
   }
 
   function messageApprovalScreen(sessionId: string): MessageApprovalScreen {
-    if (anyShowsCards() && readableConversation(ledger.database, sessionId)) return "ready";
+    const isShared = !!options.conversation && readableConversation(ledger.database, sessionId);
+    if (isShared && anyShowsCards()) return "ready";
     const data = targetFor(ledger.actionSession(sessionId), false)?.socket?.data;
+    if (isShared && !data) return "later";
     if (!data?.pluginApprovalCards) return "no_screen";
     return data.messageApprovalCards && data.chatApprovalCards ? "ready" : "outdated_app";
   }
@@ -8321,6 +8323,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),
+    /** Whether only the device that asks may show a card of this task, because of a secret. */
+    isWithheldTask: (sessionId: string, taskId: string) =>
+      options.conversation?.showsTask(NO_DEVICE, sessionId, taskId) === false,
     /** Snapshot of live in-memory and reminder pending approval cards for WorkGraph projection. */
     pendingApprovalNodes(sessionId: string): WorkGraphApprovalInput[] {
       const target = targetFor(ledger.actionSession(sessionId), false);
