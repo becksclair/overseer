@@ -3,12 +3,14 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import {
   createRuntimeOAuthProvider,
   disconnectPortableMcpOAuth,
   getPortableMcpOAuthStatus,
   PluginOAuthCallbackRegistry,
   PortableMcpAuthRequiredError,
+  renewExpiredSignIn,
   requestedScopesForAuth,
   shareTokenRefreshes,
   startPortableMcpOAuthConnect,
@@ -487,4 +489,64 @@ test("a spent refresh token keeps its answer, and one that still works is sent a
   ]);
   expect(await refresh("lasting")).toBe("access-3");
   expect(sent).toEqual(["one-time", "lasting", "lasting"]);
+});
+
+test("a request that finds out late uses the renewed sign-in instead of renewing it again", async () => {
+  const origin = "https://plugin.example.test";
+  let accepted = "access-1";
+  let renewals = 0;
+  let lookups = 0;
+  const firstDone = Promise.withResolvers<void>();
+  const stored = {
+    access_token: "access-0",
+    token_type: "Bearer",
+    refresh_token: "refresh-0",
+  };
+  const provider: OAuthClientProvider = {
+    redirectUrl: "http://127.0.0.1/callback",
+    clientMetadata: { redirect_uris: ["http://127.0.0.1/callback"] },
+    clientInformation: () => ({ client_id: "client" }),
+    tokens: () => ({ ...stored }),
+    saveTokens: (tokens) => void Object.assign(stored, tokens),
+    redirectToAuthorization: () => {},
+    saveCodeVerifier: () => {},
+    codeVerifier: () => "",
+  };
+  const send = renewExpiredSignIn(provider, `${origin}/mcp`, async (resource, init) => {
+    const { pathname } = new URL(String(resource));
+    if (pathname.startsWith("/.well-known/oauth-protected-resource")) {
+      // The second request looks the server up slowly, so the first one finishes renewing meanwhile.
+      if (++lookups === 2) await Promise.race([firstDone.promise, Bun.sleep(1_000)]);
+      return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+    }
+    if (pathname.startsWith("/.well-known/"))
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        response_types_supported: ["code"],
+      });
+    if (pathname === "/token") {
+      renewals += 1;
+      accepted = `access-${renewals}`;
+      return Response.json({
+        access_token: accepted,
+        token_type: "Bearer",
+        refresh_token: `refresh-${renewals}`,
+      });
+    }
+    const allowed = new Headers(init?.headers).get("authorization") === `Bearer ${accepted}`;
+    return new Response(null, { status: allowed ? 200 : 401 });
+  });
+  const request = async () =>
+    (await send(`${origin}/mcp`, { headers: { authorization: "Bearer access-0" } })).status;
+
+  const first = request().finally(firstDone.resolve);
+  expect(await Promise.all([first, request()])).toEqual([200, 200]);
+  expect(renewals).toBe(1);
+
+  // A later expiry is renewed again.
+  accepted = "expired";
+  expect(await request()).toBe(200);
+  expect(renewals).toBe(2);
 });
