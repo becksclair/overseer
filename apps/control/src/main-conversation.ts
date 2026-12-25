@@ -8,7 +8,13 @@ import {
   withdrawLeg,
   withdrawPointer,
 } from "./leg-reads.ts";
-import { hasSourceLabels, labelPointer, recordedSources } from "./source-labels.ts";
+import {
+  hasSourceLabels,
+  labelPointer,
+  recordedSources,
+  TITLE_ONLY,
+  titleOnly,
+} from "./source-labels.ts";
 
 /**
  * The owner's one main conversation. Its sessions are its legs. A leg lends the others its pointers
@@ -97,7 +103,9 @@ export const isPrivateWork = (
     w.source = '' OR EXISTS (SELECT 1 FROM session_events turn WHERE turn.event_id = w.source AND ${EXCLUDED("turn")})
     OR EXISTS (SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
       WHERE hidden.session_id = w.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
-        AND ${EVENT_TASK("hidden")} = w.source)))`;
+        AND ${EVENT_TASK("hidden")} =
+          CASE WHEN w.source GLOB '${TITLE_ONLY}*' THEN substr(w.source, ${TITLE_ONLY.length + 1})
+          ELSE w.source END)))`;
 
 /** The same for a pointer, given its own columns. */
 export const isPrivatePointer = (
@@ -320,10 +328,10 @@ export function settleDelivery(
 /** Settles all work that a task or turn contributed to, after its ingestion policy changed. */
 export function settleSource(database: Database, sessionId: string, source: string): void {
   for (const work of database
-    .query<{ kind: WorkKind; refId: string }, [string, string]>(
-      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source = ?",
+    .query<{ kind: WorkKind; refId: string }, [string, string, string]>(
+      "SELECT kind, ref_id AS refId FROM work_sources WHERE session_id = ? AND source IN (?, ?)",
     )
-    .all(sessionId, source))
+    .all(sessionId, source, titleOnly(source)))
     settleWork(database, { sessionId, ...work });
 }
 

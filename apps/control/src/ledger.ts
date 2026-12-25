@@ -207,7 +207,14 @@ import { limitCallsAtReset } from "./call-limits.ts";
 import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
-import { createSourceLabels, eventSources } from "./source-labels.ts";
+import {
+  createSourceLabels,
+  eventSources,
+  isHiddenReply,
+  isHiddenTask,
+  REPLY_NOT_SHOWN,
+  type LaterCall,
+} from "./source-labels.ts";
 import { wholeReply } from "./voice-note.ts";
 
 export { SCHEMA_VERSION };
@@ -7631,6 +7638,9 @@ export class Ledger {
     });
   }
 
+  /** The call that is up in a session, if any. The runtime says which. */
+  liveCallId: (sessionId: string) => string | undefined = () => undefined;
+
   private buildTaskSteerTranscriptTailInside(
     sessionId: string,
     capturedThroughSequence: number,
@@ -7681,6 +7691,10 @@ export class Ledger {
       .get(sessionId, binding.context_start_sequence, capturedThroughSequence)?.count;
     if (eligibleCount === undefined) throw new Error("Unable to count TaskSteer transcript tail");
 
+    const callId = this.liveCallId(sessionId);
+    const hidden = new Set(
+      candidates.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
+    );
     const newestFirst: TaskSteerTranscriptTail["items"] = [];
     let includedUtf8Bytes = 0;
     let truncatedItems = eligibleCount - candidates.length;
@@ -7691,8 +7705,9 @@ export class Ledger {
         break;
       }
       const limit = Math.min(TASK_STEER_TRANSCRIPT_TAIL_LIMITS.maxItemUtf8Bytes, remaining);
-      const text = truncateUtf8(event.payload.text, limit);
-      if (text !== event.payload.text) truncatedItems += 1;
+      const said = hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text;
+      const text = truncateUtf8(said, limit);
+      if (text !== said) truncatedItems += 1;
       newestFirst.push({
         role: event.type === "UserTurnFinal" ? "user" : "assistant",
         text,
@@ -7707,7 +7722,11 @@ export class Ledger {
       }
     }
     const items = newestFirst.toReversed();
-    const sources = eventSources(this.database, sessionId, candidates.slice(0, items.length));
+    const sources = eventSources(
+      this.database,
+      sessionId,
+      candidates.slice(0, items.length).filter((event) => !hidden.has(event)),
+    );
     return taskSteerTranscriptTailSchema.parse({
       schemaVersion: 1,
       tag: "task_steer_transcript_tail",
@@ -7728,7 +7747,11 @@ export class Ledger {
     });
   }
 
-  captureContextSnapshot(input: unknown): {
+  /** `later` names the call that will read it, if the replies of other calls are hidden from it. */
+  captureContextSnapshot(
+    input: unknown,
+    later?: LaterCall,
+  ): {
     duplicate: boolean;
     snapshot: ContextSnapshot;
     allTasksTerminal?: boolean;
@@ -7768,6 +7791,16 @@ export class Ledger {
           CONTEXT_SNAPSHOT_LIMITS.dialogue.maxItems,
         )
         .map((row) => parseEventEnvelope(JSON.parse(row.envelope_json)));
+      if (later) {
+        for (const { eventId, payload } of dialogueRows) {
+          if (
+            "text" in payload &&
+            isHiddenReply(this.database, request.voiceSessionId, eventId, later.callId)
+          ) {
+            payload.text = REPLY_NOT_SHOWN;
+          }
+        }
+      }
       const dialogueCount = this.database
         .query<{ count: number }, [string, number, number]>(`
           SELECT COUNT(*) AS count FROM session_events
@@ -7833,6 +7866,10 @@ export class Ledger {
           session.last_event_sequence,
           CONTEXT_SNAPSHOT_LIMITS.tasks.maxItems,
         );
+      if (later)
+        for (const row of taskRows)
+          if (isHiddenTask(this.database, request.voiceSessionId, row.task_id, later.callId))
+            row.summary = null;
       // Fork admission needs the latest state of every eligible task, not
       // just those that fit in the presentation budget.
       const taskState = this.database

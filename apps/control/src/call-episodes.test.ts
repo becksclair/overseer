@@ -498,4 +498,59 @@ describe("call episode summaries", () => {
     expect(sentPrompt).not.toContain("Unlock vault");
     expect(sentPrompt).toContain("- [completed] task");
   });
+
+  const look = [
+    { role: "user" as const, text: "What does the camera show right now?" },
+    { role: "assistant" as const, text: "(This reply is not shown here.)", isHidden: true },
+  ];
+  const times = {
+    voiceSessionId: "sess-h",
+    providerSessionId: "live-h",
+    startedAt: "2026-12-18T22:10:00.000Z",
+    endedAt: "2026-12-18T22:25:00.000Z",
+  };
+
+  test("a recap of a call of which almost all is left out says so, and quotes nothing of it", () => {
+    const episode = buildDeterministicCallEpisode({ ...times, turns: look })!;
+    expect(episode.summary).toBe(
+      'Bex brought up: "What does the camera show right now?". Part of this call is not shown here.',
+    );
+    expect(episode.turnCount).toBe(2);
+    expect(
+      buildDeterministicCallEpisode({ ...times, turns: look, locale: "es-ES" })!.summary,
+    ).toEndWith("Parte de esta llamada no se muestra aquí.");
+  });
+
+  test("the model that writes a recap is told where replies are missing, and its recap says so", async () => {
+    let prompt = "";
+    const refined = await refineCallEpisodeWithBrain({
+      brain: {
+        async createEphemeral() {
+          return {
+            async events() {
+              return (async function* () {
+                yield {
+                  kind: "assistant-text",
+                  text: JSON.stringify({ summary: "word ".repeat(200), advice: ["x".repeat(400)] }),
+                };
+                yield { kind: "completed" };
+              })();
+            },
+            async dispatch({ text }: { text: string }) {
+              prompt = text;
+              return { kind: "accepted" };
+            },
+          } as unknown as OperatorContract;
+        },
+        async discard() {},
+      },
+      model: { instanceId: "brain", model: "test", options: [] },
+      baseline: buildDeterministicCallEpisode({ ...times, turns: look })!,
+      turns: look,
+    });
+    expect(prompt).toContain("Kate: (This reply is not shown here.)");
+    const { summary } = refined!.episode!;
+    expect(summary).toEndWith(" Part of this call is not shown here.");
+    expect(summary.length).toBeLessThanOrEqual(CALL_EPISODE_MAX_SUMMARY_CHARS);
+  });
 });

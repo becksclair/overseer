@@ -1,12 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { areNamed, type SessionChatMessage, type Sources } from "@overseer/protocol";
+import { areNamed, type Sources } from "@overseer/protocol";
 import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
   ContextPointerStore,
   scrubPointerText,
 } from "./context-pointers.ts";
-import { readSharedMessages } from "./conversation-history.ts";
+import { readSharedMessages, type SharedMessage } from "./conversation-history.ts";
 import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
 import {
   createConversationTables,
@@ -18,10 +18,10 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { forgetInObjectives } from "./objective-store.ts";
-import { recordedSources, recordSources } from "./source-labels.ts";
+import { recordedSources, recordSources, REPLY_NOT_SHOWN } from "./source-labels.ts";
 
 type Recap = { summary: string; openLoops: string[]; topics: string[] };
-type Archive = { recaps: Recap[]; messages: SessionChatMessage[] };
+type Archive = { recaps: Recap[]; messages: SharedMessage[] };
 
 const listOf = (json: string): string[] => {
   const parsed: unknown = JSON.parse(json);
@@ -81,8 +81,13 @@ const passages = ({ recaps, messages }: Archive): { label: string; text: string 
 export function readArchivedText(database: Database, sessionId: string): string | undefined {
   const leg = findArchivedLeg(database, sessionId);
   if (!leg) return undefined;
+  const { recaps, messages } = readArchive(database, leg);
+  // The stored text has the words, so that they can be found. A reader gets what it may be shown.
+  const shown = messages.map((message) =>
+    message.isHidden ? Object.assign(message, { text: REPLY_NOT_SHOWN }) : message,
+  );
   return scrubPointerText(
-    passages(readArchive(database, leg))
+    passages({ recaps, messages: shown })
       .map(({ label, text }) => `${label}: ${text}`)
       .join("\n"),
     { preserveNewlines: true },
@@ -125,17 +130,24 @@ export function writeArchive(database: Database, sessionId: string): boolean {
     return true;
   }
 
-  const opening = messages.find((message) => message.role === "user") ?? first;
+  // The pointer is listed as it is, so it takes nothing that a model may not be shown.
+  const shown = messages.filter((message) => !message.isHidden);
+  const opening = shown.find((message) => message.role === "user") ?? shown[0];
+  const lastShown = shown.at(-1);
   const [from, to] = [first.createdAt.slice(0, 10), last.createdAt.slice(0, 10)];
   const summary = [
     `Earlier conversation with ${persona?.name?.trim() || "Overseer"}, ${from === to ? from : `${from} to ${to}`}.`,
-    ...(recaps.length > 0 ? recaps.map((recap) => recap.summary) : [last.text]),
+    ...(recaps.length > 0
+      ? recaps.map((recap) => recap.summary)
+      : lastShown
+        ? [lastShown.text]
+        : []),
   ].join(" ");
   pointers.upsertPointer({
     parentSessionId: sessionId,
     kind: "archived_session",
     refId: sessionId,
-    title: opening.text.slice(0, CONTEXT_POINTER_MAX_TITLE_CHARS * 2),
+    title: (opening?.text ?? "Earlier conversation").slice(0, CONTEXT_POINTER_MAX_TITLE_CHARS * 2),
     summary: summary.slice(0, CONTEXT_POINTER_MAX_SUMMARY_CHARS * 2),
     topics: [...new Set(recaps.flatMap((recap) => recap.topics))].slice(0, 24),
     state: "completed",

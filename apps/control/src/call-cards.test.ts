@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
-import type { EventEnvelope, SessionCall } from "@overseer/protocol";
+import type { EventEnvelope, SessionCall, Sources } from "@overseer/protocol";
 import type { MemoryObserver } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { stoppedClock } from "@overseer/test-support/clock";
@@ -20,7 +20,7 @@ async function daemon(ledger = new Ledger(":memory:")) {
   const instructions: string[] = [];
   const requests: string[] = [];
   const excluded = new Set<string>();
-  let reply: () => Promise<unknown> = written;
+  let reply: (request: string) => Promise<unknown> = written;
   let lastWords: Promise<void> | undefined;
   let observer: MemoryObserver | undefined;
   /** What the call was each time that memory heard of new words. */
@@ -54,15 +54,16 @@ async function daemon(ledger = new Ledger(":memory:")) {
       model: { instanceId: "brain", model: "test", options: [] },
       brain: {
         async createEphemeral() {
+          let request = "";
           return {
             async events() {
               return (async function* () {
-                yield { kind: "assistant-text", text: JSON.stringify(await reply()) };
+                yield { kind: "assistant-text", text: JSON.stringify(await reply(request)) };
                 yield { kind: "completed" };
               })();
             },
             async dispatch({ text }: { text: string }) {
-              requests.push(text);
+              requests.push((request = text));
               return { kind: "accepted" };
             },
           } as unknown as OperatorContract;
@@ -118,14 +119,15 @@ async function daemon(ledger = new Ledger(":memory:")) {
       observer!.turnsSettled({ voiceSessionId: SESSION, providerSessionId: `live_${leg}` }),
     exclude: (sessionId: string) => excluded.add(sessionId),
     lastWordsAfter: (settled: Promise<void>) => (lastWords = settled),
-    replyWith: (next: () => Promise<unknown>) => (reply = next),
-    say(role: "user" | "assistant", text: string, sessionId = SESSION) {
+    replyWith: (next: (request: string) => Promise<unknown>) => (reply = next),
+    say(role: "user" | "assistant", text: string, sessionId = SESSION, sources: Sources = []) {
       runtime.recordVoiceTurn({
         voiceSessionId: sessionId,
         providerSessionId: `live_${leg}`,
         role,
         text,
         startMs: (spokenAt += 100),
+        sources,
       });
     },
   };
@@ -306,6 +308,59 @@ describe("call cards", () => {
       await other.call("POST");
       expect(host.instructions[2]).toContain(RECAP);
       expect(host.instructions[2]).not.toContain(BRIEF);
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("the owner's brief is written from the whole call, and her recap from what may be read later", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      host.say("user", "And what does the camera show?");
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+      const [recap, brief] = host.requests.toSorted(
+        (a, b) => Number(a.includes("marzipan")) - Number(b.includes("marzipan")),
+      );
+      expect(host.requests).toHaveLength(2);
+      expect(recap).toContain("(This reply is not shown here.)");
+      expect(recap).not.toContain("marzipan");
+      expect(brief).toContain("A marzipan submarine.");
+      expect(host.runtime.callEpisodes.listRecent()[0]!.summary).toBe(
+        `${RECAP} Part of this call is not shown here.`,
+      );
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test("a partial call whose brief fails shows it as missing, never the partial recap", async () => {
+    const host = await daemon();
+    // Only the request for the owner's brief, which has the whole call, fails.
+    host.replyWith(async (request) => {
+      if (request.includes("marzipan")) throw new Error("offline");
+      return { summary: RECAP, ownerBrief: "Written from part of the call." };
+    });
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+      expect(host.runtime.callEpisodes.listRecent()[0]!.summary).toContain(RECAP);
+
+      host.replyWith(async () => ({ summary: RECAP, ownerBrief: BRIEF }));
+      owner.send({ type: "session.call.brief", sessionId: SESSION, callId: owner.card()!.callId });
+      await until(() => owner.card()?.brief.state === "ready");
+      expect(owner.card()!.brief).toEqual({ state: "ready", text: BRIEF });
+      expect(host.requests.at(-1)).toContain("marzipan");
     } finally {
       await stop(host);
     }

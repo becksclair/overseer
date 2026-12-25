@@ -63,13 +63,21 @@ async function delegated(verdict: (input: Judged) => Partial<Verdict> = () => ({
     judged,
     taskId,
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch }),
-    says: (text: string, startMs = 1_000, role: "assistant" | "user" = "assistant") =>
+    says: (
+      text: string,
+      startMs = 1_000,
+      role: "assistant" | "user" = "assistant",
+      more: { sources?: "kept-out"; visual?: boolean } = {},
+    ) =>
       runtime.recordVoiceTurn({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         role,
         text,
         startMs,
+        // As the provider records them: each turn says what it drew on, here nothing.
+        sources: [],
+        ...more,
       }),
     finish: async () => {
       operatorReply(operator, "reply", RESULT);
@@ -130,6 +138,17 @@ describe("a delegated job", () => {
       { said: ["Take Hotel Sol, it costs 90 euros."], asked: ["Lovely, thanks."] },
     ]);
     expect(jobs(job.runtime.ledger)).toEqual([]);
+  });
+
+  test("the judge reads no reply that is kept out of memory or excluded from it", async () => {
+    const job = await delegated(() => ({ told: true }));
+    await job.finish();
+    await until(() => job.openAiRealtime.outputs.length > 0);
+    job.says("A marzipan submarine.", 1_000, "assistant", { sources: "kept-out" });
+    job.says("The password is on your screen.", 3_000, "assistant", { visual: true });
+    await job.hangUp();
+    await job.settled();
+    expect(job.judged).toMatchObject([{ said: ["(This reply is not shown here.)"] }]);
   });
 
   test("alerts if the call ended before she got to the result", async () => {

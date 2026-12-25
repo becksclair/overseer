@@ -79,37 +79,25 @@ class Model {
 
   /** Another connection goes on with the call. It counts what is still open as a limit. */
   takeOver() {
-    this.#connect(
-      this.call.limits.some(
-        ({ cause }) => typeof cause === "string" || cause.verdict !== "ordinary",
-      ),
-    );
-  }
-
-  startCall() {
-    this.call = { limits: [] };
-    this.#connect(false);
-  }
-
-  /** A connection starts with the last turns, and with what they drew on. No recaps here. */
-  #connect(isLimited: boolean) {
     this.#asked = undefined;
-    const history = this.turns
-      .map((turn, at) => ({ ...turn, at }))
-      .filter(({ asked, isCleared }) => !isCleared && (!asked || asked.verdict === "ordinary"));
-    let last = history.slice(-12);
-    // It never starts with an answer to a question it leaves out. If all of them answer that one,
-    // it makes room for it.
-    const wasAsked = history.slice(0, -12).some(({ isOwner }) => isOwner);
-    if (wasAsked && !last[0]!.isOwner)
-      last = last.slice(
-        Math.max(
-          1,
-          last.findIndex(({ isOwner }) => isOwner),
-        ),
-      );
-    if (isLimited || last.some((turn) => !turn.isOwner && !this.isKept(turn, turn.at)))
-      this.limit("source");
+    const isLimited = this.call.limits.some(
+      ({ cause }) => typeof cause === "string" || cause.verdict !== "ordinary",
+    );
+    if (isLimited) this.limit("source");
+  }
+
+  /**
+   * A new call gets the last turns, without the replies of earlier calls that memory would not keep,
+   * so nothing in them limits it.
+   */
+  startCall() {
+    this.#asked = undefined;
+    this.call = { limits: [] };
+  }
+
+  /** The replies that a new call must not be given. No recaps here. */
+  get hiddenReplies() {
+    return this.turns.filter((turn, at) => !turn.isOwner && !this.isKept(turn, at));
   }
 }
 
@@ -172,8 +160,15 @@ async function run(seed: number) {
   const undecided = () => [...open].filter(([, { verdict }]) => verdict === "open");
   const startCall = async () => {
     attempt = { desktopAttemptId: crypto.randomUUID() };
+    // Judged now, as a verdict that comes later does not change what this call was given.
+    const hidden = model.hiddenReplies;
     model.startCall();
     await call("POST");
+    const given = host.created.at(-1)!;
+    for (const { text } of hidden) {
+      if (new RegExp(`${text.replace(MORE_WORDS, "")}(?!\\d)`, "u").test(given))
+        failures.push(`given to a new call: ${text}`);
+    }
   };
 
   /** Some turns are long, so that a stretch also ends where the next one would not fit. */

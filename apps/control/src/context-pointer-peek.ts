@@ -33,7 +33,13 @@ import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { ObjectiveStore } from "./objective-store.ts";
 import { objectiveText } from "./objective-changes.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { lentSources, recordedSources } from "./source-labels.ts";
+import {
+  isHiddenReply,
+  isHiddenTask,
+  lentSources,
+  recordedSources,
+  REPLY_NOT_SHOWN,
+} from "./source-labels.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -1208,7 +1214,11 @@ export function createSqliteContextPointerResolvers(options: {
   const readSessionTurnsAndTasks = (
     sessionId: string,
     window?: { startedAt?: string | null; endedAt?: string | null },
-    readOptions?: Partial<PeekReadOptions> & { providerSessionId?: string | null },
+    readOptions?: Partial<PeekReadOptions> & {
+      providerSessionId?: string | null;
+      /** Read by a later call, which does not get what was said from a camera or screen. */
+      isLaterRead?: boolean;
+    },
   ): {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
@@ -1292,8 +1302,11 @@ export function createSqliteContextPointerResolvers(options: {
       }
 
       const turnRows = options.database
-        .query<{ event_type: string; envelope_json: string; created_at: string }, string[]>(
-          `SELECT event_type, envelope_json, created_at
+        .query<
+          { event_id: string; event_type: string; envelope_json: string; created_at: string },
+          string[]
+        >(
+          `SELECT event_id, event_type, envelope_json, created_at
            FROM session_events
            WHERE ${turnClauses.join(" AND ")}
            ORDER BY sequence DESC`,
@@ -1314,13 +1327,15 @@ export function createSqliteContextPointerResolvers(options: {
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
           const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
+          const isHidden =
+            readOptions?.isLaterRead && isHiddenReply(options.database, sessionId, row.event_id);
           return ofTask(
             {
               role: role as "user" | "assistant",
-              text: text.trim(),
+              text: isHidden ? REPLY_NOT_SHOWN : text.trim(),
               createdAt: row.created_at,
             },
-            envelope.taskId,
+            isHidden ? undefined : envelope.taskId,
           );
         } catch {
           // Skip unparseable event payloads.
@@ -1372,6 +1387,11 @@ export function createSqliteContextPointerResolvers(options: {
           if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") return;
+          const isHidden =
+            readOptions?.isLaterRead &&
+            !!envelope.taskId &&
+            isHiddenTask(options.database, sessionId, envelope.taskId);
+          const summary = isHidden ? undefined : (payload.summary ?? payload.message);
           return ofTask(
             {
               status:
@@ -1383,13 +1403,9 @@ export function createSqliteContextPointerResolvers(options: {
                       ? "cancelled"
                       : "accepted",
               ...(typeof payload.title === "string" ? { title: payload.title } : {}),
-              ...(typeof payload.summary === "string"
-                ? { summary: payload.summary }
-                : typeof payload.message === "string"
-                  ? { summary: payload.message }
-                  : {}),
+              ...(typeof summary === "string" ? { summary } : {}),
             },
-            envelope.taskId,
+            isHidden ? undefined : envelope.taskId,
           );
         } catch {
           // Skip unparseable event payloads.
@@ -1495,6 +1511,7 @@ export function createSqliteContextPointerResolvers(options: {
       return readSessionTurnsAndTasks(pointer.parentSessionId, window, {
         ...peekOptions,
         providerSessionId: pointer.providerSessionId,
+        isLaterRead: true,
       });
     },
     readObjective: ({ refId }) => new ObjectiveStore(options.database).read(refId),

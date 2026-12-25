@@ -19,6 +19,7 @@ import {
   results,
   search,
 } from "./brain-test-fixture.ts";
+import { recordSources } from "../source-labels.ts";
 import { correctionRecorded, markCorrectionToolName as mark } from "./brain-learning-tools.ts";
 import { procedureDiscovery } from "./discovery.ts";
 import { markReviewed, nextEvidence, writeLearnedSkill } from "./history.ts";
@@ -78,6 +79,17 @@ test("a stamped readiness recheck survives restart and all review paths share th
   expect(await nextBrainEvidence(db, { ...latest, beforeDispatchId })).toBeNull();
   expect(await nextEvidence(db, "local")).toBeNull();
   expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 35 });
+});
+
+test("a Brain task that is kept out of what later models read is not learned from", async () => {
+  const { db, ledger, run } = setup();
+  await run("Check the session voice", [voice]);
+  expect(await nextBrainEvidence(db, latest)).not.toBeNull();
+  const { task_id: taskId } = ledger.database
+    .query<{ task_id: string }, []>("SELECT task_id FROM task_dispatches")
+    .get()!;
+  recordSources(ledger.database, sessionId, taskId, "kept-out");
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
 });
 
 test("the stamped reads stand for the request, in recorded order, whatever the wording", async () => {

@@ -6,6 +6,7 @@ import {
   type PhoneInboxItem,
 } from "@overseer/protocol";
 import type { JobJudge } from "@overseer/provider-openai";
+import { isHiddenReply, REPLY_NOT_SHOWN } from "./source-labels.ts";
 import type { Ledger } from "./ledger.ts";
 import { wholeReply } from "./voice-note.ts";
 
@@ -357,14 +358,17 @@ export class JobAlerts {
     turn: "AssistantTurnFinal" | "UserTurnFinal",
   ): string[] {
     return this.#database
-      .query<{ text: string }, [string, string, string]>(
-        `SELECT envelope_json->>'$.payload.text' AS text FROM session_events
+      .query<{ eventId: string; text: string }, [string, string, string]>(
+        `SELECT event_id AS eventId, envelope_json->>'$.payload.text' AS text FROM session_events
          WHERE session_id = ? AND event_type = ? AND created_at >= ?
            AND envelope_json->>'$.source' = 'openai'
+           AND envelope_json->>'$.ingestionPolicy' IS NOT 'exclude'
          ORDER BY sequence`,
       )
       .all(sessionId, turn, at)
-      .map(({ text }) => text);
+      .map(({ eventId, text }) =>
+        isHiddenReply(this.#database, sessionId, eventId) ? REPLY_NOT_SHOWN : text,
+      );
   }
 
   #seenThrough(taskId: string): number {
