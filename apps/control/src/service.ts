@@ -1729,7 +1729,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
   const routines = ledger.reminders.routineRunner(routineExecutors, {
     ...(routineOwner && { owner: routineOwner }),
-    onReconcile: (now) => ledger.routineTranscripts.prune(now),
+    onReconcile: (now) => {
+      objectiveWakes?.catchUp();
+      ledger.routineTranscripts.prune(now);
+    },
     onSettled: () => reminders.changed(),
     onError: options.onError,
   });

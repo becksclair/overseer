@@ -150,6 +150,8 @@ export class ObjectiveWakes {
   readonly #open = new Map<string, OpenRun>();
   /** What became of runs, by their ID, while it could not be written. */
   readonly #unsaved = new Map<string, { id: string; record: CheckRecord }>();
+  /** Objectives whose wake was not written since the start. */
+  readonly #behind = new Set<string>();
   #unsubscribe: (() => void) | undefined;
   #isStopped = false;
 
@@ -182,12 +184,23 @@ export class ObjectiveWakes {
       follow: (objective) => this.#follow(objective),
       changed: (id, isForgotten) => this.#attempt(() => this.#changed(id, isForgotten)),
     });
-    // One that cannot be written keeps the wake it had, and does not stop the others or the daemon.
-    for (const { id } of this.#store.list({ isOpen: true }))
+    for (const { id } of this.#store.list({ isOpen: true })) this.#behind.add(id);
+    this.catchUp();
+  }
+
+  /**
+   * Writes the wakes that the start could not write, which stops neither the others nor the daemon.
+   * Call it now and then. Nothing else would look at them before the next start.
+   */
+  catchUp(): void {
+    if (this.#behind.size === 0 || this.#isStopped) return;
+    for (const id of this.#behind)
       this.#attempt(() => {
         const objective = this.#store.readable(id);
         if (objective && !this.#makeUpFor(objective)) this.#follow(objective);
+        this.#behind.delete(id);
       });
+    this.#onArmed();
   }
 
   /** Call while the ledger is still open. What is cut off here is made up for by the next start. */

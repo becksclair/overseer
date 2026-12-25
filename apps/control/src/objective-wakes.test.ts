@@ -86,6 +86,7 @@ function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
       {
         now,
         owner: self,
+        onReconcile: () => wakes.catchUp(),
         onSettled: () => clock.changed(),
         onError,
       },
@@ -612,6 +613,46 @@ describe("a result that cannot be written", () => {
     await at(1);
     expect(runs).toHaveLength(2);
   });
+});
+
+test("a wake that could not be written at the start is written once that works", async () => {
+  const { create, runs, restart, refuseWrites, reconcile, time, ledger, read } = world();
+  const id = await create({ next: { kind: "wake", at: iso(30) } });
+  // As another version of the daemon does, which has no executor for it.
+  time.now = START + 30 * MINUTE;
+  ledger.reminders.fireDue(time.now, START);
+  ledger.reminders.routineRunner({}, { now: () => time.now }).drain();
+  const writeAgain = refuseWrites("objectives");
+  await restart(40);
+  await reconcile();
+  expect(runs).toHaveLength(0);
+  writeAgain();
+  await reconcile();
+  expect(read(id)).toMatchObject({ failedChecks: 1, lastCheck: { outcome: "failed" } });
+  expect(runs).toHaveLength(1);
+  await runs[0]!.finish(saw("Nothing yet"));
+  await reconcile();
+  expect(runs).toHaveLength(1);
+});
+
+test("an objective without a wake from before gets it once that can be written", async () => {
+  const { create, runs, restart, refuseWrites, reconcile, ledger, time, errors } = world();
+  await create({ next: { kind: "wake", at: iso(30) } });
+  // It was made while nothing ran objectives.
+  ledger.database.run("UPDATE routines SET next_due_at = NULL");
+  const writeAgain = refuseWrites("routines");
+  await restart(10);
+  writeAgain();
+  // The clock looks at once, although nothing else tells it to.
+  time.now = START + 30 * MINUTE;
+  await reconcile();
+  expect(runs).toHaveLength(1);
+
+  // After that nothing is written while nothing happens.
+  refuseWrites("routines");
+  errors.length = 0;
+  await reconcile();
+  expect(errors).toEqual([]);
 });
 
 test("the daemon starts although a wake cannot be written", async () => {
