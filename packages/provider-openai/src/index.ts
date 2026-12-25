@@ -884,6 +884,8 @@ type OpenTurn = {
   reply?: CausalReply;
   /** The exchange these words belong to. Hers can run on into the next one without a pause. */
   exchanges?: Exchange[];
+  /** What she could see while these words were spoken. It is gone by the time a call has ended. */
+  inSight?: { camera: boolean };
   /** Where her words ran on into another exchange. */
   ranOn?: { length: number; startMs: number; endMs: number };
   text: string;
@@ -3572,6 +3574,8 @@ export class OpenAiLiveGateway {
       turn.ranOn ??= { length: turn.text.length, startMs, endMs: turn.endMs };
       turn.exchanges.push(answering);
     }
+    if (role === "user" && this.maySeeScreen(call))
+      turn.inSight = { camera: turn.inSight?.camera || this.cameraOn(call) };
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
@@ -3753,7 +3757,13 @@ export class OpenAiLiveGateway {
             : undefined))
         : undefined;
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
-    const camera = role === "user" && !armedCapture && !turn.androidScreen && this.cameraOn(call);
+    // The camera and the screen can be closed before the last words of a call come through here.
+    const wasInSight = route ? undefined : turn.inSight;
+    const camera =
+      role === "user" &&
+      !armedCapture &&
+      !turn.androidScreen &&
+      (this.cameraOn(call) || !!wasInSight?.camera);
     if (camera) {
       // The microphone can open just before the camera comes on, and the words come after.
       if (!call.desktopWork && !call.desktopSpeech?.finished)
@@ -3790,7 +3800,7 @@ export class OpenAiLiveGateway {
     const canInspect =
       !phoneLocked &&
       Boolean(this.opts.onVisualQuestion) &&
-      (camera || (this.opts.canInspectScreen?.(call.voiceSessionId) ?? true));
+      (camera || !!wasInSight || (this.opts.canInspectScreen?.(call.voiceSessionId) ?? true));
     const provisionalVisual =
       !phoneLocked &&
       role === "user" &&
@@ -4895,9 +4905,9 @@ export class OpenAiLiveGateway {
     const { voiceSessionId, sessionChannel, open } = call;
     if (sessionChannel === "phone_call" && this.opts.isPhoneAuthLocked?.(voiceSessionId) === true)
       return false;
-    const { desktopSpeech, androidScreen, armedCapture } = open.user ?? {};
+    const { desktopSpeech, androidScreen, armedCapture, inSight } = open.user ?? {};
     return (
-      !!(desktopSpeech || androidScreen || armedCapture) ||
+      !!(desktopSpeech || androidScreen || armedCapture || inSight) ||
       (!!this.opts.onVisualQuestion &&
         (this.cameraOn(call) || (this.opts.canInspectScreen?.(voiceSessionId) ?? true)))
     );

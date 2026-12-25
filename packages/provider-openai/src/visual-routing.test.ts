@@ -2310,6 +2310,56 @@ describe("ordinary speech on a call that can see the screen", () => {
     },
   );
 
+  test.each([
+    { seen: "camera", verdict: "unsure", screen: "screen", kept: false },
+    { seen: "camera", verdict: "visual", screen: "ordinary", kept: false },
+    { seen: "camera", verdict: "unsure", screen: "ordinary", kept: true },
+    { seen: "camera", verdict: "delegate", screen: "screen", kept: true },
+    { seen: "screen", verdict: "unsure", screen: "screen", kept: false },
+    { seen: "screen", verdict: "unsure", screen: "ordinary", kept: true },
+  ] as const)(
+    "last words spoken with the $seen open are judged although it closed first ($verdict, $screen)",
+    async ({ seen, verdict, screen, kept }) => {
+      let open = true;
+      const asked: unknown[] = [];
+      const { gateway, socket, turns, functionCalls } = await setupCall({
+        cameraOn: () => open && seen === "camera",
+        canInspectScreen: () => open && seen === "screen",
+        classify: async ({ allowVisual, cameraOn }) => {
+          asked.push({ allowVisual, cameraOn });
+          return verdict;
+        },
+        judgeScreen: async () => screen,
+      });
+      say(socket, "input", "What does COBALT mean there?", 100);
+      say(socket, "output", "COBALT is the blue one.", 200);
+      open = false;
+      await gateway.closeCall("sess-vis", { hungUp: true });
+      expect(asked).toEqual([
+        { allowVisual: true, cameraOn: seen === "camera" ? true : undefined },
+      ]);
+      expect(keptOut(turns)).toEqual({ 100: !kept, 200: !kept });
+      expect(functionCalls.map(({ name }) => name)).toEqual(
+        verdict === "delegate" ? ["delegate_to_operator"] : [],
+      );
+    },
+  );
+
+  test("last words on a call that could see nothing are kept as they are", async () => {
+    const { gateway, socket, turns } = await setupCall({
+      cameraOn: () => false,
+      canInspectScreen: () => false,
+      classify: async () => "unsure",
+    });
+    say(socket, "input", "My sister lands on Friday.", 100);
+    say(socket, "output", "Oh, lovely.", 200);
+    await gateway.closeCall("sess-vis", { hungUp: true });
+    expect(turns.map(({ startMs, visual }) => [startMs, !!visual])).toEqual([
+      [100, false],
+      [200, false],
+    ]);
+  });
+
   test("a call reports what became of its turns, without a word of them", async () => {
     const log: Record<string, unknown>[] = [];
     const { gateway, socket, turns } = await setupCall({

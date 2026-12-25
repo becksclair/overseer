@@ -1,26 +1,29 @@
 import { expect, test } from "bun:test";
-import { OpenAiLiveGateway } from "@overseer/provider-openai";
+import { OpenAiLiveGateway, type LiveGatewayOptions } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { IdleOperatorManager, openSocket } from "./live-context-test-support.ts";
 
-test("a new call remembers ordinary speech from one that could see the screen, never half an exchange", async () => {
+/** A call through the real gateway, runtime and ledger, with made-up verdicts. */
+async function conversation({
+  judgeScreen,
+  camera,
+}: {
+  judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
+  camera?: { on: boolean };
+}) {
   const ledger = new Ledger(":memory:");
   const created: string[] = [];
   let receive!: (data: string) => void;
-  const lastWords = Promise.withResolvers<void>();
   const gateway: OpenAiLiveGateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     onFunctionCall() {},
     onVisualQuestion() {},
-    canInspectScreen: () => true,
+    canInspectScreen: () => !camera,
+    cameraOn: () => camera?.on ?? false,
     classify: async () => "unsure",
-    judgeScreen: async ({ dialogue }) => {
-      const { text } = dialogue.at(-1)!;
-      if (text === "And tell her that") await lastWords.promise;
-      return text === "What does COBALT mean there?" ? "screen" : "ordinary";
-    },
+    judgeScreen,
     onTurn: (turn) => runtime.recordVoiceTurn(turn),
     fetch: async (_url, init) => {
       created.push(String(init?.body));
@@ -44,6 +47,15 @@ test("a new call remembers ordinary speech from one that could see the screen, n
     port: 0,
     openAiRealtime: gateway,
     operators: new IdleOperatorManager(),
+    ...(camera && {
+      camera: {
+        isOn: () => camera.on,
+        closeSession: () => void (camera.on = false),
+        closeConnection() {},
+        closeAll() {},
+        recentLog: () => [],
+      } as unknown as NonNullable<Parameters<typeof createOperatorRuntime>[0]["camera"]>,
+    }),
   });
   const sessionId = "sess-ordinary";
   const socket = await openSocket(runtime.port!, {
@@ -82,6 +94,23 @@ test("a new call remembers ordinary speech from one that could see the screen, n
           ? [event.payload.text]
           : [],
       );
+  const close = async () => {
+    socket.close();
+    await runtime.close();
+    ledger.close();
+  };
+  return { call, say, kept, created, close };
+}
+
+test("a new call remembers ordinary speech from one that could see the screen, never half an exchange", async () => {
+  const lastWords = Promise.withResolvers<void>();
+  const { call, say, kept, created, close } = await conversation({
+    judgeScreen: async ({ dialogue }) => {
+      const { text } = dialogue.at(-1)!;
+      if (text === "And tell her that") await lastWords.promise;
+      return text === "What does COBALT mean there?" ? "screen" : "ordinary";
+    },
+  });
   try {
     expect((await call("POST")).ok).toBe(true);
     say("input", "My sister lands on Friday.", 100);
@@ -99,22 +128,47 @@ test("a new call remembers ordinary speech from one that could see the screen, n
     expect(created).toHaveLength(1);
     lastWords.resolve();
     expect((await next).ok).toBe(true);
-    const conversation = [
+    const remembered = [
       "My sister lands on Friday.",
       "I bet you've missed her.",
       "And tell her that",
     ];
-    expect(kept()).toEqual(conversation);
+    expect(kept()).toEqual(remembered);
     const [, second] = created;
     // The replayed conversation comes after the summary of the last call, which quotes it too.
-    const places = conversation.map((text) => second!.lastIndexOf(text));
+    const places = remembered.map((text) => second!.lastIndexOf(text));
     expect(places).not.toContain(-1);
     expect(places).toEqual(places.toSorted((a, b) => a - b));
     expect(second).not.toContain("COBALT");
   } finally {
     lastWords.resolve();
-    socket.close();
-    await runtime.close();
-    ledger.close();
+    await close();
   }
 });
+
+test.each(["screen", "ordinary"] as const)(
+  "the next call hears the last words of a camera call only if they were ordinary (%s)",
+  async (verdict) => {
+    const camera = { on: false };
+    const { call, say, kept, created, close } = await conversation({
+      judgeScreen: async () => verdict,
+      camera,
+    });
+    try {
+      expect((await call("POST")).ok).toBe(true);
+      camera.on = true;
+      say("input", "What does COBALT mean there?", 100);
+      say("output", "COBALT is the blue one.", 200);
+      expect((await call("DELETE")).ok).toBe(true);
+      expect(camera.on).toBe(false);
+      expect((await call("POST")).ok).toBe(true);
+      const ordinary = verdict === "ordinary";
+      expect(kept()).toEqual(
+        ordinary ? ["What does COBALT mean there?", "COBALT is the blue one."] : [],
+      );
+      expect(created[1]!.includes("COBALT")).toBe(ordinary);
+    } finally {
+      await close();
+    }
+  },
+);
