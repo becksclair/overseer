@@ -1599,15 +1599,14 @@ a client reconnects. A temporary outage before dispatch leaves the turn pending.
 Unconfirmed writes are recorded and skipped on replay. Collective requires a matching
 terminal receipt before marking a write complete.
 
-The daemon retains eligible Brain text and ordinary GPT-Live conversation. On a call,
-it waits until later speech or hang-up settles who said what. It uses references to already
-committed final speech. It never uses the audio or scans earlier calls. Either operator may be
-selected for ordinary conversation.
+The daemon retains eligible Brain text and what is said on GPT-Live calls. It saves a call in
+stretches: one record with your words and one with Kate's, each in the order they were spoken. A
+stretch is saved when a record is full, when you hang up or when the call is lost. After a crash,
+the next start saves the rest. The words come from the committed transcript, never from the audio,
+also when you both spoke at once or a turn was cut off. Either operator may be selected.
 
-For a task from a call, the Brain path saves the request and the finished answer. A spoken turn is
-left out only if it delivers that answer and nothing else. A turn that may also hold something of
-its own is saved, so a memory can occasionally exist twice. Interrupted and superseded turns and
-uncertain replay are excluded.
+For a task from a call, the Brain path also saves the request and the finished answer. So a memory
+can exist twice. Calls on the phone line are not saved this way.
 
 **Replies that draw on other sources.** Kate's replies are saved even if she read messages, mail,
 calendars, contacts, notes, your location, the web or coding work. Code puts one line before such a

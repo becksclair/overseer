@@ -23,7 +23,7 @@ The code that reads a source attaches the label: the fence name on every tool re
 | Brain turn         | From tool results and host background, kept in the record, so a restart restores them. A compaction summary keeps those of what it covers. |
 | Voice turn         | The connection collects them when a fact reaches the socket. A sender that names none counts as unknown.                                   |
 | Recap, owner brief | Union of the turns and tasks they were written from, through `work_sources`.                                                               |
-| Hindsight          | Saved with the reply.                                                                                                                      |
+| Hindsight          | Saved with the reply. The record of a stretch of a call has the union of its turns.                                                        |
 
 ## Three decisions instead of one
 
@@ -31,9 +31,18 @@ The code that reads a source attaches the label: the fence name on every tool re
 
 A finished reply is saved with its labels, unless its context holds something kept out: secrets, screen or camera, a call with someone else, a public persona, an excluded turn, or an unknown source. A file that the owner attached is not kept out. It has the label `files`. That ends the capture of replies for as long as the context holds it. For a voice call this is the call, so a later call that receives none of it starts clean. For the Brain thread it is until Reset.
 
-**A task from a call.** The Brain's finished answer is saved. A spoken turn is skipped only while it can be put down to exactly one finished result from its start to its end. A second result, a briefing or a word of the caller before it or during it ends that, and it is saved. A duplicate is better than a loss.
+**What is said on a call** is saved from the committed turns in the ledger, in stretches. A stretch gives one record with the owner's words and one with the assistant's, each with that speaker's turns in order. So authorship is exact, and a short answer keeps its context. Nothing is left out for its length or because both spoke at once. An interrupted turn is saved with the text that the ledger holds.
 
-**Taken back late.** The owner can keep a task out of memory while its messages wait to be saved. Each message that memory may keep names the requests it belongs to, and the current policy is read again right before it is sent. A picture or file shown for a task is always marked as excluded, for itself alone, so it does not keep the task out.
+- A stretch ends before one speaker's words pass 1,500 bytes, which leaves room in one document for the envelope and the line with the sources. It also ends when the call does, by a hangup, a crash or a lost connection. A single turn that is longer is split like any long reply.
+- `hindsight_speech_positions` says for each session how far each speaker is saved. It moves in the same commit as the receipt. The owner's record goes first, so after a crash between the two, the owner's position still marks where the stretch ends. The next start saves the rest and nothing twice.
+- Each turn is judged by what the ledger says right before its record is sent. A turn is left out if it is excluded, displayed, tied to a task, `kept-out` or `unknown`. The other turns of the stretch are saved.
+- Words that may be about the screen are excluded in the ledger until the judge decides. While a turn is still being judged, no stretch of that call is saved, so that one that turns out to be ordinary is not missed. The request that opens Analysis Mode is excluded once it is recognized.
+- Only a leg of the main conversation is saved like this. The phone line is none, and a session that a phone call used is none any more. Public personas, a withheld conversation and one that is being deleted are dropped as in Brain chat.
+- After a Reset, a call that goes on stays out until it ends, because it still knows what was cleared.
+
+**A task from a call** can be in memory twice: as said on the call, and as the request and the finished answer that the Brain saves. That is not avoided. A duplicate is better than a loss.
+
+**Taken back late.** The owner can keep a task out of memory while its messages wait to be saved. Each message that memory may keep names the requests it belongs to, and the current policy is read again right before it is sent. A picture or file shown for a task is always marked as excluded, for itself alone, so it does not keep the task out. What was said on a call does not name the task that came of it. Keeping that task out later does not take back the spoken words. Excluding the spoken turn itself does.
 
 **Whose words.** Only what the owner said is saved as theirs. A prompt that the daemon writes itself, such as the one that asks for the rest of an answer, says so, and its answer is saved like any other. What the daemon adds to a request goes in a block of its own. A handed off snapshot shows the owner's screen, so its task is kept out. If the daemon stops before a prompt has reached the thread, the recovery saves the owner's words from its admission, once.
 
@@ -99,6 +108,8 @@ One additive step after the existing backup. Old pointers and recaps stay unknow
 
 An answer that was waiting to be saved during the update is saved as a claim of the sources that its thread had read by then. What the old version kept out stays out. Old messages do not name their requests, so those that still wait are dropped if any task of the conversation was excluded since the last Reset. The old version gave every plugin result the same fence name, `portable-mcp`, also that of a camera, so such a result is `unknown`.
 
+Spoken turns are saved from the moment of the update: the position of every session starts at its current end. The queue of the old version is dropped with what still waited in it. A ledger whose move to the main conversation failed has no positions, and saves no speech until the move succeeds.
+
 ## Commits
 
 1. Measure listing, automatic peek and end of turn.
@@ -110,4 +121,5 @@ An answer that was waiting to be saved during the update is saved as a claim of 
 7. Attached files, and what was read apart from what was only held.
 8. Long replies in parts that keep their line.
 9. Raw outside text.
-10. Update the README and this document.
+10. Calls saved in stretches from the ledger.
+11. Update the README and this document.
