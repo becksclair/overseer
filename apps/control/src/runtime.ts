@@ -1222,6 +1222,12 @@ const from = (...kinds: SourceKind[]): SourceLabel[] => kinds.map((kind) => ({ k
 /** The same for what a call is told without a turn having asked for it. */
 const given = (...kinds: SourceKind[]) => asCarried(from(...kinds));
 
+const surroundingSources = (surroundings: CallSurroundings | undefined): Sources[] => [
+  surroundings?.location ? from("location") : [],
+  surroundings?.weather ? from("location", "web") : [],
+  surroundings?.motion ? from("location") : [],
+];
+
 const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
   from(source === "connector" ? "connector" : "coding");
 
@@ -4788,11 +4794,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               )
                 claimed.voiceTools = binding;
               const asked = ledger.delegationForTask(claimed.sessionId, claimed.taskId);
+              const sent = cued.kind === "prompt" ? cued : undefined;
               recordTold(claimed, driverOf(operator.target), [
                 asked
                   ? askedSources(ledger.database, claimed.sessionId, asked.providerSessionId)
                   : [],
-                (cued.kind === "prompt" && cued.transcriptTail?.sources) || [],
+                sent?.transcriptTail?.sources ?? [],
+                currentTrustTier === "owner" ? (background?.sources ?? []) : [],
+                sent?.deviceContext ? deviceSources(claimed.sessionId) : [],
               ]);
               result = await operator.dispatch(cued, {
                 ...taskContext(claimed, operator, currentTrustTier),
@@ -4865,9 +4874,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     told: readonly Sources[],
   ) => {
     if (driver === "brain") return;
-    const named = told.filter((sources) => sources !== "unknown");
-    recordTaskSources(ledger.database, task.sessionId, task.taskId, joinSources(named));
+    const sources = joinSources(told);
+    // Unknown here means that a part of it is from before sources were recorded.
+    recordTaskSources(
+      ledger.database,
+      task.sessionId,
+      task.taskId,
+      sources === "unknown" ? "unrecorded" : sources,
+    );
   };
+
+  /** What the device context of a prompt draws on: what this call knows of its surroundings. */
+  const deviceSources = (sessionId: string): Sources =>
+    joinSources(surroundingSources(currentVoice(sessionId)?.surroundings));
 
   /** Records the operator's answer to the task's prompt. */
   const recordDispatch = (
@@ -5209,6 +5228,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             followupTrustTier === "external_phone"
               ? { ...action, deviceContext: undefined, background: undefined }
               : action;
+          if (safeAction.deviceContext)
+            recordTold(task, driverOf(operator.target), [deviceSources(task.sessionId)]);
           result = await operator.dispatch(safeAction, {
             ...taskContext(task, operator, followupTrustTier),
             ...(voiceSteerTools && { voiceSteerTools }),
@@ -7331,9 +7352,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 const parts: Sources[] = [
                   isLimited() ? "kept-out" : [],
                   ...snapshotSources(ledger.database, sessionId, initialContext, later),
-                  surroundings.location ? from("location") : [],
-                  surroundings.weather ? from("location", "web") : [],
-                  surroundings.motion ? from("location") : [],
+                  ...surroundingSources(surroundings),
                   ...[...(ownerBriefing?.included ?? [])].map(([about, items]) =>
                     ambientSources(ledger.database, sessionId, about, items),
                   ),

@@ -312,6 +312,35 @@ test("a coding result reaches the next call, unless it was asked after a camera 
   }
 }, 120_000);
 
+test("a task started by a call that was given unrecorded work stays out of memory", async () => {
+  using timers = stoppedClock();
+  const run = await calls(timers, { isCoding: true });
+  const { host, ledger, say, post, hangUp, ask } = run;
+  try {
+    const old = { taskId: "old" };
+    append(ledger, SESSION, {
+      ...old,
+      type: "TaskAccepted",
+      payload: { title: "Count the jars" },
+    });
+    append(ledger, SESSION, {
+      ...old,
+      type: "TaskCompleted",
+      payload: { summary: "There are two walrus jars." },
+    });
+    const attempt = await post();
+    await say("input", "Label those jars.");
+    const taskId = await ask("delegate_to_operator", "Label the two walrus jars");
+    expect(recordedSources(ledger.database, SESSION, taskId)).toBe("unknown");
+    // What is added later cannot make it count as drawing on nothing.
+    await ask("steer_operator", "In green, please");
+    expect(recordedSources(ledger.database, SESSION, taskId)).toBe("unknown");
+    await hangUp(attempt);
+  } finally {
+    await host.close();
+  }
+}, 120_000);
+
 test.each(["an addition", "an answer to its question"] as const)(
   "%s after a camera look keeps the worker's task out",
   async (told) => {

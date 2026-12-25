@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { areNamed, type Sources } from "@overseer/protocol";
+import { areNamed } from "@overseer/protocol";
 import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
@@ -254,7 +254,7 @@ export function recordTaskSources(
   database: Database,
   sessionId: string,
   taskId: string,
-  added: Sources,
+  added: Parameters<typeof recordSources>[3],
 ): void {
   inOneTransaction(database, () => {
     const standing = () => {

@@ -769,6 +769,31 @@ test("a typed request that takes the words of a call along to a T3 worker has th
   expect(recordedSources(ledger.database, "voice-1", steer.taskId!)).toBe("kept-out");
 });
 
+test.each([
+  { said: "only what has sources", old: false, expected: [] },
+  { said: "a reply from before labels in its transcript", old: true, expected: "unknown" },
+])("a T3 worker that was told $said takes sources that say so", async ({ old, expected }) => {
+  ledger.operatorDriver = "t3";
+  operator.target.projectId = "/project";
+  const connectionEpoch = await connect("voice-1");
+  if (old)
+    append(ledger, "voice-1", {
+      type: "AssistantTurnFinal",
+      payload: { turnId: "old", text: "There are two walrus jars." },
+    });
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  await say("user", "Shall we plan the garden?", 1_000, []);
+  await say("assistant", "Let us start with the shelves.", 1_500, []);
+  const steer = taskCommand("voice-1", connectionEpoch, "steer");
+  sockets
+    .at(-1)!
+    .socket.send(
+      JSON.stringify({ ...steer, payload: { ...steer.payload, includeTranscriptTail: true } }),
+    );
+  await until(() => operator.actions.length > 0);
+  expect(recordedSources(ledger.database, "voice-1", steer.taskId!)).toEqual(expected);
+});
+
 test("the listed archive takes nothing that a model may not be shown, and search still has it", async () => {
   await lookAtTheCamera();
   ledger.database

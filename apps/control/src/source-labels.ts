@@ -156,16 +156,16 @@ export const isToldTask = (database: Database): string =>
         AND l.source = d.task_id AND l.labels = '"kept-out"')`
     : "TRUE";
 
-/** What was recorded for a task, spoken turn, helper or message itself. */
-function ownSources(database: Database, sessionId: string, source: string): Sources {
-  if (!hasSourceLabels(database)) return "unknown";
-  const row = database
+const readLabels = (database: Database, sessionId: string, source: string): string | null =>
+  database
     .query<{ labels: string }, [string, string]>(
       "SELECT labels FROM source_labels WHERE session_id = ? AND source = ?",
     )
-    .get(sessionId, source);
-  return parseSources(row?.labels ?? null);
-}
+    .get(sessionId, source)?.labels ?? null;
+
+/** What was recorded for a task, spoken turn, helper or message itself. */
+const ownSources = (database: Database, sessionId: string, source: string): Sources =>
+  hasSourceLabels(database) ? parseSources(readLabels(database, sessionId, source)) : "unknown";
 
 /**
  * What a task, spoken turn, helper or message drew on. Unknown if nobody recorded it. A reply from
@@ -219,12 +219,15 @@ export function isHiddenTask(
 
 /**
  * What a worker is told when a call asks it for something. It sees no camera or screen itself, so
- * it can only repeat this: `kept-out` if the call is limited by then, and otherwise what the turns
- * of that connection drew on.
+ * it can only repeat this: `kept-out` if the call is limited by then, `unknown` if it was given
+ * something from before sources were recorded, and otherwise what the turns of that connection
+ * drew on.
  */
 export function askedSources(database: Database, sessionId: string, leg: string): Sources {
   const call = callOf(database, sessionId, leg);
-  if (callLimit(database, sessionId, call).keptOut < Infinity) return "kept-out";
+  const limit = callLimit(database, sessionId, call);
+  if (limit.keptOut < Infinity) return "kept-out";
+  if (limit.assistant < Infinity) return "unknown";
   const turns = database
     .query<{ eventId: string }, [string, string, string]>(`
       SELECT event_id AS eventId FROM session_events
@@ -304,22 +307,23 @@ export function snapshotSources(
 
 /**
  * Adds to what is recorded for a task, spoken turn, helper or message. What nobody can tell now
- * stays out for good: the rules for unknown sources are only for texts from before labels.
+ * stays out for good: the rules for unknown sources are only for texts from before labels. A worker
+ * that was told such a text is `unrecorded`: told as before and out of memory, whatever is added.
  */
 export function recordSources(
   database: Database,
   sessionId: string,
   source: string,
-  added: Sources,
+  added: Sources | "unrecorded",
 ): void {
   if (!hasSourceLabels(database)) return;
-  const known = ownSources(database, sessionId, source);
+  const known = readLabels(database, sessionId, source);
   const sources = joinSources([
-    known === "unknown" ? [] : known,
-    added === "unknown" ? "kept-out" : added,
+    known === null ? [] : parseSources(known),
+    added === "unknown" ? "kept-out" : added === "unrecorded" ? "unknown" : added,
   ]);
   const labels = JSON.stringify(sources);
-  if (known !== "unknown" && labels === JSON.stringify(known)) return;
+  if (labels === known) return;
   database
     .query(`
       INSERT INTO source_labels VALUES (?, ?, ?)
