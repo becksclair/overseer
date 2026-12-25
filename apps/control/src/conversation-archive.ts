@@ -11,7 +11,6 @@ import { withdrawPointer } from "./leg-reads.ts";
 import {
   createConversationTables,
   EVENT_TASK,
-  isPrivatePointer,
   isPrivateWork,
   MainConversation,
   purgeArchivedTranscripts,
@@ -36,7 +35,7 @@ function readSharedRecaps(database: Database, sessionId: string, endedBy: string
       JOIN conversation_legs leg ON leg.session_id = e.voice_session_id
       WHERE e.voice_session_id = ? AND e.ended_at <= ?
         AND leg.withheld = 0 AND e.started_at > leg.cleared_at
-        AND NOT ${isPrivateWork("e.voice_session_id", "'episode'", "e.episode_id")}
+        AND NOT ${isPrivateWork(database, "e.voice_session_id", "'episode'", "e.episode_id")}
       ORDER BY e.ended_at DESC
     `)
     .all(sessionId, endedBy)
@@ -194,25 +193,6 @@ export function restoreArchiveSearch(database: Database): void {
     }
     if (archive.messages.length > 0) writeSearchText(database, leg.sessionId, archive);
   }
-}
-
-/**
- * Until schema 84, showing something hid the pointers and the archive of the whole task. Both are
- * stored, so they are worked out again. Belongs in a transaction.
- */
-export function restoreShownWork(database: Database): void {
-  database.run(`
-    UPDATE context_pointers AS p
-    SET kept_out = ${isPrivatePointer("p.parent_session_id", "p.kind", "p.ref_id")}
-    WHERE p.kept_out = 1
-  `);
-  for (const { sessionId } of database
-    .query<{ sessionId: string }, []>(`
-      SELECT session_id AS sessionId FROM conversation_legs
-      WHERE archived_through_sequence > 0 AND withheld = 0
-    `)
-    .all())
-    writeArchive(database, sessionId);
 }
 
 /**

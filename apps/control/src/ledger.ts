@@ -121,13 +121,13 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
-import { restoreArchiveSearch, restoreShownWork, settleIngestion } from "./conversation-archive.ts";
+import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { moveToMainConversation } from "./conversation-move.ts";
+import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import {
   EVENT_TASK,
   hasMainConversation,
-  KEEPS_TASK_OUT,
+  KEEPS_TASK_OUT_OF_RECAPS,
   MainConversation,
   purgeArchivedTranscripts,
   tableExists,
@@ -7742,7 +7742,7 @@ export class Ledger {
           FROM session_events e
           WHERE e.session_id = ?1 AND e.sequence > ?2 AND e.sequence <= ?3
             AND json_type(e.envelope_json, '$.taskId') = 'text'
-            AND ${KEEPS_TASK_OUT("e")}
+            AND ${KEEPS_TASK_OUT_OF_RECAPS(this.database, "e")}
         ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id

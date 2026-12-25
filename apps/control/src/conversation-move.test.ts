@@ -53,17 +53,6 @@ const texts = (ledger: Ledger) =>
     .query("SELECT session_id, text FROM archived_transcripts ORDER BY session_id")
     .all();
 
-/** What is stored of each pointer and archive, without the identities the move made up. */
-const stored = (ledger: Ledger) => ({
-  pointers: ledger.database
-    .query(`
-      SELECT parent_session_id, kind, ref_id, title, summary, kept_out FROM context_pointers
-      ORDER BY parent_session_id, kind, ref_id
-    `)
-    .all(),
-  texts: texts(ledger),
-});
-
 function using<T>(path: string, read: (ledger: Ledger) => T): T {
   const ledger = new Ledger(path);
   try {
@@ -361,34 +350,28 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     }
   });
 
-  test("what was hidden only for what it showed comes back with the upgrade", () => {
+  test("showing something leaves a task from before the labels to the owner's history", () => {
     const { path } = oldLedger();
-    const expected = using(path, (ledger) => {
+    using(path, (ledger) => {
       append(ledger, "kate-pending", {
         type: "TaskDisplay",
         payload: { text: "", assets: [] },
         taskId: "task-kayak",
         ingestionPolicy: "exclude",
       });
-      excludeTask(ledger, "kate-queued", "task-trampoline");
-      excludeTask(ledger, "kate-helpers", "task-later");
-      const current = stored(ledger);
-      // As schema 83 left it: the display hid the recap and the archive of its session.
-      ledger.database.exec(`
-        UPDATE context_pointers SET kept_out = 1 WHERE pointer_id = 'ptr_kayak0000001';
-        UPDATE context_pointers SET summary = 'Without the request'
-          WHERE parent_session_id = 'kate-pending' AND kind = 'archived_session';
-        DELETE FROM archived_transcripts WHERE session_id = 'kate-pending';
-        PRAGMA user_version = 83;
-      `);
-      return current;
+      ledger.database.exec("PRAGMA user_version = 83");
     });
 
     using(path, (ledger) => {
-      expect(stored(ledger)).toEqual(expected);
-      expect(JSON.stringify(expected.texts)).toContain("Order the crimson kayak");
-      expect(JSON.stringify(expected.texts)).not.toContain("trampoline");
-      expect(expected.pointers).toContainEqual(expect.objectContaining({ kept_out: 1 }));
+      const history = ledger.conversationHistory({ kind: "admin" }, { limit: 200 });
+      expect(JSON.stringify(history)).toContain("Order the crimson kayak");
+      // Nobody recorded what it drew on, so no later call is told of its recap or opens it.
+      expect(JSON.stringify(texts(ledger))).not.toContain("lake");
+      expect(
+        ledger.database
+          .query("SELECT kept_out FROM context_pointers WHERE pointer_id = 'ptr_kayak0000001'")
+          .get(),
+      ).toEqual({ kept_out: 1 });
     });
   });
 

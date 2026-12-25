@@ -7,7 +7,9 @@ import {
   createConversationTables,
   createMainConversation,
   EVENT_TASK,
-  KEEPS_TASK_OUT,
+  EXCLUDED,
+  isPrivatePointer,
+  KEEPS_TASK_OUT_OF_RECAPS,
   hasMainConversation,
   isPhoneLineSessionId,
   linkWork,
@@ -161,6 +163,48 @@ const readTaskSpans = (database: Database, sessionId: string): Span[] =>
     `)
     .all(sessionId);
 
+/** The saved recaps of a session, each with the leg that it was written after. */
+const readRecaps = (database: Database, sessionId: string) =>
+  tableExists(database, "call_episode_summaries")
+    ? database
+        .query<{ episodeId: string; leg: string }, [string]>(`
+          SELECT episode_id AS episodeId, provider_session_id AS leg
+          FROM call_episode_summaries WHERE voice_session_id = ?
+        `)
+        .all(sessionId)
+    : [];
+
+/** The tasks and turns of a call, by which its recap stands for them. */
+function recapSources(
+  database: Database,
+  sessionId: string,
+  episodeId: string,
+  leg: string,
+): string[] {
+  return database
+    .query<{ source: string }, [string, string]>(`
+    WITH r AS (SELECT * FROM call_episode_summaries WHERE episode_id = ?1),
+      leg AS (SELECT value AS id FROM json_each(?2))
+    SELECT found.source FROM r, (
+      SELECT ${EVENT_TASK("e")} AS source FROM r JOIN session_events e
+        ON e.session_id = r.voice_session_id
+        AND e.created_at BETWEEN r.started_at AND r.ended_at
+      UNION SELECT d.task_id FROM r JOIN leg JOIN delegations d
+        ON d.session_id = r.voice_session_id AND d.provider_session_id = leg.id
+      UNION SELECT e.event_id FROM r JOIN leg JOIN session_events e
+        ON e.session_id = r.voice_session_id AND e.event_id GLOB 'voice:' || leg.id || ':*'
+    ) found
+    -- What was already private when the call ended was left out of its recap.
+    WHERE found.source IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+      WHERE hidden.session_id = r.voice_session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
+        AND hidden.created_at <= r.ended_at
+        AND found.source IN (hidden.event_id, ${EVENT_TASK("hidden")}))
+    `)
+    .all(episodeId, JSON.stringify(callLegs(database, sessionId, leg)))
+    .map((row) => row.source);
+}
+
 /**
  * Links the work of a session from before links were recorded to its tasks. What named the task is
  * used. Otherwise the tasks that were open when the work was given its instructions stand for it.
@@ -221,40 +265,42 @@ function linkEarlierWork(database: Database, sessionId: string): void {
     .all(sessionId))
     if (taskId) link("routine_run", runId, [taskId]);
 
-  if (tableExists(database, "call_episode_summaries"))
-    for (const { episodeId, leg } of database
-      .query<{ episodeId: string; leg: string }, [string]>(`
-        SELECT episode_id AS episodeId, provider_session_id AS leg
-        FROM call_episode_summaries WHERE voice_session_id = ?
-      `)
-      .all(sessionId)) {
-      const sources = database
-        .query<{ source: string }, [string, string]>(`
-          WITH r AS (SELECT * FROM call_episode_summaries WHERE episode_id = ?1),
-            leg AS (SELECT value AS id FROM json_each(?2))
-          SELECT found.source FROM r, (
-            SELECT ${EVENT_TASK("e")} AS source FROM r JOIN session_events e
-              ON e.session_id = r.voice_session_id
-              AND e.created_at BETWEEN r.started_at AND r.ended_at
-            UNION SELECT d.task_id FROM r JOIN leg JOIN delegations d
-              ON d.session_id = r.voice_session_id AND d.provider_session_id = leg.id
-            UNION SELECT e.event_id FROM r JOIN leg JOIN session_events e
-              ON e.session_id = r.voice_session_id AND e.event_id GLOB 'voice:' || leg.id || ':*'
-          ) found
-          -- What was already private when the call ended was left out of its recap.
-          WHERE found.source IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
-            WHERE hidden.session_id = r.voice_session_id AND ${KEEPS_TASK_OUT("hidden")}
-              AND hidden.created_at <= r.ended_at
-              AND found.source IN (hidden.event_id, ${EVENT_TASK("hidden")}))
-        `)
-        .all(episodeId, JSON.stringify(callLegs(database, sessionId, leg)));
-      link(
-        "episode",
-        episodeId,
-        sources.map((row) => row.source),
+  for (const { episodeId, leg } of readRecaps(database, sessionId))
+    link("episode", episodeId, recapSources(database, sessionId, episodeId, leg));
+}
+
+/**
+ * Until schema 84, showing something hid the whole task. Shared history works that out as it reads.
+ * Pointers are stored, so they are settled again. A recap was written without such a task, but
+ * opening it reads the task now, so it is linked: the task's labels reach the pointer, and keeping
+ * the task out later withdraws what was read. Belongs in a transaction.
+ */
+export function restoreShownWork(database: Database): void {
+  // By session, the tasks of which nothing but what they showed is kept out.
+  const restored = new Map<string, Set<string>>();
+  for (const { sessionId, taskId } of database
+    .query<{ sessionId: string; taskId: string }, []>(`
+      SELECT e.session_id AS sessionId, ${EVENT_TASK("e")} AS taskId
+      FROM session_events e INDEXED BY session_events_kept_out
+      WHERE ${EXCLUDED("e")} AND ${EVENT_TASK("e")} IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
+        WHERE hidden.session_id = e.session_id AND ${KEEPS_TASK_OUT_OF_RECAPS(database, "hidden")}
+          AND ${EVENT_TASK("hidden")} = ${EVENT_TASK("e")})
+    `)
+    .all())
+    restored.set(sessionId, (restored.get(sessionId) ?? new Set()).add(taskId));
+  for (const [sessionId, tasks] of restored)
+    for (const { episodeId, leg } of readRecaps(database, sessionId))
+      linkWork(
+        database,
+        { sessionId, kind: "episode", refId: episodeId },
+        recapSources(database, sessionId, episodeId, leg).filter((source) => tasks.has(source)),
       );
-    }
+  database.run(`
+    UPDATE context_pointers AS p
+    SET kept_out = ${isPrivatePointer(database, "p.parent_session_id", "p.kind", "p.ref_id")}
+    WHERE p.kept_out = 1
+  `);
 }
 
 /**

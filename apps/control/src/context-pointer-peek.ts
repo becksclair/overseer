@@ -29,10 +29,10 @@ import {
   type PointerSalienceTier,
 } from "./context-pointers.ts";
 import { readArchivedText } from "./conversation-archive.ts";
-import { EVENT_TASK, KEEPS_TASK_OUT } from "./main-conversation.ts";
+import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { lentSources } from "./source-labels.ts";
+import { lentSources, recordedSources } from "./source-labels.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -129,6 +129,8 @@ export type PeekEpisodeSlice = {
   omitted?: boolean;
   turns?: readonly { role: "user" | "assistant"; text: string; createdAt?: string }[];
   taskOutcomes?: readonly { status: string; title?: string; summary?: string }[];
+  /** What the tasks that were read drew on. */
+  sources?: Sources;
   note?: string;
 };
 
@@ -1206,7 +1208,10 @@ export function createSqliteContextPointerResolvers(options: {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
     omitted: boolean;
+    sources: Sources;
   } => {
+    /** The tasks of which something was read, for what they drew on. */
+    const readTasks = new Set<string>();
     let turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
     let taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
     const focus = readOptions?.focus?.trim() || undefined;
@@ -1224,7 +1229,7 @@ export function createSqliteContextPointerResolvers(options: {
         .query<{ task_id: string | null }, [string]>(
           `SELECT DISTINCT ${EVENT_TASK("e")} AS task_id
            FROM session_events e
-           WHERE e.session_id = ? AND ${KEEPS_TASK_OUT("e")}
+           WHERE e.session_id = ? AND ${KEEPS_TASK_OUT_OF_RECAPS(options.database, "e")}
              AND ${EVENT_TASK("e")} IS NOT NULL`,
         )
         .all(sessionId);
@@ -1300,6 +1305,7 @@ export function createSqliteContextPointerResolvers(options: {
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
           const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
+          if (envelope.taskId) readTasks.add(envelope.taskId);
           return {
             role: role as "user" | "assistant",
             text: text.trim(),
@@ -1355,6 +1361,7 @@ export function createSqliteContextPointerResolvers(options: {
           if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") return;
+          if (envelope.taskId) readTasks.add(envelope.taskId);
           return {
             status:
               row.event_type === "TaskCompleted"
@@ -1420,7 +1427,13 @@ export function createSqliteContextPointerResolvers(options: {
       omitted ||= turns.length < brainTurns.length;
     }
 
-    return { turns, taskOutcomes, omitted };
+    // Whatever the pointer says. One from before labels adds nothing, as with the owner's recaps.
+    const sources = joinSources(
+      [...readTasks]
+        .map((taskId) => recordedSources(options.database, sessionId, taskId))
+        .filter((recorded) => recorded !== "unknown"),
+    );
+    return { turns, taskOutcomes, omitted, sources };
   };
 
   const resolveEpisodeWindow = (
@@ -1717,6 +1730,11 @@ export function createContextPointerToolBinding(
           case "live_fork": {
             const slice = resolvers?.readEpisode?.(pointer, read);
             opened = composeEpisode(pointer, slice, focus);
+            if (slice?.sources)
+              sources = joinSources([
+                sources,
+                read.shared ? lentSources(slice.sources) : slice.sources,
+              ]);
             break;
           }
           case "subagent": {

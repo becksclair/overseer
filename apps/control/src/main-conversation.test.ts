@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Sources } from "@overseer/protocol";
+import { CallEpisodeStore } from "./call-episodes.ts";
 import {
   brainPointerIndex,
   refreshOpenPointers,
@@ -26,7 +28,8 @@ import {
   saveCall,
   startSession,
 } from "./main-conversation-fixture.ts";
-import { linkWork } from "./main-conversation.ts";
+import { linkWork, recordTaskSources } from "./main-conversation.ts";
+import { recordSources } from "./source-labels.ts";
 import { createControlService } from "./service.ts";
 
 let ledger: Ledger;
@@ -877,6 +880,9 @@ async function told(epoch: number, pointerId: string) {
   };
 }
 
+const reads = () =>
+  ledger.database.query<{ n: number }, []>("SELECT count(*) AS n FROM leg_reads").get()!.n;
+
 describe("showing something", () => {
   const caption = "The marzipan manual";
   const shown = {
@@ -897,8 +903,14 @@ describe("showing something", () => {
     },
   };
 
-  /** A call of `monday` with one request that showed something, and the recap of that call. */
-  function showManual(display: (typeof shown)[keyof typeof shown]) {
+  /**
+   * A call of `monday` with one request that showed something, and the recap of that call. The recap
+   * is linked to the request unless it was written without it.
+   */
+  function showManual(
+    display: (typeof shown)[keyof typeof shown],
+    { sources = [], isLinked = true }: { sources?: Sources; isLinked?: boolean } = {},
+  ) {
     const epoch = startSession(ledger, "monday");
     startSession(ledger, "friday");
     const from = new Date(Date.now() - 1_000).toISOString();
@@ -910,6 +922,7 @@ describe("showing something", () => {
       },
       taskId: "manual",
     });
+    if (sources !== "unknown") recordSources(ledger.database, "monday", "manual", sources);
     append(ledger, "monday", {
       ...display,
       taskId: "manual",
@@ -921,9 +934,24 @@ describe("showing something", () => {
     ] as const)
       append(ledger, "monday", { type, payload, taskId: "manual" } as never);
     const call = saveCall(ledger, "monday", "beekeeping", { at: from });
-    linkWork(ledger.database, { sessionId: "monday", kind: "episode", refId: call.refId }, [
-      "manual",
-    ]);
+    // What the call itself left, by which the upgrade knows the tasks of its recap.
+    new CallEpisodeStore(ledger.database).save({
+      episodeId: call.refId,
+      voiceSessionId: "monday",
+      providerSessionId: "monday-call",
+      startedAt: from,
+      endedAt: new Date(Date.now() + 1_000).toISOString(),
+      registerArc: "task",
+      summary: "They talked about the beekeeping.",
+      openLoops: [],
+      topics: [],
+      turnCount: 1,
+      source: "deterministic",
+    });
+    if (isLinked)
+      linkWork(ledger.database, { sessionId: "monday", kind: "episode", refId: call.refId }, [
+        "manual",
+      ]);
     ledger.database.run("UPDATE context_pointers SET completed_at = ? WHERE pointer_id = ?", [
       new Date(Date.now() + 1_000).toISOString(),
       call.pointerId,
@@ -942,6 +970,93 @@ describe("showing something", () => {
       expect(recap).toContain("Showed the beekeeping manual.");
       expect(snapshot).toContain("Showed the beekeeping manual.");
       expect([history, recap, snapshot].join()).not.toContain("marzipan");
+    },
+  );
+
+  test.each(["kept-out", "unknown"] as const)(
+    "a task whose sources are %s stays with the owner's history and out of what a model reads",
+    async (sources) => {
+      const { epoch, call } = showManual(shown["a file she picked"], { sources });
+
+      const { history, recap, snapshot } = await told(epoch, call.pointerId);
+      expect(history).toContain("Find the beekeeping manual");
+      expect([recap, snapshot].join()).not.toContain("manual");
+      expect(history).not.toContain("marzipan");
+    },
+  );
+
+  test("a task that turns out to be kept out takes back what was read of it", async () => {
+    const { epoch, call } = showManual(shown["a file she picked"]);
+    const { peek } = pointerTools(ledger, "friday");
+    expect(JSON.stringify(await peek(call.pointerId))).toContain("Showed the beekeeping manual.");
+    expect(reads()).toBe(1);
+
+    recordTaskSources(ledger.database, "monday", "manual", "kept-out");
+
+    expect(reads()).toBe(0);
+    const { recap, snapshot } = await told(epoch, call.pointerId);
+    expect([recap, snapshot].join()).not.toContain("manual");
+  });
+
+  test("a recap written without a task that used a camera does not show it when opened", async () => {
+    const { call } = showManual(shown["a file she picked"], {
+      sources: "kept-out",
+      isLinked: false,
+    });
+
+    const opened = await pointerTools(ledger, "friday").peek(call.pointerId);
+
+    expect(opened).toMatchObject({ kind: "ok" });
+    expect(JSON.stringify(opened)).not.toContain("Showed the beekeeping manual.");
+  });
+
+  test("opening a recap says what every task in it drew on", async () => {
+    const chat = [{ kind: "whatsapp", ref: "chat-7" }] as const;
+    const { call } = showManual(shown["a file she picked"], { sources: chat, isLinked: false });
+
+    const opened = await pointerTools(ledger, "friday").peek(call.pointerId);
+
+    expect(JSON.stringify(opened)).toContain("Showed the beekeeping manual.");
+    expect(opened).toMatchObject({
+      sourceLabels: expect.arrayContaining([{ kind: "whatsapp" }, { kind: "session" }]),
+    });
+  });
+
+  test.each(["a new call", "an upgraded ledger"])(
+    "excluding the task later withdraws what was read, on %s",
+    async (kind) => {
+      const directory = mkdtempSync(join(tmpdir(), "overseer-shown-"));
+      const path = join(directory, "ledger.sqlite");
+      ledger.close();
+      ledger = new Ledger(path);
+      try {
+        const chat = [{ kind: "whatsapp", ref: "chat-7" }] as const;
+        const isUpgrade = kind === "an upgraded ledger";
+        const { call } = showManual(shown["a file she picked"], {
+          sources: chat,
+          isLinked: !isUpgrade,
+        });
+        if (isUpgrade) {
+          // As schema 83 left it: the recap was written without the task, and nothing links them.
+          ledger.database.exec("PRAGMA user_version = 83");
+          ledger.close();
+          ledger = new Ledger(path);
+        }
+        expect(ledger.contextPointers.getPointer(call.pointerId)!.sources).toContainEqual(
+          expect.objectContaining({ kind: "whatsapp" }),
+        );
+        await pointerTools(ledger, "friday").peek(call.pointerId);
+        expect(reads()).toBe(1);
+
+        excludeTask(ledger, "monday", "manual");
+
+        expect(reads()).toBe(0);
+        expect(await pointerTools(ledger, "friday").peek(call.pointerId)).toMatchObject({
+          kind: "denied",
+        });
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
     },
   );
 
