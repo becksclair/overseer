@@ -8,6 +8,7 @@ import {
   configureNowFollowupWrite,
   NOW_FOLLOWUP_NOTE_PATH,
 } from "../apps/control/src/now-followup-tool.ts";
+import { Ledger } from "../apps/control/src/ledger.ts";
 import { paCalendarCreateEventToolName } from "../apps/control/src/phone-calendar-tools.ts";
 import { PhoneLinePassphraseStore } from "../apps/control/src/phone-line-passphrase.ts";
 import {
@@ -28,6 +29,7 @@ import {
   concatStereoWavs,
   countAssistantTurnsFromTrace,
   countExpectedRecordingSegments,
+  createTimeline,
   DEFAULT_PARTNER_VOICES,
   dtmfPartnerBridgeCue,
   FEMALE_PARTNER_VOICES,
@@ -1626,4 +1628,43 @@ test("what a call spends besides the voices is kept apart by who is paid", () =>
   extras.addLedger(ledger);
   expect(extras.spent.openaiUsd).toBeCloseTo(0.03);
   expect(extras.spent.otherUsd).toBeCloseTo(0.03);
+});
+
+test("a run reads the spoken turns that the chat keeps inside a call card", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "overseer-timeline-"));
+  try {
+    const path = join(folder, "ledger.sqlite");
+    const ledger = new Ledger(path);
+    const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
+    const say = (eventId: string, type: "UserTurnFinal" | "AssistantTurnFinal", text: string) =>
+      ledger.appendEvent("voice-1", epoch, {
+        eventId,
+        source: "openai",
+        ingestionPolicy: "eligible",
+        type,
+        payload: { turnId: eventId, text },
+      });
+    const read = createTimeline(path, "Marta");
+    say("voice:leg:assistant:0", "AssistantTurnFinal", "Hola.");
+    const opening = read([]);
+    expect(opening).toEqual([{ label: "Marta", text: "Hola.", kind: "voice" }]);
+
+    say("voice:leg:user:900", "UserTurnFinal", "The nine o'clock one.");
+    say("typed", "UserTurnFinal", "Typed, so the page shows it.");
+    const typed = {
+      id: "typed",
+      label: "You",
+      text: "Typed, so the page shows it.",
+      kind: "voice",
+    };
+    expect(
+      read([typed])
+        .slice(opening.length)
+        .map(({ text }) => text),
+    ).toEqual(["The nine o'clock one.", typed.text]);
+    expect(read([typed])).toHaveLength(3);
+    ledger.close();
+  } finally {
+    await rm(folder, { recursive: true });
+  }
 });

@@ -185,7 +185,7 @@ type Snapshot = {
   farewellEnded: boolean;
   activity: string;
   working: boolean;
-  entries: TimelineEntry[];
+  entries: (TimelineEntry & { id: string })[];
   errors: string[];
 };
 
@@ -1509,12 +1509,45 @@ const SNAPSHOT = `({
     document.querySelector("#work-status")?.hidden === false &&
     !["Completed", "Failed", "Cancelled"].includes(document.querySelector("#work-status").textContent),
   entries: [...document.querySelectorAll("#timeline .chat-row")].map((entry) => ({
+    id: entry.getAttribute("data-row-id") ?? "",
     label: entry.getAttribute("aria-label") ?? "",
     text: entry.querySelector(".chat-prose")?.textContent ?? "",
     kind: entry.getAttribute("aria-label") === "Error" ? "error" : "voice",
   })),
   errors: window.__selftestErrors ?? [],
 })`;
+
+/**
+ * The conversation in the order it appeared, as the page and the ledger show it together: the chat
+ * keeps the spoken turns of a call inside its card.
+ */
+export function createTimeline(database: string, assistantName: string) {
+  const seen = new Map<string, TimelineEntry>();
+  return (rows: Snapshot["entries"]): TimelineEntry[] => {
+    const ledger = new Database(database, { readonly: true });
+    try {
+      const spoken = ledger
+        .query<{ id: string; type: string; text: string }, []>(`
+          SELECT event_id AS id, event_type AS type, envelope_json ->> '$.payload.text' AS text
+          FROM session_events
+          WHERE event_type IN ('UserTurnFinal', 'AssistantTurnFinal')
+            AND event_id >= 'voice:' AND event_id < 'voice;'
+          ORDER BY created_at, sequence
+        `)
+        .all();
+      for (const { id, type, text } of spoken)
+        seen.set(id, {
+          label: type === "UserTurnFinal" ? "You" : assistantName,
+          text,
+          kind: "voice",
+        });
+    } finally {
+      ledger.close();
+    }
+    for (const { id, ...row } of rows) seen.set(id, row);
+    return [...seen.values()];
+  };
+}
 
 /** Voice-provider events with times relative to the first one. */
 const TRACE = `(() => {
@@ -2866,9 +2899,15 @@ export async function placeCall(
       ),
     );
     page = await attach(debugPort);
+    const timeline = createTimeline(database, assistantName);
     // Every wait polls this, so a rehearsal line that can no longer answer ends the call at once.
-    const snapshot = () =>
-      Promise.race([page!.evaluate<Snapshot>(SNAPSHOT), ...(rehearsal ? [rehearsal.failure] : [])]);
+    const snapshot = async () => {
+      const now = await Promise.race([
+        page!.evaluate<Snapshot>(SNAPSHOT),
+        ...(rehearsal ? [rehearsal.failure] : []),
+      ]);
+      return { ...now, entries: timeline(now.entries) };
+    };
     /** Wait until the call has been idle (listening, no work) for the quiet period. */
     const settle = async (
       minimumEntries: number,
