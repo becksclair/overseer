@@ -87,7 +87,9 @@ public class SecureCredentialPlugin extends Plugin {
         "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit", "QuestionRespond",
         "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
         "analysis-mode.set", "analysis-mode.select", "analysis-mode.action", "phone_inbox.request",
-        "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief",
+        "phone_line.active_call.get", "phone_line.active_call.whisper", "phone_line.active_call.hangup",
+        "phone_line.active_call.take_over",
+        "btw.ask", "btw.cancel", "approval.file.request", "session.call.brief", "conversation.seen",
         "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve", "client.command.lookup",
         "client.live_video.stats"
     );
@@ -308,18 +310,58 @@ public class SecureCredentialPlugin extends Plugin {
         ).commit()) throw new IllegalStateException("Credential write failed");
     }
 
-    private void clearEnrollment(DeviceConfig device, boolean revoke) throws Exception {
-        PhoneInboxNotifications.clear(getContext());
+    /** Asks the daemon first. If it cannot be reached, the device stays enrolled. */
+    private void revokeEnrollment(DeviceConfig device) throws Exception {
         WearPhoneService.clearEnrollment(getContext(), device, () -> {
-            if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null);
-            preferences().edit().remove(VALUE).commit();
+            try {
+                execute(device, "/v1/android/devices/self", "DELETE", null);
+            } catch (HttpStatusException refused) {
+                // Revoked elsewhere before.
+                if (refused.code != 401) throw refused;
+            }
+            removeCredential();
             return null;
         });
-        // The credential and its watch binding are already retired if key deletion fails.
-        closeControl();
-        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
-        store.load(null);
-        if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
+        forgetEnrollment(device);
+    }
+
+    /** Removes everything of an enrollment that is over. The device can be unknown by now. */
+    private void forgetEnrollment(DeviceConfig device) throws Exception {
+        runAll(
+            () -> PhoneInboxNotifications.clear(getContext()),
+            () -> WearPhoneService.clearEnrollment(getContext(), device, () -> {
+                removeCredential();
+                return null;
+            }),
+            // Also if the watch could not be told.
+            this::removeCredential,
+            this::closeControl,
+            () -> {
+                KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+                store.load(null);
+                if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
+            }
+        );
+    }
+
+    private void removeCredential() throws IOException {
+        if (!preferences().edit().remove(VALUE).commit()) throw new IOException("Credential removal failed");
+    }
+
+    interface Step {
+        void run() throws Exception;
+    }
+
+    /** Runs every step, also after one that fails, and then reports the first failure. */
+    static void runAll(Step... steps) throws Exception {
+        Exception failure = null;
+        for (Step step : steps) try {
+            step.run();
+        } catch (Exception error) {
+            if (failure == null) failure = error;
+            else failure.addSuppressed(error);
+        }
+        if (failure != null) throw failure;
     }
 
     private static String credential() {
@@ -500,7 +542,7 @@ public class SecureCredentialPlugin extends Plugin {
         });
     }
 
-    private static String safeCode(Exception error) {
+    static String safeCode(Exception error) {
         String value = error.getMessage();
         return value != null && value.matches("HTTP_[0-9]{3}|REMINDER_EXPIRED") ? value : "TRANSPORT_ERROR";
     }
@@ -538,9 +580,8 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private Response openChatAsset(String sessionId, String assetId, java.util.Map<String, String> headers) throws Exception {
-        synchronized (this) {
-            if (resume == null || !resume.sessionId.equals(sessionId)) throw new IOException("Session changed");
-        }
+        // The chat shows files of every conversation. The daemon decides which ones this phone may read.
+        if (sessionId == null || sessionId.isBlank()) throw new IOException("Invalid asset");
         if (assetId == null || !assetId.matches("[a-zA-Z0-9_-]+")) throw new IOException("Invalid asset");
         DeviceConfig device = config();
         Request.Builder request = new Request.Builder()
@@ -684,7 +725,7 @@ public class SecureCredentialPlugin extends Plugin {
                         resolveEnrollment(call, pending);
                         return;
                     } catch (Exception ignored) {
-                        try { clearEnrollment(pending, false); } catch (Exception ignoredAgain) { }
+                        try { forgetEnrollment(pending); } catch (Exception ignoredAgain) { }
                     }
                 }
                 call.reject("Enrollment failed", safeCode(error), error);
@@ -959,8 +1000,15 @@ public class SecureCredentialPlugin extends Plugin {
     public void revoke(PluginCall call) {
         io.execute(() -> {
             try {
-                DeviceConfig value = config();
-                clearEnrollment(value, true);
+                if (Boolean.TRUE.equals(call.getBoolean("local"))) {
+                    DeviceConfig device = null;
+                    try {
+                        device = config();
+                    } catch (Exception unreadable) {
+                        // What is left of it still has to go.
+                    }
+                    forgetEnrollment(device);
+                } else revokeEnrollment(config());
                 JSObject result = new JSObject();
                 result.put("revoked", true);
                 call.resolve(result);
@@ -999,22 +1047,35 @@ public class SecureCredentialPlugin extends Plugin {
         readCatalog(call, "/v1/sessions/" + encodePathComponent(sessionId) + "?view=library");
     }
 
-    static Long historyCursor(PluginCall call) {
-        Object value = call.getData().opt("beforeSequence");
-        if (value == null) return null;
-        return value instanceof Integer || value instanceof Long ? ((Number) value).longValue() : -1L;
+    /** The path of one page of the shared conversation, or null for an invalid request. */
+    static String conversationPagePath(PluginCall call) {
+        Integer limit = call.getInt("limit");
+        if (limit == null || limit < 1 || limit > 100) return null;
+        String path = "/v1/conversation?limit=" + limit;
+        if (!call.getData().has("before")) return path;
+        String before = call.getString("before");
+        return before == null || before.isEmpty() ? null : path + "&before=" + encodePathComponent(before);
+    }
+
+    /** The path of what came after a position in the shared conversation, or null for an invalid request. */
+    static String conversationUpdatesPath(PluginCall call) {
+        String after = call.getString("after");
+        return after == null || after.isEmpty() ? null : "/v1/conversation/updates?after=" + encodePathComponent(after);
+    }
+
+    private void readConversation(PluginCall call, String path) {
+        if (path == null) call.reject("Invalid conversation request", "INVALID_ARGUMENT");
+        else readCatalog(call, path);
     }
 
     @PluginMethod
-    public void getSessionMessages(PluginCall call) {
-        String id = call.getString("sessionId");
-        Long before = historyCursor(call);
-        if (id == null || id.isBlank() || (before != null && before < 1)) {
-            call.reject("Invalid chat history request", "INVALID_ARGUMENT");
-            return;
-        }
-        String path = "/v1/sessions/" + encodePathComponent(id) + "/messages";
-        readCatalog(call, before == null ? path : path + "?beforeSequence=" + before);
+    public void getConversationPage(PluginCall call) {
+        readConversation(call, conversationPagePath(call));
+    }
+
+    @PluginMethod
+    public void getConversationUpdates(PluginCall call) {
+        readConversation(call, conversationUpdatesPath(call));
     }
 
     @PluginMethod
@@ -1774,7 +1835,8 @@ public class SecureCredentialPlugin extends Plugin {
             call.reject("Control connection failed", safeCode(error), error);
             return;
         }
-        resume = new ControlResume(sessionId, provider, call.getString("voiceCallId"), afterSequence);
+        resume = new ControlResume(sessionId, provider, call.getString("voiceCallId"), afterSequence,
+            Boolean.TRUE.equals(call.getBoolean("visit")));
         if (resume.voiceCallId != null && "openai".equals(provider)) screenCaptureId = call.getString("captureId");
         controlRequest = request;
         openSocket(mode, call);

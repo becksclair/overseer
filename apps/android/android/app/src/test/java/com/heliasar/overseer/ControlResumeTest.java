@@ -27,6 +27,14 @@ public class ControlResumeTest {
         }
     }
 
+    @Test public void aVisitSaysSoAlsoWhenItReconnects() throws Exception {
+        var visit = new ControlResume("thread", "openai", null, 8, true);
+        assertTrue(visit.bootstrap("resume", "My Galaxy", null).getBoolean("visit"));
+        visit.beginAttempt();
+        assertTrue(visit.bootstrap("resume", "My Galaxy", null).getBoolean("visit"));
+        assertFalse(call.bootstrap("resume", "My Galaxy", null).has("visit"));
+    }
+
     @Test public void onlyAFreshOwningSessionAndLiveReadyEnableLockedResume() {
         assertFalse(call.canResume(true, true));
         assertFalse(call.session("elsewhere", "android", "openai", 1));

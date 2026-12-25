@@ -4,6 +4,7 @@ import { ArrowLeft, Phone } from "lucide-react";
 import { plainText } from "./markdown.tsx";
 import {
   cardId,
+  entriesSince,
   foldText,
   isMessage,
   rowTime,
@@ -28,6 +29,7 @@ export function findables(
   rows: readonly IdentifiedRow[],
   calls: readonly SessionCall[],
   outsideCalls: readonly OutsideCall[] = [],
+  since = Number.NEGATIVE_INFINITY,
 ): Findable[] {
   const places = new Map(rows.map((row, place) => [row, place]));
   const spoken = new Map<string, IdentifiedRow[]>();
@@ -38,7 +40,7 @@ export function findables(
     else spoken.set(row.voiceLeg, [row]);
   }
   const all: Findable[] = [];
-  for (const entry of withCallCards(rows, calls, outsideCalls)) {
+  for (const entry of entriesSince(withCallCards(rows, calls, outsideCalls), since)) {
     if ("role" in entry) {
       if (isMessage(entry)) all.push({ id: entry.id, source: entry });
       continue;
@@ -225,19 +227,27 @@ export function ChatSearch({
   rows,
   calls,
   outsideCalls,
+  since,
+  earlier,
   assistantName,
   lastQuery,
   onQuery,
   onChoose,
+  onRetry,
   onClose,
 }: {
   rows: readonly IdentifiedRow[];
   calls: readonly SessionCall[];
   outsideCalls: readonly OutsideCall[];
+  since?: number;
+  /** What is older than the rows here and not read yet. */
+  earlier?: "reading" | "failed";
   assistantName: string;
   lastQuery: string;
   onQuery: (query: string) => void;
   onChoose: (found: Findable, terms: readonly string[]) => void;
+  /** Reads what is older after that failed. */
+  onRetry?: () => void;
   onClose: () => void;
 }) {
   const field = useRef<HTMLInputElement>(null);
@@ -246,8 +256,8 @@ export function ChatSearch({
   const wanted = useDeferredValue(query);
   const terms = useMemo(() => termsOf(wanted), [wanted]);
   const all = useMemo(
-    () => newestFirst(findables(rows, calls, outsideCalls)),
-    [rows, calls, outsideCalls],
+    () => newestFirst(findables(rows, calls, outsideCalls, since)),
+    [rows, calls, outsideCalls, since],
   );
   // The newest are read first, and those that match are listed while the rest is read.
   const [progress, setProgress] = useState({});
@@ -263,6 +273,7 @@ export function ChatSearch({
     return () => clearTimeout(timer);
   }, [all, complete, progress]);
   useEffect(() => field.current?.select(), []);
+  const count = results.length === 1 ? "1 result" : `${results.length} results`;
 
   return (
     <>
@@ -294,14 +305,23 @@ export function ChatSearch({
           <p role="status">
             {!terms.length
               ? "Finds words in the messages and calls of this conversation."
-              : !complete
-                ? "Searching…"
-                : results.length === 0
-                  ? "Nothing found in the messages and calls of this conversation."
-                  : results.length === 1
-                    ? "1 result"
-                    : `${results.length} results, newest first`}
+              : earlier === "failed"
+                ? `${results.length ? `${count} so far. ` : ""}Earlier messages could not be read.`
+                : earlier
+                  ? `${results.length ? `${count} so far. ` : ""}Still reading earlier messages…`
+                  : !complete
+                    ? "Searching…"
+                    : results.length === 0
+                      ? "Nothing found in the messages and calls of this conversation."
+                      : results.length === 1
+                        ? count
+                        : `${count}, newest first`}
           </p>
+          {terms.length > 0 && earlier === "failed" && (
+            <button type="button" className="chat-search-more" onClick={onRetry}>
+              Try again
+            </button>
+          )}
           <ul>
             {results.slice(0, shown).map((found) => (
               <Result

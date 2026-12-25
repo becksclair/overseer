@@ -120,7 +120,15 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
   return <PreviewableImage url={image.url} title="Mermaid diagram" />;
 }
 
-function Fence({ node, options }: { node: Element | undefined; options: ChatTimelineOptions }) {
+function Fence({
+  node,
+  options,
+  row: { id: rowId, sessionId, createdAt },
+}: {
+  node: Element | undefined;
+  options: ChatTimelineOptions;
+  row: ChatTimelineRow;
+}) {
   const codeElement = node?.children.find(
     (child) => child.type === "element" && child.tagName === "code",
   );
@@ -146,10 +154,18 @@ function Fence({ node, options }: { node: Element | undefined; options: ChatTime
   if (["math", "latex", "tex"].includes(language)) return <MathExpression value={code} block />;
   if (language === EDITABLE_TABLE_FENCE) {
     const table = parseEditableMarkdownTable(code);
-    if (table && options.readOnly)
+    const elsewhere = options.elsewhere?.(sessionId);
+    if (table && (options.readOnly || options.writesTo?.(sessionId) === false))
       return (
         <MarkdownTable>
-          {table.title && <caption>{table.title}</caption>}
+          {(table.title || elsewhere) && (
+            <caption>
+              {table.title}
+              {elsewhere && (
+                <span className="chat-table-place">You can edit this table {elsewhere}.</span>
+              )}
+            </caption>
+          )}
           <thead>
             <tr>
               {table.headers.map((header, column) => (
@@ -173,7 +189,14 @@ function Fence({ node, options }: { node: Element | undefined; options: ChatTime
       return (
         <EditableTableCard
           table={table}
-          onSubmit={onSubmit ? (markdown) => onSubmit(markdown) : undefined}
+          onSubmit={onSubmit ? (markdown) => onSubmit(markdown, sessionId) : undefined}
+          edits={options.tableEdits}
+          place={{
+            key: `${rowId}:${node?.position?.start.offset}`,
+            rowId,
+            sessionId,
+            at: Date.parse(createdAt ?? "") || undefined,
+          }}
         />
       );
     }
@@ -238,15 +261,21 @@ export function ChatMarkdown({
   row: ChatTimelineRow;
   options: ChatTimelineOptions;
 }) {
+  const latest = useRef({ row, options });
+  latest.current = { row, options };
+  // The same components with every change, so that nothing the reader has open or edits is lost.
   const renderers = useMemo<Components>(() => {
+    const now = () => latest.current;
     const openLink = (event: MouseEvent<HTMLAnchorElement>) => {
-      if (!options.openLink || event.button > 1) return;
+      const { openLink: open } = now().options;
+      if (!open || event.button > 1) return;
       event.preventDefault();
-      options.openLink(event.currentTarget.href);
+      open(event.currentTarget.href);
     };
     const showMedia = (source: string, label: string, imageSyntax: boolean) => {
+      const { assets, sessionId } = now().row;
       const id = assetId(source);
-      const asset = row.assets?.find((item) => item.id === id);
+      const asset = assets?.find((item) => item.id === id);
       if (id !== undefined && !asset) return <span>{label || "Attachment"} · Unavailable</span>;
       const kind = asset?.kind ?? mediaKind(source) ?? (imageSyntax ? "image" : undefined);
       if (!kind) return undefined;
@@ -256,18 +285,20 @@ export function ChatMarkdown({
           source={source}
           kind={kind}
           title={asset?.title || label || source.split("/").at(-1) || "Attachment"}
-          options={options}
+          options={now().options}
+          sessionId={sessionId}
         />
       );
     };
-    const request = options.apparition;
     return {
-      ...(row.role === "assistant" && {
-        p: ({ children, className }) => (
-          <p className={className}>{embedApparitionScenes(children, request)}</p>
-        ),
-      }),
-      pre: ({ node }) => <Fence node={node} options={options} />,
+      p: ({ children, className }) => (
+        <p className={className}>
+          {now().row.role === "assistant"
+            ? embedApparitionScenes(children, now().options.apparition)
+            : children}
+        </p>
+      ),
+      pre: ({ node }) => <Fence node={node} {...now()} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
           <MathExpression value={String(children)} block={false} />
@@ -283,7 +314,7 @@ export function ChatMarkdown({
             title={title}
             containsMedia={node !== undefined && containsImage(node)}
             openLink={openLink}
-            preview={options.githubPreview}
+            preview={now().options.githubPreview}
           >
             {children}
           </MarkdownLink>
@@ -292,7 +323,7 @@ export function ChatMarkdown({
         )),
       table: ({ children }) => <MarkdownTable>{children}</MarkdownTable>,
     };
-  }, [options, row.assets, row.role]);
+  }, []);
 
   // Append unmentioned attachments after parsing, so code examples and escaped Markdown
   // never hide a real attachment and reference-style links resolve like inline links.

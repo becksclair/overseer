@@ -8,6 +8,7 @@ import {
   ChartNoAxesColumn,
   Check,
   ChevronDown,
+  History,
   KeyRound,
   LockKeyhole,
   MessagesSquare,
@@ -45,14 +46,14 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
   const { personaId, personaName } = identity;
   const effort = next?.effort;
   return (
-    <aside className="settings-summary" aria-label="Session settings">
+    <aside className="settings-summary" aria-label="Who you talk to">
       <div className="settings-person">
         <div className="settings-portrait" data-persona={personaId} aria-hidden="true">
           {personaId !== "sky" && personaId !== "kate-public" && <AudioLines />}
         </div>
         <div>
           <div className="settings-kicker">
-            {session ? (active ? "In this call" : "Current session") : "New sessions"}
+            {session ? (active ? "In this call" : "Right now") : "Next time you talk"}
           </div>
           <SummaryValue as="h3">{personaId === "base" ? "Overseer" : personaName}</SummaryValue>
           {identity.voice && <SummaryValue as="p">{identity.voice}</SummaryValue>}
@@ -60,7 +61,7 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
       </div>
       {next && (
         <div className="settings-next">
-          <div className="settings-kicker">{session ? "Next session" : "Defaults"}</div>
+          <div className="settings-kicker">{session ? "Next time you talk" : "Defaults"}</div>
           <dl>
             {session && (
               <>
@@ -99,7 +100,7 @@ export function SessionSummary({ active, session, next }: SettingsScope & { acti
       )}
       <p className="settings-resume">
         <LockKeyhole aria-hidden="true" size={15} />
-        Resuming a session keeps its original persona and voice.
+        A call or task that is going on keeps its persona and voice.
       </p>
     </aside>
   );
@@ -109,6 +110,7 @@ const icons: Record<string, LucideIcon> = {
   voice: AudioLines,
   standing: BookOpenText,
   workers: Users,
+  history: History,
   chat: MessagesSquare,
   pairing: Smartphone,
   camera: Camera,
@@ -310,7 +312,7 @@ export function mountSettingsWorkspace(panel: HTMLElement, isCalling: () => bool
       title.textContent = selected.title;
       scope.textContent =
         selected.id === "voice"
-          ? "New sessions"
+          ? "Next time you talk"
           : ["chat", "pairing", "access", "camera"].includes(selected.id)
             ? "This device"
             : "Service";

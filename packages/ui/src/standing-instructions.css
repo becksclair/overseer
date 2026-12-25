@@ -33,6 +33,19 @@
   margin: 0.45rem 0 0.75rem;
   line-height: 1.5;
 }
+.history-panel :is(strong, small) {
+  overflow-wrap: anywhere;
+}
+.history-panel small[data-state="failed"],
+.history-panel small[data-state="indeterminate"] {
+  color: var(--t3-danger-foreground);
+}
+.history-panel article [role="group"] {
+  grid-column: 1 / -1;
+}
+.history-panel footer {
+  margin-top: 1.5rem;
+}
 .standing-panel textarea {
   display: block;
   box-sizing: border-box;

@@ -499,7 +499,7 @@ describe("Android private phone inbox wiring", () => {
       main.indexOf('if (message.type === "session")'),
       main.indexOf('if (message.type === "action.approval")'),
     );
-    expect(sessionBranch).toContain('deactivatePhoneInbox("Control session changed.")');
+    expect(sessionBranch).toContain('deactivatePhoneInbox("Control connection changed.")');
     const setup = main.slice(
       main.indexOf("let phoneInboxHost"),
       main.indexOf("function renderConnectionBadge"),

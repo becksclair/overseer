@@ -7,6 +7,8 @@ stage = [
   "apps/desktop/bubble.html",
   "dist/desktop-qa",
   "scripts/desktop-qa/run.mjs",
+  "scripts/desktop-qa/conversation.mjs",
+  "scripts/desktop-qa/carry-on.mjs",
   "scripts/desktop-qa/camera.mjs",
   "scripts/camera-sim/guest.mjs",
   "scripts/camera-sim/sim.py",
