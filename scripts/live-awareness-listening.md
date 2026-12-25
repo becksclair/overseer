@@ -1,4 +1,4 @@
-# Listening to a call while the owner's day changes
+# Listening to a call between an owner and her assistant
 
 You hear one phone call between a woman and her own assistant. Judge it as someone who knows what
 a good assistant is like to talk to. You need this page, the blank form beside it and the audio.

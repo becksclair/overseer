@@ -29,9 +29,10 @@ import {
   type PointerSalienceTier,
 } from "./context-pointers.ts";
 import { readArchivedText } from "./conversation-archive.ts";
+import { EVENT_TASK, KEEPS_TASK_OUT_OF_RECAPS } from "./main-conversation.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import type { RoutineTranscriptStore } from "./routine-transcripts.ts";
-import { lentSources } from "./source-labels.ts";
+import { lentSources, recordedSources } from "./source-labels.ts";
 
 export const PEEK_CONTEXT_TOOL_NAME = "peek_context" as const;
 export const SEARCH_POINTERS_TOOL_NAME = "search_pointers" as const;
@@ -128,6 +129,8 @@ export type PeekEpisodeSlice = {
   omitted?: boolean;
   turns?: readonly { role: "user" | "assistant"; text: string; createdAt?: string }[];
   taskOutcomes?: readonly { status: string; title?: string; summary?: string }[];
+  /** What the tasks that were read drew on. */
+  sources?: Sources;
   note?: string;
 };
 
@@ -1205,7 +1208,14 @@ export function createSqliteContextPointerResolvers(options: {
     turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }>;
     taskOutcomes: Array<{ status: string; title?: string; summary?: string }>;
     omitted: boolean;
+    sources: Sources;
   } => {
+    /** The task that each turn and outcome belongs to, for what it drew on. */
+    const taskOf = new Map<object, string>();
+    const ofTask = <T extends object>(item: T, taskId?: string): T => {
+      if (taskId) taskOf.set(item, taskId);
+      return item;
+    };
     let turns: Array<{ role: "user" | "assistant"; text: string; createdAt?: string }> = [];
     let taskOutcomes: Array<{ status: string; title?: string; summary?: string }> = [];
     const focus = readOptions?.focus?.trim() || undefined;
@@ -1217,15 +1227,14 @@ export function createSqliteContextPointerResolvers(options: {
     let hasProviderScopedEvents = false;
 
     if (tableExists("session_events")) {
-      // Collect every taskId tainted by ANY excluded event in this session so partial task outcomes never leak.
+      // The tasks of this session that are kept out whole, so partial task outcomes never leak.
       const excludedTaskIds = new Set<string>();
       const taintedTaskRows = options.database
         .query<{ task_id: string | null }, [string]>(
-          `SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
-           FROM session_events
-           WHERE session_id = ?
-             AND COALESCE(json_extract(envelope_json, '$.ingestionPolicy'), 'eligible') = 'exclude'
-             AND json_extract(envelope_json, '$.taskId') IS NOT NULL`,
+          `SELECT DISTINCT ${EVENT_TASK("e")} AS task_id
+           FROM session_events e
+           WHERE e.session_id = ? AND ${KEEPS_TASK_OUT_OF_RECAPS(options.database, "e")}
+             AND ${EVENT_TASK("e")} IS NOT NULL`,
         )
         .all(sessionId);
       for (const row of taintedTaskRows) {
@@ -1300,11 +1309,14 @@ export function createSqliteContextPointerResolvers(options: {
           const text = envelope.payload?.text;
           if (typeof text !== "string" || !text.trim()) return;
           const role = row.event_type === "UserTurnFinal" ? "user" : "assistant";
-          return {
-            role: role as "user" | "assistant",
-            text: text.trim(),
-            createdAt: row.created_at,
-          };
+          return ofTask(
+            {
+              role: role as "user" | "assistant",
+              text: text.trim(),
+              createdAt: row.created_at,
+            },
+            envelope.taskId,
+          );
         } catch {
           // Skip unparseable event payloads.
         }
@@ -1355,22 +1367,25 @@ export function createSqliteContextPointerResolvers(options: {
           if (typeof envelope.taskId === "string" && excludedTaskIds.has(envelope.taskId)) return;
           const payload = envelope.payload;
           if (!payload || typeof payload !== "object") return;
-          return {
-            status:
-              row.event_type === "TaskCompleted"
-                ? "completed"
-                : row.event_type === "TaskFailed"
-                  ? "failed"
-                  : row.event_type === "TaskCancelled"
-                    ? "cancelled"
-                    : "accepted",
-            ...(typeof payload.title === "string" ? { title: payload.title } : {}),
-            ...(typeof payload.summary === "string"
-              ? { summary: payload.summary }
-              : typeof payload.message === "string"
-                ? { summary: payload.message }
-                : {}),
-          };
+          return ofTask(
+            {
+              status:
+                row.event_type === "TaskCompleted"
+                  ? "completed"
+                  : row.event_type === "TaskFailed"
+                    ? "failed"
+                    : row.event_type === "TaskCancelled"
+                      ? "cancelled"
+                      : "accepted",
+              ...(typeof payload.title === "string" ? { title: payload.title } : {}),
+              ...(typeof payload.summary === "string"
+                ? { summary: payload.summary }
+                : typeof payload.message === "string"
+                  ? { summary: payload.message }
+                  : {}),
+            },
+            envelope.taskId,
+          );
         } catch {
           // Skip unparseable event payloads.
         }
@@ -1420,7 +1435,16 @@ export function createSqliteContextPointerResolvers(options: {
       omitted ||= turns.length < brainTurns.length;
     }
 
-    return { turns, taskOutcomes, omitted };
+    // Whatever the pointer says. One from before labels adds nothing, as with the owner's recaps.
+    const readTasks = new Set(
+      [...turns, ...taskOutcomes].flatMap((item) => taskOf.get(item) ?? []),
+    );
+    const sources = joinSources(
+      [...readTasks]
+        .map((taskId) => recordedSources(options.database, sessionId, taskId))
+        .filter((recorded) => recorded !== "unknown"),
+    );
+    return { turns, taskOutcomes, omitted, sources };
   };
 
   const resolveEpisodeWindow = (
@@ -1717,6 +1741,11 @@ export function createContextPointerToolBinding(
           case "live_fork": {
             const slice = resolvers?.readEpisode?.(pointer, read);
             opened = composeEpisode(pointer, slice, focus);
+            if (slice?.sources)
+              sources = joinSources([
+                sources,
+                read.shared ? lentSources(slice.sources) : slice.sources,
+              ]);
             break;
           }
           case "subagent": {

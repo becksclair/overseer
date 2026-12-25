@@ -135,6 +135,19 @@ export const phoneInboxItemSchema = z
   })
   .strict();
 
+/** Something about a device that only the owner can fix. A null alert says that it is over. */
+export const deviceHealthReportSchema = z.strictObject({
+  key: boundedSafeString(120),
+  alert: z
+    .strictObject({
+      title: boundedSafeString(160),
+      summary: boundedSafeString(PHONE_INBOX_SUMMARY_MAX),
+      expiresAt: z.iso.datetime({ offset: true }),
+    })
+    .nullable(),
+});
+export type DeviceHealthReport = z.infer<typeof deviceHealthReportSchema>;
+
 export const PhoneInboxItemSchema = phoneInboxItemSchema;
 export type PhoneInboxItem = z.infer<typeof phoneInboxItemSchema>;
 

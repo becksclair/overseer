@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { SessionChatMessage } from "@overseer/protocol";
+import { areNamed, type SessionChatMessage, type Sources } from "@overseer/protocol";
 import {
   CONTEXT_POINTER_MAX_SUMMARY_CHARS,
   CONTEXT_POINTER_MAX_TITLE_CHARS,
@@ -7,7 +7,7 @@ import {
   scrubPointerText,
 } from "./context-pointers.ts";
 import { readSharedMessages } from "./conversation-history.ts";
-import { withdrawPointer } from "./leg-reads.ts";
+import { inOneTransaction, withdrawPointer } from "./leg-reads.ts";
 import {
   createConversationTables,
   EVENT_TASK,
@@ -17,6 +17,7 @@ import {
   settleSource,
   tableExists,
 } from "./main-conversation.ts";
+import { recordedSources, recordSources } from "./source-labels.ts";
 
 type Recap = { summary: string; openLoops: string[]; topics: string[] };
 type Archive = { recaps: Recap[]; messages: SessionChatMessage[] };
@@ -35,7 +36,7 @@ function readSharedRecaps(database: Database, sessionId: string, endedBy: string
       JOIN conversation_legs leg ON leg.session_id = e.voice_session_id
       WHERE e.voice_session_id = ? AND e.ended_at <= ?
         AND leg.withheld = 0 AND e.started_at > leg.cleared_at
-        AND NOT ${isPrivateWork("e.voice_session_id", "'episode'", "e.episode_id")}
+        AND NOT ${isPrivateWork(database, "e.voice_session_id", "'episode'", "e.episode_id")}
       ORDER BY e.ended_at DESC
     `)
     .all(sessionId, endedBy)
@@ -202,9 +203,9 @@ export function restoreArchiveSearch(database: Database): void {
 export function settleIngestion(
   database: Database,
   sessionId: string,
-  { eventId, taskId }: { eventId: string; taskId?: string | null },
+  { eventId, taskId }: { eventId?: string; taskId?: string | null },
 ): void {
-  settleSource(database, sessionId, eventId);
+  if (eventId) settleSource(database, sessionId, eventId);
   if (taskId) settleSource(database, sessionId, taskId);
 
   const isArchived = database
@@ -217,7 +218,7 @@ export function settleIngestion(
           WHERE e.session_id = ?1 AND e.event_type = 'TaskAccepted' AND ${EVENT_TASK("e")} = ?3
             AND e.sequence <= leg.archived_through_sequence))
     `)
-    .get(sessionId, eventId, taskId ?? null);
+    .get(sessionId, eventId ?? null, taskId ?? null);
   if (!isArchived) return;
   const pointer = new ContextPointerStore(database, { ensureSchema: false }).getByRef(
     sessionId,
@@ -229,4 +230,25 @@ export function settleIngestion(
   // It can have been without this already. Then nothing that others have read of it changes.
   if (pointer && readSearchText(database, sessionId) !== before)
     withdrawPointer(database, pointer.pointerId);
+}
+
+/**
+ * Records what a task drew on. That decides whether a display leaves the rest of the task to be read,
+ * in pointers and in the archive of its session, so they are settled when it becomes known or changes.
+ */
+export function recordTaskSources(
+  database: Database,
+  sessionId: string,
+  taskId: string,
+  added: Sources,
+): void {
+  inOneTransaction(database, () => {
+    const standing = () => {
+      const sources = recordedSources(database, sessionId, taskId);
+      return areNamed(sources) ? "named" : sources;
+    };
+    const before = standing();
+    recordSources(database, sessionId, taskId, added);
+    if (standing() !== before) settleIngestion(database, sessionId, { taskId });
+  });
 }

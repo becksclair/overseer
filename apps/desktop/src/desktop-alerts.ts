@@ -25,7 +25,7 @@ export interface AlertNotifications {
 export type Alert = { key: string; title: string; body: string };
 type Pending = {
   current: string[];
-  items: { itemId: string; job?: string }[];
+  items: { itemId: string; errandId?: string; job?: string }[];
   pendingDecisions: { cardId: string; revision: number }[];
   reminders: { id: string; title: string }[];
 };
@@ -48,12 +48,17 @@ function alerts({ items, pendingDecisions, reminders }: Pending): Alert[] {
     ...pendingDecisions.map(({ cardId, revision }) =>
       generic(`card:${cardId}:${revision}`, "A phone errand needs your decision."),
     ),
-    ...items.map(({ itemId, job }) => generic(`item:${itemId}`, resultBody(job))),
+    ...items.map(({ itemId, errandId, job }) =>
+      generic(`item:${itemId}`, resultBody(errandId, job)),
+    ),
   ];
 }
 
-function resultBody(job: string | undefined) {
-  if (!job) return "A phone errand has a result for you.";
+function resultBody(errandId: string | undefined, job: string | undefined) {
+  if (!job)
+    return errandId
+      ? "A phone errand has a result for you."
+      : "Open Overseer to review this update.";
   if (job === "finished") return "A job you handed over is finished.";
   if (job === "failed") return "A job you handed over could not be finished.";
   return "A job you handed over needs your decision.";

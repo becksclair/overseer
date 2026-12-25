@@ -100,6 +100,35 @@ unixTest("the MCP SDK sends an authenticated camera call to the private socket",
   );
 });
 
+unixTest("a cancelled call leaves the socket to the others", async () => {
+  const asked = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<Response>();
+  let calls = 0;
+  await withSocket(
+    () => {
+      calls += 1;
+      if (calls !== 2) return new Response("local");
+      asked.resolve();
+      return answered.promise;
+    },
+    async (home) => {
+      const remote = mock(async () => new Response("remote"));
+      const route = preferLocalCamKontrol(id, target, remote, home);
+      await route(target.url, initialize);
+      const cancelled = new AbortController();
+      const cut = route(target.url, { ...move, signal: cancelled.signal });
+      cut.catch(() => {});
+      await asked.promise;
+      cancelled.abort(new Error("No longer needed"));
+      await expect(cut).rejects.toThrow("No longer needed");
+      expect(await (await route(target.url, move)).text()).toBe("local");
+      expect(calls).toBe(3);
+      expect(remote).not.toHaveBeenCalled();
+      answered.resolve(new Response("too late"));
+    },
+  );
+});
+
 unixTest("only the exact OAuth camera MCP endpoint uses the socket", async () => {
   const local = mock(() => new Response("local"));
   const remote = mock(async () => new Response("remote"));

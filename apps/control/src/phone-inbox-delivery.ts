@@ -68,7 +68,7 @@ export class PhoneInboxDelivery {
     const { items, pendingDecisions } = this.options.store.getInboxSnapshot();
     const results = items.filter(
       (item) =>
-        (item.errandId || item.job) &&
+        (item.errandId || item.job || item.kind === "device_health") &&
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&

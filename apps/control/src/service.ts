@@ -263,6 +263,7 @@ import {
   cameraSettingsUpdateSchema,
   phoneLineSettingsSchema,
   phoneDecisionReplyRequestSchema,
+  deviceHealthReportSchema,
   phoneInboxWsRequestSchema,
   type PhoneInboxSnapshot,
   type PhoneInboxWsResponse,
@@ -4185,6 +4186,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             "Invalid inbox request",
             error instanceof RequestBodyTooLarge ? 413 : 400,
           );
+        }
+        if (url.pathname === "/v1/phone-inbox/device-health") {
+          const parsed = deviceHealthReportSchema.safeParse(body);
+          if (!parsed.success) return errorResponse("invalid_request", "Invalid device report");
+          store.reportDeviceHealth(parsed.data);
+          return privateJson({ ok: true });
         }
         if (url.pathname === "/v1/phone-inbox/reply") {
           const parsed = phoneDecisionReplyRequestSchema.safeParse(body);

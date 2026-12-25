@@ -236,7 +236,8 @@ const SEND_GRACE_MS = 15_000;
 
 function scriptClock(limitMs: number) {
   const expired = new AbortController();
-  const expire = () => expired.abort();
+  const expire = () =>
+    expired.abort(new DOMException("The script ran out of time.", "TimeoutError"));
   let left = limitMs;
   let since = performance.now();
   let timer = setTimeout(expire, left);
@@ -841,7 +842,8 @@ export async function createPluginSubagentRuntime(
                 matched.name,
                 input ?? {},
                 {
-                  signal: toolCtx.signal,
+                  // The sandbox does not say why it stops, and a deadline says more than a cancel.
+                  signal: AbortSignal.any([clock.signal, toolCtx.signal]),
                   authorize: wrappedAuthorize,
                   ...(options.files && { files: options.files }),
                 },

@@ -7,6 +7,7 @@ import { settleDelivery, tableExists } from "./main-conversation.ts";
  * has no submitted task yet, `cancelling` waits for T3 to confirm the stop, and `manual` can no longer
  * be reached from here. An unconfirmed send keeps its client request id and text so it can be
  * resent under the same id, which T3 deduplicates within the same binding, before anything else.
+ * A Cancel of the request that wrote it drops it, since a resend can be its first delivery.
  */
 export function migrateCodingWorkerJobs(database: Database): void {
   database.exec(`
@@ -32,6 +33,54 @@ export function migrateCodingWorkerJobs(database: Database): void {
     CREATE INDEX IF NOT EXISTS coding_worker_jobs_outstanding
       ON coding_worker_jobs (session_id) WHERE state IN ('launching', 'open', 'cancelling');
   `);
+}
+
+/** Names the request that wrote a waiting instruction, so that its Cancel can call it off. */
+export function addCodingSendTask(database: Database): void {
+  const marked = database
+    .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
+    .all()
+    .some(({ name }) => name === "send_task");
+  if (!marked) database.exec("ALTER TABLE coding_worker_jobs ADD COLUMN send_task TEXT");
+}
+
+type PendingSend = { job_id: string; session_id: string; thread_id: string | null };
+
+/**
+ * Takes back a saved instruction, so that nothing sends it again. It was saved just before its
+ * send, so whether it arrived stays unknown.
+ */
+export function dropPendingSend(database: Database, job: PendingSend): void {
+  inOneTransaction(database, () => {
+    database
+      .query(
+        "UPDATE coding_worker_jobs SET send_id = NULL, send_text = NULL, delivery_unknown = 1 WHERE job_id = ?",
+      )
+      .run(job.job_id);
+    settleDelivery(
+      database,
+      { sessionId: job.session_id, kind: "t3_thread", refId: job.thread_id! },
+      true,
+    );
+  });
+}
+
+/**
+ * Drops what still waits to be sent for the running request `taskId`, and returns how many
+ * instructions that was. Belongs in the transaction that records the request's Cancel.
+ */
+export function dropCancelledSends(database: Database, sessionId: string, taskId: string): number {
+  const waiting = database
+    .query<PendingSend, [string, string]>(`
+      SELECT job_id, session_id, thread_id FROM coding_worker_jobs
+      WHERE session_id = ?1 AND send_id IS NOT NULL AND send_task IN (
+        SELECT command_id FROM task_dispatches
+        WHERE session_id = ?1 AND task_id = ?2
+          AND state NOT IN ('completed', 'failed', 'cancelled'))
+    `)
+    .all(sessionId, taskId);
+  for (const job of waiting) dropPendingSend(database, job);
+  return waiting.length;
 }
 
 /** Full access is granted only to new jobs. Retire restricted work even with T3 offline. */
