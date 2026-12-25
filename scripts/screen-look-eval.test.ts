@@ -1,0 +1,23 @@
+import { expect, test } from "bun:test";
+import { asRequest } from "./screen-look-eval.ts";
+import { SCREEN_TURNS } from "./screen-look-set.ts";
+
+test("the set asks for a look about as often as not, in both halves", () => {
+  for (const group of ["tuning", "held"] as const) {
+    const turns = SCREEN_TURNS.filter((turn) => turn.group === group);
+    const looks = turns.filter(({ look }) => look).length;
+    expect(looks / turns.length).toBeGreaterThan(0.4);
+    expect(looks / turns.length).toBeLessThan(0.6);
+  }
+  const heard = SCREEN_TURNS.map(({ before, said }) => JSON.stringify([before, said]));
+  expect(new Set(heard).size).toBe(heard.length);
+});
+
+test("a turn is judged with the assistant's words right before it", () => {
+  for (const turn of SCREEN_TURNS) {
+    const { dialogue } = asRequest(turn, {});
+    expect(dialogue.at(-1)).toEqual({ role: "user", text: turn.said });
+    expect(dialogue.at(-2)).toEqual({ role: "assistant", text: turn.before.at(-1)! });
+    expect(dialogue.every(({ role }, index) => role !== dialogue[index + 1]?.role)).toBe(true);
+  }
+});
