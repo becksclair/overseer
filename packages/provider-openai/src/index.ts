@@ -6616,13 +6616,17 @@ export class OpenAiLiveGateway {
   private async settleMissedLook(call: ActiveCall, state: VisualTurnState): Promise<void> {
     const { asked, missed, turnId } = state;
     if (!asked || missed === undefined) return;
+    const isReplying = () =>
+      call.open.assistant?.exchanges?.some(({ question }) => question === asked);
     // `finishTurn` comes back here once she has said all of it.
-    if (call.open.assistant?.exchanges?.some(({ question }) => question === asked)) return;
+    if (isReplying()) return;
     state.missed = undefined;
     const { voiceSessionId, providerSessionId } = call;
-    const reply = (this.exchanges.get(asked) ?? [])
-      .flatMap(({ answers }) => answers.map(({ text }) => text))
-      .join(" ");
+    const replied = () =>
+      (this.exchanges.get(asked) ?? [])
+        .flatMap(({ answers }) => answers.map(({ text }) => text))
+        .join(" ");
+    const reply = replied();
     // What a Reset cleared goes to no model again.
     const isForgotten = () => this.isForgotten(call, asked);
     let isOpen = true;
@@ -6636,6 +6640,11 @@ export class OpenAiLiveGateway {
         this.opts.onError?.(error);
       }
     if (call.closed || state.answered || state.cleared || state.failed) return;
+    if (isReplying() || replied() !== reply) {
+      // She went on after a pause, so the judge read only a part.
+      state.missed = missed;
+      return this.settleMissedLook(call, state);
+    }
     if (isOpen && !isForgotten())
       this.deliverVisualAnswer({
         voiceSessionId,

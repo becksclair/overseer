@@ -898,6 +898,26 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     },
   );
 
+  test("a failed look is judged again if she goes on while her reply is judged", async () => {
+    const judged: string[] = [];
+    const first = Promise.withResolvers<boolean>();
+    const { gateway, socket, reply, miss } = await missLook({
+      judgeOpenTurn: ({ reply: said }) => {
+        judged.push(said);
+        return judged.length === 1 ? first.promise : Promise.resolve(false);
+      },
+    });
+    reply("Hang on.");
+    miss();
+    await until(() => judged[0]);
+    reply("Two cups of flour is plenty.");
+    first.resolve(true);
+    await Bun.sleep(100);
+    expect(judged).toEqual(["Hang on.", "Hang on. Two cups of flour is plenty."]);
+    expect(told(socket)).toEqual([]);
+    gateway.closeAll();
+  });
+
   test("a Reset ends a failed look without repeating the words to any model", async () => {
     const judged: unknown[] = [];
     const { gateway, socket, reply, miss } = await missLook({
