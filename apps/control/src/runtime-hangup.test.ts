@@ -164,6 +164,7 @@ async function delegatedJob(
       );
     },
     hangUp: () => openAiCall(runtime, "DELETE", { connectionEpoch }),
+    dropMedia: () => openAiCall(runtime, "DELETE", { connectionEpoch, reason: "media-recovery" }),
     reminders: () => ledger.reminders.scheduled().map(({ title }) => title),
     async [Symbol.asyncDispose]() {
       for (const { socket } of inboxes) socket.close();
@@ -211,6 +212,24 @@ test("what needs a card, a screen or the call itself ends with the call", async 
   ]);
   expect(job.offered()).toContain("end_voice_call");
   expect(job.offered()).toContain("add_standing_instruction");
+});
+
+test("news of a watched thread is kept for a call that waits for new media", async () => {
+  await using job = await delegatedJob();
+  job.runtime.watchRules.addRule({ name: "Synthetic watch", action: "silent" });
+
+  expect((await job.dropMedia()).ok).toBeTrue();
+  const told = job.realtime.watched.length;
+  await job.runtime.watchRules.ingest({
+    eventId: "synthetic-event",
+    source: "t3",
+    subjectId: "thread-1",
+    kind: "completed",
+    title: "Synthetic thread",
+    summary: "The synthetic work is done",
+    observedAt: new Date().toISOString(),
+  });
+  await until(() => job.realtime.watched.slice(told).some(({ key }) => key === "t3:thread-1"));
 });
 
 test("hanging up before the job has started leaves it the same tools", async () => {

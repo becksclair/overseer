@@ -510,6 +510,68 @@ describe("calls", () => {
     });
   });
 
+  test("come once after a long absence, also those of a new leg on which nothing was said", () => {
+    startLegs(ledger);
+    connectCall(ledger, "phone-one", "early", at(1));
+    ledger.database.run("UPDATE conversation_legs SET kind = 'objective' WHERE rowid = 2");
+    const conversation = conversationReader(ledger);
+    let { through } = conversation.page(DESKTOP);
+    ledger.database.run("UPDATE conversation_legs SET kind = 'session' WHERE rowid = 2");
+    startSession(ledger, "new");
+    connectCall(ledger, "new", "silent", at(2));
+    // More than one part has, first in the new legs and then in one from before.
+    for (const [sessionId, minute] of [
+      ["phone-one", 3],
+      ["new", 3],
+      ["desk-one", 4],
+    ] as const)
+      for (let turn = 0; turn < 300; turn++)
+        exchange(ledger, sessionId, "Question", "Answer", { at: at(minute) });
+
+    const parts: string[][] = [];
+    for (let hasMore = true; hasMore;) {
+      const updates = conversation.updates(DESKTOP, through);
+      if (updates.state !== "current") throw new Error("Nothing was taken out");
+      parts.push(updates.calls.map(({ call }) => call.callId));
+      ({ hasMore, through } = updates);
+    }
+    expect(parts.length).toBeGreaterThan(2);
+    expect(parts.flat().toSorted()).toEqual(["early", "silent"]);
+  });
+
+  test("have no answer from a transaction that was rolled back", () => {
+    startLegs(ledger);
+    connectCall(ledger, "desk-one", "call", at(1));
+    const records = new CallRecords(ledger.database);
+    records.end("desk-one", "call", at(2), false);
+    records.saveBrief("desk-one", "call", "You asked for a ferry.", { asked: true });
+    const last = ledger.sessionEventSequence("desk-one");
+    delegate(ledger, "desk-one", "call", "asked", last + 1);
+    const answer = (eventId: string, summary: string) =>
+      append(ledger, "desk-one", {
+        type: "TaskCompleted",
+        eventId,
+        taskId: "asked",
+        payload: { summary },
+      });
+    const answers = () => {
+      const page = conversationReader(ledger).page(DESKTOP);
+      return [
+        page.calls.flatMap(({ call }) => call.answers ?? []),
+        new CallRecords(ledger.database).given("desk-one", ["call"]).map(({ text }) => text),
+      ];
+    };
+    expect(() =>
+      ledger.database.transaction(() => {
+        answer("abandoned", "At eight.");
+        expect(answers()).toEqual([[{ eventIds: ["abandoned"] }], ["At eight."]]);
+        throw new Error("Rolled back");
+      })(),
+    ).toThrow("Rolled back");
+    answer("final", "At nine.");
+    expect(answers()).toEqual([[{ eventIds: ["final"] }], ["At nine."]]);
+  });
+
   test("say what kind of device held them, and never guess it", () => {
     startLegs(ledger);
     const record = (sessionId: string, leg: string, kind: string) =>
@@ -745,7 +807,7 @@ describe("after a secret was opened in a leg", () => {
       const harmless = exchange(ledger, "desk-one", "The weather?", "Sunny.");
       reset(ledger, "desk-one");
       const secret = exchange(ledger, "desk-one", "The door code?", "It is 1234.");
-      askForSecret(ledger, "desk-one", isCut);
+      askForSecret(ledger, "desk-one", { isCut });
       ledger.conversation.withhold("desk-one");
       const conversation = conversationReader(ledger);
       const { through } = conversation.page(PHONE_READER);
@@ -928,6 +990,41 @@ test("a file opens where the shared history shows it", () => {
   expect(opens("desk-one", "private")).toBe(false);
   beginDeletion(ledger, "desk-two", "desk-one");
   expect(opens("desk-one", "chart")).toBe(false);
+});
+
+test("what is read of one leg looks at no other", () => {
+  startLegs(ledger);
+  const event = append(ledger, "desk-one", {
+    eventId: "words",
+    type: "UserTurnFinal",
+    payload: { turnId: "words", text: "Hello" },
+  });
+  ledger.conversation.withhold("desk-one");
+  const conversation = conversationReader(ledger);
+  const asked = new Set<string>();
+  const query = ledger.database.query.bind(ledger.database);
+  const spy = spyOn(ledger.database, "query").mockImplementation(((sql: string) => {
+    asked.add(sql);
+    return query(sql);
+  }) as typeof query);
+  try {
+    conversation.hasChangedForOthers("desk-one");
+    conversation.event("desk-one", "words");
+    conversation.tellOthers(event);
+    conversation.isHolder(DESKTOP, "desk-one");
+    conversation.call(PHONE_READER, "desk-one", "call");
+  } finally {
+    spy.mockRestore();
+  }
+  const steps = [...asked]
+    .filter((sql) => /conversation_legs/u.test(sql))
+    .flatMap((sql) =>
+      ledger.database.query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`).all(),
+    )
+    .map(({ detail }) => detail)
+    .filter((detail) => /^(SCAN|SEARCH) leg\b/u.test(detail));
+  expect(steps.length).toBeGreaterThan(0);
+  for (const step of steps) expect(step).toContain("session_id=?");
 });
 
 test("nothing is kept of a leg that was deleted", () => {

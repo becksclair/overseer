@@ -70,11 +70,17 @@ export function delegate(
   ledger.database.exec("PRAGMA foreign_keys = ON");
 }
 
-/** Records that the Brain asked for a secret in the thread of now. */
-export function askForSecret(ledger: Ledger, sessionId: string, isCut = false) {
+/** Records that the Brain asked for a secret, in the thread of now unless another one is named. */
+export function askForSecret(
+  ledger: Ledger,
+  sessionId: string,
+  {
+    isCut = false,
+    generation = ledger.operatorGeneration(sessionId)!.threadGeneration,
+  }: { isCut?: boolean; generation?: number } = {},
+) {
   const call = { type: "toolCall", id: "one", name: OP_RESOLVE_SECRET_TOOL_NAME, arguments: {} };
-  const { threadGeneration } = ledger.operatorGeneration(sessionId)!;
-  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${threadGeneration}`, {
+  ledger.brainTranscripts.transcripts.commit(`${sessionId}/${generation}`, {
     kind: "message",
     payload: JSON.stringify(
       isCut
