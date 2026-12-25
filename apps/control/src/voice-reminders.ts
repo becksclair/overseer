@@ -99,7 +99,7 @@ export function saveReminder(
     (one) =>
       one.title.toLowerCase() === title.toLowerCase() &&
       one.dueAt &&
-      ("pausedAt" in one || Date.parse(one.dueAt) !== runAt),
+      Date.parse(one.dueAt) !== runAt,
   );
   if (standing && asksFor === "new")
     return refused(
