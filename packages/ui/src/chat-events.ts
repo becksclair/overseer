@@ -66,10 +66,11 @@ function callReport(eventId: string, text: string) {
   const end = text.indexOf("\n");
   if (end < 0 || !eventId.startsWith(CALL_QUESTION_ID))
     return { speaker: "Call report", text, verbatim: true as const };
-  // Of the heading for the models, only who the call is with is left: "… (Name):".
+  // Of the heading for the models, only the urgency and who the call is with are left: "… (Name):".
   const name = text.indexOf(" (");
+  const question = text.startsWith("[URGENT] ") ? "Urgent question" : "Question";
   return {
-    speaker: `Question about a call${name >= 0 ? text.slice(name, end - 1) : ""}`,
+    speaker: `${question} about a call${name >= 0 ? text.slice(name, end - 1) : ""}`,
     text: text.slice(end + 1),
     verbatim: true as const,
   };

@@ -123,7 +123,9 @@ test("a question about a call has a plain heading in place of the one for the mo
   expect(showQuestion(`${external} (Café [Norte] (bar)):\n${asked}`)).toEqual(
     plain(" (Café [Norte] (bar))") as never,
   );
-  expect(showQuestion(`[URGENT] ${external}:\n${asked}`)).toEqual(plain());
+  expect(showQuestion(`[URGENT] ${external}:\n${asked}`)).toMatchObject([
+    { speaker: "Urgent question about a call", text: asked },
+  ]);
   expect(showQuestion("Only this")).toMatchObject([{ speaker: "Call report", text: "Only this" }]);
   expect(showQuestion(`Phone errand question (Norte):\n${asked}`)).toEqual(plain(" (Norte)"));
 });
