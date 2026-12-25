@@ -999,6 +999,23 @@ describe("a live call's slot", () => {
     expect(JSON.stringify(sent)).not.toContain("€342.60");
   });
 
+  test("says of a card what is known, also when the plugin's answer says nothing", () => {
+    const card = {
+      id: "card-1",
+      plugin: "whatsapp",
+      tool: "confirm_draft",
+      sendsMessage: true,
+      to: "Nora",
+      at: "2026-08-01T10:00:00.000Z",
+    };
+    const said = (state: "unreadable" | "unknown", locale: "en" | "es-ES") =>
+      workerResultText({ ...result, cards: [{ ...card, state }] }, locale);
+    expect(said("unreadable", "en")).toMatch(/The plugin answered,.*nobody knows whether/u);
+    expect(said("unreadable", "es-ES")).toMatch(/El plugin respondió,.*no se sabe si/u);
+    expect(said("unknown", "en")).toMatch(/No answer came back.*nobody knows whether/u);
+    expect(said("unknown", "es-ES")).toMatch(/No llegó respuesta.*no se sabe si/u);
+  });
+
   test("speaks Spanish to Marta", () => {
     const text = workerResultText({ ...result, supersededBy: "export-8" }, "es-ES");
     expect(text).toContain("Desactualizado: el proyecto va por export-8.");

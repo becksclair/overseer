@@ -323,7 +323,7 @@ export class PluginApprovals {
       files,
       details,
       refuse,
-      approve,
+      answered,
       outcome: callOutcome,
       signal: callSignal,
     }) => {
@@ -339,9 +339,21 @@ export class PluginApprovals {
         withMessage || (decision === "allow" && tool.annotations?.readOnlyHint === true);
       const valid = () =>
         !signal.aborted && (current() || (outlivesTurn && options.ownerStays?.() === true));
+      const to = message && recipients(message);
       const settle = (outcome: PluginApprovalOutcome) => {
         const approved = outcome === "approved";
         if (outcome !== "approved") refuse?.(refusals[outcome]);
+        if (decision === "require_approval")
+          answered?.({
+            outcome,
+            ...(to && { to }),
+            says:
+              outcome !== "approved"
+                ? refusals[outcome]
+                : withMessage
+                  ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
+                  : "The owner was shown a card for this call and approved it there.",
+          });
         options.onDecision?.({
           plugin,
           server,
@@ -410,7 +422,6 @@ export class PluginApprovals {
             reason: `Plugin action requires owner approval (permission tier: ${permissionTier}).`,
           });
 
-      const to = message && recipients(message);
       const { threadGeneration } = scope;
       const about = {
         sessionId: session,
@@ -493,12 +504,6 @@ export class PluginApprovals {
         refresh();
         report("waiting");
       });
-      if (outcome === "approved")
-        approve?.(
-          withMessage
-            ? `The owner was shown a card with this exact message${to ? ` to ${quotedLabel(to)}` : ""} and approved it there.`
-            : "The owner was shown a card for this call and approved it there.",
-        );
       return settle(outcome);
     };
   }

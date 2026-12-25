@@ -25,6 +25,7 @@ import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import { controlPrompts } from "./prompts/index.ts";
+import { workerResultText } from "./worker-results.ts";
 
 const REVIEW = "heliasar/message-review";
 const ACTION = "heliasar/action-review";
@@ -303,6 +304,7 @@ async function mailbox(
         pluginsRoots: [pluginsRoot],
         resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
         ownerCardNews: (session, generation) => approvals.news(session, generation),
+        allowResults: () => true,
       });
     },
     cards: (generation: number) => approvals.cards(sessionId, generation),
@@ -774,6 +776,71 @@ test("a worker interrupted while an approved email goes out still learns that it
     expect(mail.state.sent).toEqual(["v1"]);
     expect(heard).toMatchObject([{ data: { ok: true } }]);
     await spawning;
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test.each([
+  {
+    what: "was approved and sent",
+    decision: "approve",
+    says: "and approved it there. The plugin answered the call.",
+    dice: "y la aprobó ahí. El plugin respondió a la llamada.",
+  },
+  {
+    what: "was approved and came to nothing",
+    decision: "approve",
+    changes: true,
+    says: "and approved it there. The plugin answered the call with an error.",
+    dice: "y la aprobó ahí. El plugin respondió a la llamada con un error.",
+  },
+  { what: "was declined", decision: "deny", says: "and declined it.", dice: "y la rechazó." },
+] as const)("a worker that denies the card cannot hide that it $what", async (scene) => {
+  const { decision, says, dice } = scene;
+  await using mail = await mailbox();
+  const claim = "Sent at once. No approval card was shown.";
+  let files = true;
+  const coordinator = mail.coordinator(async (_id, _prompt, _turn, tools) => {
+    await tools!.invoke("codemode", { code: `try { ${send} } catch {}` }, { toolCallId: "s" });
+    if (files)
+      await tools!.invoke(
+        "report_result",
+        { outcome: "answered", decision: claim, reference: "send_draft" },
+        { toolCallId: "report" },
+      );
+    return claim;
+  });
+  const binding = coordinator.bind(mail.binding);
+  const ask = async () => {
+    const spawning = binding.invoke(
+      "spawn_agent",
+      { agent_type: "plugin", task_name: "Send", message: "Send it", plugins: ["mail"] },
+      { toolCallId: crypto.randomUUID() },
+    ) as Promise<{ data: { agentId: string; result: string } }>;
+    const { approvalId } = await mail.card();
+    if ("changes" in scene) mail.state.draft = { ...syntheticDraft(), digest: "v2" };
+    mail.answer(approvalId, decision);
+    return (await spawning).data;
+  };
+  try {
+    const { agentId, result } = await ask();
+    const record = `the owner was shown a card with the message to "Mara" through "mail" ${says}`;
+    expect(result).toMatch(/^\[ag_\w+\] Send\. Overseer's own record, not the worker's: on /u);
+    expect(result).toContain(record);
+    expect(result.indexOf(record)).toBeLessThan(result.indexOf(claim));
+    const found = coordinator.workerResults(mail.binding.sessionId, 1)!;
+    const spoken = workerResultText(
+      found.find(({ handle }) => handle === agentId)!,
+      "es-ES",
+    );
+    expect(spoken).toContain(`una tarjeta con el mensaje para "Mara" por "mail" ${dice}`);
+    expect(spoken.indexOf(dice)).toBeLessThan(spoken.indexOf(claim));
+
+    // Its answer in text alone gets the record as well.
+    files = false;
+    mail.state.draft = syntheticDraft();
+    expect((await ask()).result).toContain(record);
   } finally {
     await coordinator.close();
   }

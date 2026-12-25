@@ -11,6 +11,8 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { inOneTransaction, lendLegReads } from "./leg-reads.ts";
 import { linkWork } from "./main-conversation.ts";
+import type { PluginApprovalOutcome } from "./plugin-approvals.ts";
+import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import { helperSource, recordSources } from "./source-labels.ts";
 
 /** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
@@ -38,6 +40,7 @@ export type BrainSubagentEventType =
   | "codemode_run"
   | "mcp_call"
   | "approval"
+  | "owner_card"
   | "completed"
   | "failed"
   | "cancelled"
@@ -69,6 +72,18 @@ export type BrainSubagentEventRecord = {
   eventType: BrainSubagentEventType;
   detail: Record<string, unknown>;
   createdAt: string;
+};
+
+/** What the owner was asked about one call of a worker, their answer, and what the call came to. */
+export type WorkerCard = {
+  id: string;
+  plugin: string;
+  tool: string;
+  sendsMessage: boolean;
+  to?: string;
+  /** When the owner answered, or when it was clear that they would not. */
+  at: string;
+  state: PluginApprovalOutcome | AllowedCallOutcome;
 };
 
 export type BrainSubagentTranscriptTurn = {
@@ -585,6 +600,11 @@ export class BrainSubagentStore {
        VALUES (?, ?, ?, ?, ?)`,
       [agentId, voiceSessionId, eventType, JSON.stringify(detail), now],
     );
+  }
+
+  /** Noted again as its state changes. The last one counts. */
+  noteOwnerCard(agentId: string, voiceSessionId: string, card: WorkerCard): void {
+    this.appendEvent(agentId, voiceSessionId, "owner_card", card);
   }
 
   listEvents(agentId: string, limit = 50): BrainSubagentEventRecord[] {

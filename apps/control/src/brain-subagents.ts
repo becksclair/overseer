@@ -467,7 +467,8 @@ function summarizeAgent(record: BrainSubagentRecord, result?: WorkerResult) {
     plugins: record.plugins,
     status: record.status,
     loadedSkills: record.loadedSkills,
-    ...(result && result.outcome !== "unfiled" && { result: workerResultText(result) }),
+    ...(result &&
+      (result.outcome !== "unfiled" || result.cards) && { result: workerResultText(result) }),
     // A follow-up that filed nothing new answered a detail, and this is that answer.
     ...(replaced
       ? result.followUp?.state === "unfiled" &&

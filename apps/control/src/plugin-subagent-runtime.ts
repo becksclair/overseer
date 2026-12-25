@@ -24,7 +24,11 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
-import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
+import type {
+  OwnerAnswer,
+  PortableMcpCallAuthorization,
+  PortableMcpPool,
+} from "./portable-mcp-pool.ts";
 import {
   portablePluginAvailableInSession,
   readPortablePluginReferenceContent,
@@ -791,12 +795,13 @@ export async function createPluginSubagentRuntime(
             called.add(pkg.name);
             const callStarted = performance.now();
             let resumeClock: (() => void) | undefined;
+            let cameTo: Promise<void> | undefined;
             const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
               ? async (invocation) => {
                   const asks = invocation.decision === "require_approval";
                   if (asks) resumeClock ??= clock.hold();
                   let refusal: string | undefined;
-                  let approval: string | undefined;
+                  let answer: OwnerAnswer | undefined;
                   const approved = await options.authorize!({
                     ...invocation,
                     ...(asks && {
@@ -809,17 +814,28 @@ export async function createPluginSubagentRuntime(
                       refusal = reason;
                       invocation.refuse?.(reason);
                     },
-                    approve(what) {
-                      approval = what;
+                    answered(given) {
+                      answer = given;
                     },
                   });
-                  const answer = approval ?? refusal;
-                  if (asks && answer)
-                    ownerApprovals.push({
+                  const at = new Date().toISOString();
+                  if (answer) {
+                    const { outcome, to, says } = answer;
+                    ownerApprovals.push({ tool: invocation.tool.name, at, answer: says });
+                    const card = {
+                      id: crypto.randomUUID(),
+                      plugin: invocation.plugin,
                       tool: invocation.tool.name,
-                      at: new Date().toISOString(),
-                      answer,
-                    });
+                      sendsMessage: !!invocation.message,
+                      ...(to && { to }),
+                      at,
+                    };
+                    store.noteOwnerCard(agentId, voiceSessionId, { ...card, state: outcome });
+                    if (approved)
+                      cameTo = invocation.outcome?.then((state) =>
+                        store.noteOwnerCard(agentId, voiceSessionId, { ...card, state }),
+                      );
+                  }
                   if (approved && invocation.message) sending.add(execution);
                   if (asks) {
                     const approvalDetail = sanitizeEventPayload({
@@ -879,6 +895,7 @@ export async function createPluginSubagentRuntime(
               throw error;
             } finally {
               resumeClock?.();
+              await cameTo;
             }
 
             const detail = sanitizeEventPayload({
