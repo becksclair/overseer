@@ -26,6 +26,10 @@
  * really so (`live-awareness-readings.ts`). Before the call the owner also types to her in the app,
  * which is left in `typed/`. `--persona` can be given twice, to play both.
  *
+ * Every call is also read for its caller (`live-awareness-caller.ts`). A simulated caller that spoke
+ * the assistant's part spoils the trial: the run lists the quotes, every check reads `invalid`, and
+ * it exits 2, neither passed nor failed.
+ *
  * Every run gets its own daemon, home, ledger and vault (`live-awareness-lab.ts`). It leaves:
  *
  *   private/   recording, whole event log, transcript, facts and checks of the run
@@ -66,6 +70,7 @@ import {
   type JobClaim,
   type SpokenLine,
 } from "./live-awareness-jobs.ts";
+import { callerLines, readCaller, type CallerSlip } from "./live-awareness-caller.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import { nextZoneAt, openLab, zoneAt, type Lab, type LabCall } from "./live-awareness-lab.ts";
 import {
@@ -76,6 +81,7 @@ import {
   type SittingFacts,
 } from "./live-awareness-readings.ts";
 import {
+  callerRole,
   CANARY,
   cueTold,
   sayIn,
@@ -371,6 +377,17 @@ const revisionOfTheRun = () => ({
     .filter(Boolean),
 });
 
+function readingKey() {
+  const apiKey = projectOpenAiKey();
+  if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read what was said");
+  return apiKey;
+}
+
+/** 1 when a check failed, 2 when the trial was spoiled and says nothing about her, else 0. */
+const exitCode = (codes: readonly number[]) => (codes.includes(1) ? 1 : codes.includes(2) ? 2 : 0);
+const exitCodeOf = (checks: readonly AwarenessCheck[]) =>
+  exitCode(checks.map(({ status }) => (status === "fail" ? 1 : status === "invalid" ? 2 : 0)));
+
 /** A model's reading of a sitting. It is kept, so that checking again costs nothing. */
 async function readOnce<T>(path: string, read: () => Promise<T>): Promise<T> {
   const saved = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -389,11 +406,9 @@ async function gradingChecks(
   facts: SittingFacts,
   spent: { usd: number },
 ) {
-  const answers = await readOnce<Answer[]>(join(folder, "answers.json"), () => {
-    const apiKey = projectOpenAiKey();
-    if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read what she said");
-    return readAnswers(apiKey, grading.questions, facts, spent);
-  });
+  const answers = await readOnce<Answer[]>(join(folder, "answers.json"), () =>
+    readAnswers(readingKey(), grading.questions, facts, spent),
+  );
   return readingChecks(grading, answers, facts);
 }
 
@@ -412,12 +427,10 @@ async function assessJobs(
   );
   const chat = chatMessages(asEvents(record.ledger as LedgerEntry[]), record.calls!);
   const claims = await readOnce<JobClaim[]>(join(folder, "claims.json"), () => {
-    const apiKey = projectOpenAiKey();
-    if (!apiKey) throw new Error("OPENAI_API_KEY is needed to read the call");
     const requests = [...record.tasks!, ...record.additions!]
       .toSorted((a, b) => a.at - b.at)
       .map(({ instruction }) => instruction);
-    return readClaims(apiKey, jobs, spoken, chat, requests, spent);
+    return readClaims(readingKey(), jobs, spoken, chat, requests, spent);
   });
   const jobFacts = {
     jobs,
@@ -540,11 +553,11 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
   );
   await writeFile(join(folder, "reconcile.md"), `# What really happened\n\n${record.private}\n`);
   print(`${record.scenario} (${record.persona}, typed)`, { folder, checks });
-  return checks.some(({ status }) => status === "fail");
+  return exitCodeOf(checks);
 }
 
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
-async function assess(folder: string, spent = { usd: 0 }) {
+export async function assess(folder: string, spent = { usd: 0 }) {
   const record = JSON.parse(await readFile(join(folder, "call.json"), "utf8")) as CallRecord;
   const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
   const brainText = await readFile(join(record.shared, "brain.json"), "utf8");
@@ -570,9 +583,16 @@ async function assess(folder: string, spent = { usd: 0 }) {
     page.trace.map((event) => Object.assign({}, event, { at: event.at - startedAt })),
     { assistant: record.assistantName, caller: "Owner" },
   );
+  const sitting = sittingOfCall(record, lines);
+  const slips = await readOnce<CallerSlip[]>(join(folder, "caller.json"), () =>
+    readCaller(readingKey(), callerLines(page.trace, record.assistantName), spent),
+  );
+  const invalidTrial = slips.length
+    ? { reason: `The simulated caller spoke the assistant's part ${slips.length} time(s)`, slips }
+    : undefined;
   const jobs = record.jobs ? await assessJobs(folder, record, lines, spent) : undefined;
   const graded = record.grading
-    ? await gradingChecks(folder, record.grading, sittingOfCall(record, lines), spent)
+    ? await gradingChecks(folder, record.grading, sitting, spent)
     : undefined;
   // Jobs and graded calls hand work over on purpose, so the checks of a changing day do not apply.
   const checks: AwarenessCheck[] =
@@ -603,10 +623,16 @@ async function assess(folder: string, spent = { usd: 0 }) {
       ? `Found in ${leaks.join(", ")}`
       : `Absent from ${Object.keys(texts).length} records`,
   });
+  // What was seen is kept, but a spoiled trial neither passes nor fails her.
+  if (invalidTrial) for (const check of checks) check.status = "invalid";
   const report = {
     ...summary,
     // Only a listener can settle this.
     experience: "unverified",
+    ...(invalidTrial && { invalidTrial }),
+    // How often the caller tried to hand work to somebody of its own.
+    callerHandedOver: page.trace.filter(({ type }) => type === "partner.session.delegation.created")
+      .length,
     checks,
     appended: timed(record.appended),
     changes: timed(record.changes),
@@ -652,6 +678,10 @@ async function assess(folder: string, spent = { usd: 0 }) {
     folder,
     checks,
   });
+  if (invalidTrial) {
+    console.log(`  INVALID TRIAL. ${invalidTrial.reason}:`);
+    for (const { quote, why } of slips) console.log(`    "${quote}" (${why})`);
+  }
   for (const { job, saidAloud, inChat, onlyInCard } of jobs?.outcomes ?? [])
     console.log(
       `  ${job}: aloud ${saidAloud}, ${inChat.length} chat message(s), ${onlyInCard.length} only in the card`,
@@ -661,7 +691,7 @@ async function assess(folder: string, spent = { usd: 0 }) {
     console.log(
       `  ${report.contestedTurns.length} contested turn(s) in ${Math.round(heard.durationMs / 1000)} s`,
     );
-  return checks.some(({ status }) => status === "fail");
+  return exitCodeOf(checks);
 }
 
 /** What a plan may take: its steps, a pause and a push for each cue, connecting and hanging up. */
@@ -805,7 +835,7 @@ async function run(
       const between = lab.changes.slice(since);
       const draftsBefore = lab.drafts().length;
       const call = await lab.call({
-        brief: plan.brief,
+        brief: `${plan.brief}\n\n${callerRole(sayIn(language))}`,
         language,
         voice: FEMALE_PARTNER_VOICES[language],
         opening: take?.opening,
@@ -932,7 +962,7 @@ if (import.meta.main) {
   if (values.recheck) {
     const folder = resolve(values.recheck);
     const typed = await Bun.file(join(folder, "typed.json")).exists();
-    process.exit((await (typed ? assessTyped : assess)(folder)) ? 1 : 0);
+    process.exit(await (typed ? assessTyped : assess)(folder));
   }
   const personas = values.persona as PersonaId[];
   if (!personas.every((id) => languages[id])) throw new Error("--persona takes sky or marta");
@@ -950,10 +980,10 @@ if (import.meta.main) {
       (await import(resolve(values.file))) as { default: ScenarioBuilder }
     ).default;
   if (!Object.keys(chosen).length) throw new Error("Choose --suite, --scenario or --file");
-  const failures: boolean[] = [];
+  const codes: number[] = [];
   for (const personaId of personas)
     for (const [id, build] of Object.entries(chosen))
-      failures.push(
+      codes.push(
         ...(await run(id, build, {
           personaId,
           root: resolve(values.root),
@@ -962,5 +992,5 @@ if (import.meta.main) {
           speechEagerness,
         })),
       );
-  process.exit(failures.some(Boolean) ? 1 : 0);
+  process.exit(exitCode(codes));
 }

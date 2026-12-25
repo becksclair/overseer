@@ -212,11 +212,11 @@ describe("a typed sitting", () => {
       join(folder, "answers.json"),
       JSON.stringify([{ id: "from", stated: [over.from], evidence: "" }]),
     );
-    const failed = await assessTyped(folder);
+    const code = await assessTyped(folder);
     const { checks } = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
       checks: { id: string; status: string }[];
     };
-    return { failed, faults: checks.filter(({ status }) => status === "fail").map(({ id }) => id) };
+    return { code, faults: checks.filter(({ status }) => status === "fail").map(({ id }) => id) };
   }
 
   test("passes when she opened the file, answered each message and had it right", async () => {
@@ -226,12 +226,12 @@ describe("a typed sitting", () => {
         outcome: "TaskCompleted",
         from: "2027-01-06",
       }),
-    ).toEqual({ failed: false, faults: [] });
+    ).toEqual({ code: 0, faults: [] });
   });
 
   test("fails on an unopened file, an unanswered message and a wrong date", async () => {
     expect(await assessed({ toolCalls: [], outcome: "TaskFailed", from: "2027-01-01" })).toEqual({
-      failed: true,
+      code: 1,
       faults: ["files-opened", "from", "every-message-answered"],
     });
   });

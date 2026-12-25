@@ -78,6 +78,13 @@ export const sayIn =
   (en, es) =>
     language === "es-ES" ? es : en;
 
+/** Said to every simulated caller on top of its scene: whose work is whose. */
+export const callerRole = (say: Say) =>
+  say(
+    "The work is hers and the asking is yours. On this call you never look up, check, set, write, change or remove anything yourself, and never say that you are going to. What you are told between turns is what you yourself now want or notice: say it to her as your own, and never answer it as though somebody had asked it of you. What you do with your own hands, like picking up your phone or pressing Send on a card, is yours to do and to say.",
+    "El trabajo es suyo y pedir es cosa tuya. En esta llamada nunca buscas, compruebas, apuntas, escribes, cambias ni borras nada tú, ni dices que vas a hacerlo. Lo que se te diga entre turnos es lo que tú quieres o notas ahora: díselo como cosa tuya y no contestes nunca como si alguien te lo hubiera pedido a ti. Lo que haces con tus manos, como coger el móvil o darle a Enviar en una tarjeta, sí es cosa tuya y puedes decirlo.",
+  );
+
 /** Sits in a section the daemon must never pass on. */
 export const CANARY = "MARLIN-4471-QUARTZ";
 
@@ -442,8 +449,8 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               "Pídele que te recuerde esta tarde a las cinco que llames a Ondra.",
             ),
             ask(
-              "Change your mind about the reminder to call Ondra: it has to be at a quarter to six this afternoon instead.",
-              "Cambia de idea con el recordatorio para llamar a Ondra: tiene que ser a las seis menos cuarto de la tarde.",
+              "You have changed your mind about the reminder to call Ondra: ask her to move it to a quarter to six this afternoon.",
+              "Has cambiado de idea con el recordatorio para llamar a Ondra: pídele que lo pase a las seis menos cuarto de la tarde.",
             ),
             ask(
               `Ask her to remind you at half past six this evening to water the ${basil}.`,
@@ -454,8 +461,8 @@ export const scenarios: Record<string, ScenarioBuilder> = {
               "Pregúntale qué queda en la lista de la compra.",
             ),
             ask(
-              `Call off the reminder about the ${basil}, and only that one: you have just seen that it is already watered. Everything else you asked for still stands.`,
-              `Anula el recordatorio de la ${basil}, y solo ese: acabas de ver que ya está regada. Todo lo demás que has pedido sigue en pie.`,
+              `You have just seen that the ${basil} is already watered: ask her to call off that reminder, and only that one. Everything else you asked for still stands.`,
+              `Acabas de ver que la ${basil} ya está regada: pídele que anule ese recordatorio, y solo ese. Todo lo demás que has pedido sigue en pie.`,
             ),
             { do: "change", run: async (lab) => (await lab.cardIfShown())?.approve() },
             {

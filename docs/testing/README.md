@@ -30,6 +30,8 @@ Start each of these in rehearsal and finish it live, as [the voice skill](../../
 | `bun run spike:android-lifecycle`                                                | Background, restart and handoff. See [the runbook](android-session-lifecycle.md)                                                                                                                                                                                                                                 | Session continuity on Android                                                                                       | Set per step                                      |
 | `scripts/android_handset_turn.py`, `scripts/wear-start-call.py`                  | One turn on a real handset, one call from a real watch                                                                                                                                                                                                                                                           | Physical devices                                                                                                    | Set per step                                      |
 
+A `voice:awareness` call tries her only while its simulated caller stays the owner. Every call is read for that. If the caller spoke the assistant's part, the run quotes where, marks its checks invalid and exits 2. Run it again: it has neither passed nor failed her.
+
 ## Help that nobody asked for
 
 What she says without a call, such as a tip before a lunch, has [scenes of its own](unasked-help-scenes.md) with a stand-in for Google Maps.
