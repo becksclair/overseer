@@ -43,12 +43,16 @@ const reactInternals = (React as unknown as Record<string, { H: unknown }>)[
 /**
  * Run a component's own state and handlers without a DOM. Only the rendering host is stubbed:
  * effects run only with `effects`, and never clean up. With `nested`, components inside it keep
- * state too, one set per type.
+ * state too, one set per type, except those in `whole`, which need more of React than this has.
  */
 export function mountComponent<P extends object>(
   component: (props: P) => React.ReactNode,
   initialProps: P,
-  { nested = false, effects = false } = {},
+  {
+    nested = false,
+    effects = false,
+    whole = [],
+  }: { nested?: boolean; effects?: boolean; whole?: readonly unknown[] } = {},
 ) {
   let props = initialProps;
   let tree: React.ReactNode = null;
@@ -110,6 +114,7 @@ export function mountComponent<P extends object>(
   const expand = (node: React.ReactNode): React.ReactNode => {
     if (Array.isArray(node)) return node.map(expand);
     if (!isElement(node)) return node;
+    if (whole.includes(node.type)) return node;
     if (typeof node.type === "function") {
       if (node.type.prototype?.isReactComponent) {
         const type = node.type as new (props: NodeProps) => React.Component;
