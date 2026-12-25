@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { renameSync } from "node:fs";
 import { lstat, open, mkdir, readFile, readdir, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, parse, resolve } from "node:path";
 import type { OperatorAssetSource } from "@overseer/operator-contract";
 import {
   localDisplayAssetRoots,
@@ -12,6 +12,7 @@ import {
   type DisplayAssetRoots,
 } from "./display-assets.ts";
 import { MAX_ATTACHMENT_BYTES, type AttachmentMetadata } from "@overseer/protocol";
+import { heicToJpeg, isHeic } from "./heic.ts";
 import type { AttachmentRecord, Ledger } from "./ledger.ts";
 
 const READY_TTL_MS = 60 * 60 * 1_000;
@@ -115,19 +116,31 @@ export class AttachmentStore {
         } catch {
           validText = false;
         }
-      const mime =
-        mediaMime(prefix.subarray(0, prefixLength), input.filename) ??
-        (validText ? "text/plain" : undefined);
+      const start = prefix.subarray(0, prefixLength);
+      // No app can show a HEIC photo and no model reads one, so it is kept as a full-size JPEG.
+      const jpeg = isHeic(start)
+        ? await heicToJpeg(await readFile(temporaryPath), MAX_ATTACHMENT_BYTES)
+        : undefined;
+      if (jpeg) {
+        await handle.truncate(0);
+        await handle.write(jpeg, 0, jpeg.byteLength, 0);
+        sizeBytes = jpeg.byteLength;
+      }
+      const mime = jpeg
+        ? "image/jpeg"
+        : (mediaMime(start, input.filename) ?? (validText ? "text/plain" : undefined));
       if (!mime) throw new UnsupportedAttachmentError("Unsupported attachment type");
       await handle.sync();
       await handle.close();
       input.assertLive?.();
       const metadata: AttachmentRecord = {
         id,
-        filename: safeFilename(input.filename),
+        filename: jpeg
+          ? `${parse(safeFilename(input.filename)).name.slice(0, 180)} (from HEIC).jpg`
+          : safeFilename(input.filename),
         mime,
         sizeBytes,
-        sha256: hash.digest("hex"),
+        sha256: (jpeg ? createHash("sha256").update(jpeg) : hash).digest("hex"),
         sessionId: input.sessionId,
         ownerId: input.ownerId,
         connectionEpoch: input.epoch,

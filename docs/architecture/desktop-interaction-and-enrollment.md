@@ -21,7 +21,7 @@ Type a message and attach up to **five files**, at most **10 MiB each** and **20
 
 **Brain** sessions accept the same files. She reads text, PDFs with text and still images, and passes any file on unread, audio and video included. A message typed while she is busy waits its turn with its files. Both clients list it above the composer with a Cancel button. In a T3 session, wait for the running task first. Changing the default operator leaves the current session generation unchanged.
 
-The daemon accepts PNG, JPEG, GIF, WebP, AVIF, PDF, audio (WAV, MP3, Ogg, FLAC, M4A, WebM), video (MP4, WebM, Ogg, QuickTime) and UTF-8 text or source without NUL bytes (`text/plain`). It checks file signatures and uses the filename to distinguish some containers, such as `.weba` and `.ogv`. HEIC and unrecognized binary files are rejected.
+The daemon accepts PNG, JPEG, GIF, WebP, AVIF, HEIC (kept as JPEG), PDF, audio (WAV, MP3, Ogg, FLAC, M4A, WebM), video (MP4, WebM, Ogg, QuickTime) and UTF-8 text or source without NUL bytes (`text/plain`). It checks file signatures and uses the filename to distinguish some containers, such as `.weba` and `.ogv`. HEIC needs macOS or, on Linux, `heif-dec`. Without it HEIC is rejected, as unrecognized binary files are.
 
 ### Delivery and retention
 

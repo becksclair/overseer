@@ -1,0 +1,76 @@
+import { describe, expect, test } from "bun:test";
+import { heicToJpeg, isHeic } from "./heic.ts";
+import { photoCopy } from "./image-fit.ts";
+import { decodesHeic, HEIC_PHOTO, lookOf, phonePhoto, sharp } from "./photo-fixture.ts";
+
+const start = (brand: string) => Buffer.from(`\0\0\0\x20ftyp${brand}`, "latin1");
+
+const solid = (width: number, height: number, alpha = 1) =>
+  sharp!({ create: { width, height, channels: 4, background: { r: 224, g: 0, b: 0, alpha } } });
+
+describe.skipIf(!sharp)("a copy to send as a photo", () => {
+  test("of an ordinary phone photo is upright, fits and hides nothing", async () => {
+    const photo = await phonePhoto(3000, 4000);
+    expect(await lookOf(photo)).toMatchObject({ width: 4000, orientation: 6, redOnTop: false });
+    const copy = (await photoCopy(photo))!;
+    expect(copy).toMatchObject({ mime: "image/jpeg", original: { width: 3000, height: 4000 } });
+    expect(copy.width * copy.height).toBeLessThanOrEqual(8_000_000);
+    expect(copy.width * copy.height).toBeGreaterThan(7_900_000);
+    expect(copy.width / copy.height).toBeCloseTo(3 / 4, 2);
+    expect(await lookOf(copy.bytes)).toEqual({
+      format: "jpeg",
+      width: copy.width,
+      height: copy.height,
+      orientation: undefined,
+      exif: undefined,
+      redOnTop: true,
+    });
+  });
+
+  test("keeps the size of a photo that fits, and still leaves out where it was taken", async () => {
+    const copy = (await photoCopy(await phonePhoto(300, 400)))!;
+    expect(copy).toMatchObject({ width: 300, height: 400, original: { width: 300, height: 400 } });
+    expect(await lookOf(copy.bytes)).toMatchObject({ exif: undefined, redOnTop: true });
+  });
+
+  test("respects the longest side, and keeps transparent parts", async () => {
+    const long = (await photoCopy(await solid(8000, 100).jpeg().toBuffer()))!;
+    expect(long).toMatchObject({ width: 4096, mime: "image/jpeg" });
+    expect(await photoCopy(await solid(5000, 100, 0.5).png().toBuffer())).toMatchObject({
+      mime: "image/png",
+    });
+    // A phone's screenshots have a transparency channel that nothing uses.
+    expect(await photoCopy(await solid(5000, 100).png().toBuffer())).toMatchObject({
+      mime: "image/jpeg",
+    });
+  });
+
+  test("is not made where the original will do, or where there is no still picture", async () => {
+    expect(await photoCopy(await solid(300, 400).jpeg().toBuffer())).toBeUndefined();
+    expect(await photoCopy(await solid(300, 400).png().toBuffer())).toBeUndefined();
+    expect(await photoCopy(await solid(5000, 100).gif().toBuffer())).toBeUndefined();
+    expect(
+      await photoCopy(Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>")),
+    ).toBeUndefined();
+    expect(await photoCopy(Buffer.from("no picture"))).toBeUndefined();
+  });
+
+  test.skipIf(!decodesHeic)("can be made of HEIC", async () => {
+    const copy = (await photoCopy(HEIC_PHOTO))!;
+    expect(copy).toMatchObject({ mime: "image/jpeg", width: 64, height: 96 });
+    expect(await lookOf(copy.bytes)).toMatchObject({ exif: undefined, redOnTop: true });
+  });
+});
+
+test("tells HEIC from what shares its container", () => {
+  expect(["heic", "heix", "mif1"].map(start).every(isHeic)).toBe(true);
+  expect(["avif", "isom", "qt  ", "M4A "].map(start).some(isHeic)).toBe(false);
+  expect(isHeic(new Uint8Array(2))).toBe(false);
+});
+
+test("a HEIC file that cannot be read, or not made small enough, gives nothing", async () => {
+  expect(await heicToJpeg(Buffer.from("\0\0\0\x18ftypheic\0\0\0\0mif1", "latin1"), 1e6)).toBe(
+    undefined,
+  );
+  expect(await heicToJpeg(HEIC_PHOTO, 10)).toBeUndefined();
+});
