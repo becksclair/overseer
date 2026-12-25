@@ -1,0 +1,311 @@
+import type { Database } from "bun:sqlite";
+import {
+  isObjectiveOpen,
+  type Objective,
+  type ObjectiveOrigin,
+  type Sources,
+  type TurnRef,
+} from "@overseer/protocol";
+import { z } from "zod";
+import {
+  chooseObjectiveTools,
+  type ObjectiveToolOffer,
+  type ObjectiveTools,
+} from "./objective-authority.ts";
+import { isDue, onObjectiveChanged, type ObjectiveStore } from "./objective-store.ts";
+import {
+  OBJECTIVE_EXECUTOR,
+  type RoutineClaim,
+  type RoutineExecutor,
+  type RoutineOutcome,
+} from "./routine-runs.ts";
+import { ownerLost, type RoutineOwner } from "./routine-transcripts.ts";
+
+/** What the runner drew on until now. The host tells it, never the model. */
+export type RunSources = { sources: Sources; read?: readonly TurnRef[] };
+type Bound<K extends "update" | "correct" | "end"> = (
+  input: Parameters<ObjectiveStore[K]>[1],
+  drawnOn: RunSources,
+) => ReturnType<ObjectiveStore[K]>;
+
+/** Everything that a run needs, up to the point where a model starts to think. */
+export type PreparedObjectiveRun = {
+  runId: string;
+  /** The time it was to look. Any others that passed since then are part of this one. */
+  dueAt: string;
+  /** With the limits, the steps as they were last recorded and the last look. */
+  objective: Objective;
+  origin: ObjectiveOrigin | null;
+  /** These read or write to the owner. There are no others. */
+  tools: ObjectiveTools;
+  read: () => Objective | undefined;
+  update: Bound<"update">;
+  correct: Bound<"correct">;
+  end: Bound<"end">;
+  /** The owner paused, ended or deleted it, something it rests on was removed, or the daemon stops. */
+  signal: AbortSignal;
+};
+
+export type ObjectiveRunResult = RunSources &
+  (
+    | { outcome: "completed"; saw: string; evidence?: string[] }
+    /** It could not look. That is never an answer to what it looked for. */
+    | { outcome: "failed"; reason: string }
+  );
+
+/** Thinks about one objective, once. The real one comes with the unprompted wakes of ADR 0005. */
+export type ObjectiveRunner = {
+  offers: (objective: Objective) => readonly ObjectiveToolOffer[];
+  run: (prepared: PreparedObjectiveRun) => Promise<ObjectiveRunResult>;
+};
+
+type OpenRun = {
+  claim: RoutineClaim;
+  abort: AbortController;
+  /** It ended the objective itself, and may still have to say so. */
+  hasEndedIt?: true;
+  isInterrupted?: true;
+};
+
+/** The objective says why. This record outlives what it was about, so it has no words of it. */
+const FAILED: RoutineOutcome = { status: "failed", error: "The check failed or was cut off" };
+
+const objectiveIdOf = ({ action }: RoutineClaim) =>
+  z.strictObject({ objectiveId: z.string() }).parse(action).objectiveId;
+const wakeId = (objectiveId: string) => `${OBJECTIVE_EXECUTOR}:${objectiveId}`;
+
+/** Removes the wake of an objective with its runs. Belongs in the transaction that deletes it. */
+export function purgeObjectiveWake(database: Database, objectiveId: string): void {
+  const id = wakeId(objectiveId);
+  for (const table of ["routine_executions", "routine_runs", "routines"])
+    database.query(`DELETE FROM ${table} WHERE routine_id = ?`).run(id);
+}
+
+/**
+ * Wakes objectives through the durable runs of ADR 0004: one run for each cause, also across
+ * restarts, and one at a time for an objective. Each has a one-time routine that follows its next
+ * wake. That routine is only a copy, so a start writes it again.
+ */
+export class ObjectiveWakes {
+  readonly executor: RoutineExecutor = {
+    start: async (claim, { admitted }) => ({
+      ref: claim.runId,
+      settled: this.#run(claim, admitted),
+    }),
+    reconcile: async (claim, _ref, owner) => this.#reconcile(claim, owner),
+  };
+  readonly #database: Database;
+  readonly #store: ObjectiveStore;
+  readonly #runner: ObjectiveRunner;
+  readonly #owner: RoutineOwner;
+  readonly #onArmed: () => void;
+  readonly #onError?: (error: unknown) => void;
+  readonly #open = new Map<string, OpenRun>();
+  #unsubscribe: (() => void) | undefined;
+  #isStopped = false;
+
+  constructor(
+    database: Database,
+    store: ObjectiveStore,
+    runner: ObjectiveRunner,
+    options: {
+      owner: RoutineOwner;
+      /** The clock has to look at its next due time again. */
+      onArmed: () => void;
+      onError?: (error: unknown) => void;
+    },
+  ) {
+    this.#database = database;
+    this.#store = store;
+    this.#runner = runner;
+    this.#owner = options.owner;
+    this.#onArmed = options.onArmed;
+    this.#onError = options.onError;
+  }
+
+  /** Call before the clock starts. */
+  start(): void {
+    if (!this.#store.isAvailable) return;
+    this.#unsubscribe = onObjectiveChanged(this.#database, (id, isForgotten) => {
+      try {
+        this.#changed(id, isForgotten);
+      } catch (error) {
+        this.#onError?.(error);
+      }
+    });
+    for (const { id } of this.#store.list({ isOpen: true })) this.#arm(id);
+  }
+
+  /** Call while the ledger is still open. What is cut off here is made up for by the next start. */
+  stop(): void {
+    this.#isStopped = true;
+    this.#unsubscribe?.();
+    for (const id of this.#open.keys()) this.#interrupt(id, "Overseer stopped during this check");
+  }
+
+  #changed(id: string, isForgotten: boolean): void {
+    const run = this.#open.get(id);
+    if (run) {
+      const objective = this.#store.readable(id);
+      if (isForgotten || !objective) this.#interrupt(id, "Something it rests on was removed");
+      else if (!run.hasEndedIt && (objective.isPaused || !isObjectiveOpen(objective)))
+        run.abort.abort();
+    }
+    this.#arm(id);
+    this.#onArmed();
+  }
+
+  /** An answer from then on no longer counts. */
+  #interrupt(id: string, text: string): void {
+    const run = this.#open.get(id)!;
+    run.isInterrupted = true;
+    this.#recordInterruption(id, run.claim, text);
+    run.abort.abort();
+  }
+
+  #recordInterruption(
+    id: string,
+    { runId, claimedAt }: Pick<RoutineClaim, "runId" | "claimedAt">,
+    text: string,
+  ) {
+    this.#store.recordCheck(id, {
+      runId,
+      claimedAt,
+      outcome: "failed",
+      text,
+      author: { by: "kate", sources: [] },
+      isInterrupted: true,
+    });
+  }
+
+  /** Lets the one-time routine of an objective follow its next wake. */
+  #arm(id: string): void {
+    const objective = this.#store.readable(id);
+    const wake = objective?.nextWakeAt ? Date.parse(objective.nextWakeAt) : null;
+    if (wake !== null && this.#makeUpFor(id, wake)) return;
+    if (wake === null) {
+      this.#database
+        .query("UPDATE routines SET next_due_at = NULL WHERE routine_id = ?")
+        .run(wakeId(id));
+      return;
+    }
+    // Its title is shown where runs are administered, so it says nothing of the owner's.
+    this.#database
+      .query(`
+        INSERT INTO routines (routine_id, kind, title, timezone, run_at, next_due_at, created_at, action)
+        VALUES (?1, 'once', 'Objective', 'UTC', ?2, ?2, ?3, ?4)
+        ON CONFLICT (routine_id) DO UPDATE SET run_at = excluded.run_at,
+          next_due_at = excluded.next_due_at, paused_at = NULL, paused_by_run = NULL
+      `)
+      .run(
+        wakeId(id),
+        wake,
+        Date.parse(objective!.createdAt),
+        JSON.stringify({ executor: OBJECTIVE_EXECUTOR, input: { objectiveId: id } }),
+      );
+  }
+
+  /**
+   * A run for this very wake was settled, and nobody recorded what it did, as when this version of
+   * the daemon could not start it. The wake would never fire again. Returns whether that was so.
+   */
+  #makeUpFor(id: string, wake: number): boolean {
+    const spent = this.#database
+      .query<{ runId: string; claimedAt: number }, [string, string]>(`
+        SELECT r.run_id AS runId, r.claimed_at AS claimedAt FROM routine_runs r
+        WHERE r.routine_id = ? AND r.occurrence_key = ? AND r.state = 'completed'
+      `)
+      .get(wakeId(id), `once:${wake}`);
+    if (!spent) return false;
+    const claimedAt = new Date(spent.claimedAt).toISOString();
+    this.#recordInterruption(id, { ...spent, claimedAt }, "This check did not take place");
+    // The record announced the change, which arms the new time.
+    return true;
+  }
+
+  async #run(claim: RoutineClaim, admitted: Promise<boolean>): Promise<RoutineOutcome> {
+    if (!(await admitted) || this.#isStopped) return FAILED;
+    const { runId, claimedAt, dueAt } = claim;
+    const id = objectiveIdOf(claim);
+    const objective = this.#store.readable(id);
+    // The owner paused, moved or ended it after this was claimed. Then nothing is left to do.
+    if (!objective || !isDue(objective, claimedAt)) return { status: "completed" };
+
+    const run: OpenRun = { claim, abort: new AbortController() };
+    this.#open.set(id, run);
+    let result: ObjectiveRunResult;
+    try {
+      result = await this.#runner.run(this.#prepare(run, objective, dueAt));
+    } catch (error) {
+      if (!run.abort.signal.aborted) this.#onError?.(error);
+      // An error can repeat what a tool returned, and nobody knows where that came from.
+      result = { outcome: "failed", reason: "The check broke off", sources: [] };
+    } finally {
+      this.#open.delete(id);
+    }
+
+    const isUnwanted = run.abort.signal.aborted;
+    run.abort.abort();
+    if (run.isInterrupted || (isUnwanted && result.outcome === "failed")) return FAILED;
+    const { outcome, sources, read } = result;
+    this.#store.recordCheck(id, {
+      runId,
+      claimedAt,
+      author: { by: "kate", sources, read },
+      ...(outcome === "completed"
+        ? { outcome, text: result.saw, evidence: result.evidence }
+        : { outcome, text: result.reason }),
+    });
+    return outcome === "completed" ? { status: "completed" } : FAILED;
+  }
+
+  #prepare(run: OpenRun, objective: Objective, dueAt: string): PreparedObjectiveRun {
+    const { id } = objective;
+    const { signal } = run.abort;
+    const tools = chooseObjectiveTools(this.#runner.offers(objective));
+    const by = ({ sources, read }: RunSources) => {
+      signal.throwIfAborted();
+      return { by: "kate", sources, read } as const;
+    };
+    return {
+      runId: run.claim.runId,
+      dueAt,
+      objective,
+      origin: this.#store.origin(objective),
+      signal,
+      tools: {
+        tools: tools.tools,
+        invoke: async (name, args, call) => {
+          signal.throwIfAborted();
+          return tools.invoke(name, args, {
+            ...call,
+            signal: call.signal ? AbortSignal.any([signal, call.signal]) : signal,
+          });
+        },
+      },
+      read: () => this.#store.readable(id),
+      update: (input, drawnOn) => this.#store.update(id, input, by(drawnOn)),
+      correct: (input, drawnOn) => this.#store.correct(id, input, by(drawnOn)),
+      end: (input, drawnOn) => {
+        const result = this.#store.end(id, input, by(drawnOn));
+        if (result.ok) run.hasEndedIt = true;
+        return result;
+      },
+    };
+  }
+
+  /** What became of a run that this process does not have. It never starts anything. */
+  #reconcile(
+    claim: RoutineClaim,
+    owner: RoutineOwner | null,
+  ): RoutineOutcome | { status: "running" | "unknown" } {
+    const id = objectiveIdOf(claim);
+    if (this.#open.get(id)?.claim.runId === claim.runId) return { status: "running" };
+    if (owner && !ownerLost(owner, this.#owner)) return { status: "unknown" };
+    // Without a record it was cut off. It can only read and write to the owner, so it can go again.
+    this.#recordInterruption(id, claim, "Overseer stopped during this check");
+    return this.#store.read(id)?.lastCheck?.outcome === "completed"
+      ? { status: "completed" }
+      : FAILED;
+  }
+}

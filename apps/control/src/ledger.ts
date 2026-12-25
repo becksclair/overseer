@@ -186,6 +186,7 @@ import {
 } from "./daemon-reminder-creates.ts";
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { forgetInObjectives, migrateObjectives, ObjectiveStore } from "./objective-store.ts";
+import { purgeObjectiveWake } from "./objective-wakes.ts";
 import { purgeSessionPlans } from "./session-plan-store.ts";
 import { purgeCallEpisodes } from "./call-episodes.ts";
 import { purgeCallRecords } from "./call-records.ts";
@@ -8690,6 +8691,7 @@ export class Ledger {
       purgeQuietPrepFailovers(this.database, expected.session_id);
       purgeDaemonReminderCreates(this.database, expected.session_id);
       purgeSessionPlans(this.database, expected.session_id);
+      purgeObjectiveWake(this.database, expected.session_id);
       purgeCallEpisodes(this.database, expected.session_id);
       purgeCallRecords(this.database, expected.session_id);
       purgeContextPointers(this.database, expected.session_id);

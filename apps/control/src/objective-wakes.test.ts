@@ -1,0 +1,699 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ObjectiveCreate, ObjectiveUpdate } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
+import { z } from "zod";
+import { chooseObjectiveTools, type ObjectiveToolEffect } from "./objective-authority.ts";
+import type { ObjectiveAuthor } from "./objective-changes.ts";
+import { ObjectiveStore } from "./objective-store.ts";
+import {
+  ObjectiveWakes,
+  type ObjectiveRunner,
+  type ObjectiveRunResult,
+  type PreparedObjectiveRun,
+} from "./objective-wakes.ts";
+import { Ledger } from "./ledger.ts";
+import { beginDeletion, exchange, excludeTask, startSession } from "./main-conversation-fixture.ts";
+import { ReminderClock } from "./reminders.ts";
+import { OBJECTIVE_EXECUTOR } from "./routine-runs.ts";
+import { currentOwner, type RoutineOwner } from "./routine-transcripts.ts";
+import { createControlService } from "./service.ts";
+
+const MINUTE = 60_000;
+const START = Date.parse("2026-03-02T09:00:00.000Z");
+const iso = (minutes: number) => new Date(START + minutes * MINUTE).toISOString();
+const owner: ObjectiveAuthor = { by: "user" };
+const kate: ObjectiveAuthor = { by: "kate", sources: [] };
+const saw = (text: string): ObjectiveRunResult => ({
+  outcome: "completed",
+  saw: text,
+  sources: [],
+});
+const failed = (reason: string): ObjectiveRunResult => ({ outcome: "failed", reason, sources: [] });
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+/** A run that the test ends, as a model would. */
+type Run = PreparedObjectiveRun & {
+  finish: (result: ObjectiveRunResult) => Promise<void>;
+  fail: (error: Error) => Promise<void>;
+};
+
+/** Everything set off so far has run to its end. Nothing here waits for a timer. */
+const settle = async () => {
+  for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+/** The daemon with a clock that the test moves, and a runner that the test plays. */
+function world(options: { offers?: ObjectiveRunner["offers"] } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-objective-wakes-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const time = { now: START };
+  const runs: Run[] = [];
+  const errors: unknown[] = [];
+  const runner: ObjectiveRunner = {
+    offers: options.offers ?? (() => []),
+    run(prepared) {
+      const { promise, resolve, reject } = Promise.withResolvers<ObjectiveRunResult>();
+      runs.push({
+        ...prepared,
+        finish: (result) => (resolve(result), settle()),
+        fail: (error) => (reject(error), settle()),
+      });
+      return promise;
+    },
+  };
+
+  const now = () => time.now;
+  const onError = (error: unknown) => void errors.push(error);
+
+  function boot(self: RoutineOwner) {
+    const ledger = new Ledger(join(directory, "ledger.sqlite"));
+    const store = new ObjectiveStore(ledger.database, { now: () => new Date(time.now) });
+    const wakes = new ObjectiveWakes(ledger.database, store, runner, {
+      owner: self,
+      onArmed: () => clock.changed(),
+      onError,
+    });
+    const routines = ledger.reminders.routineRunner(
+      { [OBJECTIVE_EXECUTOR]: wakes.executor },
+      { now, owner: self, onSettled: () => clock.changed(), onError },
+    );
+    const clock = new ReminderClock(ledger.reminders, {
+      now,
+      onSettled: () => routines.drain(),
+      onError,
+    });
+    routines.recover();
+    wakes.start();
+    clock.start();
+    return { ledger, store, wakes, routines, clock };
+  }
+  /** Processes that are gone. No process has these IDs. */
+  let lives = 0;
+  const gone = (): RoutineOwner => ({
+    ...currentOwner(),
+    pid: 2 ** 30 + ++lives,
+    started: "1",
+  });
+
+  let daemon = boot(gone());
+  startSession(daemon.ledger, "today");
+  cleanups.push(() => halt());
+  function halt() {
+    daemon.clock.stop();
+    daemon.wakes.stop();
+    const stopped = daemon.routines.stop();
+    daemon.ledger.close();
+    return stopped;
+  }
+
+  /** Something the owner said to Kate in the session. */
+  const asked = (text: string) => ({
+    ...kate,
+    turn: { sessionId: "today", id: exchange(daemon.ledger, "today", text, "I will.") },
+  });
+
+  return {
+    runs,
+    errors,
+    time,
+    get ledger() {
+      return daemon.ledger;
+    },
+    get store() {
+      return daemon.store;
+    },
+    asked,
+    async create(input: Partial<ObjectiveCreate>): Promise<string> {
+      const result = daemon.store.create(
+        {
+          title: "Watch the shoe page",
+          goal: "The shoes are on sale to everyone",
+          next: { kind: "wake" },
+          seenOpen: daemon.store.list({ isOpen: true }).map(({ id }) => id),
+          ...input,
+        },
+        asked("Watch the shoe page for me"),
+      );
+      if (!result.ok) throw new Error(JSON.stringify(result));
+      await settle();
+      return result.objective.id;
+    },
+    read: (id: string) => daemon.store.read(id)!,
+    async update(id: string, changes: Omit<ObjectiveUpdate, "expectedRevision">, by = owner) {
+      const { revision: expectedRevision } = daemon.store.read(id)!;
+      const result = daemon.store.update(id, { expectedRevision, ...changes }, by);
+      await settle();
+      return result;
+    },
+    /** Moves the clock to so many minutes after the start. */
+    async at(minutes: number) {
+      time.now = START + minutes * MINUTE;
+      daemon.clock.changed();
+      await settle();
+    },
+    /** Stops the daemon properly, and starts it again at a later time. */
+    async restart(minutes: number) {
+      await halt();
+      time.now = START + minutes * MINUTE;
+      daemon = boot(gone());
+      await settle();
+    },
+    /** The daemon goes away in the middle of whatever it was doing. */
+    async crash(minutes: number, self = gone()) {
+      daemon.clock.stop();
+      daemon.ledger.close();
+      time.now = START + minutes * MINUTE;
+      daemon = boot(self);
+      await settle();
+    },
+  };
+}
+
+const hourly = { every: { minutes: 60 }, next: { kind: "wake" as const } };
+
+describe("one run for each cause", () => {
+  test("a wake starts one run at its time, with everything it needs", async () => {
+    const { create, at, runs, read } = world();
+    const id = await create({
+      next: { kind: "wake", at: iso(30) },
+      limits: [{ op: "add", id: "size", text: "Size 39 only" }],
+    });
+    await at(29);
+    expect(runs).toHaveLength(0);
+    await at(30);
+    await at(31);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({
+      dueAt: iso(30),
+      objective: { id, limits: [{ text: "Size 39 only" }] },
+      origin: { text: "Watch the shoe page for me" },
+    });
+
+    await runs[0]!.finish(saw("Members only"));
+    expect(read(id).lastCheck).toMatchObject({
+      runId: runs[0]!.runId,
+      outcome: "completed",
+      text: "Members only",
+      at: iso(31),
+    });
+    await at(500);
+    expect(runs).toHaveLength(1);
+  });
+
+  test("a restart does not repeat a run that was finished", async () => {
+    const { create, runs, restart, crash } = world();
+    await create({ every: { minutes: 60 } });
+    await runs[0]!.finish(saw("Nothing yet"));
+    await restart(10);
+    await crash(20);
+    expect(runs).toHaveLength(1);
+  });
+
+  test("a cause that arrives during a run waits for its end", async () => {
+    const { create, runs, update, at, ledger } = world();
+    const id = await create({});
+    await at(1);
+    await update(id, { title: "Watch the red shoes", next: { kind: "wake" } });
+    await at(5);
+    expect(runs).toHaveLength(1);
+    // Otherwise the clock would try again and again until then.
+    expect(ledger.reminders.nextDueAt()).toBeUndefined();
+
+    await runs[0]!.finish(saw("Nothing yet"));
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.objective.title).toBe("Watch the red shoes");
+    await runs[1]!.finish(saw("Nothing yet"));
+    await at(60);
+    expect(runs).toHaveLength(2);
+  });
+
+  test("several objectives do not wait for each other", async () => {
+    const { create, runs } = world();
+    await create({});
+    await create({ title: "Follow the parcel" });
+    expect(runs.map(({ objective }) => objective.title)).toEqual([
+      "Watch the shoe page",
+      "Follow the parcel",
+    ]);
+  });
+
+  test("a wake that the owner moves right after it was claimed does not run", async () => {
+    const { create, runs, store, time, ledger } = world();
+    const id = await create({ next: { kind: "wake", at: iso(30) } });
+    time.now = START + 30 * MINUTE;
+    ledger.reminders.fireDue(time.now, START);
+    const next = { kind: "wake" as const, at: iso(90) };
+    store.update(id, { expectedRevision: 1, next }, owner);
+    await settle();
+    expect(runs).toHaveLength(0);
+    expect(store.read(id)!.nextWakeAt).toBe(iso(90));
+  });
+
+  test("a wake whose run never took place is recorded and made up for", async () => {
+    const { create, runs, restart, read, time, ledger } = world();
+    const id = await create({ next: { kind: "wake", at: iso(30) } });
+    // As another version of the daemon does, which has no executor for it.
+    time.now = START + 30 * MINUTE;
+    ledger.reminders.fireDue(time.now, START);
+    ledger.reminders.routineRunner({}, { now: () => time.now }).drain();
+    expect(runs).toHaveLength(0);
+    await restart(40);
+    expect(runs).toHaveLength(1);
+    expect(read(id)).toMatchObject({ failedChecks: 1, lastCheck: { outcome: "failed" } });
+  });
+});
+
+describe("the owner's interval", () => {
+  test("holds however long a look takes, and Kate cannot change it", async () => {
+    const { create, at, runs, read, update } = world();
+    const id = await create(hourly);
+    await at(10);
+    await runs[0]!.finish(saw("Nothing yet"));
+    expect(read(id).nextWakeAt).toBe(iso(60));
+    await at(60);
+    await runs[1]!.finish(saw("Nothing yet"));
+    expect(read(id).nextWakeAt).toBe(iso(120));
+
+    for (const changes of [
+      { every: { minutes: 600 } },
+      { every: null },
+      { next: { kind: "wake" as const, at: iso(600) } },
+      { next: { kind: "waiting" as const, for: "event" as const, text: "A sale" } },
+    ])
+      expect(await update(id, changes, kate)).toMatchObject({ ok: false, reason: "needs_owner" });
+    expect(read(id).nextWakeAt).toBe(iso(120));
+
+    await update(id, { every: { minutes: 30 } });
+    expect(read(id)).toMatchObject({ nextWakeAt: iso(90), every: { minutes: 30 } });
+  });
+
+  test("can follow the calendar, also across a change of the clocks", async () => {
+    const { create, at, runs, read } = world();
+    const every = { cron: "0 8 * * *", timezone: "Europe/Berlin" };
+    const id = await create({ every });
+    await runs[0]!.finish(saw("Milk is on the list"));
+    expect(read(id).nextWakeAt).toBe("2026-03-03T07:00:00.000Z");
+    const days = 27 * 24 * 60;
+    await at(days);
+    await runs[1]!.finish(saw("Milk is on the list"));
+    expect(read(id).nextWakeAt).toBe("2026-03-30T06:00:00.000Z");
+  });
+
+  test("one that never comes is refused", async () => {
+    const { store, asked } = world();
+    const input = { title: "Never", goal: "Never", next: { kind: "wake" as const }, seenOpen: [] };
+    for (const every of [
+      { cron: "0 0 31 2 *", timezone: "UTC" },
+      { cron: "0 0 1 1 *", timezone: "Nowhere" },
+    ])
+      expect(store.create({ ...input, every }, asked("Watch it"))).toMatchObject({
+        ok: false,
+        reason: "invalid",
+      });
+  });
+
+  test("after downtime there is one look, and then the interval again", async () => {
+    const { create, runs, restart, read } = world();
+    const id = await create(hourly);
+    await runs[0]!.finish(saw("Nothing yet"));
+    await restart(5 * 60 + 20);
+    expect(runs).toHaveLength(2);
+    await runs[1]!.finish(saw("Nothing yet"));
+    expect(runs).toHaveLength(2);
+    expect(read(id).nextWakeAt).toBe(iso(6 * 60));
+  });
+
+  test("looks that came due during a long one are made up for by one", async () => {
+    const { create, at, runs, read } = world();
+    const id = await create(hourly);
+    await at(200);
+    expect(runs).toHaveLength(1);
+    await runs[0]!.finish(saw("Nothing yet"));
+    expect(runs).toHaveLength(2);
+    await runs[1]!.finish(saw("Nothing yet"));
+    expect(runs).toHaveLength(2);
+    expect(read(id).nextWakeAt).toBe(iso(240));
+  });
+
+  test("two objectives with their own intervals are not merged", async () => {
+    const { create, store } = world();
+    const into = await create({ every: { minutes: 60 }, next: { kind: "wake", at: iso(10) } });
+    const from = await create({ every: { minutes: 90 }, next: { kind: "wake", at: iso(10) } });
+    const merge = () =>
+      store.merge(
+        {
+          from: { id: from, expectedRevision: store.read(from)!.revision },
+          into: { id: into, expectedRevision: store.read(into)!.revision },
+        },
+        kate,
+      );
+    expect(merge()).toMatchObject({ ok: false, reason: "invalid" });
+    store.update(into, { expectedRevision: 1, every: null }, owner);
+    expect(merge()).toMatchObject({ ok: true, objective: { every: { minutes: 90 } } });
+  });
+});
+
+describe("a look that fails", () => {
+  test("is recorded as failed with its reason, and keeps the interval", async () => {
+    const { create, at, runs, read } = world();
+    const id = await create(hourly);
+    await runs[0]!.finish(saw("Nothing yet"));
+    await at(60);
+    await runs[1]!.finish(failed("The page did not load"));
+    expect(read(id)).toMatchObject({
+      state: "active",
+      failedChecks: 1,
+      nextWakeAt: iso(120),
+      lastCheck: { outcome: "failed", text: "The page did not load" },
+    });
+    await at(120);
+    expect(runs[2]!.objective.failedChecks).toBe(1);
+    await runs[2]!.finish(failed("The page blocked her"));
+    expect(read(id).failedChecks).toBe(2);
+    await at(180);
+    await runs[3]!.finish(saw("Nothing yet"));
+    expect(read(id).failedChecks).toBeUndefined();
+  });
+
+  test("is tried again after a growing pause when there is no interval", async () => {
+    const { create, at, runs, read } = world();
+    const id = await create({});
+    const pauses: number[] = [];
+    let minutes = 0;
+    for (let index = 0; index < 9; index++) {
+      await runs[index]!.finish(failed("The page did not load"));
+      const next = (Date.parse(read(id).nextWakeAt!) - START) / MINUTE;
+      pauses.push(next - minutes);
+      await at((minutes = next));
+    }
+    expect(pauses).toEqual([15, 30, 60, 120, 240, 480, 960, 1440, 1440]);
+  });
+
+  test("an error of the runner is one, and its words stay out of the objective", async () => {
+    const { create, runs, read, errors, ledger } = world();
+    const id = await create({});
+    await runs[0]!.fail(new Error("Private words of a chat"));
+    expect(read(id).lastCheck).toMatchObject({ outcome: "failed", text: "The check broke off" });
+    expect(errors.map(String)).toEqual(["Error: Private words of a chat"]);
+    const [execution] = ledger.reminders.routineRunner({}).executions();
+    expect(execution).toMatchObject({ state: "failed", title: "Objective" });
+    expect(JSON.stringify(execution)).not.toContain("Private");
+  });
+});
+
+describe("an interruption", () => {
+  test.each(["restart", "crash"] as const)(
+    "a %s during a look records it as failed and continues from the last recorded step",
+    async (kind) => {
+      const daemon = world();
+      const { create, runs, read } = daemon;
+      const id = await create({ steps: [{ op: "add", id: "look", text: "Look at the page" }] });
+      const steps = [{ op: "update" as const, id: "look", status: "done" as const }];
+      const change = runs[0]!.update({ expectedRevision: 1, steps }, { sources: [] });
+      expect(change.ok).toBe(true);
+
+      await daemon[kind](5);
+      expect(read(id)).toMatchObject({ failedChecks: 1, lastCheck: { outcome: "failed" } });
+      expect(runs).toHaveLength(2);
+      expect(runs[1]!.objective.steps).toMatchObject([{ id: "look", status: "done" }]);
+
+      // What the first one says now comes too late.
+      if (kind === "restart") {
+        expect(runs[0]!.signal.aborted).toBe(true);
+        await runs[0]!.finish(saw("Too late"));
+      }
+      expect(read(id).lastCheck!.text).not.toBe("Too late");
+
+      // If that breaks it off again, it is not tried at once forever. A proper stop records it
+      // while it stops, and after a crash the next start does.
+      await daemon[kind](6);
+      expect(runs).toHaveLength(2);
+      const recordedAt = kind === "restart" ? 5 : 6;
+      expect(read(id)).toMatchObject({ failedChecks: 2, nextWakeAt: iso(recordedAt + 30) });
+    },
+  );
+
+  test("a run of a daemon that may still be alive is left alone", async () => {
+    const daemon = world();
+    const id = await daemon.create({});
+    const alive = currentOwner();
+    daemon.ledger.database
+      .query("UPDATE routine_executions SET owner = ?")
+      .run(JSON.stringify(alive));
+    await daemon.crash(5);
+    await daemon.at(90);
+    expect(daemon.runs).toHaveLength(1);
+    expect(daemon.read(id).lastCheck).toBeUndefined();
+  });
+
+  test("the owner can pause or end it during a look, which is no failure", async () => {
+    for (const stop of ["pause", "end"] as const) {
+      const { create, runs, store, read, at } = world();
+      const id = await create(hourly);
+      const result = { text: "Not needed" };
+      if (stop === "pause") store.pause(id, { expectedRevision: 1 }, owner);
+      else store.end(id, { expectedRevision: 1, state: "stopped", result }, owner);
+      await settle();
+      expect(runs[0]!.signal.aborted).toBe(true);
+      expect(() => runs[0]!.update({ expectedRevision: 2 }, { sources: [] })).toThrow();
+      await runs[0]!.fail(new Error("Aborted"));
+      expect(read(id).failedChecks).toBeUndefined();
+      await at(600);
+      expect(runs).toHaveLength(1);
+    }
+  });
+
+  test("a run that ends the objective can still say so", async () => {
+    const { create, runs, read, at } = world();
+    const id = await create(hourly);
+    const result = { text: "On sale to everyone" };
+    runs[0]!.end({ expectedRevision: 1, state: "done", result }, { sources: [] });
+    await settle();
+    expect(runs[0]!.signal.aborted).toBe(false);
+    await runs[0]!.finish(saw("On sale to everyone"));
+    expect(read(id)).toMatchObject({ state: "done", lastCheck: { outcome: "completed" } });
+    await at(600);
+    expect(runs).toHaveLength(1);
+  });
+
+  test("it starts again without what was removed meanwhile", async () => {
+    const { create, runs, ledger, asked, update, read, at } = world();
+    const id = await create({ next: { kind: "wake", at: iso(10) } });
+    const later = asked("The page needs a login");
+    const evidence = [{ id: "login", text: "It needs a login", sources: [] }];
+    await update(id, { evidence, next: { kind: "wake" } }, later);
+    expect(runs[0]!.objective.evidence).toHaveLength(1);
+
+    excludeTask(ledger, "today", later.turn.id);
+    await settle();
+    expect(runs[0]!.signal.aborted).toBe(true);
+    await runs[0]!.finish(saw("Still needs a login"));
+    const [execution] = ledger.reminders.routineRunner({}).executions();
+    expect(execution).toMatchObject({ runId: runs[0]!.runId, state: "failed" });
+    await at(1);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.objective.evidence).toEqual([]);
+    expect(JSON.stringify(read(id))).not.toContain("login");
+  });
+
+  test("a deleted one leaves no run and no wake behind", async () => {
+    const { create, runs, ledger, at } = world();
+    await create(hourly);
+    const complete = beginDeletion(ledger, "today");
+    await settle();
+    expect(runs[0]!.signal.aborted).toBe(true);
+    await at(60);
+    expect(runs).toHaveLength(1);
+    complete();
+    await runs[0]!.finish(saw("Nothing yet"));
+    for (const table of ["routines", "routine_runs", "routine_executions", "objectives"])
+      expect(ledger.database.query(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
+  });
+});
+
+describe("how it goes on", () => {
+  test("a run says so, or it waits for the owner", async () => {
+    const { create, runs, read, at } = world();
+    const id = await create({});
+    const next = {
+      kind: "waiting" as const,
+      for: "person" as const,
+      text: "The shop",
+      at: iso(60),
+    };
+    runs[0]!.update({ expectedRevision: 1, next }, { sources: [] });
+    await runs[0]!.finish(saw("Asked the shop"));
+    expect(read(id)).toMatchObject({ state: "waiting", nextWakeAt: iso(60) });
+
+    await at(60);
+    await runs[1]!.finish(saw("No answer yet"));
+    expect(read(id)).toMatchObject({ state: "waiting", waitingFor: { text: "The shop" } });
+    expect(read(id).nextWakeAt).toBeUndefined();
+
+    const other = await create({ title: "Follow the parcel" });
+    await runs[2]!.finish(saw("Nothing"));
+    expect(read(other)).toMatchObject({
+      state: "waiting",
+      waitingFor: { kind: "owner", text: "The last check ended without saying what happens next" },
+    });
+  });
+
+  test("the look on its date is the last one, and a failed one does not count", async () => {
+    const waiting = { kind: "waiting" as const, for: "event" as const, text: "The sale starts" };
+    for (const how of [{ next: waiting }, { ...hourly, next: { kind: "wake", at: iso(270) } }]) {
+      const { create, runs, at, read } = world();
+      const id = await create({ until: iso(300), ...how } as Partial<ObjectiveCreate>);
+      if ("every" in how) {
+        await at(270);
+        await runs.shift()!.finish(saw("Nothing yet"));
+      }
+      await at(299);
+      expect(runs).toHaveLength(0);
+      await at(300);
+      expect(runs).toHaveLength(1);
+      await runs[0]!.finish(failed("The page did not load"));
+      expect(read(id).nextWakeAt).toBe(iso("every" in how ? 330 : 315));
+
+      await at(330);
+      await runs[1]!.finish(saw("Members only"));
+      expect(read(id)).toMatchObject({
+        state: "waiting",
+        waitingFor: {
+          kind: "owner",
+          text: "Its date has passed, and the last check did not end it",
+        },
+      });
+      await at(5000);
+      expect(runs).toHaveLength(2);
+    }
+  });
+
+  test("a paused one gets its interval back when the owner lets it go on", async () => {
+    const { create, runs, store, update, at, read } = world();
+    const id = await create({ ...hourly, next: { kind: "wake", at: iso(60) } });
+    store.pause(id, { expectedRevision: 1 }, owner);
+    await at(200);
+    expect(runs).toHaveLength(0);
+    await update(id, { next: { kind: "wake" } });
+    await runs[0]!.finish(saw("Nothing yet"));
+    expect(read(id).nextWakeAt).toBe(iso(240));
+  });
+
+  test("a run cannot lift a limit, and nothing it read before may go in after that was removed", async () => {
+    const { create, runs, asked, ledger, read } = world();
+    const id = await create({ limits: [{ op: "add", id: "price", text: "Under €50" }] });
+    const limits = [{ op: "remove" as const, id: "price" }];
+    expect(runs[0]!.update({ expectedRevision: 1, limits }, { sources: [] })).toMatchObject({
+      reason: "needs_owner",
+    });
+    const { turn } = asked("My size is 39");
+    excludeTask(ledger, "today", turn.id);
+    const evidence = [{ text: "Size 39", sources: [] }];
+    const drawnOn = { sources: [], read: [turn] };
+    expect(runs[0]!.update({ expectedRevision: 1, evidence }, drawnOn)).toMatchObject({
+      reason: "source_unavailable",
+    });
+    await runs[0]!.finish({ ...saw("They come in size 39"), ...drawnOn });
+    expect(read(id).lastCheck).toMatchObject({ outcome: "completed", text: "", isRemoved: true });
+  });
+});
+
+/** The tools of a host, and which of them it was asked for. */
+function binding(names: string[]) {
+  const calls: string[] = [];
+  return {
+    calls,
+    binding: {
+      tools: names.map((name) => ({ name, description: name, inputSchema: z.object({}) })),
+      invoke: async (name: string) => {
+        calls.push(name);
+        return { kind: "ok" };
+      },
+    },
+  };
+}
+
+describe("what a run may do", () => {
+  const effects: Record<string, ObjectiveToolEffect> = {
+    read_page: "read",
+    message_owner: "write-to-owner",
+    send_mail: "other",
+  };
+  test("it reads and writes to the owner, and has no other tool, known or not", async () => {
+    const { binding: tools, calls } = binding([...Object.keys(effects), "buy_shoes"]);
+    const offers = () => [{ binding: tools, effectOf: (name: string) => effects[name] }];
+    const { create, runs } = world({ offers });
+    await create({});
+    const { tools: chosen, finish } = runs[0]!;
+    expect(chosen.tools.map(({ name }) => name)).toEqual(["read_page", "message_owner"]);
+    for (const name of ["read_page", "message_owner", "send_mail", "buy_shoes"])
+      expect(await chosen.invoke(name, {}, { toolCallId: name })).toMatchObject({
+        kind: ["read_page", "message_owner"].includes(name) ? "ok" : "denied",
+      });
+    expect(calls).toEqual(["read_page", "message_owner"]);
+
+    await finish(saw("Nothing yet"));
+    expect(chosen.invoke("message_owner", {}, { toolCallId: "late" })).rejects.toThrow();
+    expect(calls).toHaveLength(2);
+  });
+
+  test("a tool cannot take the name of another", () => {
+    const offer = { binding: binding(["read_page"]).binding, effectOf: () => "read" as const };
+    expect(() => chooseObjectiveTools([offer, offer])).toThrow("read_page");
+  });
+});
+
+test("objectives do not appear among the routines that a session can list", async () => {
+  const { create, ledger } = world();
+  await create({ next: { kind: "wake", at: iso(30) } });
+  expect(ledger.reminders.foregroundRoutines()).toEqual({ entries: [], hasMore: false });
+  expect(ledger.reminders.scheduled()).toEqual([]);
+});
+
+test("the service wakes objectives only when it has a runner", async () => {
+  for (const hasRunner of [true, false]) {
+    const ledger = new Ledger(":memory:");
+    startSession(ledger, "today");
+    const looks: Array<(result: ObjectiveRunResult) => void> = [];
+    const objectiveRunner: ObjectiveRunner = {
+      offers: () => [],
+      run: () => new Promise((resolve) => looks.push(resolve)),
+    };
+    const service = createControlService({ ledger, ...(hasRunner && { objectiveRunner }) });
+    cleanups.push(async () => {
+      await service.close();
+      ledger.close();
+    });
+    const turn = { sessionId: "today", id: exchange(ledger, "today", "Look now", "I will.") };
+    const next = { kind: "wake" as const };
+    const created = ledger.objectives.create(
+      { title: "Look", goal: "Looked", next, seenOpen: [] },
+      { ...kate, turn },
+    );
+    if (!created.ok) throw new Error(created.reason);
+
+    const armed = () => ledger.database.query("SELECT count(*) AS n FROM routines").get();
+    if (!hasRunner) {
+      await settle();
+      expect(looks).toHaveLength(0);
+      expect(armed()).toEqual({ n: 0 });
+      continue;
+    }
+    await until(() => looks.length === 1, "the first look");
+    expect(armed()).toEqual({ n: 1 });
+    // One that is asked for meanwhile follows as soon as the first is over.
+    ledger.objectives.update(created.objective.id, { expectedRevision: 1, next }, owner);
+    await settle();
+    looks[0]!(saw("Nothing yet"));
+    await until(() => looks.length === 2, "the second look");
+    looks[1]!(saw("Nothing yet"));
+    await until(() => ledger.objectives.read(created.objective.id)!.lastCheck, "its record");
+  }
+});
