@@ -25,6 +25,9 @@ function installPageStandIns() {
       return new Channel();
     }
     addTrack() {}
+    addTransceiver() {
+      return { currentDirection: "inactive", sender: { track: null, async replaceTrack() {} } };
+    }
     async createOffer() {
       return { type: "offer", sdp: "v=0\r\n" };
     }
