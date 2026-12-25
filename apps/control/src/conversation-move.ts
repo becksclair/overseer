@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { isPrivatePersona } from "@overseer/personas";
+import { callLegs } from "./call-records.ts";
 import { migrateContextPointers } from "./context-pointers.ts";
 import { writeArchive } from "./conversation-archive.ts";
 import {
@@ -213,31 +214,39 @@ function linkEarlierWork(database: Database, sessionId: string): void {
     if (taskId) link("routine_run", runId, [taskId]);
 
   if (tableExists(database, "call_episode_summaries"))
-    for (const recap of database
-      .query<{ episodeId: string; sources: string }, [string]>(`
-        SELECT r.episode_id AS episodeId, (
-          SELECT json_group_array(DISTINCT source) FROM (
-            SELECT ${EVENT_TASK("e")} AS source FROM session_events e
-            WHERE e.session_id = r.voice_session_id
+    for (const { episodeId, leg } of database
+      .query<{ episodeId: string; leg: string }, [string]>(`
+        SELECT episode_id AS episodeId, provider_session_id AS leg
+        FROM call_episode_summaries WHERE voice_session_id = ?
+      `)
+      .all(sessionId)) {
+      const sources = database
+        .query<{ source: string }, [string, string]>(`
+          WITH r AS (SELECT * FROM call_episode_summaries WHERE episode_id = ?1),
+            leg AS (SELECT value AS id FROM json_each(?2))
+          SELECT found.source FROM r, (
+            SELECT ${EVENT_TASK("e")} AS source FROM r JOIN session_events e
+              ON e.session_id = r.voice_session_id
               AND e.created_at BETWEEN r.started_at AND r.ended_at
-            UNION SELECT d.task_id FROM delegations d
-            WHERE d.session_id = r.voice_session_id
-              AND d.provider_session_id = r.provider_session_id
-            UNION SELECT e.event_id FROM session_events e
-            WHERE e.session_id = r.voice_session_id
-              AND e.event_id GLOB 'voice:' || r.provider_session_id || ':*'
-          )
+            UNION SELECT d.task_id FROM r JOIN leg JOIN delegations d
+              ON d.session_id = r.voice_session_id AND d.provider_session_id = leg.id
+            UNION SELECT e.event_id FROM r JOIN leg JOIN session_events e
+              ON e.session_id = r.voice_session_id AND e.event_id GLOB 'voice:' || leg.id || ':*'
+          ) found
           -- What was already private when the call ended was left out of its recap.
-          WHERE source IS NOT NULL AND NOT EXISTS (
+          WHERE found.source IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM session_events hidden INDEXED BY session_events_kept_out
             WHERE hidden.session_id = r.voice_session_id AND ${EXCLUDED("hidden")}
               AND hidden.created_at <= r.ended_at
-              AND source IN (hidden.event_id, ${EVENT_TASK("hidden")}))
-        ) AS sources
-        FROM call_episode_summaries r WHERE r.voice_session_id = ?
-      `)
-      .all(sessionId))
-      link("episode", recap.episodeId, JSON.parse(recap.sources) as string[]);
+              AND found.source IN (hidden.event_id, ${EVENT_TASK("hidden")}))
+        `)
+        .all(episodeId, JSON.stringify(callLegs(database, sessionId, leg)));
+      link(
+        "episode",
+        episodeId,
+        sources.map((row) => row.source),
+      );
+    }
 }
 
 /**

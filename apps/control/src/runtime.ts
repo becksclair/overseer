@@ -92,7 +92,7 @@ import {
   type OutboundResearchSources,
 } from "./outbound-errand.ts";
 import type { HindsightBackgroundItem, HindsightIntegration } from "./hindsight-capture.ts";
-import { CallRecords } from "./call-records.ts";
+import { callLegs, CallRecords } from "./call-records.ts";
 import {
   buildDeterministicCallEpisode,
   CallEpisodeStore,
@@ -2242,9 +2242,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { conversation, sources } = callConversation(
       sessionId,
       new Set([
-        connection.providerSessionId,
         ...(connection.providerSessionIds ?? []),
-        ...(call?.legs ?? []),
+        ...callLegs(ledger.database, sessionId, connection.providerSessionId),
       ]),
       { startedAt: startedAt ?? "", endedAt, throughSequence: connection.closedThroughSequence },
     );

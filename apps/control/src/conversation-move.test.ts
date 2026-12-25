@@ -274,6 +274,53 @@ describe("moving a v15.25.1 ledger into the main conversation", () => {
     }
   });
 
+  test("a recap is as private as every leg of its call", () => {
+    const { path } = oldLedger();
+    {
+      using database = new Database(path);
+      const add = database.query(`
+        INSERT INTO voice_call_usage (voice_session_id, provider_session_id, pricing_version,
+          first_seen_at, updated_at, logical_call_id)
+        VALUES ('kate-pending', ?, 'test', ?2, ?2, ?)
+      `);
+      // The call lost its connection and went on. The recap names the leg that ended it.
+      add.run("leg-j", "2026-11-14T08:50:00.000Z", "call");
+      add.run("leg-k", "2026-11-14T09:00:00.000Z", "call");
+      add.run("leg-other", "2026-11-14T08:00:00.000Z", "other call");
+      const say = database.query(`
+        INSERT INTO session_events SELECT session_id, ?, ?2, history_generation, protocol_version,
+          connection_epoch, event_class, event_type, command_id,
+          json_set(envelope_json, '$.eventId', ?2, '$.createdAt', ?3), ?3
+        FROM session_events WHERE event_id = 'voice:leg-k:user:0'
+      `);
+      say.run(4, "voice:leg-j:user:0", "2026-11-14T08:51:00.000Z");
+      say.run(5, "voice:leg-other:user:0", "2026-11-14T08:01:00.000Z");
+      database.run("UPDATE sessions SET last_event_sequence = 5 WHERE session_id = 'kate-pending'");
+    }
+    using(path, (ledger) => {
+      startSession(ledger, "today");
+      const isShared = () => {
+        const recap = ledger.contextPointers.getByRef("kate-pending", "episode", "ep-kayak")!;
+        return [
+          ledger.conversation.showsRecap("today", {
+            episodeId: "ep-kayak",
+            voiceSessionId: "kate-pending",
+            startedAt: "2026-11-14T09:00:00.000Z",
+          }),
+          ledger.contextPointers.getVisiblePointer("today", recap.pointerId) !== undefined,
+          ledger.database
+            .query("SELECT 1 FROM archived_transcripts WHERE archived_transcripts MATCH 'lake'")
+            .get() !== null,
+        ];
+      };
+      expect(isShared()).toEqual([true, true, true]);
+      ledger.excludeEvent("voice:leg-other:user:0");
+      expect(isShared()).toEqual([true, true, true]);
+      ledger.excludeEvent("voice:leg-j:user:0");
+      expect(isShared()).toEqual([false, false, false]);
+    });
+  });
+
   test("work that a later task went on with is as private as that task", async () => {
     const { path } = oldLedger();
     const ledger = new Ledger(path);
