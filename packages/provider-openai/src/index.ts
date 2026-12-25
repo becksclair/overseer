@@ -846,6 +846,7 @@ type WatchFact = {
   sources: Sources;
   standing?: StandingRule;
   toldWhenSending?: true;
+  bare?: boolean;
 };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
@@ -7009,7 +7010,8 @@ export class OpenAiLiveGateway {
    * Give the voice model the latest silent update about something she watches. `key` names the
    * watched thing: a newer update replaces the older one, and says so, instead of piling up.
    * `standing` is for a rule Overseer itself enforces: she can rely on it, so it is not wrapped as
-   * outside data, and it stays through a compaction.
+   * outside data, and it stays through a compaction. `bare` is for a fact Overseer itself states
+   * about what is happening: it goes as it is, with no word on what to do with it.
    */
   noteWatch(input: {
     voiceSessionId: string;
@@ -7019,10 +7021,12 @@ export class OpenAiLiveGateway {
     /** Where it comes from. Not needed for a rule. */
     sources?: Sources;
     standing?: StandingRule;
+    bare?: boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
-    const brief = trimmed(input.brief).slice(0, 600);
+    // A bare fact is Overseer's own and goes whole. The append says so if it has to cut one.
+    const brief = input.bare ? trimmed(input.brief) : trimmed(input.brief).slice(0, 600);
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS);
     if (!brief || !key) return false;
     this.supersedeWatch(call, key);
@@ -7031,6 +7035,7 @@ export class OpenAiLiveGateway {
       brief,
       sources: input.standing ? [] : (input.sources ?? "unknown"),
       ...(input.standing && { standing: input.standing }),
+      ...(input.bare && { bare: true }),
     });
     while (call.watchFacts.size > MAX_WATCH_FACTS) {
       // A rule in force outlasts news: it may still wait to be told, and is not sent again.
@@ -8252,7 +8257,9 @@ export class OpenAiLiveGateway {
                 call,
                 "thinking",
                 undefined,
-                `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
+                fact.bare
+                  ? fact.brief
+                  : `${prompts.watchSilentHeader}${fact.brief.replace(/>{3,}/gu, ">")}${prompts.watchFooter}`,
                 fact.sources,
               ))
         )

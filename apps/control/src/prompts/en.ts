@@ -1,3 +1,4 @@
+import type { ReminderCardReport } from "../daemon-reminder-pauses.ts";
 import type { TimeUntil } from "../device-calendar.ts";
 import type { MotionActivity } from "../device-tools.ts";
 import type { LocalClock } from "../owner-clock.ts";
@@ -52,6 +53,8 @@ export interface ControlPrompts {
   readonly watchedUpdateBrief: (source: string, kind: string, detail: string) => string;
   /** State of the approval card on the owner's screen, for a voice model that cannot see it. */
   readonly approvalCardBrief: (change: PluginApprovalChange) => string;
+  /** A card to move or pause a reminder, as told to the voice, which cannot see it. */
+  readonly reminderCardBrief: (card: ReminderCardReport) => string;
   /** Told as she takes on a message that cannot go out, once until that changes. */
   readonly blockedSendNote: (
     senders: readonly ApprovedSender[],
@@ -199,6 +202,27 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
         return `The card with ${subject} closed without an answer. ${undone}`;
       default:
         return `The card with ${subject} is no longer on screen and the owner had not answered it. ${undone}`;
+    }
+  },
+  reminderCardBrief: ({ action, title, timezone, toDueAt, state }) => {
+    const change =
+      action === "move"
+        ? `move the reminder “${title}” to ${new Intl.DateTimeFormat("en-GB", { timeZone: timezone, dateStyle: "full", timeStyle: "short" }).format(toDueAt)}`
+        : `pause the reminder “${title}”`;
+    // What came of it goes first, so that a shortened restatement still says it.
+    switch (state) {
+      case "waiting":
+        return `Waiting for an answer, nothing has changed yet: a card on the owner's screen asks to ${change}. Only the buttons on the card can approve it, a spoken yes cannot.`;
+      case "done":
+        return `The owner approved and it is done: the card to ${change}.`;
+      case "declined":
+        return `The owner declined, so nothing changed: the card to ${change}.`;
+      case "unanswered":
+        return `Closed without an answer, so nothing changed: the card to ${change}.`;
+      case "failed":
+        return `Answered, but the change failed and was not made: the card to ${change}.`;
+      case "unknown":
+        return `Approved, but it is not known whether the change was made: the card to ${change}.`;
     }
   },
   blockedSendNote: (senders, screen) => {

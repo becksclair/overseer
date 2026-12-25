@@ -208,6 +208,7 @@ import {
   isReminderPauseId,
   moveReminderTool,
   pauseReminderTool,
+  type ReminderCardReport,
 } from "./daemon-reminder-pauses.ts";
 import {
   DaemonReminderCreates,
@@ -647,6 +648,10 @@ export type ControlServiceOptions = {
   onApprovalScreen?: (sessionId: string) => void;
   /** An action of the daemon itself may now wait for the owner's approval. */
   onApprovalWaiting?: (sessionId: string) => void;
+  /** A reminder's card has gone up for a tool that waits on it, or has come to something. */
+  onReminderCard?: (
+    card: ReminderCardReport & { sessionId: string; taskId: string; approvalId: string },
+  ) => void;
   /** Learns from the owner's devices which time zone they are in. */
   ownerClock?: OwnerClock;
   /** Receives the complete shared calendar on each change, or null when the device stops sharing. */
@@ -7183,6 +7188,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (socket) sendApprovalCards(socket);
         options.workGraph?.markDirty(sessionId);
       }
+      /** Shows a reminder's card and waits for it, reporting when it goes up and what it comes to. */
+      async function awaitReminderCard(
+        changes: DaemonReminderPauses | DaemonReminderMoves,
+        taskId: string,
+        approvalId: string,
+        wait: Parameters<DaemonReminderPauses["awaitDecision"]>[1],
+      ) {
+        const report = () => {
+          const card = changes.report(approvalId);
+          if (card) options.onReminderCard?.({ sessionId, taskId, approvalId, ...card });
+        };
+        refreshCards();
+        report();
+        try {
+          return await changes.awaitDecision(approvalId, wait);
+        } finally {
+          refreshCards();
+          report();
+        }
+      }
       // Privileged local Node REPL worker binds ONLY to direct owner desktop Brain turns,
       // never to ephemeral Analysis Mode replays, read-only wakes, lookups, or plugin subagents.
       const nodeReplBinding =
@@ -7563,16 +7588,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 reason:
                   "That reminder can't be paused now: it isn't an active reminder, or it is already due",
               };
-            refreshCards();
             // The model can't approve its own pause; it hears the owner's outcome.
-            try {
-              return await reminderPauses.awaitDecision(pause.approvalId, {
-                signal: call.signal,
-                isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
-              });
-            } finally {
-              refreshCards();
-            }
+            return await awaitReminderCard(reminderPauses, scope.taskId, pause.approvalId, {
+              signal: call.signal,
+              isCurrent: () => isCurrent() && ownerShowsReminderPauses(),
+            });
           }
           if (createTool && name === createTool.name) {
             const scope =
@@ -7627,16 +7647,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   "That reminder can't be moved there: it must be an active one-off reminder that " +
                   "hasn't fired, and the new time must be a different instant in the future",
               };
-            refreshCards();
             // The model can't approve its own move; it hears the owner's outcome.
-            try {
-              return await reminderMoves.awaitDecision(move.approvalId, {
-                signal: call.signal,
-                isCurrent: () => isCurrent() && ownerShowsReminderMoves(),
-              });
-            } finally {
-              refreshCards();
-            }
+            return await awaitReminderCard(reminderMoves, scope.taskId, move.approvalId, {
+              signal: call.signal,
+              isCurrent: () => isCurrent() && ownerShowsReminderMoves(),
+            });
           }
           if (memory?.tools.some((tool) => tool.name === name)) {
             if (!stillBound()) return denied;

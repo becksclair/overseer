@@ -1491,6 +1491,28 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
   });
 
+  test("a bare fact reaches her silently, with no word on what to do with it", async () => {
+    const live = harness();
+    await live.start();
+    const note = (brief: string) =>
+      live.gateway.noteWatch({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        key: "reminder-card:1",
+        brief,
+        bare: true,
+      });
+    const long = `The card was approved: ${"water the plants ".repeat(40)}`.trim();
+    note("A card is waiting.");
+    note(long);
+    expect(live.appends("thinking").map(({ content }) => content)).toEqual([
+      "A card is waiting.",
+      long,
+    ]);
+    expect(live.appends("commentary")).toBeEmpty();
+    expect(live.appends("instructions")).toBeEmpty();
+  });
+
   test("a rule Overseer enforces is told as one, once she stops speaking", async () => {
     const live = harness();
     await live.start();

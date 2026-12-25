@@ -116,6 +116,27 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
         return `La tarjeta con ${subject} ya no está en pantalla y no la había respondido. ${undone}`;
     }
   },
+  reminderCardBrief: ({ action, title, timezone, toDueAt, state }) => {
+    const change =
+      action === "move"
+        ? `mover el recordatorio «${title}» al ${new Intl.DateTimeFormat("es-ES", { timeZone: timezone, dateStyle: "full", timeStyle: "short" }).format(toDueAt)}`
+        : `pausar el recordatorio «${title}»`;
+    // What came of it goes first, so that a shortened restatement still says it.
+    switch (state) {
+      case "waiting":
+        return `A la espera de su respuesta, todavía no ha cambiado nada: tiene en pantalla una tarjeta que pide ${change}. Solo se aprueba con los botones de la tarjeta, no diciendo que sí de viva voz.`;
+      case "done":
+        return `Ha aprobado y ya está hecho: la tarjeta para ${change}.`;
+      case "declined":
+        return `Ha rechazado, así que no ha cambiado nada: la tarjeta para ${change}.`;
+      case "unanswered":
+        return `Cerrada sin respuesta, así que no ha cambiado nada: la tarjeta para ${change}.`;
+      case "failed":
+        return `Respondida, pero el cambio ha fallado y no se ha hecho: la tarjeta para ${change}.`;
+      case "unknown":
+        return `Aprobada, pero no se sabe si el cambio se ha hecho: la tarjeta para ${change}.`;
+    }
+  },
   blockedSendNote: (senders, screen) => {
     const fact = {
       no_screen:
