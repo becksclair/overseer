@@ -28,6 +28,7 @@ import {
   groupRows,
   itemKey,
   readable,
+  rowTime,
   shownIn,
   showsRow,
   withCallCards,
@@ -40,7 +41,8 @@ import {
   type OutsideCall,
   type WorkElsewhere,
 } from "./model.ts";
-import { OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { MessageTime, OpenElsewhere, TimeDividerRow, WorkStatus } from "./parts.tsx";
+import { followDay } from "./day.ts";
 import { createPlace } from "./place.ts";
 import { useChatPreferences } from "./preferences.tsx";
 import { createRange } from "./range.ts";
@@ -128,6 +130,7 @@ export const Message = memo(function Message({
   row,
   options,
   copy,
+  timed,
   entering,
   updating,
   actionsVisible,
@@ -136,6 +139,8 @@ export const Message = memo(function Message({
   onDismissActions,
 }: {
   copy: boolean;
+  /** Offers the time of the message. */
+  timed?: boolean;
   row: IdentifiedRow;
   options: ChatTimelineOptions;
   entering: boolean;
@@ -154,6 +159,8 @@ export const Message = memo(function Message({
         ? "Error"
         : options.assistantName?.trim() || "Kate");
   const copyMessage = copy && Boolean(row.text);
+  const at = timed ? rowTime(row) : undefined;
+  const hasMeta = copyMessage || at !== undefined;
 
   const pressState = useRef<{
     timer?: ReturnType<typeof setTimeout>;
@@ -180,7 +187,7 @@ export const Message = memo(function Message({
     pressState.current.lastPointerType = event.pointerType;
     pressState.current.triggeredAt = 0;
     pressState.current.revealedPointerId = undefined;
-    if (!copyMessage || event.pointerType === "mouse") return;
+    if (!hasMeta || event.pointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     cancelLongPress();
@@ -222,7 +229,7 @@ export const Message = memo(function Message({
   }
 
   function handleContextMenu(event: React.MouseEvent<HTMLElement>) {
-    if (!copyMessage || pressState.current.lastPointerType === "mouse") return;
+    if (!hasMeta || pressState.current.lastPointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest(".chat-message-meta, button, a, input, summary, audio, video")) return;
     const activePointerId = pressState.current.pointerId ?? pressState.current.revealedPointerId;
@@ -262,7 +269,7 @@ export const Message = memo(function Message({
       data-entering={entering || undefined}
       data-updating={updating}
       data-actions-visible={actionsVisible || undefined}
-      data-copyable={copyMessage || undefined}
+      data-meta={hasMeta || undefined}
       data-found={found || undefined}
       tabIndex={found ? -1 : undefined}
       onPointerDown={handlePointerDown}
@@ -275,12 +282,15 @@ export const Message = memo(function Message({
     >
       {row.speaker && <div className="chat-speaker">{row.speaker}</div>}
       {row.role === "user" ? <div className="chat-bubble">{prose}</div> : prose}
-      {copyMessage && (
+      {hasMeta && (
         <div className="chat-message-meta">
-          <CopyButton
-            label="Copy message"
-            value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
-          />
+          {copyMessage && (
+            <CopyButton
+              label="Copy message"
+              value={() => (row.speaker ? `${row.speaker}: ${row.text}` : row.text)}
+            />
+          )}
+          {at !== undefined && <MessageTime at={at} />}
         </div>
       )}
     </article>
@@ -443,19 +453,7 @@ function Feed({
   const [dayKey, setDayKey] = useState(() => calendarDayIndex(new Date()));
   const dismissActions = useCallback(() => setRevealedRowId(null), []);
 
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const now = new Date();
-      setDayKey(calendarDayIndex(now));
-      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-      timer = setTimeout(schedule, Math.max(1_000, nextMidnight - now.getTime() + 50));
-    };
-    schedule();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, []);
+  useEffect(() => followDay(setDayKey), []);
 
   useEffect(() => {
     if (revealedRowId && !rows.some((row) => row.id === revealedRowId)) {
@@ -535,6 +533,7 @@ function Feed({
       row={row}
       options={options}
       copy={preferences.copy}
+      timed={preferences.timestamps}
       entering={enteringIds.has(row.id)}
       updating={updatingIds.get(row.id)}
       actionsVisible={revealedRowId === row.id}

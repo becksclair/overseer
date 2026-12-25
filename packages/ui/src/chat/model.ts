@@ -323,13 +323,9 @@ export function callTranscript(
   });
 }
 
-/**
- * Places a divider at each new local day and each silence of three hours or more. A first message
- * from an earlier day than `today` also shows its day.
- */
+/** Places a heading over each local day, and a divider at each silence of three hours or more. */
 export function withTimeDividers(
   entries: readonly (IdentifiedRow | CallCard | OutsideCallCard)[],
-  today: Date = new Date(),
 ): FeedEntry[] {
   const result: FeedEntry[] = [];
   let previous: number | undefined;
@@ -338,7 +334,8 @@ export function withTimeDividers(
     if (at !== undefined) {
       const later = previous === undefined || at > previous;
       const newDay =
-        later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous ?? today));
+        previous === undefined ||
+        (later && calendarDayIndex(new Date(at)) !== calendarDayIndex(new Date(previous)));
       const silence = previous !== undefined && at - previous >= DIVIDER_GAP_MS;
       if (newDay || silence) result.push({ kind: "time", id: `time:${entry.id}`, at, newDay });
       if (later) previous = at;

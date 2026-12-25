@@ -6,25 +6,32 @@ import { createFakeConversation } from "../packages/ui/src/chat/conversation-fix
 export const OWN = "sample";
 const MAC = "mac";
 
-/** A conversation of some days on a phone and a computer, with one open question on each side. */
+/** Nine in the morning, that many days ago. */
+const morning = (daysAgo) => {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, 9).getTime();
+};
+
+/** A conversation of some days on a phone and a computer, which goes on today. */
 export function sampleConversation() {
-  const daemon = createFakeConversation({
-    leg: { sessionId: OWN },
-    now: Date.now() - 26 * 60 * 60_000,
-  });
+  const daemon = createFakeConversation({ leg: { sessionId: OWN }, now: morning(400) });
   daemon.device({ sessionId: OWN, kind: "phone", name: "Pixel" });
   daemon.device({ sessionId: MAC, kind: "desktop", name: "Studio Mac" });
-  for (let day = 1; day <= 45; day++)
+  for (let day = 1; day <= 45; day++) {
+    if (day === 10) daemon.clock = morning(3);
     daemon.ask(
       day % 3 ? OWN : MAC,
       `When is low water on day ${day}?`,
       `Low water on day ${day} is at ten past four.`,
     );
+  }
+  daemon.clock = morning(1);
   daemon.ask(
     MAC,
     "Compare the two ferries to Islay",
     "The one to **Port Ellen** is faster by car.",
   );
+  daemon.clock = Date.now() - 5 * 60_000;
   daemon.ask(OWN, "And the first one on Friday?", "Nine o'clock from Kennacraig, back at six.");
   return daemon;
 }
@@ -112,7 +119,39 @@ export async function proveOneConversation(page, { served, theme, picture, name 
   assert.deepEqual(await connects(), [{ sessionId: OWN, mode: "resume", afterSequence }]);
   for (const gone of ["New", "Resume", "Sessions"])
     assert.equal(await page.getByRole("button", { name: gone }).count(), 0, `${gone} is gone`);
+  const days = () => chat.getByRole("heading", { level: 3 }).allTextContents();
+  const names = (await days()).map((day) => day.split(" · ")[0]);
+  assert.deepEqual(names.slice(-2), ["Yesterday", "Today"]);
   await shot("newest");
+
+  // The time of a message comes with a long press.
+  const answer = chat.locator(".chat-row--assistant").last();
+  assert.match(await answer.locator("time").textContent(), /\d:\d\d/u);
+  const touch = { bubbles: true, pointerId: 7, pointerType: "touch" };
+  await answer.dispatchEvent("pointerdown", touch);
+  await chat.locator("[data-actions-visible]").waitFor();
+  await answer.dispatchEvent("pointerup", touch);
+  await shot("time");
+  await answer.dispatchEvent("pointerdown", touch);
+  await answer.dispatchEvent("pointerup", touch);
+  await answer.dispatchEvent("click");
+  await chat.locator("[data-actions-visible]").waitFor({ state: "detached" });
+
+  // One sign that a request runs, and only the answer once it is there.
+  const event = (type, payload) =>
+    page.evaluate((said) => window.qaCall.event(...said, { taskId: "tide" }), [type, payload]);
+  const asked = "And is there a tide table for Port Ellen?";
+  await event("TaskAccepted", { title: asked, submission: { text: asked, attachments: [] } });
+  await event("TaskProgress", { message: "Reading the tide tables" });
+  const live = chat.locator(".chat-thinking");
+  await live.waitFor();
+  await says(asked);
+  await shot("running");
+  await event("AssistantTurnFinal", { turnId: "tide", text: "Yes, the harbour posts one a week." });
+  await event("TaskCompleted", {});
+  await says("Yes, the harbour posts one a week.");
+  await live.waitFor({ state: "detached" });
+  assert.equal(await chat.getByText(/^(?:Started working|Completed)$/u).count(), 0);
 
   // What the computer adds comes in, and what waits there has no buttons here.
   daemon.ask(MAC, "Book the car on the nine o'clock", undefined);
@@ -137,6 +176,7 @@ export async function proveOneConversation(page, { served, theme, picture, name 
     element.scrollTop = 0;
     return element.textContent.includes("When is low water on day 1?");
   });
+  assert.match((await days())[0], new RegExp(String(new Date(morning(400)).getFullYear()), "u"));
   assert(daemon.requests.some((request) => request.startsWith("older")));
   await page.locator("#jump-latest").click();
 

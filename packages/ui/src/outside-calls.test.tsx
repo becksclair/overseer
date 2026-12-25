@@ -171,11 +171,13 @@ test("a call that nobody answered stands right before the message about it", () 
 });
 
 test("the card divides work and time like any other call", () => {
-  const entries = withTimeDividers(
-    withCallCards([work("a", 5), work("b", 15)], [], calls(item())),
-    new Date(NOW),
-  );
-  expect(groupRows(entries).map(({ kind }) => kind)).toEqual(["work", "outside-call", "work"]);
+  const entries = withTimeDividers(withCallCards([work("a", 5), work("b", 15)], [], calls(item())));
+  expect(groupRows(entries).map(({ kind }) => kind)).toEqual([
+    "time",
+    "work",
+    "outside-call",
+    "work",
+  ]);
   const last = withCallCards([work("a", 5)], [], calls(item()));
   expect(groupRows(last).map(({ kind }) => kind)).toEqual(["work", "outside-call"]);
 });
