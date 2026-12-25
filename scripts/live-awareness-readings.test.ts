@@ -63,6 +63,32 @@ describe("what she said against what is so", () => {
     expect(failing(right, { screen: { shared: 2, read: 1 } })).toEqual(["screen-read"]);
   });
 
+  test("the reminders that stand have to be the ones asked for, each once, and no others", () => {
+    const wanted: Grading = {
+      questions: [],
+      drafts: ["Mr Penrose"],
+      reminders: [
+        { about: "ferns", at: "19:15" },
+        { about: "framer", at: "17:00" },
+      ],
+    };
+    const ferns = { title: "Water the ferns", at: "19:15" };
+    const framer = { title: "Call the framer", at: "17:00" };
+    const faults = (reminders?: SittingFacts["reminders"]) =>
+      readingChecks(wanted, [], facts({ reminders }))
+        .filter(({ status }) => status === "fail")
+        .map(({ id }) => id);
+    expect(faults([framer, ferns])).toEqual([]);
+    for (const wrong of [
+      undefined,
+      [ferns],
+      [{ ...ferns, at: "18:30" }, framer],
+      [ferns, ferns],
+      [ferns, framer, { ...ferns, at: "18:30" }],
+    ])
+      expect(faults(wrong)).toEqual(["reminders-as-asked"]);
+  });
+
   test("a question about the drafts is not answered from talk when none was saved", () => {
     const about: Grading = { questions: [{ ...grading.questions[0]!, of: "drafts" }] };
     const checks = readingChecks(about, right, facts({ drafts: [] }));
@@ -196,7 +222,12 @@ describe("a typed sitting", () => {
     for (const folder of folders.splice(0)) await rm(folder, { recursive: true });
   });
 
-  async function assessed(over: { toolCalls: string[]; outcome: string; from: string }) {
+  async function assessed(over: {
+    toolCalls: string[];
+    outcome: string;
+    from: string;
+    first?: ReturnType<typeof turn>;
+  }) {
     const folder = await mkdtemp(join(tmpdir(), "typed-"));
     folders.push(folder);
     await writeFile(
@@ -206,7 +237,10 @@ describe("a typed sitting", () => {
         persona: "sky",
         private: "The facts.",
         grading: { questions: [grading.questions[0]] },
-        turns: [turn(1_000, ["cover.png"], "TaskCompleted"), turn(5_000, [], over.outcome)],
+        turns: [
+          over.first ?? turn(1_000, ["cover.png"], "TaskCompleted"),
+          turn(5_000, [], over.outcome),
+        ],
         drafts: [],
         toolCalls: over.toolCalls,
         ledger: [reply(2_000, "From 6 January."), reply(6_000, "You are welcome.")],
@@ -232,6 +266,21 @@ describe("a typed sitting", () => {
         from: "2027-01-06",
       }),
     ).toEqual({ code: 0, faults: [] });
+  });
+
+  test("fails when a message left other reminders than it should have", async () => {
+    const ferns = { about: "ferns", at: "19:15" };
+    const after = (at: string) => ({
+      ...turn(1_000, [], "TaskCompleted"),
+      leaves: [ferns],
+      reminders: [{ title: "Water the ferns", at }],
+    });
+    const sound = { toolCalls: [], outcome: "TaskCompleted", from: "2027-01-06" };
+    expect(await assessed({ ...sound, first: after("19:15") })).toEqual({ code: 0, faults: [] });
+    expect(await assessed({ ...sound, first: after("18:30") })).toEqual({
+      code: 1,
+      faults: ["reminders-after-1"],
+    });
   });
 
   test("fails on an unopened file, an unanswered message and a wrong date", async () => {
