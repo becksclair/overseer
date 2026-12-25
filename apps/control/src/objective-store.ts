@@ -437,7 +437,9 @@ export class ObjectiveStore {
   #apply(current: Objective, changes: Changes, author: ObjectiveAuthor, now: string): Objective {
     const { title, goal, until, every, next, limits, steps, evidence, latest } = changes;
     if (limits?.length) this.#needsOwner(author, "Only the owner sets or lifts a limit");
-    if (every !== undefined || (next && current.every))
+    // A question or a reason to wait can join an interval, which goes on.
+    const movesWake = next && (next.kind === "wake" || next.at);
+    if (every !== undefined || (movesWake && current.every))
       this.#needsOwner(author, "Only the owner sets how often it is checked");
     const isPlanned = title !== undefined || goal !== undefined || until !== undefined;
     if (isPlanned)
@@ -483,6 +485,8 @@ export class ObjectiveStore {
       this.#needsOwner(author);
       rest.origin ??= author.turn ?? null;
     }
+    const nextCheckAt = rest.every && nextCheck(rest.every, now);
+    const interval = nextCheckAt && { nextWakeAt: nextCheckAt };
     if (next.kind === "wake") {
       // The app only says to go on, which does not answer a question.
       if (needsOwnerWords(current) && author.by === "user" && !author.turn) {
@@ -492,11 +496,10 @@ export class ObjectiveStore {
             reason: "needs_owner",
             message: "It waits for an answer, which belongs in the chat",
           });
-        return dueBy({ ...rest, state: "waiting", waitingFor }, now);
+        return dueBy({ ...rest, ...interval, state: "waiting", waitingFor }, now);
       }
       return dueBy({ ...rest, state: "active", nextWakeAt: next.at ?? now }, now);
     }
-    const nextWakeAt = next.at ?? (rest.every && nextCheck(rest.every, now));
     return dueBy(
       {
         ...rest,
@@ -505,7 +508,8 @@ export class ObjectiveStore {
           ...addedTo(waitingFor, learned(next, stamper(author, now, current.evidence))),
           kind: next.for,
         },
-        ...(nextWakeAt && { nextWakeAt }),
+        ...interval,
+        ...(next.at && { nextWakeAt: next.at }),
       },
       now,
     );

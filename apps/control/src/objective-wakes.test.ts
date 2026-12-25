@@ -285,10 +285,13 @@ describe("the owner's interval", () => {
       { every: { minutes: 600 } },
       { every: null },
       { next: { kind: "wake" as const, at: iso(600) } },
-      { next: { kind: "waiting" as const, for: "event" as const, text: "A sale" } },
+      { next: { kind: "waiting" as const, for: "event" as const, text: "A sale", at: iso(600) } },
     ])
       expect(await update(id, changes, kate)).toMatchObject({ ok: false, reason: "needs_owner" });
-    expect(read(id).nextWakeAt).toBe(iso(120));
+    // She can ask something meanwhile, such as whether the goal should change.
+    const next = { kind: "waiting" as const, for: "owner" as const, text: "Any colour?" };
+    expect(await update(id, { next }, kate)).toMatchObject({ ok: true });
+    expect(read(id)).toMatchObject({ waitingFor: { text: "Any colour?" }, nextWakeAt: iso(120) });
 
     await update(id, { every: { minutes: 30 } });
     expect(read(id)).toMatchObject({ nextWakeAt: iso(90), every: { minutes: 30 } });
@@ -601,6 +604,15 @@ describe("how it goes on", () => {
     await update(id, { next: { kind: "wake" } });
     await runs[0]!.finish(saw("Nothing yet"));
     expect(read(id).nextWakeAt).toBe(iso(240));
+  });
+
+  test("a paused question keeps its interval, and is still asked", async () => {
+    const { create, store, update, read } = world();
+    const next = { kind: "waiting" as const, for: "owner" as const, text: "Which size?" };
+    const id = await create({ every: { minutes: 60 }, next });
+    store.pause(id, { expectedRevision: 1 }, owner);
+    await update(id, { next: { kind: "wake" } });
+    expect(read(id)).toMatchObject({ waitingFor: { text: "Which size?" }, nextWakeAt: iso(60) });
   });
 
   test("a run cannot lift a limit, and nothing it read before may go in after that was removed", async () => {
