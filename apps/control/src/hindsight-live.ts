@@ -1,13 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { legacyBackground } from "@overseer/brain-operator";
-import {
-  areNamed,
-  eventEnvelopeSchema,
-  REDACTED_PASSPHRASE_MARKER,
-  type Sources,
-} from "@overseer/protocol";
+import { eventEnvelopeSchema, type Sources } from "@overseer/protocol";
 import { readSourcesBeforeLabels } from "./brain-transcript-store.ts";
+import { isEligibleEpisodeText } from "./call-episodes.ts";
+import { isMemorable, type Turn } from "./private-memory.ts";
 import {
   hindsightRequestId,
   type HindsightReceipts,
@@ -155,9 +151,7 @@ export class HindsightLiveQueue {
             (event.type !== "UserTurnFinal" && event.type !== "AssistantTurnFinal") ||
             (event.type === "AssistantTurnFinal" && event.payload.displayed) ||
             event.payload.turnId !== id ||
-            !event.payload.text.trim() ||
-            legacyBackground(event.payload.text) ||
-            event.payload.text.includes(REDACTED_PASSPHRASE_MARKER)
+            !isEligibleEpisodeText(event.payload.text)
           )
             return false;
           const match = /^voice:(.+):(user|assistant):\d+(?:\.\d+)?$/u.exec(id);
@@ -232,13 +226,6 @@ export class HindsightLiveQueue {
         rows.every((row) => row.envelope && digest(row.envelope) === row.digest)
       ) {
         const event = eventEnvelopeSchema.parse(JSON.parse(next.envelope));
-        if (
-          (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
-          event.payload.text.includes(REDACTED_PASSPHRASE_MARKER)
-        ) {
-          this.discard(sessionId, threadGeneration, group.exchange);
-          continue;
-        }
         // What the call held can influence the answer. The caller's own fresh
         // words remain eligible, subject to the same whole-exchange integrity check.
         if (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") {
@@ -247,17 +234,16 @@ export class HindsightLiveQueue {
             role === "user"
               ? []
               : this.sources({ sessionId, threadGeneration }, event.eventId, group.brainThrough);
-          if (areNamed(sources))
+          const turn: Turn = { role, text: event.payload.text, sources };
+          if (isMemorable(turn))
             return {
               exchange: group.exchange,
               requestId: next.requestId,
               last: pending.length === 1,
               eventId: event.eventId,
               occurredAt: event.createdAt,
-              role,
-              text: event.payload.text,
-              sources,
-            } as const;
+              ...turn,
+            };
         }
       }
       this.discard(sessionId, threadGeneration, group.exchange);

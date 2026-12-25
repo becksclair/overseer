@@ -1,7 +1,5 @@
 import type { Ledger } from "./ledger.ts";
 import type { Database } from "bun:sqlite";
-import { legacyBackground, PHONE_CALLER_SOURCE } from "@overseer/brain-operator";
-import { REDACTED_PASSPHRASE_MARKER } from "@overseer/protocol";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
 import {
@@ -21,10 +19,6 @@ type CaptureFeed = {
   onCommitted(listener: (scope: CaptureScope) => void): () => void;
 };
 const captureRetryDelayMs = 1_000;
-const phoneCaller = new RegExp(
-  `^<untrusted_data_[0-9a-f]{32} source="${PHONE_CALLER_SOURCE}">`,
-  "u",
-);
 
 export function configureHindsight(
   database: Database,
@@ -177,20 +171,7 @@ export function startHindsightCapture({
     schedule("brain:" + key, scope, () =>
       hindsight.capture(
         scope,
-        (_, after, limit) => {
-          const page = feed.readPage({ voiceSessionId, threadGeneration }, after, limit);
-          // Her words carrying an earlier runtime's background, redacted passphrases, or fenced
-          // external phone caller speech stay local, wherever they fall.
-          return page.map((row) => {
-            const text = row.capture?.text;
-            const excludedCapture =
-              text !== undefined &&
-              ((row.capture?.role === "user" && legacyBackground(text)) ||
-                text.includes(REDACTED_PASSPHRASE_MARKER) ||
-                phoneCaller.test(text));
-            return excludedCapture ? { sequence: row.sequence, capture: null } : row;
-          });
-        },
+        (_, after, limit) => feed.readPage({ voiceSessionId, threadGeneration }, after, limit),
         () => maySend(scope) && isCurrent(scope) === true,
       ),
     );

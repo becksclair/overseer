@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { areNamed, type SourceLabel, type Sources } from "@overseer/protocol";
+import type { SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightLiveQueue } from "./hindsight-live.ts";
@@ -13,9 +13,9 @@ import {
   type HindsightScope,
   type RetainOutcome,
 } from "./hindsight-receipts.ts";
+import { isMemorable, type MemorableTurn, type Turn } from "./private-memory.ts";
 
-type CaptureText = { role: "user" | "assistant"; text: string; sources: Sources };
-export type HindsightCaptureRow = { sequence: number; capture: CaptureText | null };
+export type HindsightCaptureRow = { sequence: number; capture: Turn | null };
 export type ReadHindsightCapture = (
   scope: HindsightScope,
   after: number,
@@ -170,8 +170,7 @@ export class HindsightIntegration {
           throw new Error("Hindsight capture feed is out of sequence");
         previous = sequence;
 
-        const sources = capture?.sources ?? "unknown";
-        const kept = capture?.text.trim() && areNamed(sources) ? { ...capture, sources } : null;
+        const kept = capture && isMemorable(capture) ? capture : undefined;
         if (!kept && index + 1 < page.length) continue;
         if (!current()) return;
         if (kept) {
@@ -392,8 +391,7 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    capture?: Pick<CaptureText, "role"> & {
-      sources: readonly SourceLabel[];
+    capture?: Pick<MemorableTurn, "role" | "sources"> & {
       occurredAt?: string;
       reserve: () => boolean;
     },
