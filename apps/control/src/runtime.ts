@@ -59,7 +59,8 @@ import type { BusinessCallModels } from "./business-calls.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { linkWork, unlinkWork } from "./main-conversation.ts";
+import { recordTaskSources } from "./conversation-archive.ts";
+import { keepsTaskOutOfRecaps, linkWork, unlinkWork } from "./main-conversation.ts";
 import { LiveForkRegistry } from "./live-fork-registry.ts";
 import { createAnalysisReplay, type AnalysisReplayHooks } from "./analysis-replay.ts";
 import { AnalysisTurnLedger } from "./analysis-turn-ledger.ts";
@@ -2200,8 +2201,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const event of ledger.replay(sessionId, 0).events) {
       if (throughSequence !== undefined && event.sequence > throughSequence) break;
       if (event.taskId && event.ingestionPolicy === "exclude") {
-        excludedTaskIds.add(event.taskId);
-        tasksById.delete(event.taskId);
+        if (keepsTaskOutOfRecaps(ledger.database, event)) {
+          excludedTaskIds.add(event.taskId);
+          tasksById.delete(event.taskId);
+        }
         continue;
       }
       // A job asked for before the call can finish or fail during it, and needs its name.
@@ -4696,7 +4699,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return binding.tools;
     },
     invoke(name, args, call) {
-      recordSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
+      recordTaskSources(ledger.database, task.sessionId, task.taskId, call.sources ?? "unknown");
       return binding.invoke(name, args, call);
     },
   });
@@ -8904,7 +8907,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         // Only the Brain knows what its replies draw on.
         if (ledger.operatorGeneration(task.sessionId)?.driver === "brain")
-          recordSources(ledger.database, task.sessionId, task.taskId, event.sources ?? "unknown");
+          recordTaskSources(
+            ledger.database,
+            task.sessionId,
+            task.taskId,
+            event.sources ?? "unknown",
+          );
         takeReply(task, event.text);
         append(task, {
           ...base,

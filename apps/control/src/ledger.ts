@@ -123,9 +123,11 @@ import {
 } from "./conversation-history.ts";
 import { restoreArchiveSearch, settleIngestion } from "./conversation-archive.ts";
 import { inOneTransaction } from "./leg-reads.ts";
-import { moveToMainConversation } from "./conversation-move.ts";
+import { moveToMainConversation, restoreShownWork } from "./conversation-move.ts";
 import {
+  EVENT_TASK,
   hasMainConversation,
+  KEEPS_TASK_OUT_OF_RECAPS,
   MainConversation,
   purgeArchivedTranscripts,
   tableExists,
@@ -1534,6 +1536,11 @@ export class Ledger {
         this.database.exec("PRAGMA user_version = 83");
       });
     if (version < 84) this.database.exec("PRAGMA user_version = 84");
+    if (version < 85)
+      this.transaction(() => {
+        restoreShownWork(this.database);
+        this.database.exec("PRAGMA user_version = 85");
+      });
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -7761,15 +7768,15 @@ export class Ledger {
         `)
         .get(request.voiceSessionId, boundary, session.last_event_sequence)?.count;
       if (dialogueCount === undefined) throw new Error("Unable to count snapshot dialogue");
-      // An excluded event taints the whole task, including an otherwise
-      // eligible title or terminal summary. Filter before counting or capping.
+      // A task that is kept out takes its eligible title and summary along. Filter before
+      // counting or capping.
       const eligibleTasks = `
         WITH excluded_tasks AS (
-          SELECT DISTINCT json_extract(envelope_json, '$.taskId') AS task_id
-          FROM session_events
-          WHERE session_id = ?1 AND sequence > ?2 AND sequence <= ?3
-            AND json_type(envelope_json, '$.taskId') = 'text'
-            AND json_extract(envelope_json, '$.ingestionPolicy') = 'exclude'
+          SELECT DISTINCT ${EVENT_TASK("e")} AS task_id
+          FROM session_events e
+          WHERE e.session_id = ?1 AND e.sequence > ?2 AND e.sequence <= ?3
+            AND json_type(e.envelope_json, '$.taskId') = 'text'
+            AND ${KEEPS_TASK_OUT_OF_RECAPS(this.database, "e")}
         ), task_events AS (
             SELECT sequence, event_type, envelope_json,
                    json_extract(envelope_json, '$.taskId') AS task_id
@@ -7780,6 +7787,7 @@ export class Ledger {
                 'TaskCompleted', 'TaskFailed', 'TaskCancelled'
               )
               AND json_type(envelope_json, '$.taskId') = 'text'
+              AND json_extract(envelope_json, '$.ingestionPolicy') IS NOT 'exclude'
               AND json_extract(envelope_json, '$.taskId') NOT IN (SELECT task_id FROM excluded_tasks)
           )`;
       const taskRows = this.database
