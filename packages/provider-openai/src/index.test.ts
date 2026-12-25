@@ -1141,6 +1141,24 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toMatchObject([{ delegation_id: "item_1" }]);
   });
 
+  test("work that stopped by itself says why, and is not called cancelled", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    live.say("Please check the branch.");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output: { status: "cancelled", reason: "Overseer restarted." },
+    });
+    expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_1", content: expect.stringContaining("Overseer restarted.") },
+    ]);
+    expect(JSON.stringify(live.appends("commentary"))).not.toContain("was cancelled");
+  });
+
   test("closing a task does not claim delivery of a still pending addition", async () => {
     const live = harness({ intent: "steer" });
     await live.start();

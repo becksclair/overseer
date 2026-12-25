@@ -1256,7 +1256,7 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
 
 /** Work that ended as cancelled although its owner did not cancel it. */
 const STOPPED_BY_ITSELF =
-  "This stopped before it was finished, for example because Overseer restarted. Nothing is waiting for you. Ask again if you still want it.";
+  "This stopped before it was finished, for example because Overseer restarted. Part of it may already be done, so check before you ask again.";
 
 /** What was asked for did not happen, or may not have. */
 const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
@@ -5237,7 +5237,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
       if (!slot.free) {
-        answer("The previous task is still settling. I haven't started a new desktop action.");
+        answer(
+          heldByApproval()
+            ? "Earlier work is waiting for your approval on your phone or tablet. I haven't started a new desktop action."
+            : "The previous task is still settling. I haven't started a new desktop action.",
+        );
         run.finish();
         return;
       }

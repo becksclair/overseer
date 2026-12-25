@@ -7183,8 +7183,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ownerTrusted() &&
                 (readPhoneContext !== undefined || !options.isPhoneCallSession?.(sessionId)),
               ownerReturns: () => ownerTrusted() && ownerReturns(expected),
-              ownerAway: () =>
-                ownerTrusted() && ownerReturns(expected) && ownerAway(sessionId, dispatchId),
             },
           )
         : undefined;

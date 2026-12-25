@@ -199,13 +199,20 @@ test("the card alerts when they leave, even if an older connection of theirs is 
   older.socket.close();
 }, 20_000);
 
-test("an app that is open and cannot show the card does not count as away", async () => {
-  const away = await phoneWork();
-  const owner = await away.work.owner(away.sessionId, PHONE, {});
-  await away.ask(owner);
+test("a watch call in the same conversation shows no cards, and leaves the card waiting", async () => {
+  const away = await leftWithCard();
+  const watch = await away.work.owner(away.sessionId, PHONE, {
+    callDevice: { kind: "watch", name: "Watch" },
+  });
+  await Bun.sleep(400);
+  expect(away.waiting()).toMatchObject({ approvalId: away.card.approvalId });
+  watch.socket.close();
+  const back = await away.open();
+  const card = await back.card();
+  expect(card.approvalId).toBe(away.card.approvalId);
+  back.approve(card);
   await until(() => away.state("send") === "completed");
-  expect(away.lastRequest()).toContain("no connected screen can show an approval card");
-  expect(away.received).toEqual([]);
+  expect(away.received).toEqual([FILE]);
 }, 20_000);
 
 test("what is asked elsewhere meanwhile learns that the phone's approval holds it up", async () => {
@@ -257,7 +264,7 @@ test("a card that a restart of the daemon ends sends nothing, and they are told 
   const failed = () => away.alerts().filter(({ job }) => job?.status === "failed");
   await until(() => failed().length === 1);
   expect(failed()).toMatchObject([
-    { title: "Send this to Ana", summary: expect.stringContaining("Overseer restarted") },
+    { title: "Send this to Ana", summary: expect.stringContaining("check before you ask again") },
   ]);
   const back = await away.open();
   await Bun.sleep(200);

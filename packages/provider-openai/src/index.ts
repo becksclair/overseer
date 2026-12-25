@@ -8472,7 +8472,10 @@ export class OpenAiLiveGateway {
       told(failure);
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
-      deliver("conclude", outputPrompts.cancelled);
+      // Only work that its owner did not cancel gives a reason.
+      const reason = trimmed(output.reason);
+      if (reason) deliverResult(spoken(outputPrompts.failedWithReason(reason)));
+      else deliver("conclude", outputPrompts.cancelled);
     } else if (output.status === "unavailable") {
       this.endWork(call, id);
       deliver("commentary", outputPrompts.unavailable);
