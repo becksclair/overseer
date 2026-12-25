@@ -177,6 +177,11 @@ export type PluginManagerOptions = {
   fetchFn?: typeof fetch;
   githubToken?: string;
   oauthTimeoutMs?: number;
+  /**
+   * How long a replacement waits for Overseer's own work with the plugin before it is refused as
+   * busy. The desktop app gives up on an install after a minute.
+   */
+  backgroundWorkMs?: number;
   oauthCallbackOrigin?: string;
   resolveOAuthCallbackOrigin?: () => Promise<string | undefined> | string | undefined;
 };
@@ -681,6 +686,7 @@ export class PluginManager {
     this.#assertOpen();
     let unchanged: ReadonlySet<string> | undefined;
     let release: (() => void) | undefined;
+    let replacing: string | undefined;
     const common = {
       pluginsRoot: this.#pluginsRoot,
       stateDirectory: this.options.stateDirectory,
@@ -699,6 +705,10 @@ export class PluginManager {
         context.admit?.(replacement);
         release = this.options.pool.beginReplacement(pluginName);
         if (!release) throw new PluginBusyError(IN_USE);
+        replacing = pluginName;
+        await this.#backgroundWorkDone(pluginName, context.signal);
+        // A call or a sign-in may have started meanwhile.
+        context.admit?.(replacement);
         unchanged = replacement.unchanged;
         const before = secretRecipients(installed);
         const after = secretRecipients(staged);
@@ -776,11 +786,28 @@ export class PluginManager {
       } else {
         await this.#invalidatePluginRuntime(installedPlugin);
       }
+    } catch (error) {
+      // The old version stays, perhaps without the tools it was still loading.
+      if (replacing) this.#warmTools(replacing).catch(() => undefined);
+      throw error;
     } finally {
       release?.();
     }
     if (unchanged?.size) await this.options.connectorEvents?.reconcileOnce();
     return installedPlugin;
+  }
+
+  /** Lets Overseer's own work with the plugin finish. If that takes too long, the plugin is busy. */
+  async #backgroundWorkDone(plugin: string, signal?: AbortSignal): Promise<void> {
+    const limit = AbortSignal.timeout(this.options.backgroundWorkMs ?? 20_000);
+    try {
+      await this.options.pool.backgroundWorkDone(
+        plugin,
+        signal ? AbortSignal.any([signal, limit]) : limit,
+      );
+    } catch (error) {
+      throw signal?.aborted ? error : new PluginBusyError(IN_USE);
+    }
   }
 
   /** The owner's own marketplace. Its updates may change servers and keep every approval. */
@@ -959,7 +986,7 @@ export class PluginManager {
     const pkg = await this.#requirePackage(plugin).catch(() => undefined);
     await Promise.allSettled(
       (pkg?.components.mcpServers ?? []).map(({ name }) =>
-        this.options.pool.listTools({ plugin, server: name }),
+        this.options.pool.listTools({ plugin, server: name }, { background: "cancel" }),
       ),
     );
     if (!this.#closed) await this.#emitChange();
@@ -1461,7 +1488,7 @@ export class PluginManager {
     await this.options.pool.evict({ plugin, server });
     if (this.options.grants.get({ plugin, server })) {
       await this.options.pool
-        .listTools({ plugin, server }, { refresh: true })
+        .listTools({ plugin, server }, { refresh: true, background: "cancel" })
         .catch(() => undefined);
     }
   }

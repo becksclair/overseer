@@ -8,7 +8,7 @@ import type {
   OperatorResult,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -766,6 +766,15 @@ describe("ConnectorEventDispatcher", () => {
     });
     const fixture = await createTestFixture(server.url, { permissionTier: "full_access" });
     try {
+      // Looking into an event must not stop an update.
+      const inUse: boolean[] = [];
+      const { listTools } = fixture.pool;
+      spyOn(fixture.pool, "listTools").mockImplementation((...args) => {
+        const tools = listTools.apply(fixture.pool, args);
+        inUse.push(fixture.pool.hasActiveWork("whatsapp"));
+        return tools;
+      });
+
       let observedToolNames: string[] = [];
       let observedToolResult: unknown;
       let observedSkillResult: unknown;
@@ -832,6 +841,7 @@ describe("ConnectorEventDispatcher", () => {
       });
 
       await dispatcher.dispatchReceipt(receipt, sub);
+      expect(inUse).toEqual([false]);
 
       // Only read_messages + plugin skill/ref readers were exposed; write/unannotated tools omitted.
       expect(observedToolNames).toEqual([

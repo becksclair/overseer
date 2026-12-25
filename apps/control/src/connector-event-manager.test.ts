@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   connectorEventsSnapshotSchema,
   pluginsSnapshotSchema,
@@ -1596,6 +1596,169 @@ test.each(["accepts", "rejects"])(
   },
 );
 
+/** Moves the plugin to another server while the old one is asked for a subscription. */
+async function moveDuringSubscribe(
+  h: Awaited<ReturnType<typeof createTestHarness>>,
+  ask: () => Promise<unknown>,
+) {
+  const moved = startMockMcpEventsServer({ events: EVENTS_WITH_SSE });
+  const source = join(h.root, "moved");
+  writeTestPlugin(source, "whatsapp", "connector", moved.url);
+  const asked = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  h.mockServer.behavior.onSubscribe = async () => {
+    asked.resolve();
+    await answer.promise;
+    const refreshBefore = new Date(Date.now() + 3_600_000).toISOString();
+    return { resultType: "complete", id: "two", refreshBefore, cursor: null, truncated: false };
+  };
+  // The server answers once the update either waits for it or goes ahead without it.
+  const { backgroundWorkDone } = h.pool;
+  spyOn(h.pool, "backgroundWorkDone").mockImplementation((...args) => {
+    const done = backgroundWorkDone.apply(h.pool, args);
+    answer.resolve();
+    return done;
+  });
+  h.mockServer.calls.length = 0;
+
+  const asking = ask();
+  await asked.promise;
+  const update = h.pluginManager.install(
+    { source: join(source, "whatsapp"), replace: true, enable: true },
+    { allowLocalPaths: true },
+  );
+  return {
+    /** The address each request to the old server was about. */
+    requests: () =>
+      h.mockServer.calls
+        .filter(({ method }) => method !== "events/list")
+        .map(({ method, params }) => [method, (params.delivery as { url: string }).url]),
+    moved,
+    asking,
+    answer: answer.resolve,
+    update,
+  };
+}
+
+test.each(["renewed", "moved to a new address"])(
+  "an update that finds a subscription being %s leaves nothing behind on the old server",
+  async (work) => {
+    let now = 1_766_500_000_000;
+    const h = await createTestHarness({ now: () => now });
+    const old = "http://127.0.0.1:19999/v1/plugins/events/webhook/old_token";
+    try {
+      const sub = h.ledger.connectorEvents.prepareSubscription({
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.chat_activity",
+        callbackToken: "old_token",
+        callbackUrl: work === "renewed" ? `${h.origin}/v1/plugins/events/webhook/old_token` : old,
+        secret: generateWebhookSecret(),
+        ttlMs: 3_600_000,
+      });
+      h.ledger.connectorEvents.activateSubscription(sub.id, {
+        remoteSubscriptionId: "remote_1",
+        refreshBeforeMs: now + 3_600_000,
+      });
+      now += 3_500_000;
+
+      const r = await moveDuringSubscribe(h, () => h.manager.reconcileOnce());
+      await Promise.all([r.asking, r.update]);
+      const requests = r.requests();
+      const ended = requests.filter(([method]) => method === "events/unsubscribe");
+      expect(new Set(ended.map(([, url]) => url))).toEqual(
+        new Set([...(work === "renewed" ? [] : [old]), requests[0]![1]]),
+      );
+      expect(r.moved.calls.filter(({ method }) => method !== "events/list")).toEqual([]);
+      expect(h.ledger.connectorEvents.listSubscriptions()).toEqual([]);
+      await r.moved.close();
+    } finally {
+      await h.close();
+    }
+  },
+);
+
+test.each(["rotating a secret", "unsubscribing", "renewing"])(
+  "%s while an update waits leaves nothing behind on the old server",
+  async (work) => {
+    let now = Date.now();
+    const h = await createTestHarness({ now: () => now });
+    const moved = startMockMcpEventsServer({ events: EVENTS_WITH_SSE });
+    try {
+      const event = {
+        plugin: "whatsapp",
+        server: "connector",
+        eventName: "whatsapp.chat_activity",
+      };
+      const sub = await h.manager.subscribe(event);
+      now += sub.refreshBeforeMs! - now - 60_000;
+      const source = join(h.root, "moved");
+      writeTestPlugin(source, "whatsapp", "connector", moved.url);
+      const order: string[] = [];
+      h.mockServer.behavior.onUnsubscribe = async () => {
+        await Bun.sleep(20);
+        order.push("unsubscribed");
+        return { removed: true };
+      };
+      const { backgroundWorkDone, evict } = h.pool;
+      spyOn(h.pool, "evict").mockImplementation((id) => {
+        order.push("replaced");
+        return evict.call(h.pool, id);
+      });
+      const other = Promise.withResolvers<void>();
+      void h.pool.inBackground("whatsapp", new AbortController().signal, () => other.promise);
+      let started!: Promise<unknown>;
+      spyOn(h.pool, "backgroundWorkDone").mockImplementation((...args) => {
+        const done = backgroundWorkDone.apply(h.pool, args);
+        started = (
+          work === "unsubscribing"
+            ? h.manager.unsubscribe(sub.id)
+            : work === "renewing"
+              ? h.manager.reconcileOnce()
+              : h.manager.rotateSecret(sub.id)
+        ).catch((error: Error) => error);
+        other.resolve();
+        return done;
+      });
+
+      await h.pluginManager.install(
+        { source: join(source, "whatsapp"), replace: true, enable: true },
+        { allowLocalPaths: true },
+      );
+      const result = await started;
+      if (work === "rotating a secret") expect(String(result)).toContain("was not found");
+      expect(order.slice(0, 2)).toEqual(["unsubscribed", "replaced"]);
+      expect(h.ledger.connectorEvents.listSubscriptions()).toEqual([]);
+      expect(moved.calls.filter(({ method }) => method !== "events/list")).toEqual([]);
+    } finally {
+      await h.close();
+      await moved.close();
+    }
+  },
+);
+
+test.each(["subscribes", "rotates a secret"])(
+  "an update is refused while the owner %s",
+  async (work) => {
+    const h = await createTestHarness();
+    try {
+      const target = { plugin: "whatsapp", server: "connector" };
+      const event = { ...target, eventName: "whatsapp.chat_activity" };
+      const sub = work === "subscribes" ? undefined : await h.manager.subscribe(event);
+      const r = await moveDuringSubscribe(h, () =>
+        sub ? h.manager.rotateSecret(sub.id) : h.manager.subscribe(event),
+      );
+      await expect(r.update).rejects.toThrow("The plugin is in use");
+      r.answer();
+      await r.asking;
+      expect(h.ledger.connectorEvents.listSubscriptions()).toMatchObject([{ state: "active" }]);
+      await r.moved.close();
+    } finally {
+      await h.close();
+    }
+  },
+);
+
 test("an update waits for an unsubscribe that is in progress", async () => {
   const h = await createTestHarness();
   try {
@@ -1606,19 +1769,37 @@ test("an update waits for an unsubscribe that is in progress", async () => {
     });
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
+    const order: string[] = [];
     h.mockServer.behavior.onUnsubscribe = async () => {
       started.resolve();
       await finish.promise;
+      order.push("unsubscribed");
       return { removed: true };
     };
+    // The server answers once the update either waits for it or goes ahead without it.
+    const { backgroundWorkDone, evict } = h.pool;
+    spyOn(h.pool, "backgroundWorkDone").mockImplementation((...args) => {
+      const done = backgroundWorkDone.apply(h.pool, args);
+      finish.resolve();
+      return done;
+    });
+    spyOn(h.pool, "evict").mockImplementation((id) => {
+      order.push("replaced");
+      finish.resolve();
+      return evict.call(h.pool, id);
+    });
+
     const removal = h.manager.unsubscribe(sub.id);
     await started.promise;
-    expect(h.pool.beginReplacement("whatsapp")).toBeUndefined();
-    finish.resolve();
-    await removal;
-    const release = h.pool.beginReplacement("whatsapp");
-    expect(release).toBeDefined();
-    release!();
+    const source = join(h.root, "newer");
+    writeTestPlugin(source, "whatsapp", "connector", h.mockServer.url);
+    const update = h.pluginManager.install(
+      { source: join(source, "whatsapp"), replace: true, enable: true },
+      { allowLocalPaths: true },
+    );
+    await Promise.all([removal, update]);
+    expect(order.slice(0, 2)).toEqual(["unsubscribed", "replaced"]);
+    expect(h.ledger.connectorEvents.listSubscriptions()).toEqual([]);
   } finally {
     await h.close();
   }

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -377,7 +377,15 @@ test("PluginManager startOAuth -> loopback callback -> connected -> disconnect u
   });
 
   try {
-    await manager.install({ source: sampleDir, enable: false }, { allowLocalPaths: true });
+    await manager.install({ source: sampleDir, enable: true }, { allowLocalPaths: true });
+    // Loading the tools after signing in must not stop an update.
+    const inUse: boolean[] = [];
+    const { listTools } = pool;
+    spyOn(pool, "listTools").mockImplementation((...args) => {
+      const tools = listTools.apply(pool, args);
+      inUse.push(pool.hasActiveWork("oauth-plug"));
+      return tools;
+    });
     const started = await manager.startOAuth({ plugin: "oauth-plug", server: "api" });
     expect(started.alreadyAuthorized).toBe(false);
     expect(started.authorizationUrl).toContain("https://auth.example.test/authorize");
@@ -406,6 +414,7 @@ test("PluginManager startOAuth -> loopback callback -> connected -> disconnect u
 
     const connectedSnap = await manager.snapshot();
     expect(connectedSnap.plugins[0]?.mcpServers[0]?.oauthStatus).toBe("connected");
+    expect(inUse).toEqual([false]);
 
     const disconnectedSnap = await manager.disconnectOAuth({
       plugin: "oauth-plug",

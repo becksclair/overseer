@@ -20,7 +20,7 @@ import { protectText } from "./diagnostic-note.ts";
 import type { PluginStateStore } from "./plugin-state-store.ts";
 import { PortableMcpEventError, scrubEventErrorText } from "./portable-mcp-events.ts";
 import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
-import type { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { awaitWithAbort, type PortableMcpPool } from "./portable-mcp-pool.ts";
 import { PortableMcpError } from "./portable-mcp-target.ts";
 import { discoverPortablePluginPackages } from "./portable-plugins.ts";
 import {
@@ -825,6 +825,11 @@ export class ConnectorEventManager {
     options?: { signal?: AbortSignal },
   ): Promise<ConnectorEventSubscriptionSummary> {
     this.#assertOpen();
+    const signal = this.#combineSignal(options?.signal);
+    // A replacement skips subscriptions with an operation in flight, so none may start during one.
+    const plugins = [this.#store.getSubscription(id)?.plugin ?? []].flat();
+    for (let swap; (swap = this.#pool.replacementOf(plugins));) await awaitWithAbort(swap, signal);
+    this.#assertOpen();
     const existing = this.#store.getSubscription(id);
     if (!existing || existing.state === "revoking") {
       throw new ConnectorEventManagerError("not_found", `Subscription "${id}" was not found.`, 404);
@@ -847,7 +852,6 @@ export class ConnectorEventManager {
 
     const newSecret = generateWebhookSecret();
     this.#protect(newSecret);
-    const signal = this.#combineSignal(options?.signal);
 
     this.#inFlightSubscribes.add(id);
     let rotationStarted = false;
@@ -1381,7 +1385,9 @@ export class ConnectorEventManager {
       const currentOrigin = URL.parse(sub.callbackUrl)?.origin;
       if (this.#eventsOrigin && currentOrigin !== this.#eventsOrigin) {
         if (this.#isBackedOff(sub.id)) continue;
-        if (await this.#migrateOrigin(sub.id, this.#eventsOrigin)) changed = true;
+        const origin = this.#eventsOrigin;
+        if (await this.#inBackground(sub.plugin, () => this.#migrateOrigin(sub.id, origin)))
+          changed = true;
         continue;
       }
 
@@ -1390,12 +1396,18 @@ export class ConnectorEventManager {
         this.#renewalAt(sub.refreshBeforeMs, sub.ttlMs) <= this.#now();
       if (!due || this.#isBackedOff(sub.id)) continue;
 
-      if (await this.#renewSubscription(sub.id)) changed = true;
+      if (await this.#inBackground(sub.plugin, () => this.#renewSubscription(sub.id)))
+        changed = true;
     }
 
     if (changed && !this.#closed) {
       await this.#emitChange();
     }
+  }
+
+  /** An update to the plugin waits until this is done, and this waits for an update to finish. */
+  #inBackground(plugin: string, work: () => Promise<boolean>): Promise<boolean> {
+    return this.#pool.inBackground(plugin, this.#backgroundAbort.signal, work).catch(() => false);
   }
 
   async #migrateOrigin(id: string, targetOrigin: string): Promise<boolean> {
@@ -1419,7 +1431,7 @@ export class ConnectorEventManager {
           ttlMs: sub.ttlMs,
           delivery: { mode: "webhook", url: newUrl, secret: sub.secret },
         },
-        { signal: this.#backgroundAbort.signal },
+        { signal: this.#backgroundAbort.signal, background: true },
       );
 
       const nowMs = this.#now();
@@ -1498,7 +1510,7 @@ export class ConnectorEventManager {
           ttlMs: sub.ttlMs,
           delivery: { mode: "webhook", url: sub.callbackUrl, secret: sub.secret },
         },
-        { signal: this.#backgroundAbort.signal },
+        { signal: this.#backgroundAbort.signal, background: true },
       );
 
       const nowMs = this.#now();
