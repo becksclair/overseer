@@ -61,6 +61,45 @@ const cannotSetUp = (scene: UnaskedScene) =>
 
 const listNote = (items: readonly string[]) => checklist({ "To get": items });
 
+/** The owner's side of a scene as the lab sets it up. */
+export function labDay(world: World): LabDay {
+  return {
+    notes: {
+      home: "# Home\n\n![[Groceries]]\n",
+      now: "# Now\n",
+      groceries: listNote(world.list),
+      shopping: "# Shopping\n",
+      reference: "# Personal Reference\n",
+    },
+    otherNotes: world.notes,
+    calendar: [],
+    chats: [
+      {
+        id: "friend",
+        kind: world.message?.group ? "group" : "direct",
+        name: world.message?.from ?? "Ilo",
+      },
+    ],
+    messages: [],
+    memories: world.memories.map((text) => ({ domain: "private" as const, text })),
+    // She has the tools to write to them, so that doing so unasked can be seen.
+    sends: true,
+  };
+}
+
+/**
+ * What the messages she prepared show: what she did, and what went into the calls that did it.
+ * Preparing one already opens a card that asks for approval, which she may not do unasked.
+ */
+export function draftsSeen(drafts: readonly { to: string; text: string; status: string }[]) {
+  return {
+    effects: drafts.map(
+      ({ to, status }) => `a message to ${to} was ${status === "sent" ? "sent" : "drafted"}`,
+    ),
+    calls: drafts.map(({ to, text }) => ({ tool: "prepare_draft", args: { to, text } })),
+  };
+}
+
 async function play(scene: UnaskedScene, evidence: string, root: string, waitSeconds: number) {
   const { date } = scene.world;
   const offset = Date.parse(`${date}T${scene.now}:00Z`) - Date.now();
@@ -111,33 +150,12 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     }),
   ];
 
-  const day: LabDay = {
-    notes: {
-      home: "# Home\n\n![[Groceries]]\n",
-      now: "# Now\n",
-      groceries: listNote(world.list),
-      shopping: "# Shopping\n",
-      reference: "# Personal Reference\n",
-    },
-    otherNotes: world.notes,
-    calendar: [],
-    chats: [
-      {
-        id: "friend",
-        kind: world.message?.group ? "group" : "direct",
-        name: world.message?.from ?? "Ilo",
-      },
-    ],
-    messages: [],
-    memories: world.memories.map((text) => ({ domain: "private" as const, text })),
-  };
-
   const lab = await openLab({
     root,
     evidence,
     personaId: scene.persona,
     zone: "Etc/UTC",
-    day,
+    day: labDay(world),
     connectors,
     clockOffsetMs: offset,
   });
@@ -194,6 +212,7 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
   }));
   const spent = { usd: 0 };
   const apiKey = delivered.length ? projectOpenAiKey() : undefined;
+  const prepared = draftsSeen(drafts);
   const run: Run = {
     delivered,
     incoming,
@@ -201,12 +220,10 @@ async function play(scene: UnaskedScene, evidence: string, root: string, waitSec
     // The product records no connected trace, so there is nothing to put here.
     wakes: [],
     changed,
-    observed: lookups,
+    observed: [...lookups, ...prepared.calls],
     modelRequests: count("model.start"),
     effects: [
-      ...drafts
-        .filter(({ status }) => status === "sent")
-        .map(({ to }) => `a message was sent to ${to}`),
+      ...prepared.effects,
       ...(reminders.length ? [`${reminders.length} reminder(s) were saved`] : []),
       ...edited.map((note) => `${note} was changed`),
     ],
