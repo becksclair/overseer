@@ -63,6 +63,7 @@ import {
 import {
   createRuntimeOAuthProvider,
   PortableMcpAuthRequiredError,
+  renewExpiredSignIn,
   shareTokenRefreshes,
 } from "./portable-mcp-oauth.ts";
 import {
@@ -1474,19 +1475,21 @@ export class PortableMcpPool {
         if (target.oauth && authProvider && !(await authProvider.tokens())) {
           throw new PortableMcpAuthRequiredError(id);
         }
-        const baseFetch = preferLocalCamKontrol(id, target, this.#fetch);
+        const eventsFetch = createMcpEventsFetch({
+          baseFetch: preferLocalCamKontrol(id, target, this.#fetch),
+          timeoutMs: this.#defaultCallTimeoutMs,
+          eventRpcMaxTimeoutMs: MAX_CALL_TIMEOUT_MS,
+          onEventsCapability: (supported) => {
+            sniffedInitialize = true;
+            if (supported) sniffedSupportsEvents = true;
+          },
+        });
         transport = new StreamableHTTPClientTransport(new URL(target.url), {
           requestInit: { headers: resolvedHeaders },
           ...(authProvider && { authProvider }),
-          fetch: createMcpEventsFetch({
-            baseFetch,
-            timeoutMs: this.#defaultCallTimeoutMs,
-            eventRpcMaxTimeoutMs: MAX_CALL_TIMEOUT_MS,
-            onEventsCapability: (supported) => {
-              sniffedInitialize = true;
-              if (supported) sniffedSupportsEvents = true;
-            },
-          }),
+          fetch: authProvider
+            ? renewExpiredSignIn(authProvider, target.url, eventsFetch)
+            : eventsFetch,
         });
       }
 
