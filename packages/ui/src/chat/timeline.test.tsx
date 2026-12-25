@@ -637,7 +637,7 @@ test("the reader's answer moves along by as much as it moved on the screen", () 
   // The browser kept the answers in place, and the view still has to know.
   expect(shifted({ card: 60, list: 144 })).toEqual([[0]]);
   // Something above the card changed, which is not the card's to put right.
-  expect(shifted({ card: 140.3, list: 184.3 })).toEqual([]);
+  expect(shifted({ card: 20.1, list: 64.1 })).toEqual([]);
   expect(shifted({ card: 100, list: 184 }, after)).toEqual([]);
   isRead = false;
   expect(shifted({ card: 100, list: 184 })).toEqual([]);
