@@ -224,6 +224,10 @@ type AskedFor = Pick<OwnerCard, "plugin" | "tool" | "matches">;
 const isSame = (one: AskedFor, other: AskedFor) =>
   one.plugin === other.plugin && one.tool === other.tool && shareOne(one.matches, other.matches);
 
+/** It is known whether it was done. */
+const isKnown = ({ state }: OwnerCard) =>
+  state === "done" || state === "refused" || state === "not_run";
+
 /** Nobody knows what came of it. */
 const isUnclear = ({ state }: OwnerCard) => state === "unknown" || state === "unreadable";
 
@@ -243,12 +247,12 @@ const isSettled = (
 
 /**
  * Whether an approved try at the same may have worked, without anybody knowing. One that is under
- * way counts, unless nothing will ever say how it ended.
+ * way counts. If nothing records how it ends, only the operator can say, unless its work was cut off.
  */
 const mayBeDone = (asked: AskedFor, tries: readonly OwnerCard[]) =>
   tries.some(
     (card) =>
-      (isUnclear(card) || (card.state === "approved" && !card.isUntracked)) &&
+      (isUnclear(card) || (card.state === "approved" && (!card.isUntracked || card.cutOff))) &&
       isSame(card, asked) &&
       !isSettled(card, tries) &&
       // Of the same draft, a changed version that was done settles it for the next one.
@@ -374,6 +378,8 @@ export class PluginApprovals {
     for (const card of this.#store.restore(Date.now())) {
       if (card.told?.by) this.#inherited.add(Object.assign(card.told, { isInDoubt: true }));
       this.#cards.set(card.sessionId, [...(this.#cards.get(card.sessionId) ?? []), card]);
+      // The clock may have gone back since.
+      this.#approvedAt = Math.max(this.#approvedAt, card.at);
     }
     this.#unsubscribe = onLegReadsWithdrawn(ledger.database, ({ threadId }) => {
       for (const card of [...this.#cards.values()].flat())
@@ -458,6 +464,7 @@ export class PluginApprovals {
       delete card.told;
       this.#save(card);
     }
+    this.#reviewWaiting();
   }
 
   /**
@@ -507,7 +514,7 @@ export class PluginApprovals {
     );
   }
 
-  /** The owner approved a card, or it is known what became of one. */
+  /** The owner approved a card, or it is known what became of one, or that nobody will say. */
   #reviewWaiting() {
     for (const up of this.#pending.values()) up.review();
   }
@@ -526,7 +533,7 @@ export class PluginApprovals {
             {
               ...card,
               text: ownerCardBrief(card),
-              isKnown: card.state !== "approved" && !isUnclear(card),
+              isKnown: isKnown(card),
             },
           ]
         : [];
@@ -764,7 +771,7 @@ export class PluginApprovals {
       if (acted.isOwnerSilent)
         candidate.reason +=
           " This comes from a check after the last reply. You have not said anything since.";
-      const repeated: PluginMcpApproval = {
+      const repeated = (became: string): PluginMcpApproval => ({
         ...candidate,
         args: {
           ...candidate.args,
@@ -772,14 +779,18 @@ export class PluginApprovals {
         },
         reason: same
           ? candidate.reason
-          : `${candidate.reason} You approved the same before, and it may have worked.`,
-      };
-      // Either can be due while the card is up, so both have to fit.
-      const [first, repeat] = [candidate, repeated].map((version) => {
+          : `${candidate.reason} You approved the same before, and it ${became}.`,
+      });
+      // Each can be due while the card is up, so all have to fit.
+      const [first, repeat, done] = [
+        candidate,
+        repeated("may have worked"),
+        repeated("has been done"),
+      ].map((version) => {
         const card = pluginMcpApprovalSchema.safeParse(version).data;
         return card && Buffer.byteLength(JSON.stringify(card)) <= MAX_CARD_BYTES ? card : undefined;
       });
-      if (!first || !repeat) return settle("unshowable");
+      if (!first || !repeat || !done) return settle("unshowable");
 
       const { threadGeneration } = scope;
       const about = {
@@ -795,7 +806,17 @@ export class PluginApprovals {
       const others = this.cards(session, threadGeneration);
       const since = Date.now();
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
-      const version = () => (mayBeDone(shown, this.#before(shown)) ? repeat : first);
+      // What was done before the card went up, the owner knew when they asked for it again.
+      const wasDone = new Set(this.#before(shown).filter(({ state }) => state === "done"));
+      const says = { ...shown, matches: matches.slice(-1) };
+      const version = () => {
+        const tries = this.#before(shown);
+        const isDoneSince = tries.some(
+          (other) => other.state === "done" && !wasDone.has(other) && isSame(other, says),
+        );
+        if (isDoneSince) return done;
+        return mayBeDone(shown, tries) ? repeat : first;
+      };
       const report = (state: PluginApprovalChange["state"]) => {
         if (this.#shutdown.signal.aborted) return;
         this.onChange?.({ ...about, state, ...earlierOf(shown, this.#before(shown)) });

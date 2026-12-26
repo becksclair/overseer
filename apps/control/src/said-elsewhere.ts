@@ -805,9 +805,9 @@ export function readHeardElsewhere(marks: readonly unknown[]): HeardElsewhere {
  * one whose outcome nobody knows and, beside those, the newest of the others that fit. `left` says
  * what is not listed.
  */
-export function listApprovals<Card extends { at: number; text: string; isKnown: boolean }>(
-  cards: readonly Card[],
-): { listed: readonly Card[]; left?: string } {
+export function listApprovals<
+  Card extends { sessionId: string; taskId: string; at: number; text: string; isKnown: boolean },
+>(database: Database, cards: readonly Card[]): { listed: readonly Card[]; left?: string } {
   let room = SAID_BYTES;
   for (const { text, isKnown } of cards) if (!isKnown) room -= bytes(text);
   // Once one does not fit, no older one does.
@@ -815,11 +815,26 @@ export function listApprovals<Card extends { at: number; text: string; isKnown: 
     cards.toReversed().filter(({ text, isKnown }) => isKnown && (room -= bytes(text)) < 0),
   );
   if (left.size === 0) return { listed: cards };
-  const times = [...left].map(({ at }) => new Date(at).toISOString());
-  const [from, to] = [times.at(-1)!, times[0]!];
+  const approved = [...left].map(({ sessionId, taskId, at }) => ({
+    sessionId,
+    taskId,
+    at: new Date(at).toISOString(),
+  }));
+  const [from, to] = [approved.at(-1)!.at, approved[0]!.at];
+  // What was written about one is from before it was approved, beginning with the request.
+  const { askedAt } = database
+    .query<{ askedAt: string }, [string]>(`
+      SELECT min(coalesce((
+        SELECT max(e.created_at) FROM session_events e INDEXED BY session_events_task_projection
+        WHERE e.session_id = card.value ->> '$.sessionId' AND e.event_type = 'TaskAccepted'
+          AND ${EVENT_TASK("e")} = card.value ->> '$.taskId'
+          AND e.created_at <= card.value ->> '$.at'
+      ), card.value ->> '$.at')) AS askedAt FROM json_each(?) card
+    `)
+    .get(JSON.stringify(approved))!;
   return {
     listed: cards.filter((card) => !left.has(card)),
-    left: `Older approvals that are not listed here: ${left.size}, from ${from} to ${to}, all with a known outcome. You are not told of them again. With ${handleOf(from, to)}, peek_context opens what was written and said on the owner's other devices in that time.`,
+    left: `Older approvals that are not listed here: ${left.size}, from ${from} to ${to}, all with a known outcome. You are not told of them again. With ${handleOf(askedAt, to)}, peek_context opens what was written and said on the owner's other devices from the first of these requests on.`,
   };
 }
 

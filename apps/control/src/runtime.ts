@@ -5083,7 +5083,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .ownerCardsElsewhere(sessionId)
       .filter((card) => isOwnersLeg(card.sessionId) && heard.cards[card.approvalId] !== card.state);
     if (!checks.length && !cards.length) return;
-    const { listed, left } = listApprovals(cards);
+    const { listed, left } = listApprovals(ledger.database, cards);
     const isNew = cards.filter(({ approvalId }) => !(approvalId in heard.cards));
     const calls = new Map<string, number>();
     for (const { name, hasEnded } of checks.flatMap((check) => check.calls)) {

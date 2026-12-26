@@ -228,6 +228,7 @@ describe("a card for what the owner approved before", () => {
     reason.includes("You approved the same before, and it may have worked."),
   ];
   type Daemon = ReturnType<ReturnType<typeof conversation>["start"]>;
+  const DONE = "You approved the same before, and it has been done.";
 
   test.each(["mac", "pocket"])(
     "says so while nobody knows whether it went through (on the %s)",
@@ -274,10 +275,11 @@ describe("a card for what the owner approved before", () => {
       expect(pocket.seen.at(-1)!.approvalId).toBe(second.card.approvalId);
       resolve(end);
       await until(() => mac.approvals.cards(SESSION, 1)[0]?.state === end);
-      const mayBeSent = end === "unknown";
-      expect(isRepeat(pocket.seen.at(-1)!)).toEqual([mayBeSent, mayBeSent]);
+      const last = pocket.seen.at(-1)!;
+      expect(isRepeat(last)).toEqual([end !== "refused", end === "unknown"]);
+      expect(last.reason.includes(DONE)).toBe(end === "done");
       // It is sent again only when it changes.
-      expect(pocket.seen).toHaveLength(mayBeSent ? 2 : 3);
+      expect(pocket.seen).toHaveLength(end === "unknown" ? 2 : 3);
       expect(isRepeat(other.card)).toEqual([false, false]);
       await second.tap();
     },
@@ -317,8 +319,37 @@ describe("a card for what the owner approved before", () => {
     expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, true]);
     resolve("done");
     await until(() => pocket.approvals.cards(SESSION, 1)[0]?.state === "done");
-    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, false]);
+    expect(pocket.seen.at(-1)!.reason).toContain(DONE);
     await second.tap();
+  });
+
+  test("does not say that a draft was done which was changed before it was approved", async () => {
+    const at = conversation();
+    const { send, approvals } = at.start();
+    const pocket = conversation(at.ledger, "pocket").start(approvals);
+    const { promise, resolve } = Promise.withResolvers<AllowedCallOutcome>();
+    const waits = await pocket.ask(pocket.message(never, TEXT, "draft-1"));
+    await send(promise, "Friday works.", "draft-1");
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([true, true]);
+    resolve("done");
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === "done");
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, false]);
+    expect(pocket.seen.at(-1)!.reason).not.toContain(DONE);
+    await waits.tap();
+  });
+
+  test("goes by the order of the approvals, also if the clock went back over a restart", async () => {
+    const at = conversation();
+    const now = Date.now();
+    setSystemTime(now);
+    const first = at.start();
+    await first.send(Promise.resolve("done"));
+    await until(() => first.approvals.cards(SESSION, 1)[0]?.state === "done");
+    setSystemTime(now - 60_000);
+    const next = at.start();
+    await next.send(Promise.resolve("unknown"));
+    await until(() => next.approvals.cards(SESSION, 1)[1]?.state === "unknown");
+    expect(isRepeat(await next.send(never))).toEqual([true, true]);
   });
 
   test("says nothing of an action that Overseer has no record of", async () => {
@@ -329,6 +360,17 @@ describe("a card for what the owner approved before", () => {
     await approve({ isOwnTool: true, arguments: { id: "timer" }, ownOutcome: never });
     const again = await approve({ isOwnTool: true, arguments: { id: "timer" } });
     expect(isRepeat(again)).toEqual([false, true]);
+  });
+
+  test("says so of an action without a record once its work was cut off", async () => {
+    const at = conversation();
+    const pocket = conversation(at.ledger, "pocket").start();
+    const waits = await pocket.ask({ isOwnTool: true });
+    await at.start(pocket.approvals).approve({ isOwnTool: true });
+    expect(pocket.seen).toHaveLength(1);
+    pocket.approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+    expect(isRepeat(pocket.seen.at(-1)!)).toEqual([false, true]);
+    await waits.tap();
   });
 
   test("is refused if it fits only without the warning, which can become due later", async () => {
@@ -396,6 +438,26 @@ describe("a card for what the owner approved before", () => {
     expect(isRepeat(await pocket.start().send(never))).toEqual([false, false]);
   });
 });
+
+test.each([
+  ["done", true],
+  ["refused", true],
+  ["not_run", true],
+  ["unknown", false],
+  ["unreadable", false],
+  ["requested", false],
+] as const)(
+  "an action that was cut off and ended as %s has a known outcome: %s",
+  async (state, isKnown) => {
+    const at = conversation();
+    conversation(at.ledger, "pocket");
+    const { approvals, approve } = at.start();
+    await approve({ isOwnTool: true, ownOutcome: Promise.resolve(state as OwnCallOutcome) });
+    await until(() => approvals.cards(SESSION, 1)[0]?.state === state);
+    approvals.cutOff({ ...at.scope, since: 0, cause: "cancel" });
+    expect(approvals.elsewhere("pocket")).toMatchObject([{ state, isKnown }]);
+  },
+);
 
 test("another device is told of an unknown send until a later one was done", async () => {
   const at = conversation();

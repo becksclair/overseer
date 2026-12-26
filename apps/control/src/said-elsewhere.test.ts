@@ -802,6 +802,8 @@ test("news for the same prompt stays beside what was said elsewhere, in one that
 /** One a second, each as long as a hundredth of the room. */
 const approvals = (count: number, isKnown: (index: number) => boolean) =>
   Array.from({ length: count }, (_, index) => ({
+    sessionId: PHONE,
+    taskId: `task-${index}`,
     at: Date.parse("2026-05-01T10:00:00Z") + index * 1_000,
     text: `${index}.`.padEnd(SAID_BYTES / 100, "x"),
     isKnown: isKnown(index),
@@ -810,12 +812,12 @@ const approvals = (count: number, isKnown: (index: number) => boolean) =>
 describe("approvals on other devices", () => {
   test("are all listed if they fit", () => {
     const cards = approvals(100, () => true);
-    expect(listApprovals(cards)).toEqual({ listed: cards });
+    expect(listApprovals(ledger.database, cards)).toEqual({ listed: cards });
   });
 
   test("are listed from the newest on, and each one that nobody knows the outcome of", () => {
     const cards = approvals(150, (index) => index % 50 !== 0);
-    const { listed, left } = listApprovals(cards);
+    const { listed, left } = listApprovals(ledger.database, cards);
     // Three have an unknown outcome, so 97 others fit, and the oldest 50 of those are counted.
     expect(listed).toEqual([cards[0]!, cards[50]!, ...cards.slice(52)]);
     expect(left).toContain(
@@ -825,18 +827,21 @@ describe("approvals on other devices", () => {
 
   test("with an unknown outcome are listed however many there are", () => {
     const cards = approvals(150, (index) => index === 149);
-    const { listed, left } = listApprovals(cards);
+    const { listed, left } = listApprovals(ledger.database, cards);
     expect(listed).toEqual(cards.slice(0, -1));
     expect(left).toContain("not listed here: 1,");
   });
 
   test("that are not listed name what was said at the time", async () => {
-    exchange(PHONE, "Send the kayak photos", "They are on their way.");
-    // The oldest two do not fit.
-    const cards = approvals(102, () => true);
-    cards[0]!.at = 0;
-    cards[1]!.at = Date.now();
-    const [handle] = /said_\w+/.exec(listApprovals(cards).left!)!;
+    const taskId = exchange(PHONE, "Send the kayak photos", "They are on their way.");
+    // Only the oldest one does not fit, which the owner approved a minute after the request.
+    const minute = Date.now() + 60_000;
+    const cards = approvals(101, () => true).map((card, index) =>
+      Object.assign(card, { at: minute + index }, index === 0 && { taskId }),
+    );
+    const { left } = listApprovals(ledger.database, cards);
+    expect(left).toContain("not listed here: 1,");
+    const [handle] = /said_\w+/.exec(left!)!;
     expect(await pointerTools(ledger, MAC).peek(handle!, "kayak")).toMatchObject({
       excerpt: expect.stringContaining("Send the kayak photos"),
     });
