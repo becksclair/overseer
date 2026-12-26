@@ -4617,6 +4617,37 @@ describe("a long result that is brought up again", () => {
     expect(notes.slice(0, -1).every(({ kind }) => kind === "thinking")).toBeTrue();
   });
 
+  test("counts only its own parts if she had said otherwise on more than one", async () => {
+    const wrong = ["The tulips are sold out.", "The roses are gone as well."];
+    const c = await call(() => "awaited", {
+      corrects: (text, { dialogue }) =>
+        dialogue.findIndex((turn) => turn.text === wrong[text === TULIPS ? 0 : 1]),
+    });
+    await exchange(c, 0, "Are there tulips?", wrong[0]!);
+    await exchange(c, 6, "And roses?", wrong[1]!);
+    await c.result(`${TULIPS}\n\n${ROSES}`, 12_000);
+    const { length } = c.sent();
+    await longSilence();
+    const notes = since(c, length).map(({ content }) => content);
+    // What she had said comes first, so that the parts are the notes right before the cue.
+    expect(notes.slice(-5)).toEqual([
+      expect.stringContaining(`“${wrong[0]}”`),
+      expect.stringContaining(`“${wrong[1]}”`),
+      expect.stringContaining(TULIPS),
+      expect.stringContaining(ROSES),
+      expect.stringContaining("the 2 silent notes just before this one"),
+    ]);
+  });
+
+  test("quotes once what more than one of its parts proves wrong", async () => {
+    const wrong = "They have no flowers at all.";
+    const c = await call(() => "awaited", { corrects: () => 1 });
+    await exchange(c, 0, "Are there flowers?", wrong);
+    await c.result(`${TULIPS}\n\n${ROSES}`, 6_000);
+    await longSilence();
+    expect(quotes(c)).toEqual([wrong]);
+  });
+
   test("keeps them so as they leave, with what she has probably told", async () => {
     const BYE = "Bye then!";
     const c = await call((text) => (text === TULIPS ? "likely_told" : "awaited"), {

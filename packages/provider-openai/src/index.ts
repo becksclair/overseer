@@ -4866,10 +4866,15 @@ export class OpenAiLiveGateway {
     const sent: UnheardAnswer[] = [];
     for (const [index, { answer, pieces }] of notes.entries()) {
       const { sources, corrects, whole = answer } = answer;
-      const wrong = wrongWords(answer);
-      if (corrects && wrong) {
+      const before = notes[index - 1]?.answer;
+      const isNext = whole !== (before?.whole ?? before);
+      // Ahead of the whole result, so that nothing stands between its parts.
+      const parts = isNext ? answers.filter((one) => (one.whole ?? one) === whole) : [];
+      for (const part of parts) {
+        const wrong = wrongWords(part);
+        if (!part.corrects || !wrong || quotes.has(part.corrects)) continue;
         const ofAll = joinSources(
-          answers.flatMap((one) => (one.corrects === corrects ? [one.sources] : [])),
+          answers.flatMap((one) => (one.corrects === part.corrects ? [one.sources] : [])),
         );
         const ids: string[] = [];
         // All of it, because nobody knows which of these words were the wrong ones.
@@ -4877,10 +4882,8 @@ export class OpenAiLiveGateway {
           if (!this.append(call, "thinking", undefined, saidOtherwise(quote), ofAll)) return sent;
           ids.push(appendId("thinking", call.appends));
         }
-        quotes.set(corrects, ids);
+        quotes.set(part.corrects, ids);
       }
-      const before = notes[index - 1]?.answer;
-      const isNext = whole !== (before?.whole ?? before);
       const note = new Set(corrects && quotes.get(corrects));
       // Only the owner may learn of their cards.
       const change = isNext && this.isOwnersCall(call) ? answer.changedSince?.() : undefined;
