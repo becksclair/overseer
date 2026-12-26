@@ -5,11 +5,12 @@ import type {
   InstalledPluginSummary,
 } from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
+import { Root as AlertDialog, Content as DialogContent } from "@radix-ui/react-alert-dialog";
 import {
   ConnectorEventsSection,
   MarketplaceCheckStatus,
   PluginServerEventBadges,
-  PluginScopeNotice,
+  PluginScopeActions,
   PluginScopeReview,
   PluginServerSecretReferences,
   PluginUpdateStatus,
@@ -585,26 +586,25 @@ test("shows what updated, what waits and why", () => {
   expect(offline).toContain("Showing the list from");
 });
 
-test("the permission review shows server names as plain text and warns about writes in both languages", () => {
+test("the permission review shows plain text and offers sign-in with or without the added permissions", () => {
   const review = {
     additional: ["<script>write</script>", "files:share"],
     readOnly: true,
     approval: "private",
   };
-  for (const [language, warning, refusal, request] of [
-    ["en-GB", "read-only", "Signing in again will not help", "review them"],
-    ["es-ES", "solo lectura", "Volver a iniciar sesión no servirá", "revisarlos"],
-  ] as const) {
-    const html = renderToStaticMarkup(<PluginScopeReview review={review} language={language} />);
-    expect(html).toContain(warning);
-    expect(html).toContain("&lt;script&gt;write&lt;/script&gt;");
-    expect(html).toContain("files:share");
-    expect(html).not.toContain("private");
-    expect(
-      renderToStaticMarkup(<PluginScopeNotice status="refused" language={language} />),
-    ).toContain(refusal);
-    expect(
-      renderToStaticMarkup(<PluginScopeNotice status="requested" language={language} />),
-    ).toContain(request);
-  }
+  const html = renderToStaticMarkup(
+    <AlertDialog open>
+      <DialogContent forceMount>
+        <PluginScopeReview review={review} />
+        <PluginScopeActions disabled={false} onChoice={() => {}} />
+      </DialogContent>
+    </AlertDialog>,
+  );
+  expect(html).toContain("read-only");
+  expect(html).toContain("&lt;script&gt;write&lt;/script&gt;");
+  expect(html).toContain("files:share");
+  expect(html).not.toContain("private");
+  expect(html).toContain("Sign in without them");
+  expect(html).toContain("Request these permissions");
+  expect(html).toContain("Cancel");
 });

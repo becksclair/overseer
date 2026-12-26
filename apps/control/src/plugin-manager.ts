@@ -395,8 +395,7 @@ export class PluginManager {
       for (const server of pkg.components.mcpServers.slice(0, 32)) {
         const key = serverKey(pkg.name, server.name);
         const cached = this.options.stateStore.getCachedTools(pkg.name, server.name);
-        const lastError = this.#lastErrors.get(key)?.slice(0, 400);
-        let scopeStatus: PluginServerSummary["scopeStatus"];
+        let lastError = this.#lastErrors.get(key)?.slice(0, 400);
         let oauthStatus: PluginOAuthStatus = "not_required";
         if (server.declaration.type === "streamable-http") {
           if (this.#pendingOAuth.has(key)) {
@@ -408,7 +407,11 @@ export class PluginManager {
               new URL(server.declaration.url).href,
               server.declaration.auth?.type === "oauth",
             );
-            scopeStatus = signIn.scopeStatus;
+            if (signIn.scopeStatus === "requested")
+              lastError ??= "The server needs more permissions. Sign in again to review them.";
+            if (signIn.scopeStatus === "refused")
+              lastError ??=
+                "The server still refuses this permission. Signing in again will not help.";
             oauthStatus =
               signIn.status === "connected"
                 ? "connected"
@@ -435,7 +438,6 @@ export class PluginManager {
             ? { url: server.declaration.url.slice(0, 1024) }
             : {}),
           oauthStatus,
-          scopeStatus,
           cachedToolCount: cached?.tools.length ?? 0,
           ...(cachedToolNames && cachedToolNames.length > 0
             ? { cachedTools: cachedToolNames }
@@ -563,7 +565,6 @@ export class PluginManager {
           servers: p.mcpServers.map((s) => [
             s.name,
             s.oauthStatus,
-            s.scopeStatus,
             s.cachedToolCount,
             s.cachedEventCount ?? null,
             s.activeSubscriptionCount ?? null,
@@ -1191,6 +1192,7 @@ export class PluginManager {
         oauth: resolved.target.oauth,
         readOnly: request.readOnly,
         scopeApproval: request.scopeApproval,
+        scopeDecline: request.scopeDecline,
         force: request.force,
         timeoutMs: this.options.oauthTimeoutMs,
         signal: attemptAbort.signal,

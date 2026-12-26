@@ -847,7 +847,7 @@ test("installs and upgrades Codex-compatible marketplace plugin preserving overs
   }
 });
 
-test("a changed or removed server leaves no sign-in or pending permission request", async () => {
+test("updates keep the sign-in at the same address and clear obsolete permission requests", async () => {
   using env = makeTempEnv();
   const options = { ...env, stateStore: env.ledger.plugins, replace: true };
   const src = join(env.dir, "src");
@@ -879,21 +879,33 @@ test("a changed or removed server leaves no sign-in or pending permission reques
 
   for (const changed of [
     files["mcp.json"].replace("sample.write", "sample.other"),
-    files["mcp.json"].replace(serverUrl, "https://other.example.test/mcp"),
+    files["mcp.json"].replace(
+      '"type":"streamable-http"',
+      '"type":"streamable-http","headers":{"X-Version":"2"}',
+    ),
   ]) {
     writeFileSync(join(src, "mcp.json"), changed);
     await installFullPluginPackage(src, options);
-    expect((await state()).status).toBe("disconnected");
+    expect((await state()).status).toBe("connected");
     expect((await state()).scopeStatus).toBeUndefined();
-    writeFileSync(join(src, "mcp.json"), files["mcp.json"]);
-    await installFullPluginPackage(src, options);
     await connect();
   }
   await installFullPluginPackage(src, {
     ...options,
-    sourceMetadata: { kind: "local", path: join(env.dir, "another-source") },
+    sourceMetadata: { kind: "archive", path: "https://notes.example.test/v2.tar.gz" },
   });
+  expect((await state()).status).toBe("connected");
+  expect((await state()).scopeStatus).toBeUndefined();
+  await connect();
+  writeFileSync(
+    join(src, "mcp.json"),
+    files["mcp.json"].replace(serverUrl, "https://other.example.test/mcp"),
+  );
+  await installFullPluginPackage(src, options);
   expect((await state()).status).toBe("disconnected");
+  expect((await state()).scopeStatus).toBeUndefined();
+  writeFileSync(join(src, "mcp.json"), files["mcp.json"]);
+  await installFullPluginPackage(src, options);
   await connect();
   await uninstallFullPluginPackage(plugin, options);
   expect((await state()).status).toBe("disconnected");

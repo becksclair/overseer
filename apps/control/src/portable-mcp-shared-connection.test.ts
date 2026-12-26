@@ -1113,6 +1113,7 @@ describe("a call that needs a wider permission than the sign-in gives", () => {
     const stored = await plugin.stored();
     refused.resolve(refusal());
     await expect(call).rejects.toBeInstanceOf(PortableMcpAuthRequiredError);
+    await expect(call).rejects.toThrow("before the sign-in changed");
     expect(await plugin.stored()).toEqual(stored);
     expect(plugin.web.renewals).toBe(0);
   });
@@ -1126,7 +1127,7 @@ test("settings shows the server's request only to the owner and explains a secon
   before.close();
   const scope = "notes:write";
   plugin.web.instead = ({ params }) =>
-    params?.name === "refuse"
+    params?.name === "state"
       ? new Response(null, {
           status: 403,
           headers: {
@@ -1134,12 +1135,13 @@ test("settings shows the server's request only to the owner and explains a secon
           },
         })
       : undefined;
-  await expect(plugin.call("refuse")).rejects.toThrow("wider permission");
+  await expect(plugin.call("state")).rejects.toThrow("wider permission");
 
   const manager = plugin.manager();
   try {
     const snapshot = pluginsSnapshotSchema.parse(await manager.snapshot());
-    expect(snapshot.plugins[0]?.mcpServers[0]?.scopeStatus).toBe("requested");
+    expect(snapshot.plugins[0]?.mcpServers[0]?.lastError).toContain("review them");
+    expect(snapshot.plugins[0]?.mcpServers[0]).not.toHaveProperty("scopeStatus");
     expect(snapshot.fingerprint).not.toBe(initial.fingerprint);
     expect(JSON.stringify(snapshot)).not.toContain(scope);
     const response = pluginOAuthStartResponseSchema.parse(
@@ -1161,10 +1163,16 @@ test("settings shows the server's request only to the owner and explains a secon
     const previous = plugin.server.state.connections;
     expect((await fetch(callback)).status).toBe(200);
     await until(() => plugin.server.state.connections > previous, "the wider sign-in to be used");
-    await expect(plugin.call("refuse")).rejects.toThrow("Signing in again will not help");
-    expect((await manager.snapshot()).plugins[0]?.mcpServers[0]?.scopeStatus).toBe("refused");
+    await expect(plugin.call("state")).rejects.toThrow("Signing in again will not help");
+    await plugin.call("answer");
+    expect((await manager.snapshot()).plugins[0]?.mcpServers[0]?.lastError).toContain(
+      "Signing in again will not help",
+    );
+    plugin.web.instead = () => undefined;
+    await plugin.call("state");
+    expect((await manager.snapshot()).plugins[0]?.mcpServers[0]?.lastError).toBeUndefined();
     const signedOut = await manager.disconnectOAuth(id);
-    expect(signedOut.plugins[0]?.mcpServers[0]?.scopeStatus).toBeUndefined();
+    expect(signedOut.plugins[0]?.mcpServers[0]?.lastError).toBeUndefined();
   } finally {
     manager.close();
   }

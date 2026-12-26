@@ -130,18 +130,10 @@ export async function portableMcpCommand(args: string[]) {
       }).catch((error: unknown) => {
         if (!(error instanceof PortableMcpScopeReviewRequired)) throw error;
         const { additional, approval } = error.review;
-        const es =
-          new Intl.Locale(Intl.DateTimeFormat().resolvedOptions().locale).language === "es";
-        console.error(
-          es
-            ? "El servidor pide permisos adicionales que podrían permitir cambios."
-            : "The server requests additional permissions that may allow changes.",
-        );
+        console.error("The server requests additional permissions that may allow changes.");
         console.error(JSON.stringify(additional));
         throw new PortableMcpError(
-          es
-            ? `Para aceptarlos, repite el comando con --approve-scopes ${approval}`
-            : `To accept, repeat the command with --approve-scopes ${approval}`,
+          `To accept, repeat the command with --approve-scopes ${approval}`,
         );
       });
       if (!session.alreadyAuthorized && session.authorizationUrl) {

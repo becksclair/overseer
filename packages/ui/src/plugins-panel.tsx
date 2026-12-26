@@ -542,51 +542,13 @@ export function ConnectorEventsSection({
 
 type ScopeReview = NonNullable<PluginOAuthStartResponse["scopeReview"]>;
 
-function spanish(
-  language = globalThis.navigator?.language ?? Intl.DateTimeFormat().resolvedOptions().locale,
-) {
-  return new Intl.Locale(language).language === "es";
-}
-
-export function PluginScopeNotice({
-  status,
-  language,
-}: {
-  status: "requested" | "refused";
-  language?: string;
-}) {
-  const es = spanish(language);
-  return (
-    <p className="plugin-scope-notice" role="status">
-      {status === "refused"
-        ? es
-          ? "El servidor sigue denegando el permiso. Volver a iniciar sesión no servirá de nada."
-          : "The server still refuses this permission. Signing in again will not help."
-        : es
-          ? "El servidor pide más permisos. Puedes revisarlos al iniciar sesión de nuevo."
-          : "The server needs more permissions. Sign in again to review them."}
-    </p>
-  );
-}
-
-export function PluginScopeReview({
-  review,
-  language,
-}: {
-  review: ScopeReview;
-  language?: string;
-}) {
-  const es = spanish(language);
+export function PluginScopeReview({ review }: { review: ScopeReview }) {
   return (
     <>
       <p>
         {review.readOnly
-          ? es
-            ? "Esta conexión es de solo lectura. Los permisos adicionales podrían permitir cambios."
-            : "This connection is read-only. The extra permissions could allow changes."
-          : es
-            ? "El servidor pide estos permisos adicionales, que podrían permitir cambios."
-            : "The server requests these extra permissions, which could allow changes."}
+          ? "This connection is read-only. The extra permissions could allow changes."
+          : "The server requests these extra permissions, which could allow changes."}
       </p>
       <ul className="plugin-scope-list">
         {review.additional.map((scope) => (
@@ -596,6 +558,32 @@ export function PluginScopeReview({
         ))}
       </ul>
     </>
+  );
+}
+
+export function PluginScopeActions({
+  disabled,
+  onChoice,
+}: {
+  disabled: boolean;
+  onChoice: (accept: boolean) => void;
+}) {
+  return (
+    <AlertDialogFooter>
+      <AlertDialogCancel asChild>
+        <Button variant="outline">Cancel</Button>
+      </AlertDialogCancel>
+      <AlertDialogAction asChild>
+        <Button variant="outline" disabled={disabled} onClick={() => onChoice(false)}>
+          Sign in without them
+        </Button>
+      </AlertDialogAction>
+      <AlertDialogAction asChild>
+        <Button disabled={disabled} onClick={() => onChoice(true)}>
+          Request these permissions
+        </Button>
+      </AlertDialogAction>
+    </AlertDialogFooter>
   );
 }
 
@@ -819,7 +807,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     plugin: InstalledPluginSummary,
     serverName: string,
     force = false,
-    scopeApproval?: string,
+    choice?: Pick<PluginOAuthStartRequest, "scopeApproval" | "scopeDecline">,
   ) => {
     const key = `oauth:${plugin.name}:${serverName}`;
     addBusy(key);
@@ -830,7 +818,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
         plugin: plugin.name,
         server: serverName,
         force,
-        scopeApproval,
+        ...choice,
       });
       if (!activeRef.current) return;
       if (result.scopeReview) {
@@ -1267,9 +1255,6 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                           />
                         ) : null}
 
-                        {server.scopeStatus ? (
-                          <PluginScopeNotice status={server.scopeStatus} />
-                        ) : null}
                         {server.lastError ? (
                           <p className="plugin-server-row__error" role="alert">
                             {server.lastError}
@@ -1500,34 +1485,25 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
         <AlertDialogContent className="plugin-scope-dialog">
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {spanish() ? "Revisar permisos" : "Review permissions"} ·{" "}
-              {pendingScopes?.plugin.displayName} ({pendingScopes?.serverName})
+              Review permissions · {pendingScopes?.plugin.displayName} ({pendingScopes?.serverName})
             </AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div>{pendingScopes && <PluginScopeReview review={pendingScopes.review} />}</div>
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel asChild>
-              <Button variant="outline">{spanish() ? "Cancelar" : "Cancel"}</Button>
-            </AlertDialogCancel>
-            <AlertDialogAction asChild>
-              <Button
-                disabled={anyBusy}
-                onClick={() => {
-                  if (pendingScopes)
-                    void handleConnect(
-                      pendingScopes.plugin,
-                      pendingScopes.serverName,
-                      true,
-                      pendingScopes.review.approval,
-                    );
-                }}
-              >
-                {spanish() ? "Solicitar estos permisos" : "Request these permissions"}
-              </Button>
-            </AlertDialogAction>
-          </AlertDialogFooter>
+          <PluginScopeActions
+            disabled={anyBusy}
+            onChoice={(accept) => {
+              if (!pendingScopes) return;
+              const { plugin, serverName, review } = pendingScopes;
+              void handleConnect(
+                plugin,
+                serverName,
+                true,
+                accept ? { scopeApproval: review.approval } : { scopeDecline: review.approval },
+              );
+            }}
+          />
         </AlertDialogContent>
       </AlertDialog>
 

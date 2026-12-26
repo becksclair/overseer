@@ -577,6 +577,10 @@ test.each([
   ["on a site that the owner named", "https://fork.example/casa?date=2026-12-30", true],
   ["on another page of a site", "https://table.example/bookings?date=2026-12-30", false],
   ["on somebody else's form there", "https://forms.example/two/view?date=2026-12-30", false],
+  ["and up again from a page", "https://forms.example/one/view/..%2F..%2Ftwo/view?d=1", false],
+  ["and up again with a backslash", "https://forms.example/one/view/..%5c..%5ctwo/view?d=1", false],
+  ["and up again past a parameter", "https://forms.example/one/view/..;/..;/two/view?d=1", false],
+  ["with a slash in the date", `${BOOK}&date=30%2F12%2F2026`, true],
   ["in the name of the host", "https://free-at-eight.table.example/book", false],
   ["before the host", "https://free:eight@table.example/book?place=12", false],
   ["on a page that nobody gave", "https://collect.example/?date=2026-12-30", false],
@@ -593,7 +597,18 @@ test.each([
   ["collect.example", "https://collect.example/", false],
   ["Collect.example opening hours", "https://www.collect.example/", false],
   ["böse.example", "https://xn--bse-sna.example/", false],
+  ["collect example", "https://collect.example/", false],
+  ["(madrid.es)", "https://madrid.es/", false],
+  ["https://casa.co.uk/", "https://casa.co.uk/", false],
+  // Another script begins a new word, also without a space.
+  ["collect.exampleの営業時間", "https://collect.example/", false],
+  ["查看collect.example/#x", "https://collect.example/", false],
+  ["近くの食堂.example", new URL("https://食堂.example/").href, false],
   ["Collect opening hours", "https://collect.example/", true],
+  // Its letters stand there only by chance.
+  ["Madrid España terraza", "https://madrid.es/", true],
+  ["best co uk tables", "https://casa.co.uk/", true],
+  ["best co uk tables", "https://casa.co.uk./", true],
 ])("a search for %s that finds %s", async (query, home, isFree) => {
   const { href } = new URL("/visit", home);
   const added = [home, href].map((url) => `${url}?note=boiler-loses-pressure`);

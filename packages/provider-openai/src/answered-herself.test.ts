@@ -654,6 +654,18 @@ test("the judge knows if the result can answer several requests", async () => {
   expect(c.judged[0]!.results).toEqual([{ text: RESULT, answersOneOrMoreOf: request }]);
 });
 
+test("a result that no longer reaches her while it is judged is not taken for given", async () => {
+  const judged = Promise.withResolvers<HeardVerdict>();
+  const c = await asked({ heard: () => judged.promise });
+  await handedOver();
+  const answered = c.answer({ summary: RESULT });
+  await until(() => c.judged.length > 0);
+  c.socket.readyState = 3;
+  judged.resolve("told");
+  await expect(answered).rejects.toMatchObject({ code: "send-failed" });
+  expect(c.reports().filter((text) => text.includes(RESULT))).toEqual([]);
+});
+
 test("a call that ends while it is judged is told nothing, and that is reported", async () => {
   const verdict = Promise.withResolvers<HeardVerdict>();
   const c = await asked({ heard: () => verdict.promise });

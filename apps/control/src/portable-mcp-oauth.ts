@@ -41,16 +41,17 @@ export class PortableMcpSignInChangedError extends PortableMcpError {
   }
 }
 
-/** The server refused one request that needs more than the owner allowed when they signed in. */
+const scopeErrors = {
+  refused: "The server still refuses this permission. Signing in again will not help.",
+  invalid: "The server requires a wider permission but did not name a usable scope.",
+  changed: "The server refused a request made before the sign-in changed.",
+  requested:
+    "This needs a wider permission than the sign-in gives. The owner has to sign in again.",
+};
+
 export class PortableMcpScopeError extends UnauthorizedError {
-  constructor(outcome: "requested" | "refused" | "invalid" = "requested") {
-    super(
-      outcome === "refused"
-        ? "The server still refuses this permission. Signing in again will not help."
-        : outcome === "invalid"
-          ? "The server requires a wider permission but did not name a usable scope. Signing in again will not help."
-          : "This needs a wider permission than the sign-in gives. The owner has to sign in again.",
-    );
+  constructor(outcome: keyof typeof scopeErrors = "requested") {
+    super(scopeErrors[outcome]);
   }
 }
 
@@ -70,7 +71,7 @@ const storedStateSchema = z.object({
   scope: z.string().optional(),
   readOnly: z.boolean().optional(),
   additionalScopes: pluginAdditionalScopesSchema.optional(),
-  scopeRefused: z.boolean().optional(),
+  scopeRefused: z.string().optional(),
   clientInformation: z.record(z.string(), z.unknown()).optional(),
   tokens: z
     .object({
@@ -154,6 +155,19 @@ export function requestedScopesForAuth(
   return cleaned.length > 0 ? cleaned.join(" ") : undefined;
 }
 
+function previousScopes(stored: StoredOAuthState | undefined): string | undefined {
+  if (stored?.scope) return stored.scope;
+  const metadata = stored?.discoveryState
+    ?.resourceMetadata as OAuthDiscoveryState["resourceMetadata"];
+  const scopes = stored?.tokens?.scope?.split(" ") ?? metadata?.scopes_supported;
+  return pluginAdditionalScopesSchema.safeParse(scopes).data?.join(" ");
+}
+
+function combineScopes(...lists: (string | undefined)[]): string | undefined {
+  const scopes = lists.flatMap((list) => list?.split(" ").filter(Boolean) ?? []);
+  return scopes.length ? [...new Set(scopes)].join(" ") : undefined;
+}
+
 /** The sign-in of a server, and when it ends if it cannot renew itself. */
 export async function readPortableMcpSignIn(
   stateDirectory: string,
@@ -202,6 +216,21 @@ export async function portableMcpGrants(
   return granted?.split(" ").includes(scope) === true;
 }
 
+export async function clearPortableMcpScopeRequest(
+  stateDirectory: string,
+  id: PortableMcpServerId,
+  serverUrl: string,
+): Promise<void> {
+  const path = storageFile(stateDirectory, id, serverUrl);
+  await changeStored(path, async () => {
+    const stored = await readStoredState(path);
+    if (!stored?.additionalScopes && !stored?.scopeRefused) return;
+    delete stored.additionalScopes;
+    delete stored.scopeRefused;
+    await writeStoredState(path, stored);
+  });
+}
+
 export async function disconnectPortableMcpOAuth(
   stateDirectory: string,
   id: PortableMcpServerId,
@@ -236,6 +265,8 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   #state: string | undefined;
   #usedSignIn: string | null | undefined;
   #replacement?: Partial<StoredOAuthState>;
+  #requestedScope?: string;
+  #refusedCall?: string;
 
   constructor(options: ProviderOptions) {
     this.#options = options;
@@ -319,6 +350,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     const stored = await readStoredState(this.#path);
     if (!this.#options.interactive) {
       if (this.#usedSignIn === undefined) this.#usedSignIn = signInOf(stored);
+      this.#refusedCall = stored?.scopeRefused;
       if (this.#overtaken(stored))
         throw stored?.tokens
           ? new PortableMcpSignInChangedError(this.#options.id)
@@ -329,27 +361,41 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
 
   async recordScopeChallenge(
     scopes: string[],
+    init: RequestInit | undefined,
     bearer?: string,
-  ): Promise<"requested" | "refused" | "invalid"> {
+  ): Promise<keyof typeof scopeErrors> {
     return changeStored(this.#path, async () => {
       const stored = await readStoredState(this.#path);
-      if (!stored?.tokens || this.#overtaken(stored)) return "invalid";
+      if (!stored?.tokens || this.#overtaken(stored)) return "changed";
       const { access_token, refresh_token } = stored.tokens;
       const secrets = [bearer, access_token, refresh_token];
       if (scopes.some((name) => secrets.some((secret) => secret && name.includes(secret))))
         return "invalid";
-      const requested = new Set((stored.scope ?? stored.tokens.scope ?? "").split(" "));
-      const missing = scopes.filter((s) => !requested.has(s));
+      const granted = new Set((stored.tokens.scope ?? stored.scope ?? "").split(" "));
+      const missing = scopes.filter((s) => !granted.has(s));
       const refused = missing.length === 0;
       const additional = [...new Set([...(stored.additionalScopes ?? []), ...missing])];
       if (additional.length && !pluginAdditionalScopesSchema.safeParse(additional).success)
         return "invalid";
+      this.#refusedCall = refused ? callIdentity(init) : undefined;
       await writeStoredState(this.#path, {
         ...stored,
         additionalScopes: additional.length ? additional : undefined,
-        scopeRefused: refused,
+        scopeRefused: this.#refusedCall,
       });
       return refused ? "refused" : "requested";
+    });
+  }
+
+  async clearRefusalAfterSuccess(init?: RequestInit): Promise<void> {
+    const refused = this.#refusedCall;
+    if (!refused || refused !== callIdentity(init)) return;
+    await changeStored(this.#path, async () => {
+      const stored = await readStoredState(this.#path);
+      if (stored?.scopeRefused !== refused || this.#overtaken(stored)) return;
+      delete stored.scopeRefused;
+      await writeStoredState(this.#path, stored);
+      this.#refusedCall = undefined;
     });
   }
 
@@ -359,7 +405,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
       savedAtMs: Date.now(),
       ...(this.#options.interactive && {
         signInId: randomBytes(8).toString("hex"),
-        scope: this.#options.scope,
+        scope: this.#requestedScope ?? this.#options.scope,
         readOnly: this.#options.readOnly,
         additionalScopes: undefined,
         scopeRefused: undefined,
@@ -371,6 +417,8 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     if (!this.#options.interactive || !this.#options.onRedirect) {
       throw new PortableMcpAuthRequiredError(this.#options.id);
     }
+    // The SDK can select scopes from resource metadata when no scope was configured.
+    this.#requestedScope = authorizationUrl.searchParams.get("scope") ?? undefined;
     await this.#options.onRedirect(authorizationUrl);
   }
 
@@ -448,6 +496,14 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
         if (this.#replacement) throw new PortableMcpSignInChangedError(this.#options.id);
         return;
       }
+      // A refresh response can omit an unchanged grant, even when the owner
+      // selected fewer permissions than the authorization URL requested.
+      if (
+        change.tokens &&
+        !this.#verifier &&
+        (!this.#options.interactive || this.#options.onRedirect)
+      )
+        change.tokens = { scope: existing?.tokens?.scope, ...change.tokens };
       await writeStoredState(this.#path, {
         version: 1,
         plugin: this.#options.id.plugin,
@@ -531,6 +587,7 @@ function replacesRefreshToken(body: string, token: string): boolean {
 export type StoredSignInProvider = OAuthClientProvider & {
   readonly signIn: string;
   recordScopeChallenge?: OverseerMcpOAuthProvider["recordScopeChallenge"];
+  clearRefusalAfterSuccess?: OverseerMcpOAuthProvider["clearRefusalAfterSuccess"];
 };
 
 const renewals = new Map<string, { rejected: string; result: Promise<string | undefined> }>();
@@ -566,6 +623,18 @@ async function replaceAccessToken(
   const result = replace().finally(() => renewals.delete(provider.signIn));
   renewals.set(provider.signIn, { rejected, result });
   return result;
+}
+
+function callIdentity(init?: RequestInit): string {
+  if (typeof init?.body === "string") {
+    try {
+      const rpc = JSON.parse(init.body);
+      if (typeof rpc?.method === "string") return fingerprint([rpc.method, rpc.params?.name]);
+    } catch {
+      // Non-RPC requests are identified by their HTTP method.
+    }
+  }
+  return init?.method ?? "GET";
 }
 
 // The SDK extracts substrings, including "scope=" inside other parameters. Only
@@ -607,6 +676,11 @@ export function renewExpiredSignIn(
     const headers = new Headers(init?.headers);
     for (let repeated = false; ; repeated = true) {
       const response = await baseFetch(resource, { ...init, headers });
+      if (response.ok) {
+        // A failure to clear a notice must not turn a completed call into a failed one.
+        await provider.clearRefusalAfterSuccess?.(init).catch(() => undefined);
+        return response;
+      }
       const rejected = /^Bearer (.+)$/i.exec(headers.get("authorization") ?? "")?.[1];
       if (response.status === 403) {
         const scopes = scopeChallenge(response.headers.get("www-authenticate") ?? "");
@@ -614,7 +688,7 @@ export function renewExpiredSignIn(
           // The MCP client would renew the sign-in, which cannot widen it.
           await response.body?.cancel();
           throw new PortableMcpScopeError(
-            scopes ? await provider.recordScopeChallenge?.(scopes, rejected) : "invalid",
+            scopes ? await provider.recordScopeChallenge?.(scopes, init, rejected) : "invalid",
           );
         }
       }
@@ -806,6 +880,7 @@ export async function startPortableMcpOAuthConnect(options: {
   oauth?: OpenAiMcpAuth;
   readOnly?: boolean;
   scopeApproval?: string;
+  scopeDecline?: string;
   force?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -821,24 +896,30 @@ export async function startPortableMcpOAuthConnect(options: {
     options.readOnly ??
     stored?.readOnly ??
     (base !== defaults && (stored?.scope ?? stored?.tokens?.scope) === base);
+  const previous = previousScopes(stored);
   const configured = readOnly ? base : defaults;
-  let scope = configured;
+  let scope = options.readOnly ? base : combineScopes(previous, configured);
   if (!options.readOnly && stored?.additionalScopes) {
     const additional = stored.additionalScopes;
-    const requested = (stored.scope ?? configured ?? "").split(" ").filter(Boolean);
-    scope = [...new Set([...requested, ...additional])].join(" ");
+    const wider = combineScopes(scope, additional.join(" "));
+    const granted = (stored.tokens?.scope ?? previous ?? configured ?? "")
+      .split(" ")
+      .filter((name) => !additional.includes(name))
+      .join(" ");
     const approval = fingerprint([
       options.id,
       options.serverUrl,
       options.oauth,
       signInOf(stored),
-      scope,
+      wider,
+      granted,
       additional,
       readOnly,
     ]);
-    if (options.scopeApproval !== approval)
-      throw new PortableMcpScopeReviewRequired({ additional, readOnly, approval });
-  } else if (options.scopeApproval) {
+    if (options.scopeDecline === approval) scope = granted;
+    else if (options.scopeApproval === approval) scope = wider;
+    else throw new PortableMcpScopeReviewRequired({ additional, readOnly, approval });
+  } else if (options.scopeApproval || options.scopeDecline) {
     throw new PortableMcpSignInChangedError(options.id);
   }
   const timeoutMs = options.timeoutMs ?? 5 * 60_000;
@@ -961,6 +1042,13 @@ export async function startPortableMcpOAuthConnect(options: {
           `Refused unsafe OAuth authorization URL scheme "${url.protocol}".`,
         );
       }
+      if (options.scopeDecline && stored?.additionalScopes) {
+        const requested = url.searchParams.get("scope")?.split(" ") ?? [];
+        if (stored.additionalScopes.some((name) => requested.includes(name)))
+          throw new PortableMcpError(
+            "The authorization server included a permission you declined.",
+          );
+      }
       capturedAuthUrl = url;
     },
   });
@@ -992,11 +1080,9 @@ export async function startPortableMcpOAuthConnect(options: {
     if (cancelAbort.signal.aborted) {
       throw new PortableMcpError("OAuth connection was cancelled.");
     }
-    if (options.force && !stored?.additionalScopes) {
+    if ((options.force || (options.readOnly && previous !== base)) && !stored?.additionalScopes) {
       await provider.invalidateCredentials("all");
-    }
-    if (cancelAbort.signal.aborted) {
-      throw new PortableMcpError("OAuth connection was cancelled.");
+      if (cancelAbort.signal.aborted) throw new PortableMcpError("OAuth connection was cancelled.");
     }
     const discoveryTimeout = AbortSignal.timeout(Math.min(timeoutMs, 30_000));
     const discoveryFetch = ((input: RequestInfo | URL, init?: RequestInit) => {

@@ -21,9 +21,12 @@ const MAC = "mac";
 const PHONE = "phone";
 const HANDSET = "handset";
 
-async function devices(options: Parameters<typeof startTypedWork>[0] = {}) {
+async function devices(
+  options: Parameters<typeof startTypedWork>[0] = {},
+  chatLane?: Parameters<typeof startTypedWork>[1],
+) {
   const realtime = new FakePhoneRealtime();
-  const work = await startTypedWork({ openAiRealtime: realtime, ...options });
+  const work = await startTypedWork({ openAiRealtime: realtime, ...options }, chatLane);
   enrollPhone(work.ledger, HANDSET);
   const onPhone = () => work.owner(PHONE, HANDSET);
   const onMac = () => work.owner(MAC);
@@ -285,8 +288,13 @@ test("a stranger's call learns nothing, and what they say is told to nobody", as
 
 describe("a call may repeat what it was told, so once that is taken back, what it says stays there", () => {
   // The words that the work had read are only behind its answer, and that one stays.
-  test.each<[string, (ledger: Ledger) => void]>([
+  test.each<[string, (ledger: Ledger) => void, hasChat?: boolean]>([
     ["the device that the work had read is Reset", (ledger) => reset(ledger, PHONE)],
+    [
+      "the device that the chat beside the work had read is Reset",
+      (ledger) => reset(ledger, PHONE),
+      true,
+    ],
     [
       "the work turns out to have used the camera",
       (ledger) => {
@@ -298,19 +306,22 @@ describe("a call may repeat what it was told, so once that is taken back, what i
     ],
   ])(
     "a result from the call before, of which %s",
-    async (_what, takeBack) => {
+    async (_what, takeBack, isOn = false) => {
       const judging = Promise.withResolvers<void>();
       const judged = Promise.withResolvers<void>();
       let isOnCall = false;
-      const { ledger, runtime, realtime, onMac, onPhone, hangUp, heardAfter } = await devices({
-        async judgeReply() {
-          if (isOnCall) {
-            judging.resolve();
-            await judged.promise;
-          }
-          return "complete";
+      const { ledger, runtime, realtime, onMac, onPhone, hangUp, heardAfter } = await devices(
+        {
+          async judgeReply() {
+            if (isOnCall) {
+              judging.resolve();
+              await judged.promise;
+            }
+            return "complete";
+          },
         },
-      });
+        { isOn },
+      );
       const [mac, phone] = [await onMac(), await onPhone()];
       await phone.say("p1", "My favourites are blue dahlias", [], []);
       await mac.say("m1", "Which flower do I like?", [], []);

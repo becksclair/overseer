@@ -19,7 +19,6 @@ export const pluginServerSummarySchema = z.strictObject({
   type: z.enum(["stdio", "streamable-http"]),
   url: z.string().min(1).max(1024).optional(),
   oauthStatus: pluginOAuthStatusSchema,
-  scopeStatus: z.enum(["requested", "refused"]).optional(),
   cachedToolCount: z.number().int().min(0),
   cachedTools: z.array(z.string().min(1).max(160)).max(256).optional(),
   cachedEventCount: z.number().int().min(0).optional(),
@@ -178,14 +177,14 @@ export const pluginSecretAccessRequestSchema = z.strictObject({
 });
 export type PluginSecretAccessRequest = z.infer<typeof pluginSecretAccessRequestSchema>;
 
+const scopeReviewId = z.string().regex(/^[a-f0-9]{64}$/);
+
 export const pluginOAuthStartRequestSchema = z.strictObject({
   plugin: pluginNameSchema,
   server: z.string().trim().min(1).max(120),
   readOnly: z.boolean().optional(),
-  scopeApproval: z
-    .string()
-    .regex(/^[a-f0-9]{64}$/)
-    .optional(),
+  scopeApproval: scopeReviewId.optional(),
+  scopeDecline: scopeReviewId.optional(),
   force: z.boolean().optional(),
 });
 export type PluginOAuthStartRequest = z.infer<typeof pluginOAuthStartRequestSchema>;
@@ -210,7 +209,7 @@ export const pluginOAuthStartResponseSchema = z.strictObject({
     .strictObject({
       additional: pluginAdditionalScopesSchema,
       readOnly: z.boolean(),
-      approval: z.string().regex(/^[a-f0-9]{64}$/),
+      approval: scopeReviewId,
     })
     .optional(),
   authorizationUrl: z.string().min(1).max(4096).optional(),
