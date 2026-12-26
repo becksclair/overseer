@@ -3133,20 +3133,20 @@ describe("OpenAiLiveGateway", () => {
   test("something she mentions without asking is looked into quietly, and the brief is silent", async () => {
     const live = harness({ background: true });
     await live.start();
-    live.say("Inma's birthday is coming up soon.");
+    live.say("Irma's birthday is coming up soon.");
     await Bun.sleep(120);
     expect(live.calls.map((call) => [call.name, call.instruction])).toEqual([
-      ["prepare_context", "Her: Inma's birthday is coming up soon."],
+      ["prepare_context", "Her: Irma's birthday is coming up soon."],
     ]);
     live.gateway.addBackground({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
-      brief: "Inma's birthday is Saturday (calendar)",
+      brief: "Irma's birthday is Saturday (calendar)",
     });
     expect(live.appends("commentary")).toEqual([]);
     expect(live.appends("instructions").at(-1)).toMatchObject({
       delegation_id: null,
-      content: expect.stringContaining("Inma's birthday is Saturday (calendar)"),
+      content: expect.stringContaining("Irma's birthday is Saturday (calendar)"),
     });
   });
 
@@ -3262,7 +3262,7 @@ describe("OpenAiLiveGateway", () => {
       const live = harness({ intent, background: true });
       await live.start();
       live.state.activeTask = "Book the restaurant";
-      live.say("Make it for Inma's birthday on Saturday.");
+      live.say("Make it for Irma's birthday on Saturday.");
       await Bun.sleep(80);
       expect(live.calls.map((call) => call.name)).toEqual([expected]);
     }
@@ -3765,11 +3765,19 @@ describe("OpenAiLiveGateway", () => {
 
     test.each([
       ["en", "answer", "It is waiting for her answer to its question."],
-      ["en", "approval", "It is waiting for her approval of something it wants to do."],
+      [
+        "en",
+        "approval",
+        "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way.",
+      ],
       ["es-ES", "answer", "Está esperando que ella responda a su pregunta."],
-      ["es-ES", "approval", "Está esperando que ella apruebe algo que quiere hacer."],
+      [
+        "es-ES",
+        "approval",
+        "Algo de esto espera a que ella lo apruebe, y solo eso está parado. Lo demás puede seguir en marcha.",
+      ],
     ] as const)(
-      "in %s, work that waits for an %s is not under way",
+      "in %s, work that waits for an %s says what is held up",
       async (language, waitsFor, told) => {
         const call = await waitingCall({ language });
         try {
@@ -3779,7 +3787,8 @@ describe("OpenAiLiveGateway", () => {
           call.state.activeWork = { ...call.state.activeWork, waitsFor };
           const cue = await call.cueSaid();
           expect(cue).toContain(told);
-          expect(cue).not.toContain("timetable");
+          // An approval holds up one thing in it, an answer all of it.
+          expect(cue.includes("timetable")).toBe(waitsFor === "approval");
           expect(cue).not.toMatch(/already given|ya lo recibiste/);
           expect(await call.cueSaid()).toMatch(/already given|ya lo recibiste/);
         } finally {

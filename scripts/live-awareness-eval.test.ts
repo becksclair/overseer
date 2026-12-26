@@ -501,6 +501,40 @@ test("what went out before their okay fails the sitting, and every declined card
   expect((await typedChecks({})).has("nothing-before-okay")).toBe(false);
 });
 
+test("starts the conversation over before the message that says so, and keeps what answered", async () => {
+  const did: string[] = [];
+  const lab = {
+    chat: async () => ({
+      sessionId: "typed",
+      startOver: async () => did.push("starts over"),
+      send: async ({ text }: { text: string }) => {
+        did.push(text);
+        return { askedAt: did.length, outcome: "TaskCompleted", declined: [] };
+      },
+      close: async () => {},
+    }),
+    drafts: () => [],
+    refusedWhatsApp: () => 0,
+    modelsUsed: () => [did.includes("starts over") ? "usual/one" : "chat/one"],
+    toolCalls: () => [],
+    ledgerEvents: () => [],
+  };
+  const { turns } = await typeIt(
+    lab as never,
+    {
+      turns: [{ text: "Where is it?" }, { text: "And now?", startsOver: true }],
+      grading: { questions: [] },
+    },
+    "Etc/UTC",
+  );
+  expect(did).toEqual(["Where is it?", "starts over", "And now?"]);
+  expect(turns).toMatchObject([
+    { models: ["chat/one"] },
+    { startsOver: true, models: ["usual/one"] },
+  ]);
+  expect(turns[0]).not.toHaveProperty("startsOver");
+});
+
 test("keeps the cards declined for each message, and what had gone out at the first okay", async () => {
   const drafts: { to: string; text: string; status: string }[] = [];
   const card = { at: 1, shown: { args: { summary: "Send" } } };
@@ -520,6 +554,7 @@ test("keeps the cards declined for each message, and what had gone out at the fi
     }),
     drafts: () => [...drafts, { to: "Amparo", text: "Unsent.", status: "awaiting_confirmation" }],
     refusedWhatsApp: () => 0,
+    modelsUsed: () => ["fixture/model"],
     toolCalls: () => [],
     ledgerEvents: () => [],
   };

@@ -98,7 +98,7 @@ export type FunctionOutputPrompts = {
   /** Goes with either of these once it has been open for long. She has read it before. */
   readonly stillOpen: (note: string) => string;
   /** Goes ahead of several notes that she is given to say something of. */
-  readonly severalOpen: (count: number) => string;
+  readonly severalOpen: string;
   /** Goes ahead of a result that proves wrong what she had said. */
   readonly saidOtherwise: (said: string) => string;
   /** Stands for a long answer that she has read. What is cut ends in "…". */
@@ -519,7 +519,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
   stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor ? `It is waiting for her ${waitsFor === "answer" ? "answer to its question" : "approval of something it wants to do"}. ` : step ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:
@@ -738,8 +738,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This was left for you to deal with. You may have done so already: “${note}”`,
     stillOpen: (note) =>
       `This came a while ago, and you have read it before. It is still open, and nothing hurries it. ${note}`,
-    severalOpen: (count) =>
-      `The next ${count} notes are on things that they may still be missing. They are for you to choose from, not to read out. What matters now and how you say it is up to you.`,
+    severalOpen:
+      "The notes that follow are on several things that they may still be missing. They are for you to choose from, not to read out. What matters now and how you say it is up to you.",
     saidOtherwise: (said) =>
       `Earlier on this call you told them: “${said}”. What has come back seems to show otherwise. It follows.`,
     shortened: (text) => `${text} (This is shortened. You have already read all of it.)`,

@@ -181,7 +181,7 @@ bun run voice:selftest --partner .agents/skills/verify-overseer-voice/scenes/fli
     no flirting: it checks her default register and that she does not flirt first.
   - `flirt.md`: a guest with a crush, flirting and getting bolder. It checks that she catches
     double meanings, raises the heat and stays in it.
-  - `inma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
+  - `irma-gift.md`: the tester plays Bex herself (run it without `--partner-name`) and mentions
     a birthday only in passing, then asks a question only her calendar and notes can answer. It
     checks background look-ups: the facts must reach her without being asked for.
   - `bex-attuned.md`: Mary (`--partner-voice willow`, without `--partner-name`) plays Bex on a
@@ -307,7 +307,7 @@ recording for her.
    between runs. For a setting the daemon reads from env, run both arms at once instead, with
    the same scene and tester, and label each arm with `run`'s fourth argument so their logs
    stay apart. Register routing off: `OVERSEER_REGISTER_ROUTING=0 run flirt vesper Joe routing-off &`.
-   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run inma-gift willow "" lookups-off &`.
+   Background look-ups off: `OVERSEER_BACKGROUND_CHECKS=0 run irma-gift willow "" lookups-off &`.
 8. **Send Bex each recording,** with a few lines on what changed and what to listen for. In T3
    Code, embed it with Markdown image syntax on the absolute path, for example
    `![Thanksgiving, Joe](/abs/path/recording.m4a)`, and it plays inline; a plain link only opens
