@@ -17,6 +17,8 @@ const PRIVATE =
 const KEPT = /^OVERSEER_(?:(?:NODE_REPL_BIN|PRINT_TIMELINE)$|TEST_)/u;
 for (const name of Object.keys(process.env))
   if (PRIVATE.test(name) && !KEPT.test(name)) delete process.env[name];
+// `project-env.ts` opens no key file on this, which a shell's own value would otherwise undo.
+process.env.NODE_ENV = "test";
 
 /**
  * A test may take as long as the machine needs. This only ends one that hangs, so tests set no

@@ -90,7 +90,11 @@ test("tests see no ambient credentials or settings, only what controls the run",
       "--print",
       "JSON.stringify(process.env)",
     ],
-    { env: { PATH: process.env.PATH, ...controls, ...hidden }, stdout: "pipe", stderr: "inherit" },
+    {
+      env: { PATH: process.env.PATH, NODE_ENV: "production", ...controls, ...hidden },
+      stdout: "pipe",
+      stderr: "inherit",
+    },
   );
   const seen = JSON.parse(await new Response(child.stdout).text()) as Record<string, string>;
   expect(
@@ -98,4 +102,5 @@ test("tests see no ambient credentials or settings, only what controls the run",
       Object.entries(seen).filter(([name]) => /^(?:OPENAI|OVERSEER)_/u.test(name)),
     ),
   ).toEqual(controls);
+  expect(seen.NODE_ENV).toBe("test");
 });
