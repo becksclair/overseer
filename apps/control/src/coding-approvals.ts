@@ -57,6 +57,7 @@ const knownSources = new Set([
 
 type Pending = {
   scopeKey: string;
+  threadGeneration: number;
   card: CodingApproval;
   current(): boolean;
   finish(answer: "approved" | "declined" | "unanswered"): void;
@@ -136,6 +137,8 @@ export class CodingApprovals {
     refresh: () => void,
     /** Whether a call may go without a card. */
     mayActAlone: () => boolean,
+    /** Waits until no request of the other lane has a card up. */
+    turn?: (scope: DaemonToolScope, signal: AbortSignal) => Promise<void>,
   ): CodingConsent {
     return async (
       action,
@@ -147,7 +150,8 @@ export class CodingApprovals {
         ? AbortSignal.any([callSignal, this.#shutdown.signal])
         : this.#shutdown.signal;
       const valid = () => !signal.aborted && current();
-      if (!valid() || this.#pending.has(session)) return;
+      const isTaken = () => this.#pending.get(session)?.threadGeneration === scope.threadGeneration;
+      if (!valid() || isTaken()) return;
       if (
         mayClassify &&
         mayActAlone() &&
@@ -155,6 +159,7 @@ export class CodingApprovals {
         mayActAlone()
       )
         return "asked";
+      if (turn) await turn(scope, signal);
       if (!valid() || !canShow() || this.#pending.has(session)) return;
 
       const card: CodingApproval = {
@@ -189,6 +194,7 @@ export class CodingApprovals {
         };
         this.#pending.set(session, {
           scopeKey: daemonToolScopeKey(scope),
+          threadGeneration: scope.threadGeneration,
           card,
           current: currentCard,
           finish,

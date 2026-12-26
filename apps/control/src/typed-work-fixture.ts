@@ -54,12 +54,14 @@ export async function startTypedWork(
    * runs the same scripted model.
    */
   chatLane: { isOn: boolean } = { isOn: false },
+  /** The desktop app runs on the Mac that it can hand over. */
+  ownsMac = false,
 ) {
   const { directory, openLedger, start } = await daemonParts((request) => {
     const client = request.headers.get("x-client-id");
     return client?.startsWith("android:")
       ? { kind: "device", deviceId: client.slice("android:".length) }
-      : { kind: "admin" };
+      : { kind: "admin", ...(ownsMac && { ownedDesktop: true }) };
   });
   const keyFile = join(directory, "fireworks.key");
   writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
@@ -137,6 +139,8 @@ export async function startTypedWork(
   const outages = new Set<string>();
   /** What a request waits for before its thread gets it. */
   let mayStartRequest: Promise<void> | undefined;
+  /** Requests reach their threads, and nobody can tell. */
+  let losesReceipts = false;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
   async function startDaemon() {
     const coordinator = new BrainSubagentCoordinator({
@@ -183,7 +187,11 @@ export async function startTypedWork(
       const dispatch = operator.dispatch.bind(operator);
       operator.dispatch = async (...request) => {
         await mayStartRequest;
-        return dispatch(...request);
+        const sent = dispatch(...request);
+        const [{ kind, commandId }] = request;
+        if (kind !== "prompt" || !losesReceipts) return sent;
+        await sent;
+        return { kind: "indeterminate", commandId, reason: "No answer came back" };
       };
       return operator;
     };
@@ -279,11 +287,11 @@ export async function startTypedWork(
         expect(socket.errors).toEqual([]);
         expect(ledger.taskDispatchForCommand(id)?.state).toBe("queued");
       },
-      cancel(id: string) {
+      cancel(id: string, taskId = `task-${id}`) {
         socket.send({
           ...from(command(sessionId, socket.epoch, `cancel-${id}`)),
           type: "TaskCancel",
-          taskId: `task-${id}`,
+          taskId,
           payload: {},
         });
       },
@@ -345,6 +353,7 @@ export async function startTypedWork(
     requests,
     /** Scripts what the model does next. */
     follow: (steps: Step[]) => void (script = steps),
+    loseReceipts: () => void (losesReceipts = true),
     /** Keeps requests from reaching their threads until the returned function runs. */
     holdRequests() {
       const { promise, resolve } = Promise.withResolvers<void>();

@@ -7,87 +7,19 @@ import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
+import { count, laneOf, MAC, note, session } from "./chat-lane-fixture.ts";
 import { reset } from "./main-conversation-fixture.ts";
-import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { everyCommit } from "./test-support.ts";
-import { CARDS, type Step, startTypedWork, write } from "./typed-work-fixture.ts";
+import { write } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
-const MAC = "mac";
-const count = (text: string, words: string) => text.split(words).length - 1;
 const laneRequests = (ledger: Ledger) =>
   ledger.database
     .query<{ n: number }, []>("SELECT count(*) AS n FROM task_dispatches WHERE lane = 'chat'")
     .get()!.n;
-const laneOf = (ledger: Ledger, commandId: string) =>
-  ledger.taskDispatchForCommand(commandId)!.lane;
-
-/** A helper that notes something. The request goes on without it after a second. */
-const note = (text: string): Step => [
-  "spawn_agent",
-  { task_name: text, message: `Note ${text}`, plugins: ["messenger"], timeout_ms: 1_000 },
-];
-
-async function session({ isOn = true, isWithheld = false } = {}) {
-  const chatLane = { isOn };
-  const work = await startTypedWork(
-    {
-      openAiRealtime: new FakePhoneRealtime(),
-      isSessionExcludedFromHindsight: () => isWithheld,
-    },
-    chatLane,
-  );
-  /** On an app that can show every card. */
-  const owner = () => work.owner(MAC, undefined, { ...CARDS, chatApprovalCards: 1 });
-  const endings = () => outcomes(work.ledger, MAC).length;
-  const helpers = () =>
-    work.ledger.database
-      .query<{ id: string; name: string; status: string }, []>(
-        "SELECT agent_id AS id, task_name AS name, status FROM brain_subagents ORDER BY created_at",
-      )
-      .all();
-  const typed = async (words: string, says: string, steps: Step[] = []) => {
-    const { say } = await owner();
-    return say(crypto.randomUUID(), words, [], [...steps, { says }]);
-  };
-  const begin = async () => {
-    const { socket } = await owner();
-    await openCall(work.runtime, MAC, socket.epoch);
-    return {
-      socket,
-      hangUp: () =>
-        openAiCall(work.runtime, "DELETE", { sessionId: MAC, connectionEpoch: socket.epoch }),
-    };
-  };
-  return {
-    ...work,
-    work,
-    chatLane,
-    helpers,
-    begin,
-    owner,
-    /** Sends the owner's words, and returns the last request with all that the thread then holds. */
-    typed: async (...words: Parameters<typeof typed>) => (await typed(...words)).at(-1)!.text,
-    /** The same for work that a call asks for. */
-    async onCall(instruction: string, says: string, steps: Step[] = []) {
-      const { hangUp } = await begin();
-      const ended = endings();
-      work.follow([...steps, { says }]);
-      await work.runtime.handleOpenAiFunctionCall({
-        voiceSessionId: MAC,
-        providerSessionId: `rtc_${MAC}`,
-        providerCallId: crypto.randomUUID(),
-        name: "delegate_to_operator",
-        instruction,
-      });
-      await until(() => endings() > ended);
-      await hangUp();
-      return work.requests.at(-1)!.text;
-    },
-  };
-}
 
 describe("what one thread has", () => {
   test("is told to the other once, also after a restart", async () => {

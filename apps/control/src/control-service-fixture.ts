@@ -71,7 +71,8 @@ export function toolService(
     afterCommit(command, _result, scope) {
       if (scope) scopes.set(command.sessionId, scope);
     },
-    activeToolDispatch: (sessionId) => scopes.get(sessionId),
+    activeToolDispatches: (sessionId) =>
+      [scopes.get(sessionId)].filter((scope) => scope !== undefined),
     ...options,
     onError: failOnUnjudgedTool(options.onError),
   });

@@ -64,6 +64,9 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 
 const each = (texts: readonly string[]) => texts.map((text) => `«${text}»`).join("; ");
 
+const stopped = (what = "") =>
+  `Algo que quería parar ya ha parado, y todavía no lo sabe. Lo que ya había hecho, hecho queda.${what && ` Era esto: «${what}»`}`;
+
 const ES_ES_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
     `Un código o un número que acabas de decir te ha salido mal, aunque lo tenías bien. Lo que querías decir: «${said}» Lo que se ha oído: «${heard}» El que hay que arreglar: «${code}» Puede que estén apuntando el que no es, así que corrígelo ahora con tus palabras, como cuando te das cuenta de que se te ha trabado la lengua. Si ya lo tienen bien, déjalo.`,
@@ -196,8 +199,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", luego ",
   busySound:
     "Mientras esperas este resultado, prueba a tararear bajito o a hacer otro sonidito suave de estar pensando, y luego guarda silencio.",
-  stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
-    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor === "answer" ? "Está esperando que ella responda a su pregunta. " : waitsFor ? "Algo de esto espera a que ella lo apruebe, y solo eso está parado. Lo demás puede seguir en marcha. " : ""}${step && waitsFor !== "answer" ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides.`,
+  stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
+    `Esto empezó hace ${seconds} segundos y todavía no hay resultado. ${waitsFor === "answer" ? "Está esperando que ella responda a su pregunta. " : waitsFor ? "Algo de esto espera a que ella lo apruebe, y solo eso está parado. Lo demás puede seguir en marcha. " : ""}${step && waitsFor !== "answer" ? `El último paso, empezado hace ${step.seconds} segundos: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `Esto ya lo recibiste hace ${sameSince} segundos y desde entonces no has recibido nada más nuevo sobre ello. `}Hace un rato que nadie dice nada. ${isMoreOpen ? "Las notas silenciosas justo anteriores son sobre otra cosa que quizá aún esperan oír, y eso no tiene que esperar a este resultado. Qué sacas de todo esto, si sacas algo, lo decides tú." : "Otro sonidito, una palabra sobre cómo va, o cualquier otra cosa: tú decides."}`,
   registerPrefix: "Guía de tono, sustituyendo cualquier guía de tono anterior:",
   registerLines: {
     flirting:
@@ -267,6 +270,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "No ha dado un sí claro a guardar la petición para más tarde. No se ha reservado nada. Pide una aclaración una vez.",
+  stopUnclear:
+    "Quiere que se pare algo y no está claro a cuál de las cosas de abajo se refiere. No se ha parado nada y todo sigue en marcha. Pregúntale cuál, o si se refiere a todo.",
+  stopElsewhere: (canCancelThere) =>
+    `Al menos una de las cosas que quiere parar la pidió en otro dispositivo, como muestra la lista de abajo. Esta llamada no puede pararla, así que sigue en marcha. Díselo${canCancelThere ? ", y dile que puede pararla con Cancelar en la aplicación de Overseer de ese dispositivo" : ""}. Nunca digas que se ha parado.`,
   acknowledged: {
     steered: "Su añadido se ha pasado al trabajo en curso.",
     steer_refused:
@@ -283,6 +290,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "El trabajo que te ha pedido cancelar ya ha terminado. Cómo ha terminado se te comunica aparte, y esa es toda la respuesta. No hace falta una respuesta aparte.",
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
+    stopped: stopped(),
   },
   notWork:
     "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",
@@ -412,6 +420,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     completedRest: (summary) => `El resto del resultado ya está: ${summary}`,
     lastPart: (parts, text) =>
       `Este resultado ha llegado en ${parts} partes, y las notas silenciosas justo anteriores son su comienzo, no contexto aparte. Última parte: ${text}`,
+    partsBefore: (parts, requests) =>
+      `Ha llegado un resultado sobre una o varias de sus peticiones (${each(requests)}). Son ${parts} partes, y son las notas silenciosas justo anteriores. Ninguna es contexto aparte.`,
     cameWhileTalking: (about) => `Esto te ha llegado mientras todavía estaban hablando: «${about}»`,
     notHeardYet: (about) =>
       `Por lo que consta en esta llamada, todavía no te han oído decir esto: «${about}»`,
@@ -423,8 +433,10 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     leftToHer: (note) =>
       `Esto se te dejó a ti, y por lo que consta en esta llamada aún no te has ocupado: «${note}»`,
     maybeLeftToHer: (note) => `Esto se te dejó a ti. Puede que ya te hayas ocupado: «${note}»`,
-    stillOpen: (note) =>
-      `Esto llegó hace un rato y ya lo has leído. Sigue pendiente y no corre prisa. ${note}`,
+    stillOpen: (note, isAsked) =>
+      `Esto llegó hace un rato y ya lo has leído. Sigue pendiente${isAsked ? "" : " y no corre prisa"}. ${note}`,
+    older: (seconds) =>
+      `Esto se te dio ${ago("es-ES", seconds)}. Si algo que se te dio después dice otra cosa, vale lo posterior.`,
     severalOpen:
       "Las notas que siguen son sobre varias cosas que quizá todavía le falten. Son para que elijas, no para leerlas en voz alta. Qué importa ahora y cómo lo dices es cosa tuya.",
     saidOtherwise: (said) =>
@@ -454,6 +466,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     failedNoReason: "Ha fallado y no se volverá a intentar. No se ha dado ningún motivo.",
     finishedBefore: (parts) => `Antes de que fallara ya había llegado esto: ${parts}`,
     cancelled: "Ese trabajo se ha cancelado. No habrá más resultados.",
+    stopped,
     unavailable:
       "Dile brevemente que no has podido empezarlo ahora mismo. Pregúntale si quiere que guardes la petición y lo intentes cuando puedas. Espera un sí claro.",
     partial: (summary) => `Ya está parte del resultado y el resto se sigue trabajando: ${summary}`,

@@ -101,13 +101,13 @@ function createFixture() {
   };
   const sources: WorkGraphSources = {
     getThreadGeneration: () => state.threadGeneration,
-    getForegroundTask: () => state.foreground,
+    listForegroundTasks: () => (state.foreground ? [state.foreground] : []),
     listSubagents: () => state.subagents,
     listCodingThreads: () => state.codingThreads,
     listRoutineRuns: () => state.routineRuns,
     listPendingApprovals: () => state.approvals,
     listPendingDrafts: () => state.drafts,
-    getNodeReplStatus: () => state.nodeRepl,
+    listNodeRepls: () => (state.nodeRepl ? [state.nodeRepl] : []),
   };
   return { state, sources };
 }
@@ -218,6 +218,25 @@ test("snapshot builds the deterministic parent-child work tree and summary", () 
   expect(order.indexOf("draft:draft-1")).toBeLessThan(order.indexOf("node_repl:sess-1"));
 
   expect(projector.snapshot("sess-1")).toEqual(snapshot);
+  projector.close();
+});
+
+test("a helper of a thread with no request at work belongs under the session", () => {
+  const { state, sources } = createFixture();
+  Object.assign(state.foreground!, { thread: 4 });
+  state.subagents = [
+    { ...state.subagents[0]!, agentId: "of-the-call", threadGeneration: 4, thread: 4 },
+    { ...state.subagents[0]!, agentId: "of-the-chat", threadGeneration: 4, thread: 5 },
+  ];
+  const projector = new WorkGraphProjector(sources);
+  const parents = projector
+    .snapshot("session-1")
+    .nodes.filter(({ kind }) => kind === "subagent")
+    .map(({ id, parentId }) => [id, parentId]);
+  expect(Object.fromEntries(parents)).toEqual({
+    "subagent:of-the-call": "task:task-1",
+    "subagent:of-the-chat": "session:session-1",
+  });
   projector.close();
 });
 

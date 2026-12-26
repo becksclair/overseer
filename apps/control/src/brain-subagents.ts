@@ -427,6 +427,10 @@ type LiveSubagent = {
   files: boolean;
   /** The row of its last run, if it files results. */
   runId?: number | undefined;
+  /** The request that gave it its present instruction. It belongs to that one alone. */
+  taskId?: string | undefined;
+  /** Names its present instruction, as the same worker can be given another one later. */
+  jobId?: string;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -990,6 +994,21 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
+  /** What a worker is at now, and the request that gave it that, if known. */
+  jobOf(agentId: string): { id: string; taskId: string | undefined } | undefined {
+    const live = this.#live.get(agentId);
+    return live?.activeRun && live.jobId !== undefined
+      ? { id: live.jobId, taskId: live.taskId }
+      : undefined;
+  }
+
+  /** Resolves once no worker is at work for this request any more. */
+  async whenDone(taskId: string): Promise<void> {
+    await Promise.allSettled(
+      [...this.#live.values()].map((live) => (live.taskId === taskId ? live.activeRun : undefined)),
+    );
+  }
+
   /** The request does something else first, or is over. Returns whether it had waited for any. */
   goesOn(taskId: string): boolean {
     return this.#awaited.delete(taskId);
@@ -1325,24 +1344,43 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Abort the subagent turns that one thread of a session runs, without closing the subagents.
-   * Those in `except` go on, also if a tool call that waits for them is cut off.
+   * Abort the subagent turns that one thread of a session runs for a request, without closing the
+   * subagents. Those in `except` go on, also if a tool call that waits for them is cut off.
    */
   async abortActive(
     voiceSessionId: string,
     threadGeneration: number,
+    taskId: string,
     except: ReadonlySet<Promise<void>> = new Set(),
   ): Promise<number> {
     for (const run of except) this.#outlivesWait.add(run);
     const active = [...this.#live.values()].filter(
-      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation }) =>
+      ({ activeRun, closing, voiceSessionId: session, threadGeneration: generation, taskId: of }) =>
         session === voiceSessionId &&
         generation === threadGeneration &&
+        // One that nobody can tell the request of is stopped too.
+        (of ?? taskId) === taskId &&
         !closing &&
         activeRun &&
         !except.has(activeRun),
     );
     if (active.length === 0) return 0;
+    await this.#stop(voiceSessionId, active);
+    return active.length;
+  }
+
+  /**
+   * Stops one worker by itself, as its request has ended. `jobId` is what it was at, so a worker
+   * that has begun something else since goes on. `mayStopIn` is asked of its session. Returns what
+   * resolves once it has stopped, or undefined if nobody is at that any more.
+   */
+  stop(jobId: string, mayStopIn: (voiceSessionId: string) => boolean): Promise<void> | undefined {
+    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
+    if (!live?.activeRun || live.closing || !mayStopIn(live.voiceSessionId)) return;
+    return this.#stop(live.voiceSessionId, [live]);
+  }
+
+  async #stop(voiceSessionId: string, active: readonly LiveSubagent[]): Promise<void> {
     await Promise.allSettled(
       active.map(async (entry) => {
         await this.#abortTurn(entry);
@@ -1350,7 +1388,6 @@ export class BrainSubagentCoordinator {
       }),
     );
     this.#notifyChanged(voiceSessionId);
-    return active.length;
   }
 
   /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */
@@ -2519,7 +2556,9 @@ export class BrainSubagentCoordinator {
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
-          if (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun))
+          // One that an earlier request gave its instruction goes on, and so does its card.
+          const isOfThis = (entry.taskId ?? taskId) === taskId;
+          if (isOfThis && (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun)))
             void this.#abortTurn(entry);
         }
       }
@@ -2568,6 +2607,7 @@ export class BrainSubagentCoordinator {
         : request;
     const runId = live.files ? this.results.begin(live, details) : undefined;
     live.runId = runId;
+    live.taskId = details.taskId;
     const tools =
       runId === undefined
         ? live.pluginRuntime?.binding
@@ -2581,6 +2621,7 @@ export class BrainSubagentCoordinator {
     this.#notifyChanged(live.voiceSessionId);
 
     const commandId = `subagent-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`;
+    live.jobId = commandId;
     let run!: Promise<void>;
     run = (async () => {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;

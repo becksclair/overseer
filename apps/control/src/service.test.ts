@@ -1320,7 +1320,7 @@ describe("control service", () => {
       enrollTestDevice(ledger, deviceId, "p".repeat(43), "Test phone");
       const service = createControlService({
         ledger,
-        activeToolDispatch: activeDeviceTask,
+        activeToolDispatches: () => [activeDeviceTask()],
         authenticate: (request) =>
           request.headers.get("authorization") === "Bearer phone"
             ? { kind: "device", deviceId }
@@ -1588,7 +1588,7 @@ describe("control service", () => {
     let firstResume = true;
     const service = createControlService({
       ledger,
-      activeToolDispatch: activeDeviceTask,
+      activeToolDispatches: () => [activeDeviceTask()],
       prepareSession: async () => ({
         async commit() {
           if (firstResume) {
@@ -3872,7 +3872,7 @@ test("Apparition binds reads and approval-gated clicks to the connected desktop 
   const outcome = { trust: "untrusted" as const, text: "", isError: false, durationMs: 1 };
   let active = false;
   const service = createControlService({
-    activeToolDispatch: () => (active ? { taskId: "unrelated", dispatchId: "other" } : undefined),
+    activeToolDispatches: () => (active ? [{ taskId: "unrelated", dispatchId: "other" }] : []),
     prepareSession: async () => ({ commit() {}, rollback() {} }),
     authenticate: (req) =>
       req.headers.has("x-test-device") ? { kind: "device", deviceId: "mobile" } : { kind: "admin" },

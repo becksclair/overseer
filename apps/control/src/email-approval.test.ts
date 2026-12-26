@@ -832,7 +832,7 @@ test("a job only waits for the owner once none of its workers can go on without 
 });
 
 /** A worker whose email waits on its card, and a way to use the helper tools on it. */
-async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
+async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>, taskId?: string) {
   const found = `<untrusted_data_${"a".repeat(32)} source="portable-mcp">"Found"`;
   const read = {
     role: "toolResult",
@@ -848,7 +848,7 @@ async function waitingSender(mail: Awaited<ReturnType<typeof mailbox>>) {
     if (turn === 1) await tools!.invoke("codemode", { code: send }, { toolCallId: "send" });
     return "done";
   });
-  const binding = coordinator.bind(mail.binding);
+  const binding = coordinator.bind({ ...mail.binding, ...(taskId && { taskId }) });
   const call = async (name: string, args: Record<string, unknown>) =>
     (await binding.invoke(name, args, { toolCallId: crypto.randomUUID() })) as {
       kind: string;
@@ -975,11 +975,34 @@ test("a call that took the card away and then could not go on still says that it
   }
 });
 
+test("a cancelled request that only waited for a worker leaves it and its card alone", async () => {
+  await using mail = await mailbox();
+  const { coordinator, target, card } = await waitingSender(mail, "task-1");
+  const cancelled = new AbortController();
+  try {
+    const waiting = coordinator
+      .bind({ ...mail.binding, taskId: "task-2" })
+      .invoke(
+        "wait_agent",
+        { targets: [target] },
+        { toolCallId: "wait", signal: cancelled.signal },
+      );
+    cancelled.abort();
+    expect(await waiting).toMatchObject({ data: { agents: [{ status: "running" }] } });
+    mail.answer(card.approvalId, "approve");
+    await coordinator.whenDone("task-1");
+    expect(mail.changes.map((change) => change.state)).not.toContain("withdrawn");
+    expect(mail.state.sent).toEqual(["v1"]);
+  } finally {
+    await coordinator.close();
+  }
+});
+
 test("the owner's cancel still takes the card away", async () => {
   await using mail = await mailbox();
   const { coordinator, card } = await waitingSender(mail);
   try {
-    await coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration);
+    await coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration, "task-1");
     expect(mail.changes.map((change) => change.state)).toEqual(["waiting", "withdrawn"]);
     expect(() => mail.answer(card.approvalId, "approve")).toThrow("stale");
     expect(mail.state.sent).toEqual([]);
@@ -1009,7 +1032,11 @@ test("a worker interrupted while an approved email goes out still learns that it
     const card = await mail.card();
     mail.answer(card.approvalId, "approve");
     await started.promise;
-    const stopped = coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration);
+    const stopped = coordinator.abortActive(
+      mail.binding.sessionId,
+      mail.binding.threadGeneration,
+      "task-1",
+    );
     expect(mail.state.sent).toEqual([]);
     delivered.resolve();
     await stopped;
@@ -1107,7 +1134,11 @@ test("stopping a worker withdraws the next card, even after an approved email we
       return card.approvalId !== first.approvalId && card;
     }, "the card for the second email");
 
-    const stopped = coordinator.abortActive(mail.binding.sessionId, mail.binding.threadGeneration);
+    const stopped = coordinator.abortActive(
+      mail.binding.sessionId,
+      mail.binding.threadGeneration,
+      "task-1",
+    );
     expect(() => mail.answer(second.approvalId, "approve")).toThrow("stale");
     await stopped;
     expect(mail.state.sent).toEqual(["v1"]);

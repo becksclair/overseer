@@ -6681,7 +6681,7 @@ async function checkDesktopBrainRead(name: string) {
     afterCommit(_command, _result, current) {
       scope = current;
     },
-    activeToolDispatch: (id) => (scope?.sessionId === id ? scope : undefined),
+    activeToolDispatches: (id) => (scope?.sessionId === id ? [scope] : []),
     portableRead: {
       bind: () => ({
         tools: [{ name, description: "Collision", inputSchema: z.strictObject({}) }],

@@ -735,6 +735,8 @@ export class PluginApprovals {
       ownerReturns?: () => boolean;
       /** Whether what needs no card goes on although the turn is over. */
       goesOn?: () => boolean;
+      /** Waits until no request of the other lane has a card up. */
+      turn?: (signal: AbortSignal) => Promise<void>;
       /** How far the request has come. A follow-up of Overseer's own does nothing twice. */
       progress?: () => RequestProgress;
       onDecision?: (entry: {
@@ -855,6 +857,7 @@ export class PluginApprovals {
         const now = screen(display);
         return now === "no_screen" && options.ownerReturns?.() ? "ready" : now;
       };
+      if (options.turn) await options.turn(signal);
       const ready = this.#pending.has(session) ? "busy" : look();
       // A job that goes on after a hang-up learns that the owner has no screen, not that it is over.
       if (!signal.aborted && ready !== "ready") return settle(ready);
@@ -926,7 +929,6 @@ export class PluginApprovals {
         sendsMessage: withMessage,
         ...(to && { to }),
       };
-      const others = this.cards(session, threadGeneration);
       const since = Date.now();
       const shown: OwnerCard = { ...about, matches, at: since, since, state: "waiting" };
       // What was done before the card went up, the owner knew when they asked for it again.
@@ -982,7 +984,11 @@ export class PluginApprovals {
             if (isOwn && !shown.cutOff) shown.told = { state: result, at: now };
             // Before the call can start, so that a stop from here on cannot lose it.
             this.#save(shown, "add");
-          } else this.#cards.set(session, [...others]);
+          } else
+            this.#cards.set(
+              session,
+              this.#cards.get(session)!.filter((card) => card !== shown),
+            );
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();
@@ -1028,7 +1034,14 @@ export class PluginApprovals {
           finish,
         };
         this.#pending.set(session, pending);
-        this.#cards.set(session, [...others, shown]);
+        // Those of the other lane stay as well. What was before a Reset is let go of here.
+        const goesOn = this.ledger.currentGenerations(session);
+        this.#cards.set(session, [
+          ...(this.#cards.get(session) ?? []).filter((card) =>
+            goesOn.includes(card.threadGeneration),
+          ),
+          shown,
+        ]);
         signal.addEventListener("abort", withdraw, { once: true });
         refresh();
         report("waiting");

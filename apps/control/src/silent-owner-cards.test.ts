@@ -5,6 +5,7 @@
 import { expect, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { until } from "@overseer/test-support";
+import { inBothLanes } from "./test-support.ts";
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
@@ -40,7 +41,7 @@ async function owner(
   let askOnCard: Parameters<OutboundErrandToolBindingFactory>[0]["refusedOnCard"];
   const fixture = toolService(
     {
-      nodeRepl: { available: true, bind: () => tools(["js"], reached) } as never,
+      nodeRepl: inBothLanes({ available: true, bind: () => tools(["js"], reached) }) as never,
       isPhoneCallSession: () => isPhoneCall,
       phoneCallBinding: () => tools(["send_dtmf"], reached),
       outboundErrandTool: (input) => {

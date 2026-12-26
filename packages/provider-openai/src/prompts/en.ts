@@ -55,7 +55,9 @@ export type AcknowledgedStatus =
   | "cancellation_requested"
   /** The work ended before the receipt for the cancel was written. */
   | "cancellation_settled"
-  | "cancellation_refused";
+  | "cancellation_refused"
+  /** No result comes of it on this call, so nothing else tells that it is over. */
+  | "stopped";
 
 export type WaitingStatus = "offered" | "queued";
 
@@ -84,6 +86,8 @@ export type FunctionOutputPrompts = {
   readonly completedRest: (summary: string) => string;
   /** The part of a long result that is given to say. The parts before it went in silently. */
   readonly lastPart: (parts: number, text: string) => string;
+  /** The same for one on several requests, where the last part would pass for all of it. */
+  readonly partsBefore: (parts: number, requests: readonly string[]) => string;
   readonly cameWhileTalking: (about: string) => string;
   readonly notHeardYet: (about: string) => string;
   /** Nothing shows for certain whether she told it, or all of it. */
@@ -95,8 +99,13 @@ export type FunctionOutputPrompts = {
   /** The same of a note that was left for her and is not for them to hear. */
   readonly leftToHer: (note: string) => string;
   readonly maybeLeftToHer: (note: string) => string;
-  /** Goes with either of these once it has been open for long. She has read it before. */
-  readonly stillOpen: (note: string) => string;
+  /**
+   * Goes with either of these once it has been open for long. She has read it before. `isAsked`
+   * says that they asked for it and, as far as is known, still want to know.
+   */
+  readonly stillOpen: (note: string, isAsked: boolean) => string;
+  /** Goes ahead of any of these once she was given something newer. */
+  readonly older: (seconds: number) => string;
   /** Goes ahead of several notes that she is given to say something of. */
   readonly severalOpen: string;
   /** Goes ahead of a result that proves wrong what she had said. */
@@ -119,6 +128,8 @@ export type FunctionOutputPrompts = {
   /** Goes ahead of a failure: parts of the result that had come in by then. */
   readonly finishedBefore: (parts: string) => string;
   readonly cancelled: string;
+  /** The job in the owner's words, if the call may say it. */
+  readonly stopped: (what: string) => string;
   readonly unavailable: string;
   readonly partial: (summary: string) => string;
   readonly answerRefused: string;
@@ -162,6 +173,8 @@ export type WorkState = {
   waitsFor?: "answer" | "approval";
   /** So many seconds ago she was given the same, and nothing else since. */
   sameSince?: number;
+  /** She was just reminded of something besides it that they still wait to hear. */
+  isMoreOpen?: true;
 };
 
 export type OpenAiLivePrompts = {
@@ -228,6 +241,10 @@ export type OpenAiLivePrompts = {
   readonly contextSnapshotHeader: string;
   readonly waitingState: Readonly<Record<WaitingStatus, string>>;
   readonly offerUnclear: string;
+  /** She wants something stopped, and several things run. Followed by what is open. */
+  readonly stopUnclear: string;
+  /** What she wants stopped is not in reach of the call. Followed by what is open. */
+  readonly stopElsewhere: (canCancelThere: boolean) => string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
   /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
@@ -310,16 +327,19 @@ export function ago(locale: string, seconds: number): string {
     : inWords.format(-Math.round(hours / 24), "day");
 }
 
-/** Splits after a sentence or line where it can, and never drops or changes any text. */
+/**
+ * Splits after a sentence or line where it can, and never drops or changes any text. Each part has
+ * at least one character, however little room there is.
+ */
 export function splitText(text: string, maxBytes: number): string[] {
   const parts: string[] = [];
   let rest = text;
-  while (byteLength(rest) > maxBytes) {
+  while (rest && byteLength(rest) > maxBytes) {
     let end = 0;
     let size = 0;
     for (const character of rest) {
       size += byteLength(character);
-      if (size > maxBytes) break;
+      if (size > maxBytes && end) break;
       end += character.length;
     }
     const head = rest.slice(0, end);
@@ -385,6 +405,9 @@ function desktopHostFacts(label: DesktopHostLabelInput, prompts: OpenAiLivePromp
 }
 
 const each = (texts: readonly string[]) => texts.map((text) => `“${text}”`).join("; ");
+
+const stopped = (what = "") =>
+  `Something she wanted stopped has now stopped, and she has not been told. What it had already done stays done.${what && ` It was this: “${what}”`}`;
 
 const EN_PROMPTS: OpenAiLivePrompts = {
   codeSlip: ({ said, code, heard }) =>
@@ -520,8 +543,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   taskSequenceJoiner: ", then ",
   busySound:
     "While you wait for this result, try a little hum or another soft thinking sound, then go quiet.",
-  stillWorking: ({ seconds, step, waitsFor, sameSince }) =>
-    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. Another little sound, a word on where it stands, or something else: that is up to you.`,
+  stillWorking: ({ seconds, step, waitsFor, sameSince, isMoreOpen }) =>
+    `This was started ${seconds} seconds ago and there is no result yet. ${waitsFor === "answer" ? "It is waiting for her answer to its question. " : waitsFor ? "Something in it waits for her approval, and only that is held up. Anything else in it can still be under way. " : ""}${step && waitsFor !== "answer" ? `The latest step, started ${step.seconds} seconds ago: ${JSON.stringify(step.text)}. ` : ""}${sameSince === undefined ? "" : `You were already given this ${sameSince} seconds ago, and you have been given nothing newer on it since. `}Nobody has said anything for a while. ${isMoreOpen ? "The silent notes just before this one are on something else that they may still wait to hear, and that need not wait for this result. Which of all this you bring up, if any, is up to you." : "Another little sound, a word on where it stands, or something else: that is up to you."}`,
   registerPrefix: "Tone guidance, replacing any earlier tone guidance:",
   registerLines: {
     flirting:
@@ -590,6 +613,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
+  stopUnclear:
+    "She wants something stopped, and it is not clear which of the things below she means. Nothing was stopped, and all of it goes on. Ask her which one, or whether she means all of it.",
+  stopElsewhere: (canCancelThere) =>
+    `At least one thing she wants stopped was asked for on another device, as the list below shows. This call cannot stop it, so it goes on. Tell her that${canCancelThere ? ", and that Cancel in the Overseer app on that device stops it" : ""}. Never say that it was stopped.`,
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:
@@ -606,6 +633,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_settled:
       "The work she asked you to cancel has already ended. How it ended is told to you separately, and that is the whole answer. No separate reply.",
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
+    stopped: stopped(),
   },
   notWork:
     "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
@@ -728,6 +756,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     completedRest: (summary) => `The rest of the result is in: ${summary}`,
     lastPart: (parts, text) =>
       `This result came in ${parts} parts, and the silent notes just before this one are its beginning, not background. Its last part: ${text}`,
+    partsBefore: (parts, requests) =>
+      `A result is in on one or more of their requests (${each(requests)}). It came in ${parts} parts, which are the silent notes just before this one. None of them is background.`,
     cameWhileTalking: (about) => `This reached you while they were still talking: “${about}”`,
     notHeardYet: (about) =>
       `As far as this call shows, they have not heard this from you yet: “${about}”`,
@@ -740,8 +770,10 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `This was left for you to deal with, and as far as this call shows you have not yet: “${note}”`,
     maybeLeftToHer: (note) =>
       `This was left for you to deal with. You may have done so already: “${note}”`,
-    stillOpen: (note) =>
-      `This came a while ago, and you have read it before. It is still open, and nothing hurries it. ${note}`,
+    stillOpen: (note, isAsked) =>
+      `This came a while ago, and you have read it before. It is still open${isAsked ? "" : ", and nothing hurries it"}. ${note}`,
+    older: (seconds) =>
+      `You were given this ${ago("en", seconds)}. Where something that you were given later says otherwise, the later one holds.`,
     severalOpen:
       "The notes that follow are on several things that they may still be missing. They are for you to choose from, not to read out. What matters now and how you say it is up to you.",
     saidOtherwise: (said) =>
@@ -771,6 +803,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     failedNoReason: "It failed, and it will not be tried again. No reason was given.",
     finishedBefore: (parts) => `Before it failed, this much had come in: ${parts}`,
     cancelled: "That work was cancelled. Nothing more will come of it.",
+    stopped,
     unavailable:
       "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
     partial: (summary) =>
