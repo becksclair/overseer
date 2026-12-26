@@ -262,8 +262,6 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "No ha dado un sí claro a guardar la petición para más tarde. No se ha reservado nada. Pide una aclaración una vez.",
-  cancelUnclear:
-    "Sus palabras pueden significar que quiere parar el trabajo que pidió, pero también pueden responder a otra cosa que le dijiste antes. Nadie puede saber cuál de las dos, así que no se ha parado nada y el trabajo sigue como estaba. Si puede que se refiriera al trabajo, pregúntale si quiere que se pare.",
   acknowledged: {
     steered: "Su añadido se ha pasado al trabajo en curso.",
     steer_refused:

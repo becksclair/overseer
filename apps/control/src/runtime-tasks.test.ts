@@ -36,10 +36,15 @@ import {
   type PortableMcpCallAuthorization,
 } from "./portable-mcp-pool.ts";
 import { startBoundSession, t3Ledger } from "./test-support.ts";
-import { AcknowledgementFailed } from "@overseer/provider-openai";
+import {
+  AcknowledgementFailed,
+  type FunctionCall,
+  HIDDEN_QUESTION,
+} from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
 import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
+import { REPLY_NOT_SHOWN } from "./source-labels.ts";
 import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -507,6 +512,15 @@ test("a late result that no call was up for limits none after a Reset", async ()
     await job.close();
   }
 });
+
+/** T3 reads nothing but the words, so what is known of them goes with them. */
+const known = (...since: string[]) =>
+  `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}\nSaid on the call: ${JSON.stringify([
+    { role: "assistant", text: HIDDEN_QUESTION },
+    { role: "user", text: "Let me think." },
+    { role: "assistant", text: REPLY_NOT_SHOWN },
+    ...since.map((text) => ({ role: "assistant", text })),
+  ])}`;
 
 describe("sending work back to the operator", () => {
   test("a Brain retry cannot overtake the addition already resolving when the first run fails", async () => {
@@ -3615,39 +3629,60 @@ describe("sending work back to the operator", () => {
     }
   });
 
-  test("words that may answer a private question of hers answer no question of the work", async () => {
+  test("words that may answer a private question of hers go to the work with what was said since", async () => {
     const operator = new FakeOperator();
-    const { runtime, openAiRealtime, voiceCall, types, close } = await voiceTask(operator);
-    const said = (providerCallId: string, afterHiddenQuestion?: true) =>
+    const { runtime, openAiRealtime, voiceCall, types, close, session } = await voiceTask(
+      operator,
+      {
+        pickAnswers: async () => ["Delete them"],
+      },
+    );
+    const said = (
+      providerCallId: string,
+      of: Pick<FunctionCall, "afterHiddenQuestion" | "isUnclear" | "afterHangUp"> = {},
+    ) =>
       runtime.handleOpenAiFunctionCall({
         ...voiceCall,
         providerCallId,
         name: "steer_operator",
         instruction: "Yes, please.",
-        ...(afterHiddenQuestion && { afterHiddenQuestion }),
+        ...of,
+      });
+    const afterHiddenQuestion = true;
+    const turn = (role: "user" | "assistant", text: string, startMs: number, of = {}) =>
+      runtime.recordVoiceTurn({ ...voiceCall, role, text, startMs, sources: [], ...of });
+    const QUESTION = "Delete the old files?";
+    const asks = (requestId: string) =>
+      operator.emit({
+        kind: "question",
+        eventId: `${requestId}:question`,
+        threadId: "operator-session",
+        requestId,
+        prompt: QUESTION,
+        questions: [{ header: "Delete", question: QUESTION, options: [] }],
+        verbatim: {},
       });
     try {
-      // T3 reads nothing but the words, so what is known of them goes with them.
-      await said("addition", true);
-      expect(operator.actions.at(-1)).toMatchObject({
-        kind: "prompt",
-        text: `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}`,
-      });
+      // What was said before is none of its business, and without a question since there is no need.
+      turn("assistant", "Odile is not well today.", 50);
+      turn("user", "Let me think.", 100, { afterHiddenQuestion });
+      await said("bare", { afterHiddenQuestion });
+      const bare = `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}`;
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: bare });
+      // A call that has looked at something keeps its own words from everyone outside it.
+      turn("assistant", "Shall I throw the shoebox away?", 150, { sources: "kept-out" });
+      await said("kept out", { afterHiddenQuestion });
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: bare });
+      turn("assistant", QUESTION, 200);
+      await said("addition", { afterHiddenQuestion });
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: known(QUESTION) });
       await said("plain addition");
       expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: "Yes, please." });
 
-      operator.emit({
-        kind: "question",
-        eventId: "request-1:question",
-        threadId: "operator-session",
-        requestId: "request-1",
-        prompt: "Delete the old files?",
-        questions: [{ header: "Delete", question: "Delete the old files?", options: [] }],
-        verbatim: {},
-      });
+      asks("request-1");
       await until(() => runtime.activeWork("voice-1")?.waitsFor === "answer");
       const before = { actions: operator.actions.length, types: types() };
-      await said("unclear", true);
+      await said("unclear", { afterHiddenQuestion, isUnclear: true });
       expect(openAiRealtime.outputs.at(-1)).toMatchObject({
         providerCallId: "unclear",
         output: { status: "answer_unclear" },
@@ -3656,8 +3691,13 @@ describe("sending work back to the operator", () => {
       expect(types()).toEqual(before.types);
       expect(runtime.activeWork("voice-1")?.waitsFor).toBe("answer");
 
-      await said("clear");
-      expect(operator.actions.at(-1)).toMatchObject({ kind: "question", requestId: "request-1" });
+      // Without a verdict on them the work decides. She is not sent back to ask again and again.
+      await said("undecided", { afterHiddenQuestion });
+      expect(operator.actions.at(-1)).toMatchObject({
+        kind: "question",
+        requestId: "request-1",
+        answers: [[known(QUESTION)]],
+      });
       expect(openAiRealtime.outputs.at(-1)).toMatchObject({ output: { status: "answered" } });
 
       operatorReply(operator, "result", "Three files");
@@ -3671,9 +3711,14 @@ describe("sending work back to the operator", () => {
         afterHiddenQuestion: true,
       });
       await until(() => operator.actions.at(-1)?.kind === "prompt");
-      expect(operator.actions.at(-1)).toMatchObject({
-        text: `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}`,
-      });
+      expect(operator.actions.at(-1)).toMatchObject({ text: known(QUESTION, REPLY_NOT_SHOWN) });
+
+      // Nobody can ask them again once they have hung up.
+      asks("request-2");
+      await until(() => runtime.activeWork("voice-1")?.waitsFor === "answer");
+      await openAiCall(runtime, "DELETE", { connectionEpoch: session.connectionEpoch });
+      await said("last words", { afterHiddenQuestion, isUnclear: true, afterHangUp: true });
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "question", requestId: "request-2" });
     } finally {
       await close();
     }

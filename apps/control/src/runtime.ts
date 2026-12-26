@@ -180,6 +180,7 @@ import type { FinderScope } from "./finder-files.ts";
 import {
   AcknowledgementFailed,
   HeldByApproval,
+  HIDDEN_QUESTION,
   OPENAI_LIVE_MODEL,
   type LiveGatewayOptions,
 } from "@overseer/provider-openai";
@@ -203,6 +204,7 @@ import type {
   LiveAnalysisTelemetryEvent,
   LiveCallStateSnapshot,
   LiveStandbyChange,
+  LiveTurn,
   LookKind,
   JobJudge,
   NarrationJudge,
@@ -243,6 +245,7 @@ import {
   type SourceKind,
   type SourceLabel,
   type Sources,
+  type TaskSteerTranscriptTail,
 } from "@overseer/protocol";
 import type {
   OperatorAction,
@@ -1047,8 +1050,10 @@ export type OperatorRuntimeOptions = Omit<
     forgetConversation?(voiceSessionId: string): void;
     waitForTurnEligibility?(call: CallIdentity, signal: AbortSignal): Promise<void>;
     setOwnerBriefingCoverage?(call: CallIdentity, areas: readonly OwnerBriefingArea[]): void;
-    /** Whether words that say nothing else may answer what the voice said in private. */
-    isAfterHiddenReply?(voiceSessionId: string): boolean;
+    /** What the voice said last in private on the call, with the turn that came first after it. */
+    lastHiddenReply?(
+      voiceSessionId: string,
+    ): { next?: Pick<LiveTurn, "providerSessionId" | "role" | "startMs"> } | undefined;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       volatile?: boolean;
@@ -1459,6 +1464,14 @@ type LabelledText = { text: string; sources: Sources };
 const forT3 = (text: string, ...notes: (string | false | undefined)[]) =>
   [text, ...notes].filter(Boolean).join("\n\n");
 
+const isSaidByVoice = ({ role, text }: TaskSteerTranscriptTail["items"][number]) =>
+  role === "assistant" && text !== HIDDEN_QUESTION && text !== REPLY_NOT_SHOWN;
+/** For T3, with what the voice has said since that it may read. Without any, the note is enough. */
+const afterHidden = (tail: TaskSteerTranscriptTail | undefined) =>
+  tail?.items.some(isSaidByVoice)
+    ? `${AFTER_HIDDEN_QUESTION}\nSaid on the call: ${JSON.stringify(tail.items)}`
+    : AFTER_HIDDEN_QUESTION;
+
 function promptAction(
   dispatch: TaskDispatch,
   deviceContext: string | undefined,
@@ -1474,7 +1487,7 @@ function promptAction(
       ? dispatch.instruction
       : forT3(
           dispatch.instruction,
-          dispatch.afterHiddenQuestion && AFTER_HIDDEN_QUESTION,
+          dispatch.afterHiddenQuestion && afterHidden(dispatch.transcriptTail),
           background,
         ),
     ...(background !== undefined &&
@@ -5604,7 +5617,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const baseAction = promptAction(
             // Its words and their labels can have changed while it waited.
             claimed.transcriptTail
-              ? { ...claimed, transcriptTail: ledger.transcriptTailNow(claimed.commandId) }
+              ? {
+                  ...claimed,
+                  transcriptTail: ledger.transcriptTailNow(
+                    claimed.commandId,
+                    claimed.afterHiddenQuestion && driverOf(operator.target) !== "brain",
+                  ),
+                }
               : claimed,
             currentTrustTier === "owner" ? deviceContext(claimed.sessionId, operator) : undefined,
             preparedAttachments,
@@ -6438,16 +6457,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
           const isBrain = driverOf(operator.target) === "brain";
-          const unshown = claimed.afterHiddenQuestion && AFTER_HIDDEN_QUESTION;
+          const transcriptTail = claimed.afterHiddenQuestion
+            ? ledger.saidSinceHidden(claimed.sessionId, claimed.providerSessionId, !isBrain)
+            : undefined;
           // Goes with what the request itself was told, which only Brain is.
-          const heard = isBrain ? [HEARD_TOO, unshown].filter(Boolean).join("\n\n") : undefined;
+          const heard = isBrain
+            ? [HEARD_TOO, transcriptTail && AFTER_HIDDEN_QUESTION].filter(Boolean).join("\n\n")
+            : undefined;
           answered = slot.beginSend(currentTask);
           recordTold(currentTask, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
+            transcriptTail?.sources ?? [],
           ]);
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
-            text: isBrain ? claimed.instruction : forT3(claimed.instruction, unshown),
+            text: isBrain
+              ? claimed.instruction
+              : forT3(claimed.instruction, transcriptTail && afterHidden(transcriptTail)),
+            ...(transcriptTail && { transcriptTail }),
             ...(steerOwner
               ? {
                   deviceContext: [deviceContext(claimed.sessionId, operator), heard]
@@ -9189,9 +9216,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
       decide,
       holdTask,
-      isAfterHiddenReply: (sessionId) =>
-        sessionTrustTier(sessionId) === "owner" &&
-        options.openAiRealtime?.isAfterHiddenReply?.(sessionId) === true,
+      lastHiddenReply(sessionId) {
+        if (sessionTrustTier(sessionId) !== "owner") return;
+        const last = options.openAiRealtime?.lastHiddenReply?.(sessionId);
+        const { next } = last ?? {};
+        return (
+          last &&
+          (next
+            ? { hiddenBefore: voiceTurnId(next.providerSessionId, next.role, next.startMs) }
+            : {})
+        );
+      },
       onSession: (session) => {
         // A request may be waiting for this owner.
         drainSoon();
@@ -12991,7 +13026,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         throw new Error("No matching active task to steer");
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
-      if (waiting && call.afterHiddenQuestion) {
+      // After the hang-up nobody can ask again, so the work gets them with what is known of them.
+      if (waiting && call.isUnclear && !call.afterHangUp) {
         await options.openAiRealtime!.sendFunctionOutput({
           voiceSessionId: call.voiceSessionId,
           providerSessionId: call.providerSessionId,
@@ -13003,19 +13039,24 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         return;
       }
       if (waiting) {
-        const said = sanitizedInstruction;
-        const picks = options.pickAnswers
-          ? await options.pickAnswers(
-              {
-                questions: waiting.questions.map((asked) => ({
-                  question: asked.question,
-                  options: asked.options.map((option) => option.label),
-                })),
-                said,
-              },
-              usageForLeg(call.voiceSessionId, call.providerSessionId),
-            )
-          : [];
+        // A label would hide that nobody knows whether the words are an answer to this at all.
+        const transcriptTail = call.afterHiddenQuestion
+          ? ledger.saidSinceHidden(call.voiceSessionId, call.providerSessionId, true)
+          : undefined;
+        const said = forT3(sanitizedInstruction, transcriptTail && afterHidden(transcriptTail));
+        const picks =
+          options.pickAnswers && !transcriptTail
+            ? await options.pickAnswers(
+                {
+                  questions: waiting.questions.map((asked) => ({
+                    question: asked.question,
+                    options: asked.options.map((option) => option.label),
+                  })),
+                  said,
+                },
+                usageForLeg(call.voiceSessionId, call.providerSessionId),
+              )
+            : [];
         if (!isActive(task) || task.question !== waiting) return;
         task.question = undefined;
         // A label alone can lose a condition ("use staging, but keep this a draft").
@@ -13027,6 +13068,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         // Her answer to the worker's question is told to it like an addition.
         recordTold(task, ledger.operatorGeneration(call.voiceSessionId)?.driver, [
           askedSources(ledger.database, call.voiceSessionId, call.providerSessionId),
+          transcriptTail?.sources ?? [],
         ]);
         const isOpen = () => {
           const open = ledger.pendingTaskRequest(task.sessionId, task.taskId);

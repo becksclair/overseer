@@ -1,7 +1,11 @@
 /** What is known of a name that was only heard on a call: as it is written down, and afterwards. */
 import { expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract } from "@overseer/operator-contract";
-import { HIDDEN_QUESTION, type FunctionCall } from "@overseer/provider-openai";
+import {
+  HIDDEN_QUESTION,
+  type FunctionCall,
+  type OpenAiLiveGateway,
+} from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, outcomes, SETTINGS, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
@@ -34,10 +38,10 @@ async function conversation(persona?: string) {
       ...SETTINGS,
       persona_id: persona,
     });
-  let isAfterHiddenReply = false;
+  let lastHiddenReply: ReturnType<OpenAiLiveGateway["lastHiddenReply"]>;
   const { runtime } = await start(ledger, undefined, true, undefined, undefined, {
     openAiRealtime: Object.assign(new FakePhoneRealtime(), {
-      isAfterHiddenReply: (sessionId: string) => sessionId === SESSION && isAfterHiddenReply,
+      lastHiddenReply: (sessionId: string) => (sessionId === SESSION ? lastHiddenReply : undefined),
     }),
   });
   const type = persona ? "resume" : "start";
@@ -75,8 +79,11 @@ async function conversation(persona?: string) {
         sources: [],
         ...of,
       }),
-    /** The voice says something private, or asks something that everybody is shown. */
-    saysInPrivate: (is: boolean) => (isAfterHiddenReply = is),
+    /** The voice says something private. The assistant's turn at `nextMs` is the first one after. */
+    saysInPrivate(nextMs?: number) {
+      const next = { providerSessionId: `rtc_${SESSION}`, role: "assistant" as const };
+      lastHiddenReply = nextMs === undefined ? {} : { next: { ...next, startMs: nextMs } };
+    },
     types(words: string) {
       owner.send(task(SESSION, owner.epoch, `typed-${asked}`, words));
       return told(words);
@@ -156,11 +163,53 @@ test("a yes typed during the call comes with what was said there, if part of it 
   const plain = await typed("Book the ferry");
   expect(plain.known).not.toContain(AFTER_HIDDEN_QUESTION);
   expect(plain.said).not.toContain("Shall I send Nora");
-  talk.saysInPrivate(true);
+  // Nothing was said after it, so it stands last, also if an earlier one has its own place.
+  talk.saysInPrivate();
   const { known, said } = await typed("Yes, please");
   expect(known).toEndWith(AFTER_HIDDEN_QUESTION);
-  expect(said).toContain("Shall I send Nora");
   expect(said).not.toContain("What does that say?");
+  expect(said.indexOf("Shall I send Nora")).toBeGreaterThan(-1);
+  expect(said.indexOf("Shall I send Nora")).toBeLessThan(said.indexOf(HIDDEN_QUESTION));
+
+  // What the voice has asked since stands after it, so the operator can tell what the yes is to.
+  talk.turn("assistant", "Shall I order the lamp?", 300);
+  talk.saysInPrivate(300);
+  const later = await typed("Yes, do");
+  expect(later.known).toEndWith(AFTER_HIDDEN_QUESTION);
+  expect(later.said.split(HIDDEN_QUESTION)).toHaveLength(2);
+  expect(later.said.indexOf(HIDDEN_QUESTION)).toBeLessThan(later.said.indexOf("the lamp"));
+});
+
+test("an addition that may answer something private comes with what was said on the call", async () => {
+  const running = await runningTask();
+  const afterHiddenQuestion = true;
+  const turn = (role: "user" | "assistant", text: string, startMs: number, of = {}) =>
+    running.runtime.recordVoiceTurn({
+      voiceSessionId: SESSION,
+      providerSessionId: `rtc_${SESSION}`,
+      role,
+      text,
+      startMs,
+      sources: [],
+      ...of,
+    });
+  try {
+    turn("assistant", "Shall I read you the small print?", 50);
+    turn("user", "Let me think.", 100, { afterHiddenQuestion });
+    turn("assistant", "Shall I delete the old shopping list?", 200);
+    await running.add("Yes, please.", { afterHiddenQuestion });
+    running.fixture.resume();
+    await until(() => outcomes(running.ledger, SESSION).length === 1);
+    const sent = (words: string) =>
+      running.fixture.requests.find(({ lastUserText }) => lastUserText === words)!;
+    const said = sent("Yes, please.").userBlocks.join();
+    expect(sent("Yes, please.").deviceContext).toEndWith(AFTER_HIDDEN_QUESTION);
+    expect(said.indexOf(HIDDEN_QUESTION)).toBeGreaterThan(-1);
+    expect(said.indexOf(HIDDEN_QUESTION)).toBeLessThan(said.indexOf("Shall I delete the old"));
+    expect(said).not.toContain("small print");
+  } finally {
+    await running.close();
+  }
 });
 
 test.each(["kate-public", "marta-public"])(

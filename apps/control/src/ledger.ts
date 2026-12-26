@@ -564,7 +564,14 @@ type TailPick = {
   isSpoken: boolean;
   /** The words of the request may answer a question that the tail can only name. */
   afterHiddenQuestion?: boolean;
+  /** For words that are no turn: what came first after that, or null if nothing did. */
+  hiddenBefore?: string | null;
 };
+/**
+ * The voice had said something private to the owner before the request, and may have asked. A spoken
+ * one is on record with its place, and for a typed one it is given here.
+ */
+export type AfterHiddenQuestion = true | { hiddenBefore?: string };
 /** As stored. What was read when it was asked for, and what to read again as it is sent. */
 type StoredTail = TaskSteerTranscriptTail & { from?: TailPick };
 
@@ -4630,7 +4637,7 @@ export class Ledger {
       desktop = false,
       needsOwner = false,
       isElsewhere = false,
-      afterHiddenQuestion = false,
+      afterHiddenQuestion,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4639,8 +4646,7 @@ export class Ledger {
       needsOwner?: boolean;
       /** An answer from another device, which was checked. This session may have reconnected since. */
       isElsewhere?: boolean;
-      /** The voice had asked the owner something private right before. */
-      afterHiddenQuestion?: boolean;
+      afterHiddenQuestion?: AfterHiddenQuestion;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -7897,7 +7903,8 @@ export class Ledger {
     callId?: string,
     /** Only what is spoken on the call also gets what was said in it since a Reset. */
     isSpoken = false,
-    afterHiddenQuestion = false,
+    afterHiddenQuestion?: AfterHiddenQuestion,
+    since?: { isOutside: boolean },
   ): StoredTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7934,41 +7941,76 @@ export class Ledger {
       older: eligibleCount - candidates.length,
       ...(callId !== undefined && { callId }),
       isSpoken,
-      ...(afterHiddenQuestion && { afterHiddenQuestion }),
+      ...(afterHiddenQuestion && { afterHiddenQuestion: true }),
+      ...(typeof afterHiddenQuestion === "object" && {
+        hiddenBefore: afterHiddenQuestion.hiddenBefore ?? null,
+      }),
     };
-    return { ...this.readTailInside(sessionId, candidates, from), from };
+    return { ...this.readTailInside(sessionId, candidates, from, since), from };
   }
 
-  /** What the picked turns, newest first, may give to the call that asked, as things stand now. */
+  /**
+   * What was said on a call since the voice last said something private, for running work that is
+   * sent words which may be the answer to either. `isOutside` is for a reader that is no part of the
+   * call, as in `transcriptTailNow`.
+   */
+  saidSinceHidden(
+    sessionId: string,
+    providerSessionId: string,
+    isOutside: boolean,
+  ): TaskSteerTranscriptTail {
+    return this.transaction(() => {
+      const { last_event_sequence } = this.session(sessionId);
+      const callId = this.askingCallId(sessionId, { providerSessionId });
+      const pick = [sessionId, last_event_sequence, callId, true, undefined] as const;
+      const { from: _, ...tail } = this.pickTaskSteerTranscriptTailInside(...pick, { isOutside });
+      return tail;
+    });
+  }
+
+  /**
+   * What the picked turns, newest first, may give to the call that asked, as things stand now. With
+   * `since` only what was said after her last private reply, and to a reader outside the call only
+   * what any later one may read.
+   */
   private readTailInside(
     sessionId: string,
     turns: readonly Turn[],
-    { older, callId }: TailPick,
+    { older, callId: askingId, hiddenBefore: beforeRequest }: TailPick,
+    since?: { isOutside: boolean },
   ): TaskSteerTranscriptTail {
+    const callId = since?.isOutside ? undefined : askingId;
     const hidden = new Set(
       turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
     // Without the line, words that answer such a question read like the answer to the one before. It
     // stands where the reply was, once for all their turns since.
+    const firstSince = (eventId?: string | null) => {
+      const next = eventId ? this.sequenceOf(eventId) : undefined;
+      return next === undefined ? undefined : turns.findLast(({ sequence }) => sequence >= next);
+    };
+    const nextToRequest = firstSince(beforeRequest);
     const isAfterHidden = new Set(
-      turns.flatMap((event) => {
-        if (event.type !== "UserTurnFinal" || !event.payload.afterHiddenQuestion) return [];
-        const { hiddenBefore } = event.payload;
-        const next = hiddenBefore === undefined ? undefined : this.sequenceOf(hiddenBefore);
-        return (next !== undefined && turns.findLast(({ sequence }) => sequence >= next)) || event;
-      }),
+      turns.flatMap((event) =>
+        event === nextToRequest
+          ? event
+          : event.type === "UserTurnFinal" && event.payload.afterHiddenQuestion
+            ? (firstSince(event.payload.hiddenBefore) ?? event)
+            : [],
+      ),
     );
-    const lines = turns.flatMap((event) => {
+    const hiddenLine = { event: undefined, role: "assistant" as const, text: HIDDEN_QUESTION };
+    let lines = turns.flatMap((event) => {
       const isUser = event.type === "UserTurnFinal";
       const line = {
         event: hidden.has(event) ? undefined : event,
         role: isUser ? ("user" as const) : ("assistant" as const),
         text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
       };
-      return isAfterHidden.has(event)
-        ? [line, { event: undefined, role: "assistant" as const, text: HIDDEN_QUESTION }]
-        : [line];
+      return isAfterHidden.has(event) ? [line, hiddenLine] : [line];
     });
+    if (beforeRequest !== undefined && !nextToRequest) lines.unshift(hiddenLine);
+    if (since && lines.includes(hiddenLine)) lines = lines.slice(0, lines.indexOf(hiddenLine) + 1);
     const { maxItems } = TASK_STEER_TRANSCRIPT_TAIL_LIMITS;
     const tail = fitTranscriptTail(
       lines.slice(0, maxItems),
@@ -7994,9 +8036,10 @@ export class Ledger {
 
   /**
    * The transcript that a waiting task takes along. Its turns were picked when it was asked for. Ask
-   * for their words and labels right before sending, since both can have changed since.
+   * for their words and labels right before sending, since both can have changed since. A reader
+   * `outside` the call, on another provider and in a project, gets what `since` gives.
    */
-  transcriptTailNow(commandId: string): TaskSteerTranscriptTail | undefined {
+  transcriptTailNow(commandId: string, isOutside = false): TaskSteerTranscriptTail | undefined {
     const task = this.storedTail(commandId);
     if (!task) return;
     const { from, ...tail } = task.stored;
@@ -8028,7 +8071,7 @@ export class Ledger {
       .map(({ envelope_json }) => parseEventEnvelope(JSON.parse(envelope_json)))
       .filter(isTurn)
       .filter((event) => !cleared.hides(event));
-    return this.readTailInside(task.sessionId, turns, from);
+    return this.readTailInside(task.sessionId, turns, from, isOutside ? { isOutside } : undefined);
   }
 
   /**

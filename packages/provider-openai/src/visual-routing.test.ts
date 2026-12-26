@@ -10,6 +10,7 @@ import {
   type VisualQuestion,
 } from "./index.ts";
 import { FakeSocket } from "./gateway-fixture.ts";
+import type { AnswersTo } from "./intent.ts";
 
 ownClock();
 
@@ -2277,18 +2278,21 @@ describe("ordinary speech on a call that can see the screen", () => {
     const PRIVATE = "It says COBALT. Shall I read you the small print too?";
     const OPEN = "Shall I send Nora that you are coming on Friday?";
     const YES = "Yes, please.";
+    type Intent = "none" | "delegate" | "steer" | "queue" | "cancel";
     type Talk = Awaited<ReturnType<typeof talking>>;
 
     /** She asked about Nora, then looked at something and said `reply` to it. */
     async function talking({
       intent = "delegate",
       answersTo,
+      isSure = true,
       reply = PRIVATE,
       ...options
     }: {
-      intent?: "delegate" | "steer" | "queue" | "cancel";
-      /** What the judge hears the yes to be about, if it is sure. */
-      answersTo?: "itself" | "asked_since";
+      intent?: Intent | (() => Intent);
+      /** What the judge takes the yes to be about. Without one it gives no answer to that. */
+      answersTo?: AnswersTo | (() => AnswersTo | undefined);
+      isSure?: boolean;
       reply?: string;
     } & Pick<NonNullable<Parameters<typeof setupCall>[0]>, "activeTask" | "waitingTask"> = {}) {
       const dropped: string[] = [];
@@ -2299,8 +2303,9 @@ describe("ordinary speech on a call that can see the screen", () => {
           const { text } = dialogue.at(-1)!;
           if (text !== YES) return text.startsWith("What") ? "visual" : "none";
           judged.push(hiddenReply?.before);
-          if (answersTo) hiddenReply?.onAnswersTo(answersTo);
-          return intent;
+          const about = typeof answersTo === "function" ? answersTo() : answersTo;
+          if (about) hiddenReply?.onAnswersTo(about, isSure);
+          return typeof intent === "function" ? intent() : intent;
         },
         judgeBackground: async () => false,
         onRequestDropped: ({ text }) => dropped.push(text),
@@ -2322,18 +2327,23 @@ describe("ordinary speech on a call that can see the screen", () => {
         // Its judge has it.
         await Bun.sleep(40);
       };
+      /** They ask about what the camera shows, and she says this to it. */
+      const looks = async (words: string) => {
+        const { length } = visualQuestions;
+        await they("What does that say?");
+        gateway.deliverVisualAnswer({
+          voiceSessionId: "sess-vis",
+          providerSessionId: "live_vis_1",
+          turnId: (await until(() => visualQuestions[length])).turnId,
+          summary: "COBALT",
+        });
+        await she(words);
+      };
       await she(OPEN);
-      await they("What does that say?");
-      const { turnId } = await until(() => visualQuestions[0]);
-      gateway.deliverVisualAnswer({
-        voiceSessionId: "sess-vis",
-        providerSessionId: "live_vis_1",
-        turnId,
-        summary: "COBALT",
-      });
-      await she(reply);
+      await looks(reply);
       return {
         ...call,
+        looks,
         dropped,
         judged,
         says,
@@ -2423,6 +2433,11 @@ describe("ordinary speech on a call that can see the screen", () => {
         say(socket, "input", YES, 100);
         const { afterHiddenQuestion } = await until(() => functionCalls[0]);
         expect(afterHiddenQuestion).toBe(isMediaReconnect || undefined);
+        // It was before all that is said from here on.
+        const next = { providerSessionId: "live_vis_1", role: "user" as const, startMs: 100 };
+        expect(gateway.lastHiddenReply("sess-vis")).toEqual(
+          isMediaReconnect ? { next } : undefined,
+        );
         gateway.closeAll();
       }
     });
@@ -2459,22 +2474,118 @@ describe("ordinary speech on a call that can see the screen", () => {
       talk.gateway.closeAll();
     });
 
-    test("is one to what she has asked since, and so is every later one", async () => {
-      const talk = await talking({ answersTo: "asked_since" });
+    test("is one to what she has asked since, however often, until she says more in private", async () => {
+      const judge = { answersTo: "asked_since" as AnswersTo };
+      const talk = await talking({ answersTo: () => judge.answersTo });
       await talk.they("Do you like the colour?");
-      await talk.she("I do. Shall I order it?");
-      expect(await talk.yes()).not.toHaveProperty("afterHiddenQuestion");
-      await talk.she("Ordered.");
-      expect(await talk.yes()).not.toHaveProperty("afterHiddenQuestion");
-      expect(talk.judged).toEqual(["Do you like the colour?", undefined]);
-      expect(talk.turns.at(-1)).not.toHaveProperty("afterHiddenQuestion");
+      for (const thing of ["the lamp", "the shade", "the bulb", "the cable"]) {
+        await talk.she(`Shall I order ${thing}?`);
+        expect(await talk.yes()).not.toHaveProperty("afterHiddenQuestion");
+      }
+      // Each is judged by itself, against the same place as long as the judge is shown that far back.
+      expect(talk.judged.slice(0, 3)).toEqual(Array(3).fill("Do you like the colour?"));
+      expect(talk.turns.at(-1)).toMatchObject({ afterHiddenQuestion: true });
+
+      await talk.looks("Shall I read you the back too?");
+      await talk.they("Let me think.");
+      await talk.she("Take your time.");
+      judge.answersTo = "unknown";
+      expect(await talk.yes()).toMatchObject({ afterHiddenQuestion: true, isUnclear: true });
+      expect(talk.judged.at(-1)).toBe("Let me think.");
       talk.gateway.closeAll();
     });
 
     test("cannot be one to what she has asked since if she has said nothing since", async () => {
       const talk = await talking({ answersTo: "asked_since" });
-      expect(await talk.yes()).toMatchObject({ afterHiddenQuestion: true });
+      expect(await talk.yes()).toMatchObject({ afterHiddenQuestion: true, isUnclear: true });
       talk.gateway.closeAll();
+    });
+
+    test.each([
+      ["gives no answer", {}],
+      ["is not sure that it is to neither", { answersTo: "unknown", isSure: false }],
+      ["is not sure that it is to what she asked", { answersTo: "asked_since", isSure: false }],
+    ] as const)("goes on with what is known of it if the judge %s", async (_, judge) => {
+      const talk = await talking(judge);
+      await talk.they("Do you like the colour?");
+      for (let time = 0; time < 4; time += 1) {
+        await talk.she("I do. Shall I order it?");
+        const request = await talk.yes();
+        expect(request).toMatchObject({ afterHiddenQuestion: true });
+        expect(request).not.toHaveProperty("isUnclear");
+      }
+      talk.gateway.closeAll();
+    });
+
+    test("goes by the last verdict on it, not by one from before it was handed over", async () => {
+      let isHandedOver = false;
+      const talk = await talking({
+        intent: () => (isHandedOver ? "delegate" : "none"),
+        answersTo: () => (isHandedOver ? undefined : "itself"),
+      });
+      const { length } = talk.judged;
+      talk.says("input", YES);
+      await until(() => talk.judged.length > length);
+      isHandedOver = true;
+      handOff(talk.socket, "del_late");
+      expect(await until(() => talk.functionCalls.at(-1))).toMatchObject({
+        instruction: YES,
+        afterHiddenQuestion: true,
+      });
+      talk.gateway.closeAll();
+    });
+
+    test("has the place of what she said last in private, also if it was typed", async () => {
+      const talk = await talking();
+      const last = () => talk.gateway.lastHiddenReply("sess-vis");
+      expect(last()).toEqual({});
+      // It goes on with what she said about the look, so it is as private.
+      await talk.she("Just say so.");
+      expect(last()).toEqual({});
+      await talk.they("Do you like the colour?");
+      const { startMs } = talk.turns.findLast(({ text }) => text === "Do you like the colour?")!;
+      const next = { providerSessionId: "live_vis_1", role: "user" as const, startMs };
+      expect(last()).toEqual({ next });
+      await talk.she("I do. Shall I order it?");
+      expect(last()).toEqual({ next });
+      // Also while she is still saying it.
+      await talk.they("What does that say?");
+      talk.says("output", "It says");
+      expect(last()).toEqual({});
+      await talk.looks(PRIVATE);
+      expect(last()).toEqual({});
+      talk.gateway.forgetConversation("sess-vis");
+      expect(last()).toBeUndefined();
+      talk.gateway.closeAll();
+    });
+
+    test("may be to what she asked in Analysis Mode", async () => {
+      const { gateway, sockets, functionCalls } = await setupCall({
+        classify: async () => "delegate",
+        judgeBackground: async () => false,
+      });
+      const swap = (analysisSwap: "enter" | "exit", swapGeneration: number) =>
+        gateway.createCall({
+          voiceSessionId: "sess-vis",
+          sdp: "v=0\r\n",
+          persona: { effectiveLiveInstructions: "You are Kate.", voice: "marin" },
+          supportsAnalysisSwap: true,
+          analysisSwap,
+          swapGeneration,
+        });
+      say(sockets.at(-1)!, "output", OPEN, 100);
+      gateway.setAnalysisMode("sess-vis", true);
+      await swap("enter", 1);
+      say(sockets.at(-1)!, "output", "Shall I show you the raw scores?", 200);
+      await Bun.sleep(30);
+      gateway.setAnalysisMode("sess-vis", false);
+      await swap("exit", 2);
+      say(sockets.at(-1)!, "input", YES, 400);
+      expect(await until(() => functionCalls.at(-1))).toMatchObject({
+        instruction: YES,
+        afterHiddenQuestion: true,
+      });
+      gateway.closeAll();
     });
 
     test("is as good as any once the conversation was Reset", async () => {
@@ -2486,61 +2597,54 @@ describe("ordinary speech on a call that can see the screen", () => {
 
     const OFFER = { state: "offered", instruction: "Fix the build", offerId: "offer" } as const;
     const HELD = { state: "queued", instruction: "Fix the build", taskId: "held" } as const;
-    test.each([
-      ["queue", { waitingTask: () => OFFER }, "clear yes to holding"],
-      ["cancel", { waitingTask: () => OFFER }, "clear yes to holding"],
-      ["cancel", { waitingTask: () => HELD }, "nothing was stopped"],
-      ["cancel", { activeTask: () => "Plan the visit" }, "nothing was stopped"],
-    ] as const)(
-      "does not %s anything until she has asked again (%o)",
-      async (intent, of, words) => {
-        for (const isHandedOff of [true, false]) {
-          const talk = await talking({ intent, ...of });
-          talk.says("input", YES);
-          if (isHandedOff) handOff(talk.socket, "del_yes");
-          const note = await until(() => talk.notes(words)[0]);
-          expect(note.type).toBe(`session.${isHandedOff ? "commentary" : "thinking"}.append`);
-          await Bun.sleep(40);
-          expect(talk.functionCalls).toEqual([]);
+    test("holds no request until she has asked again", async () => {
+      for (const isHandedOff of [true, false]) {
+        const judge = { answersTo: "unknown" as AnswersTo };
+        const talk = await talking({
+          intent: "queue",
+          answersTo: () => judge.answersTo,
+          // It cannot be sure of everything, and she may ask only so often.
+          isSure: false,
+          waitingTask: () => OFFER,
+        });
+        talk.says("input", YES);
+        if (isHandedOff) handOff(talk.socket, "del_yes");
+        const note = await until(() => talk.notes("clear yes to holding")[0]);
+        expect(note.type).toBe(`session.${isHandedOff ? "commentary" : "thinking"}.append`);
+        await Bun.sleep(40);
+        expect(talk.functionCalls).toEqual([]);
 
-          await talk.she("Do you mean the work?");
-          expect(await talk.yes()).toMatchObject({ name: `${intent}_operator_task` });
-          talk.gateway.closeAll();
-        }
-      },
-    );
-
-    test("answers the work once she has asked its question again", async () => {
-      const talk = await talking({ intent: "steer", activeTask: () => "Plan the visit" });
-      const { providerCallId, afterHiddenQuestion } = await talk.yes();
-      expect(afterHiddenQuestion).toBe(true);
-      await talk.gateway.sendFunctionOutput({
-        voiceSessionId: "sess-vis",
-        providerSessionId: "live_vis_1",
-        providerCallId,
-        output: { status: "answer_unclear" },
-      });
-      await Bun.sleep(10);
-      await talk.she("Shall I delete the old shopping list?");
-      expect(await talk.yes()).not.toHaveProperty("afterHiddenQuestion");
-      talk.gateway.closeAll();
-    });
-
-    test("stops the work if it names it", async () => {
-      const talk = await talking({
-        intent: "cancel",
-        answersTo: "itself",
-        activeTask: () => "Plan the visit",
-      });
-      expect(await talk.yes()).toMatchObject({ name: "cancel_operator_task" });
-      talk.gateway.closeAll();
+        await talk.she("Shall I keep the work for later?");
+        judge.answersTo = "asked_since";
+        expect(await talk.yes()).toMatchObject({ name: "queue_operator_task" });
+        talk.gateway.closeAll();
+      }
     });
 
     test.each([
-      ["queue", { waitingTask: () => OFFER }],
-      ["cancel", { activeTask: () => "Plan the visit" }],
-    ] as const)("is reported to them if they hung up on it (%s)", async (intent, of) => {
-      const talk = await talking({ intent, ...of });
+      { waitingTask: () => OFFER },
+      { waitingTask: () => HELD },
+      { activeTask: () => "Plan the visit" },
+    ])("stops what it is judged to stop, each time (%o)", async (of) => {
+      const talk = await talking({ intent: "cancel", answersTo: "unknown", ...of });
+      for (let time = 0; time < 3; time += 1)
+        expect(await talk.yes()).toMatchObject({ name: "cancel_operator_task" });
+      talk.gateway.closeAll();
+    });
+
+    test("stops the work also if they hang up on it", async () => {
+      const talk = await talking({ intent: "cancel", activeTask: () => "Plan the visit" });
+      talk.says("input", YES);
+      talk.gateway.closeCall("sess-vis", { hungUp: true });
+      expect(await until(() => talk.functionCalls[0])).toMatchObject({
+        name: "cancel_operator_task",
+      });
+      expect(talk.dropped).toEqual([]);
+      talk.gateway.closeAll();
+    });
+
+    test("is reported to them if they hung up on an offer", async () => {
+      const talk = await talking({ intent: "queue", waitingTask: () => OFFER });
       talk.says("input", YES);
       talk.gateway.closeCall("sess-vis", { hungUp: true });
       await until(() => talk.dropped.length > 0);

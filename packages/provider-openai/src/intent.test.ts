@@ -915,11 +915,13 @@ const judgeSending = async (sends: { choice: string; confidence: number } | unde
 };
 
 test("the judge says whether a turn may answer what it is not shown, only when there is such a thing", async () => {
-  for (const [choice, confidence, expected] of [
-    ["itself", 0.9, ["itself"]],
-    ["asked_since", 0.75, ["asked_since"]],
-    ["itself", 0.7, []],
-    ["unknown", 0.95, []],
+  for (const [choice, confidence, isSure] of [
+    ["itself", 0.9, true],
+    ["asked_since", 0.75, true],
+    ["itself", 0.7, false],
+    ["unknown", 0.95, true],
+    ["unknown", 0.6, false],
+    ["something else", 0.9, undefined],
   ] as const)
     for (const before of ["Do you like the colour?", undefined]) {
       const mock = answering([
@@ -927,14 +929,14 @@ test("the judge says whether a turn may answer what it is not shown, only when t
         { choice, confidence },
         { choice: "nothing", confidence: 0.95 },
       ]);
-      const told: string[] = [];
+      const told: unknown[] = [];
       const intent = await createDecisionsClassifier({ apiKey: "dummy-key", fetch: mock.fetcher })({
         dialogue: [{ role: "user", text: "Yes, please." }],
         activeTask: "Plan the visit",
-        hiddenReply: { before, onAnswersTo: (what) => told.push(what) },
+        hiddenReply: { before, onAnswersTo: (...answer) => told.push(answer) },
       });
       expect(intent).toBe("steer");
-      expect(told).toEqual([...expected]);
+      expect(told).toEqual(isSure === undefined ? [] : [[choice, isSure]]);
       expect(mock.bodies).toMatchObject([
         {
           questions: [

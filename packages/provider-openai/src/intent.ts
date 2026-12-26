@@ -122,10 +122,10 @@ export type TurnIntentRequest = {
   onSendsMessage?: () => void;
   /**
    * The assistant has said something that is not in `dialogue`, right before the words in `before` or
-   * else the last turn. `onAnswersTo` is called if that turn is known to be about something else: its
-   * own words say what, or the assistant has asked it since.
+   * else the last turn. `onAnswersTo` hears what shows what that turn is about: its own words, what
+   * the assistant has asked since, or nothing that is known here.
    */
-  hiddenReply?: { before?: string; onAnswersTo: (what: "itself" | "asked_since") => void };
+  hiddenReply?: { before?: string; onAnswersTo: (what: AnswersTo, isSure: boolean) => void };
   /** Called if this turn is known not to ask how things stand with what was asked for before. */
   onAsksNoState?: () => void;
   /**
@@ -215,6 +215,7 @@ const ANSWERS_TO = (before?: string): Question => ({
     },
   ],
 });
+export type AnswersTo = "itself" | "asked_since" | "unknown";
 const ANSWERS_TO_MIN_CONFIDENCE = 0.75;
 
 /**
@@ -1186,11 +1187,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
         onAsksNoState?.();
       const answersTo = hiddenReply && additional.pop();
-      if (
-        (answersTo?.choice === "itself" || answersTo?.choice === "asked_since") &&
-        answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE
-      )
-        hiddenReply?.onAnswersTo(answersTo.choice);
+      if (answersTo)
+        hiddenReply?.onAnswersTo(
+          answersTo.choice as AnswersTo,
+          answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
+        );
       const shown = askShown ? additional.pop() : undefined;
       const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
       const needsScreen = askScreen ? additional.pop() : undefined;

@@ -792,6 +792,21 @@ describe("SQLite ledger", () => {
       "user: And the last.",
     ]);
     expect(late.filter((line) => line === LINE)).toHaveLength(2);
+
+    // Words that were typed are no turn, so they bring the place along. Without a known one it comes
+    // right before them.
+    const typed = (id: string, hiddenBefore?: string) =>
+      lines(commit(id, { afterHiddenQuestion: { hiddenBefore } }).transcriptTail).slice(-3);
+    expect(typed("last")).toEqual([LINE, "user: And the last.", LINE]);
+    expect(typed("gone", "turn-99")).toEqual([LINE, "user: And the last.", LINE]);
+    said("assistant", "Shall I order the lamp?");
+    expect(typed("since", `turn-${turns}`)).toEqual([
+      "user: And the last.",
+      LINE,
+      "assistant: Shall I order the lamp?",
+    ]);
+    const held2 = commit("held-2", { queued: true, transcriptTailOf: "last" });
+    expect(lines(held2.transcriptTail).at(-1)).toBe(LINE);
     ledger.close();
   });
 

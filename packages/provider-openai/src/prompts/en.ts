@@ -204,8 +204,6 @@ export type OpenAiLivePrompts = {
   readonly contextSnapshotHeader: string;
   readonly waitingState: Readonly<Record<WaitingStatus, string>>;
   readonly offerUnclear: string;
-  /** A stop that may have been the answer to something private. */
-  readonly cancelUnclear: string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
   /** Goes with `notWork`. `leftOut` counts those that did not fit. */
@@ -545,8 +543,6 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   },
   offerUnclear:
     "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.",
-  cancelUnclear:
-    "Her words can mean that the work she asked for should stop, but they can also be the answer to something else you said to her before. Nobody can tell which, so nothing was stopped and the work stands as it was. If she may have meant the work, ask her whether she wants it stopped.",
   acknowledged: {
     steered: "Her addition was passed on to the running work.",
     steer_refused:

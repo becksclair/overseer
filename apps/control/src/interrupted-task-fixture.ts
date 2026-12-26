@@ -133,6 +133,7 @@ export async function runningTask({
   return {
     ...parts,
     ledger,
+    runtime,
     owner,
     realtime,
     add: (text = ADDITION, of?: Parameters<typeof call>[3]) =>
