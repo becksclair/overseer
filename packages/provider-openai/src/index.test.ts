@@ -1705,6 +1705,23 @@ describe("OpenAiLiveGateway", () => {
     live.gateway.closeCall("voice-1");
   });
 
+  test("a caller is not given what the owner had yet to be told", async () => {
+    const live = harness({ isMediaReconnect: true, sessionChannel: "phone_call" });
+    await live.start();
+    live.gateway.noteWatch({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      ...warning,
+      bare: true,
+    });
+    live.gateway.closeCall("voice-1");
+    const sent = live.sent.length;
+    await live.start();
+    await pastTurnGap();
+    expect(JSON.stringify(live.sent.slice(sent))).not.toContain("Not sent.");
+    live.gateway.closeCall("voice-1");
+  });
+
   test("another call does not get what the last one had yet to say", async () => {
     const live = harness({ isMediaReconnect: false });
     await live.start();

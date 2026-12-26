@@ -969,7 +969,7 @@ test("a task asked for before the new call has a saved turn gets nothing of the 
 
 test("a call on the phone line gets nothing of what an earlier call saw", async () => {
   await callAgain({ sessionChannel: "phone_call" });
-  expect(dialogueOf(1)).toContain(NOT_SHOWN);
+  expect(realtime.created[1]!.contextSnapshot).toBeUndefined();
   expect(JSON.stringify(realtime.created[1])).not.toContain("submarine");
 });
 
