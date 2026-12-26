@@ -337,8 +337,7 @@ export class JobAlerts {
         (terminal.type === "TaskCompleted" ? terminal.payload.summary : undefined);
     const forVoice =
       !isAnswerTold && "forVoice" in terminal.payload ? terminal.payload.forVoice : undefined;
-    const withNote = (note: string | undefined) =>
-      [wholeReply(answer, note), ...later.map(({ text }) => text)].filter(Boolean).join("\n\n");
+    const updates = later.map(({ text }) => text);
 
     if (!later.length && (await this.#wasSeen(row, terminalSequence))) return settle();
     const cleared = readCleared(this.#database, sessionId);
@@ -357,7 +356,7 @@ export class JobAlerts {
         : await this.options.judge?.(
             {
               request: this.#request(row),
-              result: withNote(forVoice),
+              result: [wholeReply(answer, forVoice), ...updates].filter(Boolean).join("\n\n"),
               said,
               asked,
               callPlaced: ledger.phoneErrands
@@ -380,8 +379,10 @@ export class JobAlerts {
       this.#save(
         this.#subject(row),
         status,
-        withNote(forVoice && this.options.leftForCall(sessionId, forVoice)) ||
-          "The job finished without a written result.",
+        // Lead with what came in since the reply, which they may already have read.
+        [...updates, wholeReply(answer, forVoice && this.options.leftForCall(sessionId, forVoice))]
+          .filter(Boolean)
+          .join("\n\n") || "The job finished without a written result.",
         later.length ? undefined : terminalSequence,
         priority,
         toldThrough,
@@ -406,9 +407,7 @@ export class JobAlerts {
       about,
       status,
       outcome: outcome(later.map(({ text, report }) => report?.text ?? text)),
-      forCall: [`${about}: ${outcome(later.map(({ text }) => text))}`, stillOpen]
-        .filter(Boolean)
-        .join("\n\n"),
+      forCall: [`${about}: ${outcome(updates)}`, stillOpen].filter(Boolean).join("\n\n"),
       ...(stillOpen && { stillOpen }),
       ...(later.some((result) => result.said === "partly") && {
         heardBefore: "They may have heard some of this on a call already, but perhaps not all.",

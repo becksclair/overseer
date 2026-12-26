@@ -361,7 +361,7 @@ describe("a worker that finishes while the owner is away", () => {
       {
         priority: "high",
         state: "unread",
-        summary: expect.stringMatching(/^Done\n\n.*messenger/u),
+        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
       },
     ]);
     work.runtime.workerResultsChanged("mac");
@@ -1244,7 +1244,7 @@ describe("the owner comes first while she writes", () => {
       {
         priority: "high",
         state: "unread",
-        summary: expect.stringMatching(/^Done\n\n.*messenger/u),
+        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
       },
     ]);
     // It is not told again once they have hung up.
@@ -1319,7 +1319,7 @@ test("while the owner has it turned off, no model runs and the outcome alerts th
   await until(() => open().length === 0);
   expect([posts(), turns()]).toEqual([[], []]);
   expect(items()).toMatchObject([
-    { priority: "high", state: "unread", summary: expect.stringMatching(/^Done\n\n.*messenger/u) },
+    { priority: "high", state: "unread", summary: expect.stringMatching(/messenger.*\n\nDone$/su) },
   ]);
 });
 
@@ -1343,7 +1343,7 @@ async function busy(steps: Step[] = [], options: Partial<OperatorRuntimeOptions>
 
 describe("while something else has the operator", () => {
   const raw = [
-    { priority: "high", state: "unread", summary: expect.stringMatching(/^Done\n\n.*messenger/u) },
+    { priority: "high", state: "unread", summary: expect.stringMatching(/messenger.*\n\nDone$/su) },
   ];
 
   test.each(["before", "after"])(
