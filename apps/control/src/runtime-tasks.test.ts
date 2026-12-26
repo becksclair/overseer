@@ -3693,6 +3693,70 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("an answer stays out of a phone call that takes the session while it waits its turn", async () => {
+    const adding = Promise.withResolvers<void>();
+    const added = Promise.withResolvers<void>();
+    class SlowAddition extends FakeOperator {
+      override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+        if (action.kind === "prompt" && action.delivery === "steer") {
+          adding.resolve();
+          await added.promise;
+        }
+        return super.dispatch(action);
+      }
+    }
+    const operator = new SlowAddition();
+    let isTaken = false;
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      isPhoneCallSession: () => isTaken,
+    });
+    const says = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "steer_operator",
+        instruction,
+      });
+    try {
+      const addition = says("addition", "Look at the tests too");
+      await adding.promise;
+      operator.emit({
+        kind: "question",
+        eventId: "request-1:question",
+        threadId: "operator-session",
+        requestId: "request-1",
+        prompt: "Which checkout?",
+        questions: [{ header: "Checkout", question: "Which checkout?", options: [] }],
+        verbatim: {},
+      });
+      await until(
+        () => runtime.activeTaskInstruction("voice-1")?.includes("Which checkout?") === true,
+      );
+      const claimed = Promise.withResolvers<void>();
+      const claim = runtime.ledger.claimOperatorAction.bind(runtime.ledger);
+      runtime.ledger.claimOperatorAction = (id) => {
+        claimed.resolve();
+        return claim(id);
+      };
+      const answer = says("answer", "The overseer one");
+      await claimed.promise;
+      // Past the point at which the thread itself is asked for, which a caller is refused.
+      await Bun.sleep(1);
+      isTaken = true;
+      added.resolve();
+      await Promise.all([addition, answer]);
+      expect(operator.actions.filter(({ kind }) => kind === "question")).toEqual([]);
+      isTaken = false;
+      // It is not lost: the question is open again, and who gave the answer hears that.
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBe("answer");
+      expect(openAiRealtime.outputs).toContainEqual(
+        expect.objectContaining({ providerCallId: "answer", output: { status: "answer_refused" } }),
+      );
+    } finally {
+      await close();
+    }
+  });
+
   test("words that may answer a private question of hers go to the work with what was said since", async () => {
     const operator = new FakeOperator();
     const { runtime, openAiRealtime, voiceCall, types, close, session } = await voiceTask(
