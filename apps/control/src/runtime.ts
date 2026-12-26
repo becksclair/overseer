@@ -354,6 +354,7 @@ import {
 import {
   callOf,
   ambientSources,
+  eventSources,
   lentSources,
   clearTurn,
   recordedSources,
@@ -371,6 +372,7 @@ import {
   titleOnly,
   type LaterCall,
 } from "./source-labels.ts";
+import { readSharedTurns } from "./conversation-history.ts";
 import { turnsAfterHidden } from "./spoken-order.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
 import { T3WatchNews } from "./t3-watch-news.ts";
@@ -6298,6 +6300,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       standingInstructions: () => ownerRules(sessionId),
     }),
     transaction: (work) => ledger.database.transaction(work)(),
+    answersSince(sessionId, after) {
+      const answers = readSharedTurns(ledger.database, sessionId, { after }).turns.filter(
+        ({ message }) => message.role === "assistant" && !message.isHidden,
+      );
+      return {
+        texts: answers.map(({ message }) => message.text),
+        sources: eventSources(
+          ledger.database,
+          sessionId,
+          answers.map(({ event }) => event),
+        ),
+      };
+    },
     post(sessionId, text, sources, works) {
       const { connectionEpoch } = ledger.currentSessionConnection(sessionId)!;
       const turnId = `own-post:${crypto.randomUUID()}`;
@@ -6326,6 +6341,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     patienceMs: options.ownPostPatienceMs,
     onError: options.onError,
   });
+
+  /** The owner sent a message in this session. Once she goes on, she is given her answers since. */
+  const stopWritingFor = (sessionId: string) =>
+    ownPosts.stop({ sessionId, after: ledger.sessionEventSequence(sessionId) });
 
   /** Hang-up (call end or release): optionally settle the session's T3 thread once idle. */
   const settleOnHangup = (sessionId: string) => {
@@ -11117,11 +11136,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           if (isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") {
-            await makeWay(lineOf[pending.lane]);
+            await makeWay(lineOf[pending.lane], command.sessionId);
             return drainSoon();
           }
           // The chat can answer at once, while she still writes in the other lane.
-          void ownPosts.stop();
+          void stopWritingFor(command.sessionId);
           await dispatchPending(pending, {
             foregroundTools: foregroundToolScope && {
               scope: foregroundToolScope,
@@ -11666,9 +11685,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    * the check had begun, except that a message they have approved is still sent. The next task waits
    * until the run is over, so it knows what came of that.
    */
-  async function makeWay(line: Line): Promise<void> {
+  async function makeWay(line: Line, writtenIn?: string): Promise<void> {
     const { slot } = line;
-    const stopped = ownPosts.stop();
+    const stopped = writtenIn ? stopWritingFor(writtenIn) : ownPosts.stop();
     // She writes in the lane of the work, so the chat does not wait for that to end.
     if (line === lineOf.work) await stopped;
     const { task } = slot;

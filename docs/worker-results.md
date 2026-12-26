@@ -352,17 +352,22 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 | Coding job in T3 Code | A `coding:` row from its first instruction, then an inbox item as above |
 | Message from a caller | Not told by her. It reaches the chat with the caller's exact words      |
 
-- **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets everything of that conversation that is
-  untold at that moment, so jobs that end close together share a turn. No waiting time decides that.
+- **One turn, no task.** Once the thread of the work is free and the chat answers nothing, she gets
+  everything of that conversation that is untold at that moment, so jobs that end close together
+  share a turn. No waiting time decides that.
   Her only tool is `write_to_owner`. She writes a message and names the work it covers, says that the
-  owner knows something already, or leaves it in the inbox. What she writes outside the tool is not shown.
+  owner knows something already, or leaves it in the inbox. If she thinks they already know, the
+  result still stays unread in the inbox without an alert, just as when she decides it needs no
+  message. What she writes outside the tool is not shown.
 - **Who knows the report.** She writes on the work thread, which receives the full reports it may
   read, including references and corrections. Only those reports count as given to that thread.
   When the chat has its own thread, it keeps its own record of which reports it has received.
   If a typed request interrupts her, she answers it first. In the chat that begins at once, without
-  waiting for her turn to end. When she resumes, she gets a reference
-  to any unchanged report her thread still holds. If the chat received the report after the job
-  ended, she knows she may already have told the owner there and decides whether to write.
+  waiting for her turn to end. The report stays in the conversation. The instructions for using the writing tool apply only to her writing turn. When she resumes,
+  she gets the full report for each open result, even if her thread already has it. The owner
+  cannot see these background reports. Alongside each interrupted report she gets her answers
+  since the interruption, with the same omissions and sources as chat history. If the separate
+  chat received the report after the job ended, she knows she may have told the owner there.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one

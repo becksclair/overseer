@@ -44,6 +44,7 @@ async function setup(
   repeatMalformed = false,
   script: [string, object][] = [[toolCall, args]],
   answer: string | ((round: number) => string | [string, object]) = "The list is ready.",
+  request = "Which windows are open?",
 ) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
@@ -120,7 +121,7 @@ async function setup(
     AbortSignal.any([stop.signal, AbortSignal.timeout(GIVE_UP_MS)]),
   );
   const sent = await operator.dispatch(
-    { kind: "prompt", commandId: "look", text: "Which windows are open?" },
+    { kind: "prompt", commandId: "look", text: request },
     { tools: bound ?? listing },
   );
   expect(sent.kind).toBe("accepted");
@@ -316,6 +317,7 @@ function proposalFixture(
   const state = {
     latest: undefined as string | undefined,
     stopped: [] as string[],
+    scopes: [] as string[],
     blocked: [] as ("drag" | "input" | undefined)[],
     progress: [] as string[],
     deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
@@ -341,6 +343,7 @@ function proposalFixture(
         return true;
       },
       stopped: (reason) => state.stopped.push(reason),
+      reportScope: (scope) => state.scopes.push(scope),
       blockedInput: (input) => state.blocked.push(input),
       workingIn: (place) => state.places.push(place),
       written,
@@ -3337,6 +3340,37 @@ test("a missing closed window in a parallel lookup still supports a scoped answe
   expect(p.binding.desktop!.canReport!("effect")).toBe(false);
 });
 
+const verifiedTyping = press("a", {
+  effect: "verified",
+  proof: proof("text"),
+  observation: frame(),
+});
+
+test("verified input with a lost snapshot supports only a partial report after refusal", async () => {
+  const { play, state, binding } = evidence();
+  await play([look(), verifiedTyping]);
+  state.latest = undefined;
+  expect(binding.desktop!.canReport!("observed")).toBe(false);
+  await play([disabled]);
+  state.scopes.length = 0;
+  expect(binding.desktop!.canReport!("observed")).toBe(true);
+  expect(state.scopes).toEqual(["partial"]);
+  expect(binding.desktop!.canReport!("effect")).toBe(false);
+});
+
+test.each([false, true])(
+  "a refuted activation cannot support a partial report (separate input proof: %s)",
+  async (typed) => {
+    const { play, state, binding } = evidence();
+    if (typed) await play([look(), verifiedTyping]);
+    await play([activating, listing([behind]), disabled]);
+    state.scopes.length = 0;
+    expect(binding.desktop!.canReport!("observed")).toBe(typed);
+    expect(state.scopes).toEqual(typed ? ["partial"] : []);
+    expect(binding.desktop!.canReport!("effect")).toBe(false);
+  },
+);
+
 test("an uncertain dispatch still blocks both scopes after a parallel refusal", async () => {
   const { play, binding } = evidence();
   await play([look(), unsure, disabled, look(other)]);
@@ -3657,6 +3691,104 @@ test("alternating desktop_observe ping-pong across two windows with changing vid
   expect(stops).toBe(1);
 });
 
+test.each(["saved", "clarify", "unfinished", "uncertain", "refused", "denied click"] as const)(
+  "a refused Finder launch after Safari (%s)",
+  async (scenario) => {
+    const saved = scenario === "saved" || scenario === "clarify";
+    const submitted = saved || scenario === "unfinished";
+    let inputs = 0;
+    const written: WrittenFiles = {
+      input() {
+        inputs++;
+      },
+      list: () => ({
+        files: submitted
+          ? [
+              {
+                name: "page.pdf",
+                folder: "Desktop",
+                bytes: 934,
+                inputsSince: inputs - 1,
+                ...(!saved && { unfinished: true as const }),
+              },
+            ]
+          : [{ name: "private-unrelated.txt", folder: "Documents", inputsSince: 0 }],
+        more: 0,
+      }),
+      async settle() {},
+      dispose() {},
+    };
+    const p = proposalFixture(
+      async (name) => {
+        if (name === "desktop_launch_app") {
+          // SkyDesktop clears all snapshots before asking the service to launch.
+          p.state.latest = undefined;
+          return { kind: "refused", code: "MacosAppLaunchDisabled", reason: "private-recovery" };
+        }
+        if (name === "desktop_click" && scenario === "denied click") {
+          p.state.latest = undefined;
+          return { kind: "refused", code: "PermissionRequired", reason: "private-recovery" };
+        }
+        const sheet = name === "desktop_observe";
+        p.state.latest = sheet ? "sheet" : "after";
+        const observation = {
+          id: p.state.latest,
+          window: { ...draft, app: "Safari", title: "private-title" },
+          width: 10,
+          height: 10,
+          png: new Uint8Array(pixels),
+          elements: sheet ? [{ id: 1, role: "dialog" }] : [],
+          omitted: 0,
+          accessibility: "complete" as const,
+        };
+        if (sheet) return { kind: "observation", observation };
+        return {
+          kind: "action",
+          action: "desktop_click",
+          completed: submitted,
+          effect: submitted ? "changed" : "unknown",
+          observation,
+          ...(submitted && { filePanelSubmitted: "save" as const }),
+        };
+      },
+      false,
+      false,
+      undefined,
+      "on",
+      written,
+    );
+    const script: [string, object][] = [["desktop_observe", { app: "Safari" }]];
+    if (scenario !== "refused")
+      script.push(["desktop_click", { observation: "sheet", x: 2, y: 3 }]);
+    script.push(["desktop_launch_app", { bundle_id: "com.apple.finder" }]);
+    const report =
+      "The PDF is on your Desktop. I couldn't open Finder because app launches are disabled.";
+    const { events, wire } = await setup(
+      "",
+      {},
+      p.binding,
+      false,
+      script,
+      (round) => (scenario === "clarify" && round === 1 ? "All done." : "[observed] " + report),
+      "Export this Safari page as page.pdf on my Desktop.",
+    );
+    expect(p.state.stopped).toEqual(
+      saved ? [] : ["Opening apps is disabled in the Mac desktop service."],
+    );
+    expect(events.at(-1)?.kind).toBe(saved ? "completed" : "failed");
+    expect(p.state.scopes).toEqual(saved ? ["partial"] : []);
+    if (scenario === "uncertain") expect(wire.at(-1)).toContain("private-unrelated.txt");
+    if (scenario === "denied click") expect(wire.at(-1)).not.toContain("private-unrelated.txt");
+    expect(JSON.stringify(events).includes(report)).toBe(saved);
+    expect(JSON.stringify(events)).not.toMatch(/private-|All done|\[observed\]/u);
+    if (saved) {
+      expect(wire.at(-1)).toContain("filesWritten");
+      expect(wire.at(-1)).toContain("934");
+    }
+    if (scenario === "clarify") expect(JSON.parse(wire.at(-1)!).tools).toEqual([]);
+  },
+);
+
 describe("files written during a request", () => {
   const sheet = [{ id: 1, role: "dialog", label: "save" }];
   const png = Uint8Array.of(1);
@@ -3787,17 +3919,31 @@ const placeOrder = (page: number): [string, object] => [
 const seePage: [string, object] = ["desktop_observe", { app: "Browser" }];
 
 /** A checkout page in a browser window. It counts how often its Buy button was clicked. */
-function checkout(answer: PortableMcpCallAuthorization = async () => true, readOnly = false) {
+function checkout(
+  answer: PortableMcpCallAuthorization = async () => true,
+  readOnly = false,
+  outcome: "placed" | "failed" | "refused" | "unknown" = "placed",
+  written?: WrittenFiles,
+) {
   const shop = { clicks: 0, asked: 0 };
   let page = 0;
   const p = proposalFixture(
     async (name) => {
+      if (name === "desktop_launch_app") {
+        p.state.latest = undefined;
+        return { kind: "refused", code: "MacosAppLaunchDisabled", reason: "private-recovery" };
+      }
       const isClick = name === "desktop_click";
+      if (isClick && outcome === "refused") {
+        p.state.latest = undefined;
+        return { kind: "refused", code: "PermissionRequired", reason: "private-recovery" };
+      }
       if (isClick) shop.clicks++;
+      const title = outcome === "failed" ? "Payment failed" : "Order placed";
       p.state.latest = `page-${++page}`;
       const observation = {
         id: p.state.latest,
-        window: { ...draft, app: "Browser", title: isClick ? "Thank you" : "Checkout" },
+        window: { ...draft, app: "Browser", title: isClick ? title : "Checkout" },
         width: 10,
         height: 10,
         elements: [{ index: 1, role: "button", label: isClick ? "Home" : "Place order" }],
@@ -3805,12 +3951,21 @@ function checkout(answer: PortableMcpCallAuthorization = async () => true, readO
         accessibility: "complete",
         png: new Uint8Array(pixels),
       } as never;
+      if (name === "desktop_type_text" || name === "desktop_activate_window")
+        return {
+          kind: "action",
+          action: name,
+          completed: true,
+          effect: "verified",
+          proof: proof(name === "desktop_type_text" ? "text" : "window_focused"),
+          observation,
+        };
       return isClick
         ? {
             kind: "action",
             action: "desktop_click",
-            completed: true,
-            effect: "changed",
+            completed: outcome !== "unknown",
+            effect: outcome === "unknown" ? "unknown" : "changed",
             observation,
           }
         : { kind: "observation", observation };
@@ -3819,7 +3974,7 @@ function checkout(answer: PortableMcpCallAuthorization = async () => true, readO
     false,
     undefined,
     undefined,
-    undefined,
+    written,
     async (call) => {
       shop.asked++;
       return answer(call);
@@ -3840,6 +3995,107 @@ describe("the last click of a purchase", () => {
     await step(seePage);
     expect(await step(placeOrder(2))).toMatchObject({ kind: "action" });
     expect(shop).toEqual({ clicks: 1, asked: 1 });
+  });
+
+  const launchFinder: [string, object] = ["desktop_launch_app", { bundle_id: "com.apple.finder" }];
+
+  test.each(["placed", "failed"] as const)(
+    "a refused launch leaves the checkout result to report (%s)",
+    async (outcome) => {
+      const { binding, shop, state } = checkout(undefined, false, outcome);
+      const page = outcome === "placed" ? "Order placed" : "Payment failed";
+      const report = page + ". I couldn't open Finder.";
+      const { events, wire } = await setup(
+        "",
+        {},
+        binding,
+        false,
+        [seePage, askToBuy, seePage, placeOrder(2), launchFinder],
+        "[observed] " + report,
+        "Buy the notebooks, then open Finder.",
+      );
+      expect(shop).toEqual({ clicks: 1, asked: 1 });
+      expect(wire.at(-1)).toContain(page);
+      expect(state.stopped).toEqual([]);
+      expect(state.scopes).toEqual(["partial"]);
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(JSON.stringify(events)).toContain(report);
+    },
+  );
+
+  for (const prior of [undefined, "typing", "activation"]) {
+    test.each(["declined", "refused", "unknown", "handed over"] as const)(
+      `a refused launch cannot turn a purchase answer into an order after ${prior ?? "a look"} (%s)`,
+      async (outcome) => {
+        const { binding, step, shop } = checkout(
+          async (call) => {
+            if (outcome === "handed over")
+              call.answered?.({ outcome: "approved", says: "", handedOver: "Paper & Twine" });
+            return outcome !== "declined";
+          },
+          false,
+          outcome === "refused" ? "refused" : "unknown",
+        );
+        await step(seePage);
+        if (prior === "typing")
+          await step(["desktop_type_text", { observation: "page-1", text: "Address" }]);
+        if (prior === "activation")
+          await step(["desktop_activate_window", { pid: draft.pid, window_id: draft.window_id }]);
+        const answer = await step(askToBuy);
+        if (outcome === "handed over") expect(answer.says).toContain("handed over to you");
+        await step(seePage);
+        if (outcome === "refused" || outcome === "unknown") await step(placeOrder(prior ? 3 : 2));
+        await step(launchFinder);
+        expect(shop.clicks).toBe(outcome === "unknown" ? 1 : 0);
+        expect(binding.desktop!.canReport!("observed")).toBe(false);
+        expect(binding.desktop!.canReport!("effect")).toBe(false);
+      },
+    );
+  }
+
+  test("a checkout view does not cross a new question or a new request", async () => {
+    const earlier = checkout(undefined, false, "placed", {
+      input() {},
+      list: () => ({
+        files: [{ name: "unrelated.txt", folder: "Documents", inputsSince: 0 }],
+        more: 0,
+      }),
+      async settle() {},
+      dispose() {},
+    });
+    await earlier.step(seePage);
+    await earlier.step(askToBuy);
+    await earlier.step(seePage);
+    await earlier.step(placeOrder(2));
+    for (const { step, binding } of [earlier, checkout()]) {
+      await step(askToBuy);
+      await step(seePage);
+      await step(launchFinder);
+      expect(binding.desktop!.canReport!("observed")).toBe(false);
+    }
+  });
+
+  const clicked = press("return", { effect: "changed", observation: frame() });
+  test.each<[string, Scene[]]>([
+    ["window disappeared", [clicked, listing([])]],
+    ["another app after disappearance", [clicked, listing([]), look(other)]],
+    ["another app", [clicked, look(other)]],
+    ["closed without a view, then reopened", [closing, look()]],
+    ["unknown effect with a view", [press("return", { effect: "unknown", observation: frame() })]],
+  ])("a refused launch cannot restore a checkout view (%s)", async (_, scenes) => {
+    const { play, state, binding } = evidence();
+    await play([look(), ...scenes, disabled]);
+    state.latest = undefined;
+    expect(binding.desktop!.canReport!("observed")).toBe(false);
+  });
+
+  test("an external snapshot supersedes the last checkout readback", async () => {
+    const { play, state, binding } = evidence();
+    await play([look(), clicked, look(), disabled]);
+    state.latest = undefined;
+    expect(binding.desktop!.canReport!("observed")).toBe(true);
+    state.latest = "external";
+    expect(binding.desktop!.canReport!("observed")).toBe(false);
   });
 
   test("the answer ends the steps that were planned with the question", async () => {
