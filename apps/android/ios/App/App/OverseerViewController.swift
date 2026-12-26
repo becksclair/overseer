@@ -144,7 +144,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   let pluginMethods = methods([
     "status", "callLocation", "callCalendar", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
     "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
-    "getConversationPage", "getConversationUpdates",
+    "getConversationPage", "getConversationUpdates", "requestScene",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion",
     "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
@@ -319,7 +319,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
         guard let device = try Enrollment.load() else {
           throw DeviceError("Enroll this iPad first")
         }
-        if ["createOpenAiCall", "uploadChatAttachment"].contains(call.methodName),
+        if ["createOpenAiCall", "uploadChatAttachment", "requestScene"].contains(call.methodName),
           control?.owns(call) != true
         {
           throw DeviceError("Control session changed")
@@ -343,6 +343,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     }
   }
 
+  @objc func requestScene(_ call: CAPPluginCall) { execute(call) }
   @objc func getConversationPage(_ call: CAPPluginCall) { execute(call) }
   @objc func getConversationUpdates(_ call: CAPPluginCall) { execute(call) }
   @objc func getSessionCatalogStatus(_ call: CAPPluginCall) { execute(call) }

@@ -88,6 +88,9 @@ enum DeviceAPI {
     var body = call.options as? [String: Any] ?? [:]
     let path: String
     switch call.methodName {
+    case "requestScene":
+      path = "/v1/plugins/apparition/scene"
+      method = "POST"
     case "getConversationPage":
       let before = try call.getString("before").map { "&before=" + (try component($0)) } ?? ""
       path = "/v1/conversation?limit=\(call.getInt("limit") ?? 40)" + before
@@ -262,6 +265,7 @@ enum DeviceAPI {
     }
     var request = try device.request(path)
     request.httpMethod = method
+    if call.methodName == "requestScene" { request.timeoutInterval = 120 }
     if call.methodName == "previewVoice" { request.timeoutInterval = 20 }
     if method != "GET" {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")

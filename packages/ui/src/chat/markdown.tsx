@@ -261,8 +261,14 @@ export function ChatMarkdown({
   row: ChatTimelineRow;
   options: ChatTimelineOptions;
 }) {
-  const latest = useRef({ row, options });
-  latest.current = { row, options };
+  const { apparition } = options;
+  const { id: eventId, sessionId: sourceSession } = row;
+  const request = useMemo<ChatTimelineOptions["apparition"]>(() => {
+    if (!apparition || !sourceSession || !eventId) return apparition;
+    return (input, signal) => apparition(input, signal, { sessionId: sourceSession, eventId });
+  }, [apparition, sourceSession, eventId]);
+  const latest = useRef({ row, options, request });
+  latest.current = { row, options, request };
   // The same components with every change, so that nothing the reader has open or edits is lost.
   const renderers = useMemo<Components>(() => {
     const now = () => latest.current;
@@ -294,7 +300,7 @@ export function ChatMarkdown({
       p: ({ children, className }) => (
         <p className={className}>
           {now().row.role === "assistant"
-            ? embedApparitionScenes(children, now().options.apparition)
+            ? embedApparitionScenes(children, now().request, now().options.sceneUnavailable)
             : children}
         </p>
       ),

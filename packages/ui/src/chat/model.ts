@@ -72,7 +72,9 @@ export interface ChatTimelineOptions {
   apparition?: (
     input: import("@overseer/protocol").ApparitionRequest,
     signal?: AbortSignal,
+    source?: import("@overseer/protocol").DeviceSceneRequest["source"],
   ) => Promise<unknown>;
+  sceneUnavailable?: string;
   githubPreview?: (href: string) => Promise<GithubPreview | null>;
   resolveAssetUrl?: (id: string, sessionId?: string) => string;
   downloadAsset?: (asset: ChatAsset, sessionId?: string) => void;

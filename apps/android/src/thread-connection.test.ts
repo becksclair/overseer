@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ownClock } from "@overseer/test-support/clock";
 import type { EventEnvelope, OwningClientSession, VoiceProvider } from "@overseer/protocol";
+import { deviceScenes } from "./device-scenes.ts";
 import { AndroidThreadConnection } from "./thread-connection.ts";
 import { AndroidVoiceLifecycle } from "./voice-lifecycle.ts";
 
@@ -41,6 +42,36 @@ function readyEvent(session: OwningClientSession, sequence: number): EventEnvelo
 }
 
 const noop = async () => {};
+test("scene taps use the active connection once, even when the message came from elsewhere", async () => {
+  const thread = new AndroidThreadConnection();
+  const source = { sessionId: "desk", eventId: "reply" };
+  const id = crypto.randomUUID();
+  const select = { type: "select" as const, id, revision: 2, itemId: "two" };
+  const requests: unknown[] = [];
+  const reply = Promise.withResolvers<unknown>();
+  const request = deviceScenes(
+    thread,
+    async (body) => {
+      requests.push(body);
+      return reply.promise;
+    },
+    () => false,
+  );
+  await expect(request({ id }, undefined, source)).rejects.toThrow("unavailable");
+  const session = owner("phone", 7);
+  const opened = thread.connect({ ...session, mode: "start", afterSequence: 0 }, noop);
+  thread.acceptSession(session);
+  thread.acceptEvent(readyEvent(session, 1), false);
+  await opened;
+  await expect(request({ id })).rejects.toThrow("unavailable");
+  await request({ type: "layout", id, revision: 2, items: [] }, undefined, source);
+  const sent = request(select, undefined, source);
+  thread.disconnect();
+  reply.resolve({ ok: true });
+  await expect(sent).rejects.toThrow("changed");
+  expect(requests).toEqual([{ sessionId: "phone", connectionEpoch: 7, source, input: select }]);
+});
+
 test("the chat hears when the connection is ready and each time it is gone", async () => {
   const heard: string[] = [];
   const thread = new AndroidThreadConnection({

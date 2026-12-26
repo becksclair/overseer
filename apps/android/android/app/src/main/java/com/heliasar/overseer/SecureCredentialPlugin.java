@@ -1071,6 +1071,13 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void requestScene(PluginCall call) {
+        // An interaction can wait for an approval card. Keep signaling and other scenes free.
+        runHttp(call, Clients.REPORT.dispatcher().executorService(), () ->
+            executeRequest(Clients.REPORT, config(), "/v1/plugins/apparition/scene", "POST", call.getData(), null));
+    }
+
+    @PluginMethod
     public void getConversationPage(PluginCall call) {
         readConversation(call, conversationPagePath(call));
     }

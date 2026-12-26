@@ -6,13 +6,24 @@ import type { ChatTimelineOptions } from "./model.ts";
 type Snapshot = Extract<ApparitionState, { id: string }>;
 
 type RequestScene = NonNullable<ChatTimelineOptions["apparition"]>;
-export function embedApparitionScenes(children: ReactNode, request?: RequestScene) {
+export function embedApparitionScenes(
+  children: ReactNode,
+  request?: RequestScene,
+  unavailable?: string,
+) {
   return Children.map(children, (child) => {
     if (typeof child !== "string") return child;
     return child.split(apparitionMarker).map((part, index) => {
       if (index % 2 === 0) return part;
       if (!request) return "Open this scene in Overseer on desktop.";
-      return <ApparitionScene key={index + part} id={part.toLowerCase()} request={request} />;
+      return (
+        <ApparitionScene
+          key={index + part}
+          id={part.toLowerCase()}
+          request={request}
+          unavailable={unavailable}
+        />
+      );
     });
   });
 }
@@ -25,7 +36,15 @@ const labels = {
   ready: "",
 };
 
-function ApparitionScene({ id, request }: { id: string; request: RequestScene }) {
+function ApparitionScene({
+  id,
+  request,
+  unavailable,
+}: {
+  id: string;
+  request: RequestScene;
+  unavailable: string | undefined;
+}) {
   const root = useRef<HTMLSpanElement>(null);
   const interaction = useRef<AbortController | null>(null);
   useEffect(() => () => interaction.current?.abort(), []);
@@ -41,14 +60,19 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
     if (!node || closed) return;
     let inView = false;
     const update = () =>
-      setVisible(inView && !document.hidden && node.checkVisibility({ visibilityProperty: true }));
+      setVisible(
+        inView &&
+          !document.hidden &&
+          (node.checkVisibility?.({ visibilityProperty: true }) ??
+            getComputedStyle(node).visibility === "visible"),
+      );
     const observer = new IntersectionObserver(([entry]) => {
       inView = !!entry?.isIntersecting;
       update();
     });
     observer.observe(node);
-    // The collapsed desktop drawer stays in the viewport but hides its conversation.
-    const conversation = node.closest(".conversation");
+    // A collapsed drawer can stay in the viewport. Mobile hides the feed around the conversation.
+    const conversation = node.closest(".thread-feed") ?? node.closest(".conversation");
     const drawer = new MutationObserver(update);
     if (conversation)
       drawer.observe(conversation, { attributes: true, attributeFilter: ["aria-hidden"] });
@@ -76,7 +100,10 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
         }
         setStatus("ready");
       } catch {
-        if (!stopped) setStatus("offline");
+        if (!stopped) {
+          if (unavailable) setSnapshot(undefined);
+          setStatus("offline");
+        }
         revision = undefined;
       }
       if (!stopped) timer = setTimeout(read, 2000);
@@ -86,7 +113,7 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
       stopped = true;
       clearTimeout(timer);
     };
-  }, [visible, pending, closed, id, request]);
+  }, [visible, pending, closed, id, request, unavailable]);
 
   useEffect(() => {
     const node = root.current;
@@ -160,20 +187,47 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
   }
 
   if (closed) return null;
+  return (
+    <span ref={root} role="group" aria-label="Apparition" className="chat-scene">
+      <SceneContent
+        snapshot={snapshot}
+        status={status}
+        unavailable={unavailable}
+        failed={failed}
+        interact={interact}
+        close={() => {
+          interaction.current?.abort();
+          setClosed(true);
+        }}
+      />
+    </span>
+  );
+}
+
+export function SceneContent({
+  snapshot,
+  status,
+  unavailable,
+  failed,
+  interact,
+  close,
+}: {
+  snapshot: Snapshot | undefined;
+  status: keyof typeof labels;
+  unavailable: string | undefined;
+  failed: boolean;
+  interact: (itemId: string, actionId?: string) => void;
+  close: () => void;
+}) {
+  if (status === "offline" && unavailable) return <span role="status">{unavailable}</span>;
+  const disabled = status !== "ready";
   const items = snapshot?.scene.items;
   const selected = items?.find((item) => item.id === snapshot?.scene.selected);
   return (
-    <span ref={root} role="group" aria-label="Apparition" className="chat-scene">
+    <>
       <span className="chat-scene-heading">
         <strong>{snapshot?.title || "Apparition"}</strong>
-        <button
-          type="button"
-          aria-label="Close scene"
-          onClick={() => {
-            interaction.current?.abort();
-            setClosed(true);
-          }}
-        >
+        <button type="button" aria-label="Close scene" onClick={close}>
           <X />
         </button>
       </span>
@@ -214,6 +268,6 @@ function ApparitionScene({ id, request }: { id: string; request: RequestScene })
       <span role="status">
         {labels[status] || (failed && "Interaction unconfirmed. Check the latest selection.")}
       </span>
-    </span>
+    </>
   );
 }

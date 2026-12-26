@@ -38,6 +38,7 @@ import {
   type CallConnectLatencySample,
   type CallConnectSurface,
   type ConversationLeg,
+  type DeviceSceneRequest,
   type DefaultSettingsRecord,
   type VoicePreviewRequest,
   type EventEnvelope,
@@ -59,6 +60,7 @@ import {
   createCommandSender,
   PendingCleanup,
 } from "./control.ts";
+import { deviceScenes } from "./device-scenes.ts";
 import { currentAppearance } from "./appearance.ts";
 import {
   AcceptanceTaskEventProjection,
@@ -230,6 +232,7 @@ type NativeBridge = {
   revoke(options?: { local: boolean }): Promise<{ revoked: boolean }>;
   getSessionCatalogPage(options: { limit: number; cursor?: string }): Promise<unknown>;
   getSessionCatalogStatus(): Promise<unknown>;
+  requestScene(options: DeviceSceneRequest): Promise<unknown>;
   getConversationPage(options: { limit: number; before?: string }): Promise<unknown>;
   getConversationUpdates(options: { after: string }): Promise<unknown>;
   previewHistoryDeletion(options: { scope: HistoryScope }): Promise<unknown>;
@@ -1188,6 +1191,12 @@ const chatTimeline = mountChatTimeline(conversation, {
   composer: taskForm,
   searchButton: $("#search-chat"),
   resolveAssetUrl: assetUrl,
+  apparition: deviceScenes(
+    thread,
+    (body) => Native.requestScene(body),
+    () => voiceCall.phase === "active",
+  ),
+  sceneUnavailable: "Open this scene in Overseer on desktop.",
   downloadAsset: (asset, sessionId) => {
     if (!sessionId) return;
     void Native.saveChatAsset({
