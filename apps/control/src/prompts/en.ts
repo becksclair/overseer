@@ -85,8 +85,8 @@ export interface ControlPrompts {
    * because of it.
    */
   readonly workDoneBrief: (done: DoneThing) => string;
-  /** The same once the request has ended, as something that they are to hear. */
-  readonly doneFact: (done: DoneThing) => string;
+  /** What was done, once the request has ended, as something that they are to hear. */
+  readonly doneFact: (done: Exclude<DoneThing, { did: "refused" }>) => string;
   /** Takes the place of such a brief if what became of the thing since is private. */
   readonly doneNoLongerHolds: string;
   /** What the message on a waiting card says. Each part is on one line, behind its label. */

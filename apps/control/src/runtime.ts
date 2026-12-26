@@ -8911,6 +8911,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, commandId, what } = done;
     const connection = openAiConnections.get(sessionId);
     const isTheirs = () => isOwnersSession(sessionId);
+    // It can have been saved at another try since, and that is followed then.
+    if (what.did === "refused") return;
     // What was typed is answered in the chat. What she saw is for her alone.
     if (!takesNews(connection) || !isTheirs() || ledger.isTyped(commandId) || isVisualTask(task))
       return;

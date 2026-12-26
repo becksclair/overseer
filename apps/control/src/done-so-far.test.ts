@@ -392,6 +392,10 @@ describe("a job that goes on after one part of it is done", () => {
     expect(done()).toHaveLength(2);
     expect(done()[1]!.brief).toContain('the standing rule "Order the Marlin" was saved');
     for (const note of done()) expect(note.isCurrent!()).toBe(true);
+    // Only what was saved is still to be heard once it has ended.
+    expect(voice.followed.map(({ result }) => result.about)).toEqual([
+      'Done: the standing rule "Order the Marlin" was saved.',
+    ]);
   });
 
   test("keeps to itself what was typed about something private", async () => {
