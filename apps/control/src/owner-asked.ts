@@ -381,6 +381,26 @@ export const earlierToJudge = (
     text,
   }));
 
+/** What the check of a message is asked, apart from what went to the same person before it. */
+export const askAboutMessage = (
+  { to, listedAs, text, subject }: ProposedMessage,
+  instruction: string,
+  earlier: EarlierTurn[],
+  /** When it went to them before. Only words after that can ask for it. */
+  after?: number,
+) => ({
+  instruction,
+  tool: "send_message",
+  arguments: JSON.stringify({
+    recipient: to,
+    ...(listedAs && { listedAs }),
+    ...(after !== undefined && { previousDelivery: true }),
+    text,
+    ...(subject && { subject }),
+  }),
+  ...(earlier.length && { earlier }),
+});
+
 /** What the check of a message is told of those that went to the same person before it. */
 export const sentToJudge = (
   before: readonly OwnerCard[],

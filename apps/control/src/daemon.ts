@@ -1147,7 +1147,7 @@ async function startDaemon(
       "Intent checks send eligible owner requests and action metadata to the metered OpenAI Decisions API",
     );
   // On unless OVERSEER_MESSAGE_CHECK=0. Without it, a clearly stated message shows a card as soon as
-  // the request has read anything by somebody else.
+  // the request has read anything by somebody else, and goes unchecked before that.
   const judgeAskedMessage =
     process.env.OVERSEER_MESSAGE_CHECK === "0" ? undefined : toolIntentJudge;
   // Enabled by default unless OVERSEER_CAMERA=0 disables it; live camera can also be toggled from

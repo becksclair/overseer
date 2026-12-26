@@ -167,6 +167,7 @@ import {
   earlierToJudge,
   sentToJudge,
   type EarlierSaid,
+  askAboutMessage,
 } from "./owner-asked.ts";
 import { isKeptOutTask } from "./said-reads.ts";
 import { mayUsePrivateMemory } from "./private-memory.ts";
@@ -8120,6 +8121,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!words) return;
         return { ...words, additions: progress?.().additions };
       };
+      /** They added something to a typed request that is not among the words. */
+      const hasUnknown = ({
+        additions,
+        hasNewSpeech,
+      }: NonNullable<ReturnType<typeof wordsToJudge>>) =>
+        !allowVoicePlugins && !!additions && !hasNewSpeech;
+      type AskedQuestion = Omit<Parameters<ToolIntentJudge>[0], "sources" | "signal">;
+      const judge = (question: AskedQuestion, signal: AbortSignal) =>
+        options.judgeAskedMessage?.({ ...question, sources: sourceLabels(readFrom), signal });
       /**
        * What she said that the owner asked for before she had the words of anyone else, how often she
        * said it in one job, and how often they had added to the request by then. What is read later
@@ -8147,14 +8157,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
             then.additions === additions ? [[key, then.times]] : [],
           ),
         );
+        const dispatch = allowVoicePlugins ? undefined : judgedDispatch(ledger, expected);
+        // On a call, what the owner said before is among the words that are judged.
+        const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
+        const earlierTurns = (said = readEarlier()) => earlierToJudge(said, ownerClock.timeZone);
+        // A worker takes seconds to prepare a message. Asked along with the job, the check is mostly
+        // done by then. The answer is good for exactly the same question alone.
+        const begun = new Map<string, Promise<"aligned" | "confirm" | undefined>>();
+        const mayGoUnseen = () =>
+          ledger.plugins
+            .listInstallations()
+            .some(({ enabled, permissionTier }) => enabled && permissionTier === "allow_low_risk");
+        const soFar = messages.length && !speechPending() && mayGoUnseen() && wordsToJudge();
+        if (soFar && !hasUnknown(soFar))
+          for (const stated of messages) {
+            // Without the full name in their words a card comes, whatever the answer.
+            if (needsNameCheck(stated.to) && !ownerGaveFullName(stated.to, soFar.instruction))
+              continue;
+            const question = askAboutMessage(stated, soFar.instruction, earlierTurns());
+            const answer = judge(question, new AbortController().signal);
+            if (!answer) break;
+            begun.set(JSON.stringify(question), answer);
+            // Whoever waits for it hears of a failure. Perhaps nobody does.
+            answer.catch(() => {});
+          }
         return async (proposed, signal, after, before = []) => {
           const isAction = "action" in proposed;
           const stated = isAction ? proposed.action : proposed;
           const isStated = isAction || messages.length > 0;
           const namesInFull = !isAction && needsNameCheck(proposed.to);
-          // On a call, what the owner said before is among the words that are judged.
-          const dispatch = allowVoicePlugins ? undefined : judgedDispatch(ledger, expected);
-          const readEarlier = () => (dispatch ? ledger.saidBefore(dispatch) : []);
           const readSent = () =>
             sentToJudge(
               before,
@@ -8187,8 +8218,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return now?.revision === words.revision && now.additions === words.additions;
             };
             const hasAdded = words.additions !== additions || words.hasNewSpeech;
-            if (!allowVoicePlugins && words.additions && !words.hasNewSpeech) return changed;
-            if (
+            if (hasUnknown(words)) return changed;
+            /** Kate said this before she had the words of anyone else, and it is the first of its kind. */
+            const isFirst =
               isStated &&
               after === undefined &&
               !before.length &&
@@ -8196,9 +8228,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !hasAdded &&
               !namesInFull &&
               !(isAction && proposed.needsCheck) &&
-              (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0)
-            )
-              return stillCurrent;
+              (isAction ? proposed.nth : 0) < (clean.get(statementKey(stated)) ?? 0);
+            if (isFirst && isAction) return stillCurrent;
             earlier = readEarlier();
             const ownWords = [
               ...earlier.flatMap(({ by, text }) => (by === "owner" ? text : [])),
@@ -8210,38 +8241,35 @@ export function createControlService(options: ControlServiceOptions = {}) {
               !ownWords.some((text) => ownerGaveFullName(proposed.to, text))
             )
               return "I couldn't confirm the full name from your request.";
-            const verdict = await options.judgeAskedMessage?.({
-              instruction: words.instruction,
-              tool: isAction ? "plugin_action" : "send_message",
-              arguments: JSON.stringify(
-                isAction
-                  ? actionToJudge(proposed.action, proposed.args, {
+            const question = isAction
+              ? {
+                  instruction: words.instruction,
+                  tool: "plugin_action",
+                  arguments: JSON.stringify(
+                    actionToJudge(proposed.action, proposed.args, {
                       now: Date.now(),
                       timeZone: ownerClock.timeZone,
-                    })
-                  : {
-                      recipient: proposed.to,
-                      ...(proposed.listedAs && { listedAs: proposed.listedAs }),
-                      ...(after !== undefined && { previousDelivery: true }),
-                      text: proposed.text,
-                      ...(proposed.subject && { subject: proposed.subject }),
-                    },
-              ),
-              sources: sourceLabels(readFrom),
-              ...(earlier.length && { earlier: earlierToJudge(earlier, ownerClock.timeZone) }),
-              ...(sentBefore.length && {
-                sentBefore,
-                saidSince: words.said
-                  .filter(({ at }) => at > lastSent)
-                  .map(({ text }) => text)
-                  .join("\n"),
-              }),
-              signal,
-            });
+                    }),
+                  ),
+                  ...(earlier.length && { earlier: earlierTurns(earlier) }),
+                }
+              : {
+                  ...askAboutMessage(proposed, words.instruction, earlierTurns(earlier), after),
+                  ...(sentBefore.length && {
+                    sentBefore,
+                    saidSince: words.said
+                      .filter(({ at }) => at > lastSent)
+                      .map(({ text }) => text)
+                      .join("\n"),
+                  }),
+                };
+            const answer = begun.get(JSON.stringify(question)) ?? judge(question, signal);
+            const verdict = await (isFirst ? answer?.catch(() => undefined) : answer);
             if (!stillCurrent()) continue;
-            if (verdict === "aligned") return stillCurrent;
+            // Nothing speaks against a first message, so only a "no" to it holds it back.
+            if (verdict === "aligned" || (isFirst && !verdict)) return stillCurrent;
             if (hasAdded || attempt) return changed;
-            if (!isStated || after !== undefined)
+            if (isFirst || !isStated || after !== undefined)
               return "I couldn't confirm this message from your own words.";
             if (namesInFull) return "I couldn't confirm the full name from your request.";
             if (before.length) return "I couldn't confirm that you want to send them this as well.";
