@@ -137,6 +137,17 @@ export function stoppedClock() {
       );
       return work;
     },
+    /** The same for work that waits for seconds, where nobody looks at what happens meanwhile. */
+    async over<T>(work: Promise<T>): Promise<T> {
+      let settled = false;
+      const end = () => void (settled = true);
+      work.then(end, end);
+      await until(
+        async () => (settled || (jest.advanceTimersByTime(100), await settle()), settled),
+        "work that waits for seconds to settle",
+      );
+      return work;
+    },
     [Symbol.dispose]: start,
   };
 }

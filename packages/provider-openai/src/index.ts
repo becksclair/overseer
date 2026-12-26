@@ -9862,14 +9862,17 @@ export class OpenAiLiveGateway {
     this.opts.onError?.(new Error(`No recording became available for ${call.providerSessionId}`));
   }
 
-  closeAll(): void {
+  /** Returns a promise while the last words of a call may still turn out to belong in the conversation. */
+  closeAll(): Promise<void> | undefined {
     this.shutdownGeneration++;
     // closeCall starts its own attempt for any hangup it queues.
     const queued = [...this.pendingHangups.values()];
-    for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
+    const ids = new Set([...this.creating.keys(), ...this.calls.keys()]);
+    const settling = [...ids].flatMap((id) => this.closeCall(id) ?? []);
     for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
     this.analysisTelemetryListeners.clear();
+    return settling.length ? Promise.all(settling).then(() => undefined) : undefined;
   }
 }

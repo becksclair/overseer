@@ -643,6 +643,8 @@ type CallSurroundings = {
 
 /** How long a new call waits to learn whether the last one's final words belong in its history. */
 const LAST_WORDS_WAIT_MS = 1_000;
+/** How long a daemon that stops waits for the verdict on words that nobody could judge later. */
+const STOP_LAST_WORDS_WAIT_MS = 5_000;
 /** A lookup beside a worker is mostly done by then. A card or a phone errand is not. */
 const SLOW_TOOL_CALL_MS = 3_000;
 const WAITS_FOR_WORKERS: ReadonlySet<string> = new Set([
@@ -770,6 +772,8 @@ export type OperatorRuntimeOptions = Omit<
   | "canStartCamera"
   | "setAnalysisMode"
 > & {
+  /** The daemon stops up to so many milliseconds later, because the last words of a call are open. */
+  onStopDelayed?(ms: number): void;
   courierReceiptMail?: ControlServiceOptions["fastmailRead"];
   camera?: CameraSessions;
   analysisMode?: {
@@ -935,7 +939,8 @@ export type OperatorRuntimeOptions = Omit<
         onEnd?: () => void;
       },
     ): boolean;
-    closeAll(): void;
+    /** Returns a promise while last words may still turn out to belong in the conversation. */
+    closeAll(): Promise<void> | void;
     /** Hot-update standing instructions on an active Live call (for owner unlock / lockout). */
     updateSessionInstructions?(
       voiceSessionId: string,
@@ -7877,6 +7882,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             analysisSwap,
             swapGeneration,
           }) => {
+            if (closing) throw new Error("Overseer is stopping");
             if (analysisSwap && sessionTrustTier(sessionId) !== "owner")
               throw new Error("Analysis mode is unavailable in external phone sessions.");
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);
@@ -14204,7 +14210,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // Before the ledger closes: a stopping run may still commit what it finished.
       await options.operators.close?.().catch((error: unknown) => options.onError?.(error));
       for (const sessionId of quietLanes.keys()) closeQuietLane(sessionId);
-      options.openAiRealtime?.closeAll();
+      const settling = options.openAiRealtime?.closeAll();
+      if (settling || lastWords.size) {
+        const earlier = [...lastWords.values()].map((words) => Promise.all(words.keys()));
+        options.onStopDelayed?.(STOP_LAST_WORDS_WAIT_MS);
+        const words = Promise.all([settling, ...earlier]);
+        await Promise.race([words, Bun.sleep(STOP_LAST_WORDS_WAIT_MS)]);
+      }
       // Until here a call can still see something, and what it leaves undecided stays recorded.
       options.openAiRealtime?.setMemoryObserver?.(undefined);
       for (const [sessionId, connection] of openAiConnections)

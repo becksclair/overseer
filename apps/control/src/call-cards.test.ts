@@ -1198,9 +1198,12 @@ async function stopped(when: "judging" | "writing" | "waiting for last words" | 
   if (when === "waiting for last words") host.lastWordsAfter(gate.promise);
   if (when !== "still up") await owner.call("DELETE", attempt);
   if (when === "writing") await until(() => host.requests.length === 1);
-  const closed = host.runtime.close();
-  if (when !== "waiting for last words") gate.resolve();
-  await closed;
+  {
+    using timers = stoppedClock();
+    const closed = host.runtime.close();
+    if (when !== "waiting for last words") gate.resolve();
+    await timers.over(closed);
+  }
   const recaps = () =>
     ledger.database
       .query<{ summary: string }, []>("SELECT summary FROM call_episode_summaries")
