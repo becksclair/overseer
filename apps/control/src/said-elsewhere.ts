@@ -434,9 +434,9 @@ const WATCHED = (database: Database) => `${WATCHED_TURNS} OR e.event_type = 'Tas
   OR ${IS_WORKED_ON(database, "e")}))`;
 
 /**
- * The owner's turns that this thread knows, without a sign that words which are not shown have
- * followed them since, in these parts of the leg. For its own session with `withTyped`, these are the
- * requests that it was sent.
+ * The owner's turns that were told without a sign that words which are not shown have followed them
+ * since, in these parts of the leg. For its own session with `withTyped`, these are the requests that
+ * were typed there. One that is still to be sent gets the sign as it is sent.
  */
 function toldBeforeHidden(
   database: Database,
@@ -463,7 +463,7 @@ function toldBeforeHidden(
     cleared: readCleared(database, sessionId),
     withTyped,
   });
-  const sentRequest = database.query(`
+  const settledRequest = database.query(`
     SELECT 1 FROM session_events e
     WHERE e.session_id = ? AND e.sequence = ? AND e.event_type = 'TaskAccepted'
       AND NOT EXISTS (SELECT 1 FROM task_dispatches d
@@ -472,7 +472,9 @@ function toldBeforeHidden(
   `);
   for (const { sequence, hiddenAfter } of turns) {
     const isNews = hiddenAfter.length > 0 && hiddenAfter.every(isNew);
-    const isKnown = isOwnRequest ? sentRequest.get(sessionId, sequence) !== null : !isNew(sequence);
+    const isKnown = isOwnRequest
+      ? settledRequest.get(sessionId, sequence) !== null
+      : !isNew(sequence);
     if (isNews && isKnown && sequence > archived) found.push(sequence);
     for (const known of hiddenAfter) hidden.delete(known);
     if (hidden.size === 0) break;
@@ -550,7 +552,8 @@ function shorten(entry: Entry, limit: number, says: SaysMore) {
 }
 /** The thread has the whole message, so its beginning tells which one is meant. */
 const REMINDER_BYTES = 300;
-const moreHere = (left: number) => `${left} more characters, which you have`;
+const moreHere = (left: number, handle: string) =>
+  `${left} more characters, which you have. ${handle} opens them too`;
 const moreByPeek = (left: number, handle: string) =>
   `${left} more characters. peek_context opens the whole message: ${handle}`;
 
@@ -740,10 +743,29 @@ export type SaidReader = {
   threadId: string;
   /** Leaves out the calls of the session itself, as while one is up and says what is in it. */
   withoutOwnCalls?: boolean;
+  /** Words that are not shown, of which the request already says that they followed it. */
+  signed?: readonly number[] | undefined;
+  /** Words like that which came too late for the sign, so that a later prompt has to give it. */
+  unsigned?: readonly number[] | undefined;
+  /** Requests of the session, by sequence, that the prompt tells of itself, with their signs. */
+  toldBeside?: ReadonlySet<number> | undefined;
   timeZone?: string | undefined;
   /** Gives the times to the second, to compare them with what else the prompt tells. */
   withSeconds?: boolean | undefined;
 };
+
+/** Marks only these words, which the prompt itself says are missing. They can still be told later. */
+const heardSigned = (signed: readonly number[]): Heard => ({
+  spans: signed.map((sequence) => [sequence - 1, sequence]),
+  open: [...signed],
+});
+/** For a prompt that has such a sign and tells nothing of what was said elsewhere. */
+export const signedOnly = (sessionId: string, signed: readonly number[]): LateBackground => ({
+  text: "",
+  sources: [],
+  told: { said: { [sessionId]: heardSigned(signed) } } satisfies SaidMark,
+  untrusted: [],
+});
 
 /**
  * What was said outside this thread since it was last told, for the prompt that is about to be
@@ -753,7 +775,16 @@ export type SaidReader = {
  */
 export function readSaidElsewhere(
   database: Database,
-  { sessionId: readerId, threadId, withoutOwnCalls = false, timeZone, withSeconds }: SaidReader,
+  {
+    sessionId: readerId,
+    threadId,
+    withoutOwnCalls = false,
+    signed = [],
+    unsigned = [],
+    toldBeside,
+    timeZone,
+    withSeconds,
+  }: SaidReader,
   told: readonly unknown[],
 ): LateBackground | undefined {
   const conversationId = conversationOf(database, readerId);
@@ -767,7 +798,12 @@ export function readSaidElsewhere(
   for (const leg of readLegs(database, conversationId)) {
     const { sessionId } = leg;
     const isOwn = sessionId === readerId;
-    if (withoutOwnCalls && isOwn) continue;
+    // Noted even if nothing is told, or the next request would bring this one again for them.
+    if (isOwn && signed.length > 0) isIdle = false;
+    if (withoutOwnCalls && isOwn) {
+      if (signed.length > 0) said[sessionId] = heardSigned(signed);
+      continue;
+    }
     const { spans: known = [], open = new Set<number>() } = heard.get(sessionId) ?? {};
     const gaps = gapsBetween(known, leg);
     const watched = sortWatched(
@@ -779,11 +815,13 @@ export function readSaidElsewhere(
     for (const sequence of watched.open) open.delete(sequence);
     const settled = [...open];
     if (gaps.length === 0 && settled.length === 0) continue;
-    const unsettled = gaps.flatMap(
-      (gap) =>
-        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), gap).open,
+    // What is left out stays a gap for the next prompt.
+    const left = isOwn ? unsigned.map((sequence): Span => [sequence - 1, sequence]) : [];
+    const spans = left.length > 0 ? gapsBetween([...known, ...left], leg) : [...gaps];
+    const unsettled = spans.flatMap(
+      (span) =>
+        sortWatched(database, sessionId, isOwn ? WATCHED_IN_OWN : WATCHED(database), span).open,
     );
-    const spans = [...gaps];
     said[sessionId] = {
       spans,
       ...(unsettled.length > 0 && { open: unsettled }),
@@ -803,11 +841,12 @@ export function readSaidElsewhere(
         ),
       );
     // They can lie far apart, and reading several takes everything between them.
-    const signed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
-    const again = new Map([...watched.told, ...signed].map((sequence) => [sequence, !isOwn]));
-    if (isOwn)
-      for (const sequence of toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }))
-        if (!again.has(sequence)) again.set(sequence, true);
+    const followed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
+    const again = new Map([...watched.told, ...followed].map((sequence) => [sequence, !isOwn]));
+    const requests = isOwn ? toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }) : [];
+    for (const sequence of requests)
+      if (!again.has(sequence) && !toldBeside?.has(sequence)) again.set(sequence, true);
+    const inThread = requests.length > 0 ? requestsInThread(database, sessionId) : undefined;
     for (const [sequence, withTyped] of again)
       for (const turn of readSharedTurns(database, sessionId, {
         sequences: [sequence],
@@ -816,11 +855,9 @@ export function readSaidElsewhere(
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
         if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        late.push(
-          isOwn && !entry.isSpoken
-            ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
-            : entry,
-        );
+        if (isOwn && !entry.isSpoken) entry.place = "Typed in this thread";
+        const isHere = isOwn && !entry.isSpoken && inThread?.has(turn.event.taskId ?? "");
+        late.push(isHere ? shorten(entry, REMINDER_BYTES, moreHere) : entry);
         // The prompt that covered it before may never have arrived, and then it is not told twice.
         spans.push([sequence - 1, sequence]);
       }
@@ -1028,23 +1065,27 @@ export function readTypedElsewhere(
 }
 
 /**
- * Which requests the thread of a session was sent after a time and still has word for word. A
- * compaction can have taken what was sent before it.
+ * Which requests the thread of a session was sent after a time and still has word for word. One that
+ * was admitted can still have been cleared while it waited for its run, so only the message itself
+ * counts, or its place in the record of a recovery. A compaction can have taken what was sent before
+ * it.
  */
-function requestsInThread(database: Database, sessionId: string, since: string) {
+function requestsInThread(database: Database, sessionId: string, since = "") {
   const found = new Set<string>();
   if (!tableExists(database, "brain_transcript_entries")) return found;
   const records = database
     .query<{ kind: string; taskId: string | null }, [string, string]>(`
-      SELECT entry.kind, CASE entry.kind WHEN 'admission' THEN (
-          SELECT d.task_id FROM task_dispatches d
-          WHERE d.command_id = json_extract(entry.payload, '$.commandId')
-            AND json_extract(entry.payload, '$.message.content[0].text') = d.instruction) END AS taskId
+      SELECT entry.kind, d.task_id AS taskId
       FROM brain_transcript_entries entry JOIN operator_thread_bindings b
         ON b.voice_session_id = entry.voice_session_id AND b.status = 'active'
           AND b.thread_generation = entry.thread_generation
+      LEFT JOIN json_each(CASE entry.kind WHEN 'message' THEN json_array(json(entry.payload))
+        ELSE entry.payload -> '$.messages' END) arrived
+      LEFT JOIN task_dispatches d ON d.command_id = arrived.value ->> '$.commandId'
+        AND d.instruction = arrived.value ->> '$.message.content[0].text'
       WHERE entry.voice_session_id = ? AND entry.committed_at > ?
-        AND entry.kind IN ('admission', 'compaction')
+        AND (entry.kind IN ('interrupted', 'compaction')
+          OR entry.kind = 'message' AND entry.payload ->> '$.message.role' = 'user')
       ORDER BY entry.sequence DESC
     `)
     .iterate(sessionId, since);
@@ -1129,6 +1170,21 @@ type Cut = {
   range: { from: number; to: number; total: number };
 };
 
+/**
+ * The requests typed in a session that were told again to its own thread, because words that are not
+ * shown followed them. The thread can have lost them to a compaction since.
+ */
+function requestsToldAgain(database: Database, sessionId: string): number[] {
+  const found: number[] = [];
+  const turns = shownTurns(database, sessionId, {
+    cleared: readCleared(database, sessionId),
+    withTyped: true,
+  });
+  for (const { eventId, sequence, hiddenAfter } of turns)
+    if (hiddenAfter.length > 0 && voiceTurnLeg(eventId) === undefined) found.push(sequence);
+  return found;
+}
+
 /** Opens a handle from the text above, for a thread that asks. Undefined if there is nothing. */
 export function openSaid(
   database: Database,
@@ -1150,7 +1206,7 @@ export function openSaid(
 
   const query = database.query<
     Pick<Leg, "sessionId" | "isPhone"> & { sequence: number; at: string },
-    [string, string, string, number, string, string]
+    [string, string, string, number, string, string, string]
   >(`
     SELECT e.session_id AS sessionId, e.sequence, e.created_at AS at,
       s.android_device_id IS NOT NULL AS isPhone
@@ -1160,7 +1216,8 @@ export function openSaid(
     WHERE e.event_type IN (${HISTORY_EVENT_TYPES}) AND e.created_at >= ?
       AND (e.created_at, e.session_id, e.sequence) < (?, ?, ?)
       AND leg.conversation_id = ? AND leg.kind <> 'objective'
-      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")})
+      AND (e.session_id <> ? OR e.event_id GLOB 'voice:*' OR ${NEVER_ARRIVED("e")}
+        OR e.sequence IN (SELECT value FROM json_each(?)))
       AND ${isShared(database)}
     ORDER BY e.created_at DESC, e.session_id DESC, e.sequence DESC LIMIT ${HANDLE_EVENTS + 1}
   `);
@@ -1176,11 +1233,12 @@ export function openSaid(
   let position: [string, string, number] = goesOnFrom
     ? [to, goesOnFrom, Number.parseInt(sequence!, 36)]
     : [to, LAST_ID, 0];
+  const toldAgain = JSON.stringify(requestsToldAgain(database, readerId));
   let entries: Entry[] = [];
   let isMore = true;
   // Some events show no message.
   while (isMore && entries.length === 0) {
-    const events = query.all(from, ...position, conversationId, readerId);
+    const events = query.all(from, ...position, conversationId, readerId, toldAgain);
     isMore = events.length > HANDLE_EVENTS;
     const page = events.slice(0, HANDLE_EVENTS);
     const oldest = page.at(-1);

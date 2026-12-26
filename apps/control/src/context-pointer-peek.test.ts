@@ -501,7 +501,10 @@ describe("quotes for a request from a long call", () => {
          VALUES (?, 1, ?, ?, ?, ?)`,
         [sessionId, sequence, kind, JSON.stringify(payload), at],
       );
-    record(1, "admission", { commandId: "sent", message: { content: [{ type: "text", text }] } });
+    record(1, "message", {
+      commandId: "sent",
+      message: { role: "user", content: [{ type: "text", text }] },
+    });
     expect(call.recall(QUESTION)).toEqual([earlier]);
     record(2, "compaction", {});
     expect(call.recall(QUESTION)).toEqual([earlier, typed(text)]);
