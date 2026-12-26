@@ -1632,16 +1632,47 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const calledOff = additional.pop();
       const lastingWish = kept && additional.pop();
       const changesKept = kept && additional.pop();
+      const asksState = onAsksNoState && additional.pop();
+      if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
+        onAsksNoState?.();
+      const asked = askIfAsked ? additional.pop() : undefined;
+      const answersTo = hiddenReply && additional.pop();
+      if (answersTo)
+        hiddenReply?.onAnswersTo(
+          answersTo.choice as AnswersTo,
+          answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
+        );
+      const shown = askShown ? additional.pop() : undefined;
+      const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
+      const needsScreen = askScreen ? additional.pop() : undefined;
+      const sends = onSendsMessage && additional.pop();
+      if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
+        onSendsMessage?.();
+      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
+      const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
+      const lookup = additional[0];
+      if (
+        desktopMode &&
+        lookup &&
+        lookup.confidence >= 0.75 &&
+        (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
+      )
+        onLookupMode?.(lookup.choice);
       const callsOffReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
       const correctsKept =
         changesKept?.choice === "yes" && changesKept.confidence >= CHANGES_KEPT_MIN_CONFIDENCE;
       const isForSomebodyElse = answer?.choice === "ambient";
-      // Only the question of a wish asks whether it is one for the assistant, so the surer of the
-      // two decides.
+      const isAboutScreen =
+        needsScreen?.choice === "yes" ||
+        ((answer?.choice === "visual" || answer?.choice === "desktop") &&
+          (!needsScreen || operatesScreen?.choice === "yes"));
+      // What is on the screen, or done there, goes nowhere else for the sake of a wish. Only the
+      // question of a wish asks whether it is one for the assistant, so the surer of the two decides.
       const isWish =
         lastingWish?.choice === "yes" &&
         lastingWish.confidence >= LASTING_WISH_MIN_CONFIDENCE &&
+        !isAboutScreen &&
         !(isForSomebodyElse && answer!.confidence >= lastingWish.confidence);
       const changesKeptThings =
         isWish || correctsKept || callsOffReminder || answer?.choice === "standing_instructions";
@@ -1680,32 +1711,6 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           }));
       }
       const [stops, whichJob, asksMore] = aboutJobs ?? [];
-      const asksState = onAsksNoState && additional.pop();
-      if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
-        onAsksNoState?.();
-      const asked = askIfAsked ? additional.pop() : undefined;
-      const answersTo = hiddenReply && additional.pop();
-      if (answersTo)
-        hiddenReply?.onAnswersTo(
-          answersTo.choice as AnswersTo,
-          answersTo.confidence >= ANSWERS_TO_MIN_CONFIDENCE,
-        );
-      const shown = askShown ? additional.pop() : undefined;
-      const operatesScreen = askScreen && desktopMode ? additional.pop() : undefined;
-      const needsScreen = askScreen ? additional.pop() : undefined;
-      const sends = onSendsMessage && additional.pop();
-      if (sends?.choice === "yes" && sends.confidence >= SENDS_MESSAGE_MIN_CONFIDENCE)
-        onSendsMessage?.();
-      const settledBy = hasBriefedCalendar ? additional.pop() : undefined;
-      const instant = desktopMode === "on" && desktopPhrases ? additional.shift() : undefined;
-      const lookup = additional[0];
-      if (
-        desktopMode &&
-        lookup &&
-        lookup.confidence >= 0.75 &&
-        (lookup.choice === "ordinary" || lookup.choice === "fresh" || lookup.choice === "poll")
-      )
-        onLookupMode?.(lookup.choice);
       const verdictOf = ({ choice, confidence }: TurnAnswer) => ({ choice, confidence });
       onAnswer?.(
         answer && {

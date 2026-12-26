@@ -10,7 +10,12 @@ import {
   type RuleChangeLine,
   type ToolIntentJudge,
 } from "./index.ts";
-import { createPromiseJudge, type TurnAnswer, type TurnIntentRequest } from "./intent.ts";
+import {
+  createPromiseJudge,
+  type TurnAnswer,
+  type TurnIntent,
+  type TurnIntentRequest,
+} from "./intent.ts";
 
 const answering = (answers: unknown[], status = 200, retry?: Response) => {
   const bodies: unknown[] = [];
@@ -1350,11 +1355,20 @@ test("a wish for the future is work, also in passing, and is told from other wor
 });
 
 /** With the screen of the Mac in reach. `needsScreen` says whether the words are about it. */
-const wishAtMac = (choice: string, needsScreen: string, lasting: string) => {
+const wishAtMac = (
+  choice: string,
+  needsScreen: string,
+  lasting: string,
+  {
+    operates = "no",
+    ...extra
+  }: { operates?: string; desktopMode?: "on"; desktopActive?: true } = {},
+) => {
   let isLasting = false;
   const answers: Record<string, object> = {
     intent: { choice, confidence: 0.93 },
     needs_screen: { choice: needsScreen, confidence: 0.9 },
+    operates_screen: { choice: operates, confidence: 0.9 },
     lasting_wish: { choice: lasting, confidence: 0.4 },
   };
   const fetcher = async (_: string, { body }: RequestInit) =>
@@ -1374,6 +1388,7 @@ const wishAtMac = (choice: string, needsScreen: string, lasting: string) => {
     allowVisual: true,
     kept: [],
     onLasting: () => void (isLasting = true),
+    ...extra,
   }).then((verdict) => [verdict, isLasting]);
 };
 
@@ -1386,6 +1401,24 @@ test("a wish about what is on the screen stays with the screen", async () => {
   expect(await wishAtMac("visual", "no", "yes")).toEqual(["delegate", true]);
   expect(await wishAtMac("visual", "no", "no")).toEqual(["none", false]);
   expect(await wishAtMac("none", "no", "yes")).toEqual(["delegate", true]);
+});
+
+test("a wish in something to be done on the screen stays with it", async () => {
+  const on = { desktopMode: "on" } as const;
+  for (const lasting of ["yes", "no"]) {
+    const onIt: [TurnIntent, boolean] = ["desktop", false];
+    expect(await wishAtMac("desktop", "yes", lasting, { ...on, operates: "yes" })).toEqual(onIt);
+    expect(await wishAtMac("desktop", "no", lasting, { ...on, operates: "yes" })).toEqual(onIt);
+    expect(await wishAtMac("desktop", "yes", lasting, on)).toEqual(onIt);
+    // While she is at something there, nothing is asked about the screen.
+    expect(await wishAtMac("desktop", "no", lasting, { ...on, desktopActive: true })).toEqual(onIt);
+  }
+  // Taken for one about the Mac, which it is not, or for something to do there beside talk.
+  expect(await wishAtMac("desktop", "no", "yes", on)).toEqual(["delegate", true]);
+  expect(await wishAtMac("none", "no", "yes", { ...on, operates: "yes" })).toEqual([
+    "delegate",
+    true,
+  ]);
 });
 
 test("a turn is put to the judge once, whatever comes of it", async () => {

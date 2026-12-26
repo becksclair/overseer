@@ -67,6 +67,7 @@ async function call(
     lastingWish = NO,
     channel,
     judged,
+    aboutScreen = {},
     ...options
   }: Partial<LiveGatewayOptions> & {
     asked?: Verdict;
@@ -77,6 +78,8 @@ async function call(
     /** Whether the words hold a wish for the future. Asked with it. */
     lastingWish?: Verdict;
     channel?: "phone_call";
+    /** What the judge says of the screen, by the name of the question. */
+    aboutScreen?: Record<string, Verdict>;
     /** Holds the judge's answer until it settles. */
     judged?: Promise<void>;
   } = {},
@@ -119,7 +122,7 @@ async function call(
                     ? changesKept
                     : name === "lasting_wish"
                       ? lastingWish
-                      : calledOff,
+                      : (aboutScreen[name] ?? calledOff),
           ),
         });
       }) as unknown as typeof fetch,
@@ -164,6 +167,8 @@ async function call(
     /** The line drops. The app comes back for the same call with `reconnects`. */
     drops: (code?: "out_of_credits") => gateway.closeCall("session", { ...(code && { code }) }),
     reconnects: () => connect(true),
+    /** Only what Overseer sends and hears beside the call. It comes back by itself. */
+    losesSideband: () => socket.onclose?.(),
     /** The service hears the owner begin, or stop, before any word of it is written. */
     hearsSpeech: (edge: "started" | "stopped") => push(`session.input_audio.speech_${edge}`, {}),
     standsBy() {
@@ -1391,6 +1396,38 @@ describe("what she promises to words that were taken for talk", () => {
     expect(c.calls).toHaveLength(1);
   });
 
+  test.each([
+    ["before the judge has answered", 1_000, 5_000],
+    ["after she was told that they are held", 5_000, 1_000],
+  ])("is kept once if the sideband drops %s", async (_, before, after) => {
+    const judge = Promise.withResolvers<void>();
+    const c = await call(TALK, {
+      ...running,
+      ...promises(),
+      asked: verdict("no", 0.42),
+      judged: judge.promise,
+      timing: { reconnectMinMs: 12_000, reconnectMaxMs: 12_000 },
+    });
+    c.says(CORRECTION);
+    c.sheHandsOver();
+    if (before > after) judge.resolve();
+    await Bun.sleep(before);
+    if (before > after) c.sheHasIt();
+    c.sheSays(PROMISE);
+    c.losesSideband();
+    judge.resolve();
+    await Bun.sleep(30_000);
+    expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: CORRECTION }]);
+    // Something was done for them by then, so nobody tells her that nothing was.
+    const isTold = before > after;
+    expect(c.told().filter((note) => note.includes(nothingDone))).toHaveLength(isTold ? 1 : 0);
+    expect(c.hinted()).toEqual(isTold ? [handOverAgain] : []);
+    c.sheHasIt();
+    c.sheHandsOver("again");
+    await noWordsCome();
+    expect(c.calls).toHaveLength(1);
+  });
+
   test("is kept after the call if nobody could tell what was running", async () => {
     let isBusy = false;
     const c = await promised({
@@ -1457,5 +1494,36 @@ describe("what she promises to words that were taken for talk", () => {
     c.hangsUp();
     await Bun.sleep(100);
     expect(c.calls).toMatchObject([{ instruction: CORRECTION, afterHangUp: true }]);
+  });
+});
+
+/** As with "no" to the question of a wish. */
+describe("a wish in words about the screen of the Mac", () => {
+  const WORDS =
+    "Click the one on the left of the screen and use it as my default printer from now on.";
+  test.each([
+    ["on", "desktop", YES],
+    ["on", "visual", NO],
+    ["read", "desktop", YES],
+    ["read", "visual", NO],
+  ] as const)("goes nowhere else, with Computer Use %s, for %s", async (mode, intent, operates) => {
+    const come = async (lastingWish: Verdict) => {
+      const turns: unknown[] = [];
+      const c = await call(verdict(intent, 0.93), {
+        kept: () => [],
+        desktopMode: () => mode,
+        lastingWish,
+        aboutScreen: { needs_screen: YES, operates_screen: operates },
+        onTurn: ({ role, text, visual }) => void turns.push({ role, text, visual }),
+      });
+      c.saysAtMac(WORDS);
+      c.sheHandsOver();
+      await Bun.sleep(10_000);
+      expect(c.questions.flat()).toContain("lasting_wish");
+      expect(c.calls.filter(({ name }) => name === "delegate_to_operator")).toEqual([]);
+      expect(turns).not.toContainEqual(expect.objectContaining({ visual: false }));
+      return { calls: c.calls, turns, told: c.told() };
+    };
+    expect(await come(verdict("yes", 0.4))).toEqual(await come(NO));
   });
 });

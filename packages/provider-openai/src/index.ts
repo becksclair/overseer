@@ -1155,6 +1155,8 @@ type HeldNote = {
   saysState?: boolean;
   /** The turn that was held. She is told which words, or she takes the note for work that runs. */
   about?: DialogueTurn;
+  /** Says that nothing is done for these words, which holds only until something is. */
+  isUntilHandled?: true;
   /** What goes on if she hands these words over once more, after she has this note. */
   again?: Request;
 };
@@ -6762,7 +6764,7 @@ export class OpenAiLiveGateway {
                 : notWork,
             saysState: !turn.asksNoState,
           };
-    return { ...note, about: turn, ...(again && { again }) };
+    return { ...note, about: turn, isUntilHandled: true, ...(again && { again }) };
   }
 
   /** Nothing is started for these words, so what she says to them must not promise that it is. */
@@ -11599,6 +11601,11 @@ export class OpenAiLiveGateway {
     isNews = false,
   ): void {
     const held: HeldNote = typeof note === "string" ? { text: note } : note;
+    // As when she promised it and the work started while the line was down.
+    if (held.isUntilHandled && held.about?.isHandled) {
+      if (delegationId !== undefined) this.fold(call, delegationId);
+      return;
+    }
     const { heldWords, restStands, cutShort } = openAiPrompts(call.locale);
     // Of words that were Reset meanwhile, nothing is quoted and nothing is sent on.
     const isForgotten = held.about !== undefined && this.isForgotten(call, held.about);
