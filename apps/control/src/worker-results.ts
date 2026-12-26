@@ -929,6 +929,7 @@ export const MESSAGE_ANSWERED =
 
 const words = {
   en: {
+    noCard: "This worker has no card waiting for the owner in Overseer.",
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1018,6 +1019,7 @@ const words = {
         .join("; ")}.`,
   },
   "es-ES": {
+    noCard: "En Overseer no hay ninguna tarjeta de este trabajo pendiente de respuesta.",
     card: (card: WorkerCard) => {
       const { plugin, tool, sendsMessage, saysWhatSentMeans, to, isAsked, at, state } = card;
       const what = sendsMessage
@@ -1281,15 +1283,24 @@ export function workerResultState(
     locale?: VoiceLocale;
     isCurrent?: () => boolean;
     onTheirWay?: ReadonlySet<string>;
+    isAwaitingApproval?: (agentId: string) => boolean;
     told?: readonly ResultItem[];
   } = {},
 ): AmbientState & { items: readonly ResultItem[] } {
   const { locale = "en", isCurrent, onTheirWay, told = [] } = options;
-  const items = (results ?? []).flatMap((result) =>
-    onTheirWay?.has(result.handle)
-      ? told.filter(({ key }) => key === result.handle)
-      : [workerResultItem(result, locale)],
-  );
+  const items = (results ?? []).flatMap((result) => {
+    if (onTheirWay?.has(result.handle)) return told.filter(({ key }) => key === result.handle);
+    const item = workerResultItem(result, locale);
+    // A worker can mistake a saved draft for a card. The voice gets the same fact as
+    // the Brain. Actual cards and later answers have their own live updates.
+    if (
+      result.plugins.length &&
+      !result.isHidden &&
+      options.isAwaitingApproval?.(result.handle) === false
+    )
+      item.text = `${words[locale].noCard} ${item.text}`;
+    return [item];
+  });
   return {
     source: "results",
     outcome: results === undefined ? "cleared" : items.length ? "fresh" : "empty",

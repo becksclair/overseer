@@ -13940,6 +13940,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const state = workerResultState(results, {
       locale,
       onTheirWay,
+      isAwaitingApproval: (id) => workers.isAwaitingApproval(id),
       told: ambient.results,
       ...(results && { isCurrent: () => canPeekContext(sessionId) }),
     });

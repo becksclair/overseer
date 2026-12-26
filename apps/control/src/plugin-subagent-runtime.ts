@@ -765,6 +765,7 @@ export async function createPluginSubagentRuntime(
 
         const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
         const called = new Set<string>();
+        let wroteToMessenger = false;
         /** A plugin's answer says nothing of the card, and a script can drop what an error says. */
         const ownerApprovals: { tool: string; at: string; answer: string; cameTo?: string }[] = [];
         const started = performance.now();
@@ -824,6 +825,8 @@ export async function createPluginSubagentRuntime(
             }
 
             called.add(pkg.name);
+            if (!matched.annotations?.readOnlyHint && !matched.sendsMessage)
+              wroteToMessenger ||= bindingForNs.tools.some((tool) => tool.sendsMessage);
             const noteUse = options.noteUse?.();
             const mayChange = matched.annotations?.readOnlyHint !== true && { mayChange: true };
             const callStarted = performance.now();
@@ -1060,6 +1063,12 @@ export async function createPluginSubagentRuntime(
             output: result.output,
             calls: result.calls,
             ...(ownerApprovals.length > 0 && { ownerApprovals }),
+            ...(wroteToMessenger && !ownerApprovals.length
+              ? {
+                  messageApproval:
+                    "No message approval was requested in these calls. Saving a pending draft opens no send card. Only the send tool can open it. If the owner has a decision to make, include the exact text and the question in the result.",
+                }
+              : {}),
             ...(autoLoadedThisRun.length > 0 && { autoLoadedSkills: autoLoadedThisRun }),
             ...(storeWarning && { storeWarning }),
           },

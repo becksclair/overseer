@@ -83,6 +83,21 @@ function startMessenger() {
           return { content: [{ type: "text", text: await page.text() }] };
         },
       );
+      server.registerTool(
+        "save_draft",
+        {
+          inputSchema: { text: z.string() },
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        async ({ text }) => {
+          done("save_draft", text);
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ text, status: "awaiting_confirmation" }) },
+            ],
+          };
+        },
+      );
       // Shows the owner a message before it goes out, like the WhatsApp connector.
       const shown = { text: z.string(), proof: z.string() };
       const review = "heliasar/message-review";
