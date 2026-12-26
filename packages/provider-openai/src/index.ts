@@ -1244,7 +1244,12 @@ type ActiveCall = {
   /** Last time any transcript delta arrived, used to gate idle-beat nudges. */
   lastTranscriptAt: number;
   /** Unsolicited watch nudges queued until the call is quiet and idle. */
-  idleNudges: Array<{ key?: string; text: () => string | undefined; sources: Sources }>;
+  idleNudges: Array<{
+    key?: string;
+    text: () => string | undefined;
+    sources: Sources;
+    onSent?: () => void;
+  }>;
   idleNudgeTimer?: Timer;
   /** What the voice model was last told about the camera. `ending` still has to be said. */
   camera?: "on" | "ending";
@@ -8780,11 +8785,13 @@ export class OpenAiLiveGateway {
     key?: string;
     /** Where it comes from. */
     sources?: Sources;
+    /** Called once she was given it to say. */
+    onSent?: () => void;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
-    const { content } = input;
+    const { content, onSent } = input;
     const { watchIdleNudgeHeader: header, watchFooter: footer } = openAiPrompts(call.locale);
     const text = () => {
       const latest = trimmed(typeof content === "string" ? content : content()).slice(0, 800);
@@ -8796,7 +8803,7 @@ export class OpenAiLiveGateway {
     // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
     if (call.standby || call.analysis) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
-    call.idleNudges.push({ key, text, sources: input.sources ?? "unknown" });
+    call.idleNudges.push({ key, text, sources: input.sources ?? "unknown", onSent });
     this.scheduleIdleNudge(call);
     return true;
   }
@@ -8862,8 +8869,9 @@ export class OpenAiLiveGateway {
       this.scheduleIdleNudge(call, this.timing.idleNudgeQuietMs);
       return;
     }
-    call.idleNudges.shift();
+    const { onSent } = call.idleNudges.shift()!;
     call.lastTranscriptAt = Date.now();
+    onSent?.();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 

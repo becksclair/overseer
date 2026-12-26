@@ -85,7 +85,7 @@ export class PhoneInboxDelivery {
       : snapshot.items;
     const results = items.filter(
       (item) =>
-        (item.errandId || item.job || item.kind === "device_health") &&
+        (item.errandId || item.kind === "job_result" || item.kind === "device_health") &&
         // The decision card itself is announced.
         !item.decisionCardId &&
         item.state === "unread" &&

@@ -197,7 +197,7 @@ function callerMessage(
 }
 
 /** Where a message to the owner belongs: the part of their conversation that was used last. */
-const newestOwnerSession = (database: Database): string | undefined =>
+export const newestOwnerSession = (database: Database): string | undefined =>
   hasLegs(database)
     ? database
         .query<{ id: string }, []>(`

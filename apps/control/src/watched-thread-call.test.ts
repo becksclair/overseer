@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { stoppedClock } from "@overseer/test-support/clock";
+import { T3McpError } from "@overseer/t3-operator";
 import { conversation } from "./spoken-conversation-fixture.ts";
+import { T3WatchNews } from "./t3-watch-news.ts";
+import { WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRulesBroker } from "./watch-rules.ts";
 
 const LOOK_MS = 5_000;
 /** Delegated threads have long IDs. */
@@ -12,28 +16,41 @@ type Look = {
   /** Approvals that are only counted. */
   counted?: number;
   status?: string;
+  run?: string;
   moved?: boolean;
+  archived?: boolean;
+  deleted?: boolean;
 };
 
-/** A call of an owner who has one coding thread watched. */
-async function watchedCall() {
+type Conversation = Awaited<ReturnType<typeof conversation>>;
+/**
+ * A call of an owner who has one coding thread watched, or the daemon that starts again after an
+ * earlier one, without a call and with what T3 Code shows by then.
+ */
+async function watchedCall(before?: Pick<Conversation, "ledger" | "created">, shown: Look = {}) {
   const timers = stoppedClock();
-  let look: Look = {};
+  let look = shown;
+  let answer: Promise<void> | undefined;
   const talk = await timers.through(
     conversation({
       judgeScreen: async () => "ordinary",
       isBriefed: false,
+      answer: () => answer,
+      ...(before && { goesOn: before }),
       t3Inspector: {
         listThreads: async () => ({ threads: [] }),
         readThreadActivity: async (threadId) => {
-          const { questions = [], approvals = [], counted = 0, status = "running", moved } = look;
+          const { questions = [], approvals = [], counted = 0, status = "running" } = look;
+          const { run = "run", moved, archived = false } = look;
+          if (look.deleted) throw new T3McpError("Not found", "definite", "thread_not_found");
           return {
             thread: {
               threadId,
               title: "Harbour map",
               status,
-              latestRunId: "run",
+              latestRunId: run,
               pendingRequestCount: questions.length + approvals.length + counted,
+              archived,
               ...(moved && {
                 movedTo: { environmentId: "asgard", label: "Asgard", threadId: "continued" },
               }),
@@ -50,11 +67,14 @@ async function watchedCall() {
       },
     }),
   );
-  expect((await timers.through(talk.call("POST"))).ok).toBe(true);
-  await timers.through(talk.watch(THREAD));
+  if (!before) {
+    expect((await timers.through(talk.call("POST"))).ok).toBe(true);
+    await timers.through(talk.watch(THREAD));
+  }
   await timers.pass(LOOK_MS);
-  const before = talk.sent.length;
+  const start = talk.sent.length;
   let spoken = 0;
+  let isStopped = false;
   return {
     ...talk,
     timers,
@@ -70,18 +90,49 @@ async function watchedCall() {
     async heard() {
       await timers.pass(4 * LOOK_MS);
       return talk.sent
-        .slice(before)
+        .slice(start)
         .flatMap(
           (message) =>
-            message.match(/Harbour map (?:is waiting on your|was|moved)[^\\]*/gu)?.slice(0, 1) ??
-            [],
+            message
+              .match(/Harbour map (?:is waiting on your|was|moved|finished)[^\\]*/gu)
+              ?.slice(0, 1) ?? [],
         )
         .map(
           (told) =>
             told.match(/Which \w+|permission approval|interrupted|moved|finished/u)?.[0] ?? told,
         );
     },
+    async hangUp() {
+      expect((await timers.through(talk.call("DELETE"))).ok).toBe(true);
+      await timers.pass(LOOK_MS);
+    },
+    /** The owner calls, and the provider answers only once this is called. */
+    dial() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      answer = promise;
+      const response = talk.call("POST");
+      return async () => {
+        resolve();
+        expect((await timers.through(response)).ok).toBe(true);
+      };
+    },
+    /** What the inbox has of the thread, oldest first. */
+    inbox: () =>
+      talk.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .toReversed()
+        .map(({ title, job, state, summary }) => {
+          expect(title).toBe("Harbour map");
+          return [job?.status, state, summary.replace("Harbour map ", "")];
+        }),
+    /** The daemon stops. The ledger stays for the next one. */
+    async stop() {
+      timers[Symbol.dispose]();
+      await talk.stop();
+      isStopped = true;
+    },
     async [Symbol.asyncDispose]() {
+      if (isStopped) return;
       timers[Symbol.dispose]();
       await talk.close();
     },
@@ -129,4 +180,177 @@ test("a question that outlives its run is told together with the end", async () 
   await call.shows({ questions: ["branch"] }, { talking: true });
   await call.shows({ questions: ["branch"], status: "interrupted" }, { talking: true });
   expect(await call.heard()).toEqual(["Which branch", "interrupted"]);
+});
+
+test.each<[string, Look]>([
+  ["moved", { moved: true }],
+  ["was archived", { archived: true }],
+  ["was deleted", { deleted: true }],
+])("no device says that a job is finished when the thread %s", async (_, look) => {
+  await using call = await watchedCall();
+  await call.hangUp();
+  await call.shows(look);
+  const [item, ...others] = call.ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  expect(others).toEqual([]);
+  expect(item).toMatchObject({
+    title: "Harbour map",
+    priority: "high",
+    state: "unread",
+    lockScreenSummary: "Open Overseer to review this update.",
+  });
+  // The apps choose their words by how the job stands, and have general ones without it.
+  expect(item!.job).toBeUndefined();
+});
+
+const FINISHED = ["finished", "unread", "finished its run in T3 Code."];
+
+test("what the owner heard on a call is not in the inbox afterwards", async () => {
+  await using call = await watchedCall();
+  await call.shows({ status: "completed" });
+  expect(await call.heard()).toEqual(["finished"]);
+  await call.hangUp();
+  expect(call.inbox()).toEqual([]);
+});
+
+test.each(["heard on a call", "saved in the inbox"])(
+  "an end that was %s is on record with its thread and run",
+  async (how) => {
+    await using call = await watchedCall();
+    if (how !== "heard on a call") await call.hangUp();
+    await call.shows({ status: "completed" });
+    if (how === "heard on a call") expect(await call.heard()).toEqual(["finished"]);
+    const recorded = call.ledger.database
+      .query("SELECT event_json ->> '$.thread' AS thread, unread FROM watch_events")
+      .all();
+    expect(recorded).toEqual([
+      { thread: JSON.stringify({ threadId: THREAD, runId: "run" }), unread: 0 },
+    ]);
+  },
+);
+
+test("what they did not hear because they hung up is in the inbox", async () => {
+  await using call = await watchedCall();
+  await call.shows({ status: "completed" }, { talking: true });
+  expect(call.inbox()).toEqual([]);
+  await call.hangUp();
+  expect(call.inbox()).toEqual([FINISHED]);
+});
+
+test.each([
+  ["it ended before", { talking: true }],
+  ["it ended meanwhile", {}],
+])("on a call that sleeps the inbox has it, and it is not told again: %s", async (when, how) => {
+  await using call = await watchedCall();
+  if (when === "it ended before") await call.shows({ status: "completed" }, how);
+  call.setStandby(true);
+  await call.shows({ status: "completed" });
+  expect(call.inbox()).toEqual([FINISHED]);
+  call.setStandby(false);
+  expect(await call.heard()).toEqual([]);
+});
+
+test("news that comes while a call is still coming up is in the inbox at once", async () => {
+  await using call = await watchedCall();
+  await call.hangUp();
+  const answered = call.dial();
+  await call.shows({ status: "completed" });
+  expect(call.inbox()).toEqual([FINISHED]);
+  await answered();
+  expect(await call.heard()).toEqual([]);
+});
+
+test("a call with a public persona hears nothing of it", async () => {
+  await using call = await watchedCall();
+  call.ledger.database.run("UPDATE session_persona_snapshots SET persona_id = 'kate-public'");
+  await call.shows({ status: "completed" });
+  expect(await call.heard()).toEqual([]);
+  expect(call.inbox()).toEqual([FINISHED]);
+});
+
+test.each([
+  ["on a call", []],
+  ["after it", [["failed", "unread", "was interrupted in T3 Code before it finished."]]],
+])("only the newest of what a thread did is told, %s", async (when, inbox) => {
+  await using call = await watchedCall();
+  await call.shows({ status: "completed" }, { talking: true });
+  await call.shows({ run: "second" }, { talking: true });
+  await call.shows({ run: "second", status: "interrupted" }, { talking: true });
+  if (when === "on a call") expect(await call.heard()).toEqual(["interrupted"]);
+  await call.hangUp();
+  expect(call.inbox()).toEqual(inbox);
+});
+
+test("a request that was answered before the call ended is not in the inbox", async () => {
+  await using call = await watchedCall();
+  await call.shows(open, { talking: true });
+  await call.shows({}, { talking: true });
+  await call.hangUp();
+  expect(call.inbox()).toEqual([]);
+});
+
+test("a request without a call is in the inbox until it is answered", async () => {
+  await using call = await watchedCall();
+  await call.hangUp();
+  await call.shows(open);
+  const question = "is waiting on your answer in T3 Code: Which branch?";
+  const approval = "is waiting on your permission approval in T3 Code.";
+  expect(call.inbox().toSorted()).toEqual([
+    ["needs_decision", "unread", question],
+    ["needs_decision", "unread", approval],
+  ]);
+  await call.stop();
+
+  await using later = await watchedCall(call, open);
+  expect(later.inbox()).toHaveLength(2);
+  await later.shows({ approvals: ["push"] });
+  expect(later.inbox().toSorted()).toEqual([
+    ["needs_decision", "acted", question],
+    ["needs_decision", "unread", approval],
+  ]);
+});
+
+test("a request that an admin client reports is in the inbox, however many badges there are", async () => {
+  await using call = await watchedCall();
+  await call.hangUp();
+  const { ledger } = call;
+  let age = 4 * 24 * 60 * 60_000;
+  const rules = new WatchRulesBroker({
+    now: () => Date.now() - age,
+    store: new WatchRuleStore(ledger.database),
+    triageAmbiguous: async ({ source }) => (source === "t3" ? "nudge" : "badge"),
+    deliverNudge: () => false,
+  });
+  const summary = "Harbour map needs an answer.";
+  const request = { source: "t3", kind: "waiting_question", title: "Harbour map" } as const;
+  await rules.ingest({ ...request, summary: "This is long over." });
+  age = 0;
+  await rules.ingest({ ...request, summary });
+  for (let n = 0; n < 60; n += 1)
+    await rules.ingest({ source: "build", kind: "passed", title: "Build", summary: `Build ${n}` });
+  const saved: string[] = [];
+  const news = new T3WatchNews({
+    ledger,
+    rules,
+    openRequests: () => [],
+    isOwnerOnCall: () => false,
+    onSaved: (_, key) => saved.push(key),
+  });
+  news.update();
+  news.update();
+  expect(saved).toHaveLength(1);
+  expect(call.inbox()).toEqual([["needs_decision", "unread", "needs an answer."]]);
+});
+
+test("a run that ends while the daemon is down is told once, afterwards", async () => {
+  await using call = await watchedCall();
+  await call.shows({});
+  await call.stop();
+  expect(call.inbox()).toEqual([]);
+
+  await using later = await watchedCall(call, { status: "completed" });
+  expect(later.inbox()).toEqual([FINISHED]);
+  await later.stop();
+  await using last = await watchedCall(call, { status: "completed" });
+  await last.shows({ status: "completed" });
+  expect(last.inbox()).toEqual([FINISHED]);
 });

@@ -259,9 +259,8 @@ export class CardAlerts {
 
   /** Whether an inbox item alerts this device. Only cards and results go to one after the other. */
   isFor(item: PhoneInboxItem, recipient: Recipient): boolean {
-    const cardId = alertedCard(item);
-    if (cardId === undefined && !item.job) return true;
-    const alert = this.#alerts.get(cardId ?? item.dedupeKey);
+    if (item.kind !== "job_result") return true;
+    const alert = this.#alerts.get(alertedCard(item) ?? item.dedupeKey);
     return !!alert?.on.has(recipient) && this.#mayAlert(recipient, alert);
   }
 

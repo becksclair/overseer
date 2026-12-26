@@ -54,6 +54,11 @@ import {
   SESSION_PLAN_UPDATE_TOOL_NAME,
 } from "./session-plan-store.ts";
 import { showInConversation } from "./show-files.ts";
+import {
+  listT3ThreadsTool,
+  stopWatchingT3ThreadTool,
+  watchT3ThreadTool,
+} from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
@@ -99,6 +104,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
 
   [learnFromPreviousToolName, "refused"],
   [markCorrectionToolName, "refused"],
+  [watchT3ThreadTool.name, "refused"],
+  [stopWatchingT3ThreadTool.name, "refused"],
 
   // The owner decided that a reminder changes without a card. It can be changed back.
   [changeReminderTool.name, "free"],
@@ -138,6 +145,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   ["find_nearby_place", "free"],
   [voicePlaces.name, "free"],
   ["coding_status", "free"],
+  [listT3ThreadsTool.name, "free"],
   [LIST_PLUGINS_TOOL_NAME, "free"],
   [LIST_AGENTS_TOOL_NAME, "free"],
   [READ_AGENT_TOOL_NAME, "free"],

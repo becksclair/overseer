@@ -504,6 +504,19 @@ only to the version shown. If the app can't confirm the change, check the list b
 trying again. Recurring reminders resume at the next slot. If a paused one-off's time
 has passed, create a new reminder.
 
+### Hear when a T3 Code thread is done
+
+Ask in a typed message or on your own call, such as "tell me when the one about the calendar is
+done". Overseer looks for the thread in T3 Code, asks if several fit, and then watches it until its
+next run ends. Say so if you want it to go on after that. You also hear when the thread waits for
+your answer or approval. Overseer only reads there: it never writes to the thread or approves
+anything. If nothing runs in it, you are told so at once.
+
+News comes on your call. Without one it goes to the inbox and
+[your devices alert you](#get-alerts-on-every-device). A watch outlives a restart. It ends if the
+thread moves to another machine, is archived or is deleted, and you hear about that too. Ask what is
+watched, or to stop. Phone-line calls, public personas and routines can't start or stop a watch.
+
 ### Pick reasoning effort for a typed task (opt-in)
 
 The brain normally uses the session's reasoning effort throughout a task.

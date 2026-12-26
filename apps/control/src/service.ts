@@ -178,6 +178,7 @@ import type {
 } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
+import { bindT3WatchTools, t3WatchTools } from "./t3-watch-tools.ts";
 import {
   operatorAvailabilitySchema,
   type OperatorAvailability,
@@ -3754,11 +3755,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("unavailable", "T3 thread awareness is unavailable", 503);
         try {
           const limit = Number(url.searchParams.get("limit") ?? 20);
-          return json({
-            threads: await options.t3Watcher.listAvailableThreads(
-              Number.isFinite(limit) ? limit : 20,
-            ),
-          });
+          return json(
+            await options.t3Watcher.listAvailableThreads(Number.isFinite(limit) ? limit : 20),
+          );
         } catch (error) {
           return errorResponse("invalid_request", safeMessage(error), 400);
         }
@@ -7682,6 +7681,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === createReminderTool.name ||
           name === saveReminderTool.name ||
           reminderChangeTools.some((tool) => tool.name === name) ||
+          t3WatchTools.some((tool) => tool.name === name) ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
@@ -7983,10 +7983,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const answeredDrafts = new RequestRecord<string>(progress);
       const answeredCreates = new RequestRecord<string>(progress);
       // Nor does a change, there or in their typed chat. Others may be speaking to a public persona.
-      const changeTools =
-        ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false)
-          ? reminderChangeTools
-          : [];
+      const isOwnerAlone = ownerToolsAllowed && mayUsePrivateMemory(ledger, sessionId, false);
+      const changeTools = isOwnerAlone ? reminderChangeTools : [];
+      const threadWatches =
+        isOwnerAlone && options.t3Watcher
+          ? bindT3WatchTools(options.t3Watcher, jobContinues)
+          : undefined;
       const callReminders =
         ownCall && trigger === "read-only" ? daemonTools.bindReminderRead() : undefined;
       const maySearch = () => (isCurrentRun() && sameOwner()) || jobContinues();
@@ -7994,9 +7996,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         jobContinues() &&
         (name === saveTool?.name ||
           changeTools.some((tool) => tool.name === name) ||
-          [callReminders, ownerWeb, memory, subagentBinding, pointers, portable].some((group) =>
-            group?.tools.some((tool) => tool.name === name),
-          ));
+          [
+            callReminders,
+            threadWatches,
+            ownerWeb,
+            memory,
+            subagentBinding,
+            pointers,
+            portable,
+          ].some((group) => group?.tools.some((tool) => tool.name === name)));
       /** How each tool call under way ends, for the card it may show first. */
       const outcomes = new WeakMap<object, Promise<AllowedCallOutcome>>();
       const registry: OperatorToolBinding = {
@@ -8022,6 +8030,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(saveTool ? [saveTool] : []),
           ...changeTools,
           ...(callReminders?.tools ?? []),
+          ...(threadWatches?.tools ?? []),
           ...(weather ? [getCallWeather] : []),
           ...(sceneHost?.phoneActive() ? [sceneHostTool] : []),
           ...actions.tools,
@@ -8103,9 +8112,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return actions.invoke(name, args, call);
           if (standingTools.some((tool) => tool.name === name))
             return standing.invoke(name, args, call);
-          if (ownerWeb?.tools.some((tool) => tool.name === name)) {
+          const reader = [ownerWeb, threadWatches].find((group) =>
+            group?.tools.some((tool) => tool.name === name),
+          );
+          if (reader) {
             if (!jobContinues()) return denied;
-            const result = await ownerWeb.invoke(name, args, call);
+            const result = await reader.invoke(name, args, call);
             if (call.signal?.aborted || !jobContinues()) return denied;
             if (isUntrustedToolResult(result)) turnTainted = true;
             return result;

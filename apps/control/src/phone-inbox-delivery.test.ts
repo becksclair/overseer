@@ -147,6 +147,18 @@ describe("phone inbox delivery to a closed app", () => {
     expect(itemIds(inbox.pending(deviceId))).toEqual(["needs_decision"]);
   });
 
+  test("offers an update that is no result of a job, for which an app has general words", () => {
+    const ledger = openLedger();
+    const deviceId = phone(ledger, "Phone");
+    const { inbox } = delivery(ledger, async () => {}, deviceId);
+    ledger.phoneErrands.upsertInboxItem(
+      result("moved", { kind: "job_result", errandId: undefined }),
+    );
+    const { items } = inbox.pending(deviceId);
+    expect(items).toMatchObject([{ itemId: "moved" }]);
+    expect(items[0]!.job).toBeUndefined();
+  });
+
   test("offers unshown results and decisions without private text, and nothing else", () => {
     const ledger = openLedger();
     const { inbox } = delivery(ledger, async () => {});
@@ -924,6 +936,7 @@ describe("phone inbox notification requests", () => {
       errand(ledger);
       ledger.phoneErrands.updateErrand("errand-1", { state: "active" });
       const other = result(`keep-${how}`, {
+        kind: "job_result",
         errandId: undefined,
         sessionId: "owner-2",
         job: { status: "finished" },

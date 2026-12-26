@@ -340,6 +340,8 @@ import {
   type LaterCall,
 } from "./source-labels.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
+import { T3WatchNews } from "./t3-watch-news.ts";
+import { createT3Watches, T3WatchStore } from "./t3-watch-store.ts";
 import {
   WatchRulesBroker,
   type AmbiguousEventTriager,
@@ -1066,6 +1068,7 @@ export type OperatorRuntimeOptions = Omit<
       content: string | (() => string | undefined);
       key?: string;
       sources?: Sources;
+      onSent?: () => void;
     }): boolean;
     isAnalysisMode?(voiceSessionId: string): boolean;
     hasPendingAnalysisSwap?(voiceSessionId: string): boolean;
@@ -7144,23 +7147,30 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       readOnlyConnectorLaneAvailable: Boolean(options.connectorEvents),
       triageAmbiguous: options.triageWatchEvent,
       onError: (error) => options.onError?.(error),
-      deliverNudge: (event) => {
+      deliverNudge: (event, heard) => {
         const content = event.title ? `${event.title}: ${event.summary}` : event.summary;
         // Requests of one thread wait side by side. One that was answered is no longer told.
         const isRequest = event.source === "t3" && t3Watcher?.isOpen(event.eventId);
         const key = isRequest
           ? `t3:${Bun.hash(event.eventId)}`
           : `${event.source}:${event.subjectId || event.title || event.kind}`;
-        const told = isRequest ? () => (t3Watcher?.isOpen(event.eventId) ? content : "") : content;
-        let queuedOnCall = false;
+        const isNews = () =>
+          event.source !== "t3" ||
+          (watchRules.isUnread(event.eventId) &&
+            (!isRequest || t3Watcher?.isOpen(event.eventId) === true));
+        const onSent = () => void succeeds(heard);
         for (const [voiceSessionId, conn] of openAiConnections) {
-          if (conn.state !== "ready" || sessionTrustTier(voiceSessionId) !== "owner") continue;
-          if (
-            nudgeOwner(voiceSessionId, conn, { content: told, key, sources: watchSources(event) })
-          )
-            queuedOnCall = true;
+          if (conn.state !== "ready" || !mayHearOfWatches(voiceSessionId)) continue;
+          nudgeOwner(voiceSessionId, conn, {
+            // The inbox can have it by now, or a public persona can have taken over.
+            content: () => (mayHearOfWatches(voiceSessionId) && isNews() ? content : ""),
+            key,
+            sources: watchSources(event),
+            onSent,
+          });
         }
-        return queuedOnCall;
+        // The call can end before there is a pause in which to say it.
+        return false;
       },
       onDeliver: (event) => {
         if (event.delivery !== "silent") return;
@@ -7185,11 +7195,36 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       },
     });
   const { t3Inspector } = options;
+  /** Others may be speaking to a public persona. */
+  const mayHearOfWatches = (sessionId: string) =>
+    sessionTrustTier(sessionId) === "owner" && isPrivateConversation(sessionId);
+  const t3WatchNews = new T3WatchNews({
+    ledger,
+    rules: watchRules,
+    openRequests: () => t3Watcher?.openRequests() ?? [],
+    isOwnerOnCall: () =>
+      callSessions().some(
+        (id) =>
+          // One that is still coming up, or coming back, was not told and will not be.
+          openAiConnections.get(id)?.state === "ready" &&
+          mayHearOfWatches(id) &&
+          // She says nothing of it then, and that can take hours.
+          !(
+            options.openAiRealtime?.callStateSnapshot?.(id)?.standby ??
+            openAiConnections.get(id)?.standby
+          ) &&
+          !options.openAiRealtime?.isAnalysisMode?.(id),
+      ),
+    onSaved: (sessionId, dedupeKey) => service.resultSaved(sessionId, dedupeKey),
+  });
+  createT3Watches(ledger.database);
   const t3Watcher: T3ThreadWatcher | undefined =
     options.t3Watcher ??
     (t3Inspector
       ? new T3ThreadWatcher({
           inspector: t3Inspector,
+          store: new T3WatchStore(ledger.database),
+          onLook: () => t3WatchNews.update(),
           onEvent: (event) =>
             watchRules.ingest({
               eventId: event.eventId,
@@ -7199,6 +7234,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               title: event.title,
               summary: event.summary,
               observedAt: event.observedAt,
+              thread: { threadId: event.threadId, runId: event.runId },
             }),
           onError: (error) => options.onError?.(error),
         })
@@ -11260,13 +11296,19 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   function nudgeOwner(
     voiceSessionId: string,
     { providerSessionId, ownerEventId }: OpenAiConnection,
-    { content, key, sources }: { content: string | (() => string); key?: string; sources: Sources },
+    {
+      content,
+      key,
+      sources,
+      onSent,
+    }: { content: string | (() => string); key?: string; sources: Sources; onSent?: () => void },
   ) {
     return options.openAiRealtime?.enqueueIdleNudge?.({
       voiceSessionId,
       providerSessionId,
       key,
       sources,
+      onSent,
       // Messages, watched things and errands of the phone line come from outside.
       restsOn: NOTHING,
       content() {

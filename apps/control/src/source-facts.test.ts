@@ -42,6 +42,7 @@ import {
 import { showInConversation } from "./show-files.ts";
 import { HEARD, placeOf } from "./source-facts.ts";
 import { standingTools } from "./standing-instructions.ts";
+import { t3WatchTools } from "./t3-watch-tools.ts";
 import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
@@ -318,6 +319,7 @@ test("it is known of every tool whether it searches something of the owner's", (
     ...nodeReplToolNames,
     ...PUBLIC_WEB_TOOL_NAMES,
     ...reminderChangeTools.map(({ name }) => name),
+    ...t3WatchTools.map(({ name }) => name),
     ...(["android", "desktop"] as const).flatMap((owner) =>
       deviceTools(owner, true).map(({ name }) => name),
     ),
