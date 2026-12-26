@@ -12,7 +12,11 @@ import { openAiPrompts } from "./prompts/index.ts";
 
 ownClock();
 
-const { notWork, handOverAgain } = openAiPrompts("en");
+const prompts = openAiPrompts("en");
+const { notWork, answerHer, notAsked, handOverAgain, restStands } = prompts;
+/** The note on held words says which they are, and, while work is open, that it is not meant. */
+const held = (words: string, note = notWork, ...rest: string[]) =>
+  [prompts.heldWords(words), note, ...rest].join(" ");
 const ASKED = "I’ll try! Oh, and what did Ilse write you this morning?";
 const TALK_WORDS = "The water is the hard part.";
 const LETTER = "Send Nora the letter";
@@ -39,6 +43,8 @@ const verdict = (
 const TALK = verdict("none", 0.72, { cancel: 0.12, steer: 0.11, none: 0.77 });
 const YES = verdict("yes", 0.9);
 const NO = verdict("no", 0.9);
+/** As it is put on the record. */
+const NO_VERDICT = { choice: "no", confidence: 0.9 };
 const running = { activeTask: () => LETTER };
 
 /**
@@ -50,11 +56,13 @@ async function call(
   {
     asked = YES,
     state,
+    calledOff = verdict("nothing", 0.9),
     channel,
     ...options
   }: Partial<LiveGatewayOptions> & {
     asked?: Verdict;
     state?: Verdict;
+    calledOff?: Verdict;
     channel?: "phone_call";
   } = {},
 ) {
@@ -89,7 +97,7 @@ async function call(
                 ? asked
                 : name === "asks_state"
                   ? state
-                  : verdict("nothing", 0.9),
+                  : calledOff,
           ),
         });
       }) as unknown as typeof fetch,
@@ -116,6 +124,25 @@ async function call(
     calls,
     errors,
     questions,
+    sheSays: (delta: string) =>
+      push("session.output_transcript.delta", {
+        delta,
+        start_ms: (atMs += 5_000),
+        end_ms: atMs + 500,
+      }),
+    standsBy() {
+      push("session.paused", {});
+      push("session.resumed", {});
+    },
+    /** The service compacted or swapped its engine, and most of the context is gone. */
+    forgets() {
+      for (const usage_ratio of [0.5, 0.2])
+        push("session.usage.updated", { context_window: { usage_ratio } });
+    },
+    /** On the connection that she is on. */
+    entersAnalysis() {
+      gateway.setAnalysisMode("session", true);
+    },
     says: (delta: string) =>
       push("session.input_transcript.delta", {
         delta,
@@ -204,12 +231,18 @@ test.each([
   c.says(TALK_WORDS);
   c.sheHandsOver();
   await Bun.sleep(3_000);
-  expect([c.calls, c.told()]).toEqual([[], [notWork]]);
+  // Told that nothing was started for mere talk, she has denied work that was running.
+  const rest = name === "steer_operator" ? [restStands] : [];
+  expect([c.calls, c.told()]).toEqual([[], [held(TALK_WORDS, answerHer, ...rest)]]);
   expect(c.hinted()).toEqual([handOverAgain]);
   c.sheHasIt();
   c.sheHandsOver("again");
-  await Bun.sleep(4_000);
-  expect(c.calls).toMatchObject([{ name, instruction: TALK_WORDS, providerCallId: "again" }]);
+  // It waits for no more words, and the judge is not asked again.
+  await Bun.sleep(10);
+  expect(c.calls).toMatchObject([
+    { name, instruction: TALK_WORDS, providerCallId: "again", handedOverAgain: true },
+  ]);
+  expect(c.questions).toHaveLength(1);
   expect(c.calls).toHaveLength(1);
   // Words taken for talk are no sure answer to what the running work may be asking.
   expect(c.calls[0]!.isUnclear).toBe(name === "steer_operator" ? true : undefined);
@@ -224,7 +257,7 @@ test("a handoff that she raises before she has the note is held like the first",
   // The receipt for the first note arrives only after that handoff.
   c.sheHasIt();
   await Bun.sleep(4_000);
-  expect([c.calls, c.told("habit")]).toEqual([[], [notWork]]);
+  expect([c.calls, c.told("habit")]).toEqual([[], [held(TALK_WORDS, answerHer, restStands)]]);
 });
 
 test("what she hands over after new words is for those, not the ones held before", async () => {
@@ -237,7 +270,10 @@ test("what she hands over after new words is for those, not the ones held before
   await Bun.sleep(2_000);
   c.sheHandsOver("next");
   await Bun.sleep(4_000);
-  expect([c.calls, c.told("next")]).toEqual([[], [notWork]]);
+  expect([c.calls, c.told("next")]).toEqual([
+    [],
+    [held("Ha, we will see.", answerHer, restStands)],
+  ]);
 });
 
 test.each([
@@ -260,7 +296,10 @@ test("nothing is done if it can be for either of two things, until she hands it 
   expect(c.questions).toHaveLength(2);
   c.sheHandsOver();
   await Bun.sleep(4_000);
-  expect([c.calls, c.told()]).toEqual([[], [notWork]]);
+  expect([c.calls, c.told()]).toEqual([
+    [],
+    [held("And did the framer answer?", notWork, restStands)],
+  ]);
   c.sheHasIt();
   c.sheHandsOver("again");
   await Bun.sleep(4_000);
@@ -285,7 +324,7 @@ test("with the camera on it is held as before, as it can be about what she sees"
   c.says("What am I holding here?");
   c.sheHandsOver();
   await Bun.sleep(3_000);
-  expect([c.calls, c.told()]).toEqual([[], [notWork]]);
+  expect([c.calls, c.told()]).toEqual([[], [held("What am I holding here?", notWork, restStands)]]);
   expect(c.questions.flat()).not.toContain("asked");
 });
 
@@ -294,7 +333,7 @@ test("with the Mac's screen in reach it is held as before, by the rules of the M
   c.saysAtMac(TALK_WORDS);
   c.sheHandsOver();
   await Bun.sleep(3_000);
-  expect([c.calls, c.told(), c.hinted()]).toEqual([[], [notWork], []]);
+  expect([c.calls, c.told(), c.hinted()]).toEqual([[], [held(TALK_WORDS)], []]);
   expect(c.questions.flat()).not.toContain("asked");
 });
 
@@ -305,7 +344,7 @@ test("what may ask how things stand is answered with that", async () => {
   await Bun.sleep(3_000);
   expect(c.calls).toEqual([]);
   expect(c.told()).toEqual([expect.stringMatching(/\n./u)]);
-  expect(c.told()[0]).toStartWith(`${notWork}\n`);
+  expect(c.told()[0]).toStartWith(`${held("How are those going?")}\n`);
 });
 
 test("an answer to an offer stays one, and cannot be pushed through", async () => {
@@ -315,7 +354,8 @@ test("an answer to an offer stays one, and cannot be pushed through", async () =
   c.says("Hm, what was that?");
   c.sheHandsOver();
   await Bun.sleep(3_000);
-  expect([c.calls, c.told(), c.hinted()]).toEqual([[], [notWork], []]);
+  // Nothing runs, and the offer is not work.
+  expect([c.calls, c.told(), c.hinted()]).toEqual([[], [held("Hm, what was that?")], []]);
   c.sheHasIt();
   c.sheHandsOver("again");
   await Bun.sleep(4_000);
@@ -328,4 +368,139 @@ test("words that do not seem to ask how things stand are work once she hands the
   c.sheHandsOver();
   await Bun.sleep(3_000);
   expect(c.calls).toMatchObject([{ name: "steer_operator", instruction: ASKED }]);
+});
+
+/** Held words about which she has the note, so that only she can still send them on. */
+async function heldTalk() {
+  const c = await call(TALK, { ...running, asked: NO });
+  c.says(TALK_WORDS);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  c.sheHasIt();
+  return c;
+}
+
+test.each([
+  [
+    "once she has answered the note",
+    async (c: Awaited<ReturnType<typeof heldTalk>>) => {
+      c.sheSays("Ha, it always is.");
+      await Bun.sleep(4_000);
+    },
+  ],
+  ["long after it, though she said nothing", async () => void (await Bun.sleep(120_000))],
+  ["after standby", async (c: Awaited<ReturnType<typeof heldTalk>>) => c.standsBy()],
+  [
+    "after most of the context is gone",
+    async (c: Awaited<ReturnType<typeof heldTalk>>) => c.forgets(),
+  ],
+  ["in Analysis Mode", (c: Awaited<ReturnType<typeof heldTalk>>) => c.entersAnalysis()],
+] as const)("a handoff of her own starts nothing %s", async (_, between) => {
+  const c = await heldTalk();
+  await between(c);
+  c.sheHandsOver("later");
+  await Bun.sleep(5_000);
+  expect(c.calls).toEqual([]);
+});
+
+test("she can still send them on while she is answering the note", async () => {
+  const c = await heldTalk();
+  c.sheSays("Oh, hang on, ");
+  c.sheHandsOver("again");
+  await Bun.sleep(10);
+  expect(c.calls).toMatchObject([{ instruction: TALK_WORDS }]);
+});
+
+/** As recorded: words that call something off, with a faint yes to whether anything was asked for. */
+test("what calls something off does not become work on the first handoff", async () => {
+  const words = "Never mind, forget it.";
+  const c = await call(TALK, {
+    asked: verdict("yes", 0.51),
+    calledOff: verdict("other", 0.8),
+  });
+  c.says(words);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  expect([c.calls, c.told()]).toEqual([[], [held(words)]]);
+  c.sheHasIt();
+  c.sheHandsOver("again");
+  await Bun.sleep(10);
+  expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+});
+
+/** As rehearsed: she took the note on small talk for the job that was running, and denied it. */
+test.each([
+  ["runs", { ...running }],
+  [
+    "has ended and left a card to approve",
+    { openWork: () => [{ state: "waits_for_approval" as const, what: LETTER, sources: [] }] },
+  ],
+])("the note on held small talk does not reach a job that %s", async (_, state) => {
+  const words = "They’re loose and organic, with the currents doing most of the wandering.";
+  const c = await call(TALK, { ...state, asked: NO, state: verdict("no", 0.96) });
+  c.says(words);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  expect(c.told()).toEqual([
+    `About her words “${words}”. Answer her yourself, in your own voice. What is already running or waiting for her is not meant here, and stands as it was.`,
+  ]);
+});
+
+test("the hint does not promise that work goes through", async () => {
+  const c = await call(TALK, { ...running, asked: NO });
+  c.says(TALK_WORDS);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  // While the work waits for an answer, held words that come again are still no answer to it.
+  expect(c.hinted()).toEqual([
+    "About the handoff you just made: if she did ask for something that has to be looked up or done, hand it over once more, and it will not be held back for the same reason. Never say you will check, or that something isn't there, without doing that.",
+  ]);
+});
+
+test("what she only mentioned can be handed over once more too", async () => {
+  const words = "Ugh, the plants again.";
+  const c = await call(verdict("offer", 0.8), { asked: NO });
+  c.says(words);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  expect([c.calls, c.told(), c.hinted()]).toEqual([[], [held(words, notAsked)], [handOverAgain]]);
+  c.sheHasIt();
+  c.sheHandsOver("again");
+  await Bun.sleep(10);
+  expect(c.calls).toMatchObject([{ name: "delegate_to_operator", instruction: words }]);
+});
+
+test("the record says what the judge found asked, and marks a second handoff", async () => {
+  const records: [string, Record<string, unknown>][] = [];
+  const c = await call(TALK, {
+    ...running,
+    asked: NO,
+    onDiagnostic: ({ type, ...entry }) => void records.push([type, entry]),
+  });
+  c.says(TALK_WORDS);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  c.sheHasIt();
+  c.sheHandsOver("again");
+  await Bun.sleep(10);
+  expect(
+    records.filter(([type]) => type === "turn.verdict" || type === "delegation.again"),
+  ).toEqual([
+    ["turn.verdict", expect.objectContaining({ asked: NO_VERDICT })],
+    ["delegation.again", expect.objectContaining({ delegationId: "again" })],
+  ]);
+});
+
+test("nothing is looked up beside the work that a second handoff starts", async () => {
+  const look = Promise.withResolvers<boolean>();
+  const c = await call(TALK, { asked: NO, judgeBackground: () => look.promise });
+  c.says(TALK_WORDS);
+  c.sheHandsOver();
+  await Bun.sleep(3_000);
+  c.sheHasIt();
+  c.sheHandsOver("again");
+  await Bun.sleep(10);
+  look.resolve(true);
+  await Bun.sleep(1_000);
+  expect(c.calls.map(({ name }) => name)).toEqual(["delegate_to_operator"]);
 });

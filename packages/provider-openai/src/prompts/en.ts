@@ -211,8 +211,14 @@ export type OpenAiLivePrompts = {
   readonly offerUnclear: string;
   readonly acknowledged: Readonly<Record<AcknowledgedStatus, string>>;
   readonly notWork: string;
-  /** Given silently before `notWork` or `knownPlans` where her words may be handed over once more. */
+  /** Stands for `notWork` where nothing was asked for, so it claims nothing about any work. */
+  readonly answerHer: string;
+  /** Given silently before a held note where her words may be handed over once more. */
   readonly handOverAgain: string;
+  /** Goes ahead of a held note, and says which words it is about. */
+  readonly heldWords: (words: string) => string;
+  /** Follows a held note while something that was asked for before still runs or waits. */
+  readonly restStands: string;
   /** Goes with `notWork`. `leftOut` counts those that did not fit. */
   readonly openWork: OpenWorkWords;
   readonly openWorkUnknown: string;
@@ -569,9 +575,12 @@ const EN_PROMPTS: OpenAiLivePrompts = {
     cancellation_refused: "The cancellation request failed. Tell her briefly.",
   },
   notWork:
-    "This needs no work on her computer, so nothing was looked up or started for this. Answer her yourself, in your own voice.",
+    "This was taken for something you can answer yourself, so nothing was looked up or started for it. Answer her yourself, in your own voice.",
+  answerHer: "Answer her yourself, in your own voice.",
   handOverAgain:
-    "About the handoff you just made: if she did ask for something that has to be looked up or done, hand it over again and it goes through. Never say you will check, or that something isn't there, without doing that.",
+    "About the handoff you just made: if she did ask for something that has to be looked up or done, hand it over once more, and it will not be held back for the same reason. Never say you will check, or that something isn't there, without doing that.",
+  heldWords: (words) => `About her words “${words}”.`,
+  restStands: "What is already running or waiting for her is not meant here, and stands as it was.",
   openWork: {
     ago: (seconds) => ago("en", seconds),
     intro:
@@ -633,7 +642,7 @@ const EN_PROMPTS: OpenAiLivePrompts = {
   knownPlans:
     "This is about today's plans. You already hold them and they are kept up to date, so nothing was started for this. Answer everything she asked now, in your own voice, from the latest you were told. A plan that moved or was taken off the calendar is an answer too. If it differs from what she has in mind or what was said earlier, say so: what you were told last is what holds. If what you hold leaves something open, say what you know and what you don't. Never present a guess as a plan.",
   notAsked:
-    "She has not asked for help with this yet, so nothing was started for this. React to it as a friend would, and if it fits, offer to help in a line, in your own voice. If she says yes, that is a request.",
+    "This was not taken for a request, so nothing was started for it. React to it as a friend would, and if it fits, offer to help in a line, in your own voice. If she says yes, that is a request.",
   noRequestCameThrough: "No request came through. Ask her to repeat it.",
   clipMore: "(The full result is in the chat.)",
   cutShort: "(cut short)",

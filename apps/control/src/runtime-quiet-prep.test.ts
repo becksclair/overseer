@@ -143,6 +143,8 @@ async function quietPrepCall(
     whatsappRead?: Parameters<typeof createOperatorRuntime>[0]["whatsappRead"];
     /** What memory answers to a question for the call. */
     recall?: (query: string) => Promise<(string | Claim)[]>;
+    /** How long a child may take, in place of the usual limit. */
+    timeoutMs?: number;
   } = {},
 ) {
   const fixture = startCodexSseFixture();
@@ -287,6 +289,7 @@ async function quietPrepCall(
     ...(options.backgroundChecksEnabled !== undefined && {
       backgroundChecksEnabled: options.backgroundChecksEnabled,
     }),
+    ...(options.timeoutMs !== undefined && { quietPrepTimeoutMs: options.timeoutMs }),
   });
   const { inbox, session } = await startSession(runtime);
   const renewCall = () => openAiCall(runtime, "POST", { connectionEpoch: session.connectionEpoch });
@@ -843,6 +846,36 @@ describe("background notes and a Reset", () => {
       await call.close();
     }
   });
+});
+
+/** Work for words that were held and then handed over again would tell her the same thing twice. */
+test("work for words that she hands over again ends the look that was started for them", async () => {
+  // It does not stop by running out of time.
+  const call = await quietPrepCall({ timeoutMs: 24 * 60 * 60_000 });
+  call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+  call.fixture.pause();
+  try {
+    const started = call.fixture.nextRequest();
+    await call.prepare();
+    await started;
+    await call.prepare("Her: And book the table.");
+    await call.runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "voice-1",
+      providerSessionId: "rtc_voice_1",
+      providerCallId: "again",
+      name: "delegate_to_operator",
+      instruction: "And book the table.",
+      handedOverAgain: true,
+    });
+    await until(() => call.fixture.cancelled === 1);
+    call.fixture.resume();
+    await Bun.sleep(100);
+    // The one that waited never starts, and nothing of either is added.
+    expect(call.fixture.requests).toHaveLength(1);
+    expect(call.openAiRealtime.backgrounds).toEqual([]);
+  } finally {
+    await call.close();
+  }
 });
 
 describe("a quietPrep child on Ollama Cloud", () => {

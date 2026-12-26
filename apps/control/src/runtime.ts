@@ -13427,6 +13427,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       void prepareContext(call, connection.connectionEpoch);
       return;
     }
+    // Work has these words now, so a look that was started while they were held ends.
+    const looking = call.handedOverAgain ? quietLanes.get(call.voiceSessionId) : undefined;
+    if (looking) {
+      delete looking.talk.pendingContext;
+      if (looking.work?.kind === "context") looking.abort?.abort();
+    }
     if (call.name === endVoiceCallToolName) {
       if (externalPhoneSession) {
         throw new Error("end_voice_call is blocked in external_phone sessions");

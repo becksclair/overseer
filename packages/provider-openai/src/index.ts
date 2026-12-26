@@ -313,6 +313,8 @@ export type FunctionCall = {
    * rather taken for talk. So they are no answer to a question that the work waits on.
    */
   isUnclear?: true;
+  /** She was told that these words were held, and handed them over once more. */
+  handedOverAgain?: true;
 };
 
 /** A finished spoken turn. Times are milliseconds into the Live session. */
@@ -890,6 +892,8 @@ type DialogueTurn = {
   mayBeWork?: boolean;
   /** She was told that these words were held, and handed them over once more. */
   handedOverAgain?: true;
+  /** The judge found nothing asked for anywhere in these words. */
+  isOnlyTalk?: boolean;
   /** The judge heard a request for a message to go out, asked only while something stops that. */
   sendsMessage?: true;
   /** The judge heard only a listening sound or brief acknowledgement. */
@@ -938,8 +942,7 @@ const isPlaced = ({ unsettled }: Pick<DialogueTurn, "unsettled">) =>
 const asHandedOver = (
   { mayBeWork, handedOverAgain }: DialogueTurn,
   intent: TurnIntent,
-): TurnIntent =>
-  mayBeWork || (handedOverAgain && (intent === "none" || intent === "offer")) ? "unsure" : intent;
+): TurnIntent => (mayBeWork || handedOverAgain ? "unsure" : intent);
 const isKept = ({ visual, withheld }: Pick<DialogueTurn, "visual" | "withheld">) =>
   !visual && !withheld;
 type WatchFact = {
@@ -1026,6 +1029,8 @@ const mayBeTold = (
 type HeldNote = {
   text: string;
   saysState?: boolean;
+  /** The words that were held. She is told which, or she takes the note for work that runs. */
+  about?: string;
   /** What goes on if she hands these words over once more, after she has this note. */
   again?: Request;
 };
@@ -1318,10 +1323,11 @@ type ActiveCall = {
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   lateRequest?: Request;
   /**
-   * The words she was last told are held. A handoff that she raises once the service has confirmed
-   * the note `isHad` sends them on.
+   * The words she was last told are held. A handoff that she raises while she answers that note
+   * sends them on: from `hadAt`, when the service confirmed it, until the next turn of hers that
+   * finishes. `openThen` is the one she was already speaking.
    */
-  heldAgain?: { request: Request; noteId: string; isHad?: true };
+  heldAgain?: { request: Request; noteId: string; hadAt?: number; openThen?: OpenTurn };
   /** User turns whose words have not been acted on or let go yet. */
   unrouted?: Map<DialogueTurn, UnroutedTurn>;
   /** A delegation whose words have not arrived yet. */
@@ -3422,8 +3428,10 @@ export class OpenAiLiveGateway {
       call.unheard.confirmed(event.client_event_id);
       this.updateGiven(call, event.client_event_id);
     } else if (event.type === "session.commentary.appended") {
-      if (call.heldAgain && event.client_event_id === call.heldAgain.noteId)
-        call.heldAgain.isHad = true;
+      if (call.heldAgain && event.client_event_id === call.heldAgain.noteId) {
+        call.heldAgain.hadAt = Date.now();
+        call.heldAgain.openThen = call.open.assistant;
+      }
       call.unheard.confirmed(event.client_event_id);
       this.updateGiven(call, event.client_event_id);
       const placed = Number.isFinite(event.start_ms)
@@ -3493,6 +3501,7 @@ export class OpenAiLiveGateway {
       previousRatio - ratio >= 0.05;
     if (compaction || contextDropped) {
       call.lateRequest = undefined;
+      call.heldAgain = undefined;
       call.unheard.forgetNotes();
       if (call.capabilitiesTracked || this.isVideoActive(call)) this.syncCapabilities(call, true);
     }
@@ -3601,7 +3610,7 @@ export class OpenAiLiveGateway {
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
     if (call.standby === standby) return;
     call.standby = standby;
-    if (standby) call.lateRequest = undefined;
+    if (standby) call.lateRequest = call.heldAgain = undefined;
     this.diagnose(call, "call.standby", { standby });
     if (!standby) call.lastTranscriptAt = Date.now();
     this.scheduleIdleNudge(call);
@@ -4830,6 +4839,10 @@ export class OpenAiLiveGateway {
     call.open[role] = undefined;
     if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
+    // She has answered the note about held words. A handoff of her own after that is not for them.
+    const { heldAgain } = call;
+    if (role === "assistant" && heldAgain?.hadAt !== undefined && turn !== heldAgain.openThen)
+      call.heldAgain = undefined;
     if (route) this.awaitSilence(call);
     if (role === "user" && route) this.flushPendingVisualAnswers(call);
     const text = role === "user" ? this.withWholeSoundNotes(call, turn) : turn.text.trim();
@@ -5314,11 +5327,26 @@ export class OpenAiLiveGateway {
     // cause an already judged request to run again.
     if (this.desktopMode(call) === "on" && this.opts.onDesktopRequest)
       return this.tell(call, delegationId, openAiPrompts(call.locale).desktopRetired);
-    // Raised before she had the note, a second handoff is no answer to it.
-    const insisted = call.heldAgain?.isHad ? call.heldAgain.request : undefined;
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) this.clearOrphan(call);
     const delegatedAt = Date.now();
+    const recencyWindowMs = this.timing.missedDelegationMs + this.timing.orphanDelegationMs;
+    // Handed over again for the words she was told are held, while nothing was said since: it
+    // waits for no other words. Raised before she had the note, it is no answer to it.
+    const { heldAgain } = call;
+    if (
+      heldAgain?.hadAt !== undefined &&
+      (call.open.assistant || delegatedAt - heldAgain.hadAt <= recencyWindowMs) &&
+      call.dialogue.findLast((entry) => entry.role === "user") === heldAgain.request.turn
+    ) {
+      const { turn } = heldAgain.request;
+      call.heldAgain = undefined;
+      turn.handedOverAgain = true;
+      call.heldBack.delete(turn);
+      this.diagnose(call, "delegation.again", { delegationId, startMs: turn.startMs });
+      void this.route(call, heldAgain.request, delegationId);
+      return;
+    }
     // A voicemail says nothing more, so on a phone call what was said since the last work is news
     // enough. Decided on arrival: a repeat of work still running must not start it again later.
     const news = !call.work && (call.lastPhoneWords?.at ?? 0) > (call.workEndedAt ?? 0);
@@ -5353,7 +5381,6 @@ export class OpenAiLiveGateway {
           return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
         }
         const turn = call.dialogue.findLast((entry) => entry.role === "user");
-        const recencyWindowMs = this.timing.missedDelegationMs + this.timing.orphanDelegationMs;
         const turnRecentlyFinished =
           turn !== undefined &&
           turn.finishedAt !== undefined &&
@@ -5425,13 +5452,6 @@ export class OpenAiLiveGateway {
           return;
         }
         if (turn) {
-          if (insisted?.turn === turn) {
-            call.heldAgain = undefined;
-            turn.handedOverAgain = true;
-            call.heldBack.delete(turn);
-            void this.route(call, insisted, delegationId);
-            return;
-          }
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
         }
@@ -5639,6 +5659,9 @@ export class OpenAiLiveGateway {
     request: TurnIntentRequest,
   ): Promise<TurnIntent> {
     if (this.isForgotten(call, turn)) return "none";
+    // Held once, and handed over all the same: her word outweighs that verdict, so it is not asked
+    // for again.
+    if (turn.handedOverAgain) return "none";
     let phrase: DesktopPhrase | undefined;
     let answer: TurnAnswer | undefined;
     turn.knownPlans = false;
@@ -5697,6 +5720,7 @@ export class OpenAiLiveGateway {
       return verdict;
     });
     if (this.isForgotten(call, turn)) return "none";
+    turn.isOnlyTalk = answer?.asked?.choice === "no";
     // Whether it takes her computer is not for the judge to overrule: she says so by handing it over.
     // Held back is what asked for nothing, and what she can answer from what she has. With the Mac's
     // screen or the camera, and for a caller, it was not asked.
@@ -5704,6 +5728,8 @@ export class OpenAiLiveGateway {
       (intent === "none" || intent === "offer") &&
       answer?.choice === intent &&
       answer.asked?.choice === "yes" &&
+      // What calls something off is not taken for a request on that answer alone.
+      answer.calledOff?.choice !== "other" &&
       !turn.knownPlans &&
       !turn.offeredScreen &&
       (!input.onAsksNoState || answer.asksState?.choice === "no");
@@ -5735,19 +5761,41 @@ export class OpenAiLiveGateway {
    * hand the same words over again. Not for the Mac's screen, a caller's words or an open offer,
    * which have rules of their own.
    */
-  private answerYourself(call: ActiveCall, turn: DialogueTurn, request?: Request): HeldNote {
-    const { knownPlans, notWork } = openAiPrompts(call.locale);
+  private answerYourself(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    request?: Request,
+    isOffer?: boolean,
+  ): HeldNote {
+    const { knownPlans, notWork, notAsked, answerHer } = openAiPrompts(call.locale);
     const again =
       request?.turn === turn &&
       !turn.desktopSpeech &&
+      !call.analysis &&
       !this.isExternalPhone(call) &&
       this.waiting(call).waitingTask?.state !== "offered"
         ? request
         : undefined;
-    return {
-      ...(turn.knownPlans ? { text: knownPlans } : { text: notWork, saysState: !turn.asksNoState }),
-      ...(again && { again }),
-    };
+    const note: HeldNote = isOffer
+      ? { text: notAsked }
+      : turn.knownPlans
+        ? { text: knownPlans }
+        : // Told that nothing was started for mere talk, she has denied work that was running.
+          { text: turn.isOnlyTalk ? answerHer : notWork, saysState: !turn.asksNoState };
+    return { ...note, about: turn.text, ...(again && { again }) };
+  }
+
+  /** Whether something that was asked for before still runs or waits. */
+  private isAnythingOpen(call: ActiveCall): boolean {
+    if (call.work || this.opts.activeTask?.(call.voiceSessionId) !== undefined) return true;
+    if (!this.opts.openWork || !this.isOwnersCall(call)) return false;
+    try {
+      const open = this.opts.openWork(call.voiceSessionId);
+      return !!open?.some(({ state }) => state !== "ended" && state !== "offered");
+    } catch (error) {
+      this.opts.onError?.(error);
+      return false;
+    }
   }
 
   /**
@@ -5860,6 +5908,7 @@ export class OpenAiLiveGateway {
         operatesScreen: answer?.operatesScreen,
         shown: answer?.shown,
         answersTo: answer?.answersTo,
+        asked: answer?.asked,
         asksState: answer?.asksState,
         calledOff: answer?.calledOff,
         latencyMs: Math.round(performance.now() - started),
@@ -6587,10 +6636,7 @@ export class OpenAiLiveGateway {
             (call.connected && call.socket) ||
             waiting.waitingTask?.state === "offered")
         ) {
-          const held =
-            intent === "offer"
-              ? openAiPrompts(call.locale).notAsked
-              : this.answerYourself(call, request.turn, request);
+          const held = this.answerYourself(call, request.turn, request, intent === "offer");
           this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
           call.heldBack.set(request.turn, held);
           for (const id of [delegationId, ...folded]) this.tell(call, id, held);
@@ -6874,10 +6920,7 @@ export class OpenAiLiveGateway {
         if (delegationId)
           this.recordRoute(request.turn, intent === "offer" ? "NOT_ASKED" : "NOT_WORK", "withheld");
         else this.recordRoute(request.turn, "no_handoff", "conversation");
-        const note =
-          intent === "offer"
-            ? openAiPrompts(call.locale).notAsked
-            : this.answerYourself(call, request.turn, request);
+        const note = this.answerYourself(call, request.turn, request, intent === "offer");
         if (delegationId) for (const id of [delegationId, ...folded]) this.tell(call, id, note);
         return;
       }
@@ -7468,7 +7511,8 @@ export class OpenAiLiveGateway {
 
   /** Ask, in the background, for what is worth knowing about what she just mentioned. */
   private prepare(call: ActiveCall, dialogue: Dialogue, turn: DialogueTurn): void {
-    if (this.isForgotten(call, turn)) return;
+    // Work covers words that she handed over again while they were being looked into.
+    if (this.isForgotten(call, turn) || turn.handedOverAgain) return;
     const conversation = dialogue
       .filter(isKept)
       .slice(-6)
@@ -8343,6 +8387,7 @@ export class OpenAiLiveGateway {
       ...target,
       ...(source && afterHiddenQuestion(source)),
       ...(source && unclearAddition(source, name)),
+      ...(source?.handedOverAgain && { handedOverAgain: true as const }),
     };
     const sink = source && this.causal.get(source)?.sink;
     sink?.({ type: "request", request });
@@ -9129,7 +9174,7 @@ export class OpenAiLiveGateway {
       call.reply?.sink?.({ type: "status", status: "swapped" });
       call.reply = undefined;
       delete call.onStored;
-      call.lateRequest = undefined;
+      call.lateRequest = call.heldAgain = undefined;
       call.analysis = true;
       if (!already) {
         call.preAnalysisRegister = call.register.current;
@@ -10144,10 +10189,19 @@ export class OpenAiLiveGateway {
     scene = false,
     isNews = false,
   ): void {
-    const held = typeof note === "string" ? { text: note } : note;
+    const held: HeldNote = typeof note === "string" ? { text: note } : note;
+    const { heldWords, restStands, cutShort } = openAiPrompts(call.locale);
+    const said = held.about
+      ? `${heldWords(clip(held.about, 250, cutShort))} ${held.text}`
+      : held.text;
     const state =
-      held.saysState && this.openWorkNote(call, MAX_APPEND_CHARS - byteLength(held.text) - 1);
-    const text = state ? `${held.text}\n${state.text}` : held.text;
+      held.saysState && this.openWorkNote(call, MAX_APPEND_CHARS - byteLength(said) - 1);
+    // Without that list, she is told that the rest stands.
+    const text = state
+      ? `${said}\n${state.text}`
+      : held.about && this.isAnythingOpen(call)
+        ? `${said} ${restStands}`
+        : said;
     // First, as she answers to what concludes the handoff.
     if (held.again)
       this.append(

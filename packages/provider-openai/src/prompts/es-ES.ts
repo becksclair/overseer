@@ -282,9 +282,12 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     cancellation_refused: "La petición de cancelación ha fallado. Díselo brevemente.",
   },
   notWork:
-    "Esto no requiere trabajo en su ordenador, así que no se ha consultado ni iniciado nada para esto. Respóndele tú misma, en tu propia voz.",
+    "Se ha entendido que puedes contestarlo tú, así que no se ha consultado ni iniciado nada para ello. Respóndele tú misma, en tu propia voz.",
+  answerHer: "Respóndele tú misma, en tu propia voz.",
   handOverAgain:
-    "Sobre el traspaso que acabas de hacer: si en realidad pedía algo que hay que mirar o hacer, vuelve a pasarlo y saldrá adelante. No digas que lo vas a mirar, ni que algo no está, sin hacerlo.",
+    "Sobre el traspaso que acabas de hacer: si en realidad pedía algo que hay que mirar o hacer, vuelve a pasarlo una vez más y no se retendrá por el mismo motivo. No digas que lo vas a mirar, ni que algo no está, sin hacerlo.",
+  heldWords: (words) => `Sobre sus palabras «${words}».`,
+  restStands: "Lo que ya está en marcha o esperándola no entra en esto, y sigue como estaba.",
   openWork: {
     ago: (seconds) => ago("es-ES", seconds),
     intro:
@@ -350,7 +353,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
   knownPlans:
     "Se trata de los planes de hoy. Ya los tienes y se mantienen al día, así que no se ha iniciado nada para esto. Contesta ahora a todo lo que ha preguntado, en tu propia voz, con lo último que te han dicho. Que un plan se haya movido o ya no esté en el calendario también es una respuesta. Si no coincide con lo que ella cree o con lo que se dijo antes, díselo: lo que vale es lo último que te han dicho. Si con lo que tienes queda algo abierto, di lo que sabes y lo que no. Nunca presentes una suposición como un plan.",
   notAsked:
-    "Todavía no te ha pedido ayuda con esto, así que no se ha iniciado nada para esto. Reacciona como lo haría una amiga y, si viene al caso, ofrécele ayuda en una frase, con tu propia voz. Si dice que sí, eso es una petición.",
+    "No se ha entendido como una petición, así que no se ha iniciado nada para ello. Reacciona como lo haría una amiga y, si viene al caso, ofrécele ayuda en una frase, con tu propia voz. Si dice que sí, eso es una petición.",
   noRequestCameThrough: "No ha llegado ninguna petición. Pídele que lo repita.",
   clipMore: "(El resultado completo está en el chat.)",
   cutShort: "(cortado)",
