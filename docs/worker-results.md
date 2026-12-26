@@ -227,6 +227,12 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     or as soon as their voice has stopped if the verdict was faster. If she has begun her goodbye by
     then, she is not interrupted, and what is open is left to the chat.
   - While other work runs, she gets a cue after a pause: a sound first, and later how the work stands.
+    That names the workers that still run for the request, because she can have read that another one
+    found nothing. One that filed its result or waits on a card is left out. Names she may not have,
+    those given after words of someone else were read, and those that do not fit into the cue are
+    counted. A name can still quote a shared invite or note, so names stand between marks as data, the
+    way they do in the list of open work. The latest step is cut short before the count is left out. While something else runs than
+    what she waits for, the cue says neither.
     If a part is open then, the judge reads whether they still lack it and would mind hearing it. If
     they would not, the part takes the place of that cue, once. If she passes it over and it is still
     surely open, she reads of it again right before each later cue on the work, which says that it

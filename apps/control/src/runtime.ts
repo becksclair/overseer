@@ -8957,8 +8957,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const { sessionId, commandId, what } = done;
     const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
-    if (!startedCall && task && !task.completedAt)
-      doneSoFar.set(key, { ...done, atMs: Date.now() });
+    // What a refusal left as it was still stands and may have to be heard, so it takes no place of it.
+    if (!startedCall && task && !task.completedAt) {
+      const place = what.did === "refused" ? `${key}:refused` : key;
+      // A later call is told in this order, and what came last has to be last there as well.
+      doneSoFar.delete(place);
+      doneSoFar.set(place, { ...done, atMs: Date.now() });
+    }
     const isPrivate = () =>
       !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
       service.isWithheldTask(sessionId, done.taskId) ||
@@ -15748,20 +15753,36 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     return next;
   };
 
-  /** How it stands with the session's running task, as far as the operator has said. */
-  function activeWork(sessionId: string): ActiveWork | undefined {
+  /**
+   * How it stands with the session's running task, as far as the operator has said. With `callId`
+   * only if that is the request it was started by: while the result of one is still checked, the
+   * next can be running.
+   */
+  function activeWork(sessionId: string, callId?: string): ActiveWork | undefined {
     const task = slot.task;
     if (task?.state !== "active" || task.sessionId !== sessionId) return undefined;
     if (!isKnownToCall(task)) return undefined;
+    if (
+      callId !== undefined &&
+      ledger.delegationForTask(sessionId, task.taskId)?.providerCallId !== callId
+    )
+      return undefined;
     const { step, awaitsApproval } = task;
     const waitsFor = openQuestion(task)
       ? "answer"
       : awaitsApproval || service.waitingApproval(sessionId, task.taskId, task.commandId)
         ? "approval"
         : undefined;
+    const helpers = options.brainSubagents?.stillRunning(
+      task.taskId,
+      sessionId,
+      ledger.currentGenerations(sessionId),
+      (agentId) => helperNameSources({ ledger, service }, sessionId, agentId),
+    );
     return {
       ...(step && { step: { text: step.text, at: step.at } }),
       ...(waitsFor && { waitsFor }),
+      ...(helpers && helpers.running.length + helpers.unnamed > 0 && { helpers }),
       sources: recordedSources(ledger.database, sessionId, task.taskId),
     };
   }

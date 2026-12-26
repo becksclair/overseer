@@ -730,13 +730,17 @@ export class WorkerResultStore {
     return { current, said: known?.answer === current ? known.said : undefined };
   }
 
-  /** The workers that took a turn for this job, and whether that turn is still going. */
+  /**
+   * The workers that took a turn for this job, and whether that turn is still going. It can go on
+   * for a little after it filed its result.
+   */
   forJob(voiceSessionId: string, generations: Generations, taskId: string) {
-    // A result can be filed before the turn that filed it is over.
+    type Worker = { agentId: string; running: number; hasFiled: number; about: string | null };
     return this.#db()
-      .query<{ agentId: string; running: number; about: string | null }, [string, string, string]>(
+      .query<Worker, [string, string, string]>(
         // With one maximum, the other columns come from the row that has it.
-        `SELECT r.agent_id AS agentId, MAX(${RUNS_NOW}) AS running, r.about
+        `SELECT r.agent_id AS agentId, MAX(${RUNS_NOW}) AS running, r.state != 'running' AS hasFiled,
+           r.about
          FROM brain_worker_runs r JOIN brain_subagents s USING (agent_id)
          WHERE r.voice_session_id = ? AND r.task_id = ?
            AND r.thread_generation IN (SELECT value FROM json_each(?))
