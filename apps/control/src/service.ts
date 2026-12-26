@@ -7552,20 +7552,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       /**
        * The owner's calendar and notes also answer what they type on an enrolled phone or tablet.
-       * Their mail does not, and others may be speaking to a public persona.
+       * Their mail does not. Others may be speaking to a public persona, so it reads neither.
        */
+      const speaksPrivately = () => mayUsePrivateMemory(ledger, sessionId, false);
       const mayReadOnDevice = () =>
         !!ledger.actionSession(sessionId)?.deviceId &&
         ledger.operatorGeneration(sessionId)?.driver === "brain" &&
-        mayUsePrivateMemory(ledger, sessionId, false);
+        speaksPrivately();
       const readsOnDevice = ownerToolsAllowed && trigger === "user" && mayReadOnDevice();
       const readsCurrent = readsOnDevice
         ? () => isOwnerCurrent() && mayReadOnDevice()
         : desktopBrainCurrent;
-      const bindDayReads = () => [
-        options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
-        options.googleCalendarRead?.bind(readsCurrent),
-      ];
+      const bindDayReads = () =>
+        speaksPrivately()
+          ? [
+              options.obsidianRead?.()?.bind(readsCurrent, { ignoreCase: true }),
+              options.googleCalendarRead?.bind(readsCurrent),
+            ]
+          : [];
       const ownerTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),

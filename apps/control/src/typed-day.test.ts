@@ -146,8 +146,8 @@ describe.each(["phone", "desktop"] as const)("typed on the %s", (from) => {
   });
 });
 
-test("a public persona on the phone gets neither", async () => {
-  const { chat, reads } = await day("phone", { persona: "kate-public" });
+test.each(["phone", "desktop"] as const)("a public persona gets neither (%s)", async (from) => {
+  const { chat, reads } = await day(from, { persona: "kate-public" });
   const [asked, next] = await chat.say("ask", "What is on today?", [], [CALENDAR]);
   expect(dayTools(asked!.tools)).toEqual([]);
   expect(next!.text).not.toContain("Glaze the bowls");
