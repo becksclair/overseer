@@ -517,6 +517,7 @@ async function assessJobs(
     return readClaims(readingKey(), jobs, spoken, chat, requests, spent);
   });
   const jobFacts = {
+    startedAt: record.startedAt,
     jobs,
     claims,
     spoken,

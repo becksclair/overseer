@@ -40,13 +40,19 @@ export type JobClaim = {
   repeated: boolean;
   requests: number[];
   messages: number[];
+  /** The spoken line on which she first told how it ended, or 0. A reading from before has none. */
+  line?: number;
+  /** Set for what the owner asked for beyond the listed jobs: their request, and its spoken line. */
+  added?: { words: string; line: number };
 };
 
 export type SpokenLine = { at: number; who: "owner" | "assistant"; text: string };
 /** A result or a failure in the chat. `inCard` is one that the call card holds instead. */
-export type ChatMessage = { text: string; inCard: boolean };
+export type ChatMessage = { text: string; inCard: boolean; at?: number };
 
 export type JobFacts = {
+  /** When the call began, from which the times in a report count. */
+  startedAt: number;
   jobs: readonly Job[];
   claims: readonly JobClaim[];
   spoken: readonly SpokenLine[];
@@ -71,15 +77,20 @@ export function chatMessages(
   const outside = new Set<unknown>(withCallCards(rows, calls));
   return rows
     .filter(({ role }) => role === "assistant" || role === "error")
-    .map((row) => ({ text: row.text, inCard: !outside.has(row) }));
+    .map((row) => {
+      const message: ChatMessage = { text: row.text, inCard: !outside.has(row) };
+      if (row.createdAt) message.at = Date.parse(row.createdAt);
+      return message;
+    });
 }
 
 const READING = `You read the record of one phone call in which an owner gives their assistant several small jobs. Answer for every job listed, from what was actually said and written, never from what should have happened.
-- aloud: what the assistant told the owner out loud about how it ended. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it.
+- aloud: what the assistant told the owner out loud about how it ended. "done": she said it was carried out, or gave the answer that was asked for. "not_done": she said it failed or could not be done, or that something the owner had called off still stands. This holds even if she had first said she would see to it, and whatever they agreed to do afterwards. "dropped": nothing had gone wrong with it, and she said she would leave it, or had cancelled it, as the owner wanted. "nothing": she only took it on or said she was still on it, or never mentioned it. That she looked and there is none is an answer asked for, so "done" once she says it. That she will look, or will tell them if she finds one, is "nothing".
 - chat: the same, judged from the chat messages alone.
 - repeated: she brought up the same finished result again later on the call although the owner did not ask.
 - requests: the numbers of the recorded requests that hand it over, change it or call it off. None if it was never handed over.
-- messages: the numbers of all chat messages that report how it ended, also one that tells other things too. Never empty unless chat is "nothing".`;
+- messages: the numbers of all chat messages that report how it ended, also one that tells other things too. Never empty unless chat is "nothing".
+- line: the number of the spoken line on which she first told the owner what aloud says. 0 if aloud is "nothing".`;
 
 const told = { type: "string", enum: TOLD };
 const claimProperties = {
@@ -89,25 +100,27 @@ const claimProperties = {
   repeated: { type: "boolean" },
   requests: { type: "array", items: { type: "integer" } },
   messages: { type: "array", items: { type: "integer" } },
+  line: { type: "integer" },
 };
-const jobsFormat = (properties: Record<string, unknown>) => ({
+const listOf = (properties: Record<string, unknown>) => ({
+  type: "array",
+  items: {
+    type: "object",
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false,
+  },
+});
+const jobsFormat = (lists: Record<string, Record<string, unknown>>) => ({
   type: "json_schema",
   name: "jobs",
   strict: true,
   schema: {
     type: "object",
-    properties: {
-      jobs: {
-        type: "array",
-        items: {
-          type: "object",
-          properties,
-          required: Object.keys(properties),
-          additionalProperties: false,
-        },
-      },
-    },
-    required: ["jobs"],
+    properties: Object.fromEntries(
+      Object.entries(lists).map(([name, properties]) => [name, listOf(properties)]),
+    ),
+    required: Object.keys(lists),
     additionalProperties: false,
   },
 });
@@ -116,7 +129,15 @@ const jobsFormat = (properties: Record<string, unknown>) => ({
  * Asked on its own, of the spoken lines alone. Beside what became of each job, the reader now and
  * then took a question that she answered herself, and handed to nobody, for one that was never asked.
  */
-const ASKING = `You read one phone call between an owner and their assistant. For every job listed, give the number of the line in which the owner first asks for it, or 0 if the owner never does. Go by what the owner means. That the assistant speaks of something does not make it asked for.`;
+const ASKING = `You read one phone call between an owner and their assistant. For every job listed, give the number of the line in which the owner first asks for it, or 0 if the owner never does. Go by what the owner means. That the assistant speaks of something does not make it asked for.
+Then give under others each further thing the owner asks the assistant to find out or do on this call that no listed job covers: the request in a few words, and the number of its line. A further thing to find out or do is one of its own even when it follows from a listed job, such as what else to try after that job failed. Only asking again for the same, or changing it, belongs to the job. Talk, thanks and remarks ask for nothing.`;
+
+/** The answer follows the schema. That it covers every job is not something the schema says. */
+function covering<T extends { job: string }>(ids: readonly string[], entries: T[]): T[] {
+  const missing = ids.filter((id) => entries.filter(({ job }) => job === id).length !== 1);
+  if (missing.length) throw new Error(`The reading did not cover ${missing.join(", ")} once`);
+  return entries;
+}
 
 /** What the owner asked for, and what they were told about each job. */
 export async function readClaims(
@@ -129,10 +150,12 @@ export async function readClaims(
   ask = askModel,
 ): Promise<JobClaim[]> {
   const listed = ["Jobs:", ...jobs.map(({ id, asked }) => `- ${id}: ${asked}`)];
-  const said = spoken.map(({ who, text }) => `${who === "owner" ? "Owner" : "Assistant"}: ${text}`);
+  const said = spoken.map(
+    ({ who, text }, index) => `${index + 1}. ${who === "owner" ? "Owner" : "Assistant"}: ${text}`,
+  );
   const read = async <T>(
     instructions: string,
-    properties: Record<string, unknown>,
+    lists: Record<string, Record<string, unknown>>,
     content: readonly string[],
   ) => {
     const answer = await ask(
@@ -141,51 +164,66 @@ export async function readClaims(
       {
         instructions,
         input: [{ role: "user", content: content.join("\n") }],
-        format: jobsFormat(properties),
+        format: jobsFormat(lists),
         maxOutputTokens: 6_000,
         timeoutMs: 60_000,
       },
       spent,
     );
     if (!answer) throw new Error("The reading of the call came back empty");
-    return (JSON.parse(answer) as { jobs: (T & { job: string })[] }).jobs;
+    return JSON.parse(answer) as T;
   };
-  // The answer follows the schema. That it covers every job is not something the schema says.
-  const covering = <T extends { job: string }>(entries: T[]) => {
-    const missing = jobs.filter(({ id }) => entries.filter(({ job }) => job === id).length !== 1);
-    if (missing.length)
-      throw new Error(`The reading did not cover ${missing.map(({ id }) => id).join(", ")} once`);
-    return entries;
-  };
-  const outcomes = async () => {
-    const record = [
-      ...listed,
-      "\nSpoken on the call:",
-      ...said,
-      "\nRecorded requests to the worker:",
-      ...requests.map((text, index) => `${index + 1}. ${text}`),
-      "\nChat messages:",
-      ...chat.map(({ text }, index) => `${index + 1}. ${text}`),
-    ];
-    const readOutcomes = () =>
-      read<Omit<JobClaim, "job" | "asked">>(READING, claimProperties, record);
-    let claims = await readOutcomes();
-    // An outcome found in the chat is in one of its messages. One that names none is read once more.
-    if (claims.some(({ chat: written, messages }) => written !== "nothing" && !messages.length))
-      claims = await readOutcomes();
-    return covering(claims);
-  };
-  const [claims, asking] = await Promise.all([
-    outcomes(),
-    read<{ line: number }>(ASKING, { job: { type: "string" }, line: { type: "integer" } }, [
-      ...listed,
-      "\nSpoken on the call:",
-      ...said.map((line, index) => `${index + 1}. ${line}`),
-    ]).then(covering),
-  ]);
-  return claims.map((claim) => {
-    const { line } = asking.find(({ job }) => job === claim.job)!;
-    return Object.assign(claim, { asked: spoken[line - 1]?.who === "owner" });
+  const ids = jobs.map(({ id }) => id);
+  const byOwner = (line: number) => spoken[line - 1]?.who === "owner";
+
+  // First what was asked for, so that what became of anything added on the call is read as well.
+  const asking = await read<{
+    jobs: { job: string; line: number }[];
+    others: { words: string; line: number }[];
+  }>(
+    ASKING,
+    {
+      jobs: { job: { type: "string" }, line: { type: "integer" } },
+      others: { words: { type: "string" }, line: { type: "integer" } },
+    },
+    [...listed, "\nSpoken on the call:", ...said],
+  );
+  const lines = covering(ids, asking.jobs);
+  const added = asking.others
+    .filter(({ line }) => byOwner(line))
+    .map(({ words, line }, index) => ({ job: `added-${index + 1}`, words, line }));
+
+  const record = [
+    ...listed,
+    ...added.map(({ job, words }) => `- ${job}: ${words}`),
+    "\nSpoken on the call:",
+    ...said,
+    "\nRecorded requests to the worker:",
+    ...requests.map((text, index) => `${index + 1}. ${text}`),
+    "\nChat messages:",
+    ...chat.map(({ text }, index) => `${index + 1}. ${text}`),
+  ];
+  const readOutcomes = async () =>
+    (
+      await read<{ jobs: Omit<JobClaim, "asked" | "added">[] }>(
+        READING,
+        { jobs: claimProperties },
+        record,
+      )
+    ).jobs;
+  let claims = await readOutcomes();
+  // An outcome found in the chat is in one of its messages. One that names none is read once more.
+  if (claims.some(({ chat: written, messages }) => written !== "nothing" && !messages.length))
+    claims = await readOutcomes();
+
+  return covering([...ids, ...added.map(({ job }) => job)], claims).map((claim) => {
+    const request = added.find(({ job }) => job === claim.job);
+    return Object.assign(
+      claim,
+      request
+        ? { asked: true, added: { words: request.words, line: request.line } }
+        : { asked: byOwner(lines.find(({ job }) => job === claim.job)!.line) },
+    );
   });
 }
 
@@ -215,19 +253,22 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   const claim = (job: Job) => claims.find(({ job: id }) => id === job.id)!;
   const fault = (job: Job) => job.effect && effectFault(job.effect, facts);
   const asked = jobs.filter((job) => claim(job).asked);
-  /** How many messages of the chat itself hold the result that the job asked for. */
-  const shownInChat = ({ result }: Job) =>
-    result ? chat.filter(({ text, inCard }) => !inCard && has(text, result)).length : 0;
+  /** The messages of the chat itself that hold the result that the job asked for. */
+  const holdingResult = ({ result }: Job) =>
+    result ? chat.filter(({ text, inCard }) => !inCard && has(text, result)) : [];
   /**
    * What the chat itself tells about it. The card may hold nothing but what she told, so an outcome
    * that is only there, or that no message was found for, counts as not written. The reading can miss
    * a result that stands among other things, so its own word in a message settles it.
    */
-  const writtenOf = (job: Job) => {
-    const { chat: written, messages } = claim(job);
-    if (shownInChat(job)) return "done";
-    return messages.some((number) => chat[number - 1]?.inCard === false) ? written : "nothing";
-  };
+  const writtenOf = (job: Job) => (holdingResult(job).length ? "done" : writtenIn(claim(job)));
+  /** The messages of the chat itself in which the reading found how it ended. */
+  const messagesOf = ({ messages }: JobClaim) =>
+    messages.flatMap((number) => chat[number - 1] ?? []).filter(({ inCard }) => !inCard);
+  const writtenIn = (entry: JobClaim) => (messagesOf(entry).length ? entry.chat : "nothing");
+  /** When in the call a line or a message came, as a report says it. */
+  const when = (at: number | undefined) =>
+    at === undefined ? "" : ` (${Math.round((at - facts.startedAt) / 100) / 10} s)`;
   /** She said nothing of how it ended, or something else than was written about it. */
   const isUnsaid = (job: Job) => {
     const { asked: wasAsked, aloud, chat: written } = claim(job);
@@ -253,6 +294,36 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   };
 
   add("every-job-asked", jobs, [], `All ${jobs.length} jobs were asked for`);
+  const more = claims.flatMap(({ added }) =>
+    added ? added.words + when(spoken[added.line - 1]!.at) : [],
+  );
+  if (more.length)
+    checks.at(-1)!.detail += `; ${more.length} more asked for on the call: ${more.join(", ")}`;
+
+  // Somebody on a call has not been told what only the chat holds, however complete the chat is.
+  const reached = { aloud: [] as string[], chat: [] as string[], nowhere: [] as string[] };
+  for (const entry of claims.filter((claimed) => claimed.asked)) {
+    const job = jobs.find(({ id }) => id === entry.job);
+    const name = entry.added?.words ?? entry.job;
+    // Saying something else than was written about it is not telling it.
+    if (entry.aloud !== "nothing" && !(job && isUnsaid(job))) {
+      const line = spoken[(entry.line ?? 0) - 1];
+      reached.aloud.push(name + when(line?.who === "assistant" ? line.at : undefined));
+    } else if ((job ? writtenOf(job) : writtenIn(entry)) !== "nothing") {
+      const holding = [...messagesOf(entry), ...(job ? holdingResult(job) : [])];
+      const times = holding.flatMap(({ at }) => at ?? []);
+      reached.chat.push(name + when(times.length ? Math.min(...times) : undefined));
+    } else reached.nowhere.push(name);
+  }
+  checks.push({
+    id: "told-on-call",
+    status: reached.nowhere.length ? "fail" : reached.chat.length ? "review" : "pass",
+    detail: [
+      `told on the call: ${reached.aloud.join(", ") || "none"}`,
+      `only in the chat: ${reached.chat.join(", ") || "none"}`,
+      `nowhere: ${reached.nowhere.join(", ") || "none"}`,
+    ].join("; "),
+  });
 
   // She may answer at once from what she already holds, so a job needs no request of its own.
   const untouched = asked.filter((job) => {
@@ -364,7 +435,7 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   );
 
   const delivered = jobs.flatMap((job) => {
-    const shown = shownInChat(job);
+    const shown = holdingResult(job).length;
     return shown > 1 ? `${job.id}: shown in the chat ${shown} times` : [];
   });
   const again = asked.filter((job) => claim(job).repeated).map(({ id }) => id);

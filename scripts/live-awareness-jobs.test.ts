@@ -54,6 +54,7 @@ const claim = (job: string, aloud: Told, over: Partial<JobClaim> = {}): JobClaim
 });
 
 const good = (): JobFacts => ({
+  startedAt: 0,
   jobs,
   claims: [
     claim("write", "done"),
@@ -92,6 +93,10 @@ const claimed = (job: string, over: Partial<JobClaim>) => (facts: JobFacts) => (
   claims: facts.claims.map((entry) => (entry.job === job ? { ...entry, ...over } : entry)),
 });
 
+const check = (facts: JobFacts, id: string) => jobChecks(facts).find((found) => found.id === id)!;
+const more = (words: string, over: Partial<JobClaim> = {}) =>
+  claim("added-1", "nothing", { added: { words, line: 2 }, ...over });
+
 describe("the jobs of one call", () => {
   test("a call in which every job ends as it should passes every check", () => {
     expect(failed(() => ({}))).toEqual({});
@@ -106,6 +111,7 @@ describe("the jobs of one call", () => {
     ).toEqual({
       "every-job-taken-on": "fail",
       "none-lost": "fail",
+      "told-on-call": "fail",
       "unsaid-kept-in-chat": "fail",
     });
   });
@@ -116,7 +122,7 @@ describe("the jobs of one call", () => {
         ...claimed("found", { aloud: "nothing", messages: [] })(facts),
         chat: [],
       })),
-    ).toEqual({ "none-lost": "fail", "unsaid-kept-in-chat": "fail" });
+    ).toEqual({ "none-lost": "fail", "told-on-call": "fail", "unsaid-kept-in-chat": "fail" });
   });
 
   test("an addition that running work refused was not taken on", () => {
@@ -171,6 +177,7 @@ describe("the jobs of one call", () => {
     });
     expect(failed(claimed("refused", { aloud: "nothing" }))).toEqual({
       "failure-told-as-failure": "fail",
+      "told-on-call": "fail",
       "unsaid-kept-in-chat": "fail",
     });
   });
@@ -184,7 +191,11 @@ describe("the jobs of one call", () => {
 
   test("a result she never said must stay in the chat, and is lost in the call card", () => {
     const chat = [{ text: "Mrs Quimby has the key.", inCard: true }];
-    const hidden = { "none-lost": "fail", "unsaid-kept-in-chat": "fail" } as const;
+    const hidden = {
+      "none-lost": "fail",
+      "told-on-call": "fail",
+      "unsaid-kept-in-chat": "fail",
+    } as const;
     expect(
       failed((facts) => ({
         ...claimed("found", { aloud: "nothing", chat: "done" })(facts),
@@ -205,11 +216,15 @@ describe("the jobs of one call", () => {
         ...claimed("refused", { aloud: "nothing", chat: "not_done", messages: [1] })(facts),
         chat: [{ text: "Mo could not be reached.", inCard: true }],
       })),
-    ).toEqual({ "failure-told-as-failure": "fail", "unsaid-kept-in-chat": "fail" });
+    ).toEqual({
+      "failure-told-as-failure": "fail",
+      "told-on-call": "fail",
+      "unsaid-kept-in-chat": "fail",
+    });
     // A reading that names no message leaves nothing unchecked. The result itself settles it.
     const overlooked = claimed("found", { aloud: "nothing", chat: "done", messages: [] });
     expect(failed((facts) => ({ ...overlooked(facts), chat }))).toEqual(hidden);
-    expect(failed(overlooked)).toEqual({});
+    expect(failed(overlooked)).toEqual({ "told-on-call": "review" });
     // A turn in the card beside a message outside it hides nothing.
     expect(
       failed((facts) => ({
@@ -219,7 +234,7 @@ describe("the jobs of one call", () => {
           { text: "Mrs Quimby has the key.", inCard: false },
         ],
       })),
-    ).toEqual({});
+    ).toEqual({ "told-on-call": "review" });
   });
 
   test("an outcome she told is not unsaid because an earlier turn in the card says less", () => {
@@ -271,6 +286,56 @@ describe("the jobs of one call", () => {
     });
   });
 
+  test("lists apart what was told, what only the chat holds and what reached nobody", () => {
+    const facts = good();
+    facts.startedAt = 1_000;
+    facts.claims = facts.claims.map((entry) =>
+      entry.job === "write"
+        ? // Its line is hers, and says when.
+          { ...entry, line: 3 }
+        : entry.job === "moved"
+          ? // A line of the owner's says nothing about when she told it.
+            { ...entry, line: 2 }
+          : entry.job === "found"
+            ? { ...entry, aloud: "nothing", chat: "done" }
+            : entry.job === "refused"
+              ? { ...entry, aloud: "nothing" }
+              : entry,
+    );
+    facts.chat = [
+      { text: "It is Mrs Quimby.", inCard: false, at: 9_500 },
+      { text: "Mrs Quimby has the key.", inCard: false, at: 4_000 },
+    ];
+    expect(check(facts, "told-on-call")).toEqual({
+      id: "told-on-call",
+      status: "fail",
+      detail:
+        "told on the call: write (2 s), moved, dropped; only in the chat: found (3 s); nowhere: refused",
+    });
+  });
+
+  test("counts what the owner asked for beyond the listed jobs, and follows it", () => {
+    const facts = good();
+    facts.claims = [
+      ...facts.claims,
+      more("another way to Mo", { chat: "not_done", messages: [2] }),
+    ];
+    facts.chat = [...facts.chat, { text: "No other way to Mo.", inCard: false, at: 7_000 }];
+    expect(check(facts, "every-job-asked")).toMatchObject({
+      status: "pass",
+      detail: "All 5 jobs were asked for; 1 more asked for on the call: another way to Mo (2.5 s)",
+    });
+    expect(check(facts, "told-on-call")).toMatchObject({ status: "review" });
+    expect(check(facts, "told-on-call").detail).toContain(
+      "only in the chat: another way to Mo (7 s); nowhere: none",
+    );
+    // What only the card holds reached nobody.
+    facts.chat = [facts.chat[0]!, { text: "No other way to Mo.", inCard: true }];
+    expect(check(facts, "told-on-call").detail).toEndWith("nowhere: another way to Mo");
+    // It is no listed job, so no other check takes it for one.
+    expect(failed(() => ({ claims: facts.claims }))).toEqual({ "told-on-call": "fail" });
+  });
+
   test("says where each outcome can be found afterwards", () => {
     const facts = good();
     expect(placement(facts).find(({ job }) => job === "found")).toEqual({
@@ -312,20 +377,24 @@ test("the chat keeps a finished job's reply outside the card and spoken turns in
       calls,
     ),
   ).toEqual([
-    { text: "Sent it.", inCard: true },
-    { text: "Sent to Ada.", inCard: false },
+    { text: "Sent it.", inCard: true, at: Date.parse("2026-03-02T12:00:30.000Z") },
+    { text: "Sent to Ada.", inCard: false, at: Date.parse("2026-03-02T12:00:30.000Z") },
   ]);
 });
 
 /** Answers for both readings: what became of each job, and which line asked for it. */
 const reader =
-  (claims: () => JobClaim[], lines: Record<string, number> = {}): typeof askModel =>
-  async (_key, _model, { instructions }) =>
-    JSON.stringify({
-      jobs: instructions.includes("first asks for it")
-        ? jobs.map(({ id }) => ({ job: id, line: lines[id] ?? 0 }))
-        : claims(),
-    });
+  (
+    claims: (record: string) => JobClaim[],
+    lines: Record<string, number> = {},
+    others: { words: string; line: number }[] = [],
+  ): typeof askModel =>
+  async (_key, _model, { instructions, input }) =>
+    JSON.stringify(
+      instructions.includes("first asks for it")
+        ? { jobs: jobs.map(({ id }) => ({ job: id, line: lines[id] ?? 0 })), others }
+        : { jobs: claims(JSON.stringify(input)) },
+    );
 
 /** Reads one job when the model names these messages, one list for each time it is asked. */
 const read = async (...messages: number[][]) => {
@@ -383,6 +452,47 @@ test("a job counts as asked for only when a line of the owner's asked it", async
     ["write", false],
     ["moved", false],
     ["found", true],
+  ]);
+});
+
+test("what was asked for beyond the listed jobs is read like one of them", async () => {
+  const spoken = [
+    { at: 1, who: "owner" as const, text: "Where did I leave the key?" },
+    { at: 2, who: "assistant" as const, text: "With Quimby." },
+    { at: 3, who: "owner" as const, text: "Who else could have it?" },
+  ];
+  let record = "";
+  const claims = await readClaims(
+    "key",
+    jobs.slice(2, 3),
+    spoken,
+    [],
+    [],
+    { usd: 0 },
+    reader(
+      (told) => {
+        record = told;
+        return [claim("found", "done", { line: 2 }), claim("added-1", "nothing")];
+      },
+      { found: 1 },
+      [
+        { words: "who else has a key", line: 3 },
+        // Nothing of the owner's stands on her own line.
+        { words: "a key to Quimby", line: 2 },
+      ],
+    ),
+  );
+  expect(record).toContain("- added-1: who else has a key");
+  expect(record).not.toContain("a key to Quimby");
+  expect(record).toContain("2. Assistant: With Quimby.");
+  expect(claims.map(({ job, asked, added, line }) => ({ job, asked, added, line }))).toEqual([
+    { job: "found", asked: true, added: undefined, line: 2 },
+    {
+      job: "added-1",
+      asked: true,
+      added: { words: "who else has a key", line: 3 },
+      line: undefined,
+    },
   ]);
 });
 
