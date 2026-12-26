@@ -60,7 +60,7 @@ const attempt = (run: () => string) => {
   }
 };
 
-const tools = workerFiles(() => true);
+const tools = workerFiles(() => true, {});
 const call = async (name: string, args: unknown) =>
   JSON.stringify(await tools.invoke(name, args, { signal: AbortSignal.timeout(60_000) } as never));
 
