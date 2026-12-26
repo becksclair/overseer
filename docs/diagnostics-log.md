@@ -26,6 +26,8 @@ Each file is JSON Lines, one event per line, named
 - **Conversation.** Each turn of both speakers in full, turns started over the
   other speaker, words that were dropped, call start, end, standby and
   reconnection, and everything the voice model was told to say or note.
+  `call.result_given` says when it was given a result, and to which request
+  (`delegationId`), also if it was only noted.
 - **Judging and routing.** The text judged, the verdict with its confidence,
   probabilities and latency, the chosen route and its reason, and turns that
   did not become work. Requests and answers of the smaller judges too.
