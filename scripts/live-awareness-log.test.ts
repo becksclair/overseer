@@ -275,8 +275,14 @@ test("the daemon is not done with a call while it decides about the owner's last
   expect(isDone(...cutOff, judged(1_000))).toBe(false);
   expect(isDone(...cutOff, judged(4_000, "another-call"))).toBe(false);
   expect(isDone(...cutOff, judged(4_000))).toBe(true);
-  // What was made of them while the call was up is judged again.
+  // What was made of them while the call was up is judged again, also when that ended only after it.
   expect(isDone(turnAt(4_000), judged(4_000), hungUpAt(9_500))).toBe(false);
+  const tookTo = (at: number, latencyMs: number) =>
+    entry(at, "turn.verdict", { session: "this-call", startMs: 4_000, latencyMs });
+  expect(isDone(...cutOff, tookTo(5_200, 367))).toBe(false);
+  expect(isDone(...cutOff, tookTo(5_200, 367), tookTo(7_000, 1_800))).toBe(true);
+  // It can begin with the hang-up, a moment before it by the rounded times.
+  expect(isDone(...cutOff, tookTo(5_400, 401))).toBe(true);
 
   // Hers are not decided on.
   const hers = entry(4_000, "turn.start", { session: "this-call", role: "assistant", startMs: 9 });

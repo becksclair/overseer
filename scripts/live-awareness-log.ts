@@ -26,6 +26,8 @@ export type LogEntry = {
   startMs?: number;
   acted?: boolean;
   heldBack?: string;
+  /** How long it took to decide. */
+  latencyMs?: number;
   /** Of a request of hers for work. */
   name?: string;
   providerCallId?: string;
@@ -337,6 +339,9 @@ export function mayBringCard(
   return !isDecided && !slept;
 }
 
+/** What the log can miss the beginning of a judgment by, as its times are whole milliseconds. */
+const ROUNDED_MS = 2;
+
 /**
  * Whether the daemon still has to decide what to do about the owner's last words on a call, which
  * can start work. What the hang-up came before, it judges once the call is over.
@@ -347,10 +352,13 @@ function decidesLastWords(log: readonly LogEntry[], sessionId: string): boolean 
   if (end < 0) return true;
   const turnsOf = (entries: readonly LogEntry[], of: string) =>
     entries.flatMap(({ type, startMs }) => (type === of ? (startMs ?? []) : []));
+  // A judgment that was under way at the hang-up is made again, and only the second one counts.
+  const hungUp = Date.parse(own[end]!.at) - ROUNDED_MS;
+  const judgedSince = own.filter(({ at, latencyMs = 0 }) => Date.parse(at) - latencyMs >= hungUp);
   // As the call closes, a turn is also logged as routed when nothing has been decided about it.
   const decided = new Set([
     ...turnsOf(own.slice(0, end), "turn.routed"),
-    ...turnsOf(own.slice(end), "turn.verdict"),
+    ...turnsOf(judgedSince, "turn.verdict"),
   ]);
   const theirs = own.filter(({ role }) => role === "user");
   return turnsOf(theirs, "turn.start").some((turn) => !decided.has(turn));
