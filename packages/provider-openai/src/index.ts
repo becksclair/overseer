@@ -4267,7 +4267,8 @@ export class OpenAiLiveGateway {
         { voiceSessionId, providerSessionId },
       );
       this.diagnose(call, "unheard", {
-        at,
+        // The log has an `at` of its own.
+        moment: at,
         verdicts,
         isUnclear,
         mayBegin,

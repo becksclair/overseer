@@ -1318,6 +1318,19 @@ test.each([
   expect(blocks()[1]).not.toContain(card);
 });
 
+test("the log keeps the time of a judgement and says what prompted it", async () => {
+  const noted: Record<string, unknown>[] = [];
+  const c = await call(() => "awaited", { onDiagnostic: (event) => void noted.push(event) });
+  await c.result(TULIPS, 1_000);
+  c.owner(30_000, 31_000, "Hello?");
+  await longSilence();
+  const judged = noted.filter(({ type }) => type === "unheard");
+  expect(judged.map(({ moment }) => moment)).toEqual(["turn", "silence"]);
+  // The log gives each event these itself, and a field of the same name would replace them.
+  for (const own of ["at", "t", "run", "seq", "v"])
+    expect(noted.filter((event) => own in event)).toEqual([]);
+});
+
 test("a call that ended with one open says nothing more", async () => {
   const c = await call(() => "awaited");
   await c.result(TULIPS, 1_000);
