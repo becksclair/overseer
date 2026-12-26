@@ -139,11 +139,14 @@ export class PhoneInboxDelivery {
     return pending;
   }
 
-  /** Whether any device has reported that it posted the notification of this item. */
-  wasPosted(item: PhoneInboxItem): boolean {
-    return !!this.options.database
-      .query("SELECT 1 FROM phone_inbox_notifications WHERE entry_key = ? LIMIT 1")
-      .get(itemKey(item));
+  /** The devices that have reported that they posted the notification of this item. */
+  postedBy(item: PhoneInboxItem): string[] {
+    return this.options.database
+      .query<{ id: string }, [string]>(
+        "SELECT device_id AS id FROM phone_inbox_notifications WHERE entry_key = ?",
+      )
+      .all(itemKey(item))
+      .map(({ id }) => id);
   }
 
   /** Records the notifications this device reports as posted. Returns how many were new. */

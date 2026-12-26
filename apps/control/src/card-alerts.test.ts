@@ -36,8 +36,8 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
   }
   const open = new Map<string, ConversationCard>();
   const state = { withheld: false, older: false, calls: [] as string[] };
-  /** Whether a device has reported that it showed what is there. */
-  let hasShown = false;
+  /** The devices that have reported that they showed what is there. */
+  const shown = new Set<string>();
   const alerts = new CardAlerts({
     ledger,
     read: (sessionId) => [...open.values()].filter((card) => card.sessionId === sessionId),
@@ -47,7 +47,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     resultPhones: () => phones.filter((phone) => phone !== "work-phone"),
     callsUp: () => state.calls,
     onChange: () => {},
-    wasShown: () => hasShown,
+    shownBy: () => [...shown],
     onError(error) {
       throw error;
     },
@@ -62,7 +62,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     alerts,
     state,
     phones,
-    shows: () => void (hasShown = true),
+    shows: (...recipients: string[]) => recipients.forEach((one) => shown.add(one)),
     items,
     showCards,
     raise(sessionId = "mac", more: Partial<ConversationCard> = {}) {
@@ -293,7 +293,7 @@ describe("what the phone never showed, because it is off,", () => {
 
     test(`alerts nobody else if the phone did show it, for a ${what}`, async () => {
       const { showCards, on, shows } = await start();
-      shows();
+      shows("phone");
       showCards(MAC, 2 * SECOND);
       expect(on()).toEqual(["phone"]);
     });
@@ -380,6 +380,41 @@ test("after a restart a question stays where it was, and a card that is gone ale
   expect(after.items().filter(({ state }) => state === "unread")).toMatchObject([
     { sessionId: "mac" },
   ]);
+});
+
+test("after a restart the Mac keeps a question that it showed, and the phone gets it later", async () => {
+  const before = setup();
+  before.showCards(MAC, 0);
+  before.raise("mac", question);
+  await Bun.sleep(SEEN);
+  expect(before.on()).toEqual([MAC]);
+  before.alerts.close();
+
+  const after = setup({ ledger: before.ledger });
+  after.shows(MAC);
+  after.raise("mac", question);
+  after.alerts.start();
+  expect(after.on()).toEqual([MAC]);
+  await Bun.sleep(19 * SECOND);
+  expect(after.on()).toEqual([MAC]);
+  await Bun.sleep(2 * SECOND);
+  expect(after.on()).toEqual([MAC, "phone"]);
+});
+
+test("after a restart a question that the Mac and a phone showed stays there and on the phones", async () => {
+  const before = setup();
+  before.raise("mac", question);
+  await Bun.sleep(SEEN);
+  before.alerts.close();
+
+  const after = setup({ ledger: before.ledger, phones: ["phone", "work-phone"] });
+  after.shows(MAC, "phone");
+  after.raise("mac", question);
+  after.alerts.start();
+  await Bun.sleep(60 * SECOND);
+  after.showCards("tablet");
+  // The other phone was alerted with it, and may have been off.
+  expect(after.on()).toEqual([MAC, "phone", "work-phone"]);
 });
 
 test("a call that starts after the Mac was alerted holds the phone back only until it ends", async () => {

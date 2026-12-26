@@ -90,8 +90,8 @@ export class CardAlerts {
       callsUp: () => readonly string[];
       /** Who gets an alert has changed. */
       onChange: () => void;
-      /** Whether any device has reported that it showed the notification of this item. */
-      wasShown: (item: PhoneInboxItem) => boolean;
+      /** The devices that have reported that they showed the notification of this item. */
+      shownBy: (item: PhoneInboxItem) => readonly Recipient[];
       onError?: ((error: unknown) => void) | undefined;
     } & CardAlertTiming,
   ) {}
@@ -203,7 +203,7 @@ export class CardAlerts {
     /** A phone that is off, or an iPad that sleeps, shows nothing of what it was given. */
     const isUnshown = ({ dedupeKey }: Alert) => {
       const item = (items ??= this.#items()).find((found) => found.dedupeKey === dedupeKey);
-      return item?.state === "unread" && !this.options.wasShown(item);
+      return item?.state === "unread" && !this.options.shownBy(item).length;
     };
     for (const alert of this.#alerts.values()) {
       const { on, told, timer } = alert;
@@ -234,12 +234,19 @@ export class CardAlerts {
   #follow(card: ConversationCard): Alert {
     const alert = newAlert({ dedupeKey: cardItemKey(card), sessionId: card.sessionId, card });
     this.#alerts.set(card.cardId, alert);
-    // A question outlives the daemon. The phones show it on without a second alert.
-    if (this.#item(alert)?.state === "unread")
-      for (const phone of this.options.phones()) {
-        alert.told.add(phone);
-        alert.on.add(phone);
+    const item = this.#item(alert);
+    if (item?.state === "unread") {
+      // A question outlives the daemon. The devices that showed it do so on, without a second alert.
+      const phones = this.options.phones();
+      const shown = this.options.shownBy(item);
+      // All phones are alerted together, also those that were off and could not report it.
+      const isOnPhones = !shown.length || shown.some((recipient) => phones.includes(recipient));
+      for (const recipient of isOnPhones ? [...shown, ...phones] : shown) {
+        alert.told.add(recipient);
+        alert.on.add(recipient);
       }
+      if (!isOnPhones) this.#arm(alert, this.options.firstWaitMs ?? FIRST_WAIT_MS);
+    }
     return alert;
   }
 

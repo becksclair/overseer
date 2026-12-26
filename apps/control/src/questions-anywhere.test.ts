@@ -23,12 +23,17 @@ afterEach(async () => {
 });
 
 /** The Mac asked the operator for something, and the owner has a phone and a tablet as well. */
-async function asked(operator: FakeOperator = new FakeOperator(), mac: object = {}) {
+async function asked(
+  operator: FakeOperator = new FakeOperator(),
+  mac: object = {},
+  jobAlertTiming: { seenWaitMs?: number } = {},
+) {
   const ledgerPath = runtimeDatabasePath();
   const start = async (through: FakeOperator) => {
     const runtime = await createT3OperatorRuntime({
       operators: managerFor(through),
       ledgerPath,
+      jobAlertTiming,
       authenticate(request) {
         const client = request.headers.get("x-client-id") ?? "";
         return client.startsWith("android:")
@@ -98,6 +103,18 @@ async function asked(operator: FakeOperator = new FakeOperator(), mac: object = 
     state: () => ledger.taskDispatchForCommand("trip")?.state,
     questions: () =>
       ledger.replay("mac", 0).events.filter(({ type }) => type === "TaskQuestion").length,
+    /** The notifications of the Mac's app, or what it answers to its receipt for `keys`. */
+    async alerts(keys?: string[]) {
+      const url = `http://127.0.0.1:${runtime.port}/v1/alerts${keys ? "/ack" : ""}?desktop=0b0f6f0e-5a55-4d0c-9d0f-2f7a5f4f1c11&cards=1&idle=1`;
+      const response = await fetch(url, {
+        ...(keys && {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keys }),
+        }),
+      });
+      return keys ? response.status : ((await response.json()) as { current: string[] }).current;
+    },
     async restart() {
       const next = new FakeOperator();
       next.reconciliations.set("trip", { kind: "accepted", commandId: "trip" });
@@ -222,4 +239,15 @@ test("still waits on the phone after the daemon restarted", async () => {
   const back = await device("pocket", "phone");
   back.elsewhere(back.answer(await back.sees("when"), "Six"));
   await until(() => operator.actions.some(({ kind }) => kind === "question"));
+});
+
+test("stays on the Mac that showed it while the daemon restarted", async () => {
+  const { ask, alerts, restart } = await asked(undefined, {}, { seenWaitMs: 60 });
+  await alerts();
+  ask();
+  let shown: string[] = [];
+  await until(async () => (shown = (await alerts()) as string[]).length === 1);
+  expect(await alerts(shown)).toBe(204);
+  await restart();
+  expect(await alerts()).toEqual(shown);
 });
