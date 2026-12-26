@@ -275,6 +275,71 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(c.notes()).toHaveLength(1);
   });
 
+  test.each<[string, readonly (readonly ["she" | "they", number, number])[]]>([
+    [
+      "thank her and ask on without a word over hers",
+      [
+        ["she", 5_000, 7_000],
+        ["they", 7_300, 8_100],
+        ["she", 8_400, 9_000],
+        ["they", 9_600, 11_000],
+      ],
+    ],
+    [
+      "thank her on her last word and ask on",
+      [
+        ["she", 5_000, 7_000],
+        ["they", 6_900, 7_700],
+        ["she", 7_900, 8_500],
+        ["they", 8_700, 10_000],
+      ],
+    ],
+    [
+      "speak right before and right after a short answer",
+      [
+        ["they", 4_600, 5_400],
+        ["she", 5_500, 6_100],
+        ["they", 6_200, 7_000],
+      ],
+    ],
+    [
+      "talk over what she says later in the same brisk talk",
+      [
+        ["she", 5_000, 7_000],
+        ["they", 7_300, 8_100],
+        ["she", 8_400, 10_400],
+        ["they", 8_900, 11_000],
+      ],
+    ],
+  ])("is not noted if they %s", async (_how, said) => {
+    const c = await call(kind);
+    for (const [who, from, to] of said)
+      for (let at = from; at < to; at += 200)
+        (who === "she" ? c.she : c.owner)(at, Math.min(at + 200, to), "Rosenweg ");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+    c.she(13_000, 14_000, "The dentist is at half past nine.");
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toEqual([]);
+    const next = c.turns.filter(({ text }) => text.includes("dentist"));
+    expect(next).toHaveLength(1);
+    expect(next[0]!.visual).toBeFalsy();
+  });
+
+  test("is not taken for told by the end of what she was saying when it reached her", async () => {
+    const c = await call(kind, { answersLate: false });
+    c.answer();
+    c.talk(4_600, 5_400, []);
+    c.place(5_000);
+    c.talk(6_800, 8_800, [[7_200, 9_500, "Nora wrote about lunch."]]);
+    await turnEnds();
+    c.owner(20_000, 21_000, "So.");
+    await turnEnds();
+    expect(c.notes()).toHaveLength(1);
+  });
+
   test("stays for this call alone when she repeats it after the note", async () => {
     const c = await call(kind);
     c.talk(5_000, 7_000, [[5_600, 7_500, "Nora wrote about lunch."]]);

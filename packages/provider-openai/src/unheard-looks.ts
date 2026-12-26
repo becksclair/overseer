@@ -11,46 +11,55 @@ type Look = {
 
 /** A pause that is no longer than this belongs to what somebody is saying. */
 const PAUSE_MS = 1_000;
-/** One piece of a transcript. Nobody breaks off sooner than that because someone else began. */
+/**
+ * One piece of a transcript. Nobody breaks off sooner than that because someone else began. Two
+ * things count as heard although they may not have been: a very short "Wait." after which she stops
+ * and they say no more, and words of theirs whose transcript comes so late that her turn is over.
+ */
 const PIECE_MS = 200;
 
-type Stretch = { startMs: number; endMs: number };
-/** What one side said without a longer pause, in order. */
-function stretches(heard: readonly Utterance[], role: Utterance["role"], fromMs = -Infinity) {
+type Stretch = { role: Utterance["role"]; startMs: number; endMs: number };
+/**
+ * What each side said without a longer pause, in order. A pause in which the other side began to
+ * speak ends a stretch, however short it is: "Thanks." and the next question are two of them if she
+ * said "Sure." in between.
+ */
+function stretches(heard: readonly Utterance[]): Stretch[] {
   const found: Stretch[] = [];
-  const said = heard.filter((one) => one.role === role && one.startMs >= fromMs);
-  for (const { startMs, endMs } of said.toSorted((a, b) => a.startMs - b.startMs)) {
-    const last = found.at(-1);
-    if (last && startMs - last.endMs <= PAUSE_MS) last.endMs = Math.max(last.endMs, endMs);
-    else found.push({ startMs, endMs });
+  for (const { role, startMs, endMs } of heard.toSorted((a, b) => a.startMs - b.startMs)) {
+    const last = found.findLast((one) => one.role === role);
+    const other = found.findLast((one) => one.role !== role);
+    // Who begins on the last word of the other side still speaks after it.
+    const hasOtherBegun = last && other && other.startMs >= last.endMs - PIECE_MS;
+    if (last && startMs - last.endMs <= (hasOtherBegun ? PIECE_MS : PAUSE_MS))
+      last.endMs = Math.max(last.endMs, endMs);
+    else found.push({ role, startMs, endMs });
   }
   return found;
 }
 
 /**
- * Whether what she said from `fromMs` on may have been missed: their words covered most of it, or
+ * Whether they may have missed what she said in this stretch: their words covered most of it, or
  * she stopped soon after they had begun and they went on. A word of theirs in between, or on her
  * last one, covers nothing.
  */
-function wasTalkedOver(heard: readonly Utterance[], fromMs: number): boolean {
-  const theirs = stretches(heard, "user");
-  return stretches(heard, "assistant", fromMs).some((hers) => {
-    const over = theirs.filter((one) => one.startMs < hers.endMs && hers.startMs < one.endMs);
-    const coveredMs = over.reduce(
-      (sum, one) => sum + Math.min(one.endMs, hers.endMs) - Math.max(one.startMs, hers.startMs),
-      0,
-    );
-    return (
-      coveredMs > (hers.endMs - hers.startMs) / 2 ||
-      over.some((one) => hers.endMs - one.startMs > PIECE_MS && one.endMs >= hers.endMs)
-    );
-  });
+function wasTalkedOver(hers: Stretch, theirs: readonly Stretch[]): boolean {
+  const over = theirs.filter((one) => one.startMs < hers.endMs && hers.startMs < one.endMs);
+  const coveredMs = over.reduce(
+    (sum, one) => sum + Math.min(one.endMs, hers.endMs) - Math.max(one.startMs, hers.startMs),
+    0,
+  );
+  return (
+    coveredMs > (hers.endMs - hers.startMs) / 2 ||
+    over.some((one) => hers.endMs - one.startMs > PIECE_MS && one.endMs >= hers.endMs)
+  );
 }
 
 /**
  * The looks whose answer the owner may have missed. What she saw is for this call alone, so unlike
  * `UnheardAnswers` nobody is asked whether she told it, and this holds no word of it. Only the times
- * count: once she has said something after it and was not talked over, it counts as told.
+ * count: what she says first after it is taken for the answer, and it is told unless they talked
+ * over that. What either side says later changes nothing.
  */
 export class UnheardLooks {
   /** By the append that carried the last part of each. */
@@ -78,16 +87,26 @@ export class UnheardLooks {
   missedBefore(turn: { startMs: number }): Look[] {
     return [...this.#looks.values()].filter((look) => {
       if (look.atMs >= turn.startMs) return false;
-      const hers = stretches(this.#heard, "assistant", look.atMs);
-      if (!hers.some(({ startMs }) => startMs < turn.startMs) || this.#isMissed(look)) return true;
+      if (this.#isMissed(look, turn.startMs)) return true;
       this.letGo(look);
       return false;
     });
   }
 
-  /** She has said nothing since, or they may not have heard it. */
-  #isMissed({ atMs }: Look): boolean {
-    return !stretches(this.#heard, "assistant", atMs).length || wasTalkedOver(this.#heard, atMs);
+  /** She had said nothing since by `untilMs`, or they may not have heard it. */
+  #isMissed({ atMs }: Look, untilMs = Infinity): boolean {
+    const isHers = ({ role }: Utterance) => role === "assistant";
+    const said = stretches(this.#heard.filter((one) => !isHers(one) || one.startMs >= atMs));
+    const theirs = said.filter((one) => !isHers(one));
+    const [first, ...later] = said.filter(isHers);
+    if (!first || first.startMs >= untilMs) return true;
+    // She may only have finished what she was saying when it came.
+    const wasSpeaking = this.#heard.some(
+      (one) => isHers(one) && one.startMs < atMs && first.startMs - one.endMs <= PIECE_MS,
+    );
+    return [first, ...(wasSpeaking ? later.slice(0, 1) : [])].some((hers) =>
+      wasTalkedOver(hers, theirs),
+    );
   }
 
   /** She told it, or has read that they may have missed it, which is said once. */
