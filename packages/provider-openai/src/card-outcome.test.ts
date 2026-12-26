@@ -7,6 +7,7 @@ import type { Sources } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { FakeSocket } from "./gateway-fixture.ts";
 import { OpenAiLiveGateway } from "./index.ts";
+import type { HeardVerdict } from "./intent.ts";
 
 ownClock();
 
@@ -21,12 +22,13 @@ const TELL = `${FAILED} Tell them.`;
 async function call(sources: Sources = []) {
   const socket = new FakeSocket();
   const judged: unknown[] = [];
+  let verdict: HeardVerdict = "awaited";
   const gateway = new OpenAiLiveGateway({
     apiKey: "fixture",
     classify: async () => "none",
     judgeHeard: async (input) => {
       judged.push(input);
-      return { verdicts: input.results.map(() => "awaited" as const), mayBegin: true };
+      return { verdicts: input.results.map(() => verdict), mayBegin: true };
     },
     onFunctionCall: async () => {},
     fetch: async () => Response.json({ session: { id: "live_1" }, transport: { sdp: "v=0\r\n" } }),
@@ -75,6 +77,26 @@ async function call(sources: Sources = []) {
         bare: true,
         toSay: () => (isOutdated ? undefined : TELL),
       }),
+    /** A card that waits, which she is told of silently. */
+    waits: () =>
+      gateway.noteWatch({
+        voiceSessionId: "session",
+        providerSessionId: "live_1",
+        key: "approval-card:1",
+        brief: "A card is open.",
+        bare: true,
+      }),
+    reach: () => gateway.reachOf("session", "approval-card:1"),
+    hearsIt: () => void (verdict = "told"),
+    drops: () => gateway.closeCall("session"),
+    /** Live takes what she was given silently. */
+    takes() {
+      for (const { type, event_id } of socket.sent)
+        if (type === "session.thinking.append")
+          socket.emit({ type: "session.thinking.appended", client_event_id: event_id });
+    },
+    takesAnother: () =>
+      socket.emit({ type: "session.thinking.appended", client_event_id: "another" }),
     outdate: (value: boolean) => void (isOutdated = value),
     given: (kind: string) =>
       socket.sent.flatMap(({ type, content }) =>
@@ -149,4 +171,41 @@ test("no judge reads one that names what is kept out", async () => {
   await c.talks("input", 2_000);
   await Bun.sleep(20_000);
   expect(JSON.stringify(c.judged)).not.toContain(FAILED);
+});
+
+test("word of a card counts as given once Live took it, and as heard once she was heard to say it", async () => {
+  const c = await call();
+  expect(c.reach()).toBeUndefined();
+  c.handsOff();
+  c.waits();
+  // It waits for her acknowledgement.
+  expect(c.reach()).toEqual({ state: "waiting" });
+  await c.talks("output", 1_000);
+  await Bun.sleep(1_000);
+  expect(c.given("thinking")).toContain("A card is open.");
+  c.takesAnother();
+  expect(c.reach()).toEqual({ state: "sent" });
+  c.takes();
+  const at = Date.now();
+  expect(c.reach()).toEqual({ state: "given", at });
+
+  // What came of it is another fact, which she has not been given yet.
+  const speaking = c.talks("input", 2_000);
+  await Bun.sleep(500);
+  c.fails();
+  c.takes();
+  expect(c.reach()).toEqual({ state: "given", at: Date.now(), said: "not_yet" });
+  await speaking;
+  await Bun.sleep(1_500);
+  expect(c.given("commentary")).toContain(TELL);
+  expect(c.reach()).toMatchObject({ state: "given", said: "unsure" });
+  c.place(3_000);
+  c.hearsIt();
+  await c.talks("output", 2_000);
+  await Bun.sleep(1_000);
+  await c.talks("input", 1_000);
+  await Bun.sleep(1_000);
+  expect(c.reach()).toMatchObject({ state: "given", said: "heard" });
+  await c.drops();
+  expect(c.reach()).toMatchObject({ state: "given", said: "heard" });
 });

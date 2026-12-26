@@ -185,6 +185,7 @@ import {
 } from "@overseer/provider-openai";
 import { CallConnectLatencyStore } from "./call-latency-store.ts";
 import type {
+  FactReach,
   AndroidScreenOffer,
   LiveCallStart,
   AnswerPicker,
@@ -1071,6 +1072,8 @@ export type OperatorRuntimeOptions = Omit<
       thisConnectionOnly?: boolean;
       isPassing?: boolean;
     }): boolean;
+    /** How far one of these has got, if the call has it. */
+    reachOf?(voiceSessionId: string, key: string): FactReach | undefined;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
       turnId: string;
@@ -1429,6 +1432,9 @@ const surroundingSources = (surroundings: CallSurroundings | undefined): Sources
 /** The pointers whose words a live call is given, as it is told what they draw on. */
 const toldPointers = (pointers: readonly ContextPointer[]): readonly ContextPointer[] =>
   pointers.map((pointer) => (saysUnknown(pointer) ? { ...pointer, sources: undefined } : pointer));
+
+/** What a call knows a card by. */
+const approvalCardKey = (approvalId: string) => `approval-card:${approvalId}`;
 
 const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
   from(source === "connector" ? "connector" : "coding");
@@ -7460,6 +7466,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             lastTurnAtMs: openAiConnections.get(sessionId)?.lastTurnAtMs,
           })),
       cardAlertTiming: options.jobAlertTiming,
+      cardOnCall: (sessionId, approvalId) =>
+        takesNews(openAiConnections.get(sessionId))
+          ? options.openAiRealtime?.reachOf?.(sessionId, approvalCardKey(approvalId))
+          : undefined,
       onPluginApproval: (change) => {
         const connection = openAiConnections.get(change.sessionId);
         if (!takesNews(connection) || sessionTrustTier(change.sessionId) !== "owner") return;
@@ -7471,7 +7481,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           voiceSessionId: change.sessionId,
           providerSessionId: connection.providerSessionId,
           // A card each, so that what became of one outlasts the next.
-          key: `approval-card:${change.approvalId}`,
+          key: approvalCardKey(change.approvalId),
           brief: approvalCardBrief({ ...change, onlyHere }),
           sources: recordedSources(ledger.database, change.sessionId, change.taskId),
           // It can name what the work had read, as the one a draft is to.

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { FactReach } from "@overseer/provider-openai";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
@@ -91,6 +92,8 @@ async function mailbox(
     screen: "ready" as PluginApprovalScreen,
     current: true,
     ownerStays: true,
+    /** How far word of a card has got on a call. */
+    onCall: undefined as undefined | ((approvalId: string) => FactReach | undefined),
   };
   const review = { tool: "show_draft", arguments: ["draftId"], digest: "expectedDraftDigest" };
   const build = () => {
@@ -275,7 +278,11 @@ async function mailbox(
     model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
   });
   const changes: PluginApprovalChange[] = [];
-  const approvals = new PluginApprovals(ledger, (change) => changes.push(change));
+  const approvals = new PluginApprovals(
+    ledger,
+    (change) => changes.push(change),
+    (_sessionId, approvalId) => state.onCall?.(approvalId),
+  );
   const authorizePluginCall = approvals.bind(
     scope,
     () => state.current,
@@ -1120,6 +1127,47 @@ test.each([
     expect(mail.news()).toBeUndefined();
   }
 });
+
+const givenAt = Date.parse("2026-12-26T10:00:00Z");
+test.each([
+  [undefined, "", ""],
+  [{ state: "waiting" }, "has not been given this yet", "given this at"],
+  [{ state: "sent" }, "Nothing shows yet that it arrived", "given this at"],
+  [
+    { state: "given", at: givenAt },
+    "was given this at 2026-12-26T10:00:00.000Z, and is given at once what comes of it. Whether it has told the owner is not recorded.",
+    "heard",
+  ],
+  [{ state: "given", at: givenAt, said: "not_yet" }, "has not done so yet", "heard it there"],
+  [{ state: "given", at: givenAt, said: "unsure" }, "Nothing shows for sure", "heard it there"],
+  [{ state: "given", at: givenAt, said: "heard" }, "The owner has heard it there", "not"],
+] as [FactReach | undefined, string, string][])(
+  "the operator learns how far word of a card has got on the call: %j",
+  async (reach, says, isNotSaid) => {
+    await using mail = await mailbox();
+    mail.state.onCall = (approvalId) =>
+      approvalId === mail.cards(1)[0]?.approvalId ? reach : undefined;
+    const sending = mail.run(send);
+    const card = await mail.card();
+    const [about, onCall = ""] = mail
+      .news()!
+      .text.split(/(?= The voice assistant| This was sent to)/u);
+    expect(about).toStartWith("Since ");
+    expect(about).toEndWith("was on another card.");
+    expect(onCall).toContain(says);
+    if (isNotSaid) expect(onCall).not.toContain(isNotSaid);
+    else expect(onCall).toBe("");
+    // The way it stands on the call is no news of the card.
+    mail.news()!.accepted("command-1");
+    mail.state.onCall = () => ({ state: "given", at: givenAt, said: "heard" });
+    expect(mail.news()).toBeUndefined();
+    await mail.disconnect();
+    mail.state.draft = { ...syntheticDraft(), text: "Something else" };
+    mail.answer(card.approvalId, "approve");
+    await sending;
+    expect(mail.news()?.text).toContain("given this at 2026-12-26T10:00:00.000Z. The owner has");
+  },
+);
 
 test("another message to the same person does not stand for one that did not go out", async () => {
   await using mail = await mailbox();

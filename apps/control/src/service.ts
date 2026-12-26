@@ -211,6 +211,7 @@ import {
 } from "./onepassword-secrets.ts";
 import {
   PluginApprovals,
+  type CardOnCall,
   type MessageApprovalScreen,
   type PluginApprovalChange,
   type PluginApprovalScreen,
@@ -700,6 +701,8 @@ export type ControlServiceOptions = {
   onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Hears when a plugin approval card appears on the owner's screen and what became of it. */
   onPluginApproval?: (change: PluginApprovalChange) => void;
+  /** How far word of such a card has got on the call that is up. */
+  cardOnCall?: CardOnCall;
   /** A screen of this conversation came or went. `messageApprovalScreen` says what is left. */
   onApprovalScreen?: (sessionId: string) => void;
   /** The sessions with a call that is up, starting or reconnecting. */
@@ -1616,7 +1619,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
-  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval);
+  const pluginApprovals = new PluginApprovals(ledger, options.onPluginApproval, options.cardOnCall);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderCreates = new DaemonReminderCreates(ledger);

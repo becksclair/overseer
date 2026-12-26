@@ -902,7 +902,19 @@ type WatchFact = {
   thisConnectionOnly?: boolean;
   /** About what comes right after it, so it is over once that was given. It is not restated. */
   isPassing?: boolean;
+  /** The append that brought it to her last. */
+  append?: string;
+  /** When Live first took it, on whichever connection of the call. */
+  givenAt?: number;
+  /** She was given it to say. "heard" once a judge found it in what she said. */
+  said?: "unsure" | "heard";
 };
+/** How far something she watches has got on a call. */
+export type FactReach =
+  /** It waits for its moment, or it was sent and nothing shows that it arrived. */
+  | { state: "waiting" | "sent" }
+  /** `said` is about one that she is to say. Of any other nobody knows whether she spoke of it. */
+  | { state: "given"; at: number; said?: "not_yet" | "unsure" | "heard" };
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
@@ -3195,9 +3207,11 @@ export class OpenAiLiveGateway {
           );
         }
       }
-    } else if (event.type === "session.thinking.appended")
+    } else if (event.type === "session.thinking.appended") {
       call.unheard.confirmed(event.client_event_id);
-    else if (event.type === "session.commentary.appended") {
+      for (const fact of call.watchFacts.values())
+        if (fact.append === event.client_event_id) fact.givenAt ??= Date.now();
+    } else if (event.type === "session.commentary.appended") {
       call.unheard.confirmed(event.client_event_id);
       const placed = Number.isFinite(event.start_ms)
         ? call.unheard.placed(event.client_event_id, event.start_ms)
@@ -8061,7 +8075,11 @@ export class OpenAiLiveGateway {
       const { toSay } = fact;
       const content = toSay();
       const isSent = content && this.append(call, "commentary", undefined, content, fact.sources);
-      if (isSent) this.followNews(call, fact.brief, () => toSay() !== undefined, fact.sources);
+      if (isSent) {
+        fact.said = "unsure";
+        const onTold = () => (fact.said = "heard");
+        this.followNews(call, fact.brief, () => toSay() !== undefined, fact.sources, onTold);
+      }
       if (!content || isSent) {
         delete fact.toSay;
         return;
@@ -8125,6 +8143,16 @@ export class OpenAiLiveGateway {
     call.watchPending.add(key);
     if (live) this.flushWatch(live);
     return true;
+  }
+
+  /** What is known of it on this call, or on the connection that is being replaced. */
+  reachOf(voiceSessionId: string, key: string): FactReach | undefined {
+    const call = this.calls.get(voiceSessionId) ?? this.leftOver.get(voiceSessionId);
+    const fact = call?.watchFacts.get(key);
+    if (!fact) return;
+    if (fact.givenAt === undefined) return { state: fact.append ? "sent" : "waiting" };
+    const said = fact.toSay ? "not_yet" : fact.said;
+    return { state: "given", at: fact.givenAt, ...(said && { said }) };
   }
 
   /**
@@ -9329,6 +9357,7 @@ export class OpenAiLiveGateway {
               ))
         )
           break;
+        if (fact) fact.append = call.lastAppend;
         call.watchPending.delete(key);
         if (fact?.toSay) this.sayFact(call, key, fact);
       }
@@ -9555,10 +9584,11 @@ export class OpenAiLiveGateway {
     about: string,
     isPending?: () => boolean,
     sources: Sources = [],
+    onTold?: () => void,
   ): void {
     const id = call.lastAppend!;
     const isPassing = !this.opts.judgeHeard || !this.isOwnersCall(call);
-    call.unheard.sent(id, { about, sources, isPending, unread: new Set([id]), isPassing });
+    call.unheard.sent(id, { about, sources, isPending, unread: new Set([id]), isPassing, onTold });
   }
 
   /**

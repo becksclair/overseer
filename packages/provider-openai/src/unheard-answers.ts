@@ -79,6 +79,8 @@ export type UnheardAnswer = {
   onHeard?: ((states: readonly HeardState[]) => void) | undefined;
   /** What it learned last. */
   reported?: string;
+  /** Learns that a judge found it told. */
+  onTold?: (() => void) | undefined;
 };
 
 /** Characters of a result that tell what it is about, from its start and its end. */
@@ -308,6 +310,7 @@ export class UnheardAnswers {
   /** They have heard it, or need no word of it. */
   settle(answer: UnheardAnswer): void {
     if (answer.result) answer.result.isUnheard = false;
+    answer.onTold?.();
     this.letGo(answer);
   }
 

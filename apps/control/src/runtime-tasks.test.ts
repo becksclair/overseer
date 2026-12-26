@@ -901,6 +901,7 @@ describe("sending work back to the operator", () => {
             return;
           }
 
+          openAiRealtime.reached.set(key, { state: "given", at: 0, said: "not_yet" });
           // The operator wrote to its worker before the tap, so it hears of it with what comes next.
           await runtime.handleOpenAiFunctionCall({
             ...voiceCall,
@@ -910,7 +911,9 @@ describe("sending work back to the operator", () => {
           });
           expect(operator.actions.at(-1)).toMatchObject({
             text: "I tapped Send",
-            background: expect.stringMatching(/approved the message to "mara.*came to nothing/u),
+            background: expect.stringMatching(
+              /approved the message to "mara.*came to nothing.*has not done so yet/u,
+            ),
           });
 
           // A second card before she could say it: the owner's tap was not on that one.

@@ -20,6 +20,7 @@ import type { Ledger } from "./ledger.ts";
 import { onLegReadsWithdrawn } from "./leg-reads.ts";
 import { quotedLabel } from "./prompts/en.ts";
 import type { ReviewedFiles } from "./message-review.ts";
+import type { FactReach } from "@overseer/provider-openai";
 import type { CachedMcpTool } from "./plugin-state-store.ts";
 import type {
   AllowedCallOutcome,
@@ -156,6 +157,30 @@ const OWN_BECAME: Partial<typeof BECAME> = {
   refused: "It ended with an error. Whether it had done part of it is not known.",
   unknown: "How it ended is not known, so it may or may not have been done.",
 };
+
+/** How far word of a card has got on the call that is up, if there is one that was to have it. */
+export type CardOnCall = (sessionId: string, approvalId: string) => FactReach | undefined;
+
+/** What the voice assistant knows of a card, for the operator, which does not hear the call. */
+function onCallBrief(reach: FactReach | undefined, isOpen: boolean): string {
+  switch (reach?.state) {
+    case undefined:
+      return "";
+    case "waiting":
+      return " The voice assistant on the call has not been given this yet. It is given it at the next chance.";
+    case "sent":
+      return " This was sent to the voice assistant on the call. Nothing shows yet that it arrived.";
+    case "given": {
+      const said = {
+        not_yet: "It is to tell the owner and has not done so yet.",
+        unsure: "It was to tell the owner. Nothing shows for sure that they have heard it.",
+        heard: "The owner has heard it there.",
+        unknown: "Whether it has told the owner is not recorded.",
+      }[reach.said ?? "unknown"];
+      return ` The voice assistant on the call was given this at ${new Date(reach.at).toISOString()}${isOpen ? ", and is given at once what comes of it" : ""}. ${said}`;
+    }
+  }
+}
 
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
 function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
@@ -296,6 +321,7 @@ export class PluginApprovals {
   constructor(
     private readonly ledger: Ledger,
     private readonly onChange?: (change: PluginApprovalChange) => void,
+    private readonly onCall?: CardOnCall,
   ) {
     this.#unsubscribe = onLegReadsWithdrawn(ledger.database, ({ threadId }) => {
       for (const card of [...this.#cards.values()].flat())
@@ -376,7 +402,13 @@ export class PluginApprovals {
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
-      text: cards.map((card) => ownerCardBrief(card, this.#isCutOff(card))).join("\n"),
+      text: cards
+        .map((card) => {
+          const { approvalId, state } = card;
+          const isOpen = state === "waiting" || state === "approved";
+          return `${ownerCardBrief(card, this.#isCutOff(card))}${onCallBrief(this.onCall?.(sessionId, approvalId), isOpen)}`;
+        })
+        .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {
         const at = Date.now();

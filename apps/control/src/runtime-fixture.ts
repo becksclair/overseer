@@ -28,7 +28,7 @@ import {
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
-import type { HeardState } from "@overseer/provider-openai";
+import type { HeardState, FactReach } from "@overseer/provider-openai";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 
@@ -423,6 +423,11 @@ export class FakeOpenAiRealtime {
     thisConnectionOnly?: boolean;
     isPassing?: boolean;
   }[] = [];
+  /** How far each of these has got, by its key. */
+  readonly reached = new Map<string, FactReach>();
+  reachOf(_voiceSessionId: string, key: string) {
+    return this.reached.get(key);
+  }
   noteWatch({
     key,
     brief,
