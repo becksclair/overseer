@@ -2550,7 +2550,7 @@ class BrainOperator implements OperatorContract {
         (error: unknown) => {
           tap?.note("brain.run_error", { error });
           // Provider and transport errors can echo the request, so none of their text is reported.
-          this.#terminal = { kind: "failed", ...this.#ids(), message: "The brain run failed" };
+          this.#terminal = { kind: "failed", ...this.#ids(), message: BRAIN_FAILURES.run };
           return this.#finish();
         },
       );
@@ -2940,7 +2940,7 @@ class BrainOperator implements OperatorContract {
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
-            message: "turn_limit: maximum turns reached",
+            message: BRAIN_FAILURES.turns,
           };
         } else if (this.#deps.budget?.failure) {
           this.#terminal = { kind: "failed", ...this.#ids(), message: this.#deps.budget.failure };
@@ -2952,13 +2952,13 @@ class BrainOperator implements OperatorContract {
             message:
               this.#attachments && last.errorMessage === ATTACHMENT_OVERFLOW
                 ? ATTACHMENT_OVERFLOW
-                : "The brain's provider returned an error",
+                : BRAIN_FAILURES.provider,
           };
         } else if (!this.#hasReply) {
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),
-            message: "The brain finished without a reply",
+            message: BRAIN_FAILURES.noReply,
           };
         } else {
           const failure = this.#routineCompletionFailure();
@@ -4671,7 +4671,15 @@ const isEnding = (
   event: OperatorEvent,
 ): event is Extract<OperatorEvent, { kind: "completed" | "failed" | "cancelled" }> =>
   TERMINAL_KINDS.has(event.kind);
-const INTERRUPTED = "The brain run was interrupted before it answered";
+/** How a run can fail for reasons of its own. None of them repeats what a provider said. */
+export const BRAIN_FAILURES = {
+  provider: "The brain's provider returned an error",
+  run: "The brain run failed",
+  turns: "turn_limit: maximum turns reached",
+  noReply: "The brain finished without a reply",
+  interrupted: "The brain run was interrupted before it answered",
+} as const;
+const INTERRUPTED = BRAIN_FAILURES.interrupted;
 const isStoppedByCut = (event?: OperatorEvent) =>
   event?.kind === "cancelled" && event.reason === "source-withdrawn";
 

@@ -72,12 +72,13 @@ test("an approved message says whom it was for and what came of it, once", () =>
   card("approved");
   expect(read()).toMatchObject({
     text: expect.stringMatching(
-      /the message to "Ada" .* approved it there\. The call is under way\.$/u,
+      /the message to "Ada" .* approved it there\. The call is under way\. A worker of it is still at work/u,
     ),
     stated: ["one"],
   });
   card("done");
   call("send", { mayChange: true });
+  ledger.subagents.abandonUnsettled();
   const { text } = read();
   expect(text).toMatch(/approved it there\. The plugin answered the call\.$/u);
   expect(text.match(/Ada/gu)).toHaveLength(1);
@@ -101,6 +102,7 @@ test("nothing is said if nothing is on record, or only a card that was not appro
   works();
   card("declined");
   call("search");
+  ledger.subagents.abandonUnsettled();
   expect(read(true)).toEqual({ text: "", sources: [], stated: [] });
 });
 
@@ -139,7 +141,7 @@ test("a call that needed no card is there if it may have changed something", () 
   call("react", { mayChange: true });
   call("react", { mayChange: true });
   call("archive", { mayChange: true, isError: true });
-  expect(read().text).toEndWith(
+  expect(read().text).toContain(
     'without a card: the "post" action "react" (answered) 2 times, the "post" action "archive" (ended with an error).',
   );
 });

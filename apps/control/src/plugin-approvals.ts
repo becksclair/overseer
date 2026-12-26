@@ -463,6 +463,13 @@ export class PluginApprovals {
     return cards.filter((card) => card.threadGeneration === threadGeneration);
   }
 
+  /** The card that waits for the owner now, if it is for a worker of this task. */
+  waitingFor(sessionId: string, taskId: string): readonly OwnerCard[] {
+    return (this.#cards.get(sessionId) ?? []).filter(
+      (card) => card.taskId === taskId && card.state === "waiting",
+    );
+  }
+
   /**
    * The cards, after forgetting what a cut took from the thread. A delivery that the thread has not
    * recorded yet stays in doubt: a waiting prompt keeps what it says of a card. One of an earlier

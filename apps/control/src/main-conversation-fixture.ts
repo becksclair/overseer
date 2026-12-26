@@ -204,3 +204,38 @@ export function pointerTools(ledger: Ledger, sessionId: string, isPhoneCallSessi
     search: (query: string) => invoke("search_pointers", { query }),
   };
 }
+
+/** Records something in the thread of a session. */
+export const recordInThread = (ledger: Ledger, sessionId: string, kind: string, payload: object) =>
+  ledger.database.run(
+    `INSERT INTO brain_transcript_entries
+       SELECT ?1, 1, coalesce(max(sequence), 0) + 1, ?2, ?3, NULL, NULL, ?4
+       FROM brain_transcript_entries WHERE voice_session_id = ?1`,
+    [sessionId, kind, JSON.stringify(payload), new Date().toISOString()],
+  );
+
+/** Records that the thread of a session was sent this request, and how it got there, if it did. */
+export function sendRequest(
+  ledger: Ledger,
+  sessionId: string,
+  taskId: string,
+  text: string,
+  arrived: "in a run" | "by a recovery" | false = "in a run",
+) {
+  // The receipt of its command does not matter here.
+  ledger.database.run("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+       state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, ?3, 'completed', ?4, ?4)`,
+    [taskId, sessionId, text, new Date().toISOString()],
+  );
+  ledger.database.run("PRAGMA foreign_keys = ON");
+  const prompt = {
+    commandId: taskId,
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  recordInThread(ledger, sessionId, "admission", prompt);
+  if (arrived === "in a run") recordInThread(ledger, sessionId, "message", prompt);
+  if (arrived === "by a recovery")
+    recordInThread(ledger, sessionId, "interrupted", { messages: [prompt] });
+}

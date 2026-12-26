@@ -608,7 +608,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("projects failed and cancelled tasks without their unsafe payload text", () => {
+  test("projects failed and cancelled tasks without their unsafe payload text, unless it is given", () => {
     const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
@@ -648,11 +648,24 @@ describe("SQLite ledger", () => {
       });
     }
     const snapshot = ledger.captureContextSnapshot(snapshotRequest(epoch)).snapshot;
+    const stopped =
+      "The requested work stopped before it was finished. The owner did not cancel it.";
     expect(snapshot.tasks).toEqual([
-      { sequence: 4, status: "cancelled", title: "task-cancelled" },
+      { sequence: 4, status: "cancelled", title: "task-cancelled", summary: stopped },
       { sequence: 2, status: "failed", title: "task-failed" },
     ]);
     expect(JSON.stringify(snapshot)).not.toContain("SECRET_");
+
+    // Only the daemon knows whether the call may hear a reason, and gives each one.
+    const told = ledger.captureContextSnapshot(
+      snapshotRequest(epoch, { snapshotId: "with-reasons" }),
+      undefined,
+      ({ type }) => (type === "TaskFailed" ? "No ferry" : undefined),
+    ).snapshot;
+    expect(told.tasks.map(({ summary }) => summary)).toEqual([
+      stopped,
+      "The requested work could not be completed. What was done by then stays done. Reason: No ferry",
+    ]);
     ledger.close();
   });
 
@@ -1959,7 +1972,7 @@ describe("SQLite ledger", () => {
     ledger.close();
   });
 
-  test("uses content-free materialization for failed and cancelled parent outcomes", () => {
+  test("keeps out why a parent failed or stopped unless it is given the reason", () => {
     for (const [name, event, information] of [
       [
         "failed",
@@ -1970,7 +1983,7 @@ describe("SQLite ledger", () => {
           type: "TaskFailed",
           payload: { code: "failed", message: "SECRET_FAILURE", retryable: false },
         },
-        "The requested work could not be completed.",
+        "The requested work could not be completed. What was done by then stays done.",
       ],
       [
         "cancelled",
@@ -1980,6 +1993,17 @@ describe("SQLite ledger", () => {
           ingestionPolicy: "eligible",
           type: "TaskCancelled",
           payload: { reason: "SECRET_CANCELLATION" },
+        },
+        "The requested work stopped before it was finished. The owner did not cancel it.",
+      ],
+      [
+        "cancelled-by-owner",
+        {
+          eventId: "owner-cancelled-terminal",
+          source: "operator",
+          ingestionPolicy: "eligible",
+          type: "TaskCancelled",
+          payload: {},
         },
         "The requested work was cancelled.",
       ],
@@ -1996,7 +2020,33 @@ describe("SQLite ledger", () => {
     }
   });
 
-  test("rejects non-parent, empty, and over-budget late outcome sources", () => {
+  test("a reason for the owner's own call is part of the outcome, however long it is", () => {
+    for (const reason of ["The calendar did not answer.", "🧪".repeat(600)]) {
+      const ledger = new Ledger(":memory:");
+      startCoordinatorParent(ledger);
+      const terminal = ledger.appendTaskEvent("command-1", {
+        eventId: "failed-terminal",
+        source: "operator",
+        ingestionPolicy: "eligible",
+        type: "TaskFailed",
+        payload: { code: "operator_failed", message: reason, retryable: false },
+      });
+      expect(ledger.wasToldWithoutReason(terminal)).toBe(false);
+      const { information } = ledger.createLateOutcomeCandidate(
+        lateOutcomeRequest(terminal.sequence),
+        reason,
+      ).candidate;
+      expect(information).toStartWith(
+        `The requested work could not be completed. What was done by then stays done. Reason: ${reason.slice(0, 20)}`,
+      );
+      expect(information.includes(reason) || information.endsWith("in the conversation.")).toBe(
+        true,
+      );
+      ledger.close();
+    }
+  });
+
+  test("rejects non-parent and empty late outcome sources", () => {
     for (const [name, event, expected] of [
       [
         "non-parent",
@@ -2019,17 +2069,6 @@ describe("SQLite ledger", () => {
           payload: {},
         },
         "no user-safe summary",
-      ],
-      [
-        "oversize",
-        {
-          eventId: "oversize-terminal",
-          source: "operator",
-          ingestionPolicy: "eligible",
-          type: "TaskCompleted",
-          payload: { summary: "🧪".repeat(513) },
-        },
-        "UTF-8 budget",
       ],
     ] as const) {
       const ledger = new Ledger(":memory:");

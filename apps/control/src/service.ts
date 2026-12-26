@@ -8741,6 +8741,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
       pluginApprovals.outcomesSince(...asked),
     cardToldOnCall: (...told: Parameters<PluginApprovals["toldOnCall"]>) =>
       pluginApprovals.toldOnCall(...told),
+    /** Those that wait for the owner now, for the workers of one task. */
+    cardsWaitingFor: (sessionId: string, taskId: string) =>
+      pluginApprovals.waitingFor(sessionId, taskId),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     isCardOpen: (card: PluginApprovalChange) => pluginApprovals.isOpen(card),
