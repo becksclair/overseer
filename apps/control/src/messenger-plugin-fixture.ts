@@ -91,7 +91,7 @@ function startMessenger() {
       const inTab = { tab_id: z.string(), url: z.string() };
       const browses = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
       server.registerTool(
-        "open_page",
+        "browser_navigate",
         { description: "Open an address in a tab.", inputSchema: inTab, annotations: browses },
         async ({ url }) => {
           const page = await fetch(url);

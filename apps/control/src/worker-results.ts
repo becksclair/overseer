@@ -908,7 +908,7 @@ export class WorkerResultStore {
         ...(run.decision && { decision: run.decision }),
         ...(run.reference && { reference: run.reference }),
         ...(run.uncertain && { uncertain: run.uncertain }),
-        ...(outcome === "failed" && error && { error }),
+        ...((outcome === "failed" || outcome === "cancelled") && error && { error }),
         ...(run.profile && { profile: run.profile }),
         ...(run.about && { about: run.about }),
         ...(run.project && {
@@ -1153,6 +1153,7 @@ export function workerResultText(result: WorkerResult, locale: VoiceLocale = "en
   if (result.interim)
     body.push(outcome === "answered" ? w.stillOpen(result.interim) : w.interim(result.interim));
   if (result.isHidden) body.push(`${w[outcome].trim()} ${REPLY_NOT_SHOWN}`);
+  else if (outcome === "cancelled" && result.error) body.push(sentence(result.error));
   else if (outcome === "unfiled" || outcome === "cancelled") body.push(w[outcome]);
   else if (outcome === "failed") body.push(w.failed + (result.error ? sentence(result.error) : ""));
   else {
@@ -1209,7 +1210,8 @@ const forOwner = {
 export function workerAnswer(result: WorkerResult, locale: VoiceLocale = "en"): string | undefined {
   const w = forOwner[locale];
   const { outcome, decision = "", uncertain, supersededBy, error, isHidden } = result;
-  if (isHidden || outcome === "unfiled" || outcome === "cancelled") return;
+  if (isHidden || outcome === "unfiled") return;
+  if (outcome === "cancelled") return error && sentence(error);
   if (outcome === "failed") return sentence(error ? `${w.failed}: ${error}` : w.failed);
   return [
     w[outcome] + sentence(decision),

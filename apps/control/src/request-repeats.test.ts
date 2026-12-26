@@ -116,10 +116,19 @@ async function request(permissionTier: (typeof TIERS)[number]) {
     /** Runs a tool, and returns what the model is told if it did not run. */
     async use(tool: string, args: object = {}, by?: string) {
       const id = { plugin: "messenger", server: "messenger" };
+      const { followUpLimit } = authorize;
       try {
         await messenger.workers.pool.callTool(id, tool, args, {
           // As a helper's own tools pass its calls on.
-          authorize: by ? (call) => authorize({ ...call, by }) : authorize,
+          authorize: by
+            ? Object.assign(
+                (call: Parameters<typeof authorize>[0]) => authorize({ ...call, by }),
+                followUpLimit && {
+                  followUpLimit: (call: Parameters<typeof followUpLimit>[0]) =>
+                    followUpLimit({ ...call, by }),
+                },
+              )
+            : authorize,
         });
       } catch (error) {
         return (error as Error).message;
@@ -129,6 +138,7 @@ async function request(permissionTier: (typeof TIERS)[number]) {
 }
 
 const NOTE = { text: "Dentist at six" };
+const idOf = (answer: unknown) => JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
 
 describe.each(TIERS)("in a follow-up under %s", (tier) => {
   test("what the owner has not asked for again is not done again", async () => {
@@ -232,8 +242,7 @@ describe("a purchase", () => {
 
   test("can be handed over only by whom the owner answered, and before they say something new", async () => {
     const at = await request("full_access");
-    const bought = await at.asksToBuy();
-    const approvalId = JSON.stringify(bought).match(/daemon:plugin:[\w-]+/u)![0];
+    const approvalId = idOf(await at.asksToBuy());
     expect(at.handOver({ approvalId, from: "helper" })).toContain("another job's");
     at.ownerAdds();
     expect(at.handOver({ approvalId, to: "helper" })).toContain("Ask them again");
@@ -280,25 +289,43 @@ describe("after the request has ended, with full access", () => {
     expect(at.calls).toHaveLength(1);
   });
 
-  test("nothing but reading goes on once a purchase was approved", async () => {
+  test("what could pay again needs a card once a purchase was approved", async () => {
     const at = await request("full_access");
     expect((await at.asksToBuy()).kind).toBe("approved");
     // Until the request ends, nobody can tell this click from the one that was approved.
-    expect(await click(at, "worker-1")).toBeUndefined();
+    expect(await at.use("next", {}, "worker-1")).toBeUndefined();
     at.ends();
-    expect(await at.use("next", {}, "worker-1")).toContain("had approved a purchase in it");
+    // Nobody is there to answer one any more.
+    expect(await at.use("next", {}, "worker-1")).toContain("approved a purchase in the same");
+    expect(at.cards()).toBe(1);
+    expect(at.calls).toEqual(["next"]);
+    // What reads, or stays within the plugin by its own word, goes on.
     expect(await at.use("look", { text: "orders" }, "worker-1")).toBeUndefined();
-    expect(at.calls.filter((call) => call === "next")).toEqual([]);
+    expect(await click(at, "worker-1")).toBeUndefined();
   });
 
   test("whoever has the approved click can still make it, until a look has begun", async () => {
     const at = await request("full_access");
-    const answer = await at.asksToBuy();
-    const approvalId = JSON.stringify(answer).match(/daemon:plugin:[\w-]+/u)![0];
+    const approvalId = idOf(await at.asksToBuy());
     at.ends();
-    expect(await click(at)).toBeUndefined();
+    expect(await at.use("next")).toBeUndefined();
     expect(at.lookAfter(approvalId)).toBeFunction();
-    expect(await at.use("next")).toContain("had approved a purchase in it");
-    expect(at.calls).toHaveLength(1);
+    expect(await at.use("next")).toContain("approved a purchase in the same request");
+    expect(at.calls).toEqual(["next"]);
   });
+});
+
+test("once a look has begun, another click needs a new card while the request still runs", async () => {
+  const at = await request("full_access");
+  const approvalId = idOf(await at.asksToBuy());
+  await at.use("next");
+  expect(at.lookAfter(approvalId)).toBeFunction();
+  at.declines();
+  for (const by of [undefined, "worker-1"])
+    expect(await at.use("next", {}, by)).toContain("chose not to go ahead");
+  expect(at.cards()).toBe(3);
+  expect(at.reason()).toContain("You approved a purchase in the same request");
+  expect(at.calls).toEqual(["next"]);
+  at.approves();
+  expect(await at.use("next")).toBeUndefined();
 });

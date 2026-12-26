@@ -23,22 +23,43 @@ export type RequestCall = {
 };
 export type Reopening = RequestCall & { opens: Opening };
 
-const isAddress = (value: unknown): value is string =>
-  typeof value === "string" && /^https?:\/\/\S+$/i.test(value) && URL.canParse(value);
-
 /**
- * The address that a call opens, if that is all it can do: exactly one argument is an address, as a
- * whole, and it is called `url`. An address that is typed into a page stands in another argument,
- * and one within a script is only a part of it.
+ * The tools that are known to do no more than load an address, with the arguments that change
+ * nothing about that: those of the owner's browser plugin, of Chrome DevTools MCP and of Playwright
+ * MCP. No hint and no argument name shows this of any other tool: a button can take a `url` as well.
  */
-export function openingOf(args: Record<string, unknown>): Opening | undefined {
-  const { url } = args;
-  if (!isAddress(url) || Object.values(args).filter(isAddress).length !== 1) return;
+const NAVIGATION: Record<string, readonly string[]> = {
+  browser_open: ["url", "target"],
+  browser_navigate: ["url", "tab_id", "target"],
+  navigate_page: ["url", "type", "pageId", "timeout", "ignoreCache"],
+  new_page: ["url", "background", "isolatedContext", "timeout"],
+};
+
+/** The address that a call opens, if that is all it does. */
+export function openingOf(tool: string, args: Record<string, unknown>): Opening | undefined {
+  const known = Object.hasOwn(NAVIGATION, tool) ? NAVIGATION[tool]! : [];
+  const { url, type = "url" } = args;
+  // Any other type goes back, forward or to the same page again.
+  if (type !== "url" || Object.keys(args).some((name) => !known.includes(name))) return;
+  if (typeof url !== "string" || !/^https?:$/u.test(URL.parse(url)?.protocol ?? "")) return;
   return { address: url, arguments: args };
 }
 
-/** Two addresses that differ only in the part after "#" can be one page. */
-const pageOf = (address: string) => address.split("#", 1)[0]!;
+/** One spelling for each page. The part after "#" stays in the browser. */
+function pageOf(address: string) {
+  const url = new URL(address);
+  url.hash = "";
+  return url.href;
+}
+
+const toRun = (calls: readonly RequestCall[]) =>
+  calls.filter(({ state }) => state !== "declined" && state !== "not_run");
+
+/** Whether anything went out after the approval that can have been its click. */
+export function mayHavePaid(calls: readonly RequestCall[], approval: RequestCall): boolean {
+  const ran = toRun(calls);
+  return ran.slice(ran.indexOf(approval) + 1).some(({ purchase }) => !purchase);
+}
 
 /**
  * What a look may open again. Nobody can tell which call paid, so it takes the last one since the
@@ -47,7 +68,7 @@ const pageOf = (address: string) => address.split("#", 1)[0]!;
  * itself have been the payment, and then none counts.
  */
 export function reopenable(calls: readonly RequestCall[], approval: RequestCall): Reopening[] {
-  const ran = calls.filter(({ state }) => state !== "declined" && state !== "not_run");
+  const ran = toRun(calls);
   const since = ran.indexOf(approval) + 1;
   const lastAct = ran.findLastIndex(({ opens, purchase }) => !opens && !purchase);
   if (since === 0 || lastAct < since) return [];
@@ -103,8 +124,10 @@ export async function waitToLook(rawArgs: unknown, signal: AbortSignal | undefin
 
 /** What the worker is told instead of the rule for the last click of a purchase. */
 export const lookRule = (calls: readonly Reopening[]) =>
-  `The owner approved a purchase, its one click was made, and nobody knows yet whether the order went through. This job finds out by looking, for example at the shop's own list of orders. ${lookLimits(calls)} It cannot click, type, run scripts in a page or ask for an approval, so a second payment is out of reach. If a page that you open again does not come, because its tab is gone for example, say so and do not look for another way. Between looks, wait with ${waitToLookTool.name} for as long as you think right: a shop can be slow to list an order. The owner hears nothing of this look until you report, and your report is what they get, so end with it: the order is listed and how it stands, or it is still open and what you saw. However long an order stays missing, that does not show that it failed or that nothing was charged. Only the shop or the card's own statement can.`;
+  `The owner approved a purchase. Its one click was made or may have been made, and nobody knows yet whether the order went through. This job finds out by looking, for example at the shop's own list of orders. ${lookLimits(calls)} It cannot click, type, run scripts in a page or ask for an approval, so a second payment is out of reach. If a page that you open again does not come, because its tab is gone for example, say so and do not look for another way. A page can lead on to another one, so if what you see has an address, report the one where you ended up. Between looks, wait with ${waitToLookTool.name} for as long as you think right: a shop can be slow to list an order. The owner hears nothing of this look until you report, and your report is what they get, so end with it: the order is listed and how it stands, or it is still open and what you saw. However long an order stays missing, that does not show that it failed or that nothing was charged. Only the shop or the card's own statement can.`;
 
-/** For the owner, if the look ended without a report. It says nothing about the payment. */
-export const LOOK_BROKE_OFF =
-  "The look at what became of the purchase broke off before it had an answer. That says nothing about the payment: the order may have gone through, and whether it did is still open.";
+/** For the owner, if the look ended without a report. How it ended says nothing about the payment. */
+const withoutAnswer = (ended: string) =>
+  `The look at what became of the purchase ${ended} before it had an answer. That says nothing about the payment: the order may have gone through, and whether it did is still open.`;
+export const LOOK_BROKE_OFF = withoutAnswer("broke off");
+export const LOOK_STOPPED = withoutAnswer("was stopped");

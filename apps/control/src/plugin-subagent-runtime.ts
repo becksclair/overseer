@@ -967,7 +967,10 @@ export async function createPluginSubagentRuntime(
             const asked = options.authorize?.askedByOwner?.();
             const wrappedAuthorize =
               authorize &&
-              Object.assign(authorize, { followUpLimit: options.authorize?.followUpLimit });
+              Object.assign(authorize, {
+                followUpLimit: (asks: Parameters<NonNullable<typeof authorize.followUpLimit>>[0]) =>
+                  options.authorize?.followUpLimit?.({ ...asks, by: agentId }),
+              });
 
             let outcome;
             try {

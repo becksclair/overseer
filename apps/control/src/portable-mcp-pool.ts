@@ -129,7 +129,7 @@ export function evaluatePluginToolPermission(
  * Whether a tool says that it only reads, or that it neither destroys anything nor reaches beyond
  * its plugin. A hint that is missing says the opposite, as in the MCP specification.
  */
-const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
+export const isHarmless = (hints: CachedMcpToolAnnotations | undefined): boolean =>
   onlyReads(hints) || (hints?.destructiveHint === false && hints.openWorldHint === false);
 
 /**
@@ -463,7 +463,9 @@ export type PortableMcpCallAuthorization = ((invocation: {
    * said nothing since the last reply, so only a tool that says it is harmless goes without a card,
    * whatever their settings. `low_risk`: an earlier run acted with this tool, so full access does
    * not cover what would need approval without it. `ask`: an earlier run made exactly this call, and
-   * the owner has said something since, so only they know whether they want it again.
+   * the owner has said something since, so only they know whether they want it again. `harmless` also
+   * holds where a call could pay once more for a purchase that the owner approved. `by` is the helper
+   * that makes the call, if one does.
    */
   followUpLimit?:
     | ((call: {
@@ -471,6 +473,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
         server: string;
         tool: CachedMcpTool;
         arguments: Record<string, unknown>;
+        by?: string;
       }) => "ask" | "harmless" | "low_risk" | undefined)
     | undefined;
   /**
@@ -502,6 +505,7 @@ export type PortableMcpCallAuthorization = ((invocation: {
 
 /** Allows only reading, and opening again what was opened after the payment. */
 export type PurchaseLook = PortableMcpCallAuthorization & {
+  approvalId: string;
   mayOpen: () => readonly Reopening[];
 };
 

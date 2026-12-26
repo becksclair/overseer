@@ -2,20 +2,24 @@
  * A later look at what became of a purchase. The daemon, its sockets, its cards and the browser
  * plugin are real, the models are scripted, and the shop is a made-up one on this machine.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { onOwnClock } from "@overseer/test-support/clock";
 import { onCleanup, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
 import {
   LOOK_BROKE_OFF,
+  LOOK_STOPPED,
   openingOf,
   reopenable,
   type RequestCall,
   waitToLook,
   waitToLookTool,
 } from "./purchase-look.ts";
+import { openAiCall } from "./runtime-fixture.ts";
 import { type Call, CARDS, startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -25,24 +29,29 @@ const ORDERS = `${SITE}/orders`;
 const CHECKOUT = `${SITE}/checkout`;
 
 describe("what counts as opening an address", () => {
-  test("is a call with one address, whatever else it says", () => {
-    expect(openingOf({ url: ORDERS })?.address).toBe(ORDERS);
-    expect(openingOf({ url: ORDERS, tab_id: "tab-7", target: null })).toEqual({
-      address: ORDERS,
-      arguments: { url: ORDERS, tab_id: "tab-7", target: null },
-    });
+  test.each([
+    ["browser_open", { url: ORDERS, target: null }],
+    ["browser_navigate", { url: ORDERS, tab_id: "tab-7", target: null }],
+    ["navigate_page", { url: ORDERS, pageId: 2, type: "url" }],
+    ["new_page", { url: ORDERS, background: true }],
+  ])("is a call of %s, which does nothing else", (tool, args) => {
+    expect(openingOf(tool, args)).toEqual({ address: ORDERS, arguments: args });
   });
 
   test.each([
-    ["a script with an address in it", { code: `location.href = "${ORDERS}"` }],
-    ["a script in that argument", { url: `javascript:fetch("${ORDERS}")` }],
-    ["words with an address in them", { url: `Open ${ORDERS}` }],
-    ["an address that is typed", { operation: "type_text", text: ORDERS }],
-    ["two addresses", { url: ORDERS, referrer: CHECKOUT }],
-    ["no address", { url: null }],
-    ["another argument's address", { options: { url: ORDERS } }],
-  ])("is not %s", (_, args) => {
-    expect(openingOf(args as Record<string, unknown>)).toBeUndefined();
+    ["a button that takes an address", "press", { url: ORDERS }],
+    ["a tool that nobody here knows", "open_page", { url: ORDERS }],
+    ["the name of something every object has", "constructor", { url: ORDERS }],
+    ["a script with an address in it", "js", { code: `location.href = "${ORDERS}"` }],
+    ["a script to run in the page", "navigate_page", { url: ORDERS, initScript: "pay()" }],
+    ["a way back or a reload", "navigate_page", { url: ORDERS, type: "reload" }],
+    ["a script for an address", "browser_open", { url: `javascript:fetch("${ORDERS}")` }],
+    ["words with an address in them", "browser_open", { url: `Open ${ORDERS}` }],
+    ["an address that is typed", "browser_input", { operation: "type_text", text: ORDERS }],
+    ["an argument that is new", "browser_open", { url: ORDERS, submit: true }],
+    ["no address", "browser_open", { url: null }],
+  ])("is not %s", (_, tool, args) => {
+    expect(openingOf(tool, args)).toBeUndefined();
   });
 });
 
@@ -56,7 +65,7 @@ const call = (more: Partial<RequestCall> = {}): RequestCall => ({
 
 describe("what a look may open again", () => {
   const opens = (url: string, more: Partial<RequestCall> = {}) =>
-    call({ tool: "open", opens: openingOf({ url })!, ...more });
+    call({ tool: "open", opens: openingOf("browser_open", { url })!, ...more });
   const approval = call({ purchase: {}, state: "approved" });
   const again = (...calls: RequestCall[]) =>
     reopenable(calls, approval).map(({ opens: { address } }) => address);
@@ -73,6 +82,8 @@ describe("what a look may open again", () => {
     expect(again(opens(CHECKOUT), approval, call(), opens(CHECKOUT))).toEqual([]);
     expect(again(opens(CHECKOUT), approval, call(), opens(`${CHECKOUT}#pay`))).toEqual([]);
     expect(again(approval, opens(CHECKOUT), call(), opens(CHECKOUT))).toEqual([]);
+    for (const same of [`${SITE}/shop/../checkout`, "HTTPS://Paper-and-Twine.example:443/checkout"])
+      expect(again(opens(same), approval, call(), opens(CHECKOUT))).toEqual([]);
     expect(again(approval, opens(ORDERS), call())).toEqual([]);
     expect(again(approval, call(), opens(ORDERS), call())).toEqual([]);
   });
@@ -145,34 +156,39 @@ const spawn = (message: string, more: object = {}): Call => [
   "spawn_agent",
   { task_name: message, message, plugins: ["messenger"], ...more },
 ];
+const agentsIn = (text: string) => text.match(/\bag_\w+/gu)!;
 const approvalIn = (text: string) => text.match(/daemon:plugin:[\w-]+/gu)!.at(-1)!;
 const later = (request: string) => spawn("Look", { look_after_purchase: approvalIn(request) });
 
 type Does = (tools: ReturnType<typeof handsOf>) => Promise<string>;
 /** What a scripted worker does with its tools. */
-function handsOf(binding: OperatorToolBinding, url: string) {
+function handsOf(binding: OperatorToolBinding, url: string, signal: AbortSignal) {
   let calls = 0;
   const invoke = async (name: string, args: unknown) =>
-    JSON.stringify(await binding.invoke(name, args, { toolCallId: `call-${++calls}` }));
+    JSON.stringify(await binding.invoke(name, args, { toolCallId: `call-${++calls}`, signal }));
   const uses = (tool: string, args: object) =>
     invoke("codemode", {
       code: `return await tools.messenger.${tool}(${JSON.stringify(args)});`,
     });
   return {
     names: binding.tools.map(({ name }) => name),
-    asks: () =>
+    asks: (total = 23.4) =>
       invoke(PURCHASE_CARD_TOOL, {
         shop: "Paper & Twine",
         items: [{ name: "Blue notebook, A5", quantity: 2 }],
-        total: 23.4,
+        total,
         currency: "EUR",
       }),
     uses,
     click: () => uses("submit", { target: `${url}/order` }),
-    opens: (path: string, tab_id = "tab-1") => uses("open_page", { url: url + path, tab_id }),
+    opens: (path: string, tab_id = "tab-1") =>
+      uses("browser_navigate", { url: url + path, tab_id }),
     waits: (minutes = 0.0001) => invoke(waitToLookTool.name, { minutes }),
   };
 }
+
+/** Longer than any test runs. */
+const NEVER_MS = 2 ** 31 - 1;
 
 /** The payment page hangs after its one click, and the order is not listed yet. */
 const BUYS: Does = async ({ opens, asks, click }) => {
@@ -182,15 +198,15 @@ const BUYS: Does = async ({ opens, asks, click }) => {
   return `${answer} ${await opens("/orders")}`;
 };
 
-async function shopping(looks: Does, buys: Does = BUYS) {
+async function shopping(looks: Does, buys: Does = BUYS, writesAfterMs = 0) {
   const shop = openShop();
   const work = await startTypedWork({
     judgeJob: async () => ({ told: false, stands: "done" }),
-    jobAlertTiming: { seenWaitMs: 60, startDelayMs: 0 },
+    jobAlertTiming: { seenWaitMs: 60, startDelayMs: writesAfterMs },
   });
   work.ledger.plugins.setPermissionTier("messenger", "full_access");
-  work.helpWith((binding, given) =>
-    (given.startsWith("Look") ? looks : buys)(handsOf(binding, shop.url)),
+  work.helpWith((binding, given, signal) =>
+    (given.startsWith("Look") ? looks : buys)(handsOf(binding, shop.url, signal)),
   );
   const desk = await work.owner("mac", undefined, CARDS);
   /** She buys, has a worker look later, and answers. */
@@ -214,8 +230,24 @@ async function shopping(looks: Does, buys: Does = BUYS) {
         .events.filter(({ eventId }) => eventId.startsWith("own-post:"))
         .map(({ payload }) => (payload as { text: string }).text),
     items: () => work.ledger.phoneErrands.listInboxItems({ kind: "job_result" }),
+    told: () =>
+      work.ledger.phoneErrands
+        .listInboxItems({ kind: "job_result" })
+        .map(({ summary }) => summary ?? ""),
     writing: () => work.requests.filter(({ tools }) => tools.includes("write_to_owner")),
   };
+}
+
+/** A look that waits for its next time. */
+function waiting() {
+  const begun = Promise.withResolvers<void>();
+  const ends: string[] = [];
+  const looks: Does = async ({ waits }) => {
+    begun.resolve();
+    ends.push(await waits(600));
+    return "Looked";
+  };
+  return { looks, ends, begun: begun.promise };
 }
 
 describe("a later look", () => {
@@ -343,6 +375,167 @@ describe("a later look", () => {
     expect(at.work.workers).toHaveLength(1);
   });
 
+  test("is refused while nothing but reading has followed the approval", async () => {
+    const at = await shopping(
+      async () => "Looked",
+      async ({ asks, uses }) => (await asks()) + (await uses("look", { text: "The page" })),
+    );
+    const requests = await at.order([spawn("Buy"), later, "answers"]);
+    expect(requests.at(-1)!.text).toContain("its click was not made");
+    expect(at.work.workers).toHaveLength(1);
+    expect(at.shop.orders).toBe(0);
+  });
+
+  test("offers no button again, although it takes an address", async () => {
+    let answer = "";
+    const press = (tools: ReturnType<typeof handsOf>) =>
+      tools.uses("press", { url: `${at.shop.url}/order` });
+    const at = await shopping(
+      async (tools) => (answer = await press(tools)),
+      async (tools) => {
+        const approved = await tools.asks();
+        await tools.uses("remember", { text: "Something else" });
+        await press(tools);
+        return approved;
+      },
+    );
+    await at.order();
+    await until(() => answer !== "");
+    expect(answer).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("closes the approval for the job that bought, which is still there", async () => {
+    let runs = 0;
+    let second = "";
+    const at = await shopping(waiting().looks, async (tools) => {
+      if (runs++ === 0) return BUYS(tools);
+      await tools.uses("remember", { text: "A note" });
+      return (second = await tools.click());
+    });
+    const said = at.desk.say(
+      "buy",
+      "Order two blue notebooks",
+      [],
+      [
+        spawn("Buy"),
+        later,
+        (request) => ["send_input", { target: agentsIn(request)[0]!, message: "Go on" }],
+        "answers",
+      ],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    const next = await at.desk.card(first);
+    expect(next.reason).toContain("You approved a purchase in the same request");
+    expect(at.shop.orders).toBe(1);
+    // What stays within the plugin by its own word needs no card.
+    expect(at.work.notes).toContain("remember A note");
+    at.desk.approve(next, "deny");
+    await said;
+    expect(second).toContain("did not run");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("runs once for one purchase, however often it is started", async () => {
+    const look = waiting();
+    const at = await shopping(look.looks);
+    const requests = await at.order([spawn("Buy"), later, later, "answers"]);
+    expect(at.work.workers).toHaveLength(2);
+    expect(requests.at(-1)!.text).toContain("was running already");
+    const [first, second] = requests.slice(-2).map(({ text }) => agentsIn(text).at(-1));
+    expect(second).toBe(first!);
+  });
+
+  test("can be started again after one that ended, which then takes up no other instruction", async () => {
+    let looks = 0;
+    const second = waiting();
+    const at = await shopping(async (tools) => (looks++ ? second.looks(tools) : "Still open"));
+    let first = "";
+    const requests = await at.order([
+      spawn("Buy"),
+      later,
+      (request) => ["wait_agent", { targets: [(first = agentsIn(request).at(-1)!)] }],
+      later,
+      () => ["send_input", { target: first, message: "Look once more" }],
+      "answers",
+    ]);
+    expect(at.work.workers).toHaveLength(3);
+    expect(requests.at(-1)!.text).toContain("Another worker looks at that purchase now");
+    expect(looks).toBe(2);
+  });
+
+  test.each([
+    ["stopped", LOOK_STOPPED],
+    ["closed", LOOK_BROKE_OFF],
+  ])("that is %s is told of as such, whatever else changes just then", async (how, told) => {
+    const look = waiting();
+    const at = await shopping(look.looks);
+    await at.order();
+    await look.begun;
+    await at.leaves();
+    await until(() => at.told().length === 1, "the answer to reach the inbox");
+    const { coordinator, ledger, runtime } = at.work;
+    const update = ledger.subagents.updateStatus.bind(ledger.subagents);
+    const seen: (string | undefined)[] = [];
+    using _ = spyOn(ledger.subagents, "updateStatus").mockImplementation((...change) => {
+      update(...change);
+      // Before anything that the end of the turn still waits for.
+      queueMicrotask(() => {
+        const results = coordinator.workerResults("mac", ledger.currentGenerations("mac"));
+        seen.push(results?.find(({ handle }) => handle === change[0])?.error);
+        runtime.workerResultsChanged("mac");
+      });
+    });
+    const { agentId } = ledger.subagents
+      .listForSession("mac")
+      .find(({ taskName }) => taskName === "Look")!;
+    if (how === "stopped") await coordinator.stop(coordinator.jobOf(agentId)!.id, () => true)!.done;
+    else await coordinator.closeForPlugin("messenger");
+    await until(() => at.told().length === 2, "the end of the look to reach the inbox");
+    expect(at.told()).toContainEqual(expect.stringContaining(told));
+    expect(new Set(seen.filter(Boolean))).toEqual(new Set([told]));
+  });
+
+  test("leaves another purchase of the same request the click of its own approval", async () => {
+    let bought = 0;
+    const at = await shopping(waiting().looks, async ({ asks, click }) => {
+      const approved = await asks(++bought * 10);
+      await click();
+      return approved;
+    });
+    const said = at.desk.say(
+      "buy",
+      "Order notebooks, and then pens",
+      [],
+      [spawn("Buy"), later, spawn("Buy pens"), "answers"],
+    );
+    const first = await at.desk.card();
+    at.desk.approve(first);
+    at.desk.approve(await at.desk.card(first));
+    await said;
+    expect(at.shop.orders).toBe(2);
+  });
+
+  test.each([false, true])(
+    "that a plugin takes with it is told of once, also if it was disabled first: %p",
+    async (isDisabled) => {
+      const look = waiting();
+      const at = await shopping(look.looks);
+      await at.order();
+      await look.begun;
+      await at.leaves();
+      await until(() => at.told().length === 1, "the answer to reach the inbox");
+      const { coordinator, ledger } = at.work;
+      if (isDisabled) ledger.plugins.setEnabled("messenger", false);
+      // The worker that bought is closed at the same time.
+      await coordinator.closeForPlugin("messenger");
+      await until(() => at.told().length === 2, "the end of the look to reach the inbox");
+      expect(at.told().filter((text) => text.includes(LOOK_BROKE_OFF))).toHaveLength(1);
+      expect(at.told().join()).not.toContain("No orders");
+    },
+  );
+
   test("ends any handing over of that click", async () => {
     const at = await shopping(async () => "Looked");
     const requests = await at.order([
@@ -371,13 +564,61 @@ describe("a later look", () => {
     },
   );
 
+  test("is stopped alone, and the owner hears that the outcome is still open", async () => {
+    const look = waiting();
+    const at = await shopping(look.looks);
+    await at.order();
+    await look.begun;
+    const { runtime } = at.work;
+    const onCall = { sessionId: "mac", connectionEpoch: at.desk.socket.epoch };
+    await openCall(runtime, "mac", onCall.connectionEpoch, { sessionChannel: "standard" });
+    const [helper] = runtime.openWork("mac")!.flatMap(({ job }) => job ?? []);
+    await runtime.handleOpenAiFunctionCall({
+      voiceSessionId: "mac",
+      providerSessionId: "rtc_mac",
+      providerCallId: "stop",
+      name: "cancel_operator_task",
+      taskId: helper!.id,
+    });
+    await openAiCall(runtime, "DELETE", onCall);
+    await at.leaves();
+    await until(() => at.told().join().includes("was stopped"), "the end of the look");
+    expect(at.told()).toContainEqual(expect.stringContaining(LOOK_STOPPED));
+    expect(at.told().join()).not.toContain("broke off");
+    expect(look.ends[0]).toContain("was stopped");
+    expect(at.shop.orders).toBe(1);
+  });
+
+  test("ends with its request when the owner cancels that, and they hear the same", async () => {
+    const look = waiting();
+    const at = await shopping(look.looks);
+    let release: (() => void) | undefined;
+    at.work.follow([
+      spawn("Buy"),
+      later,
+      () => {
+        release = at.work.keepBusy();
+        return undefined;
+      },
+    ]);
+    at.desk.socket.send(task("mac", at.desk.socket.epoch, "buy", "Order two blue notebooks"));
+    at.desk.approve(await at.desk.card());
+    await look.begun;
+    await until(() => release !== undefined);
+    at.desk.cancel("buy");
+    await until(() => at.work.state("buy") === "cancelled");
+    release?.();
+    await at.leaves();
+    await until(() => at.items().length === 1, "the end of the look to reach the inbox");
+    expect(at.items()[0]!.summary).toBe(LOOK_STOPPED);
+    expect(at.shop.orders).toBe(1);
+  });
+
   test("cannot be taken up again after a restart, when nothing would hold it to reading", async () => {
-    const at = await shopping(async ({ waits }) => waits(600));
+    // What she writes about the end of the look would take the next step of the script below.
+    const at = await shopping(async ({ waits }) => waits(600), BUYS, NEVER_MS);
     const requests = await at.order();
-    const agent = requests
-      .at(-1)!
-      .text.match(/\bag_\w+/gu)!
-      .at(-1)!;
+    const agent = agentsIn(requests.at(-1)!.text).at(-1)!;
     at.desk.socket.close();
     await at.work.restart();
     const desk = await at.work.owner("mac", undefined, CARDS);
@@ -402,12 +643,17 @@ describe("a later look", () => {
       later,
       (request) => [
         "send_input",
-        { target: request.match(/\bag_\w+/gu)!.at(-1), message: "Look once more", interrupt: true },
+        { target: agentsIn(request).at(-1), message: "Look once more", interrupt: true },
       ],
       "answers",
     ]);
-    await until(() => tried.length >= 1);
-    for (const answer of tried) expect(answer).toContain("did not run");
+    // The first turn can have been cut off before or during its click, or have ended.
+    const isDone = () =>
+      at.work.ledger.subagents
+        .listForSession("mac")
+        .some(({ taskName, status }) => taskName === "Look" && status === "completed");
+    await until(isDone, "the end of the second turn");
+    expect(tried.at(-1)).toContain("did not run");
     expect(at.shop.orders).toBe(1);
   });
 });

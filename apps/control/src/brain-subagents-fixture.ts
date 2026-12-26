@@ -14,6 +14,8 @@ export function makeFakeBrainFactory(
     prompt: string,
     turn: number,
     tools?: OperatorDispatchContext["tools"],
+    /** Ends with the turn. The real loop gives it to every call of a tool. */
+    signal?: AbortSignal,
   ) => Promise<string> | string,
 ): SubagentBrainFactory & {
   discarded: string[];
@@ -37,7 +39,8 @@ export function makeFakeBrainFactory(
       let turn = 0;
       /**
        * Stops the turn under way. As on the real loop, none of its tools can be called any more. A
-       * call that had begun goes on here, where the real loop cuts it off.
+       * call that had begun goes on here unless it was given the signal, where the real loop cuts it
+       * off.
        */
       let stop = new AbortController();
       let listeners: ((event: OperatorEvent) => void)[] = [];
@@ -106,7 +109,7 @@ export function makeFakeBrainFactory(
             options?.transcripts?.commit(threadId, { kind, payload: JSON.stringify(payload) });
           queueMicrotask(async () => {
             try {
-              const reply = await handler(agentId, action.text, currentTurn, tools);
+              const reply = await handler(agentId, action.text, currentTurn, tools, signal);
               if (signal.aborted) return;
               options?.transcripts?.commit(threadId, {
                 kind: "message",
