@@ -6216,11 +6216,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     told: readonly unknown[],
     toldBeside: ReadonlySet<string>,
   ) => {
-    if (!isOwnersLeg(sessionId)) return;
+    // What the session itself did, its other thread may know, also while no other one may.
+    const isOwners = isOwnersLeg(sessionId);
+    const mayTell = (id: string) => id === sessionId || (isOwners && isOwnersLeg(id));
     const heard = readHeardElsewhere(told);
     const checks = [...stoppedChecks].flatMap(([id, check]) =>
       !(id === sessionId && check.lane === lane) &&
-      isOwnersLeg(id) &&
+      mayTell(id) &&
       goesOnStill(ledger.database, id, check.threadGeneration) &&
       !heard.checks.includes(check.taskId)
         ? [{ ...check, sessionId: id }]
@@ -6228,7 +6230,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     );
     const cards = service
       .ownerCardsElsewhere(sessionId, generation)
-      .filter((card) => isOwnersLeg(card.sessionId) && heard.cards[card.approvalId] !== card.state);
+      .filter((card) => mayTell(card.sessionId) && heard.cards[card.approvalId] !== card.state);
     if (!checks.length && !cards.length) return;
     const untold = cards.filter(({ approvalId }) => !toldBeside.has(approvalId));
     const { listed, left } = listApprovals(ledger.database, untold);
