@@ -51,7 +51,7 @@
  */
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   openAiSpeechEagernessSchema,
@@ -681,14 +681,24 @@ export async function assessTyped(folder: string, spent = { usd: 0 }) {
   return exitCodeOf(checks);
 }
 
+/**
+ * The folder of a run that the daemon wrote, found by the run's own layout: `<run>/private`, where a
+ * call's folder is that one or `<run>/call-<n>/private`.
+ */
+function sharedFolder(call: string) {
+  const own = dirname(resolve(call));
+  return join(basename(own).startsWith("call-") ? dirname(own) : own, "private");
+}
+
 /** Judges the recorded facts of one call. It can run again on an old call after a check changed. */
 export async function assess(folder: string, spent = { usd: 0 }) {
   await assertPlain(folder);
   const record = JSON.parse(await readFile(join(folder, "call.json"), "utf8")) as CallRecord;
-  // Where the daemon wrote, which is another folder than this one in a sitting of several calls.
-  await assertPlain(record.shared);
+  // Not as `call.json` names it: the daemon can write that file in a sitting of one call.
+  const shared = sharedFolder(folder);
+  await assertPlain(shared);
   const { page, startedAt, ledger, private: truth, calls: _calls, ...summary } = record;
-  const brainText = await readFile(join(record.shared, "brain.json"), "utf8");
+  const brainText = await readFile(join(shared, "brain.json"), "utf8");
   const facts: AwarenessFacts = {
     ...record,
     // What moved on between two calls has to reach her in the second one.
@@ -704,7 +714,7 @@ export async function assess(folder: string, spent = { usd: 0 }) {
     items.map(({ at, ...rest }) => Object.assign({ atSeconds: seconds(at) }, rest));
 
   const heard = record.recording
-    ? analyzeRecording(new Uint8Array(await readFile(record.recording)))
+    ? analyzeRecording(new Uint8Array(await readFile(join(shared, basename(record.recording)))))
     : undefined;
 
   const lines = conversation(
@@ -737,7 +747,7 @@ export async function assess(folder: string, spent = { usd: 0 }) {
   const transcript = format(lines) + "\n";
   const texts: Record<string, string> = {
     "Brain transcript and diagnostics": brainText,
-    "daemon log": await readFile(join(record.shared, "daemon.log"), "utf8"),
+    "daemon log": await readFile(join(shared, "daemon.log"), "utf8"),
     "data channel": JSON.stringify(page),
     transcript,
     appends: JSON.stringify(record.appended),
