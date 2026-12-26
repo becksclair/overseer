@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { connect, onCleanup, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { openAiCall } from "./runtime-fixture.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
@@ -253,6 +254,21 @@ test("a request keeps the number and the side of its own call when another one f
   await left;
   expect(owners.notices()).toEqual([]);
   expect(outcomes(owners.ledger, "study").at(-1)?.type).toBe("TaskFailed");
+});
+
+test("why a request was passed on instead is noted", async () => {
+  const noted: DiagnosticFields[] = [];
+  onCleanup(
+    addDiagnosticSink({
+      record: (type, fields) => void (type === "caller.passed_on" && noted.push(fields)),
+      protect() {},
+    }),
+  );
+  const { leaveMessage } = await call();
+  await leaveMessage();
+  expect(noted).toEqual([
+    { session: "study", task: expect.any(String), reason: expect.stringMatching(/./) },
+  ]);
 });
 
 test("a Reset takes back what nobody has brought up yet", async () => {

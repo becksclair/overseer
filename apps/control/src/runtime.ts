@@ -6014,6 +6014,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     }
     if (!unreached && tellOwnerOfCaller(claimed)) {
+      note("caller.passed_on", {
+        session: claimed.sessionId,
+        task: claimed.commandId,
+        reason: result.reason,
+      });
       append(
         claimed,
         {
