@@ -1,5 +1,5 @@
 import type { DoneThing } from "../done-so-far.ts";
-import type { CardsChanged } from "../plugin-approvals.ts";
+import type { CardsChanged, PluginApprovalChange } from "../plugin-approvals.ts";
 import { spokenTime } from "../voice-reminders.ts";
 import {
   canBeRepeat,
@@ -59,6 +59,21 @@ const cardBecame = (state: CardsChanged["now"][number]) => {
       return "se cerró sin respuesta";
   }
 };
+
+/** What a card is about, with its names already quoted, and that it has brought nothing about. */
+function onCard(
+  { sendsMessage, isPurchase, to }: PluginApprovalChange,
+  plugin: string,
+  name: string,
+) {
+  const subject = isPurchase
+    ? `el último clic de una compra${to ? `, ${name}` : ""}`
+    : sendsMessage
+      ? `el mensaje ${to ? `para ${name} ` : ""}por ${plugin}`
+      : `la acción ${name} de ${plugin}`;
+  const did = isPurchase ? "pedido" : sendsMessage ? "enviado" : "hecho";
+  return { subject, did, nothing: `Con esta tarjeta no se ha ${did} nada` };
+}
 
 export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
   noDeviceBrain: "Overseer no tiene ningún dispositivo de conversación activo.",
@@ -162,14 +177,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     `Actualización vigilada de ${source} (${kind}): ${detail}`,
   approvalCardBrief: (change, toSay) =>
     withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
-      const { sendsMessage, isPurchase, to, state, earlier, keptTo, isAsked } = change;
-      const subject = isPurchase
-        ? `el último clic de una compra${to ? `, ${name}` : ""}`
-        : sendsMessage
-          ? `el mensaje ${to ? `para ${name} ` : ""}por ${plugin}`
-          : `la acción ${name} de ${plugin}`;
-      const did = isPurchase ? "pedido" : sendsMessage ? "enviado" : "hecho";
-      const nothing = `Con esta tarjeta no se ha ${did} nada`;
+      const { sendsMessage, state, earlier, keptTo, isAsked } = change;
+      const { subject, nothing, did } = onCard(change, plugin, name);
       const tapped = `si dice que le ha dado a ${sendsMessage ? "Enviar" : "aprobar"}, puede que sea esta misma vez`;
       const unseen = ` Esta tarjeta no le mostró nada de esto: ${tapped}.`;
       const once = `Una tarjeta admite un solo toque y se cierra, así que otro toque en esta no hace nada: ${tapped}.`;
@@ -242,6 +251,11 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
     withQuotedNames(["", nameOfDone(done)], (_, name) => `Hecho: ${doneInWords(done, name)}.`),
   doneNoLongerHolds:
     "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
+  cardStillWaits: (change) =>
+    withQuotedNames([change.plugin, namedOn(change)], (plugin, name) => {
+      const { subject, nothing, did } = onCard(change, plugin, name);
+      return `Aún sin ${{ pedido: "pedir", enviado: "enviar", hecho: "hacer" }[did]}: ${subject}. Espera a que le dé un toque en una tarjeta que está abierta. ${nothing}.`;
+    }),
   endingBrief: ({
     askedOn,
     request,

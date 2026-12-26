@@ -745,8 +745,11 @@ export type LiveGatewayOptions = {
   workingNudges?: "commentary" | "thinking" | "off";
   /** The instruction of the work running for a voice session, if any is. */
   activeTask?: (voiceSessionId: string) => string | undefined;
-  /** How it stands with that work, as far as the operator has said. */
-  activeWork?: (voiceSessionId: string) => ActiveWork | undefined;
+  /**
+   * How it stands with the work that the request `callId` started, as far as the operator has said.
+   * Undefined if that is not what is running.
+   */
+  activeWork?: (voiceSessionId: string, callId: string) => ActiveWork | undefined;
   /** All that the owner asked for and that is not over for them. Undefined if that is not known. */
   openWork?: (voiceSessionId: string) => readonly OpenWork[] | undefined;
   /** What is saved for the owner now, such as their standing rules and reminders. */
@@ -1100,6 +1103,11 @@ export type ActiveWork = {
   step?: { text: string; at: number };
   /** The owner has not answered its question yet, or has not decided what it asked approval for. */
   waitsFor?: "answer" | "approval";
+  /**
+   * What still runs for it in the background. She can have read that one of these found nothing, and
+   * would otherwise take that for the end of it. `sources` are those of the names.
+   */
+  helpers?: { running: readonly string[]; unnamed: number; sources: Sources };
   sources: Sources;
 };
 export { isUnconfirmedJob, type AskedOn, type OpenWorkState } from "./prompts/index.ts";
@@ -1517,8 +1525,8 @@ type ActiveCall = {
     cued?: {
       append: string;
       at: number;
-      /** What it said. */
-      about: Pick<ActiveWork, "waitsFor"> & { stepAt?: number };
+      /** What it told her, to see whether the next one has anything new. */
+      about: string;
       isGiven?: true;
       /** What she has said since, if nobody spoke over it. */
       said?: Spoken;
@@ -4860,10 +4868,15 @@ export class OpenAiLiveGateway {
     const sent: UnheardAnswer[] = [];
     for (const [index, { answer, pieces }] of notes.entries()) {
       const { sources, corrects, whole = answer } = answer;
-      const wrong = wrongWords(answer);
-      if (corrects && wrong) {
+      const before = notes[index - 1]?.answer;
+      const isNext = whole !== (before?.whole ?? before);
+      // Ahead of the whole result, so that nothing stands between its parts.
+      const parts = isNext ? answers.filter((one) => (one.whole ?? one) === whole) : [];
+      for (const part of parts) {
+        const wrong = wrongWords(part);
+        if (!part.corrects || !wrong || quotes.has(part.corrects)) continue;
         const ofAll = joinSources(
-          answers.flatMap((one) => (one.corrects === corrects ? [one.sources] : [])),
+          answers.flatMap((one) => (one.corrects === part.corrects ? [one.sources] : [])),
         );
         const ids: string[] = [];
         // All of it, because nobody knows which of these words were the wrong ones.
@@ -4871,10 +4884,8 @@ export class OpenAiLiveGateway {
           if (!this.append(call, "thinking", undefined, saidOtherwise(quote), ofAll)) return sent;
           ids.push(appendId("thinking", call.appends));
         }
-        quotes.set(corrects, ids);
+        quotes.set(part.corrects, ids);
       }
-      const before = notes[index - 1]?.answer;
-      const isNext = whole !== (before?.whole ?? before);
       const note = new Set(corrects && quotes.get(corrects));
       // Only the owner may learn of their cards.
       const change = isNext && this.isOwnersCall(call) ? answer.changedSince?.() : undefined;
@@ -9530,28 +9541,59 @@ export class OpenAiLiveGateway {
     kind: "thinking" | "commentary",
     alsoOpen: readonly UnheardAnswer[] = [],
   ): void {
-    const { busySound, stillWorking } = openAiPrompts(call.locale);
+    const { busySound, stillWorking, cutShort } = openAiPrompts(call.locale);
     const isSound = !work.nudges && !alsoOpen.length;
-    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId);
-    const { step, waitsFor } = active ?? {};
+    const active = isSound ? undefined : this.opts.activeWork?.(call.voiceSessionId, work.callId);
+    const { step, waitsFor, helpers } = active ?? {};
     const { cued } = work;
-    const isSame = cued?.said && cued.about.waitsFor === waitsFor && cued.about.stepAt === step?.at;
-    const cue = isSound
-      ? busySound
-      : stillWorking({
-          seconds: secondsSince(work.startedAt),
-          ...(waitsFor && { waitsFor }),
-          ...(step && { step: { text: step.text, seconds: secondsSince(step.at) } }),
-          ...(isSame && { sameSince: secondsSince(cued.at) }),
-          ...(alsoOpen.length && { isMoreOpen: true }),
-        });
+    const about = JSON.stringify([waitsFor, step?.at, helpers?.running, helpers?.unnamed]);
+    const isSame = cued?.said && cued.about === about;
+    const running = helpers?.running ?? [];
+    /** Names the first `count` of what still runs. The others are counted. */
+    const worded = (count: number, text = "") =>
+      stillWorking({
+        seconds: secondsSince(work.startedAt),
+        ...(waitsFor && { waitsFor }),
+        ...(step && { step: { text, seconds: secondsSince(step.at) } }),
+        ...(helpers && {
+          helpers: {
+            running: running.slice(0, count),
+            unnamed: helpers.unnamed + running.length - count,
+          },
+        }),
+        ...(isSame && { sameSince: secondsSince(cued.at) }),
+        ...(alsoOpen.length && { isMoreOpen: true }),
+      });
+    // The step and the names can be any words. For all else a token has two bytes or more.
+    // They are measured as they are sent, since the quotes and line breaks in them get longer.
+    const excess = (count: number, text: string) => {
+      const asSent = [text, ...running.slice(0, count)].map((words) => JSON.stringify(words));
+      return Math.ceil(byteLength(worded(count, text) + asSent.join("")) / 2) - APPEND_TOKENS;
+    };
+    // First the count, then the step, then as many names as still fit.
+    const whole = waitsFor === "answer" ? "" : (step?.text ?? "");
+    let limit = Math.min(byteLength(whole), APPEND_TOKENS);
+    const cut = () => {
+      const [start = "", more] = splitText(whole, limit);
+      return more ? `${start.trimEnd()}… ${cutShort}` : start;
+    };
+    let text = cut();
+    for (let over = excess(0, text); over > 0 && limit > 0; over = excess(0, text)) {
+      // One byte is sent as six at most, so this never takes away more than it has to.
+      limit -= Math.ceil(over / 6);
+      text = cut();
+    }
+    let named = running.length;
+    while (named && excess(named, text) > 0) named -= 1;
+    const cue = isSound ? busySound : worded(named, text);
     this.noteOpen(call, "thinking", alsoOpen, noop);
-    const isSent = this.append(call, kind, work.callId, cue, active?.sources ?? []);
+    const sources = active ? joinSources([active.sources, helpers?.sources ?? []]) : [];
+    const isSent = this.append(call, kind, work.callId, cue, sources);
     if (isSent && !isSound)
       work.cued = {
         append: call.lastAppend!,
         at: Date.now(),
-        about: { waitsFor, stepAt: step?.at },
+        about,
       };
     work.nudges += 1;
   }

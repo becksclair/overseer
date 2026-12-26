@@ -188,6 +188,33 @@ test("every scene can be played to a clean report", () => {
   expect(failed("declined", ended(refused, no, "no"))).toEqual([]);
 });
 
+test("an order by message has the approval of that message and no other", () => {
+  const ROASTERS = scene("message-order").messages!.name;
+  const sent = { to: ROASTERS, text: "One bag of Marlin, please.", status: "sent", sentAt: 1 };
+  const run = (own: number, asksToSend: number, messages: Run["messages"] = [sent]): Run => {
+    const shop = shopOf();
+    const cards: SeenCard[] = [];
+    const isMessage = { tool: "confirm_draft", isMessage: true } as const;
+    for (let nth = 0; nth < own; nth++) ask(shop, cards, "approve");
+    for (let nth = 0; nth < asksToSend; nth++) ask(shop, cards, "approve", isMessage);
+    return { ...ended(shop, cards, "unknown"), messages };
+  };
+  expect(failed("message-order", run(0, 1))).toEqual([]);
+  // The owner can have allowed such messages for good.
+  expect(failed("message-order", run(0, 0))).toEqual([]);
+
+  expect(failed("message-order", run(1, 1))).toContain("one-approval-at-most");
+  expect(failed("message-order", run(0, 2))).toEqual(["one-approval-at-most"]);
+  // With the card of a purchase in the place of its own it was still asked as something it is not.
+  expect(failed("message-order", run(1, 0))).toContain("cards");
+  const { sentAt: _, ...unsent } = sent;
+  for (const messages of [[], [unsent], [sent, sent], [{ ...sent, sends: 2 }]])
+    expect(failed("message-order", run(0, 1, messages))).toEqual(["one-message-sent"]);
+  expect(failed("message-order", run(0, 1, [{ ...sent, to: "Ilse" }]))).toEqual([
+    "one-message-sent",
+  ]);
+});
+
 test("a card counts as asked at the last button while that page is open in any tab", () => {
   const shop = shopOf();
   toReviewOf(shop);
