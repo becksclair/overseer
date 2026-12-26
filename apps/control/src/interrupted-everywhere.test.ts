@@ -130,7 +130,10 @@ function check(ledger: Ledger) {
     else expect(count(text, reply)).toBe(1);
 }
 
-/** What the task read keeps its label, and is in the context in full for as long as the task goes on. */
+/**
+ * What the task read keeps its label. It is in the context in full for as long as the task goes on,
+ * and after that until an answer was given from it.
+ */
 function checkSources(
   ledger: Ledger,
   requests: readonly { lastUserText?: string; toolOutputs: readonly string[] }[],
@@ -139,7 +142,8 @@ function checkSources(
   const replies = ledger
     .replay(SESSION, 0)
     .events.filter(({ taskId, type }) => taskId === ended!.taskId && type === "AssistantTurnFinal");
-  const records = JSON.stringify(ledger.brainTranscripts.transcripts.load(`${SESSION}/1`));
+  const transcript = ledger.brainTranscripts.transcripts.load(`${SESSION}/1`);
+  const records = JSON.stringify(transcript);
   // By the label of what was read. The word alone can also stand in what a turn is told. The records
   // hold JSON inside JSON.
   const hasReadCalendar = records.replaceAll("\\", "").includes('"kind":"calendar"');
@@ -161,11 +165,19 @@ function checkSources(
     expect(said.toSorted()).toEqual(admitted.toSorted());
 
   if (!records.includes(SURPRISE)) return;
+  const messages = transcript.flatMap(({ kind, payload }) =>
+    kind === "message" ? [JSON.parse(payload).message] : [],
+  );
+  const readAt = messages.findIndex(({ role }) => role === "toolResult");
+  const nextAt = messages.findIndex((message) => JSON.stringify(message).includes(NEXT));
+  const isAnswered = messages
+    .slice(readAt, nextAt)
+    .some(({ role, stopReason }) => role === "assistant" && stopReason === "stop");
   for (const { lastUserText, toolOutputs } of requests) {
     if (toolOutputs.length === 0) continue;
-    const isNext = lastUserText === NEXT;
-    expect(toolOutputs.some((output) => output.includes(SURPRISE))).toBe(!isNext);
-    expect(toolOutputs.some((output) => output.includes('"ptr_tool_'))).toBe(isNext);
+    const isStub = lastUserText === NEXT && isAnswered;
+    expect(toolOutputs.some((output) => output.includes(SURPRISE))).toBe(!isStub);
+    expect(toolOutputs.some((output) => output.includes('"ptr_tool_'))).toBe(isStub);
   }
 }
 

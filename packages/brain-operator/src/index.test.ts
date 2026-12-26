@@ -1627,31 +1627,42 @@ describe("brain operator", () => {
     expect(next.at(-1)?.kind).toBe("completed");
   });
 
-  test("the next prompt says once that the owner cancelled the request before it", async () => {
+  test.each([
+    [
+      "the owner cancelled the request before it",
+      "stopThread",
+      /owner cancelled the request before this one/,
+    ],
+    [
+      "a check of the reply made way for it",
+      "madeWay",
+      /that check was stopped, and your reply before it stands/,
+    ],
+  ] as const)("the next prompt says once that %s", async (_, reason, note) => {
     const fixture = startCodexSseFixture();
     const transcripts = memoryTranscripts(fixture);
     const before = await setup({ fixture, transcripts: transcripts.store });
-    const cancelled = () =>
+    const told = () =>
       transcripts.commits
         .filter(({ record }) => record.kind === "admission")
-        .map(({ record }) => /owner cancelled the request before this one/.test(record.payload));
+        .map(({ record }) => note.test(record.payload));
     fixture.pause();
     let events = await subscribe(before.operator);
-    const cancelRun = async (commandId: string, stopThread?: true) => {
+    const cancelRun = async (commandId: string, isTold = false) => {
       const started = fixture.nextRequest();
       await before.operator.dispatch({ kind: "prompt", text: "email me", commandId });
       await started;
       await before.operator.dispatch({
         kind: "abort",
         commandId: `${commandId}-abort`,
-        ...(stopThread && { stopThread }),
+        ...(isTold && { [reason]: true }),
       });
       expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
     };
     // An abort that is not the owner's own says nothing about what they want.
     await cancelRun("c1");
     await cancelRun("c2", true);
-    expect(cancelled()).toEqual([false, false]);
+    expect(told()).toEqual([false, false]);
     await before.manager.close();
 
     fixture.resume();
@@ -1662,7 +1673,7 @@ describe("brain operator", () => {
       await operator.dispatch({ kind: "prompt", text: "something else", commandId });
       while ((await untilTerminal(events)).at(-1)?.kind !== "completed");
     }
-    expect(cancelled()).toEqual([false, false, true, false]);
+    expect(told()).toEqual([false, false, true, false]);
   });
 
   test("a queued prompt runs as its own turn after the current one", async () => {

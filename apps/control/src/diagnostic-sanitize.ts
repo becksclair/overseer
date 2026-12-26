@@ -197,7 +197,7 @@ export function sanitize(
             ? [...value]
             : value,
       );
-      const kept: Record<string, unknown> = {};
+      const kept = new Map<string, unknown>();
       let count = 0;
       for (const [key, item] of entries) {
         if (--values < 0) {
@@ -207,12 +207,14 @@ export function sanitize(
         count++;
         const hidden =
           sensitiveKey.test(key) && item !== null && /^(?:string|object)$/u.test(typeof item);
-        const name = text(key, `${path} name`);
+        const safeName = text(key, `${path} name`);
+        // Two names can look alike once a credential is taken out of them.
+        const name = kept.has(safeName) ? `${safeName} (${count})` : safeName;
         const at = path ? `${path}.${name}` : name;
         if (hidden) options.onHidden?.(at, true);
-        kept[name] = hidden ? "[redacted]" : copy(item, at, depth + 1);
+        kept.set(name, hidden ? "[redacted]" : copy(item, at, depth + 1));
       }
-      return kept;
+      return Object.fromEntries(kept);
     } catch {
       return "[unreadable]";
     } finally {

@@ -110,6 +110,10 @@ export type OwnerCard = Omit<PluginApprovalChange, "state" | "earlier"> & {
    * not known to be recorded yet, or the thread was cut since.
    */
   told?: { state: OwnerCard["state"]; at: number; by?: string; isInDoubt?: true };
+  /** The operator makes the call itself, with a tool of Overseer's own. */
+  isOwnTool?: true;
+  /** Nothing says here how that ended. */
+  isUntracked?: true;
 };
 
 /** Whether the owner approved something that did not come about, or may not have. */
@@ -130,22 +134,36 @@ const BECAME: Record<Acted["state"], string> = {
   unknown: "No answer came back, so nobody knows whether it went through.",
 };
 
+/** After the run was cut off, nobody reports what the plugin answered. */
+const ANSWERED = "The plugin answered it without an error.";
+const UNTRACKED = "Overseer has no record of how it ended.";
+
+/** The same for a tool of Overseer's own, which no plugin or worker answers for. */
+const OWN_BECAME: Partial<typeof BECAME> = {
+  approved: "It is under way.",
+  done: "It ended without an error.",
+  refused: "It ended with an error. Whether it had done part of it is not known.",
+  unknown: "How it ended is not known, so it may or may not have been done.",
+};
+
 /** For the operator, which cannot see the cards and hears of a tap only from the owner. */
-function ownerCardsBrief(cards: readonly OwnerCard[]): string {
-  return cards
-    .map(({ at, plugin, tool, sendsMessage, to, state }) => {
-      const what = sendsMessage
-        ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
-        : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
-      const time = new Date(at).toISOString();
-      if (state === "waiting")
-        return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
-      const unseen = cameToNothing(state)
-        ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
-        : "";
-      return `At ${time} the owner approved ${what}. ${BECAME[state]}${unseen}`;
-    })
-    .join("\n");
+function ownerCardBrief(card: OwnerCard, isCutOff: boolean): string {
+  const { at, plugin, tool, sendsMessage, to, state } = card;
+  const what = sendsMessage
+    ? `the message ${to ? `to ${quotedLabel(to)} ` : ""}through ${quotedLabel(plugin)}`
+    : `the ${quotedLabel(plugin)} action ${quotedLabel(tool)}`;
+  const time = new Date(at).toISOString();
+  if (state === "waiting")
+    return `Since ${time} a card with ${what} has waited for the owner on their devices. They have not answered it: Overseer knows at once when they do, so a tap they speak of was on another card.`;
+  const unseen = cameToNothing(state)
+    ? " The card closed and did not show them that. If they say that they tapped it, it is this same tap and not another try."
+    : "";
+  const became =
+    card.isUntracked && state === "approved"
+      ? UNTRACKED
+      : ((card.isOwnTool && OWN_BECAME[state]) ??
+        (state === "done" && isCutOff ? ANSWERED : BECAME[state]));
+  return `At ${time} the owner approved ${what}. ${became}${unseen}`;
 }
 
 /** `accepted` takes the command of the prompt, or the tool call, that carries the text. */
@@ -259,6 +277,8 @@ function describeAction(
 export class PluginApprovals {
   readonly #pending = new Map<string, Pending>();
   readonly #cards = new Map<string, OwnerCard[]>();
+  /** Tasks whose work was cut off, and from when on what they did may not have been read. */
+  readonly #cutOff = new Map<string, number>();
   readonly #shutdown = new AbortController();
   readonly #unsubscribe: () => void;
 
@@ -322,17 +342,30 @@ export class PluginApprovals {
   }
 
   /**
+   * The work of a task was cut off, and what the owner had approved for it since then is told with
+   * its outcome. The operator may not have read any of it.
+   */
+  cutOff(sessionId: string, taskId: string, since: number) {
+    const cards = (this.#cards.get(sessionId) ?? []).filter((card) => card.taskId === taskId);
+    // Without a card there is nothing to tell later either.
+    if (cards.length) this.#cutOff.set(taskId, since);
+    for (const card of cards) if (this.#isCutOff(card)) delete card.told;
+  }
+
+  readonly #isCutOff = ({ taskId, at }: OwnerCard) => at >= (this.#cutOff.get(taskId) ?? Infinity);
+
+  /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
-   * result, which says with what.
+   * result, which says with what, unless the work was cut off.
    */
   news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
     const cards = this.#checked(sessionId, threadGeneration).filter(
-      ({ state, told }) => state !== "done" && state !== told?.state,
+      (card) => (card.state !== "done" || this.#isCutOff(card)) && card.state !== card.told?.state,
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
-      text: ownerCardsBrief(cards),
+      text: cards.map((card) => ownerCardBrief(card, this.#isCutOff(card))).join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {
         const at = Date.now();
@@ -342,6 +375,20 @@ export class PluginApprovals {
         );
       },
     };
+  }
+
+  /** By card, what the owner approved for a task since then and what has become of it. */
+  approvedSince(
+    sessionId: string,
+    threadGeneration: number,
+    taskId: string,
+    since: number,
+  ): ReadonlyMap<string, string> {
+    return new Map(
+      this.cards(sessionId, threadGeneration)
+        .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
+        .map((card) => [card.approvalId, ownerCardBrief(card, this.#isCutOff(card))]),
+    );
   }
 
   /**
@@ -433,6 +480,7 @@ export class PluginApprovals {
       refuse,
       answered,
       outcome: callOutcome,
+      ownOutcome,
       signal: callSignal,
     }) => {
       const destructive =
@@ -575,10 +623,13 @@ export class PluginApprovals {
         const earlier = before && cameToNothing(before) && { earlier: before };
         this.onChange?.({ ...about, state, ...earlier });
       };
+      // It asks because they had said nothing. Once they do, on a call, the request has to read that
+      // instead of waiting here. A worker reads nothing of it, so its card stays.
+      const wasSilent = acted.isOwnerSilent;
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
         const lost = (): PluginApprovalOutcome | undefined => {
-          if (!valid()) return "withdrawn";
+          if (!valid() || (wasSilent && !acted.isOwnerSilent)) return "withdrawn";
           if (Date.now() >= card.expiresAt)
             return screen(display) === "no_screen" && options.ownerReturns?.()
               ? "away"
@@ -599,14 +650,22 @@ export class PluginApprovals {
           if (result === "approved") {
             const at = Date.now();
             // Without an outcome to wait for, the operator makes the call itself and sees it.
-            const told = !callOutcome && { told: { state: result, at } };
-            Object.assign(shown, { state: result, at, since: at, ...told });
+            const isOwn = !callOutcome;
+            Object.assign(shown, { state: result, at, since: at });
+            if (isOwn) shown.isOwnTool = true;
+            if (isOwn && !ownOutcome) shown.isUntracked = true;
+            if (isOwn && !this.#isCutOff(shown)) shown.told = { state: result, at };
           } else this.#cards.set(session, [...others]);
           resolve(result);
           if (this.#shutdown.signal.aborted) return;
           refresh();
           report(result);
           if (result !== "approved") return;
+          void ownOutcome?.then((state) => {
+            shown.state = state;
+            shown.since = Date.now();
+            if (shown.told) shown.told = { state, at: shown.since };
+          });
           void callOutcome?.then((cameTo) => {
             Object.assign(shown, { state: cameTo, since: Date.now() });
             report(cameTo);

@@ -8,10 +8,12 @@ import { until } from "@overseer/test-support";
 import { z } from "zod";
 import { command } from "./brain-driver-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
+import { clearRuntimeSecrets, registerRuntimeSecret } from "./diagnostic-sanitize.ts";
 import type { OutboundErrandToolBindingFactory } from "./outbound-errand.ts";
 import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import type { RequestProgress } from "./request-progress.ts";
 import type { ControlServiceOptions } from "./service.ts";
+import { ownOutcome } from "./silent-owner-cards.ts";
 
 const CARDS = { actionApprovalCards: 1, pluginApprovalCards: 1, longApprovalCards: 1 };
 const PHONE = { ...CARDS, phoneActions: 1, intentActions: 1 };
@@ -273,14 +275,14 @@ const PAGES: Record<string, string> = {
   "https://bakery.example/menu": "Bread and cakes",
   "https://mail.example/booking": '<a href="/cancel?booking=48213">Cancel</a>',
 };
-async function reader() {
+async function reader(found = ["https://bakery.example/"]) {
   const opened: string[] = [];
   const web = createPublicWebVerifyBinding({
     ownerResearch: true,
     dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
     searchBackend: async () => ({
       backend: "made up",
-      results: [{ title: "Bakery", url: "https://bakery.example/", snippet: "" }],
+      results: found.map((url) => ({ title: "Bakery", url, snippet: "" })),
     }),
     fetch: (async (input) => {
       const url = String(input);
@@ -302,6 +304,72 @@ test("a page that a public search led to is read without a card", async () => {
   await at.read("https://bakery.example/");
   await at.read("https://bakery.example/menu");
   expect(at.opened).toEqual(["https://bakery.example/", "https://bakery.example/menu"]);
+});
+
+test("another spelling of an address that a search found needs no card", async () => {
+  await using at = await reader(["https://bakery.example", "https://bakery.example/menu#cakes"]);
+  await at.invoke("public_web_search", { query: "bakery menu" });
+  await at.read("https://bakery.example");
+  await at.read("https://Bakery.example/menu");
+  expect(at.opened).toEqual(["https://bakery.example/", "https://bakery.example/menu"]);
+});
+
+test.each([
+  ["as it is", "https://mail.example/cancel?booking=48213", undefined],
+  ["without a scheme", "mail.example/cancel?booking=48213 opening hours", undefined],
+  ["in another spelling", "MAIL.example/%63ancel ?BOOKING= 48213", undefined],
+  ["with a part that the result lacks", "https://mail.example/cancel?booking=48213&x=1", undefined],
+  ["in an earlier search", "https://mail.example/cancel?booking=48213", "bakery"],
+  ["by its parameter alone", "mail.example booking=48213", undefined],
+])("a search that repeats an address from its query finds nothing (%s)", async (_, query, next) => {
+  const cancel = "https://www.mail.example/cancel?booking=48213";
+  await using at = await reader([cancel]);
+  await at.invoke("public_web_search", { query });
+  if (next) await at.invoke("public_web_search", { query: next });
+  const page = at.read(cancel);
+  expect(await at.summary()).toEqual([`Address: ${cancel}`]);
+  at.answer(await at.card(), "deny");
+  expect(await page).toMatchObject(DENIED);
+  expect(at.opened).toEqual([]);
+});
+
+test("a search for a site by its address still finds its home page and other pages", async () => {
+  const found = ["https://bakery.example/", "https://bakery.example/menu"];
+  await using at = await reader(found);
+  await at.invoke("public_web_search", { query: "https://bakery.example/ menu" });
+  for (const address of found) await at.read(address);
+  expect(at.opened).toEqual(found);
+});
+
+test.each([
+  ["http://bakery.example/", "Disallowed URL scheme"],
+  ["https://localhost/admin", "Blocked URL host"],
+  ["https://192.168.1.1/", "Blocked URL host"],
+  ["https://bakery.example/?token=made-up", "sensitive query parameter"],
+  ["not an address", "Invalid URL"],
+])("an address that is refused in any case gets no card first (%s)", async (address, reason) => {
+  await using at = await reader();
+  expect(await at.read(address)).toMatchObject({
+    kind: "denied",
+    reason: expect.stringContaining(reason),
+  });
+  expect(at.opened).toEqual([]);
+});
+
+test("the address of a host is not looked up before its card is answered", async () => {
+  const looked: string[] = [];
+  const web = createPublicWebVerifyBinding({
+    ownerResearch: true,
+    dnsLookup: async (host) => {
+      looked.push(host);
+      return [{ address: "93.184.216.34", family: 4 }];
+    },
+  });
+  await using at = await owner("desktop", false, { ownerWeb: () => web });
+  const page = at.invoke("public_web_fetch", { url: "https://k48213.mail.example/" });
+  at.answer(await at.card(), "deny");
+  expect(await page).toMatchObject(DENIED);
+  expect(looked).toEqual([]);
 });
 
 test.each([
@@ -349,6 +417,36 @@ test("the next part of a page that is already here needs no card", async () => {
   expect(at.opened).toEqual([address]);
 });
 
+test("a secret in an address stays hidden where opening it would spell it differently", async () => {
+  const secret = 'Made "up" Word<1>';
+  registerRuntimeSecret(secret);
+  try {
+    await using at = await owner("android");
+    const link = at.invoke("open_link", { url: `https://Shop.example/a/${secret}/b` });
+    expect(await at.summary()).toEqual([
+      "Address: https://Shop.example/a/[redacted]/b",
+      "Address: partly hidden, because that part looks like a password or sign-in code",
+    ]);
+    at.answer(await at.card(), "deny");
+    await link;
+  } finally {
+    clearRuntimeSecrets();
+  }
+});
+
+test("a card names every argument, however it is called", async () => {
+  await using at = await owner("desktop");
+  const keys = ["sk-made-up-value-number-one", "sk-made-up-value-number-two"];
+  const options = JSON.parse(`{"__proto__":"first","${keys[0]}":"second","${keys[1]}":"third"}`);
+  const script = at.invoke("js", { code: "1", options });
+  const summary = (await at.summary()).join("\n");
+  for (const text of ['"__proto__":"first"', '"second"', '"third"', "name: partly hidden"])
+    expect(summary).toContain(text);
+  expect(summary).not.toContain("made-up-value");
+  at.answer(await at.card(), "deny");
+  await script;
+});
+
 test("a card for a tool of Overseer's own shows long data, and says what it hides", async () => {
   await using at = await owner("android");
   const host = `https://${"a".repeat(60)}.example/${"b".repeat(3_000)}`;
@@ -370,4 +468,33 @@ test("a card for a tool of Overseer's own shows long data, and says what it hide
   ]);
   desk.answer(await desk.card(), "deny");
   await script;
+});
+
+test.each([
+  ["what it was asked for", { action: "add", saved: true }, "done"],
+  ["a script's output", { kind: "untrusted", data: { text: "3", isError: false } }, "done"],
+  ["a page", { kind: "untrusted", data: { status: 200, text: "Booked" } }, "done"],
+  ["an opened link", { kind: "untrusted", data: { status: "opened" } }, "done"],
+  ["a refusal", { kind: "denied", reason: "It changed meanwhile" }, "refused"],
+  ["an error", { content: [], isError: true }, "refused"],
+  ["a script that threw", { kind: "untrusted", data: { text: "Oops", isError: true } }, "refused"],
+  ["a failure", { status: "failed" }, "refused"],
+  ["a failure in its data", { kind: "untrusted", data: { status: "failed" } }, "refused"],
+  ["a page that could not", { kind: "untrusted", data: { status: 503, text: "" } }, "refused"],
+  ["no connection", { kind: "unavailable", reason: "Offline" }, "unknown"],
+  [
+    "a phone that confirmed nothing",
+    { kind: "untrusted", data: { status: "unavailable" } },
+    "unknown",
+  ],
+  ["nothing at all", undefined, "unknown"],
+])("a tool of Overseer's own that answers with %s", async (_, answer, outcome) => {
+  expect(await ownOutcome(Promise.resolve(answer), undefined)).toBe(outcome as "done");
+});
+
+test("nobody can tell how a tool of Overseer's own ended that threw or was cut off", async () => {
+  expect(await ownOutcome(Promise.reject(new Error("Lost")), undefined)).toBe("unknown");
+  expect(await ownOutcome(Promise.resolve({ kind: "denied" }), AbortSignal.abort())).toBe(
+    "unknown",
+  );
 });

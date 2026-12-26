@@ -475,6 +475,12 @@ type ActiveTask = TaskDispatch & {
   hasLastWord?: boolean;
   /** It was sent back like that, so what the reply asked the owner is still open. */
   isOwnerSilent?: boolean;
+  /** The tool calls that Overseer's own check of its reply has made, and whether each has ended. */
+  checkCalls?: { name: string; hasEnded: boolean }[];
+  /** What its workers were doing when it was sent back for the rest. */
+  earlierRuns?: ReadonlySet<Promise<void>>;
+  /** When that was. */
+  checkedSince?: number;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -4080,6 +4086,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const cancelActive = (task: ActiveTask, commandId: string, settle = false) => {
     effortChoicesInFlight.get(task.commandId)?.abort();
+    noteCancelled(task);
     void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
     append(
       task,
@@ -4435,9 +4442,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         taskId: taskId(command),
         type: "TaskProgress",
         payload: {
-          message: heldByApproval()
-            ? "Waiting for its turn. Earlier work needs your approval."
-            : "Waiting for its turn",
+          message:
+            heldByApproval() && !isOwnCheck(slot.task)
+              ? "Waiting for its turn. Earlier work needs your approval."
+              : "Waiting for its turn",
         },
       },
     ];
@@ -4471,6 +4479,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!scope || sessionTrustTier(task.sessionId) !== "owner") return;
     return { foregroundTools: { scope, trigger: "user" as const } };
   };
+
+  /**
+   * Whether this task is only checked for what its reply to the owner may have left out. Overseer
+   * started that by itself, and they have said nothing since the reply. An outside caller still
+   * waits for the rest of theirs.
+   */
+  const isOwnCheck = (task: ActiveTask | undefined) =>
+    task?.askedForRest === true &&
+    sessionTrustTier(task.sessionId) === "owner" &&
+    task.isOwnerSilent === true &&
+    task.state === "active" &&
+    !task.cancelledBy;
 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
@@ -4947,6 +4967,71 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
+   * Work that was cut off, for the threads on other devices, which know nothing of it: Overseer's own
+   * checks that made way, and what was cancelled after the owner had approved something in it.
+   */
+  let stoppedWork: {
+    sessionId: string;
+    threadGeneration: number;
+    taskId: string;
+    at: string;
+    /** What a check had called. The owner knows what else they cancelled. */
+    checkCalls?: { name: string; hasEnded: boolean }[];
+    /** By card, what the owner had approved in it and what has become of that so far. */
+    approved: () => ReadonlyMap<string, string>;
+    /** By session that has heard of it, what it heard of each of those cards. */
+    told: Map<string, ReadonlyMap<string, string>>;
+  }[] = [];
+
+  const isOfThisThread = (work: { sessionId: string; threadGeneration: number }) =>
+    ledger.operatorGeneration(work.sessionId)?.threadGeneration === work.threadGeneration;
+
+  /** What this session has not heard of such work on other devices, once for all of it. */
+  const newsOfStoppedWork = (sessionId: string) => {
+    if (!canPeekContext(sessionId)) return;
+    const works = stoppedWork.flatMap((work) => {
+      if (work.sessionId === sessionId || !isOfThisThread(work) || !canPeekContext(work.sessionId))
+        return [];
+      const heard = work.told.get(sessionId);
+      const approved = work.approved();
+      const news = [...approved].filter(([card, text]) => heard?.get(card) !== text);
+      return heard && !news.length
+        ? []
+        : [{ ...work, approved, news: news.map(([, text]) => text) }];
+    });
+    if (!works.length) return;
+    const fresh = works.flatMap(({ at, checkCalls, told }) =>
+      checkCalls && !told.has(sessionId) ? [{ at, calls: checkCalls }] : [],
+    );
+    const wasCancelled = works.some(({ checkCalls, told }) => !checkCalls && !told.has(sessionId));
+    const calls = new Map<string, number>();
+    for (const { name, hasEnded } of fresh.flatMap((check) => check.calls)) {
+      const call = `${name} (${hasEnded ? "had ended" : "was cut off"})`;
+      calls.set(call, (calls.get(call) ?? 0) + 1);
+    }
+    const which =
+      fresh.length > 1
+        ? `This happened ${fresh.length} times, last at ${fresh.at(-1)!.at}: the owner wrote something new`
+        : `At ${fresh.at(-1)?.at} the owner wrote something new`;
+    const text = [
+      fresh.length > 0 &&
+        `${which} while Overseer, by itself, had you check your last reply to them on another device. That check was stopped for it, and the reply stands. A card that was still open was withdrawn, so the owner did not decline it.`,
+      calls.size > 0 &&
+        `Tool calls of ${fresh.length > 1 ? "those checks" : "that check"}, whose results are not shown here: ${[...calls].map(([call, times]) => (times > 1 ? `${call} ${times} times` : call)).join(", ")}.`,
+      wasCancelled &&
+        "Work of yours on another device was cancelled after the owner had approved something in it.",
+      ...works.flatMap(({ news }) => news),
+    ];
+    return {
+      text: text.filter(Boolean).join("\n"),
+      sources: works.map((work) => recordedSources(ledger.database, work.sessionId, work.taskId)),
+      accepted: () => {
+        for (const { approved, told } of works) told.set(sessionId, approved);
+      },
+    };
+  };
+
+  /**
    * What the operator has not heard yet: what its workers have finished and, for the owner, how it
    * stands with the cards on their screen, which it cannot see.
    */
@@ -4955,11 +5040,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!generation) return;
     const results = options.brainSubagents?.nextResults(sessionId, generation);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
-    if (!results && !cards) return;
+    const checks = forOwner ? newsOfStoppedWork(sessionId) : undefined;
+    if (!results && !cards && !checks) return;
+    const kept = [checks?.text, cards?.text].filter(Boolean).join("\n") || undefined;
     return {
-      text: [cards?.text, results?.text].filter(Boolean).join("\n"),
-      kept: cards?.text,
+      text: [kept, results?.text].filter(Boolean).join("\n"),
+      kept,
       sources: joinSources([
+        ...(checks?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
@@ -4967,6 +5055,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       accepted(by: string) {
         cards?.accepted(by);
         results?.accepted();
+        checks?.accepted();
       },
     };
   };
@@ -5417,6 +5506,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!task.openToolCalls && !task.isJustSentBack)
         releaseWorkerResults(task.sessionId, task.taskId);
       task.isJustSentBack = false;
+      const checkCall = isOwnCheck(task) ? { name, hasEnded: false } : undefined;
+      if (checkCall) (task.checkCalls ??= []).push(checkCall);
       task.openToolCalls = (task.openToolCalls ?? 0) + 1;
       // Behind a card or a phone errand the answer can be minutes away. She then rather hears of a
       // result twice than says that there is none yet. A wait for workers holds back nothing.
@@ -5436,6 +5527,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         clearTimeout(timer);
         if (isSlow) task.slowToolCalls! -= 1;
         task.openToolCalls -= 1;
+        if (checkCall) checkCall.hasEnded = true;
       }
     },
   });
@@ -6450,6 +6542,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const folder = await prepared?.folder;
         if (folder && (await run.ready())) run.fileScope.reopen = folder;
       }
+      await makeWayForCall();
       // A phrase needs no files, so they are opened only if the Brain takes it over.
       let files = !readOnly && !phrase && slot.free ? await openFiles() : undefined;
       if (!callCurrent() || !(await run.ready())) {
@@ -8832,7 +8925,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // The owner can leave the app at any time, and the work goes on without them.
           if (command.source === "android" && isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
-          if (pending.state === "queued") return drainSoon();
+          if (pending.state === "queued") {
+            await makeWay();
+            return drainSoon();
+          }
           await dispatchPending(pending, {
             foregroundTools: foregroundToolScope && {
               scope: foregroundToolScope,
@@ -9314,7 +9410,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .join("\n\n");
   }
 
-  function completeTask(task: ActiveTask, base: OperatorEventBase) {
+  /** With `settle`, a turn that is being interrupted still holds the thread. */
+  function completeTask(task: ActiveTask, base: OperatorEventBase, settle = false) {
     if (hasUnheardLoss(task))
       acceptReply(
         task,
@@ -9328,9 +9425,109 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Empty when the whole reply was for the voice.
     const payload = task.replyText ? { summary: task.replyText } : {};
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
-    slot.endTask(task);
-    slot.settled();
+    slot.endTask(task, settle);
+    if (!settle) slot.settled();
     reviewRecovery(task);
+  }
+
+  /** Whether the owner has written something since the last reply to this task, which waits for it. */
+  function wroteSinceReply(task: ActiveTask): boolean {
+    const reply = recordedEvents(task).findLast(({ type }) => type === "AssistantTurnFinal");
+    return (
+      reply !== undefined &&
+      ledger
+        .queuedTaskDispatches()
+        .some(({ needsOwner, queuedAt = "" }) => needsOwner && queuedAt >= reply.createdAt)
+    );
+  }
+
+  /**
+   * A new message of the owner ends Overseer's own check of the reply before it, which it may well
+   * answer. That reply stands as the result. The interrupt withdraws an open card and cuts off what
+   * the check had begun, except that a message they have approved is still sent. The next task waits
+   * until the run is over, so it knows what came of that.
+   */
+  async function makeWay(): Promise<void> {
+    const task = slot.task;
+    if (!task || !isOwnCheck(task)) return;
+    const operator = await resolveOperator(task);
+    // The interrupt may not overtake the prompt that starts the check, or an addition to it.
+    // What she has just said in the check counts only once it is known not to be narration.
+    while (isActive(task) && (slot.state === "sending" || task.pendingReplyChecks))
+      await (slot.state === "sending" ? slot.afterSends() : task.replyChecks);
+    if (
+      !operator ||
+      !isOwnCheck(task) ||
+      !canStillSend(task, operator) ||
+      // It cannot be completed before that work has ended, so the message waits as for any other.
+      ledger.hasOutstandingCoordinatorWork(task.sessionId, task.taskId)
+    )
+      return;
+    task.replyText ??= postedReplies(task);
+    const { checkCalls = [], checkedSince = 0 } = task;
+    const approved = [...noteCutOff(task, checkedSince, structuredClone(checkCalls)).values()].join(
+      "\n",
+    );
+    completeTask(
+      task,
+      {
+        eventId: `made-way:${task.commandId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+      },
+      true,
+    );
+    void options.brainSubagents
+      ?.abortActiveForSession(task.sessionId, task.earlierRuns)
+      .catch(() => undefined);
+    await interrupt(operator, task.commandId, {
+      kind: "abort",
+      commandId: `${task.commandId}:rest:abort`,
+      madeWay: true,
+      ...(approved && { approved }),
+    });
+  }
+
+  /** Returns by card what the owner had approved in it since then. Only a check has `checkCalls`. */
+  function noteCutOff(
+    task: ActiveTask,
+    since: number,
+    checkCalls?: (typeof stoppedWork)[number]["checkCalls"],
+  ): ReadonlyMap<string, string> {
+    const { sessionId } = task;
+    service.cutOff(sessionId, task.taskId, since);
+    const threadGeneration = ledger.operatorGeneration(sessionId)?.threadGeneration;
+    if (!threadGeneration) return new Map();
+    const approved = () => service.approvedSince(sessionId, threadGeneration, task.taskId, since);
+    const soFar = approved();
+    // A Reset leaves nothing of what was before it.
+    stoppedWork = stoppedWork.filter(isOfThisThread);
+    if (checkCalls || soFar.size)
+      stoppedWork.push({
+        sessionId,
+        threadGeneration,
+        taskId: task.taskId,
+        at: new Date().toISOString(),
+        ...(checkCalls && { checkCalls }),
+        approved,
+        told: new Map(),
+      });
+    return soFar;
+  }
+
+  function noteCancelled(task: ActiveTask) {
+    noteCutOff(task, 0);
+  }
+
+  /** The same for a request on a call, which cannot wait in the queue. */
+  async function makeWayForCall(): Promise<void> {
+    if (!isOwnCheck(slot.task)) return;
+    await makeWay();
+    if (!ledger.operatorSettling()) return;
+    const settled = Promise.withResolvers<void>();
+    settlingWaiters.push(settled.resolve);
+    const timer = setTimeout(settled.resolve, options.resetWaitMs ?? 5_000);
+    await settled.promise.finally(() => clearTimeout(timer));
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
@@ -9542,20 +9739,29 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
+      // They wrote while the reply was judged, so there is nothing left to check.
+      const isForOwner = sessionTrustTier(task.sessionId) === "owner";
+      if (task.askedForRest && isForOwner && wroteSinceReply(task)) {
+        completeTask(task, base);
+        return true;
+      }
+      if (kind === "rest") {
+        task.earlierRuns = options.brainSubagents?.activeRuns(task.sessionId);
+        task.checkedSince = Date.now();
+      }
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
       if (kind === "rest" || task.hasLastWord || task.pendingReplyChecks) task.isOwnerSilent = true;
-      const sendBackOwner = sessionTrustTier(task.sessionId) === "owner";
       result = await dispatchFollowup(operator, task, {
         kind: "prompt",
         commandId,
         text: SEND_BACK[kind].prompt(task),
         isHostText: true,
-        ...(sendBackOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
+        ...(isForOwner ? { deviceContext: deviceContext(task.sessionId, operator) } : {}),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });
       // Ended in the meantime: the run this just started is nobody's.
-      if (!isActive(task) && result.kind === "accepted")
+      if (!isActive(task) && result.kind === "accepted" && slot.settlingFor !== task.commandId)
         await interrupt(operator, task.commandId, {
           kind: "abort",
           commandId: `${commandId}:abort`,
@@ -10002,6 +10208,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         break;
       }
       case "cancelled":
+        noteCancelled(task);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
           task,
@@ -12136,8 +12343,20 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       jobAlerts.notStarted(request.voiceSessionId, request.text, request.providerCallId);
   };
 
-  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> =>
-    call.afterHangUp ? handleLastWords(call) : actOnFunctionCall(call, assertOpenAiCall(call));
+  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+    let isLastWords = call.afterHangUp;
+    if (call.name === "delegate_to_operator" && isPrivateConversation(call.voiceSessionId)) {
+      if (!isLastWords) assertOpenAiCall(call);
+      if (isOwnCheck(slot.task)) {
+        await makeWayForCall();
+        // If they hung up meanwhile, this was their last request on that call.
+        if (hungUpCalls.has(call.providerSessionId)) isLastWords = true;
+      }
+    }
+    return isLastWords
+      ? handleLastWords({ ...call, afterHangUp: true })
+      : actOnFunctionCall(call, assertOpenAiCall(call));
+  };
 
   const actOnFunctionCall = async (
     call: FunctionCall,

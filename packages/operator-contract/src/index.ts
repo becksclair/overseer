@@ -104,7 +104,16 @@ export type OperatorAction =
       /** `queue` starts a new turn; `steer` updates a running turn when there is one. */
       delivery?: "queue" | "steer";
     }
-  | { kind: "abort"; commandId: string; stopThread?: true }
+  | {
+      kind: "abort";
+      commandId: string;
+      /** The owner cancelled the request. */
+      stopThread?: true;
+      /** It was Overseer's own check of a reply, and the owner has written something new. */
+      madeWay?: true;
+      /** What the owner had approved in that check, for a thread that is restored before it hears. */
+      approved?: string;
+    }
   | {
       kind: "permission";
       requestId: string;

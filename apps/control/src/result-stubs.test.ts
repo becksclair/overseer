@@ -4,6 +4,7 @@ import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-contract";
 import type { SourceLabel } from "@overseer/protocol";
+import { until } from "@overseer/test-support";
 import { z } from "zod";
 import {
   createContextPointerToolBinding,
@@ -148,6 +149,28 @@ describe("a result from outside", () => {
     expect(recorded()).toContain("folding chairs");
     expect(fixture.requests.at(-1)!.dialogue).toContain("assistant: It starts at half past seven.");
     expect(captured()).toEqual([[MIRA], [{ ...MIRA, isCarried: true }]]);
+  });
+
+  test.each([
+    ["the daemon goes on", false],
+    ["it restarts", true],
+  ])("stays in full after a run that was cut off until one answers (%s)", async (_, restarts) => {
+    fixture.callToolFor("Read it", "read_chat");
+    fixture.pause({ after: 1 });
+    const controller = new AbortController();
+    const events = await operator.events(controller.signal);
+    await send("Read it");
+    await until(() => fixture.requests.length === 2);
+    await operator.dispatch({ kind: "abort", commandId: "stop", stopThread: true });
+    for await (const { kind } of events) if (kind === "cancelled") controller.abort();
+    fixture.resume();
+    if (restarts) await restart();
+
+    const [full] = (await ask("And where?")).toolOutputs;
+    expect(full).toContain(TEXT);
+    const [stub] = (await ask("And then?")).toolOutputs;
+    expect(stub).not.toContain(TEXT);
+    expect(pointerIn(stub!)).toBeDefined();
   });
 
   test("stays in full for as long as the call does", async () => {

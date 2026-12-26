@@ -273,6 +273,7 @@ export async function startTypedWork(
     received: messenger.received,
     /** The harmless plugin tools that a worker used. */
     notes: messenger.calls,
+    holdAnswers: messenger.holdAnswers,
     workers,
     stored,
     requests,

@@ -392,6 +392,8 @@ export type PortableMcpCallAuthorization = ((invocation: {
   answered?: (answer: OwnerAnswer) => void;
   /** Settles when the call is over, and never rejects. */
   outcome?: Promise<AllowedCallOutcome>;
+  /** The same for a call whose result the operator reads itself, so it hears of it only if cut off. */
+  ownOutcome?: Promise<AllowedCallOutcome>;
   signal?: AbortSignal;
 }) => Promise<boolean> | boolean) & {
   /**
