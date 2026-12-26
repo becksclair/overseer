@@ -1,6 +1,6 @@
 /** What can go wrong on any call, settled from what a reader answered. No model is called. */
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { assess } from "./live-awareness-eval.ts";
@@ -71,6 +71,9 @@ test("the owner's own words of the turn are not taken for asking again", () => {
   const own = { ...facts, spoken: [theirs(103_000, ASKED), ...facts.spoken.slice(1)] };
   const [once] = faultChecks(own, { ...none, ...held(4, 1) });
   expect(once?.status).toBe("pass");
+  // Their line can go on with the next turn, and so end after this one was routed.
+  const longer = { ...own, spoken: [{ ...own.spoken[0]!, until: 112_000 }, ...facts.spoken] };
+  expect(faultChecks(longer, { ...none, ...held(5, 1) })[0]?.status).toBe("pass");
 });
 
 test("an answer in a line she had begun before the question counts", () => {
@@ -218,13 +221,20 @@ test("a call is checked from its own log, what was said on it and what its work 
     quiet: [{ from: 120_000, to: 190_000, awaits: "kiosk" }],
     recallQueries: [],
   });
-  const turn = (session: string, startMs: number, acted = false, text = ASKED) => ({
+  const turn = (
+    session: string,
+    startMs: number,
+    acted = false,
+    text = ASKED,
+    heldBack?: string,
+  ) => ({
     type: "turn.routed",
     session,
     at: new Date(1_000 + startMs + 2_000).toISOString(),
     startMs,
     text,
     acted,
+    heldBack,
   });
   await save("brain.json", {
     // Recorded twice for one turn, and once for another call of the run. Nothing held the first
@@ -236,11 +246,14 @@ test("a call is checked from its own log, what was said on it and what its work 
       turn("this-call", 130_000, true, "Bye then."),
       turn("this-call", 140_000, false, "Send that"),
       turn("this-call", 140_000, true, "Send that, please."),
+      // Handed off, and then held back: the log calls that acted on too.
+      turn("this-call", 145_000, true, "What am I still waiting for?", "Answer that yourself."),
     ],
   });
   await save("daemon.log", "");
   await save("caller.json", []);
   const asked: Record<string, string> = {};
+  let skipping = false;
   network = spyOn(globalThis, "fetch").mockImplementation((async (
     _url: string,
     init: RequestInit,
@@ -252,7 +265,12 @@ test("a call is checked from its own log, what was said on it and what its work 
     const list = listed(request.text);
     asked[list] = request.input[0].content;
     const found = {
-      held: [{ turn: 1, request: true, answered: 0, again: 0 }],
+      held: skipping
+        ? []
+        : [
+            { turn: 1, request: true, answered: 0, again: 0 },
+            { turn: 2, request: false, answered: 0, again: 0 },
+          ],
       recited: [{ line: 2, draft: 1, words: "I'll be there." }],
       wrong: [],
     }[list as keyof Faults];
@@ -263,7 +281,9 @@ test("a call is checked from its own log, what was said on it and what its work 
 
   expect(await assess(folder, undefined, () => "invented")).toBe(1);
 
-  expect(asked.held).toStartWith(`Turns:\n1. (102.5 s) ${ASKED}\n\nSpoken`);
+  expect(asked.held).toStartWith(
+    `Turns:\n1. (102.5 s) ${ASKED}\n2. (145 s) What am I still waiting for?\n\nSpoken`,
+  );
   expect(asked.held).not.toContain("Bye then.");
   expect(asked.held).not.toContain("Send that");
   expect(asked.wrong).toContain("- (149 s) The key is at the kiosk.\n- (159 s) No line");
@@ -278,4 +298,12 @@ test("a call is checked from its own log, what was said on it and what its work 
   expect(await readFile(join(folder, "reconcile.md"), "utf8")).toContain(
     `the card to Nora reads "${CARD}"`,
   );
+
+  // A reading that skipped a turn is not kept, so that checking again asks once more.
+  const saved = join(folder, "faults.json");
+  expect(await Bun.file(saved).exists()).toBe(true);
+  await rm(saved);
+  skipping = true;
+  await assess(folder, undefined, () => "invented");
+  expect(await Bun.file(saved).exists()).toBe(false);
 });

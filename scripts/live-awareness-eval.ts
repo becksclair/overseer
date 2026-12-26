@@ -91,7 +91,12 @@ import {
   type AwarenessCheck,
   type AwarenessFacts,
 } from "./live-awareness-checks.ts";
-import { faultChecks, readFaults, type FaultFacts } from "./live-awareness-faults.ts";
+import {
+  faultChecks,
+  readEveryTurn,
+  readFaults,
+  type FaultFacts,
+} from "./live-awareness-faults.ts";
 import {
   chatMessages,
   jobChecks,
@@ -584,14 +589,19 @@ const exitCodeOf = (checks: readonly AwarenessCheck[]) =>
   exitCode(checks.map(({ status }) => (status === "fail" ? 1 : status === "invalid" ? 2 : 0)));
 
 /** A model's reading of a sitting. It is kept, so that checking again costs nothing. */
-async function readOnce<T>(path: string, read: () => Promise<T>): Promise<T> {
+async function readOnce<T>(
+  path: string,
+  read: () => Promise<T>,
+  /** A reading that this refuses is used and not kept, so that it is asked again. */
+  complete: (value: T) => boolean = () => true,
+): Promise<T> {
   const saved = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return undefined;
   });
   if (saved !== undefined) return JSON.parse(saved) as T;
   const value = await read();
-  await writeFile(path, JSON.stringify(value, null, 2) + "\n");
+  if (complete(value)) await writeFile(path, JSON.stringify(value, null, 2) + "\n");
   return value;
 }
 
@@ -708,17 +718,19 @@ function heldTurns(brain: string, sessionId: string, startedAt: number) {
       startMs: number;
       text?: string;
       acted?: boolean;
+      heldBack?: string;
     }[];
   };
   const turns = new Map<number, { routed: number; text: string; acted: boolean }>();
-  // A turn that went on is routed again, and words acted on once stay acted on.
-  for (const { type, session, at, startMs, text, acted } of log) {
+  // A turn that went on is routed again, and words acted on once stay acted on. The log counts a
+  // handoff as acted on even when it was then held back, and a goodbye too, which the reader knows.
+  for (const { type, session, at, startMs, text, acted, heldBack } of log) {
     if (type !== "turn.routed" || session !== sessionId) continue;
     const before = turns.get(startMs);
     turns.set(startMs, {
       routed: Date.parse(at) - startedAt,
       text: text || (before?.text ?? ""),
-      acted: Boolean(acted || before?.acted),
+      acted: Boolean((acted && !heldBack) || before?.acted),
     });
   }
   return [...turns].flatMap(([at, { routed, text, acted }]) =>
@@ -1067,7 +1079,11 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
   };
   const faults = faultChecks(
     faultFacts,
-    await readOnce(join(folder, "faults.json"), () => readFaults(key, faultFacts, spent)),
+    await readOnce(
+      join(folder, "faults.json"),
+      () => readFaults(key, faultFacts, spent),
+      (read) => readEveryTurn(faultFacts, read),
+    ),
   );
   checks.push(...faults);
   // For whoever compares a verdict with what happened, since a card cannot be heard.
