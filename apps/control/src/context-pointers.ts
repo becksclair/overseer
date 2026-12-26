@@ -19,7 +19,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { hasSourceLabels, holdsOutsideText, labelPointer, parseSources } from "./source-labels.ts";
+import { asOutside, hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -1361,39 +1361,52 @@ function untrustedTagFor(trust: ContextPointerTrust): string {
   return "";
 }
 
-type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
+export type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
+const isRecap = (kind: ContextPointerKind) => kind === "episode" || kind === "live_fork";
 /**
  * A recap of a call with the owner that says what it draws on. Naming that tells more than calling
  * the whole recap untrusted. It is still opened inside a fence.
  */
 export const isNamedRecap = ({ kind, trust, sources }: Origin): boolean =>
-  (kind === "episode" || kind === "live_fork") &&
-  trust !== "fenced_phone_caller" &&
-  sources !== undefined &&
-  areNamed(sources);
+  isRecap(kind) && trust !== "fenced_phone_caller" && sources !== undefined && areNamed(sources);
 
-const kindsOf = (sources: Sources) =>
-  [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
 const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
-  en: "may repeat something from outside whose source was not recorded",
-  "es-ES": "puede repetir algo de fuera cuya fuente no quedó registrada",
+  en: "may repeat something from outside that is not named here",
+  "es-ES": "puede repetir algo de fuera que no se nombra aquí",
 };
+/** Of a recap the sources that were read on its call, without those that the call only held. */
+const readOnCall = ({ kind, trust, sources }: Origin): Origin => ({
+  kind,
+  trust,
+  sources:
+    isRecap(kind) && sources && areNamed(sources)
+      ? sources.filter(({ isCarried }) => !isCarried)
+      : sources,
+});
 /**
- * What a recap draws on, as far as it can say. One can be outside text without naming anything
- * outside, because its call was told more than its labels hold, and then it says that instead.
+ * What a recap draws on, as far as it can say. Nearly every call is given a calendar and what the
+ * last calls drew on, so naming all that would say the same of each recap. One that is outside text
+ * only through what its call was given says no more than that.
  */
 const originsOf = (pointer: Origin, locale: VoiceLocale): string[] => {
-  const sources = pointerSources(pointer);
-  const kinds = kindsOf(sources);
-  const isUnexplained =
-    isNamedRecap(pointer) && isUntrustedPointerTrust(pointer.trust) && !holdsOutsideText(sources);
-  return [...(kinds ? [`from ${kinds}`] : []), ...(isUnexplained ? [UNNAMED_OUTSIDE[locale]] : [])];
+  const sources = pointerSources(readOnCall(pointer));
+  if (!areNamed(sources))
+    return isUntrustedPointerTrust(pointer.trust) ? [UNNAMED_OUTSIDE[locale]] : [];
+  const kinds = new Set(sources.map(({ kind }) => kind));
+  const isUnnamed = kinds.delete("outside");
+  return [
+    ...(kinds.size > 0 ? [`from ${[...kinds].join(", ")}`] : []),
+    ...(isUnnamed ? [UNNAMED_OUTSIDE[locale]] : []),
+  ];
 };
-/** What follows the words of a recap that draws on something outside. */
-export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string => {
-  const origins = isNamedRecap(pointer) ? originsOf(pointer, locale) : [];
+/** What follows the words of a recap that draws on something outside, where no tag marks it. */
+export const recapNote = (pointer: Origin, locale: VoiceLocale): string => {
+  const origins = originsOf(pointer, locale);
   return origins.length ? ` (${origins.join("; ")})` : "";
 };
+/** The same where a recap that names no sources has the tag of outside text. */
+export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string =>
+  isNamedRecap(pointer) ? recapNote(pointer, locale) : "";
 
 function formatHotPointerLine(
   pointer: ContextPointer,
@@ -1513,11 +1526,12 @@ const TITLED_KINDS: ReadonlySet<ContextPointerKind> = new Set([
  * What a pointer draws on. One from before labels keeps the rule of its trust. One written since
  * can say that it is unknown, and then it is.
  */
-export const pointerSources = ({
-  sources,
-  trust,
-}: Pick<ContextPointer, "sources" | "trust">): Sources =>
-  sources ?? (isUntrustedPointerTrust(trust) ? "unknown" : []);
+export const pointerSources = ({ kind, sources, trust }: Origin): Sources => {
+  if (!isUntrustedPointerTrust(trust)) return sources ?? [];
+  const known = sources ?? "unknown";
+  // A recap can be outside text through what its call was told, which its labels do not name.
+  return isRecap(kind) ? asOutside(known) : known;
+};
 
 /** One of the owner's own that was written as unknown. */
 export const saysUnknown = ({ sources, trust }: ContextPointer) =>

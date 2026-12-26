@@ -58,7 +58,7 @@ export type CallEpisodeTurnInput = {
 };
 
 export type CallEpisodeTaskInput = {
-  /** What it said is kept from the recap, which has its title and status only. */
+  /** What it was about is kept from the recap, which has its status only. */
   isHidden?: boolean;
   status: string;
   title?: string;
@@ -136,7 +136,7 @@ function sanitizeEpisodeTasks(
   for (const task of tasks ?? []) {
     const title = task.title && isEligibleEpisodeText(task.title) ? task.title : undefined;
     const summary = task.summary && isEligibleEpisodeText(task.summary) ? task.summary : undefined;
-    if (!title && !summary) continue;
+    if (!title && !summary && !task.isHidden) continue;
     clean.push({
       status: task.status,
       ...(title ? { title } : {}),

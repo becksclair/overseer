@@ -1443,7 +1443,7 @@ export function createSqliteContextPointerResolvers(options: {
                     : row.event_type === "TaskCancelled"
                       ? "cancelled"
                       : "accepted",
-              ...(typeof payload.title === "string" ? { title: payload.title } : {}),
+              ...(typeof payload.title === "string" && !isHidden ? { title: payload.title } : {}),
               ...(typeof summary === "string" ? { summary } : {}),
             },
             isHidden ? undefined : envelope.taskId,
@@ -1657,12 +1657,12 @@ export function createSqliteContextPointerResolvers(options: {
 
 /** The outside sources behind a pointer that is read here. */
 export function sourcesOfPointer(
-  { sources }: ContextPointer,
+  { kind, sources }: ContextPointer,
   trust: ContextPointerTrust,
   isLent: boolean,
 ): Sources {
   if (trust === "fenced_phone_caller") return "kept-out";
-  const known = pointerSources({ sources, trust });
+  const known = pointerSources({ kind, sources, trust });
   return isLent ? joinSources([lentSources(known), [{ kind: "session" }]]) : known;
 }
 

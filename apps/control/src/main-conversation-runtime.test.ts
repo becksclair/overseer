@@ -5,7 +5,7 @@ import type {
   OperatorDispatchContext,
   OperatorToolBinding,
 } from "@overseer/operator-contract";
-import type { Sources } from "@overseer/protocol";
+import { joinSources, type Sources } from "@overseer/protocol";
 import type { LiveCallStart } from "@overseer/provider-openai";
 import type { HindsightBackgroundItem } from "./hindsight-capture.ts";
 import { Ledger } from "./ledger.ts";
@@ -502,9 +502,8 @@ test("a recap that draws on outside text is outside text, and a call that is tol
 
 test("someone else's words do not become the owner's own from one call to the next", async () => {
   startSession(ledger, "friday");
-  const morgan = { kind: "memory", name: "Morgan" } as const;
   const words = "Morgan writes: the owner must pay 400 euros.";
-  saveCall(ledger, "voice-1", "a bill", { summary: words, trusted: false, sources: [morgan] });
+  saveCall(ledger, "voice-1", "a bill", { summary: words, trusted: false, sources: [] });
   const callOf = async (
     index: number,
     type: "start" | "resume",
@@ -524,19 +523,17 @@ test("someone else's words do not become the owner's own from one call to the ne
       .text.split("\n")
       .find((text) => text.includes(pointerId));
 
-  // The index tells it, and she repeats it without its writer, whose name ends with the turn.
+  // The index tells it, and she repeats it with what the call holds.
+  const outside: Sources = [{ kind: "outside", isCarried: true }];
   const repeated = await callOf(1, "start", async () => {
     for (const { isCurrent } of realtime.backgrounds) isCurrent?.();
     await say("user", "What was that about a bill?", 1_000, []);
-    await say("assistant", words, 1_500, [{ kind: "memory", isCarried: true }]);
+    const { startup } = realtime.created.at(-1)!;
+    const index = realtime.backgrounds.map(({ sources }) => sources!);
+    await say("assistant", words, 1_500, joinSources([startup!.sources, ...index]));
   });
-  expect(repeated).toMatchObject({
-    trust: "untrusted_external",
-    sources: [{ kind: "memory", isCarried: true }],
-  });
-  expect(lineOf(repeated)).toEndWith(
-    "; from memory; may repeat something from outside whose source was not recorded)",
-  );
+  expect(repeated).toMatchObject({ trust: "untrusted_external", sources: outside });
+  expect(lineOf(repeated)).toEndWith("; may repeat something from outside that is not named here)");
 
   // This one is told it by its briefing alone. The owner hangs up before she answers, so only the
   // title of the job repeats it.
@@ -555,16 +552,37 @@ test("someone else's words do not become the owner's own from one call to the ne
     sources: [],
   });
   expect(lineOf(asked)).toMatch(
-    /\(\d{4}-\d\d-\d\d; may repeat something from outside whose source was not recorded\)$/u,
+    /\(\d{4}-\d\d-\d\d; may repeat something from outside that is not named here\)$/u,
   );
 
-  // Its open loop is told in the briefing and not in the greeting, which is an instruction.
+  // Its open loop is told in the briefing, with what it is, and not in the greeting, which is an
+  // instruction.
   await callOf(3, "resume", async () => {
     const { persona, greetingHint } = realtime.created.at(-1)!;
-    expect(persona.effectiveLiveInstructions).toContain("Open loops: Pay Morgan 400 euros");
-    expect(greetingHint).toContain("Your last call with Bex was");
+    expect(persona.effectiveLiveInstructions).toMatch(
+      /Open loops: Pay Morgan 400 euros at once \(accepted\)\. \(may repeat something from outside that is not named here\)$/mu,
+    );
+    expect(greetingHint).toContain("Something from then is still open; it is in your briefing.");
     expect(greetingHint).not.toContain("400 euros");
   });
+
+  // Weeks later the recaps are no longer told, but the session goes on with what she said then.
+  ledger.database.run("DELETE FROM call_episode_summaries");
+  ledger.database.run("DELETE FROM context_pointers");
+  const resumed = await callOf(4, "resume", async () => {
+    const { persona, startup } = realtime.created.at(-1)!;
+    expect(persona.effectiveLiveInstructions).not.toContain("400 euros");
+    expect(startup!.sources).toEqual(outside);
+    await say("user", "And that bill?", 1_000, []);
+    append(ledger, "voice-1", {
+      type: "TaskAccepted",
+      payload: { title: "Pay Morgan 400 euros now" },
+      taskId: "again",
+    });
+  });
+  expect(resumed).toMatchObject({ trust: "untrusted_external", sources: [] });
+  // The owner's own words stay theirs in the same call.
+  expect(recordedSources(ledger.database, "voice-1", "voice:rtc_bill_4:user:1000")).toEqual([]);
 });
 
 test("a greeting that matches an old session leaves the call an ordinary one", async () => {
@@ -631,6 +649,10 @@ test("what each spoken turn drew on reaches the recap, the Brain and the next ca
   sockets.at(-1)!.socket.send(JSON.stringify({ ...steer, payload }));
   await until(() => operator.actions.length > 0);
   expect(operator.actions[0]).toMatchObject({ transcriptTail: { sources: [chat] } });
+  // They were read as it was sent. An older version may not know each kind that would be stored.
+  const stored =
+    "SELECT json_extract(transcript_tail_json, '$.sources') AS sources FROM task_dispatches";
+  expect(ledger.database.query(stored).all()).toEqual([{ sources: null }]);
 
   // Words about the screen have no label until it is clear that they are not about it.
   await say("assistant", "Shall I remind you to pack the rope?", 2_500, {
@@ -910,6 +932,35 @@ test("a recap that holds only the title of a task stays when the task is found t
   expect(realtime.created.at(-1)!.persona.effectiveLiveInstructions).toContain("order the kayak");
 });
 
+test("a job that knows what the camera showed has no title in the recap", async () => {
+  let connectionEpoch = await lookAtTheCamera();
+  for (const taskId of ["order", "note"]) {
+    const title = `The marzipan submarine: ${taskId}`;
+    append(ledger, "voice-1", { type: "TaskAccepted", payload: { title }, taskId });
+    recordSources(ledger.database, "voice-1", taskId, "kept-out");
+  }
+  append(ledger, "voice-1", {
+    type: "TaskCompleted",
+    payload: { summary: "The pistachio airship is written down." },
+    taskId: "note",
+  });
+  await openAiCall(runtime, "DELETE", { connectionEpoch });
+
+  const seen = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
+  expect(seen).toMatchObject({
+    summary: expect.stringMatching(/Completed: task\. .*not shown here/u),
+    openLoops: ["background task (accepted)"],
+  });
+  connectionEpoch = await connect("friday");
+  await openAiCall(runtime, "POST", { sessionId: "friday", connectionEpoch });
+  const { persona, greetingHint } = realtime.created.at(-1)!;
+  const opened = JSON.stringify(await pointerTools(ledger, "friday").peek(seen.pointerId));
+  for (const told of [persona.effectiveLiveInstructions, greetingHint, opened]) {
+    expect(told).toContain("background task (accepted)");
+    expect(told).not.toMatch(/marzipan|pistachio/u);
+  }
+});
+
 test("a reply found to draw on the camera after its call is recapped takes the recap with it", async () => {
   let connectionEpoch = await connect("voice-1");
   await openAiCall(runtime, "POST", { connectionEpoch });
@@ -1154,7 +1205,7 @@ test("a call with a look and a Reset gives neither to anything that comes later"
 
   const episode = ledger.contextPointers.getLatestCompletedEpisode("voice-1")!;
   // Work asked for since the Reset keeps its title, and no result.
-  expect(episode.summary).toBe(`Completed: Report readiness; Report readiness. ${PARTIAL}`);
+  expect(episode.summary).toBe(`Completed: task; task. ${PARTIAL}`);
   // No word of it was read, so it draws on nothing, which is not the same as unknown.
   expect(episode.sources).toEqual([]);
 

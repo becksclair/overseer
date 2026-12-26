@@ -4748,7 +4748,13 @@ export class Ledger {
             taskId,
             command.connectionEpoch,
             command.payload.instruction,
-            transcriptTail ? JSON.stringify(transcriptTail) : null,
+            // Its labels are read again with its turns. An older version may not know each of them.
+            transcriptTail
+              ? JSON.stringify({
+                  ...transcriptTail,
+                  ...(transcriptTail.from && { sources: undefined }),
+                })
+              : null,
             queued ? "queued" : "pending",
             completedAt,
             completedAt,

@@ -62,9 +62,18 @@ export type RecallPage = {
   };
 };
 
+/** What a memory draws on outside. The record of someone else does, whatever it drew on itself. */
+export const claimSources = ({
+  sources = [],
+  sourceAuthor,
+}: Pick<Claim, "sources" | "sourceAuthor">): readonly SourceLabel[] => [
+  ...sources,
+  ...(sourceAuthor ? [{ kind: "outside" as const, name: sourceAuthor }] : []),
+];
+
 /** What an answer that uses these memories draws on. */
-export const recalledSources = (results: readonly Pick<Claim, "sources">[]) =>
-  joinSources([[{ kind: "memory" }], ...results.map(({ sources }) => sources ?? [])]);
+export const recalledSources = (results: readonly Pick<Claim, "sources" | "sourceAuthor">[]) =>
+  joinSources([[{ kind: "memory" }], ...results.map(claimSources)]);
 
 // The binding has no model token allowance. Bound each serialized page, including
 // Brain's fence and escaping, and keep the remainder in this dispatch only.

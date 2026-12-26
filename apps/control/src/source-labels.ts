@@ -71,11 +71,16 @@ export const lentSources = (sources: Sources): Sources =>
 const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
 /**
  * Whether its labels say that it can hold the words of someone other than the owner. Their memory
- * and their other sessions are the owner's own. What someone else wrote there is not always named,
- * so a text without such labels is the owner's own only if its trust says so too.
+ * and their other sessions are the owner's own. What someone else wrote there has `outside` too.
  */
 export const holdsOutsideText = (sources: Sources): boolean =>
   areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+/**
+ * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
+ * these, so they say it too.
+ */
+export const asOutside = (sources: Sources): Sources =>
+  areNamed(sources) && !holdsOutsideText(sources) ? [...sources, { kind: "outside" }] : sources;
 
 /** Recaps of calls with the owner that turn out to hold the words of someone else. */
 const MARK_OUTSIDE = `
@@ -109,8 +114,12 @@ export function ambientSources(
   // A report always says what it draws on. One from before labels does not.
   if (source === "results") return joinSources(items.map(({ sources = "unknown" }) => sources));
   if (source === "episodes" && hasSourceLabels(database)) {
-    const recap = database.query<{ sources: string | null; isOwn: number }, [string, string]>(`
-      SELECT sources, parent_session_id = ? AS isOwn FROM context_pointers
+    const recap = database.query<
+      { sources: string | null; isOutside: number; isOwn: number },
+      [string, string]
+    >(`
+      SELECT sources, trust != 'owner_memory' AS isOutside, parent_session_id = ? AS isOwn
+      FROM context_pointers
       WHERE kind IN ('episode', 'live_fork') AND ref_id = ?
     `);
     return joinSources(
@@ -118,8 +127,9 @@ export function ambientSources(
         const found = recap.get(sessionId, key);
         // The owner's own recaps never ended the capture of replies, so one from before labels,
         // which says nothing, does not either. One written since can say that it is unknown.
-        if (!found || found.sources === null) return [];
-        const sources = parseSources(found.sources);
+        if (!found) return [];
+        const known = found.sources === null ? [] : parseSources(found.sources);
+        const sources = found.isOutside ? asOutside(known) : known;
         return found.isOwn ? sources : lentSources(sources);
       }),
     );
@@ -262,8 +272,9 @@ export const callOf = (database: Database, sessionId: string, leg: string): stri
  * What a model that reads after a call does not get, as it may repeat what a camera, a screen or
  * another private source showed: a spoken reply, or what a task said about its work, that is
  * `kept-out`. What nobody recorded anything for, as before there were labels, is told as before.
- * The request and the title stay, and the owner's own history keeps every word. The call that goes
- * on, `currentCallId`, keeps what it said.
+ * The request and the title stay, and the owner's own history keeps every word. A recap leaves the
+ * title out too, because her voice wrote it and other sessions read it. The call that goes on,
+ * `currentCallId`, keeps what it said.
  */
 
 /** Whether the replies, summary and other words of a task are kept from such a reader. */
