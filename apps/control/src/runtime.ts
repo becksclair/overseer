@@ -120,7 +120,7 @@ import {
 import { recordedVoice } from "./call-voice.ts";
 import type { Opened } from "./leg-reads.ts";
 import type { OpenCall } from "./hindsight-live.ts";
-import { callLegs, CallRecords, type Told, type Unheard } from "./call-records.ts";
+import { callLegs, CallRecords, clearUnheard, type Told, type Unheard } from "./call-records.ts";
 import { partsTold, stillUnheard, withoutParts } from "./still-unheard.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 import {
@@ -1095,6 +1095,11 @@ export type OperatorRuntimeOptions = Omit<
       onHeard?: (states: readonly HeardState[]) => void;
       onTold?: () => void;
     }): Promise<"held_back" | "dropped" | void>;
+    /** A result that the device of the call gives her itself. */
+    followLateResult?(
+      call: { voiceSessionId: string; providerSessionId: string },
+      result: StillUnheard["answers"][number],
+    ): void;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
     requestCallEnd?(
@@ -2220,7 +2225,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     retryHangup?: () => Promise<void>;
     startedAtIso: string;
     /** What ended while the call was being set up: typed there, or asked for on another device. */
-    endings?: { task: ActiveTask; event: EventEnvelope }[];
+    endings?: {
+      task: ActiveTask;
+      event: EventEnvelope;
+      /** What the call starts with says so already. */
+      isInStart?: boolean;
+    }[];
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   // A final DELETE can overtake a POST whose body is still arriving. A resume
@@ -2764,6 +2774,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
 
       const connection = openAiConnections.get(sessionId);
+      if (intent && intent.voiceCallId !== connection?.voiceCallId)
+        endedAway(sessionId, intent.voiceCallId);
       if (connection && (connection.state !== "closed" || connection.pendingMediaReplacement))
         closeOpenAiConnection(sessionId, connection, false);
       else if (creation) settleOnHangup(sessionId);
@@ -3819,10 +3831,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   const taskTrustTier = ({ sessionId, commandId }: TaskDispatch): TrustTier =>
     ledger.isAskedByCaller(commandId) ? "external_phone" : sessionTrustTier(sessionId);
+  const hasRules = (sessionId: string) =>
+    sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId);
   const ownerRules = (sessionId: string) =>
-    sessionTrustTier(sessionId) === "owner" && !isPhoneCallSessionId(sessionId)
-      ? ledger.standingInstructions.prompt()
-      : undefined;
+    hasRules(sessionId) ? ledger.standingInstructions.prompt() : undefined;
   const ambientGuidance = (id: string) => {
     if (options.liveContextEnabled === false || !isPrivatePersona(id)) return "";
     return (
@@ -4407,7 +4419,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (!unheard) return none;
       const lead = controlPrompts(sessionLocale(sessionId)).leftToVoice;
       const answers = stillUnheard(ledger.database, { sessionId, callId }, unheard).map(
-        ({ kind, id, event, turns, states }) => {
+        ({ kind, id, event, turns, states, isLate }) => {
           const isPartOnly = kind === "parts";
           const task = event.taskId ?? "";
           const told = isPartOnly ? [] : partsTold(ledger.database, sessionId, task, unheard);
@@ -4419,6 +4431,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 }
               : normalizedTerminalOutput(ledger, withoutParts(event, told), lead);
           return Object.assign(withNotesToHer(sessionId, output, [event.payload]), {
+            id: isLate ? id : undefined,
             sources: recordedSources(ledger.database, sessionId, task),
             request: event.commandId && requestOf(event.commandId),
             turns,
@@ -4441,6 +4454,23 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       options.onError?.(error);
       return none;
     }
+  };
+
+  /** The call hung up while it had no connection, so none was closed for it. */
+  const endedAway = (sessionId: string, callId: string) =>
+    succeeds(() => callRecords.forgetUnheard(sessionId, callId));
+
+  /** Late results that the device of this call has just taken, to give them to her itself. */
+  const followLateResults = (sessionId: string) => {
+    const connection = openAiConnections.get(sessionId);
+    if (connection?.state !== "ready") return;
+    const { providerSessionId } = connection;
+    for (const answer of stillUnheardOn(sessionId, callIdForUsage(connection)).answers)
+      if (answer.id !== undefined)
+        options.openAiRealtime?.followLateResult?.(
+          { voiceSessionId: sessionId, providerSessionId },
+          answer,
+        );
   };
 
   /**
@@ -4708,14 +4738,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (creation) (creation.endings ??= []).push({ task, event });
       return;
     }
-    const sources = recordedSources(ledger.database, sessionId, task.taskId);
-    const isPrivate =
-      !areNamed(sources) ||
+    const sourcesNow = () => recordedSources(ledger.database, sessionId, task.taskId);
+    const isPrivateNow = () =>
+      !areNamed(sourcesNow()) ||
       isVisualTask(task) ||
       task.ingestionPolicy === "exclude" ||
       (isHere
         ? service.isWithheldTask(sessionId, task.taskId)
         : service.showsTask(sessionId, task.taskId) !== true);
+    const sources = sourcesNow();
+    const isPrivate = isPrivateNow();
     const prompts = controlPrompts(sessionLocale(voiceSessionId));
     const outcome = normalizedTerminalOutput(ledger, event, prompts.leftToVoice);
     const leftToHer = [...(task.notesInChat ?? [])]
@@ -4737,6 +4769,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       restsOn: isPrivate ? NOTHING : cardWork(task, voiceSessionId),
       bare: true,
       isMinor: true,
+      // It can wait, and the chat can be withheld meanwhile. Without its words it may always go.
+      isCurrent: () => isPrivate || !isPrivateNow(),
     });
   };
 
@@ -5224,7 +5258,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (lane.work?.kind === "context") lane.abort?.abort();
     }
     options.openAiRealtime?.forgetConversation?.(sessionId);
-    succeeds(() => callRecords.clearUnheard(sessionId));
+    // The Reset cleared this as it was written. The gateway has just named each of them again.
+    succeeds(() => clearUnheard(ledger.database, sessionId));
     clearDiagnostics(sessionId);
     // A call that is in Analysis Mode stays in it, with a Brain that was asked nothing yet.
     if (connection && options.analysisMode && analysisCoordinator?.isActive(sessionId)) {
@@ -8376,41 +8411,74 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
   /**
    * Tells the calls that are up what a request has verifiably done, although it goes on. It is
-   * silent: she has it when they ask, and the result of the request still comes.
+   * silent: she has it when they ask, and the result of the request still comes. With
+   * `startedCall`, only that call is told, of what was done before it.
    */
-  const noteWorkDone = (done: WorkDone) => {
+  const noteWorkDone = (done: WorkDone, startedCall?: string) => {
     const key = doneKey(done);
-    const task = ledger.taskDispatchForCommand(done.commandId);
+    const { sessionId, commandId, what } = done;
+    const task = ledger.taskDispatchForCommand(commandId);
     // One that has ended can still finish what it was at. No later call needs to hear of that.
     if (task && !task.completedAt) doneSoFar.set(key, done);
     const isPrivate = () =>
-      !areNamed(recordedSources(ledger.database, done.sessionId, done.taskId)) ||
-      service.isWithheldTask(done.sessionId, done.taskId) ||
+      !areNamed(recordedSources(ledger.database, sessionId, done.taskId)) ||
+      service.isWithheldTask(sessionId, done.taskId) ||
       (!!task && (isVisualTask(task) || task.ingestionPolicy === "exclude"));
-    for (const call of callsForCard({ ...done, approvalId: key, state: "done" })) {
-      const { voiceSessionId, connection } = call;
-      const isHere = voiceSessionId === done.sessionId;
+    const mayHearOfIt = (voiceSessionId: string, { sessionChannel }: OpenAiConnection) => {
+      // Every call that has the rules is given each change of them, whatever else was read for it.
+      if (what.kind === "rule") return sessionChannel === "standard" && hasRules(voiceSessionId);
       // What they asked for on this call is told there in any case, as its result will be.
-      const isCurrent = () =>
-        (isHere && !ledger.isTyped(done.commandId)) ||
-        (!isPrivate() && (isHere || service.showsTask(done.sessionId, done.taskId) === true));
-      if (!isCurrent()) continue;
-      options.openAiRealtime?.noteWatch?.({
+      if (voiceSessionId === sessionId)
+        return isOwnersSession(sessionId) && (!ledger.isTyped(commandId) || !isPrivate());
+      return (
+        isOwnersPart(voiceSessionId) &&
+        isOwnersPart(sessionId) &&
+        !isPrivate() &&
+        service.showsTask(sessionId, done.taskId) === true
+      );
+    };
+
+    for (const [voiceSessionId, connection] of openAiConnections) {
+      if (!takesNews(connection) || (startedCall ?? voiceSessionId) !== voiceSessionId) continue;
+      const prompts = controlPrompts(sessionLocale(voiceSessionId));
+      const aboutIt = {
         voiceSessionId,
         providerSessionId: connection.providerSessionId,
         key,
-        brief: controlPrompts(sessionLocale(voiceSessionId)).workDoneBrief(done.what),
-        sources: joinSources([
-          cardSources(done, voiceSessionId),
-          // Anyone can have named the thread.
-          ...(done.what.kind === "thread" ? [from("coding")] : []),
-        ]),
-        restsOn: cardWork(done, voiceSessionId),
         bare: true,
         // A request that does much must not push out how a card stands.
         isMinor: true,
-        isCurrent,
-      });
+      };
+      const isCurrent = () => done.stillHolds() && mayHearOfIt(voiceSessionId, connection);
+      if (isCurrent()) {
+        const isRule = what.kind === "rule";
+        options.openAiRealtime?.noteWatch?.({
+          ...aboutIt,
+          brief: prompts.workDoneBrief(what),
+          // Rules have no label on a call, which has them all as they are.
+          sources: isRule
+            ? []
+            : joinSources([
+                cardSources(done, voiceSessionId),
+                // Anyone can have named the thread.
+                ...(what.kind === "thread" ? [from("coding")] : []),
+              ]),
+          restsOn: isRule ? NOTHING : cardWork(done, voiceSessionId),
+          isCurrent,
+        });
+        continue;
+      }
+      // She may not hear what became of it, but must not go by what she was told of it before.
+      const reach = startedCall
+        ? undefined
+        : options.openAiRealtime?.reachOf?.(voiceSessionId, key);
+      if (reach && reach.state !== "waiting")
+        options.openAiRealtime?.noteWatch?.({
+          ...aboutIt,
+          brief: prompts.doneNoLongerHolds,
+          sources: [],
+          restsOn: NOTHING,
+        });
     }
   };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
@@ -8604,7 +8672,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         if (change.state === "waiting") jobAlerts.changed(change.sessionId, change.taskId);
         noteApprovalCard(change);
       },
-      onWorkDone: noteWorkDone,
+      onWorkDone: (done) => noteWorkDone(done),
       onCardsMoved(waiting) {
         for (const change of waiting) noteApprovalCard(change, true);
       },
@@ -8859,6 +8927,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       prepareSession,
       beforeReset,
       afterReset,
+      onDeliveriesTaken: followLateResults,
       ...(btwCoordinator && btwConfig
         ? {
             btw: {
@@ -9481,12 +9550,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               }
               const readTyped = (allowOutside: boolean) => {
                 if (!ambient || analysisSwap || !canPeekContext(sessionId)) return;
-                // This reads what was typed elsewhere as it is now, with the answers so far.
-                creation.endings = creation.endings?.filter(
-                  ({ task }) => task.sessionId === sessionId || !ledger.isTyped(task.commandId),
-                );
+                let read: ReturnType<typeof readTypedElsewhere>;
                 try {
-                  return readTypedElsewhere(ledger.database, {
+                  read = readTypedElsewhere(ledger.database, {
                     sessionId,
                     locale: personaLanguage(persona),
                     timeZone: callDevice?.timeZone ?? options.ownerClock?.timeZone,
@@ -9497,6 +9563,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   // The call starts without it.
                   options.onError?.(error);
                 }
+                // It leaves out some chats, and has each request in it as it is now.
+                for (const ending of creation.endings ?? [])
+                  ending.isInStart =
+                    read?.tellsOf(ending.task.sessionId, ending.task.taskId) === true;
+                return read;
               };
               let typed = readTyped(true);
               const readCallers = () =>
@@ -9955,13 +10026,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (!analysisSwap && !recoveringMediaConnection)
                 recallApprovalCards(sessionId, connection);
               // What goes on has done this before the call. One that has it is not given it twice.
-              if (!analysisSwap) for (const done of doneSoFar.values()) noteWorkDone(done);
+              if (!analysisSwap)
+                for (const done of doneSoFar.values()) noteWorkDone(done, sessionId);
               // A card can have come up before the call, or on the connection before this one.
               if (analysisSwap !== "enter") service.retellWaitingCards(sessionId);
-              for (const { task, event } of creation.endings ?? [])
+              for (const { task, event, isInStart } of creation.endings ?? [])
                 if (
-                  task.sessionId !== sessionId ||
-                  event.sequence > captured.snapshot.capturedThroughSequence
+                  task.sessionId === sessionId
+                    ? event.sequence > captured.snapshot.capturedThroughSequence
+                    : !isInStart
                 )
                   noteEndingOn(sessionId, task, event);
               if (
@@ -10141,7 +10214,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             const intent = androidCallIntents.get(sessionId);
             const target = creation?.owner ?? connection;
             // A phone can retry its saved final hangup after the daemon has restarted.
-            if (voiceCallId && !reason && !target && !intent) return { closed: false };
+            if (voiceCallId && !reason && !target && !intent) {
+              endedAway(sessionId, voiceCallId);
+              return { closed: false };
+            }
             const ownsTarget = target
               ? voiceCallId === target.voiceCallId
               : !voiceCallId && !intent;
@@ -10169,7 +10245,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 : connectionEpoch;
             ledger.assertCurrentConnection(sessionId, "openai", epoch);
             const endingIntent = ownsIntent && !reason && !intent.ended;
-            if (endingIntent) intent.ended = true;
+            if (endingIntent) {
+              intent.ended = true;
+              if (!ownsTarget) endedAway(sessionId, intent.voiceCallId);
+            }
             if (reason && ownsIntent) {
               if (intent.ended) {
                 if (connection?.state === "ready" && connection.endingReason) {

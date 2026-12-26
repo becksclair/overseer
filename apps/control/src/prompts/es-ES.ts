@@ -111,7 +111,7 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       conversation,
       "Busca lo que ayudaría en esta conversación sobre lo último que mencionó: su memoria a largo plazo, calendario, notas (incluido Now.md), correo y mensajes, proyectos o hilos activos, o internet. Incluye aquello hacia lo que probablemente gire la charla: planes relacionados, decisiones previas, personas o preferencias, otros regalos o compras, tareas pendientes y sus fechas.",
       "Solo lectura. No envíes, respondas, crees, cambies, compartas ni borres nada, y no hagas preguntas.",
-      "La conversación viene de reconocimiento de voz, así que los nombres pueden estar mal transcritos («Emma» por «Inma»): busca también por lo que se dice de ellos (un cumpleaños, un regalo, un viaje) y por grafías parecidas.",
+      "La conversación viene de reconocimiento de voz, así que los nombres pueden estar mal transcritos («Emma» por «Irma»): busca también por lo que se dice de ellos (un cumpleaños, un regalo, un viaje) y por grafías parecidas.",
       "Si lo que ibas a informar ya está en tus respuestas anteriores de este hilo, responde exactamente: Nothing relevant",
       "Nunca informes de plugins ausentes, integraciones sin conectar, herramientas no disponibles ni de lo que no pudiste consultar. Si no encuentras hechos concretos y verificados, responde exactamente: Nothing relevant",
       'Responde en español con como máximo cinco líneas. Cada línea es un hecho de como máximo veinte palabras, con nombres, fechas y cifras exactas, acabando con su fuente entre paréntesis, como "(calendario)" o "(Obsidian: Cumpleaños.md)". Sin introducción, sin consejos, sin prosa. Si no aparece nada útil, responde exactamente: Nothing relevant',
@@ -192,6 +192,8 @@ export const ES_ES_CONTROL_PROMPTS: ControlPrompts = {
       (_, name) =>
         `Ya está hecho con seguridad, mientras seguía en marcha la petición a la que pertenece: ${doneInWords(done, name)}. Esto no dice nada del resto de esa petición. Su resultado puede volver a nombrarlo: si para entonces ya se lo has contado, no es una novedad.`,
     ),
+  doneNoLongerHolds:
+    "Una de las cosas que en esta llamada te han dado por hechas se ha cambiado o quitado después. Lo que ha sido de ella forma parte de algo privado, así que no se te dice cuál es ni cómo está. Antes de decir cómo está cualquiera de ellas, haz que se compruebe o di que puede haber cambiado.",
   endingBrief: ({
     askedOn,
     request,

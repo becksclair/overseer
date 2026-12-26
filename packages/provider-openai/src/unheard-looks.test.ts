@@ -559,6 +559,18 @@ describe.each([...KINDS])("what came back from a look (%s)", (kind) => {
     expect(reports.at(-1)).toEqual([]);
   });
 
+  test.each([
+    ["one that is still being taken", false],
+    ["one whose answer she has", true],
+  ])("stays reported as open once the connection has ended (%s)", async (_, answersLate) => {
+    const reports: unknown[] = [];
+    const onLooks = (_call: unknown, looks: readonly unknown[]) => void reports.push(looks.length);
+    const c = await call(kind, { answersLate, onLooks });
+    void c.gateway.closeCall(SESSION);
+    await longSilence();
+    expect(reports).toEqual([0, 1]);
+  });
+
   test("stays reported as open while Analysis Mode lasts", async () => {
     const reports: unknown[] = [];
     const c = await call(kind, { onLooks: (_, looks) => void reports.push(looks.length) });

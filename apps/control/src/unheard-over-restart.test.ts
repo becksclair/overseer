@@ -43,13 +43,34 @@ async function daemon(path: string, leg = "rtc_voice_1", gateway = new FakeOpenA
     // Some of these make a write fail.
     onError: () => {},
     authenticate: () => ({ kind: "device", deviceId: "phone" }),
+    revokeAndroidDevice: () => true,
   });
   const transport = androidCallTransport(runtime);
-  const one = { ...transport, runtime, gateway, operator, database: runtime.ledger.database };
+  const revoke = () =>
+    fetch(`http://127.0.0.1:${runtime.port}/v1/android/devices/self`, { method: "DELETE" });
+  const { database } = runtime.ledger;
+  const one = { ...transport, runtime, gateway, operator, database, revoke };
   opened.push(one);
   return one;
 }
 type Daemon = Awaited<ReturnType<typeof daemon>>;
+
+/** She hands over a request on this connection of the call. */
+async function asks(
+  { runtime, operator }: Pick<Daemon, "runtime" | "operator">,
+  providerCallId = "asked",
+  providerSessionId = "rtc_voice_1",
+) {
+  const sent = operator.actions.length;
+  await runtime.handleOpenAiFunctionCall({
+    voiceSessionId: "voice-1",
+    providerSessionId,
+    providerCallId,
+    name: "delegate_to_operator",
+    instruction: REQUEST,
+  });
+  await until(() => operator.actions.length > sent);
+}
 
 /** A call on the phone that has just handed over a request. */
 async function calling(gateway?: FakeOpenAiRealtime) {
@@ -58,14 +79,7 @@ async function calling(gateway?: FakeOpenAiRealtime) {
   const id = crypto.randomUUID();
   const epoch = await one.control("start", id);
   expect((await one.call("POST", epoch, id)).ok).toBeTrue();
-  await one.runtime.handleOpenAiFunctionCall({
-    voiceSessionId: "voice-1",
-    providerSessionId: "rtc_voice_1",
-    providerCallId: "asked",
-    name: "delegate_to_operator",
-    instruction: REQUEST,
-  });
-  await until(() => one.operator.actions.length === 1);
+  await asks(one);
   return { ...one, path, id, epoch };
 }
 type Calling = Awaited<ReturnType<typeof calling>>;
@@ -80,18 +94,24 @@ async function stopped(one: Calling, how: "stopped" | "killed") {
 }
 
 /** The phone goes on with its call, on a new connection to the same or another daemon. */
-async function goOn(one: Pick<Daemon, "control" | "call" | "gateway">, id: string) {
-  one.gateway.providerSessionId = "rtc_voice_2";
-  const epoch = await one.control("resume", id);
+async function goOn(
+  one: Pick<Daemon, "control" | "call" | "gateway">,
+  id: string,
+  leg = "rtc_voice_2",
+  /** Only its media fails, so the connection to the daemon stays. */
+  kept?: number,
+) {
+  one.gateway.providerSessionId = leg;
+  const epoch = kept ?? (await one.control("resume", id));
   expect((await one.call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
   expect((await one.call("POST", epoch, id)).ok).toBeTrue();
   const created = one.gateway.created.at(-1) as { stillUnheard?: () => StillUnheard };
   return { epoch, still: created.stillUnheard! };
 }
 
-async function restarted(one: Calling, how: "stopped" | "killed" = "stopped") {
-  const next = await daemon(await stopped(one, how), "rtc_voice_2");
-  return { ...next, ...(await goOn(next, one.id)) };
+async function restarted(one: Calling, how: "stopped" | "killed" = "stopped", leg = "rtc_voice_2") {
+  const next = await daemon(await stopped(one, how), leg);
+  return { ...next, ...(await goOn(next, one.id, leg)) };
 }
 
 /** With something that only the voice gets. */
@@ -126,12 +146,14 @@ const column = ({ database }: Pick<Daemon, "database">) =>
   database.query<{ unheard: string | null }, []>("SELECT unheard FROM call_records").all();
 const candidate = ({ database }: Pick<Daemon, "database">) =>
   database.query<{ state: string }, []>("SELECT state FROM late_outcome_candidates").get();
-const lateResult = async ({ nextDelivery }: Pick<Daemon, "nextDelivery">): Promise<string> => {
+const lateDelivery = async ({ nextDelivery }: Pick<Daemon, "nextDelivery">) => {
   for (;;) {
-    const { payload } = (await nextDelivery()).delivery;
-    if (payload.kind === "late_outcome") return payload.outcome.information;
+    const { delivery } = await nextDelivery();
+    if (delivery.payload.kind === "late_outcome") return delivery;
   }
 };
+const lateResult = async (one: Pick<Daemon, "nextDelivery">): Promise<string> =>
+  (await lateDelivery(one)).payload.outcome.information;
 
 test.each(["stopped", "killed"] as const)(
   "an answer that was still open is not yet heard on the call that goes on (%s)",
@@ -490,6 +512,71 @@ test.each(["before", "after"])(
   },
 );
 
+/** Work that an earlier connection asked for ends. The device shows it, and `take` says so. */
+async function endsLate(one: Daemon, text = COUNTED) {
+  operatorReply(one.operator, `says ${text}`, text);
+  operatorFinish(one.operator, `ended with ${text}`);
+  const { recipientId, voiceSessionId, owner, connectionEpoch, ...delivery } =
+    await lateDelivery(one);
+  const ack = {
+    recipientId,
+    voiceSessionId,
+    owner,
+    connectionEpoch,
+    expectedThreadGeneration: delivery.threadGeneration,
+    expectedContextEpoch: delivery.contextEpoch,
+    throughCursor: delivery.cursor,
+    receipt: "local_client",
+  };
+  return {
+    async take() {
+      one.send({ type: "client.delivery.ack", ack });
+      await until(() => one.gateway.late.length > 0);
+    },
+  };
+}
+
+test.each([
+  ["the phone reconnects", true],
+  ["only its media fails", false],
+])("a late result is followed once the device has taken it, also after %s", async (_, resumes) => {
+  try {
+    const one = await calling();
+    const next = await restarted(one);
+    const { take } = await endsLate(next);
+    // Until then the device is given it again.
+    expect(next.gateway.late).toEqual([]);
+    expect(next.still().answers).toEqual([]);
+    await take();
+    expect(next.gateway.late).toMatchObject([
+      { output: { status: "completed", summary: COUNTED }, request: REQUEST, states: [] },
+    ]);
+    const { id } = next.gateway.late[0]!;
+    expect(id).toBeDefined();
+
+    const { still } = await goOn(next, one.id, "rtc_voice_3", resumes ? undefined : next.epoch);
+    expect(still().answers).toMatchObject([{ id, output: { summary: COUNTED } }]);
+    still().answers[0]!.onHeard(["settled"]);
+    expect(still().answers).toEqual([]);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("of two late results only the one that the device has taken is followed", async () => {
+  try {
+    const one = await calling();
+    const second = await restarted(one);
+    await (await endsLate(second)).take();
+    await asks(second, "again", "rtc_voice_2");
+    const third = await restarted({ ...one, ...second }, "stopped", "rtc_voice_3");
+    await endsLate(third, BRANCH);
+    expect(summaries(third.still())).toEqual([COUNTED]);
+  } finally {
+    await cleanUp();
+  }
+});
+
 test.each(["ended", "another"])(
   "a result is not put into a call that is not the one that asked (%s)",
   async (which) => {
@@ -549,6 +636,53 @@ test("a Reset leaves nothing to tell", async () => {
     one.send({ ...resetCommand("voice-1", one.epoch), source: "android" });
     await until(() => column(one)[0]!.unheard === "{}");
     expect((await restarted(one)).still()).toEqual({ answers: [], looks: [] });
+  } finally {
+    await cleanUp();
+  }
+});
+
+test("a Reset takes it in the same step, so that no kill can come in between", async () => {
+  try {
+    const gateway = new FakeOpenAiRealtime();
+    const one = await calling(gateway);
+    await answered(one);
+    const call = { voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" };
+    gateway.looksObserver!(call, ["look"]);
+    // The first to hear of it once it is written.
+    const seen: unknown[] = [];
+    Object.assign(gateway, { forgetConversation: () => void seen.push(...column(one)) });
+    one.send({ ...resetCommand("voice-1", one.epoch), source: "android" });
+    await until(() => seen.length > 0);
+    expect(seen).toEqual([{ unheard: "{}" }]);
+  } finally {
+    await cleanUp();
+  }
+});
+
+test.each([
+  ["after a restart, before it came back", "unknown"],
+  ["after a restart, once it was back", "back"],
+  ["by the phone while it had no media", "waiting"],
+  ["as its phone was revoked before it came back", "revoked"],
+])("nothing is kept of a call that hung up %s", async (_, when) => {
+  try {
+    const one = await calling();
+    await answered(one);
+    let { epoch } = one;
+    let next: Daemon = one;
+    if (when === "waiting") {
+      const reason = "media-recovery";
+      epoch = await one.control("resume", one.id);
+      expect((await one.call("DELETE", epoch, one.id, { reason })).ok).toBeTrue();
+    } else {
+      next = await daemon(await stopped(one, "stopped"), "rtc_voice_2");
+      if (when !== "unknown") epoch = await next.control("resume", one.id);
+    }
+    expect(column(next)).not.toEqual([{ unheard: null }]);
+    const ended =
+      when === "revoked" ? await next.revoke() : await next.call("DELETE", epoch, one.id);
+    expect(ended.ok).toBeTrue();
+    expect(column(next)).toEqual([{ unheard: null }]);
   } finally {
     await cleanUp();
   }
