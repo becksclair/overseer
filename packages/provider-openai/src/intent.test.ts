@@ -1298,14 +1298,28 @@ const judgeChangesKept = (
   ],
   lastingWish = { choice: "no", confidence: 0.9 },
 ) => {
-  const { fetcher, bodies } = answering([
-    { choice, confidence: 0.6 },
-    ...(input.allowVisual ? screen : []),
-    ...(input.kept?.length && input.desktopMode === "on" ? [putsRight] : []),
-    ...(input.kept ? [changesKept, lastingWish] : []),
-    { choice: "nothing", confidence: 0.9 },
-  ]);
-  const verdict = createDecisionsClassifier({ apiKey: "dummy-key", fetch: fetcher })({
+  const answers: Record<string, object | undefined> = {
+    intent: { choice, confidence: 0.6 },
+    needs_screen: screen[0],
+    operates_screen: screen[1],
+    puts_right: putsRight,
+    changes_kept: changesKept,
+    lasting_wish: lastingWish,
+  };
+  const bodies: unknown[] = [];
+  const fetcher = async (_: string, { body }: RequestInit) => {
+    const asked = JSON.parse(String(body)) as { questions: { name: string }[] };
+    bodies.push(asked);
+    return Response.json({
+      answers: asked.questions.map(
+        ({ name }) => answers[name] ?? { choice: "nothing", confidence: 0.9 },
+      ),
+    });
+  };
+  const verdict = createDecisionsClassifier({
+    apiKey: "dummy-key",
+    fetch: fetcher as unknown as typeof fetch,
+  })({
     dialogue: [{ role: "user", text: "The Marlin, I meant." }],
     ...input,
   });
