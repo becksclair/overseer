@@ -1007,6 +1007,7 @@ export type OperatorRuntimeOptions = Omit<
       bare?: boolean;
       toSay?: () => string | undefined;
       thisConnectionOnly?: boolean;
+      isPassing?: boolean;
     }): boolean;
     bindVisualTurnGeneration?(input: {
       voiceSessionId: string;
@@ -4001,6 +4002,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         bare: true,
         // About the result handed to this connection.
         thisConnectionOnly: true,
+        isPassing: true,
       });
     try {
       const kept = await realtime.sendFunctionOutput({
