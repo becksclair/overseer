@@ -82,6 +82,8 @@ export interface ControlPrompts {
   readonly sourceWithdrawn: string;
   /** The same, when what the owner added to that request still goes on. */
   readonly firstPartWithdrawn: string;
+  /** Shows the owner what an operator left for the voice, once no call is there to be told. */
+  readonly leftForCall: (note: string) => string;
   /** Said with a request's result: something that was added to it got lost on the way. */
   readonly additionUnconfirmed: string;
   readonly visualUnavailable: string;
@@ -315,6 +317,7 @@ export const EN_CONTROL_PROMPTS: ControlPrompts = {
     "This stopped because something it was using was removed. Part of it may already be done. You can ask again.",
   firstPartWithdrawn:
     "The part before your addition stopped because something it was using was removed. Some of it may already be done. You can ask for it again.",
+  leftForCall: (note) => `This was left for your call, and you may not have heard it:\n\n${note}`,
   additionUnconfirmed:
     "Something you added may not have been taken up. You can ask again for anything that is missing.",
   failureWithoutReason: "It stopped without saying why",

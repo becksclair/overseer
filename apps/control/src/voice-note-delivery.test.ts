@@ -223,15 +223,14 @@ const reached = (run: Run, note: string) => {
 const inCall = { voice: 1, chat: 0, later: 0 };
 /** Nobody listens any more: the owner reads it now, and a later call is told. */
 const toOwner = { voice: 0, chat: 1, later: 1 };
-const nobody = { voice: 0, chat: 0, later: 0 };
+/** They can still read it, but nobody speaks of it again. */
+const onlyInChat = { voice: 0, chat: 1, later: 0 };
 
 type Scenario = {
   name: string;
   partial?: boolean;
   steps: (run: Run, words: string) => Promise<void>;
   expected: typeof inCall;
-  /** The note is part of the reply as the owner reads it, so the record holds it too. */
-  inReply?: boolean;
 };
 
 const scenarios: Scenario[] = [
@@ -253,7 +252,6 @@ const scenarios: Scenario[] = [
       await run.kept();
     },
     expected: toOwner,
-    inReply: true,
   },
   {
     name: "hung up between the reply and the result",
@@ -363,7 +361,7 @@ const scenarios: Scenario[] = [
       await run.neverMind();
       await run.told();
     },
-    expected: nobody,
+    expected: onlyInChat,
   },
   {
     name: "cancelled by the owner after hanging up",
@@ -373,7 +371,7 @@ const scenarios: Scenario[] = [
       await run.neverMind();
       await run.kept();
     },
-    expected: nobody,
+    expected: onlyInChat,
   },
   {
     name: "stopped by itself",
@@ -400,7 +398,7 @@ describe.each([
   ["a note alone", ""],
   ["words and a note", "Nora wrote about lunch."],
 ])("%s", (_shape, words) => {
-  test.each(scenarios)("$name", async ({ steps, expected, partial, inReply }) => {
+  test.each(scenarios)("$name", async ({ steps, expected, partial }) => {
     const run = await callWithTask({ partial });
     let record;
     try {
@@ -412,7 +410,6 @@ describe.each([
     } finally {
       await run.close();
     }
-    if (inReply) return;
 
     // The same work, with a reply that leaves the voice nothing.
     const without = await callWithTask({ partial });
@@ -480,7 +477,10 @@ test("a note that a later reply also holds is shown once", async () => {
   }
 });
 
-test("a part that fails to send after the task has ended leaves its note to the owner", async () => {
+test.each([
+  ["is done", (run: Run) => run.finish()],
+  ["was cancelled by the owner", (run: Run) => run.neverMind()],
+])("a part that fails to send after the task %s leaves its note to the owner", async (_, end) => {
   const run = await callWithTask({ partial: true });
   try {
     const { promise: sending, reject } = Promise.withResolvers<void>();
@@ -492,12 +492,12 @@ test("a part that fails to send after the task has ended leaves its note to the 
     };
     await run.say(reply(first, "Nora wrote about lunch."));
     await until(() => parts === 1);
-    await run.finish();
+    await end(run);
     await run.told();
-    expect(reached(run, first)).toEqual(nobody);
+    expect(reached(run, first)).toEqual({ voice: 0, chat: 0, later: 0 });
     reject(new Error("The sideband send failed"));
     await until(() => reached(run, first).chat === 1);
-    expect(reached(run, first)).toEqual({ voice: 0, chat: 1, later: 0 });
+    expect(reached(run, first)).toEqual(onlyInChat);
   } finally {
     await run.close();
   }

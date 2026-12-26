@@ -16,6 +16,9 @@ test("the operator hears of every calendar that the voice holds, and how far it 
   expect(both).toContain("from two days before to three days after, and the one Google");
   expect(both).toContain("as it was last read, for the 36 hours after. It was told when that was.");
   expect(told(["calendar"])).not.toContain("this device");
+  expect(both).toContain(
+    "Word it as what the owner asked, such as whether 10:15 on Sunday works for the roofer: if the call ends before it is answered, the owner reads it in the chat.",
+  );
   expect(told([])).toBeUndefined();
   expect(callCalendarContext(undefined, "for-voice")).toBeUndefined();
   // A typed request is not answered by the voice.
