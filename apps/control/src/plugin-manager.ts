@@ -46,6 +46,7 @@ import type { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   disconnectPortableMcpOAuth,
   readPortableMcpSignIn,
+  scopeErrors,
   PortableMcpScopeReviewRequired,
   portableMcpGrants,
   PluginOAuthCallbackRegistry,
@@ -409,9 +410,7 @@ export class PluginManager {
             );
             if (signIn.scopeStatus === "requested")
               lastError ??= "The server needs more permissions. Sign in again to review them.";
-            if (signIn.scopeStatus === "refused")
-              lastError ??=
-                "The server still refuses this permission. Signing in again will not help.";
+            else if (signIn.scopeStatus) lastError ??= scopeErrors[signIn.scopeStatus];
             oauthStatus =
               signIn.status === "connected"
                 ? "connected"

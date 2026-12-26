@@ -974,10 +974,12 @@ test("an expired sign-in can be renewed without granting a permission left unche
     expect(String(unnamed)).toContain("did not name a usable scope");
     expect(String(unnamed)).not.toContain("will not help");
     await provider.saveTokens({ access_token: "renewed", token_type: "Bearer", expires_in: 0 });
-    await expect(send(', scope="notes.write"')).rejects.toThrow("has to sign in again");
+    await expect(send(', scope="notes.write"')).rejects.toThrow(
+      "Signing in again helps only if the account is allowed this permission",
+    );
     const status = () =>
       readPortableMcpSignIn(options.stateDirectory, options.id, server.mcpUrl, true);
-    expect(await status()).toMatchObject({ status: "expired", scopeStatus: "requested" });
+    expect(await status()).toMatchObject({ status: "expired", scopeStatus: "not_granted" });
     const review = await startPortableMcpOAuthConnect(options).catch(
       (error: PortableMcpScopeReviewRequired) => error.review,
     );
@@ -986,6 +988,77 @@ test("an expired sign-in can be renewed without granting a permission left unche
     expect(new URL(next.authorizationUrl!).searchParams.get("scope")).toBe("notes.read");
     await approve(next);
     expect((await status()).scopeStatus).toBeUndefined();
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("renaming a configured scope keeps approved extras and drops the old name", async () => {
+  using server = startMockOAuthServer({ issueRefreshToken: false, expiresIn: 0 });
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-rename-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: { type: "oauth" as const, defaultScopes: ["read"] },
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect(options));
+    const send = renewExpiredSignIn(
+      createRuntimeOAuthProvider(options),
+      server.mcpUrl,
+      async () =>
+        new Response(null, {
+          status: 403,
+          headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="notes.share"' },
+        }),
+    );
+    await expect(send(server.mcpUrl)).rejects.toThrow("wider permission");
+    const review = await startPortableMcpOAuthConnect(options).catch(
+      (error: PortableMcpScopeReviewRequired) => error.review,
+    );
+    if (!("approval" in review)) throw new Error("Missing scope review");
+    await approve(
+      await startPortableMcpOAuthConnect({ ...options, scopeApproval: review.approval }),
+    );
+    options.oauth.defaultScopes = ["notes.read"];
+    const next = await startPortableMcpOAuthConnect(options);
+    try {
+      expect(new URL(next.authorizationUrl!).searchParams.get("scope")).toBe(
+        "notes.read notes.share",
+      );
+    } finally {
+      next.cancel();
+    }
+  } finally {
+    rmSync(options.stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("connect that only renews a token does not record new default scopes as requested", async () => {
+  using server = startMockOAuthServer({ grantedScope: null });
+  const options = {
+    stateDirectory: mkdtempSync(join(tmpdir(), "overseer-refresh-scope-")),
+    id: { plugin: "notes", server: "api" },
+    serverUrl: server.mcpUrl,
+    oauth: { type: "oauth" as const, defaultScopes: ["notes.read"] },
+  };
+  try {
+    await approve(await startPortableMcpOAuthConnect(options));
+    options.oauth.defaultScopes.push("notes.write");
+    expect((await startPortableMcpOAuthConnect(options)).alreadyAuthorized).toBe(true);
+    expect(server.counts().refreshCount).toBe(1);
+    const provider = createRuntimeOAuthProvider(options);
+    expect(JSON.parse(readFileSync(provider.signIn, "utf8")).scope).toBe("notes.read");
+    const send = renewExpiredSignIn(
+      provider,
+      server.mcpUrl,
+      async () =>
+        new Response(null, {
+          status: 403,
+          headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="notes.write"' },
+        }),
+    );
+    await expect(send(server.mcpUrl)).rejects.toThrow("has to sign in again");
   } finally {
     rmSync(options.stateDirectory, { recursive: true, force: true });
   }

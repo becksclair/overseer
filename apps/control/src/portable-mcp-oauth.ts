@@ -41,7 +41,9 @@ export class PortableMcpSignInChangedError extends PortableMcpError {
   }
 }
 
-const scopeErrors = {
+export const scopeErrors = {
+  not_granted:
+    "The last sign-in requested this permission, but the provider did not grant it. Signing in again helps only if the account is allowed this permission.",
   refused: "The server still refuses this permission. Signing in again will not help.",
   invalid: "The server requires a wider permission but did not name a usable scope.",
   changed: "The server refused a request made before the sign-in changed.",
@@ -71,6 +73,7 @@ const storedStateSchema = z.object({
   scope: z.string().optional(),
   readOnly: z.boolean().optional(),
   additionalScopes: pluginAdditionalScopesSchema.optional(),
+  approvedExtras: z.string().optional(),
   scopeRefused: z.string().optional(),
   clientInformation: z.record(z.string(), z.unknown()).optional(),
   tokens: z
@@ -168,6 +171,14 @@ function combineScopes(...lists: (string | undefined)[]): string | undefined {
   return scopes.length ? [...new Set(scopes)].join(" ") : undefined;
 }
 
+function missingScopeStatus(
+  stored: StoredOAuthState,
+  missing: string[],
+): "requested" | "not_granted" {
+  const requested = new Set(stored.scope?.split(" "));
+  return missing.every((name) => requested.has(name)) ? "not_granted" : "requested";
+}
+
 /** The sign-in of a server, and when it ends if it cannot renew itself. */
 export async function readPortableMcpSignIn(
   stateDirectory: string,
@@ -178,11 +189,11 @@ export async function readPortableMcpSignIn(
 ): Promise<{
   status: PortableMcpOAuthStatus;
   endsAtMs?: number;
-  scopeStatus?: "requested" | "refused";
+  scopeStatus?: "requested" | "not_granted" | "refused";
 }> {
   const stored = await readStoredState(storageFile(stateDirectory, id, serverUrl));
   const scopeStatus = stored?.additionalScopes
-    ? "requested"
+    ? missingScopeStatus(stored, stored.additionalScopes)
     : stored?.scopeRefused
       ? "refused"
       : undefined;
@@ -246,6 +257,7 @@ type ProviderOptions = {
   serverUrl: string;
   oauth?: OpenAiMcpAuth;
   scope?: string;
+  approvedExtras?: string;
   readOnly?: boolean;
   replacingSignIn?: string | null;
   redirectUrl?: string;
@@ -383,7 +395,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
         additionalScopes: additional.length ? additional : undefined,
         scopeRefused: this.#refusedCall,
       });
-      return refused ? "refused" : "requested";
+      return refused ? "refused" : missingScopeStatus(stored, missing);
     });
   }
 
@@ -403,13 +415,15 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
     await this.#save({
       tokens: tokens as StoredOAuthState["tokens"],
       savedAtMs: Date.now(),
-      ...(this.#options.interactive && {
-        signInId: randomBytes(8).toString("hex"),
-        scope: this.#requestedScope ?? this.#options.scope,
-        readOnly: this.#options.readOnly,
-        additionalScopes: undefined,
-        scopeRefused: undefined,
-      }),
+      ...(this.#options.interactive &&
+        (!this.#options.onRedirect || this.#verifier) && {
+          signInId: randomBytes(8).toString("hex"),
+          scope: this.#requestedScope ?? this.#options.scope,
+          approvedExtras: this.#options.approvedExtras,
+          readOnly: this.#options.readOnly,
+          additionalScopes: undefined,
+          scopeRefused: undefined,
+        }),
     });
   }
 
@@ -498,11 +512,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
       }
       // A refresh response can omit an unchanged grant, even when the owner
       // selected fewer permissions than the authorization URL requested.
-      if (
-        change.tokens &&
-        !this.#verifier &&
-        (!this.#options.interactive || this.#options.onRedirect)
-      )
+      if (change.tokens && !change.signInId)
         change.tokens = { scope: existing?.tokens?.scope, ...change.tokens };
       await writeStoredState(this.#path, {
         version: 1,
@@ -898,13 +908,15 @@ export async function startPortableMcpOAuthConnect(options: {
     (base !== defaults && (stored?.scope ?? stored?.tokens?.scope) === base);
   const previous = previousScopes(stored);
   const configured = readOnly ? base : defaults;
-  let scope = options.readOnly ? base : combineScopes(previous, configured);
+  let approvedExtras = options.readOnly ? undefined : stored?.approvedExtras;
+  let scope = options.readOnly ? base : combineScopes(configured ?? previous, approvedExtras);
   if (!options.readOnly && stored?.additionalScopes) {
     const additional = stored.additionalScopes;
     const wider = combineScopes(scope, additional.join(" "));
-    const granted = (stored.tokens?.scope ?? previous ?? configured ?? "")
+    const current = new Set((stored.tokens?.scope ?? previous ?? configured ?? "").split(" "));
+    const granted = (scope ?? "")
       .split(" ")
-      .filter((name) => !additional.includes(name))
+      .filter((name) => current.has(name) && !additional.includes(name))
       .join(" ");
     const approval = fingerprint([
       options.id,
@@ -916,9 +928,22 @@ export async function startPortableMcpOAuthConnect(options: {
       additional,
       readOnly,
     ]);
-    if (options.scopeDecline === approval) scope = granted;
-    else if (options.scopeApproval === approval) scope = wider;
-    else throw new PortableMcpScopeReviewRequired({ additional, readOnly, approval });
+    if (options.scopeDecline === approval) {
+      scope = granted;
+      const kept = new Set(granted.split(" "));
+      approvedExtras =
+        approvedExtras
+          ?.split(" ")
+          .filter((name) => kept.has(name))
+          .join(" ") || undefined;
+    } else if (options.scopeApproval === approval) {
+      scope = wider;
+      const configuredNames = new Set(configured?.split(" "));
+      approvedExtras = combineScopes(
+        approvedExtras,
+        additional.filter((name) => !configuredNames.has(name)).join(" "),
+      );
+    } else throw new PortableMcpScopeReviewRequired({ additional, readOnly, approval });
   } else if (options.scopeApproval || options.scopeDecline) {
     throw new PortableMcpSignInChangedError(options.id);
   }
@@ -1031,6 +1056,7 @@ export async function startPortableMcpOAuthConnect(options: {
     serverUrl: options.serverUrl,
     oauth: options.oauth,
     scope,
+    approvedExtras,
     readOnly,
     ...(stored?.additionalScopes && { replacingSignIn: signInOf(stored) }),
     redirectUrl,
