@@ -169,15 +169,22 @@ export function gated(inner: typeof fetch, desk: string): typeof fetch {
   return Object.assign(through, { preconnect: inner.preconnect }) as typeof fetch;
 }
 
-/** The most a request can cost: a token is at least a byte of it, and the answer runs to its cap. */
-function most(ask: Priced) {
-  const { costUsd, unknownModel } = priceLlmUsage({
-    ...ask,
-    inputTokens: ask.bytes + ask.searches * SEARCHED_TOKENS,
-    outputTokens: ask.maxOutput,
-    webSearchCalls: ask.searches,
-  });
-  return unknownModel ? undefined : costUsd;
+/**
+ * The most a request can cost: a token is at least a byte of it, and the answer runs to its cap.
+ * On some models input that is written to the cache costs more than the rest of it.
+ */
+export function mostUsd(ask: Priced) {
+  const tokens = ask.bytes + ask.searches * SEARCHED_TOKENS;
+  const [plain, written] = [{ inputTokens: tokens }, { cacheWriteTokens: tokens }].map((input) =>
+    priceLlmUsage({
+      ...ask,
+      inputTokens: 0,
+      ...input,
+      outputTokens: ask.maxOutput,
+      webSearchCalls: ask.searches,
+    }),
+  );
+  return plain!.unknownModel ? undefined : Math.max(plain!.costUsd, written!.costUsd);
 }
 
 /** What an answer did cost, or nothing where its account does not say. */
@@ -206,8 +213,6 @@ function cost(ask: Priced, used: Record<string, any>): number | undefined {
 /** A sum of floats can miss what is left by a hair, which is no money. */
 const HAIR_USD = 1e-9;
 const pot = (provider: Provider) => (provider === "openai" ? "openaiUsd" : "otherUsd");
-/** The desk's answer to a request that may not go out. */
-const no = (why: string) => new Response(why, { status: 402 });
 
 /**
  * The run's side. A request that does not fit while others are under way waits for their real
@@ -238,33 +243,35 @@ export function spendDesk({
     freed = Promise.withResolvers();
   };
   let shut: string | undefined;
+  const refuse = (why: string) => {
+    refused(why);
+    return { why };
+  };
 
-  const hold = async (ask: Ask, gone: AbortSignal) => {
-    const refuse = (why: string) => {
-      refused(why);
-      return no(why);
-    };
-    if (shut) return no(shut);
+  /** Room for a request, or why it does not go out. */
+  const hold = async (ask: Ask, gone?: AbortSignal): Promise<{ id: string } | { why: string }> => {
+    if (shut) return { why: shut };
     if ("unpriced" in ask) return refuse(ask.unpriced);
-    const usd = "flatUsd" in ask ? ask.flatUsd : most(ask);
-    if (usd === undefined) return refuse(`No price for a model a request of hers named`);
+    const usd = "flatUsd" in ask ? ask.flatUsd : mostUsd(ask);
+    if (usd === undefined) return refuse("No price for a model a request named");
     const fits = () => usd <= left() + HAIR_USD;
     changed();
     while (underWay.size && !fits()) {
       await freed.promise;
-      if (shut || gone.aborted) break;
+      if (shut || gone?.aborted) break;
       changed();
     }
-    if (shut || gone.aborted) return no(shut ?? "Given up");
+    if (shut || gone?.aborted) return { why: shut ?? "Given up" };
     if (!fits())
-      return refuse(`A request of hers can cost $${usd.toFixed(3)}, more than the limit leaves`);
+      return refuse(`A model request can cost $${usd.toFixed(3)}, more than the limit leaves`);
     const id = crypto.randomUUID();
     underWay.set(id, { ask, usd });
     changed();
-    return Response.json({ id });
+    return { id };
   };
 
-  const settle = ({ id, used }: { id: string; used: Used }) => {
+  /** `used` is the provider's account: 0 for nothing billed, null for one that never gave it. */
+  const settle = (id: string, used: Used) => {
     const request = underWay.get(id);
     if (!request) return;
     underWay.delete(id);
@@ -275,6 +282,10 @@ export function spendDesk({
     changed();
   };
 
+  /** Without the books nothing holds the run to its limit. */
+  const unbooked = (error: unknown) =>
+    refuse(`What a model request costs cannot be booked: ${String(error)}`);
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -282,23 +293,32 @@ export function spendDesk({
     idleTimeout: 0,
     async fetch(request) {
       const sent = await request.json();
-      if (new URL(request.url).pathname === "/hold") return hold(sent as Ask, request.signal);
-      settle(sent as { id: string; used: Used });
+      if (new URL(request.url).pathname === "/hold") {
+        const room = await hold(sent as Ask, request.signal);
+        return "why" in room ? new Response(room.why, { status: 402 }) : Response.json(room);
+      }
+      const { id, used } = sent as { id: string; used: Used };
+      settle(id, used);
       return new Response(null, { status: 204 });
     },
-    // Without the books nothing holds her to the limit.
-    error(error) {
-      refused(`What she asks for cannot be booked: ${String(error)}`);
-      return new Response(String(error), { status: 500 });
-    },
+    error: (error) => new Response(unbooked(error).why, { status: 500 }),
   });
   return {
     url: `http://127.0.0.1:${server.port}`,
     port: server.port!,
-    /** What her finished requests have cost. */
+    /** What finished requests have cost. */
     spent,
-    /** The most her requests under way can cost. */
+    /** The most the requests under way can cost. */
     held,
+    /** `hold` and `settle` for what the run itself asks of a model, as her daemon does. */
+    hold: (ask: Ask) => hold(ask).catch(unbooked),
+    settle(id: string, used: Used) {
+      try {
+        settle(id, used);
+      } catch (error) {
+        unbooked(error);
+      }
+    },
     /** Lets no further request go out. */
     shut(why: string) {
       shut ??= why;

@@ -148,8 +148,11 @@ function spentFor(purpose: string, path: string) {
     .get(purpose)!.usd;
 }
 
-/** What a model call adds its cost to. One with a limit first holds back what the call may cost. */
-export type Purse = { usd: number; hold?(usd: number): Promise<() => void> };
+/**
+ * What a model call adds its cost to. One with a limit first holds back the most the call can cost,
+ * and is told on release whether the call got no answer, so that it may have been billed in full.
+ */
+export type Purse = { usd: number; hold?(usd: number): Promise<(unanswered?: boolean) => void> };
 
 /** No call was started, because the limit leaves no room for one. */
 export class LimitReached extends Error {}
@@ -158,8 +161,9 @@ export class LimitReached extends Error {}
  * Notes a script's model calls as their answers report what they used. With a limit, `refusal` says
  * why no further call may start once the purpose has spent it, or this run alone without a purpose.
  * Calls made side by side `hold` what each may cost while under way, so that they cannot pass the
- * limit together. A call already under way is not cut off. What runs on by itself, such as a
- * rehearsed call, asks `reached` as it goes and stops there.
+ * limit together. A judge holds the most it can cost, and starts only if that fits beside what is
+ * spent and under way. What runs on by itself, such as a rehearsed call, asks `reached` as it goes
+ * and stops there.
  */
 export function meterCalls({
   limitUsd,
@@ -204,11 +208,11 @@ export function meterCalls({
     /**
      * Holds back what a call may cost before it starts. It waits while only calls under way are in
      * the way, whose real cost is soon known. Gives back how to release it, or nothing when the
-     * limit leaves no room.
+     * limit leaves no room. A call whose `most` is known starts only if that fits.
      */
-    async hold(usd: number) {
-      while (holds.size && meter.refusal()) await released.promise;
-      if (meter.refusal()) return;
+    async hold(usd: number, most = 0) {
+      while (holds.size && meter.refusal(most)) await released.promise;
+      if (meter.refusal(most)) return;
       const own = { usd };
       holds.add(own);
       write();
@@ -241,7 +245,8 @@ export function meterCalls({
       const left = meter.left();
       // A sum of floats can miss the limit by a hair, which is no money.
       if (needs <= left + 1e-9) return;
-      return `${spentSoFar(limitUsd - left)}, and this call can cost $${needs.toFixed(2)}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
+      const most = needs.toFixed(needs < 0.01 ? 4 : 2);
+      return `${spentSoFar(limitUsd - left)}, and this call can cost $${most}, which passes the $${limitUsd.toFixed(2)} limit, so it does not start`;
     },
     allow(needs?: number) {
       const refused = meter.refusal(needs);
@@ -255,10 +260,13 @@ export function meterCalls({
       set usd(total: number) {
         meter.add("openai", total - spent.openaiUsd);
       },
-      async hold(usd: number): Promise<() => void> {
-        const release = await meter.hold(usd);
-        if (!release) throw new LimitReached(meter.refusal());
-        return release;
+      async hold(usd: number) {
+        const release = await meter.hold(usd, usd);
+        if (!release) throw new LimitReached(meter.refusal(usd));
+        return (unanswered?: boolean) => {
+          if (unanswered) meter.add("openai", usd);
+          release();
+        };
       },
     } satisfies Purse,
   };

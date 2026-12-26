@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { until } from "../packages/test-support/src/index.ts";
-import { gated, spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
+import { gated, mostUsd, spendDesk, type SpendDesk } from "./lab-spend-gate.ts";
 
 const BRAIN = "https://api.fireworks.ai/inference/v1/chat/completions";
 const MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
@@ -83,6 +83,30 @@ function lab(
   }) as typeof fetch;
   return { desk, refused, sent, ask: gated(inner, desk.url), looked: () => looked };
 }
+
+test("the most a request can cost takes its input at the dearer of the two rates", () => {
+  const ask = { provider: "openai", model: "gpt-6-luna", maxOutput: 0, searches: 0 } as const;
+  // A request this long is at $0.20 a million read and $0.25 written to the cache.
+  expect(mostUsd({ ...ask, bytes: 1_000_000 })).toBeCloseTo(0.25);
+});
+
+test("what the run asks for itself does not go out when it cannot be booked", async () => {
+  let broken = false;
+  const { desk, refused } = lab(
+    1,
+    () => answered({}),
+    () => {
+      if (broken) throw new Error("Disk full");
+    },
+  );
+  const ask = { provider: "openai", flatUsd: 0.1 } as const;
+  const room = await desk.hold(ask);
+  broken = true;
+
+  expect(() => desk.settle((room as { id: string }).id, null)).not.toThrow();
+  expect(await desk.hold(ask)).toEqual({ why: expect.stringContaining("Disk full") });
+  expect(refused).toHaveLength(2);
+});
 
 test("an answer is booked at what the provider says it used", async () => {
   const { desk, ask } = lab(1, () =>

@@ -13,6 +13,7 @@ import type { ServerWebSocket } from "bun";
 import { chromium, type Page } from "playwright-core";
 import { priceLlmUsage } from "../apps/control/src/usage-pricing.ts";
 import { readMeteredResponse } from "../packages/provider-openai/src/request-usage.ts";
+import { mostUsd } from "./lab-spend-gate.ts";
 import type { Purse } from "./voice-spend.ts";
 
 export const REHEARSAL_MODEL = "gpt-6-luna";
@@ -70,33 +71,34 @@ export async function askModel(
   },
   spent: Purse,
 ): Promise<string | undefined> {
-  const maxOutputTokens = request.maxOutputTokens ?? 1_500;
-  // The most this call can cost, at no fewer than three characters to a token.
+  const maxOutput = request.maxOutputTokens ?? 1_500;
+  const body = JSON.stringify({
+    model,
+    store: false,
+    reasoning: { effort: "low" },
+    max_output_tokens: maxOutput,
+    instructions: request.instructions,
+    input: request.input,
+    text: { format: request.format },
+  });
+  // The most this call can cost goes to the books before it is asked.
+  const bytes = Buffer.byteLength(body);
   const release = await spent.hold?.(
-    priceLlmUsage({
-      provider: "openai",
-      model,
-      inputTokens: Math.ceil(JSON.stringify([request.instructions, request.input]).length / 3),
-      outputTokens: maxOutputTokens,
-    }).costUsd,
+    mostUsd({ provider: "openai", model, bytes, maxOutput, searches: 0 }) ?? Infinity,
   );
+  // Until it is answered or refused, it may be billed in full.
+  let unanswered = true;
   try {
     const response = await fetch("https://api.openai.com/v1/responses", {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model,
-        store: false,
-        reasoning: { effort: "low" },
-        max_output_tokens: maxOutputTokens,
-        instructions: request.instructions,
-        input: request.input,
-        text: { format: request.format },
-      }),
+      body,
       signal: AbortSignal.timeout(request.timeoutMs ?? 30_000),
     });
-    if (!response.ok)
+    if (!response.ok) {
+      unanswered = false;
       throw new Error(`The rehearsal model: HTTP ${response.status} ${await response.text()}`);
+    }
     const { output } = (await readMeteredResponse(
       response,
       model,
@@ -105,6 +107,7 @@ export async function askModel(
         spent.usd += priceLlmUsage(usage).costUsd;
       },
     )) as { output: { content?: { type: string; text?: string }[] }[] };
+    unanswered = false;
     return (
       output
         .flatMap(({ content }) => content ?? [])
@@ -112,13 +115,13 @@ export async function askModel(
         .findLast(({ type }) => type === "output_text")?.text
     );
   } finally {
-    release?.();
+    release?.(unanswered);
   }
 }
 
 /** The words come from a text model. Its cost is added up as the calls are made. */
-export function createReader(apiKey: string, model = REHEARSAL_MODEL) {
-  const spent = { usd: 0 };
+export function createReader(apiKey: string, model = REHEARSAL_MODEL, hold?: Purse["hold"]) {
+  const spent: Purse = { usd: 0, hold };
   const underWay = new Set<Promise<unknown>>();
   const ask = (instructions: string, history: readonly Message[]) => {
     const asked = askModel(

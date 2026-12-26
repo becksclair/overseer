@@ -497,18 +497,20 @@ test("the voices count towards the limit, and words under way at the cut are boo
     },
   };
   const plan = { brief: "", steps: [{ do: "talk", seconds: 600 }] };
-  const { ran, spent, home } = await sitting("rehearsal", {
-    // Her own model has cost $0.25, so one answer of a voice leaves too little.
-    limitUsd: 0.28,
+  let home = "";
+  const started = await sitting("rehearsal", {
+    limitUsd: 0.3,
     build: () => ({ hour: 12, day: {}, calls: [plan, plan], situation: "", private: "" }),
     labbed: {
       changes: [],
       recallQueries: [],
-      // One answer is in, and the next is being asked for.
+      // One answer is in and the next is being asked for, when the ledger shows that too much is
+      // spent: $0.25 before, $0.015 for the voice and $0.04 more for her.
       call: async () => {
         done.push("call placed");
         await read!("", []);
         void read!("", []);
+        spend(home, 0.04);
         return call;
       },
       foreignEdits: async () => [],
@@ -526,12 +528,15 @@ test("the voices count towards the limit, and words under way at the cut are boo
       };
     },
   });
+  home = started.home;
 
-  expect(await ran).toEqual([2]);
+  expect(await started.ran).toEqual([2]);
   // The second call is never placed.
   expect(done).toEqual(["call placed", "line silenced", "hung up", "her daemon stopped"]);
   expect((await saved(home, "runs/*/call-1/private/call.json")).cutShort).toContain("limit");
-  expect(spent().voices!.voices).toBeCloseTo(2 * JUDGE_USD);
+  expect(started.spent().voices!.voices).toBeCloseTo(2 * JUDGE_USD);
+  // What was held for the answers is counted as what they did cost, with the voices.
+  expect(started.spent().voices!.openai).toBe(0);
 
   // Graded later, it neither passes nor fails her.
   const [folder] = await Array.fromAsync(
@@ -545,6 +550,74 @@ test("the voices count towards the limit, and words under way at the cut are boo
   const record = await Bun.file(join(own, "call.json")).json();
   await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
   expect(await assess(own)).toBe(1);
+});
+
+/** What the rehearsal model answers for a voice with nothing to say. */
+const spoken = () =>
+  Response.json({
+    output: [{ content: [{ type: "output_text", text: '{"say":"","hand_over":false}' }] }],
+    usage: { input_tokens: 100, output_tokens: 1_000 },
+  });
+
+test("a voice whose answer does not fit under the limit is not asked for one", async () => {
+  // An answer of 1,500 tokens can cost $0.0008 on the rehearsal model. This one costs $0.0005.
+  judges = [spoken, spoken];
+  let voice: ((instructions: string, history: []) => Promise<unknown>) | undefined;
+  const { ran, spent, home } = await sitting("rehearsal", {
+    // Her own model has cost $0.25, which leaves room to ask once.
+    limitUsd: 0.251,
+    build: () => ({
+      hour: 12,
+      day: {},
+      calls: [{ brief: "", steps: [] }],
+      situation: "",
+      private: "",
+    }),
+    labbed: {
+      changes: [],
+      call: async () => {
+        await voice!("", []);
+        await voice!("", []);
+      },
+    },
+    openLine: (reader) => {
+      voice = reader;
+      return { silence: () => {}, close: async () => {} };
+    },
+  });
+
+  expect(await ran).toEqual([2]);
+  expect(judges).toHaveLength(1);
+  expect((await saved(home, "runs/*/cut.json")).why).toContain("more than the limit leaves");
+  expect(spent().voices!.voices).toBeCloseTo(0.00051, 6);
+});
+
+test("an answer a voice never got stays in the books at the most it could cost", async () => {
+  judges = [
+    () => {
+      throw new Error("The line dropped");
+    },
+  ];
+  let voice: ((instructions: string, history: []) => Promise<unknown>) | undefined;
+  const { ran, spent } = await sitting("rehearsal", {
+    limitUsd: 0.3,
+    build: () => ({
+      hour: 12,
+      day: {},
+      calls: [{ brief: "", steps: [] }],
+      situation: "",
+      private: "",
+    }),
+    labbed: { changes: [], call: () => voice!("", []) },
+    openLine: (reader) => {
+      voice = reader;
+      return { silence: () => {}, close: async () => {} };
+    },
+  });
+
+  await expect(ran).rejects.toThrow("The line dropped");
+  // Its 1,500 tokens of answer alone, on a model at $0.50 a million of them.
+  expect(spent().voices!.openai).toBeGreaterThan(0.00075);
 });
 
 /** What her daemon says to the run's desk, past the stand-in for the judges. */
@@ -575,10 +648,9 @@ test("a request of hers that does not fit cuts the run, and what then fails leav
     opening: (url) => (desk = url),
     labbed: {
       changes: [],
-      // The call does not come up, because she was not let ask for what it needs. That would have
-      // fit under the limit, but not beside what is kept for the voices.
+      // The call does not come up, because she was not let ask for what it needs: $0.05 is left.
       call: async () => {
-        expect((await atDesk(desk, "/hold", request(0.04))).status).toBe(402);
+        expect((await atDesk(desk, "/hold", request(0.06))).status).toBe(402);
         throw new Error("Her voice never arrived");
       },
     },
@@ -615,14 +687,14 @@ test("what her daemon asked for is booked when the lab does not open", async () 
   expect(spent().voices!.other).toBeCloseTo(0.03);
 });
 
-test("the judges are not asked when the limit leaves them no room", async () => {
+test("a judge that does not fit is not asked, and the run is left not graded", async () => {
   judges = [];
   let home = "";
-  // A live call, which nothing looks at while it goes.
+  // A live call, which nothing looks at while it goes. A hundredth of a cent is left for the judges.
   const started = await sitting("live", {
     limitUsd: 0.28,
     send: async () => {
-      spend(home, 0.02);
+      spend(home, 0.0299);
       return { askedAt: Date.now(), outcome: "TaskCompleted", declined: [] };
     },
   });
@@ -631,7 +703,7 @@ test("the judges are not asked when the limit leaves them no room", async () => 
   expect(await started.ran).toEqual([2]);
 });
 
-test("a request of hers under way does not count against what is kept for the voices", async () => {
+test("all that is left, held by a request under way, does not cut the run", async () => {
   judges = [greeted, judged({ claims: [], remarks: [] })];
   let desk: string | undefined;
   let booked = 0;
@@ -641,8 +713,8 @@ test("a request of hers under way does not count against what is kept for the vo
     opening: (url) => (desk = url),
     onBooked: () => booked++,
     send: async () => {
-      // All that is left to her, held while the run looks at what is spent.
-      const { id } = (await (await atDesk(desk, "/hold", request(0.03))).json()) as { id: string };
+      // All that is left, held while the run looks at what is spent.
+      const { id } = (await (await atDesk(desk, "/hold", request(0.05))).json()) as { id: string };
       const before = booked;
       await until(() => booked > before, "the run to look at what is spent");
       await atDesk(desk, "/settle", { id, used: 0 });

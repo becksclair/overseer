@@ -147,8 +147,52 @@ test("calls started side by side hold their cost back, and cannot pass the limit
   expect(spendByDay({ path })[0]!.usd).toBeCloseTo(0.031);
 });
 
+test("a judge starts only if the most it can cost fits beside what is under way", async () => {
+  const meter = meterCalls({ limitUsd: 0.03, path: record(), env: {} });
+  // One that could pass the limit by itself does not start, though nothing is spent yet.
+  await expect(meter.openai.hold(0.031)).rejects.toThrow("passes the $0.03 limit");
+
+  const first = await meter.openai.hold(0.02);
+  let second: unknown = "waiting";
+  const waiting = meter.openai.hold(0.02).then((release) => (second = release));
+  await Bun.sleep(0);
+  expect(second).toBe("waiting");
+
+  meter.add("openai", 0.001);
+  first();
+  await waiting;
+  expect(second).toBeInstanceOf(Function);
+});
+
+test("a judge that got no answer stays in the books at the most it could cost", async () => {
+  const path = record();
+  const meter = meterCalls({ limitUsd: 1, path, env: {} });
+  const request = { instructions: "Read", input: [], format: {} };
+  const read = () => askModel("test", "gpt-6-luna", request, meter.openai);
+  const network = spyOn(globalThis, "fetch").mockImplementation((async () => {
+    throw new Error("The line dropped");
+  }) as unknown as typeof fetch);
+  try {
+    await expect(read()).rejects.toThrow("The line dropped");
+    // Its 1,500 tokens of answer alone, on a model at $0.50 a million of them.
+    expect(spendByDay({ path })[0]!.usd).toBeGreaterThan(0.00075);
+    const unanswered = meter.usd;
+
+    // A request the service refuses is not billed.
+    network.mockImplementation(
+      (async () => new Response("No", { status: 500 })) as unknown as typeof fetch,
+    );
+    await expect(read()).rejects.toThrow("HTTP 500");
+    expect(meter.usd).toBe(unanswered);
+    expect(spendByDay({ path })[0]!.usd).toBeCloseTo(unanswered, 9);
+  } finally {
+    network.mockRestore();
+  }
+});
+
 test("judges asked side by side start only while the limit has room", async () => {
-  const meter = meterCalls({ limitUsd: 0.000_001, path: record(), env: {} });
+  // Room for the most one of them can cost, and not for another beside what the first did cost.
+  const meter = meterCalls({ limitUsd: 0.0008, path: record(), env: {} });
   const network = spyOn(globalThis, "fetch").mockImplementation((async () =>
     Response.json({
       output: [{ content: [{ type: "output_text", text: "read" }] }],

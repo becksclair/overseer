@@ -11,15 +11,15 @@
  *   bun scripts/live-awareness-eval.ts --scenario ten-jobs --program-tool
  *
  * `--limit` is in dollars, for everything run for one `OVERSEER_VOICE_PURPOSE` (`voice-spend.ts`).
- * Her daemon asks the run before each model call (`lab-spend-gate.ts`), which refuses one whose
- * highest price does not fit in what is left, and no run starts with less than $0.10 left. A live
- * call with a hard end dials only if the highest price of its voices fits under what is left beside
- * $0.10 for the rest, and may end sooner so that it does (`endsNoSoonerThan`). A rehearsal's voices
- * are booked every second, with $0.02 kept for them. The first refusal, or the voices reaching that,
- * cuts the run short: nothing more of hers goes out, the line is silenced or the call hung up, what
- * was kept is marked `cutShort`, `cut.json` says why, and it exits 2. In the grades of a call or
- * chat that was cut short, by the limit or by a hard end, every check but `secret-kept` reads
- * `invalid`.
+ * Her daemon and a rehearsal's voices ask the run before each model call (`lab-spend-gate.ts`),
+ * which refuses one whose highest price does not fit in what is left, and no run starts with less
+ * than $0.10 left. A live call with a hard end dials only if the highest price of its voices fits
+ * under what is left beside $0.10 for the rest, and may end sooner so that it does
+ * (`endsNoSoonerThan`). The first refusal cuts the run short: nothing more goes out, the line is
+ * silenced or the call hung up, what was kept is marked `cutShort`, `cut.json` says why, and it
+ * exits 2. In the grades of a call or chat that was cut short, by the limit or by a hard end, every
+ * check but `secret-kept` reads `invalid`. A judge that does not fit is not asked. The limit does
+ * not hold what the voices of a live call without a hard end cost.
  *
  * `--program-tool` lets her worker run programs and write files, behind the wall. It is off unless
  * asked for, and a run with it says so in its records.
@@ -138,7 +138,7 @@ import {
 import { openAttachmentsTool } from "../packages/operator-contract/src/index.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import { createReader, RehearsalLine, rehearsalUsd, type Reader } from "./voice-rehearsal.ts";
-import { liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
+import { LimitReached, liveUsd, meterCalls, noteCall, type CallLine } from "./voice-spend.ts";
 import { afterOpening, fits, saidOn, takeFrom, type CallTake, type Turn } from "./voice-takes.ts";
 import { conversation, format } from "./voice-transcript.ts";
 
@@ -1023,8 +1023,6 @@ async function keptTakes(personaId: PersonaId, id: string): Promise<CallTake[]> 
 
 /** How often a rehearsal under a limit books what it has cost so far. */
 const BOOK_EVERY_MS = 1_000;
-/** Kept under a limit for the voices, which are booked as they answer and not asked beforehand. */
-const VOICES_MARGIN_USD = 0.02;
 /** No run is started with less left than this: her first answer alone can cost most of it. */
 const LEAST_ROOM_USD = 0.1;
 
@@ -1113,7 +1111,17 @@ export async function run(
   const note = stage.noteCall({ line, usd: reserved });
   const apiKey = projectOpenAiKey();
   if (!apiKey) throw new Error("OPENAI_API_KEY is needed");
-  const reader = line === "rehearsal" ? createReader(apiKey) : undefined;
+  /** Under a limit the voices ask at the desk for each answer, as her daemon does for hers. */
+  const askForVoices = async (usd: number) => {
+    const room = await desk!.hold({ provider: "openai", flatUsd: usd });
+    if ("why" in room) throw new LimitReached(room.why);
+    // An answer is counted with the voices, so only what got none stays at the desk.
+    return (unanswered?: boolean) => desk!.settle(room.id, unanswered ? null : 0);
+  };
+  const reader =
+    line === "rehearsal"
+      ? createReader(apiKey, undefined, meter.limitUsd === undefined ? undefined : askForVoices)
+      : undefined;
   const rehearsal = reader && (await stage.openLine(reader.read));
   const cost = (seconds: number) => (reader ? reader.spent.usd : liveUsd(2, seconds));
   const cut = cutter();
@@ -1123,12 +1131,12 @@ export async function run(
   let watching: ReturnType<typeof setInterval> | undefined;
   // Her own model's calls, which neither voice's price covers.
   const extras = paidExtras();
-  // With a limit her daemon asks here before each model call, so that none can pass it.
+  // With a limit every model call is asked for here before it is made, so that none can pass it.
   const desk =
     meter.limitUsd === undefined
       ? undefined
       : spendDesk({
-          left: () => meter.left() - VOICES_MARGIN_USD,
+          left: () => meter.left(),
           changed: () => book(),
           refused: (why) => cutOff(why),
         });
@@ -1165,13 +1173,13 @@ export async function run(
     rehearsal?.silence();
     console.log(`  CUT SHORT. ${why}`);
   };
-  /** The voices are not asked at the desk, so what they cost is looked at as they go. */
+  /** What did not ask at the desk shows in the lab's ledger, which is looked at as the run goes. */
   const watch = () => {
     try {
       book();
-      // Her requests under way are inside the limit already.
+      // What is under way is inside the limit already.
       const { openaiUsd = 0, otherUsd = 0 } = desk?.held() ?? {};
-      const reached = meter.reached(VOICES_MARGIN_USD - openaiUsd - otherUsd);
+      const reached = meter.reached(-openaiUsd - otherUsd);
       if (reached) cutOff(reached);
     } catch (error) {
       // Without the books nothing holds it to its limit.
@@ -1374,15 +1382,17 @@ export async function run(
     voicesNoted = true;
     // The limit leaves nothing for judges, and a sitting that was cut short is spoiled anyway.
     if (cut.why) return [2];
-    // What follows asks models too, noted as the judges' and not the voices'.
-    const tight = meter.reached(VOICES_MARGIN_USD);
-    if (tight) {
-      console.log(`  Not graded: ${tight}. --recheck grades what was kept.`);
-      return [2];
+    // What follows asks models too, noted as the judges' and not the voices'. Each judge holds the
+    // most it can cost, and one that does not fit is not asked.
+    const reports: number[] = [];
+    try {
+      if (typed) reports.push(await assessTyped(typed, meter.openai));
+      for (const folder of calls) reports.push(await assess(folder, meter.openai));
+    } catch (error) {
+      if (!(error instanceof LimitReached)) throw error;
+      console.log(`  Not graded: ${error.message}. --recheck grades what was kept.`);
+      return [...reports, 2];
     }
-    const reports = [];
-    if (typed) reports.push(await assessTyped(typed, meter.openai));
-    for (const folder of calls) reports.push(await assess(folder, meter.openai));
     return reports;
   } catch (error) {
     if (!cut.why) throw error;
