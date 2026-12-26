@@ -3,11 +3,15 @@
  * the owner did not have when they wrote it. On the real daemon runtime with a scripted model.
  */
 import { expect, test } from "bun:test";
+import { rename } from "node:fs/promises";
 import { until } from "@overseer/test-support";
 import { enrollPhone, outcomes, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { task } from "./brain-driver-fixture.ts";
+import type { Ledger } from "./ledger.ts";
+import { append } from "./main-conversation-fixture.ts";
 import { OwnerClock } from "./owner-clock.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { LATER_WORDS_NOT_SHOWN } from "./source-labels.ts";
 import { startTypedWork } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
@@ -147,6 +151,35 @@ test("a restart keeps what is known of a message that waits", async () => {
   await until(() => outcomes(ledger, "mac").length === 2);
   expect(requests).toHaveLength(2);
   expect(newest(1)).toContain("your last reply here was not finished yet.");
+});
+
+/** Words of the owner on a call that no model is shown. */
+const sayHidden = (ledger: Ledger, session: string) => {
+  const turnId = `voice:own:user:${session}`;
+  append(ledger, session, {
+    eventId: turnId,
+    source: "openai",
+    ingestionPolicy: "exclude",
+    type: "UserTurnFinal",
+    payload: { turnId, text: "Neither of them." },
+  });
+};
+
+test("a request that failed before it was sent is brought whole, as the thread never had it", async () => {
+  const { work, owner, newest, ledger, keyFile, state } = await busy();
+  const mac = await owner("mac");
+  await mac.say("before", "Which bakeries are there?", [], []);
+  const words = `The cake is for Sunday. ${"No nuts, please. ".repeat(60)}And two candles.`;
+  await rename(keyFile, `${keyFile}.away`);
+  mac.socket.send(task("mac", mac.socket.epoch, "fails", words));
+  await until(() => state("fails") === "failed");
+  await rename(`${keyFile}.away`, keyFile);
+  sayHidden(ledger, "mac");
+  await mac.say("after", "Did you get that?", [], []);
+  expect(work.requests).toHaveLength(2);
+  expect(newest(1)).toContain(`Owner: ${words} (This request failed`);
+  expect(newest(1)).toContain(LATER_WORDS_NOT_SHOWN);
+  expect(newest(1)).not.toContain("which you have");
 });
 
 test("nothing is said of a wait in which no reply came", async () => {

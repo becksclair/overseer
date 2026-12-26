@@ -92,6 +92,29 @@ const connect = (sessionId: string, leg: string) =>
     seconds: 1,
   });
 
+/** Records that the thread of a session was sent this request. */
+const send = (sessionId: string, taskId: string, text: string) => {
+  // The receipt of its command does not matter here.
+  ledger.database.run("PRAGMA foreign_keys = OFF");
+  ledger.database.run(
+    `INSERT INTO task_dispatches (command_id, session_id, task_id, connection_epoch, instruction,
+       state, created_at, updated_at) VALUES (?1, ?2, ?1, 1, ?3, 'completed', ?4, ?4)`,
+    [taskId, sessionId, text, new Date().toISOString()],
+  );
+  ledger.database.run("PRAGMA foreign_keys = ON");
+  record(sessionId, "admission", {
+    commandId: taskId,
+    message: { content: [{ type: "text", text }] },
+  });
+};
+const record = (sessionId: string, kind: string, payload: object) =>
+  ledger.database.run(
+    `INSERT INTO brain_transcript_entries
+       SELECT ?1, 1, coalesce(max(sequence), 0) + 1, ?2, ?3, NULL, NULL, ?4
+       FROM brain_transcript_entries WHERE voice_session_id = ?1`,
+    [sessionId, kind, JSON.stringify(payload), new Date().toISOString()],
+  );
+
 const long = (words: string, size: number) => words + " ".padEnd(size - words.length, "la ");
 
 /** The thread of a session, which keeps what is recorded with each of its prompts. */
@@ -297,13 +320,18 @@ describe("words of the owner that are not shown leave a sign", () => {
     ]);
     expect(mac.ask()).toBeUndefined();
 
-    // A long one is in the thread, so its beginning is enough.
-    exchange(MAC, long("The ladder is in the shed.", 3_000), "Noted.");
+    // A long one that is in the thread is named by its beginning, and any other one is whole.
+    const text = long("The ladder is in the shed.", 3_000).trimEnd();
+    const ladder = exchange(MAC, text, "Noted.");
     sayHidden(MAC, "own", "In the garage, I mean.");
-    const [, line] = mac.lines();
+    expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
+    send(MAC, ladder, text);
+    const [, line] = mac.read()!.text.split("\n").slice(2);
     expect(line).toMatch(/^15:01 Owner: The ladder is in the shed\. .{100,400}…/u);
-    expect(line).toEndWith(SIGN);
+    expect(line).toEndWith(`which you have) ${SIGN}`);
     expect(line!.length).toBeLessThan(600);
+    record(MAC, "compaction", {});
+    expect(mac.read()!.text).toContain(`15:01 Owner: ${text} ${SIGN}`);
   });
 });
 

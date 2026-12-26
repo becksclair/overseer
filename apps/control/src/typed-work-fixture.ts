@@ -260,6 +260,8 @@ export async function startTypedWork(
       return runtime!;
     },
     outages,
+    /** The model's made-up key. Without it nothing can be sent. */
+    keyFile,
     /** Turns a conversation into a phone call until the returned function hangs up. */
     async phoneCall(sessionId: string, connectionEpoch: number) {
       await openCall(runtime!, sessionId, connectionEpoch, { sessionChannel: "phone_call" });

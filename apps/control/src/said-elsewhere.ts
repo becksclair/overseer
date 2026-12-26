@@ -306,9 +306,9 @@ const WATCHED = `${WATCHED_TURNS} OR e.event_type = 'TaskAccepted' AND NOT EXIST
     AND ${EVENT_TASK("ended")} = ${EVENT_TASK("e")}))`;
 
 /**
- * The owner's turns that this thread knows, without a sign that words which are not shown have
- * followed them since, in these parts of the leg. For its own session with `withTyped`, these are the
- * requests that it was sent.
+ * The owner's turns that were told without a sign that words which are not shown have followed them
+ * since, in these parts of the leg. For its own session with `withTyped`, these are the requests that
+ * were typed there. One that is still to be sent gets the sign as it is sent.
  */
 function toldBeforeHidden(
   database: Database,
@@ -335,7 +335,7 @@ function toldBeforeHidden(
     cleared: readCleared(database, sessionId),
     withTyped,
   });
-  const sentRequest = database.query(`
+  const settledRequest = database.query(`
     SELECT 1 FROM session_events e
     WHERE e.session_id = ? AND e.sequence = ? AND e.event_type = 'TaskAccepted'
       AND NOT EXISTS (SELECT 1 FROM task_dispatches d
@@ -344,7 +344,9 @@ function toldBeforeHidden(
   `);
   for (const { sequence, hiddenAfter } of turns) {
     const isNews = hiddenAfter.length > 0 && hiddenAfter.every(isNew);
-    const isKnown = isOwnRequest ? sentRequest.get(sessionId, sequence) !== null : !isNew(sequence);
+    const isKnown = isOwnRequest
+      ? settledRequest.get(sessionId, sequence) !== null
+      : !isNew(sequence);
     if (isNews && isKnown && sequence > archived) found.push(sequence);
     for (const known of hiddenAfter) hidden.delete(known);
     if (hidden.size === 0) break;
@@ -665,11 +667,11 @@ export function readSaidElsewhere(
         ),
       );
     // They can lie far apart, and reading several takes everything between them.
-    const signed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
-    const again = new Map([...watched.told, ...signed].map((sequence) => [sequence, !isOwn]));
-    if (isOwn)
-      for (const sequence of toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }))
-        if (!again.has(sequence)) again.set(sequence, true);
+    const followed = toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: !isOwn });
+    const again = new Map([...watched.told, ...followed].map((sequence) => [sequence, !isOwn]));
+    const requests = isOwn ? toldBeforeHidden(database, leg, gaps, { isOwn, withTyped: true }) : [];
+    for (const sequence of requests) if (!again.has(sequence)) again.set(sequence, true);
+    const inThread = requests.length > 0 ? requestsInThread(database, sessionId) : undefined;
     for (const [sequence, withTyped] of again)
       for (const turn of readSharedTurns(database, sessionId, {
         sequences: [sequence],
@@ -678,11 +680,9 @@ export function readSaidElsewhere(
         const [entry] = read([turn]);
         // The answer to a request is a message of its own, so only another end of it is news.
         if (!entry || (!entry.note && turn.event.type === "TaskAccepted")) continue;
-        late.push(
-          isOwn && !entry.isSpoken
-            ? shorten({ ...entry, place: "Typed in this thread" }, REMINDER_BYTES, moreHere)
-            : entry,
-        );
+        if (isOwn && !entry.isSpoken) entry.place = "Typed in this thread";
+        const isHere = isOwn && !entry.isSpoken && inThread?.has(turn.event.taskId ?? "");
+        late.push(isHere ? shorten(entry, REMINDER_BYTES, moreHere) : entry);
         // The prompt that covered it before may never have arrived, and then it is not told twice.
         spans.push([sequence - 1, sequence]);
       }
@@ -870,7 +870,7 @@ export function readTypedElsewhere(
  * Which requests the thread of a session was sent after a time and still has word for word. A
  * compaction can have taken what was sent before it.
  */
-function requestsInThread(database: Database, sessionId: string, since: string) {
+function requestsInThread(database: Database, sessionId: string, since = "") {
   const found = new Set<string>();
   if (!tableExists(database, "brain_transcript_entries")) return found;
   const records = database
