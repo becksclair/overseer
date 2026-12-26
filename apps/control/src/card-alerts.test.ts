@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { alertedCard, type ConversationCard, type PhoneInboxItem } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { enrollPhone } from "./brain-driver-daemon.ts";
 import { CardAlerts } from "./card-alerts.ts";
+import { saveJobItem } from "./job-items.ts";
 import { Ledger } from "./ledger.ts";
 
 ownClock();
@@ -16,7 +17,10 @@ const SECOND = 1_000;
 /** Until an app had the time to say that the owner has the card in front of them. */
 const SEEN = 3 * SECOND;
 
-/** What the owner's devices are alerted to, without the daemon around it. */
+/**
+ * What the owner's devices are alerted to, without the daemon around it. The phones get cards, and
+ * all but the work phone also results.
+ */
 function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
   const phones = given.phones ?? ["phone"];
   const ledger = given.ledger ?? new Ledger(":memory:");
@@ -32,21 +36,25 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
   }
   const open = new Map<string, ConversationCard>();
   const state = { withheld: false, older: false, calls: [] as string[] };
+  /** The devices that have reported that they showed what is there. */
+  const shown = new Set<string>();
   const alerts = new CardAlerts({
     ledger,
     read: (sessionId) => [...open.values()].filter((card) => card.sessionId === sessionId),
     isShared: () => !state.withheld,
     isOnOlderApp: () => state.older,
     phones: () => phones,
+    resultPhones: () => phones.filter((phone) => phone !== "work-phone"),
     callsUp: () => state.calls,
     onChange: () => {},
+    shownBy: () => [...shown],
     onError(error) {
       throw error;
     },
   });
   cleanups.push(() => alerts.close());
-  const items = () =>
-    ledger.phoneErrands.listInboxItems({ kind: "job_result" }).filter(alertedCard);
+  const all = () => ledger.phoneErrands.listInboxItems({ kind: "job_result" });
+  const items = () => all().filter(alertedCard);
   const showCards = (recipient: string, idleMs?: number) =>
     alerts.asked(recipient, { showsCards: true, idleMs });
   return {
@@ -54,6 +62,7 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     alerts,
     state,
     phones,
+    shows: (...recipients: string[]) => recipients.forEach((one) => shown.add(one)),
     items,
     showCards,
     raise(sessionId = "mac", more: Partial<ConversationCard> = {}) {
@@ -76,10 +85,24 @@ function setup(given: { phones?: string[]; ledger?: Ledger } = {}) {
     /** The devices that show the notification now. */
     on: () =>
       [MAC, "phone", "work-phone", "tablet"].filter((recipient) =>
-        items().some(
+        all().some(
           (item: PhoneInboxItem) => item.state === "unread" && alerts.isFor(item, recipient),
         ),
       ),
+    /** The result of a job that nobody has seen by now. */
+    finish(task = "plan", sessionId = "mac") {
+      const dedupeKey = `job:${task}:12`;
+      saveJobItem(ledger.phoneErrands, {
+        sessionId,
+        dedupeKey,
+        title: "Plan the week",
+        text: "Monday is free.",
+        status: "finished",
+      });
+      alerts.result(sessionId, dedupeKey);
+    },
+    read: () =>
+      all().forEach(({ itemId }) => ledger.phoneErrands.markInboxItemReviewed(itemId, "read")),
   };
 }
 const question: Partial<ConversationCard> = {
@@ -245,6 +268,61 @@ describe("a card alerts", () => {
   });
 });
 
+describe("what the phone never showed, because it is off,", () => {
+  for (const what of ["card", "result"] as const) {
+    const start = async (given?: Parameters<typeof setup>[0]) => {
+      const all = setup(given);
+      all.showCards(MAC, 90 * SECOND);
+      if (what === "card") all.raise();
+      else all.finish();
+      await Bun.sleep(5 * 60 * SECOND);
+      return all;
+    };
+
+    test(`alerts them at the Mac once they are back, for a ${what}`, async () => {
+      const { showCards, on, read, settle } = await start();
+      expect(on()).toEqual(["phone"]);
+      showCards(MAC, 5 * 60 * SECOND);
+      expect(on()).toEqual(["phone"]);
+      showCards(MAC, 2 * SECOND);
+      expect(on()).toEqual([MAC, "phone"]);
+      if (what === "card") settle();
+      else read();
+      expect(on()).toEqual([]);
+    });
+
+    test(`alerts nobody else if the phone did show it, for a ${what}`, async () => {
+      const { showCards, on, shows } = await start();
+      shows("phone");
+      showCards(MAC, 2 * SECOND);
+      expect(on()).toEqual(["phone"]);
+    });
+  }
+
+  test("waits until the phone had its time", async () => {
+    const { finish, showCards, on } = setup();
+    showCards(MAC, 90 * SECOND);
+    finish();
+    await Bun.sleep(19 * SECOND);
+    showCards(MAC, 0);
+    expect(on()).toEqual(["phone"]);
+    await Bun.sleep(2 * SECOND);
+    showCards(MAC, 0);
+    expect(on()).toEqual([MAC, "phone"]);
+  });
+
+  test("or an iPad that went to sleep, if no phone can be woken", async () => {
+    const { finish, alerts, showCards, on } = setup({ phones: [] });
+    showCards("tablet");
+    alerts.attention({}, "tablet", { here: true, cards: [] });
+    finish();
+    expect(on()).toEqual(["tablet"]);
+    await Bun.sleep(5 * 60 * SECOND);
+    showCards(MAC, 0);
+    expect(on()).toEqual([MAC, "tablet"]);
+  });
+});
+
 describe("a card that not every device can show", () => {
   test("alerts the one that can answer it, then the phone, and does not say what it is about", async () => {
     const { raise, showCards, alerts, state, on, items } = setup();
@@ -304,6 +382,41 @@ test("after a restart a question stays where it was, and a card that is gone ale
   ]);
 });
 
+test("after a restart the Mac keeps a question that it showed, and the phone gets it later", async () => {
+  const before = setup();
+  before.showCards(MAC, 0);
+  before.raise("mac", question);
+  await Bun.sleep(SEEN);
+  expect(before.on()).toEqual([MAC]);
+  before.alerts.close();
+
+  const after = setup({ ledger: before.ledger });
+  after.shows(MAC);
+  after.raise("mac", question);
+  after.alerts.start();
+  expect(after.on()).toEqual([MAC]);
+  await Bun.sleep(19 * SECOND);
+  expect(after.on()).toEqual([MAC]);
+  await Bun.sleep(2 * SECOND);
+  expect(after.on()).toEqual([MAC, "phone"]);
+});
+
+test("after a restart a question that the Mac and a phone showed stays there and on the phones", async () => {
+  const before = setup();
+  before.raise("mac", question);
+  await Bun.sleep(SEEN);
+  before.alerts.close();
+
+  const after = setup({ ledger: before.ledger, phones: ["phone", "work-phone"] });
+  after.shows(MAC, "phone");
+  after.raise("mac", question);
+  after.alerts.start();
+  await Bun.sleep(60 * SECOND);
+  after.showCards("tablet");
+  // The other phone was alerted with it, and may have been off.
+  expect(after.on()).toEqual([MAC, "phone", "work-phone"]);
+});
+
 test("a call that starts after the Mac was alerted holds the phone back only until it ends", async () => {
   const { raise, showCards, state, alerts, on } = setup();
   showCards(MAC, 0);
@@ -344,4 +457,88 @@ test("a question that was only read on the Mac alerts the phone after a restart"
   after.raise("mac", question);
   await Bun.sleep(SEEN);
   expect(after.on()).toEqual(["phone"]);
+});
+
+describe("the result of a job alerts", () => {
+  for (const [where, sessionId] of [
+    ["Mac", "mac"],
+    ["phone", "pocket"],
+  ] as const)
+    test(`the Mac they are using at once, then the phone once, if it is from the ${where}`, async () => {
+      const { finish, showCards, on, read } = setup({ phones: ["phone", "work-phone"] });
+      showCards(MAC, 2 * SECOND);
+      finish("plan", sessionId);
+      expect(on()).toEqual([MAC]);
+      await Bun.sleep(19 * SECOND);
+      expect(on()).toEqual([MAC]);
+      await Bun.sleep(2 * SECOND);
+      // The other phone gets no results.
+      expect(on()).toEqual([MAC, "phone"]);
+      read();
+      expect(on()).toEqual([]);
+    });
+
+  test("no phone if they read it on the Mac in time", async () => {
+    const { finish, showCards, on, read } = setup();
+    showCards(MAC, 0);
+    finish();
+    await Bun.sleep(10 * SECOND);
+    read();
+    await Bun.sleep(60 * SECOND);
+    expect(on()).toEqual([]);
+  });
+
+  test("without reading the whole inbox again for each one that is still unread", () => {
+    const { ledger, finish, showCards } = setup();
+    showCards(MAC, 0);
+    for (let task = 0; task < 20; task += 1) finish(`task ${task}`);
+    using list = spyOn(ledger.phoneErrands, "listInboxItems");
+    finish();
+    expect(list.mock.calls.length).toBeLessThan(5);
+  });
+
+  test("the phone at once if they are at no computer", async () => {
+    const { finish, showCards, on } = setup();
+    showCards(MAC, 90 * SECOND);
+    finish();
+    expect(on()).toEqual(["phone"]);
+    showCards(MAC, 0);
+    await Bun.sleep(60 * SECOND);
+    expect(on()).toEqual(["phone"]);
+  });
+
+  test("the iPad with an older app, which can show a result", async () => {
+    const { finish, alerts, on } = setup();
+    alerts.asked("tablet", { showsCards: false });
+    alerts.attention({}, "tablet", { here: true, cards: [] });
+    finish();
+    expect(on()).toEqual(["tablet"]);
+  });
+
+  test("the first device that runs if no phone can be woken", async () => {
+    const { finish, showCards, alerts, on } = setup({ phones: [] });
+    // A phone that never asks for its alerts cannot show one.
+    alerts.attention({}, "work-phone", { here: true, cards: [] });
+    finish();
+    expect(on()).toEqual([]);
+    showCards(MAC, 90 * SECOND);
+    showCards("tablet");
+    expect(on()).toEqual([MAC]);
+  });
+
+  test("the phone after a restart, whatever the Mac had by then", async () => {
+    const first = setup();
+    first.showCards(MAC, 0);
+    first.finish();
+    expect(first.on()).toEqual([MAC]);
+    first.alerts.close();
+    const second = setup({ ledger: first.ledger });
+    second.alerts.start();
+    second.showCards(MAC, 0);
+    expect(second.on()).toEqual(["phone"]);
+
+    const alone = setup({ ledger: first.ledger, phones: [] });
+    alone.showCards(MAC, 0);
+    expect(alone.on()).toContain(MAC);
+  });
 });

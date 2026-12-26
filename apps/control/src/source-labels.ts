@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import {
   areNamed,
+  fromStored,
   joinSources,
   sourcesSchema,
   voiceTurnLeg,
@@ -68,6 +69,45 @@ export const lentSources = (sources: Sources): Sources =>
       ])
     : sources;
 
+const OWN_KINDS: readonly SourceKind[] = ["memory", "session"];
+/**
+ * Whether its labels say that it can hold the words of someone other than the owner. Their memory
+ * and their other sessions are the owner's own. What someone else wrote there has `outside` too.
+ */
+export const holdsOutsideText = (sources: Sources): boolean =>
+  areNamed(sources) && sources.some(({ kind }) => !OWN_KINDS.includes(kind));
+/**
+ * The labels of a text whose trust says that it is outside text. Whoever is given the text gets only
+ * these, so they say it too.
+ */
+export const asOutside = (sources: Sources): Sources =>
+  areNamed(sources) && !holdsOutsideText(sources) ? [...sources, { kind: "outside" }] : sources;
+
+/** Recaps of calls with the owner that turn out to hold the words of someone else. */
+const MARK_OUTSIDE = `
+  UPDATE context_pointers SET trust = 'untrusted_external', forkable = 0
+  WHERE kind IN ('episode', 'live_fork') AND trust = 'owner_memory'
+`;
+/**
+ * For recaps saved with their labels but before those decided their trust. Each start asks again,
+ * which finds nothing once they are marked.
+ */
+export function markOutsideRecaps(database: Database): void {
+  if (!hasSourceLabels(database)) return;
+  database
+    .query(`
+      ${MARK_OUTSIDE} AND EXISTS (
+        SELECT 1 FROM json_each(sources) AS label
+        WHERE json_extract(sources, label.fullkey || '.kind')
+          NOT IN (SELECT value FROM json_each(?))
+          -- A memory with a name, as in fromStored.
+          OR (json_extract(sources, label.fullkey || '.kind') = 'memory'
+            AND json_extract(sources, label.fullkey || '.name') IS NOT NULL)
+      )
+    `)
+    .run(JSON.stringify(OWN_KINDS));
+}
+
 /** What a briefing about these items draws on. Memories, recaps and reports bring what they were made from. */
 export function ambientSources(
   database: Database,
@@ -78,8 +118,12 @@ export function ambientSources(
   // A report always says what it draws on. One from before labels does not.
   if (source === "results") return joinSources(items.map(({ sources = "unknown" }) => sources));
   if (source === "episodes" && hasSourceLabels(database)) {
-    const recap = database.query<{ sources: string | null; isOwn: number }, [string, string]>(`
-      SELECT sources, parent_session_id = ? AS isOwn FROM context_pointers
+    const recap = database.query<
+      { sources: string | null; isOutside: number; isOwn: number },
+      [string, string]
+    >(`
+      SELECT sources, trust != 'owner_memory' AS isOutside, parent_session_id = ? AS isOwn
+      FROM context_pointers
       WHERE kind IN ('episode', 'live_fork') AND ref_id = ?
     `);
     return joinSources(
@@ -87,8 +131,9 @@ export function ambientSources(
         const found = recap.get(sessionId, key);
         // The owner's own recaps never ended the capture of replies, so one from before labels,
         // which says nothing, does not either. One written since can say that it is unknown.
-        if (!found || found.sources === null) return [];
-        const sources = parseSources(found.sources);
+        if (!found) return [];
+        const known = found.sources === null ? [] : parseSources(found.sources);
+        const sources = found.isOutside ? asOutside(known) : known;
         return found.isOwn ? sources : lentSources(sources);
       }),
     );
@@ -98,6 +143,22 @@ export function ambientSources(
     ...items.map(({ sources }) => sources ?? []),
   ]);
 }
+
+/**
+ * Whether a briefing with these recaps tells someone else's words. That goes by the trust of each
+ * recap, because its labels do not always say so: a memory that someone else wrote is a memory.
+ */
+export const tellsOutsideRecap = (
+  database: Database,
+  items: readonly Pick<AmbientItem, "key">[] = [],
+): boolean =>
+  database
+    .query(`
+      SELECT 1 FROM context_pointers
+      WHERE kind IN ('episode', 'live_fork') AND trust != 'owner_memory'
+        AND ref_id IN (SELECT value FROM json_each(?)) LIMIT 1
+    `)
+    .get(JSON.stringify(items.map(({ key }) => key))) !== null;
 
 /**
  * The outside sources behind each task, spoken turn, helper and saved Brain message. Pointers keep
@@ -145,7 +206,7 @@ export function hasSourceLabels(database: Database): boolean {
 export function parseSources(labels: string | null): Sources {
   if (labels === null) return "unknown";
   try {
-    return sourcesSchema.parse(JSON.parse(labels));
+    return fromStored(sourcesSchema.parse(JSON.parse(labels)));
   } catch {
     return "kept-out";
   }
@@ -206,6 +267,11 @@ export function recapLinks(
 
 /** What a later reader finds in the place of words that it does not get. */
 export const REPLY_NOT_SHOWN = "(This reply is not shown here.)";
+/**
+ * Stands behind words of the owner. Nothing tells how much is missing, when it was said or what. Nor
+ * does it say who spoke: the words of a caller on the phone line are kept out in the same way.
+ */
+export const LATER_WORDS_NOT_SHOWN = "(Something was said after this that is not shown here.)";
 
 /** The call that a connection belongs to. One from before logical calls is its own. */
 export const callOf = (database: Database, sessionId: string, leg: string): string =>
@@ -215,9 +281,18 @@ export const callOf = (database: Database, sessionId: string, leg: string): stri
  * What a model that reads after a call does not get, as it may repeat what a camera, a screen or
  * another private source showed: a spoken reply, or what a task said about its work, that is
  * `kept-out`. What nobody recorded anything for, as before there were labels, is told as before.
- * The request and the title stay, and the owner's own history keeps every word. The call that goes
- * on, `currentCallId`, keeps what it said.
+ * The request and the title stay, and the owner's own history keeps every word. A recap leaves the
+ * title out too, because her voice wrote it and other sessions read it. The call that goes on,
+ * `currentCallId`, keeps what it said.
  */
+
+/** The connection that asked for a task by voice. */
+const askingLeg = (database: Database, sessionId: string, taskId: string): string | undefined =>
+  database
+    .query<{ leg: string }, [string, string]>(
+      "SELECT provider_session_id AS leg FROM delegations WHERE session_id = ? AND task_id = ?",
+    )
+    .get(sessionId, taskId)?.leg;
 
 /** Whether the replies, summary and other words of a task are kept from such a reader. */
 export function isHiddenTask(
@@ -228,12 +303,8 @@ export function isHiddenTask(
 ): boolean {
   if (recordedSources(database, sessionId, taskId) !== "kept-out") return false;
   if (currentCallId === undefined) return true;
-  const asked = database
-    .query<{ leg: string }, [string, string]>(
-      "SELECT provider_session_id AS leg FROM delegations WHERE session_id = ? AND task_id = ?",
-    )
-    .get(sessionId, taskId);
-  return !asked || callOf(database, sessionId, asked.leg) !== currentCallId;
+  const leg = askingLeg(database, sessionId, taskId);
+  return leg === undefined || callOf(database, sessionId, leg) !== currentCallId;
 }
 
 /** Whether a call asked for any of the work of a helper, and so keeps what that says. */
@@ -275,6 +346,24 @@ export function askedSources(database: Database, sessionId: string, leg: string)
       .map(({ eventId }) => recordedSources(database, sessionId, eventId))
       .filter((sources) => sources !== "unknown"),
   );
+}
+
+/**
+ * Whether a recap leaves out what a task was called. Her voice wrote that, so it can say what a call
+ * saw before the task has a step of its own to show it. That holds for all tasks of such a call,
+ * because a reply can be saved after the work that it asks for. What a call drew on is read here
+ * once for all its tasks, so this is good for one synchronous read.
+ */
+export function untitledTasks(database: Database, sessionId: string): (taskId: string) => boolean {
+  const legs = new Map<string, boolean>();
+  return (taskId) => {
+    if (isHiddenTask(database, sessionId, taskId)) return true;
+    const leg = askingLeg(database, sessionId, taskId);
+    if (leg === undefined) return false;
+    const isKeptOut = legs.get(leg) ?? askedSources(database, sessionId, leg) === "kept-out";
+    legs.set(leg, isKeptOut);
+    return isKeptOut;
+  };
 }
 
 /** Whether the words of this event are kept from such a reader. The owner's words never are. */
@@ -485,6 +574,11 @@ export function labelPointer(
       RETURNING pointer_id AS id
     `)
     .all(sessionId, kind, refId, JSON.stringify(sources));
+  // It can repeat what its call was told, however the call began.
+  if (kind === "episode" && holdsOutsideText(sources))
+    database
+      .query(`${MARK_OUTSIDE} AND parent_session_id = ? AND ref_id = ?`)
+      .run(sessionId, refId);
   // A recap that is kept out is closed to its own session too, so what any thread has of it goes.
   if (kind === "episode" && sources === "kept-out")
     for (const { id } of labelled) withdrawPointer(database, id);

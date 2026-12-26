@@ -101,6 +101,8 @@ const PASSED = new Set([
   "OVERSEER_FCM_PROJECT_ID",
   "OVERSEER_HINDSIGHT_DEV_BANK_ID",
   "OVERSEER_HINDSIGHT_DEV_BASE_URL",
+  "OVERSEER_HINDSIGHT_DEV_CAPTURE",
+  "OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN",
   "OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN",
   "OVERSEER_HINDSIGHT_DEV_PEER_ID",
   "OVERSEER_HOST",
@@ -424,17 +426,32 @@ function ignored() {
     .filter((path) => path && !path.split("/").includes("node_modules"));
 }
 
-/** The environment the daemon has, and no more. */
-function environment(given: NodeJS.ProcessEnv, home: string): Record<string, string> {
+/** What makes the daemon save what is said. */
+const CAPTURE = new Set(["OVERSEER_HINDSIGHT_DEV_CAPTURE", "OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN"]);
+
+/**
+ * The environment the daemon has, and no more. It saves what is said only to a stand-in that this
+ * side serves: never to a memory bank that a shell names, which a test's words would stay in.
+ */
+function environment(
+  given: NodeJS.ProcessEnv,
+  home: string,
+  calls: readonly number[],
+): Record<string, string> {
   if (given.OVERSEER_BRAIN_CREDENTIALS && isCodexBrainModel(given.OVERSEER_BRAIN_MODEL))
     throw new Error(
       "The wall does not carry a ChatGPT sign-in: the daemon renews it where it lies, and a copy would sign the owner out. Name a Brain model that takes a key in OVERSEER_BRAIN_MODEL.",
     );
+  const memory = URL.parse(given.OVERSEER_HINDSIGHT_DEV_BASE_URL ?? "");
+  const standIn =
+    memory !== null &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(memory.hostname) &&
+    calls.includes(Number(memory.port));
   const kept: Record<string, string> = {};
   const left: string[] = [];
   for (const [name, value] of Object.entries(given)) {
     if (value === undefined) continue;
-    if (PASSED.has(name)) kept[name] = walledPath(value);
+    if (PASSED.has(name) && (standIn || !CAPTURE.has(name))) kept[name] = walledPath(value);
     else if (name.startsWith("OVERSEER_")) left.push(name);
   }
   if (left.length) console.error(`Behind the wall without: ${left.toSorted().join(", ")}`);
@@ -516,7 +533,7 @@ export async function spawnWalled(options: {
       );
   }
   const { home, write = [], read = [], calls, serves } = options;
-  const env = environment(options.env, home);
+  const env = environment(options.env, home, calls);
   const { uid, gid } = userInfo();
   const homeMount = await mountable(home, "write");
   const [, homeInside] = homeMount;

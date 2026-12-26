@@ -1,4 +1,4 @@
-import { sourceLabelsSchema, type SourceLabel } from "@overseer/protocol";
+import { fromStored, sourceLabelsSchema, type SourceLabel } from "@overseer/protocol";
 import { z } from "zod";
 
 /**
@@ -101,6 +101,6 @@ export function readClaimLine(text: string): Claim {
   ];
   return {
     text: text.slice(line.length),
-    ...(sources.length > 0 && { context: meaning(data), sources }),
+    ...(sources.length > 0 && { context: meaning(data), sources: fromStored(sources) }),
   };
 }

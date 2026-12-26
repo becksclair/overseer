@@ -18,11 +18,12 @@ import {
   LiveContextBriefingBuilder,
   MAX_OWNER_BRIEFING_BYTES,
   matchFixtureHindsightRecall,
-  normalizeBriefFingerprint,
+  noteTold,
   summarizeNowFollowups,
   summarizePersonalReference,
   liveContextFixtureSchema,
   type LiveContextFixture,
+  type ToldTimes,
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 
@@ -399,6 +400,7 @@ profile>>>`,
           source: "synthesized",
         },
       ],
+      recapPointer: () => ({ kind: "episode", trust: "owner_memory", sources: [] }),
       recallHindsight: async () => [
         { text: "Shared fact about Vesper backups.", domain: "shared" },
         {
@@ -604,6 +606,32 @@ profile>>>`,
     expect(over("- [Waiting] The framer, to name a pickup day")).toBe("Active work in flight:");
   });
 
+  test("the greeting names an open loop only if it is known to be the owner's own", async () => {
+    const episode = { ...recapOf("lisbon", "Bex asked for a train."), openLoops: ["Pay Morgan"] };
+    const greeting = async (
+      trust?: "owner_memory" | "untrusted_external",
+      locale: "en" | "es-ES" = "en",
+      openLoops = episode.openLoops,
+    ) => {
+      const builder = new LiveContextBriefingBuilder({
+        listRecentEpisodes: () => [{ ...episode, openLoops }],
+        recapPointer: () => trust && { kind: "episode", trust, sources: [] },
+      });
+      return (await builder.prepareOwnerBriefing({ sessionId: "friday", locale })).greetingHint;
+    };
+    expect(await greeting("owner_memory")).toContain("Unfinished thread from then: Pay Morgan.");
+    for (const trust of ["untrusted_external", undefined] as const) {
+      const [english, spanish] = [await greeting(trust), await greeting(trust, "es-ES")];
+      expect(english).toContain(" Something from then is still open; it is in your briefing. ");
+      expect(spanish).toContain(" De entonces queda algo pendiente; está en tu contexto privado. ");
+      expect(english + spanish!).not.toContain("Morgan");
+    }
+    expect(await greeting(undefined, "en", [])).not.toContain("still open");
+    // A briefing without room for the recap is not said to have it.
+    const long = await greeting(undefined, "en", ["Pay Morgan " + "x".repeat(3_000)]);
+    expect(long).toContain(" Something from then is still open. ");
+  });
+
   test("a recap hidden during a slower read leaves the others in the briefing", async () => {
     const shown = new Map([
       ["bees", recapOf("bees", "The bees moved into the shed.")],
@@ -692,7 +720,8 @@ profile>>>`,
     // Formatted memory bullets deduplicate cleanly against raw memory text.
     const formatted = formatHindsightMemories(hits);
     expect(formatted).toHaveLength(1);
-    const seen = new Set(formatted.map(({ text }) => normalizeBriefFingerprint("- " + text)));
+    const seen: ToldTimes = new Map();
+    noteTold(seen, formatted);
     expect(formatHindsightMemories(hits, { exclude: seen })).toEqual([]);
   });
 
@@ -771,6 +800,7 @@ profile>>>`,
     expect(briefing.greetingHint).not.toContain("Europe/Madrid");
     expect(briefing.greetingHint).toContain("hace 10 h");
     expect(briefing.greetingHint).toContain("sonaba cansada o agobiada");
+    expect(briefing.greetingHint).toContain("Hilo pendiente de entonces: Decidir si borrar el");
 
     const call = await startCall(builder, { timeZone: "Europe/Madrid", locale: "es-ES" });
     call.slots.compacted();
@@ -1081,7 +1111,8 @@ test("a startup memory of what someone else claimed makes the briefing outside d
   );
   // It is still known as told, whatever it is marked with.
   const [item] = formatHindsightMemories([claim]);
-  const exclude = new Set([normalizeBriefFingerprint("- " + item!.text)]);
+  const exclude: ToldTimes = new Map();
+  noteTold(exclude, [item!]);
   expect(formatHindsightMemories([claim], { exclude })).toEqual([]);
 });
 

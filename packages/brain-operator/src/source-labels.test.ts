@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { sourcesBeforeLabels } from "./index.ts";
 import { EXCLUDE_CAPTURE, resultDetails, resultSources } from "./source-labels.ts";
 
 /** What a tool result comes from once it has been stored. */
@@ -22,6 +23,18 @@ test("a screen, a password, arbitrary code and someone else's call are kept out 
   }
   expect(stored("daemon", { privateContext: true })).toBe("kept-out");
   expect(stored("a-new-plugin", { preserveCapture: false })).toBe("kept-out");
+});
+
+test("a stored memory with the name of its author is their words", () => {
+  const sourceLabels = [{ kind: "memory" }, { kind: "memory", name: "Morgan" }];
+  expect(resultSources("hindsight", { sourceLabels })).toEqual([
+    { kind: "memory" },
+    { kind: "outside", name: "Morgan" },
+  ]);
+  // So is what a cut left of the message that had read it.
+  const payload = JSON.stringify({ removed: { labels: sourceLabels } });
+  const drawnOn = sourcesBeforeLabels([{ sequence: 1, kind: "message", payload }]);
+  expect(drawnOn(2)).toContainEqual({ kind: "outside", name: "Morgan" });
 });
 
 test("a result from before labels is known by its fence, or stays kept out", () => {

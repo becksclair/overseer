@@ -198,6 +198,20 @@ export class FakePhoneRealtime implements Realtime {
     this.active.delete(voiceSessionId);
   }
 
+  #callClosed: Parameters<NonNullable<Realtime["setCallClosedObserver"]>>[0];
+
+  setCallClosedObserver(
+    observer: Parameters<NonNullable<Realtime["setCallClosedObserver"]>>[0],
+  ): void {
+    this.#callClosed = observer;
+  }
+
+  /** The provider ends the call, and nobody hangs up. */
+  endLine(voiceSessionId: string): void {
+    this.active.delete(voiceSessionId);
+    this.#callClosed?.(voiceSessionId, `rtc_${voiceSessionId}`);
+  }
+
   closeAll(): void {
     this.active.clear();
   }

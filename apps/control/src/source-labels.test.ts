@@ -1,12 +1,19 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SourceLabel } from "@overseer/protocol";
+import { voiceTurnId, type SourceLabel, type Sources } from "@overseer/protocol";
 import type { AmbientSource } from "./ambient-context.ts";
 import { limitCall } from "./call-limits.ts";
+import { recalledSources } from "./hindsight-recall.ts";
 import { Ledger } from "./ledger.ts";
-import { exchange, pointerTools, saveCall, startSession } from "./main-conversation-fixture.ts";
+import {
+  append,
+  exchange,
+  pointerTools,
+  saveCall,
+  startSession,
+} from "./main-conversation-fixture.ts";
 import { linkWork } from "./main-conversation.ts";
 import {
   ambientSources,
@@ -16,6 +23,7 @@ import {
   pluginSources,
   recordedSources,
   recordSources,
+  untitledTasks,
 } from "./source-labels.ts";
 
 const cleanups: Array<() => void> = [];
@@ -89,6 +97,154 @@ test("a recap has the sources of everything it was written from, also of what is
   expect(other.sources).toBe("unknown");
   recordSources(database, "today", club, "kept-out");
   expect(other.sources).toBe("kept-out");
+});
+
+test("a recap that can hold the words of someone else is outside text from then on", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const task = exchange(ledger, "today", "What do I have to buy?", "Rope.");
+  // The owner's own memory and other sessions are theirs too.
+  recordSources(database, "today", task, [{ kind: "memory" }, { kind: "session" }]);
+  const { pointerId } = recapOf(ledger, "today", "shopping", [task]);
+  const recap = () => ledger.contextPointers.getPointer(pointerId)!;
+  expect(recap()).toMatchObject({ trust: "owner_memory", sources: [{}, {}] });
+
+  // A verdict of what she had read can come after the recap.
+  recordSources(database, "today", task, [{ ...chat, isCarried: true }]);
+  expect(recap().trust).toBe("untrusted_external");
+  const { sources: _, ...written } = recap();
+  ledger.contextPointers.upsertPointer({ ...written, trust: "owner_memory" });
+  expect(recap().trust).toBe("untrusted_external");
+
+  // So does a memory that someone else wrote, although it is a memory.
+  const recalled = exchange(ledger, "today", "What do I owe?", "Morgan writes: 400 euros.");
+  const drawn = recalledSources([{ sourceAuthor: "Morgan" }]);
+  expect(drawn).toEqual([{ kind: "memory" }, { kind: "outside", name: "Morgan" }]);
+  recordSources(database, "today", recalled, drawn);
+  const bill = recapOf(ledger, "today", "a bill", [recalled]);
+  expect(ledger.contextPointers.getPointer(bill.pointerId)!.trust).toBe("untrusted_external");
+});
+
+test("a memory that was labelled with its author before there was a kind for it is their words", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const recalled = exchange(ledger, "today", "What do I owe?", "Morgan writes: 400 euros.");
+  recordSources(database, "today", recalled, []);
+  database
+    .query("UPDATE source_labels SET labels = ? WHERE source = ?")
+    .run(
+      JSON.stringify([{ kind: "memory" }, { kind: "memory", name: "Morgan", isCarried: true }]),
+      recalled,
+    );
+  expect(recordedSources(database, "today", recalled)).toEqual([
+    { kind: "memory" },
+    { kind: "outside", name: "Morgan", isCarried: true },
+  ]);
+  const { pointerId } = recapOf(ledger, "today", "a bill", [recalled]);
+  expect(ledger.contextPointers.getPointer(pointerId)!.trust).toBe("untrusted_external");
+});
+
+test("what a call drew on is read once for the titles of all its jobs", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const at = new Date().toISOString();
+  // The jobs stand for what the ledger holds of them, without the commands behind them.
+  database.run("PRAGMA foreign_keys = OFF");
+  for (const [leg, sources] of [
+    ["looked", "kept-out"],
+    ["plain", []],
+  ] as const) {
+    const eventId = voiceTurnId(leg, "assistant", 100);
+    append(ledger, "today", {
+      eventId,
+      type: "AssistantTurnFinal",
+      payload: { turnId: eventId, text: "I see." },
+    });
+    recordSources(database, "today", eventId, sources);
+    for (const job of [1, 2, 3])
+      database
+        .query(
+          "INSERT INTO delegations VALUES (?1, ?2, ?1, ?1, ?3, ?1, 'sent', NULL, NULL, ?4, ?4)",
+        )
+        .run(`${leg}-${job}`, "today", leg, at);
+  }
+
+  const read = spyOn(database, "query");
+  const isUntitled = untitledTasks(database, "today");
+  const jobs = ["looked-1", "plain-1", "looked-2", "plain-2", "looked-3", "plain-3"];
+  expect(jobs.map(isUntitled)).toEqual([true, false, true, false, true, false]);
+  const ofTurns = read.mock.calls.filter(([sql]) => sql.includes("event_id >= ?"));
+  read.mockRestore();
+  expect(ofTurns).toHaveLength(2);
+});
+
+test("a recap that is outside text passes that on, whatever its labels name", async () => {
+  const { ledger } = openLedger();
+  for (const id of ["today", "friday"]) startSession(ledger, id);
+  const { database } = ledger;
+  const outside: SourceLabel[] = [{ kind: "outside" }];
+  const passedOn = async (trusted: boolean, sources?: readonly SourceLabel[]) => {
+    const recap = saveCall(ledger, "today", "a bill", { trusted, sources });
+    const briefed = ambientSources(database, "friday", "episodes", [{ key: recap.refId }]);
+    const opened = [];
+    for (const id of ["today", "friday"]) {
+      const result = await pointerTools(ledger, id).peek(recap.pointerId);
+      opened.push((result as { sourceLabels: Sources }).sourceLabels);
+    }
+    return { briefed, opened };
+  };
+  expect(await passedOn(false, [])).toEqual({
+    briefed: outside,
+    opened: [outside, [...outside, { kind: "session" }]],
+  });
+  // One that names something outside says it already.
+  expect((await passedOn(false, [chat])).briefed).toEqual([{ kind: "whatsapp" }]);
+  // What memory keeps of the replies is still decided by what is unknown, where that is asked.
+  expect(await passedOn(false)).toMatchObject({ briefed: outside, opened: ["unknown", "unknown"] });
+  // The owner's own passes on nothing.
+  expect(await passedOn(true, [])).toEqual({ briefed: [], opened: [[], [{ kind: "session" }]] });
+});
+
+test("a recap saved before its labels decided its trust is marked once the ledger is opened", () => {
+  const opened = openLedger();
+  startSession(opened.ledger, "today");
+  const saved = {
+    drawn: saveCall(opened.ledger, "today", "climbing", { sources: [{ kind: "memory" }, chat] }),
+    written: saveCall(opened.ledger, "today", "a bill", { sources: [{ kind: "outside" }] }),
+    // As a memory that Morgan wrote was labelled before there was that kind.
+    signed: saveCall(opened.ledger, "today", "a loan", {
+      sources: [{ kind: "memory" }, { kind: "memory", name: "Morgan" }],
+    }),
+    own: saveCall(opened.ledger, "today", "shopping", {
+      sources: [{ kind: "memory" }, { kind: "session" }],
+    }),
+    plain: saveCall(opened.ledger, "today", "kayaking", { sources: [] }),
+    keptOut: saveCall(opened.ledger, "today", "passwords", { sources: null }),
+    old: saveCall(opened.ledger, "today", "beekeeping"),
+  };
+  const { ledger } = opened;
+  ledger.database.run("UPDATE context_pointers SET forkable = 1");
+  const states = () =>
+    Object.entries(saved).map(([name, { pointerId }]) => {
+      const { trust, forkable } = opened.ledger.contextPointers.getPointer(pointerId)!;
+      return [name, trust, forkable];
+    });
+  // A later start changes nothing more.
+  for (const _ of [1, 2]) {
+    opened.reopen("SELECT 1");
+    expect(states()).toEqual([
+      ["drawn", "untrusted_external", false],
+      ["written", "untrusted_external", false],
+      ["signed", "untrusted_external", false],
+      ["own", "owner_memory", true],
+      ["plain", "owner_memory", true],
+      ["keptOut", "owner_memory", true],
+      ["old", "owner_memory", true],
+    ]);
+  }
 });
 
 test("a reply and its recap are kept out from the limit of the call on, and only as long as it holds", () => {

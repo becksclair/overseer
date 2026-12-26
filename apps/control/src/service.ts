@@ -54,6 +54,7 @@ import {
   SessionAuthorizationError,
   type CommandOutcome,
   type EventDraft,
+  requestTitle,
 } from "./ledger.ts";
 import { CallCalendarInbox } from "./call-calendar-inbox.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
@@ -190,6 +191,7 @@ import {
   SPAWN_AGENT_TOOL_NAME,
   type BrainSubagentCoordinator,
 } from "./brain-subagents.ts";
+import { brainThreadId } from "./brain-transcript-store.ts";
 import { TOOL_SEARCH_TOOL_NAME, type DeferredToolRegistry } from "./brain-tool-search.ts";
 import {
   NODE_REPL_JS_TOOL_NAME,
@@ -350,7 +352,7 @@ import {
 import {
   createContextPointerToolBinding,
   createSqliteContextPointerResolvers,
-  recallVoiceTurns,
+  readVoiceRecall,
   type ContextPointerPeekResolvers,
 } from "./context-pointer-peek.ts";
 import { refreshOpenPointers, refreshScopedPointers } from "./context-pointer-sources.ts";
@@ -794,6 +796,8 @@ export type ControlServiceOptions = {
   holdTask?: (command: CommandEnvelope) => readonly EventDraft[] | undefined;
   /** The owner had this conversation open in front of them, up to this event. */
   onSeen?: (sessionId: string, throughSequence: number) => void;
+  /** An app closed its connection. */
+  onAppLeft?: () => void;
   /** Shows the owner files in this conversation, on the device they use for it. */
   showFiles?: (
     task: { sessionId: string; taskId: string },
@@ -2269,6 +2273,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     conversationFeed?.cards(sessionId);
     cardAlerts.changed(sessionId);
   }
+  const phonesToWake = () =>
+    options.phoneInboxPush ? alertedPhones().filter(({ token }) => token) : [];
   const cardAlerts = new CardAlerts({
     ledger,
     read: openCards,
@@ -2278,12 +2284,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
       return !!socket && !socket.data.conversationCards;
     },
-    phones: () =>
-      options.phoneInboxPush
-        ? alertedPhones().flatMap(({ deviceId, token }) => (token ? deviceId : []))
-        : [],
+    phones: () => phonesToWake().map(({ deviceId }) => deviceId),
+    resultPhones: () =>
+      phonesToWake().flatMap(({ deviceId, onlyCards }) => (onlyCards ? [] : deviceId)),
     callsUp: () => options.callsUp?.() ?? [],
     onChange: () => inboxDelivery.wake(),
+    shownBy: (item) => inboxDelivery.postedBy(item),
     onError: options.onError,
     ...options.cardAlertTiming,
   });
@@ -5562,9 +5568,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? authenticated.deviceId
                 : (phoneLineControl.fullLineDeviceId() ?? "admin")
               : undefined;
-          if (phoneLineDeviceId) {
-            phoneLineControl.bindSessionDevice(body.sessionId, phoneLineDeviceId);
-          }
           const allowPhoneCallRecording =
             process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
           const forkPointerId = body.forkPointerId;
@@ -5719,6 +5722,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           notifyDecisionWaiters();
           if (!closed) {
             cardAlerts.gone(socket);
+            options.onAppLeft?.();
             cardsChanged(closedData.sessionId);
             options.onApprovalScreen?.(closedData.sessionId);
           }
@@ -6014,7 +6018,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const tasks = ledger
               .queuedTaskDispatches()
               .filter(({ sessionId }) => sessionId === init.sessionId)
-              .map(({ taskId, instruction }) => ({ taskId, title: instruction.slice(0, 120) }));
+              .map(({ taskId, instruction }) => ({ taskId, title: requestTitle(instruction) }));
             if (tasks.length) socket.send(JSON.stringify({ type: "waiting_tasks", tasks }));
             if (generation)
               for (const delivery of ledger.recoverPendingLateOutcomeDeliveries({
@@ -6621,7 +6625,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 );
                 if (challenge) data.phoneUnlock = challenge;
                 const isAlertElsewhere = (item: PhoneInboxItem) =>
-                  item.state === "unread" && !cardAlerts.isFor(item, deviceId);
+                  item.state === "unread" &&
+                  alertedCard(item) !== undefined &&
+                  !cardAlerts.isFor(item, deviceId);
                 for (const part of splitInboxSnapshot(
                   withoutItems(store.getInboxSnapshot(), isAlertElsewhere),
                 ))
@@ -7094,6 +7100,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** Whether an app has this conversation open now. */
     appConnected: (sessionId: string) =>
       [...clients.values()].some((data) => data.sessionId === sessionId),
+    /** Whether any open app shows this part of the conversation, also one with a part of its own. */
+    mayBeSeen: (sessionId: string) =>
+      [...clients.values()].some((data) => {
+        if (data.sessionId === sessionId) return true;
+        const reader = conversationReader(data);
+        return reader && options.conversation?.readThrough(reader, sessionId, 0) !== undefined;
+      }),
     attachments,
     snapshots,
     watchRules,
@@ -8322,36 +8335,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   return;
                 const call = ledger.delegationForTask(sessionId, request.taskId);
                 if (call?.commandId !== dispatchId) return;
-                const sequence = ledger.sessionEventSequence(sessionId);
-                const turns = recallVoiceTurns(
-                  ledger.database,
-                  ledger.contextPointers,
+                const recall = await readVoiceRecall({
+                  database: ledger.database,
+                  store: ledger.contextPointers,
                   sessionId,
-                  request.instruction,
-                  {
+                  threadId: brainThreadId(sessionId, expected.threadGeneration),
+                  instruction: request.instruction,
+                  current: {
                     providerSessionId: call.providerSessionId,
                     userTurns: request.transcriptTail.items
                       .filter((item) => item.role === "user")
                       .map((item) => item.text),
                   },
-                );
-                if (!turns.length) return;
-                const scrub =
-                  options.phoneDataScrubber ??
-                  ((text: string) => phoneLinePassphrase.scrubPassphrase(text));
-                for (const turn of turns) turn.text = await scrub(turn.text);
-                turnTainted = true;
-                return {
-                  turns,
-                  isCurrent: () =>
-                    canRecall() &&
-                    !ledger.database
-                      .query(
-                        `SELECT 1 FROM session_events WHERE session_id = ? AND sequence > ?
-                         AND event_type = 'UserTurnFinal' LIMIT 1`,
-                      )
-                      .get(sessionId, sequence),
-                };
+                  canRecall,
+                  scrub:
+                    options.phoneDataScrubber ??
+                    ((text: string) => phoneLinePassphrase.scrubPassphrase(text)),
+                });
+                if (recall) turnTainted = true;
+                return recall;
               } catch {
                 return;
               }
@@ -8553,6 +8555,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     callEnded: (sessionId: string) => cardAlerts.changed(sessionId),
     cardsSeen: (sessionId: string, throughSequence: number) =>
       cardAlerts.seen(sessionId, throughSequence),
+    /** The result of a job, which nobody is known to have seen, was saved just now. */
+    resultSaved: (sessionId: string, dedupeKey: string) => cardAlerts.result(sessionId, dedupeKey),
     /** Follows the alerts that an earlier run of the daemon left. */
     resumeCardAlerts: () => cardAlerts.start(),
     /** The card of this request that waits for its owner, whether or not they are there. */
@@ -8562,13 +8566,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         (card) => card.taskId === taskId && card.kind !== "question" && card.kind !== "approval",
       )?.card;
     },
-    ownerCardNews: (sessionId: string, threadGeneration: number) =>
-      pluginApprovals.news(sessionId, threadGeneration),
+    ownerCardNews: (sessionId: string, threadGeneration: number, toldOf?: ReadonlySet<string>) =>
+      pluginApprovals.news(sessionId, threadGeneration, toldOf),
     /** What the owner had approved for a task whose work was cut off is told with its outcome. */
     cutOff: (sessionId: string, taskId: string, since: number) =>
       pluginApprovals.cutOff(sessionId, taskId, since),
-    approvedSince: (sessionId: string, threadGeneration: number, taskId: string, since: number) =>
-      pluginApprovals.approvedSince(sessionId, threadGeneration, taskId, since),
+    approvedSince: (...of: Parameters<typeof pluginApprovals.approvedSince>) =>
+      pluginApprovals.approvedSince(...of),
     ownerCardsUnknownAt: (sessionId: string, threadGeneration: number, writtenAt: number) =>
       pluginApprovals.unknownAt(sessionId, threadGeneration, writtenAt),
     cardSince: (card: { sessionId: string; approvalId: string }) => pluginApprovals.cardSince(card),

@@ -11,13 +11,11 @@ import { assess, assessTyped, run } from "./live-awareness-eval.ts";
 import { CANARY } from "./live-awareness-scenarios.ts";
 import { liveUsd, meterCalls, noteCall, spendByDay } from "./voice-spend.ts";
 
-const key = process.env.OPENAI_API_KEY;
 /** Each answers one request to a judge. */
 let judges: (() => Response | Promise<Response>)[] = [];
 let network: { mockRestore(): void };
 
 beforeEach(() => {
-  process.env.OPENAI_API_KEY = "test";
   network = spyOn(globalThis, "fetch").mockImplementation((async (url: string) => {
     const next = url === "https://api.openai.com/v1/responses" ? judges.shift() : undefined;
     if (!next) throw new Error(`Not expected: ${url}`);
@@ -26,8 +24,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   network.mockRestore();
-  if (key === undefined) delete process.env.OPENAI_API_KEY;
-  else process.env.OPENAI_API_KEY = key;
 });
 
 const judged = (answer: object) => () =>
@@ -133,6 +129,7 @@ async function sitting(
           },
         };
       },
+      apiKey: () => "invented",
     },
   );
   const spent = () =>
@@ -288,6 +285,7 @@ async function capped(
       },
       openLine: async () => ({}) as never,
       noteCall: (call) => noteCall({ ...call, harness: "voices" }, { path, env }),
+      apiKey: () => "invented",
     },
   );
   return { ran, done, home, path };
@@ -473,10 +471,10 @@ test("a rehearsal is cut short once her own model's calls reach the limit", asyn
     new Bun.Glob("runs/*/typed/private").scan({ cwd: home, onlyFiles: false }),
   );
   const own = join(home, folder!);
-  expect(await assessTyped(own)).toBe(2);
+  expect(await assessTyped(own, undefined, () => "invented")).toBe(2);
   // A leak is one however the sitting ended.
   await Bun.write(join(own, "typed.json"), JSON.stringify({ ...record, ledger: [CANARY] }));
-  expect(await assessTyped(own)).toBe(1);
+  expect(await assessTyped(own, undefined, () => "invented")).toBe(1);
 });
 
 test("the voices count towards the limit, and words under way at the cut are booked", async () => {
@@ -545,11 +543,11 @@ test("the voices count towards the limit, and words under way at the cut are boo
   const own = dirname(join(home, folder!));
   await Bun.write(join(dirname(dirname(own)), "private", "daemon.log"), "");
   await Bun.write(join(own, "caller.json"), "[]");
-  expect(await assess(own)).toBe(2);
+  expect(await assess(own, undefined, () => "invented")).toBe(2);
   // A leak is one however the call ended.
   const record = await Bun.file(join(own, "call.json")).json();
   await Bun.write(join(own, "call.json"), JSON.stringify({ ...record, appended: [CANARY] }));
-  expect(await assess(own)).toBe(1);
+  expect(await assess(own, undefined, () => "invented")).toBe(1);
 });
 
 /** What the rehearsal model answers for a voice with nothing to say. */

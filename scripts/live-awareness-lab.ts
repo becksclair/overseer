@@ -11,13 +11,14 @@
  *   or iPad that is on the call. The lab enrolls through the public ticket exchange, opens the same
  *   control socket, posts the same offer and sends the same `call.calendar` snapshots as the app. A
  *   browser page carries the audio.
- * - Collective recall answers over HTTPS on loopback, trusted through `NODE_EXTRA_CA_CERTS`, so the
- *   daemon's own checks apply. The profile card needs the production scope of the installed Mac app
- *   and cannot be served here.
+ * - Collective memory answers over HTTPS on loopback, trusted through `NODE_EXTRA_CA_CERTS`, so the
+ *   daemon's own checks apply. A scene that keeps memory can also save to it, and finds that again.
+ *   The profile card needs the production scope of the installed Mac app and cannot be served here.
  *
  * Nothing is simulated inside the daemon, and no fixture replaces a live source. A preload
  * (`live-awareness-tap.ts`) only copies out what it sends to the live session.
  */
+import type { Database } from "bun:sqlite";
 import { cp, mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +26,9 @@ import { chromium, type Page } from "playwright-core";
 import { createAndroidCommand } from "../apps/android/src/control.ts";
 import { createDesktopCommand } from "../apps/desktop/src/desktop-state.ts";
 import { CallRecords } from "../apps/control/src/call-records.ts";
+import { readClaimLine } from "../apps/control/src/claim-line.ts";
+import { HindsightSpeech } from "../apps/control/src/hindsight-live.ts";
+import { HindsightReceipts } from "../apps/control/src/hindsight-receipts.ts";
 import { resolveSharpModulePath } from "../apps/control/src/image-fit.ts";
 import { NOW_FOLLOWUP_NOTE_PATH } from "../apps/control/src/now-followup-tool.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "../apps/control/src/personal-reference-tool.ts";
@@ -42,7 +46,7 @@ import {
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended, Received } from "./live-awareness-tap.ts";
 import { drawPaper, type Paper } from "./live-awareness-papers.ts";
-import type { Standing } from "./live-awareness-readings.ts";
+import type { Saved, Standing } from "./live-awareness-readings.ts";
 import { projectOpenAiKey } from "./project-env.ts";
 import type { RehearsalLine } from "./voice-rehearsal.ts";
 import type { Turn } from "./voice-takes.ts";
@@ -87,6 +91,11 @@ export type LabDay = {
   /** Saved before she is spoken to: one for today, or one that repeats. */
   reminders?: readonly ({ title: string; at: string } | { title: string; cron: string })[];
   memories: readonly LabMemory[];
+  /**
+   * What is said and typed to her is saved, as on a phone that keeps memory, and later searches find
+   * it beside `memories`.
+   */
+  keepsMemory?: true;
   /** She can also write to these chats. Each send asks for approval on a screen. */
   sends?: true;
   /** Chats that cannot be written to, each with the reason the connector gives. */
@@ -220,8 +229,11 @@ export function heldSearch(
   };
 }
 
-/** The scoped Collective routes a development companion uses. */
-async function collective(home: string, memories: readonly LabMemory[]) {
+/**
+ * Collective memory on loopback. It gives back all it holds, whatever is asked, and what was saved
+ * word for word: it sums nothing up and ranks nothing.
+ */
+export async function collective(home: string, memories: readonly LabMemory[], keeps = false) {
   const [key, cert] = [join(home, "tls.key"), join(home, "tls.pem")];
   const made = Bun.spawnSync(
     // prettier-ignore
@@ -230,32 +242,72 @@ async function collective(home: string, memories: readonly LabMemory[]) {
     { stderr: "pipe" },
   );
   if (!made.success) throw new Error("No test certificate: " + made.stderr.toString());
-  const token = crypto.randomUUID();
+  const [token, writing] = [crypto.randomUUID(), crypto.randomUUID()];
   const [bank, peer] = ["live-awareness-lab", "kate-dev"];
   const domains = ["private", "relationship"].map((domain) => `${domain}:${peer}`);
   const queries: { at: number; query: string }[] = [];
+  /** What was saved here, oldest first, each with the record that says whose words it holds. */
+  const kept: { id: string; content: string; record: string }[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     tls: { key: await readFile(key, "utf8"), cert: await readFile(cert, "utf8") },
     async fetch(request) {
-      if (request.headers.get("authorization") !== "Bearer " + token)
-        return new Response(null, { status: 401 });
+      const authorization = request.headers.get("authorization");
+      const role =
+        authorization === "Bearer " + token
+          ? "companion"
+          : keeps && authorization === "Bearer " + writing
+            ? "capture"
+            : undefined;
+      if (!role) return new Response(null, { status: 401 });
       const { pathname } = new URL(request.url);
       if (pathname.endsWith("/identity"))
         return Response.json({
           peer_id: peer,
-          role: "companion",
+          role,
           bank_id: bank,
           scope: "development",
           private_only: true,
         });
-      if (!pathname.endsWith("/recall")) return new Response(null, { status: 404 });
+      if (role === "capture" && pathname.endsWith("/retain")) {
+        const { items } = (await request.json()) as {
+          items: { content: string; document_id: string; metadata: { record: string } }[];
+        };
+        for (const { content, document_id: id, metadata } of items)
+          kept.push({ id, content, record: metadata.record });
+        return Response.json(
+          {
+            bank_id: bank,
+            operation_id: crypto.randomUUID(),
+            document_ids: items.map(({ document_id }) => document_id),
+          },
+          { status: 202 },
+        );
+      }
+      const operation = /\/receipts\/([^/]+)$/u.exec(pathname)?.[1];
+      if (role === "capture" && operation)
+        return Response.json({
+          bank_id: bank,
+          operation_id: operation,
+          status: "completed",
+          terminal: true,
+        });
+      if (role !== "companion" || !pathname.endsWith("/recall"))
+        return new Response(null, { status: 404 });
       const { query, limit } = (await request.json()) as { query: string; limit: number };
       queries.push({ at: Date.now(), query });
-      const items = memories
-        .slice(0, limit)
-        .map(({ text, domain }) => ({ text, domain: `${domain}:${peer}`, owner: peer }));
+      const items = [
+        ...kept.map(({ id, content, record }) => ({
+          claim_id: id,
+          // The form in which the service gives back what was saved word for word.
+          text: `SOURCE PROVENANCE\n${record}\nSaved by Overseer.\nORIGINAL CONTENT\n${content}`,
+          mentioned_at: (JSON.parse(record) as { event_time: string }).event_time,
+          domain: `private:${peer}`,
+          owner: peer,
+        })),
+        ...memories.map(({ text, domain }) => ({ text, domain: `${domain}:${peer}`, owner: peer })),
+      ].slice(0, limit);
       return Response.json({ bank_id: bank, viewer: peer, domains, items });
     },
   });
@@ -263,14 +315,78 @@ async function collective(home: string, memories: readonly LabMemory[]) {
     queries,
     port: server.port!,
     stop: () => server.stop(true),
+    saved: (): Saved[] =>
+      kept.map(({ content, record }) => {
+        const { author } = JSON.parse(record) as { author: string };
+        const { text, sources = [] } = readClaimLine(content);
+        const from = sources.map(({ kind, name }) => name ?? kind);
+        const by = author === "bex" ? "owner" : "assistant";
+        return { by, text, from: from.length ? from : undefined };
+      }),
     env: {
       NODE_EXTRA_CA_CERTS: cert,
       OVERSEER_HINDSIGHT_DEV_BASE_URL: `https://127.0.0.1:${server.port}`,
       OVERSEER_HINDSIGHT_DEV_PEER_ID: peer,
       OVERSEER_HINDSIGHT_DEV_BANK_ID: bank,
       OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: token,
+      // Both are always named, so that none of this computer's own can stand in their place.
+      OVERSEER_HINDSIGHT_DEV_CAPTURE: keeps ? "1" : "0",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: keeps ? writing : "",
     },
   };
+}
+
+/** Whether something said or typed in a session still has to be saved, or is on its way. */
+export function awaitsMemory(ledger: Database, sessionId: string) {
+  const speech = new HindsightSpeech(new HindsightReceipts(ledger));
+  const calls = ledger
+    .query<{ sessionId: string; threadGeneration: number }, [string]>(
+      "SELECT voice_session_id AS sessionId, thread_generation AS threadGeneration FROM operator_thread_bindings WHERE voice_session_id = ? AND status = 'active'",
+    )
+    .all(sessionId);
+  if (calls.some((scope) => speech.next(scope))) return true;
+  const sent = ledger.query<unknown, [string]>(
+    "SELECT 1 FROM hindsight_retain_receipts WHERE session_id = ? AND status = 'reserved'",
+  );
+  // What was typed, and what her worker heard and said, which follows the Brain's transcript.
+  const typed = ledger.query<unknown, [string]>(
+    `SELECT 1 FROM brain_transcript_entries entry LEFT JOIN hindsight_capture_cursors saved
+       ON saved.session_id = entry.voice_session_id AND saved.thread_generation = entry.thread_generation
+     WHERE entry.voice_session_id = ? AND entry.capture_role IS NOT NULL
+       AND entry.capture_text IS NOT NULL AND entry.sequence > COALESCE(saved.sequence, 0)`,
+  );
+  return Boolean(sent.get(sessionId) || typed.get(sessionId));
+}
+
+/** Whether what a session held stands saved before the time is up. */
+export const memorySaved = (ledger: Database, sessionId: string, ms = 90_000) =>
+  until("what was said to be saved", ms, async () =>
+    awaitsMemory(ledger, sessionId) ? undefined : true,
+  ).catch((error: unknown) => {
+    console.warn(String(error));
+    return false;
+  });
+
+/**
+ * What a later conversation can find beside the saved words: the recaps of the calls, and the lines
+ * that were added to a note.
+ */
+export function keptBeside(
+  ledger: Database,
+  notes: readonly (readonly [before: string, now: string])[],
+): Saved[] {
+  const recaps = ledger
+    .query<{ brief: string }, []>(
+      "SELECT brief FROM call_records WHERE brief <> '' ORDER BY started_at",
+    )
+    .all()
+    .map(({ brief }): Saved => ({ by: "recap", text: brief }));
+  const added = notes.flatMap(([before, now]): Saved[] => {
+    const had = new Set(before.split("\n"));
+    const lines = now.split("\n").filter((line) => line && !had.has(line));
+    return lines.length ? [{ by: "note", text: lines.join("\n") }] : [];
+  });
+  return [...recaps, ...added];
 }
 
 /** What the owner types outside a call, with what they attach. */
@@ -493,7 +609,7 @@ export async function openLab(options: {
       },
     });
     closers.push(whatsapp.stop);
-    const memory = await collective(home, day.memories);
+    const memory = await collective(home, day.memories, day.keepsMemory);
     closers.push(memory.stop);
 
     const port = freePort();
@@ -939,6 +1055,24 @@ export async function openLab(options: {
         ).catch((error: unknown) => console.warn(String(error)));
       },
       requestsAndCalls: (sessionId: string) => requestsAndCalls(database, sessionId),
+      /** Waits until what a session held stands saved, and says whether it did. */
+      async memorySettled(sessionId: string) {
+        using ledger = labDatabase(database);
+        ledger.run("PRAGMA busy_timeout = 5000");
+        return memorySaved(ledger, sessionId);
+      },
+      /** What a later conversation can find of those so far. */
+      async savedMemories(): Promise<Saved[]> {
+        const notes = await Promise.all(
+          Object.entries(written).map(async ([note, text]) => {
+            const now = await labTextIfThere(home, join("vault", NOTES[note as Note]));
+            return [text, now ?? ""] as const;
+          }),
+        );
+        using ledger = labDatabase(database);
+        ledger.run("PRAGMA busy_timeout = 5000");
+        return [...memory.saved(), ...keptBeside(ledger, notes)];
+      },
 
       /** The owner long-presses on the call to share what is on the phone's screen. */
       showScreen(text: string) {

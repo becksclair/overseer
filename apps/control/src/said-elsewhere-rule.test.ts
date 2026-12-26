@@ -24,12 +24,13 @@ import {
   tick,
 } from "./main-conversation-fixture.ts";
 import { openSaid, readSaidElsewhere, readTypedElsewhere } from "./said-elsewhere.ts";
-import { clearTurn, recordSources } from "./source-labels.ts";
+import { clearTurn, LATER_WORDS_NOT_SHOWN, recordSources } from "./source-labels.ts";
 
 /**
  * Requests and calls in a random order, compared with a small model of what each thread should know:
- * nothing that was taken back, all that can be told, and that once. A seed gives the same order every
- * time. To run others: `SAID_SEEDS=1000-1999 bun test apps/control/src/said-elsewhere-rule.test.ts`.
+ * nothing that was taken back, all that can be told, and that once, or once more with the sign that
+ * something follows which is not shown. A seed gives the same order every time. To run others:
+ * `SAID_SEEDS=1000-1999 bun test apps/control/src/said-elsewhere-rule.test.ts`.
  */
 const SEEDS = (
   process.env.SAID_SEEDS ??
@@ -280,7 +281,17 @@ function run(seed: number): string[] {
       .join("\n");
     for (const fact of model.facts) {
       const times = text.split(fact.words).length - 1;
-      if (times > 1) failures.push(`${session} was told ${times} times: ${fact.words}`);
+      // Words that others followed since, which are not shown, come a second time to say so. What a
+      // lost prompt said of that is said again.
+      const signed = text.split(`${fact.words} ${LATER_WORDS_NOT_SHOWN}`).length - 1;
+      if (times - signed > 1 || signed > 1 + lost.size)
+        failures.push(`${session} was told ${times} times: ${fact.words}`);
+      const isFollowed = model.facts.some(
+        ({ sessionId, call, isOwner, at }) =>
+          sessionId === fact.sessionId && call && isOwner && at > fact.at,
+      );
+      if (signed > 0 && !(fact.isOwner && isFollowed))
+        failures.push(`${session} was told that something follows: ${fact.words}`);
       const isKnown = fact.sessionId === session && (!fact.call || (isOnCall && times === 0));
       if (times === 0 && fact.state === "shown" && !isKnown)
         failures.push(`${session} was not told: ${fact.words}`);

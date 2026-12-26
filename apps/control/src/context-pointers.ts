@@ -10,6 +10,7 @@ import {
 import { z } from "zod";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { CALL_EPISODE_MAX_SUMMARY_CHARS, formatRelativeAge } from "./call-episodes.ts";
+import { endedSince, recappedCall, type EndedWork } from "./ended-work.ts";
 import { recordLegReads } from "./leg-reads.ts";
 import {
   hasLegs,
@@ -19,7 +20,7 @@ import {
   tableExists,
 } from "./main-conversation.ts";
 import { REDACTED_PLACEHOLDER, scrubPersonalData } from "./personal-data-scrubber.ts";
-import { hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
+import { asOutside, hasSourceLabels, labelPointer, parseSources } from "./source-labels.ts";
 
 export const CONTEXT_POINTER_KINDS = [
   "episode",
@@ -476,6 +477,8 @@ export type RenderPointerIndexOptions = {
   extraSecrets?: readonly string[];
   /** Whose index this is. What other legs lend it shows as a bare handle unless it is trusted. */
   viewerSessionId?: string;
+  /** A sentence on what ended of the work of a call since. Empty if nothing did. */
+  endedSince?: (pointer: ContextPointer) => string;
 };
 
 export type RenderedPointerIndex = {
@@ -1361,15 +1364,66 @@ function untrustedTagFor(trust: ContextPointerTrust): string {
   return "";
 }
 
+export type Origin = Pick<ContextPointer, "kind" | "trust" | "sources">;
+const isRecap = (kind: ContextPointerKind) => kind === "episode" || kind === "live_fork";
+/**
+ * A recap of a call with the owner that says what it draws on. Naming that tells more than calling
+ * the whole recap untrusted. It is still opened inside a fence.
+ */
+export const isNamedRecap = ({ kind, trust, sources }: Origin): boolean =>
+  isRecap(kind) && trust !== "fenced_phone_caller" && sources !== undefined && areNamed(sources);
+
+const UNNAMED_OUTSIDE: Record<VoiceLocale, string> = {
+  en: "may repeat something from outside that is not named here",
+  "es-ES": "puede repetir algo de fuera que no se nombra aquí",
+};
+/**
+ * Of a recap the sources that were read on its call, without those that the call only held. Someone
+ * else's words that nobody can place stay, because no other label would say that they are there.
+ */
+const readOnCall = ({ kind, trust, sources }: Origin): Origin => ({
+  kind,
+  trust,
+  sources:
+    isRecap(kind) && sources && areNamed(sources)
+      ? sources.filter((label) => !label.isCarried || label.kind === "outside")
+      : sources,
+});
+/**
+ * What a recap draws on, as far as it can say. Nearly every call is given a calendar and what the
+ * last calls drew on, so naming all that would say the same of each recap. One that is outside text
+ * only through what its call was given says no more than that.
+ */
+const originsOf = (pointer: Origin, locale: VoiceLocale): string[] => {
+  const sources = pointerSources(readOnCall(pointer));
+  if (!areNamed(sources))
+    return isUntrustedPointerTrust(pointer.trust) ? [UNNAMED_OUTSIDE[locale]] : [];
+  const kinds = new Set(sources.map(({ kind }) => kind));
+  const isUnnamed = kinds.delete("outside");
+  return [
+    ...(kinds.size > 0 ? [`from ${[...kinds].join(", ")}`] : []),
+    ...(isUnnamed ? [UNNAMED_OUTSIDE[locale]] : []),
+  ];
+};
+/** What follows the words of a recap that draws on something outside, where no tag marks it. */
+export const recapNote = (pointer: Origin, locale: VoiceLocale): string => {
+  const origins = originsOf(pointer, locale);
+  return origins.length ? ` (${origins.join("; ")})` : "";
+};
+/** The same where a recap that names no sources has the tag of outside text. */
+export const recapOrigin = (pointer: Origin, locale: VoiceLocale = "en"): string =>
+  isNamedRecap(pointer) ? recapNote(pointer, locale) : "";
+
 function formatHotPointerLine(
   pointer: ContextPointer,
   options: {
     locale: VoiceLocale;
     extraSecrets?: readonly string[];
   },
+  note = recapOrigin(pointer, options.locale),
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
-  const tag = untrustedTagFor(pointer.trust);
+  const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const title = untrusted
     ? scrubPointerText(pointer.title, {
         extraSecrets: options.extraSecrets,
@@ -1394,7 +1448,7 @@ function formatHotPointerLine(
   const loopSuffix = loops.length > 0 ? ` ${loopLabel}: ${loops.join("; ")}.` : "";
   const forkBadge =
     pointer.forkable && pointer.providerSessionId && !untrusted ? " (forkable)" : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${forkBadge}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state}] ${tag}${title} — ${summary}${loopSuffix}${note}${forkBadge}`;
 }
 
 function formatWarmPointerLine(
@@ -1406,7 +1460,7 @@ function formatWarmPointerLine(
   },
 ): string {
   const untrusted = isUntrustedPointerTrust(pointer.trust);
-  const tag = untrustedTagFor(pointer.trust);
+  const tag = isNamedRecap(pointer) ? "" : untrustedTagFor(pointer.trust);
   const age = formatRelativeAge(pointer.lastTouchedAt, options.nowMs, options.locale);
   const title = untrusted
     ? scrubPointerText(pointer.title, {
@@ -1420,7 +1474,7 @@ function formatWarmPointerLine(
       : cleanOwnerLine(pointer.openLoops[0], 72, options.extraSecrets)
     : undefined;
   const tail = firstLoop ? ` — ${firstLoop}` : "";
-  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}`;
+  return `- [${pointer.pointerId} · ${pointer.kind} · ${pointer.state} · ${age}] ${tag}${title}${tail}${recapOrigin(pointer, options.locale)}`;
 }
 
 function contentHashOf(pointer: ContextPointer, tier: PointerSalienceTier, line: string): string {
@@ -1444,6 +1498,7 @@ const READ_WITH_PEEK = "Read with peek_context";
 /** A pointer without its words. They are read only inside a fence, with peek_context. */
 export const pointerHandle = (pointer: ContextPointer): ContextPointer => ({
   ...pointer,
+  sources: undefined,
   title: pointer.kind,
   summary: READ_WITH_PEEK,
   openLoops: [],
@@ -1477,11 +1532,12 @@ const TITLED_KINDS: ReadonlySet<ContextPointerKind> = new Set([
  * What a pointer draws on. One from before labels keeps the rule of its trust. One written since
  * can say that it is unknown, and then it is.
  */
-export const pointerSources = ({
-  sources,
-  trust,
-}: Pick<ContextPointer, "sources" | "trust">): Sources =>
-  sources ?? (isUntrustedPointerTrust(trust) ? "unknown" : []);
+export const pointerSources = ({ kind, sources, trust }: Origin): Sources => {
+  if (!isUntrustedPointerTrust(trust)) return sources ?? [];
+  const known = sources ?? "unknown";
+  // A recap can be outside text through what its call was told, which its labels do not name.
+  return isRecap(kind) ? asOutside(known) : known;
+};
 
 /** One of the owner's own that was written as unknown. */
 export const saysUnknown = ({ sources, trust }: ContextPointer) =>
@@ -1506,13 +1562,12 @@ function titledLines(
   { summary, ...pointer }: ContextPointer,
   options: Parameters<typeof formatHotPointerLine>[1],
 ): string[] {
-  const sources = pointerSources(pointer);
-  const kinds = [...new Set(areNamed(sources) ? sources.map(({ kind }) => kind) : [])].join(", ");
-  const note = ` (${pointer.updatedAt.slice(0, 10)}${kinds && `; from ${kinds}`})`;
+  const note = ` (${[pointer.updatedAt.slice(0, 10), ...originsOf(pointer, options.locale)].join("; ")})`;
   const line = (words: string) =>
     formatHotPointerLine(
       { ...pointer, summary: words, openLoops: [], forkable: false },
       options,
+      "",
     ).replace(/ — $/u, "") + note;
   return [line(summary), line("")];
 }
@@ -1544,6 +1599,9 @@ export function renderPointerIndex(
   const warmRanked = ranked.filter((item) => item.salience.tier === "warm");
   const fadedCount = ranked.length - hotRanked.length - warmRanked.length;
 
+  /** Another leg's recap has no loops here. */
+  const sinceOf = (pointer: ContextPointer) =>
+    isLent(pointer) ? "" : (options.endedSince?.(pointer) ?? "");
   const defaultHeader =
     surface === "brain"
       ? "Context Pointers (active/warm handles; call peek_context(pointerId) for details or search_pointers(query) for faded history):"
@@ -1554,6 +1612,8 @@ export function renderPointerIndex(
 
   const candidateLines: Array<{
     text: string;
+    /** What ended since is news of its own, so it does not make a line one that changed. */
+    since?: string;
     tier?: "hot" | "warm";
     pointer?: ContextPointer;
     isChrome?: boolean;
@@ -1566,11 +1626,14 @@ export function renderPointerIndex(
     if (hotRanked.length > 0) {
       candidateLines.push({ text: "Hot:", isChrome: true });
       for (const item of hotRanked) {
+        const since = sinceOf(item.pointer);
+        const line = formatHotPointerLine(item.pointer, {
+          locale,
+          extraSecrets: options.extraSecrets,
+        });
         candidateLines.push({
-          text: formatHotPointerLine(item.pointer, {
-            locale,
-            extraSecrets: options.extraSecrets,
-          }),
+          text: line + since,
+          since,
           tier: "hot",
           pointer: item.pointer,
         });
@@ -1579,12 +1642,15 @@ export function renderPointerIndex(
     if (warmRanked.length > 0) {
       candidateLines.push({ text: "Warm:", isChrome: true });
       for (const item of warmRanked) {
+        const since = sinceOf(item.pointer);
+        const line = formatWarmPointerLine(item.pointer, {
+          nowMs,
+          locale,
+          extraSecrets: options.extraSecrets,
+        });
         candidateLines.push({
-          text: formatWarmPointerLine(item.pointer, {
-            nowMs,
-            locale,
-            extraSecrets: options.extraSecrets,
-          }),
+          text: line + since,
+          since,
           tier: "warm",
           pointer: item.pointer,
         });
@@ -1617,6 +1683,7 @@ export function renderPointerIndex(
       if (!line) continue;
       room -= added(line);
       entry.text = line;
+      entry.since = "";
       titled.add(pointer.pointerId);
     }
   }
@@ -1643,7 +1710,11 @@ export function renderPointerIndex(
       trust: entry.pointer.trust,
       tier: entry.tier,
       updatedAt: entry.pointer.updatedAt,
-      contentHash: contentHashOf(entry.pointer, entry.tier, entry.text),
+      contentHash: contentHashOf(
+        entry.pointer,
+        entry.tier,
+        entry.text.slice(0, entry.text.length - (entry.since?.length ?? 0)),
+      ),
       line: entry.text,
     });
   }
@@ -1870,20 +1941,35 @@ export class ContextPointerStore {
     }
   }
 
+  /** What ended of the work of a call since, if the pointer has the recap of one. */
+  endedSince(pointer: ContextPointer, locale?: VoiceLocale): EndedWork[] {
+    const call = recappedCall(pointer);
+    const ended = call ? endedSince(this.#database, call, locale) : [];
+    return isUntrustedPointerTrust(pointer.trust)
+      ? ended.map(({ title, end }) => ({ title: scrubPointerText(title), end }))
+      : ended;
+  }
+
   /**
    * The session's own pointers, then those the other legs of its conversation share. Asked anew for
    * every read, because a Reset, a deletion or a revoked phone takes effect at once. The two are
    * read one after the other, so that a long history never crowds out the session's own pointers.
    *
-   * With `onlyTrusted`, the others lend only what is the owner's own memory. Anything else would make
-   * a call private, which nobody asked for when the daemon looks by itself.
+   * With `isUnasked`, the others lend only what is the owner's own memory and recaps that say what
+   * they draw on. Anything else would make a call private, or end what memory keeps of it, which
+   * nobody asked for when the daemon looks by itself.
    */
-  #scopes(sessionId: string, { onlyTrusted = false } = {}): PointerScope[] {
+  #scopes(sessionId: string, { isUnasked = false } = {}): PointerScope[] {
     // What the owner cleared is closed to their own session too. And a recap that was written
     // before what it holds was found to be kept out is given to nobody, which its labels also say
     // of the recaps that were stored before that rule.
     const recapped = hasSourceLabels(this.#database)
       ? `AND NOT (cp.kind IN ('episode', 'live_fork') AND cp.sources IS '"kept-out"')`
+      : "";
+    // As `isNamedRecap`.
+    const named = hasSourceLabels(this.#database)
+      ? ` OR (cp.kind IN ('episode', 'live_fork') AND cp.trust = 'untrusted_external'
+          AND cp.sources LIKE '[%')`
       : "";
     const own = {
       join: "",
@@ -1901,7 +1987,7 @@ export class ContextPointerStore {
     const shared = {
       join: "CROSS JOIN conversation_legs leg ON leg.session_id = cp.parent_session_id",
       where: `leg.conversation_id = ? AND cp.parent_session_id <> ? AND ${isSharedPointer("cp", "leg")}
-        ${recapped} ${onlyTrusted ? "AND cp.trust = 'owner_memory'" : ""}`,
+        ${recapped} ${isUnasked ? `AND (cp.trust = 'owner_memory'${named})` : ""}`,
       params: [conversationId, sessionId],
     };
     return [own, shared];
@@ -2381,7 +2467,7 @@ export class ContextPointerStore {
       if (t) exactRefs.add(t);
     }
 
-    const scopes = this.#scopes(parentSessionId, { onlyTrusted: options.quick });
+    const scopes = this.#scopes(parentSessionId, { isUnasked: options.quick });
     const findMatches = (expression: string, ofKind: typeof kinds, limit: number) =>
       scopes.map((scope) =>
         this.#queryFtsCandidates(scope, expression, ofKind, limit, { quick: options.quick }),

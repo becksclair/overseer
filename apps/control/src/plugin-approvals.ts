@@ -374,16 +374,27 @@ export class PluginApprovals {
 
   /**
    * What the operator has not heard about these cards. One that was done is left to the worker's
-   * result, which says with what, unless the work was cut off.
+   * result, which says with what, unless the work was cut off. What became of the cards that the
+   * owner approved for workers of the tasks in `toldOf` is told beside this.
    */
-  news(sessionId: string, threadGeneration: number): OwnerCardNews | undefined {
+  news(
+    sessionId: string,
+    threadGeneration: number,
+    toldOf?: ReadonlySet<string>,
+  ): OwnerCardNews | undefined {
     const cards = this.#checked(sessionId, threadGeneration).filter(
       (card) => (card.state !== "done" || this.#isCutOff(card)) && card.state !== card.told?.state,
     );
     if (!cards.length) return;
     const states = cards.map(({ state }) => state);
     return {
-      text: cards.map((card) => ownerCardBrief(card, this.#isCutOff(card))).join("\n"),
+      text: cards
+        .filter(
+          ({ state, taskId, isOwnTool }) =>
+            state === "waiting" || isOwnTool || !toldOf?.has(taskId),
+        )
+        .map((card) => ownerCardBrief(card, this.#isCutOff(card)))
+        .join("\n"),
       taskIds: cards.map(({ taskId }) => taskId),
       accepted: (by) => {
         const at = Date.now();
@@ -395,16 +406,21 @@ export class PluginApprovals {
     };
   }
 
-  /** By card, what the owner approved for a task since then and what has become of it. */
+  /**
+   * By card, what the owner approved for a task since then and what has become of it. With `ownOnly`
+   * without the cards of its workers.
+   */
   approvedSince(
     sessionId: string,
     threadGeneration: number,
     taskId: string,
     since: number,
+    ownOnly = false,
   ): ReadonlyMap<string, string> {
     return new Map(
       this.cards(sessionId, threadGeneration)
         .filter((card) => card.taskId === taskId && card.at >= since && card.state !== "waiting")
+        .filter(({ isOwnTool }) => isOwnTool || !ownOnly)
         .map((card) => [card.approvalId, ownerCardBrief(card, this.#isCutOff(card))]),
     );
   }

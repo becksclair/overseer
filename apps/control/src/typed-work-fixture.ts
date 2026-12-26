@@ -65,6 +65,8 @@ export async function startTypedWork(
 
   /** What a worker waits for before it sends. */
   let mayStart: Promise<void> | undefined;
+  /** What a worker waits for after it has sent, before it reports back. */
+  let mayReport: Promise<void> | undefined;
   /** What each worker was told: its system prompt and its task. */
   const workers: { prompt: string; task: string }[] = [];
   const brain = makeFakeBrainFactory(async (_agentId, given, _turn, tools) => {
@@ -88,6 +90,7 @@ export async function startTypedWork(
       { code },
       { toolCallId: "attach" },
     );
+    await mayReport;
     return JSON.stringify(run);
   });
   const { createSubagent } = brain;
@@ -97,6 +100,8 @@ export async function startTypedWork(
   };
   /** Conversations whose provider is out of reach. */
   const outages = new Set<string>();
+  /** What a request waits for before its thread gets it. */
+  let mayStartRequest: Promise<void> | undefined;
   let runtime: Awaited<ReturnType<typeof start>>["runtime"] | undefined;
   async function startDaemon() {
     const coordinator = new BrainSubagentCoordinator({
@@ -127,6 +132,16 @@ export async function startTypedWork(
     operators.probeGeneration = async (id, generation) => {
       if (outages.has(id)) throw new OperatorUnavailableError("unreachable");
       await probe(id, generation);
+    };
+    const create = operators.create.bind(operators);
+    operators.create = async (...of) => {
+      const operator = await create(...of);
+      const dispatch = operator.dispatch.bind(operator);
+      operator.dispatch = async (...request) => {
+        await mayStartRequest;
+        return dispatch(...request);
+      };
+      return operator;
     };
     ({ runtime } = await start(ledger, undefined, true, async () => "complete", undefined, {
       operators,
@@ -260,6 +275,8 @@ export async function startTypedWork(
       return runtime!;
     },
     outages,
+    /** The model's made-up key. Without it nothing can be sent. */
+    keyFile,
     /** Turns a conversation into a phone call until the returned function hangs up. */
     async phoneCall(sessionId: string, connectionEpoch: number) {
       await openCall(runtime!, sessionId, connectionEpoch, { sessionChannel: "phone_call" });
@@ -279,6 +296,15 @@ export async function startTypedWork(
     requests,
     /** Scripts what the model does next. */
     follow: (steps: Step[]) => void (script = steps),
+    /** Keeps requests from reaching their threads until the returned function runs. */
+    holdRequests() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayStartRequest = promise;
+      return () => {
+        mayStartRequest = undefined;
+        resolve();
+      };
+    },
     /** Keeps the workers that start from now on from sending until the returned function runs. */
     holdWorkers() {
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -288,6 +314,8 @@ export async function startTypedWork(
         resolve();
       };
     },
+    /** Keeps the workers from reporting back once they have sent. */
+    holdReports: () => void (mayReport = new Promise(() => {})),
     /** Keeps her at work on her next request until the returned function runs. */
     keepBusy: () => model.hold(),
     state: (id: string) => ledger.taskDispatchForCommand(id)?.state,
@@ -297,6 +325,32 @@ export async function startTypedWork(
       await startDaemon();
     },
   };
+}
+
+/** Deletes the part of the conversation that a device holds, or all of them, as its app does. */
+export async function deleteHistory(
+  { runtime, ledger }: Pick<Awaited<ReturnType<typeof startTypedWork>>, "runtime" | "ledger">,
+  { sessionId, socket }: { sessionId: string; socket: Awaited<ReturnType<typeof connect>> },
+  kind: "session" | "all" = "session",
+) {
+  const preview = await fetch(`http://127.0.0.1:${runtime.port}/v1/history/deletion-previews`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-client-id": `client-${sessionId}` },
+    body: JSON.stringify({
+      scope: { kind, ...(kind === "session" && { sessionId }) },
+    }),
+  });
+  const { confirmationToken } = await preview.json();
+  socket.send({
+    ...command(sessionId, socket.epoch, `delete-${sessionId}`),
+    ...(kind === "session"
+      ? {
+          type: "HistoryDeleteSession",
+          payload: { targetSessionId: sessionId, confirmationToken },
+        }
+      : { type: "HistoryDeleteAll", payload: { confirmationToken } }),
+  });
+  await until(() => !ledger.actionSession(sessionId));
 }
 
 export const send = (to: string, reference: string): Call => [

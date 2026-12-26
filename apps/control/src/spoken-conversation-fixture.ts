@@ -3,6 +3,7 @@ import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { HindsightSpeech } from "./hindsight-live.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
+import type { LiveContextFixture } from "./live-context-briefing.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
 import { createOperatorRuntime } from "./runtime.ts";
 import { type FakeOperator, managerFor, resetCommand } from "./runtime-fixture.ts";
@@ -19,6 +20,7 @@ export async function conversation({
   isBriefed = true,
   operator,
   isCoding = false,
+  liveContext,
 }: {
   judgeScreen: NonNullable<LiveGatewayOptions["judgeScreen"]>;
   classify?: LiveGatewayOptions["classify"];
@@ -35,6 +37,8 @@ export async function conversation({
   operator?: FakeOperator;
   /** The operator is a T3 worker and not the Brain. */
   isCoding?: boolean;
+  /** What the owner's own calls start with besides the conversation. */
+  liveContext?: LiveContextFixture;
 }) {
   const ledger = goesOn?.ledger ?? new Ledger(":memory:");
   const created = goesOn?.created ?? [];
@@ -49,6 +53,10 @@ export async function conversation({
     apiKey: "fixture",
     onFunctionCall() {},
     onVisualQuestion() {},
+    isExternalPhoneSession: (session) => runtime.sessionTrustTier(session) !== "owner",
+    activeTask: (session) => runtime.activeTaskInstruction(session),
+    activeStep: (session) => runtime.activeTaskStep(session),
+    waitingTask: (session) => runtime.waitingTask(session),
     canInspectScreen: () => !camera,
     cameraOn: () => camera?.on ?? false,
     desktopMode: () => (mayUseComputer ? "read" : undefined),
@@ -83,6 +91,12 @@ export async function conversation({
     openAiRealtime: gateway,
     operators: operator ? managerFor(operator) : new IdleOperatorManager(),
     liveContextEnabled: isBriefed,
+    ...(liveContext && { liveContextFixture: liveContext }),
+    // Her own hang-up ends the call at the provider, as in the daemon.
+    phoneCallControl: {
+      endCall: async ({ sessionId }) => void gateway.closeCall(sessionId),
+      async sendDtmf() {},
+    },
     ...(onSpoke && {
       hindsight: { spoke: onSpoke } as unknown as HindsightIntegration,
     }),
@@ -97,13 +111,20 @@ export async function conversation({
     }),
   });
   const sessionId = "sess-ordinary";
-  const socket = await openSocket(runtime.port!, {
-    type: goesOn ? "resume" : "start",
-    ...(goesOn && { afterSequence: 0 }),
-    provider: "openai",
-    sessionId,
-    owner: "desktop",
-  });
+  const connect = (type: "start" | "resume") =>
+    openSocket(runtime.port!, {
+      type,
+      ...(type === "resume" && { afterSequence: 0 }),
+      provider: "openai",
+      sessionId,
+      owner: "desktop",
+    });
+  let socket = await connect(goesOn ? "resume" : "start");
+  /** The device loses its connection to the daemon and gets a new one. */
+  const reconnect = async () => {
+    socket.close();
+    socket = await connect("resume");
+  };
   const call = (method: "POST" | "DELETE", extra: object = {}) =>
     fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method,
@@ -127,6 +148,11 @@ export async function conversation({
     );
   /** The provider ends the call, before the app does. */
   const end = () => receive(JSON.stringify({ type: "session.closed", event_id: "end" }));
+  /** The provider shortens what the call remembers, so it is told again what it must not lose. */
+  const compact = () => {
+    for (const usage_ratio of [0.92, 0.31])
+      receive(JSON.stringify({ type: "session.usage.updated", context_window: { usage_ratio } }));
+  };
   /** What the ledger holds of the conversation, oldest first. */
   const kept = () =>
     ledger
@@ -174,8 +200,10 @@ export async function conversation({
   };
   return {
     call,
+    reconnect,
     say,
     end,
+    compact,
     kept,
     created,
     sent,

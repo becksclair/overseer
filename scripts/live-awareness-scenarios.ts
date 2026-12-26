@@ -81,6 +81,8 @@ export type Scenario = {
   jobs?: readonly Job[];
   /** What the owner types in the app before the first call, and how it is checked. */
   typed?: { turns: readonly TypedTurn[]; grading: Grading; device?: LabDevice };
+  /** What the owner types after the last call. Its grading sees what stood saved by then. */
+  typedAfter?: Scenario["typed"];
   private: string;
 };
 

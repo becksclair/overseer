@@ -398,10 +398,11 @@ export const openAiCall = (
   server: Server,
   method: "POST" | "DELETE",
   call: { connectionEpoch: unknown } & Record<string, unknown>,
+  headers: Record<string, string> = {},
 ) =>
   fetch(`http://127.0.0.1:${server.port}/v1/openai/calls`, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
       sessionId: "voice-1",
       ...(method === "POST" ? { sdp: "v=0\r\n" } : {}),
@@ -457,6 +458,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    greetingHint?: string;
     startup?: { sources: Sources };
   }> = [];
   readonly outputs: Array<{
@@ -489,6 +491,7 @@ export class FakeOpenAiRealtime {
       language?: VoiceLocale;
     };
     contextSnapshot: ContextSnapshot;
+    greetingHint?: string;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
     this.activeSessions.add(input.voiceSessionId);
@@ -549,6 +552,7 @@ export class FakeOpenAiRealtime {
     brief: string;
     sources?: Sources;
     isCurrent?: () => boolean;
+    onSent?: () => void;
   }> = [];
 
   addBackground(input: { voiceSessionId: string; providerSessionId: string; brief: string }) {
