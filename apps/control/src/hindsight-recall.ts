@@ -55,7 +55,7 @@ export type RecallPage = {
     partial: boolean;
     more: boolean;
     continuation?: string;
-    /** Still to come is what the owner said after something here that was only heard. */
+    /** Still to come is what the owner said after something here, which it can correct. */
     ownerSaidLater?: true;
     truncated: boolean;
     omitted: number;
@@ -180,9 +180,7 @@ export class RecallPages {
     if (index < claims.length) {
       this.#pending.set(next, { query, snapshot, index, offset });
       const left = claims.slice(index);
-      const isCorrectable = results.some(
-        (claim) => claim.heard && left.some((later) => saidLater(later, claim)),
-      );
+      const isCorrectable = results.some((claim) => left.some((later) => saidLater(later, claim)));
       value.page = { ...page, ...(isCorrectable && { ownerSaidLater: true }) };
     } else {
       const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);

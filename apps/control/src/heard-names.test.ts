@@ -546,6 +546,11 @@ test("a page of memories says that the owner said something later that is still 
   const first = await readPage([memories[0]!, long, memories[2]!]);
   expect(first.results).toEqual([memories[0]!]);
   expect(first.page).toMatchObject({ more: true, ownerSaidLater: true });
+  // What was typed can be out of date as well.
+  const typed = { ...memories[0]!, heard: undefined };
+  expect((await readPage([typed, long, memories[2]!])).page).toMatchObject({
+    ownerSaidLater: true,
+  });
   // What is left is older here, and there the later words are on the page.
   expect((await readPage([memories[0]!, long])).page).not.toHaveProperty("ownerSaidLater");
   expect((await readPage([memories[0]!, memories[2]!, long])).page).not.toHaveProperty(
