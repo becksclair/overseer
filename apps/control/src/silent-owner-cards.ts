@@ -6,7 +6,7 @@
  * Every tool of Overseer's own has a rule here. One without a rule asks like a script does, and
  * binding it reports an error, which fails the tests that bind it.
  */
-import { currentModelToolName } from "@overseer/operator-contract";
+import { currentModelToolName, NothingDoneError } from "@overseer/operator-contract";
 import type { ActionDetails } from "./action-review.ts";
 import { forCard } from "./approval-display.ts";
 import {
@@ -36,6 +36,7 @@ import {
   markCorrectionToolName,
 } from "./learning/brain-learning-tools.ts";
 import { findProceduresToolName, readProcedureToolName } from "./learning/discovery.ts";
+import { wasUndone } from "./leg-reads.ts";
 import {
   NODE_REPL_ADD_MODULE_DIR_TOOL_NAME,
   NODE_REPL_JS_TOOL_NAME,
@@ -62,6 +63,63 @@ import { endVoiceCallToolName } from "./voice-call-tools.ts";
 import { voicePlaces } from "./voice-places.ts";
 import { saveReminderTool } from "./voice-reminders.ts";
 import { sceneHostTool } from "./voice-scenes.ts";
+
+/**
+ * These only read, so one that breaks off has done nothing. A secret goes to the same model as in any
+ * request.
+ */
+const ONLY_READ: ReadonlySet<string> = new Set([
+  OP_LIST_ITEMS_TOOL_NAME,
+  OP_RESOLVE_SECRET_TOOL_NAME,
+  PUBLIC_WEB_SEARCH_TOOL_NAME,
+  "memory_recall",
+  "list_standing_instructions",
+  "list_watch_rules",
+  "list_reminders",
+  "list_routines",
+  currentModelToolName,
+  "get_session_voice",
+  "get_daemon_health",
+  "get_call_weather",
+  "find_android_intents",
+  "find_nearby_place",
+  voicePlaces.name,
+  "coding_status",
+  listT3ThreadsTool.name,
+  LIST_PLUGINS_TOOL_NAME,
+  LIST_AGENTS_TOOL_NAME,
+  READ_AGENT_TOOL_NAME,
+  LIST_CONNECTOR_EVENTS_TOOL_NAME,
+  LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME,
+  PEEK_CONTEXT_TOOL_NAME,
+  SEARCH_POINTERS_TOOL_NAME,
+  SESSION_PLAN_READ_TOOL_NAME,
+  findProceduresToolName,
+  readProcedureToolName,
+  obsidianFindNotesToolName,
+  obsidianReadNoteToolName,
+  fastmailReadToolName,
+  gmailLabelReadToolName,
+  googleCalendarReadToolName,
+  googleContactsReadToolName,
+  googleDriveReadToolName,
+]);
+
+/** Their one effect is one transaction in the ledger, which a failure takes back whole. */
+const SAVED_WHOLE: ReadonlySet<string> = new Set([
+  "add_standing_instruction",
+  "update_standing_instruction",
+  "delete_standing_instruction",
+  saveReminderTool.name,
+  changeReminderTool.name,
+  deleteReminderTool.name,
+]);
+
+/** What is known of a tool of Overseer's own that broke off with this error. */
+export const brokenOff = (tool: string, error: unknown): unknown =>
+  ONLY_READ.has(tool) || (SAVED_WHOLE.has(tool) && wasUndone(error))
+    ? new NothingDoneError(error)
+    : error;
 
 /**
  * `free`: it only reads, saves something new, shows something on the owner's own screen, or the
@@ -126,41 +184,7 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   [endPhoneCallToolName, "free"],
   [endVoiceCallToolName, "free"],
 
-  // These only read. A secret goes to the same model as in any request.
-  [OP_LIST_ITEMS_TOOL_NAME, "free"],
-  [OP_RESOLVE_SECRET_TOOL_NAME, "free"],
-  [PUBLIC_WEB_SEARCH_TOOL_NAME, "free"],
-  ["memory_recall", "free"],
-  ["list_standing_instructions", "free"],
-  ["list_watch_rules", "free"],
-  ["list_reminders", "free"],
-  ["list_routines", "free"],
-  [currentModelToolName, "free"],
-  ["get_session_voice", "free"],
-  ["get_daemon_health", "free"],
-  ["get_call_weather", "free"],
-  ["find_android_intents", "free"],
-  ["find_nearby_place", "free"],
-  [voicePlaces.name, "free"],
-  ["coding_status", "free"],
-  [listT3ThreadsTool.name, "free"],
-  [LIST_PLUGINS_TOOL_NAME, "free"],
-  [LIST_AGENTS_TOOL_NAME, "free"],
-  [READ_AGENT_TOOL_NAME, "free"],
-  [LIST_CONNECTOR_EVENTS_TOOL_NAME, "free"],
-  [LIST_CONNECTOR_EVENT_SUBSCRIPTIONS_TOOL_NAME, "free"],
-  [PEEK_CONTEXT_TOOL_NAME, "free"],
-  [SEARCH_POINTERS_TOOL_NAME, "free"],
-  [SESSION_PLAN_READ_TOOL_NAME, "free"],
-  [findProceduresToolName, "free"],
-  [readProcedureToolName, "free"],
-  [obsidianFindNotesToolName, "free"],
-  [obsidianReadNoteToolName, "free"],
-  [fastmailReadToolName, "free"],
-  [gmailLabelReadToolName, "free"],
-  [googleCalendarReadToolName, "free"],
-  [googleContactsReadToolName, "free"],
-  [googleDriveReadToolName, "free"],
+  ...[...ONLY_READ].map((name) => [name, "free"] as const),
 ]);
 
 /** The rule of a tool while the owner is silent. One that nobody has judged could do anything. */

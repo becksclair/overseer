@@ -396,6 +396,7 @@ import { changeReminder, deleteReminderTool, reminderChangeTools } from "./remin
 import type { AllowedCallOutcome } from "./portable-mcp-pool.ts";
 import {
   aboutCall,
+  brokenOff,
   NEEDS_OWNERS_WORDS,
   ownOutcome,
   refusedOnCard,
@@ -8296,7 +8297,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         outcomes.set(call, ended.promise);
         const result = Promise.resolve(invoke(name, args, call));
         ended.resolve(ownOutcome(result, call.signal));
-        return result;
+        return result.catch((error: unknown) => {
+          throw isPortable(name) ? error : brokenOff(name, error);
+        });
       };
       for (const { name } of registry.tools)
         if (!SILENT_OWNER_RULES.has(name) && !isPortable(name))
