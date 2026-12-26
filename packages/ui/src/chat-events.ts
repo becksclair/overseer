@@ -26,6 +26,8 @@ export type HeldTask = {
   isEnding?: boolean;
   /** This device could not store its files, so they do not survive closing the app. */
   isLosingFiles?: boolean;
+  /** Files omitted from an otherwise successful save. */
+  unstoredFiles?: string[];
 };
 
 /**
