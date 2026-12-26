@@ -48,12 +48,17 @@ with Overseer's own record of it, ahead of what the worker says:
 ```text
 [ag_3d0f623c2dbd] Write to Mara. Overseer's own record, not the worker's: on 2026-12-25 18:32 UTC
 the owner was shown a card with the message to "Mara" through "mail" and approved it there. The
-plugin answered the call. Answered: Sent, word for word. …
+plugin answered the call. If it says that the message was sent, that means accepted for sending.
+That answer does not say whether it arrived or was read. Answered: Sent, word for word. …
 ```
 
 The record comes from the `owner_card` events of that worker, so it survives a restart. It also says
 when the owner declined, did not answer or was never asked, and when an approved call came to
 nothing. The worker itself reads the same answers under `ownerApprovals` in the result of its run.
+
+Plugins that send messages rarely say what their answer leaves open. The WhatsApp plugin's "sent"
+means that WhatsApp accepted the message, and it reports no delivery or read receipts. So the record
+and `ownerApprovals` say what is known, and neither tells anyone how to word it.
 
 ## Who holds what
 
@@ -109,8 +114,10 @@ is told the home folder and where the notes are (`OVERSEER_AMBIENT_VAULT_ROOT`, 
   the files that the daemon's settings name for keys, sign-ins and configuration, `/proc` and `/dev`,
   the profiles of common browsers, and stores that exist to hold keys or sign-ins, such as `~/.ssh`,
   keychains, password managers and the credential files of cloud and command-line tools. The refusal
-  says that the place is closed, and a search from above names it under `closedToWorkers`. A link or
-  another spelling leads to the same answer, and the check is made on the file that is open. Nothing is
+  says that the place is closed, and a search from above names it under `closedToWorkers`. A symbolic
+  link or another spelling leads to the same answer, and the check is made on the file that is open. A
+  hard link is recognized only where the file itself is named here or is a `*.token` file right beside
+  the ledger. A hard link or a copy elsewhere of a file inside a closed folder stays readable. Nothing is
   guessed from a file's name: a key that the owner keeps among their documents, or a project's own
   `.env`, stays readable. If `OVERSEER_DATABASE` puts the ledger elsewhere, only the ledger, the files
   Overseer keeps beside it and the `*.token` files below that folder are closed, not the folder, unless

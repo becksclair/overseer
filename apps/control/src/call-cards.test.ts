@@ -182,6 +182,19 @@ const typedTask = (ledger: Ledger, epoch: number, title: string) =>
     payload: { title },
   });
 
+const completeTask = ({ ledger }: Daemon, epoch: number, title: string, summary: string) => {
+  typedTask(ledger, epoch, title);
+  ledger.appendEvent(SESSION, epoch, {
+    eventId: crypto.randomUUID(),
+    source: "operator",
+    ingestionPolicy: "eligible",
+    type: "TaskCompleted",
+    taskId: `task-${title}`,
+    payload: { summary },
+  });
+  recordTaskSources(ledger.database, SESSION, `task-${title}`, []);
+};
+
 const failTask = (ledger: Ledger, epoch: number, title: string) =>
   ledger.appendEvent(SESSION, epoch, {
     eventId: crypto.randomUUID(),
@@ -311,7 +324,9 @@ describe("call cards", () => {
       await owner.call("DELETE");
       host.lastWordsAfter(second.promise);
       // The second call does not wait for the first one's words for long.
-      await timers.through(owner.call("POST"));
+      const next = owner.call("POST");
+      await timers.pass(1_000);
+      await timers.through(next);
       await owner.call("DELETE");
 
       const heard = host.spoke.length;
@@ -323,6 +338,47 @@ describe("call cards", () => {
       expect(open()).toBeUndefined();
       expect(host.spoke.slice(heard)).toEqual(["open", "closed"]);
     } finally {
+      await stop(host);
+    }
+  });
+
+  test("last words that settle during the next call go into the brief of their own", async () => {
+    using timers = stoppedClock();
+    const host = await daemon();
+    const first = Promise.withResolvers<void>();
+    try {
+      const owner = await host.connect();
+      host.lastWordsAfter(first.promise);
+      await owner.call("POST");
+      talk(host);
+      await owner.call("DELETE");
+      const next = owner.call("POST");
+      await timers.pass(1_000);
+      await timers.through(next);
+      host.say("user", "And where do I sleep?");
+      host.say("assistant", "By the harbour.");
+      host.runtime.recordVoiceTurn({
+        voiceSessionId: SESSION,
+        providerSessionId: "live_1",
+        role: "user",
+        text: "Then book the ferry.",
+        startMs: 10_000,
+        sources: [],
+      });
+      first.resolve();
+      const ready = () => owner.cards().filter(({ brief }) => brief.state === "ready");
+      await timers.until(() => ready().length === 1);
+      host.lastWordsAfter(Promise.resolve());
+      await owner.call("DELETE");
+      await timers.until(() => new Set(ready().map(({ callId }) => callId)).size === 2);
+      const [ferry, harbour] = host.requests;
+      expect(host.requests).toHaveLength(2);
+      expect(ferry).toContain("Then book the ferry.");
+      expect(ferry).not.toContain("harbour");
+      expect(harbour).toContain("By the harbour.");
+      expect(harbour).not.toContain("Then book the ferry.");
+    } finally {
+      first.resolve();
       await stop(host);
     }
   });
@@ -381,6 +437,72 @@ describe("call cards", () => {
       await stop(host);
     }
   });
+
+  test("the result of kept-out work reaches no writer, only its title does", async () => {
+    const host = await daemon();
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      for (const [title, summary] of [
+        ["Open the shed", "The code is marzipan-4711."],
+        ["Find the ferry", "It leaves from the north pier."],
+      ] as const)
+        completeTask(host, owner.epoch, title, summary);
+      recordTaskSources(host.ledger.database, SESSION, "task-Open the shed", "kept-out");
+      // With words that are kept out as well, the brief is written apart from her recap.
+      host.say("assistant", "A marzipan submarine.", SESSION, "kept-out");
+      await owner.call("DELETE");
+      await until(() => owner.card()?.brief.state === "ready");
+
+      expect(host.requests).toHaveLength(2);
+      expect(host.requests.filter((request) => request.includes("submarine"))).toHaveLength(1);
+      for (const request of host.requests) {
+        expect(request).not.toContain("marzipan-4711");
+        expect(request).toContain("- [completed] Open the shed\n");
+        expect(request).toContain(
+          "- [completed] Find the ferry\n  Result: It leaves from the north pier.",
+        );
+      }
+    } finally {
+      await stop(host);
+    }
+  });
+
+  test.each(["at the hang-up", "when a failed brief is retried"])(
+    "a conversation that is withheld during the first attempt is not sent a second time, %s",
+    async (when) => {
+      const host = await daemon();
+      const isRetried = when !== "at the hang-up";
+      const withhold = async () => {
+        host.exclude(SESSION);
+        throw new Error("too long");
+      };
+      host.replyWith(isRetried ? async () => Promise.reject(new Error("offline")) : withhold);
+      try {
+        const owner = await host.connect();
+        await owner.call("POST");
+        talk(host);
+        completeTask(host, owner.epoch, "Find the ferry", "It leaves from the north pier.");
+        await owner.call("DELETE");
+        if (isRetried) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          // With the results and without them.
+          expect(host.requests).toHaveLength(2);
+          host.requests.length = 0;
+          host.replyWith(withhold);
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => host.requests.length > 0);
+        await host.runtime.close();
+        expect(host.requests).toHaveLength(1);
+        expect(host.requests[0]).toContain("north pier");
+      } finally {
+        await stop(host);
+      }
+    },
+  );
 
   test("a partial call whose brief fails shows it as missing, never the partial recap", async () => {
     const host = await daemon();
@@ -647,6 +769,46 @@ describe("call cards", () => {
     },
   );
 
+  test.each(
+    ["at the hang-up", "on a retry"].flatMap((when) => [
+      { when, she: "told every result", told: ["nine o'clock", PRICE], late: false, lacks: false },
+      { when, she: "left one out", told: ["nine o'clock"], late: false, lacks: true },
+      { when, she: "never got one", told: ["nine o'clock", PRICE], late: true, lacks: true },
+    ]),
+  )("a brief from the titles, if she $she, says it may lack details: $lacks, $when", async (at) => {
+    const host = await daemon();
+    host.told(...at.told);
+    let isOffline = at.when === "on a retry";
+    host.replyWith(async (request) => {
+      // The attempt with the results comes to nothing.
+      if (isOffline || request.includes("Result:")) throw new Error("too long");
+      return await written();
+    });
+    try {
+      const owner = await host.connect();
+      await owner.call("POST");
+      talk(host);
+      // A job without a result has nothing that could be missing.
+      failTask(host.ledger, owner.epoch, "Book a table");
+      for (const text of ["The nine o'clock ferry.", PRICE])
+        giveAnswer(host.ledger, owner.epoch, "live_1", text);
+      if (at.late) completeTask(host, owner.epoch, "Find a cabin", "Cabin four is free.");
+      await owner.call("DELETE");
+      if (isOffline) {
+        await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+        isOffline = false;
+        const { callId } = owner.card()!;
+        owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+      }
+      await until(() => owner.card()?.brief.state === "ready");
+      const note =
+        " Details may be missing here, because this was written without the results of the tasks.";
+      expect(owner.card()!.brief).toMatchObject({ text: at.lacks ? BRIEF + note : BRIEF });
+    } finally {
+      await stop(host);
+    }
+  });
+
   test("a verdict stands when the brief is asked for again, and none hides nothing", async () => {
     const host = await daemon();
     host.replyWith(async () => Promise.reject(new Error("offline")));
@@ -744,6 +906,47 @@ describe("call cards", () => {
       await stop(host);
     }
   });
+
+  test.each(["at the hang-up", "on a retry"])(
+    "a brief from the titles goes by what the card has as told, also from before a reconnect, %s",
+    async (when) => {
+      const host = await daemon();
+      const desktopAttemptId = crypto.randomUUID();
+      host.told("nine o'clock");
+      let isOffline = false;
+      host.replyWith(async (request) => {
+        if (isOffline || request.includes("Result:")) throw new Error("too long");
+        return await written();
+      });
+      try {
+        const owner = await host.connect();
+        await owner.call("POST", { desktopAttemptId });
+        talk(host);
+        const answer = giveAnswer(host.ledger, owner.epoch, "live_1");
+        await owner.call("DELETE", { desktopAttemptId });
+        await until(() => owner.card()?.brief.state === "ready");
+
+        await owner.call("POST", { desktopAttemptId });
+        await until(() => owner.card()?.endedAt === null);
+        // The judge now finds otherwise, and the first verdict stands.
+        host.told();
+        isOffline = when === "on a retry";
+        await owner.call("DELETE", { desktopAttemptId });
+        if (isOffline) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          isOffline = false;
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => owner.card()?.brief.state === "ready" && owner.card()!.endedAt);
+        const { answers, brief } = owner.card()!;
+        expect(answers).toEqual([answer]);
+        expect(brief).toEqual({ state: "ready", text: BRIEF });
+      } finally {
+        await stop(host);
+      }
+    },
+  );
 
   test("a reconnect stays inside one call, and only a call that never returns ends", async () => {
     const host = await daemon();

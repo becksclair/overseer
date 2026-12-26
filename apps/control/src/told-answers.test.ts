@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { OperatorContract } from "@overseer/operator-contract";
+import { AFTER_CALL_LIMIT_MS } from "./call-episodes.ts";
 import { judgeToldAnswers } from "./told-answers.ts";
 
 const TURNS = [
@@ -77,6 +78,20 @@ test("a reply that is no clear verdict gives none, and costs no other answer its
     return { told: false };
   });
   expect(told).toEqual({ ferry: false });
+});
+
+test("a judge has as long as the writer of the brief, which goes by its verdicts", async () => {
+  const limits: number[] = [];
+  const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    limits.push(ms);
+    return new AbortController().signal;
+  });
+  try {
+    await judge(() => ({ told: true }));
+    expect(limits).toEqual([AFTER_CALL_LIMIT_MS]);
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 test("no answer is sent that no model may read, and none once the call may not be read", async () => {
