@@ -57,6 +57,7 @@ async function fixture(
         effects.push("stop");
       },
       read: async () => ({ status: "idle", running: false }),
+      hasOwnerMessage: async () => false,
     },
   });
   await lane.start();

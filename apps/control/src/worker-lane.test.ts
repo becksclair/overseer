@@ -103,6 +103,8 @@ function fixture() {
     running: true,
     /** The worker keeps running after an interrupt request. */
     stuck: false,
+    /** They wrote to its thread themselves. */
+    ownerWrote: false,
   };
   const record =
     <K extends keyof CodingWorkerHost>(name: K, reply: () => unknown) =>
@@ -134,6 +136,7 @@ function fixture() {
       running: state.running,
       latest: "Working on it",
     })),
+    hasOwnerMessage: record("hasOwnerMessage", () => state.ownerWrote),
     interrupt: record("interrupt", () => {
       if (!state.stuck) state.running = false;
     }),
@@ -203,8 +206,14 @@ function runningRequest(local: ReturnType<typeof fixture>) {
   commit("dispatch-1", { type: "TaskSteer", payload: { instruction: "Fix it" } });
   ledger.claimTaskDispatch("dispatch-1");
   ledger.transitionTaskDispatch("dispatch-1", "dispatching", "active");
+  const cancel = (on = ledger) => commit("cancel-1", { type: "TaskCancel", payload: {} }, on);
   return {
-    cancel: (on = ledger) => commit("cancel-1", { type: "TaskCancel", payload: {} }, on),
+    cancel,
+    /** The operator has accepted that, too. */
+    stop() {
+      cancel();
+      ledger.transitionTaskDispatch("dispatch-1", "active", "cancelled");
+    },
   };
 }
 
@@ -1450,6 +1459,7 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
     {
       codingWorkers: {
         async afterReset() {},
+        async afterStop() {},
         bind: () => ({
           tools: [
             { name: "delegate_coding", description: "Fixture", inputSchema: z.strictObject({}) },
@@ -1943,6 +1953,119 @@ const waitingEnds = ({ database }: Ledger) =>
 
 /** T3 Code names a run by its thread, which a delegated one has a long name for. */
 const RUN = `run:thread:delegated-task:${"x".repeat(230)}:ordinal:1`;
+
+const startedFor = async (local: ReturnType<typeof fixture>, from = local.scope()) => {
+  const ended: string[] = [];
+  const lane = await local.lane(local.ledger, {}, (sessionId) => ended.push(sessionId));
+  const tools = (scope: DaemonToolScope) => lane.bind(scope, () => true)!;
+  const job = await tools(from).invoke("delegate_coding", { task: "Fix it" }, call("start"));
+  return { lane, tools, ended, jobId: (job as Started).jobId };
+};
+const stopsSent = ({ names }: ReturnType<typeof fixture>) =>
+  names().filter((name) => name === "interrupt").length;
+const otherRequest = (local: ReturnType<typeof fixture>) => ({
+  ...local.scope(),
+  taskId: "task-2",
+  dispatchId: "dispatch-2",
+});
+
+describe("a stop of the request that started a job", () => {
+  test("interrupts it, and the owner is told once that it can be taken up again", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane, ended } = await startedFor(local);
+    await lane.afterStop();
+    expect(stopsSent(local)).toBe(0);
+    request.stop();
+    await lane.afterStop();
+    await lane.start();
+    expect(stopsSent(local)).toBe(1);
+    expect(local.outstanding()).toBe(false);
+    expect(ended).toEqual(["voice-1"]);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      {
+        summary: expect.stringMatching(
+          /stopped along with .+ taken up again.+\n\nWorking on it$/su,
+        ),
+      },
+    ]);
+    expect(waitingEnds(local.ledger)).toHaveLength(1);
+  });
+
+  test("is made up for once T3 answers again, also after a restart", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane } = await startedFor(local);
+    local.state.binding = undefined;
+    request.stop();
+    await lane.afterStop();
+    expect(stopsSent(local)).toBe(0);
+    lane[Symbol.dispose]();
+    local.state.binding = workerBinding;
+    // It accepts the stop, but the run has not ended yet.
+    local.state.stuck = true;
+    const reopened = await local.lane();
+    expect([stopsSent(local), savedEnds(local.ledger)]).toEqual([1, []]);
+    local.state.stuck = false;
+    await reopened.start();
+    expect(savedEnds(local.ledger)).toHaveLength(1);
+  });
+
+  test("leaves one alone that has already ended, and its end is told as such", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane } = await startedFor(local);
+    local.state.running = false;
+    request.stop();
+    await lane.afterStop();
+    expect(stopsSent(local)).toBe(0);
+    expect(savedEnds(local.ledger)).toMatchObject([
+      { summary: expect.stringContaining("The coding job was interrupted.") },
+    ]);
+  });
+
+  test("leaves one alone that the owner has written to themselves", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane } = await startedFor(local);
+    local.state.ownerWrote = true;
+    request.stop();
+    await lane.afterStop();
+    expect(stopsSent(local)).toBe(0);
+    expect(local.outstanding()).toBe(true);
+  });
+
+  test.each(["had started", "has written to since"])(
+    "leaves one alone that another request %s",
+    async (what) => {
+      using local = fixture();
+      const request = runningRequest(local);
+      const [first, second] = [local.scope(), otherRequest(local)];
+      const isOlder = what === "had started";
+      const { lane, tools, jobId } = await startedFor(local, isOlder ? second : first);
+      const message = { jobId, message: "Add a test" };
+      await tools(isOlder ? first : second).invoke("coding_steer", message, call("steer"));
+      request.stop();
+      await lane.afterStop();
+      expect(stopsSent(local)).toBe(0);
+      expect(local.outstanding()).toBe(true);
+    },
+  );
+
+  test("stops nothing if that stop was refused", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    const { lane } = await startedFor(local);
+    request.cancel();
+    await lane.afterStop();
+    local.ledger.database.run("UPDATE operator_actions SET state = 'failed'");
+    await lane.afterStop();
+    // It ended later, and not because of that stop.
+    local.ledger.transitionTaskDispatch("dispatch-1", "active", "cancelled");
+    await lane.afterStop();
+    expect(stopsSent(local)).toBe(0);
+  });
+});
 
 describe("the end of a job is saved once for the owner", () => {
   test.each([

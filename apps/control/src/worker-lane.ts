@@ -8,6 +8,7 @@ import {
   isAmbiguousWorkerFailure,
   type CodingWorkerBinding,
   type CodingWorkerHost,
+  type CodingWorkerState,
   type CodingWorkerTarget,
 } from "@overseer/t3-operator";
 import { z } from "zod";
@@ -27,8 +28,10 @@ import {
   dropPendingSend,
   forgetCodingEnd,
   handOffCodingJobs,
+  isStoppedWithRequest,
   saveCodingEnd,
   saveHandedOffJobs,
+  STOPPED_WITH_REQUEST,
 } from "./worker-jobs.ts";
 
 type JobRow = {
@@ -334,20 +337,20 @@ export function createCodingWorkerLane(options: {
     return outcome;
   }
 
+  /** Interrupts a job. Its thread stays. The owner hears of it unless that was forgotten before. */
   async function stop(job: JobRow): Promise<"stopped" | "stopping" | "manual"> {
     discardPending(job, "cancelling");
-    // Whoever stops it knows.
-    forgetCodingEnd(database, job.job_id);
     const current = await binding();
     if (!current) return "stopping";
     if (current === "rejected" || !boundTo(job, current)) {
       unreachable(job);
       return "manual";
     }
+    let worker: CodingWorkerState | undefined;
     try {
       await settle(host.interrupt(job.thread_id!, `overseer-worker:${job.job_id}:cancel`));
       // T3 accepts the request before the run ends; keep retrying until a read shows it settled.
-      const worker = await readBound(job);
+      worker = await readBound(job);
       if (!worker) return row(job.job_id)!.state === "manual" ? "manual" : "stopping";
       if (worker.running) return "stopping";
     } catch (error) {
@@ -360,7 +363,20 @@ export function createCodingWorkerLane(options: {
       return "stopping";
     }
     update(job.job_id, { state: "stopped" });
+    if (awaitsCodingEnd(database, job.job_id)) {
+      const status = STOPPED_WITH_REQUEST;
+      saveCodingEnd(ledger, { ...job, thread_id: job.thread_id! }, { ...worker, status });
+      options.onEnded?.(job.session_id);
+    }
     return "stopped";
+  }
+
+  /** Whether a job has to end with its request: it is still at that, and not at what the owner told it. */
+  async function endsWithRequest(job: JobRow): Promise<boolean> {
+    const threadId = job.thread_id!;
+    if (!isStoppedWithRequest(database, { ...job, thread_id: threadId })) return false;
+    const worker = await readBound(job);
+    return !!worker?.running && !(await settle(host.hasOwnerMessage(threadId)));
   }
 
   /** Settles what a restart, an outage or a reset left open. */
@@ -368,11 +384,17 @@ export function createCodingWorkerLane(options: {
     // A launch whose receipt never arrived has no task; its thread, if any, stays idle.
     if (job.state === "launching")
       return update(job.job_id, { state: "stopped", send_id: null, send_text: null });
+    // Whoever cleared the conversation is not told.
+    if (!isCurrent(job)) forgetCodingEnd(database, job.job_id);
     if (job.state === "cancelling" || !isCurrent(job)) {
       await stop(job);
       return;
     }
     if (offered && !boundTo(job, offered)) return unreachable(job);
+    if (await endsWithRequest(job)) {
+      await stop(job);
+      return;
+    }
     // T3 knows the run of an instruction as soon as it has it, so one that is settled has ended.
     if ((await deliver(job)) !== "sent" || !awaitsCodingEnd(database, job.job_id)) return;
     const worker = await readBound(job);
@@ -420,6 +442,8 @@ export function createCodingWorkerLane(options: {
     start,
     /** Queue cancellation as soon as Reset commits. The periodic sweep retries it. */
     afterReset: (sessionId: string) => serial(() => sweep(sessionId)),
+    /** Interrupts what a stopped request had started. The periodic sweep retries it. */
+    afterStop: () => (hasWork() ? serial(() => sweep()) : undefined),
     /** Stops new host calls; a call already in flight leaves the ledger as it was. */
     [Symbol.dispose]() {
       disposed = true;
@@ -720,6 +744,8 @@ export function createCodingWorkerLane(options: {
             if (!job || job.state === "launching") return denied("No such coding job");
             if (job.state === "stopped" || job.state === "manual")
               return { kind: "result", status: job.state };
+            // Whoever stops it knows.
+            forgetCodingEnd(database, job.job_id);
             return { kind: "result", status: await stop(job) };
           }
         }

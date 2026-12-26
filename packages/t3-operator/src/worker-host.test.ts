@@ -335,6 +335,27 @@ test("a mismatched read never yields a job, exposes a reply, sends or stops", as
   }
 });
 
+const messagePage = (createdBy: string, earlierPosition: number | null) => ({
+  thread,
+  items: [
+    { type: "user_message", createdBy, text: "D" },
+    { type: "assistant_message", createdBy: "agent", text: "D" },
+  ],
+  earlierPosition,
+});
+
+test("a message of the owner's own is found however far back it is", async () => {
+  const { host, calls } = fakeT3([
+    messagePage("agent", 40),
+    messagePage("user", 10),
+    messagePage("agent", 40),
+    messagePage("agent", null),
+  ]);
+  expect(await host.hasOwnerMessage(threadId)).toBe(true);
+  expect(calls.map(({ args }) => args["beforePosition"])).toEqual([undefined, 40]);
+  expect(await host.hasOwnerMessage(threadId)).toBe(false);
+});
+
 test("a deleted thread is no longer a valid job for reads, sends or cancellation", async () => {
   const missing = new T3McpError("Thread not found", "definite", "thread_not_found");
   const { host, calls } = fakeT3([missing, missing, missing]);

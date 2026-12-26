@@ -78,6 +78,29 @@ export function openCodingJobs(database: Database, sessionId: string, generation
     .all(sessionId, generation);
 }
 
+/**
+ * Whether the owner stopped the request that started this job. A job that another request has also
+ * written to is that one's work too, so it goes on.
+ */
+export const isStoppedWithRequest = (
+  database: Database,
+  job: { session_id: string; thread_id: string },
+): boolean =>
+  tableExists(database, "work_sources") &&
+  database
+    .query(
+      `SELECT 1 FROM work_sources link
+       JOIN task_dispatches task ON task.session_id = link.session_id AND task.task_id = link.source
+       JOIN operator_actions stop ON stop.session_id = task.session_id AND stop.task_id = task.task_id
+       WHERE link.session_id = ?1 AND link.kind = 't3_thread' AND link.ref_id = ?2
+         AND task.state = 'cancelled' AND stop.kind = 'abort' AND stop.state != 'failed'
+         AND NOT EXISTS (SELECT 1 FROM work_sources other
+           WHERE other.session_id = ?1 AND other.kind = 't3_thread' AND other.ref_id = ?2
+             AND other.source != link.source)
+       LIMIT 1`,
+    )
+    .get(job.session_id, job.thread_id) !== null;
+
 /** The sessions with such a job. */
 export const sessionsWithCodingJobs = (database: Database): string[] =>
   database
@@ -207,7 +230,10 @@ export function saveCodingEnd(
       dedupeKey,
       title: request?.instruction.trim() || "A coding job",
       text: [CODING_END[status] ?? `It ended as ${status}.`, latest].filter(Boolean).join("\n\n"),
-      status: status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+      ...(status !== STOPPED_WITH_REQUEST && {
+        status:
+          status === "completed" ? "finished" : status === MANUAL ? "needs_decision" : "failed",
+      }),
       priority: "normal",
     });
     database.run(
@@ -218,12 +244,15 @@ export function saveCodingEnd(
 }
 
 const MANUAL = "manual";
+export const STOPPED_WITH_REQUEST = "stopped_with_request";
 const CODING_END: Record<string, string> = {
   completed: "The coding job is done.",
   failed: "The coding job failed.",
   interrupted: "The coding job was interrupted.",
   cancelled: "The coding job was cancelled in T3 Code.",
   rolled_back: "The coding job was rolled back.",
+  [STOPPED_WITH_REQUEST]:
+    "The coding job was stopped along with the request that had started it. Its thread in T3 Code and what it had done so far are still there, so it can be taken up again there.",
   [MANUAL]:
     "The coding job can no longer be followed from here, so how it ended is not known. It is in T3 Code.",
 };

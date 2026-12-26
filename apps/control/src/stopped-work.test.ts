@@ -4,15 +4,18 @@
  */
 import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
+import { stoppedClock } from "@overseer/test-support/clock";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
-import { command } from "./brain-driver-fixture.ts";
+import { command, task } from "./brain-driver-fixture.ts";
 import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import type { Ledger } from "./ledger.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { openAiCall } from "./runtime-fixture.ts";
+import type { OperatorRuntimeOptions } from "./runtime.ts";
 import { isTaskStopped } from "./stopped-tasks.ts";
-import { type Call, CARDS, startTypedWork, type Step } from "./typed-work-fixture.ts";
+import { type Call, CARDS, codingLane, startTypedWork, type Step } from "./typed-work-fixture.ts";
 
 useBrainDaemon();
 
@@ -43,10 +46,10 @@ const EVERY_KIND: [string, string][] = [
 ];
 
 /** The owner on their Mac, with a phone at hand. What they hand over on a call goes to a worker. */
-async function owner() {
+async function owner(options: (ledger: Ledger) => Partial<OperatorRuntimeOptions> = () => ({})) {
   const realtime = new FakePhoneRealtime();
   const work = await startTypedWork(
-    { helperStopMs: 1, openAiRealtime: realtime },
+    (ledger) => ({ helperStopMs: 1, openAiRealtime: realtime, ...options(ledger) }),
     undefined,
     false,
     true,
@@ -473,6 +476,34 @@ test("a stop that the operator refuses leaves the helpers of the job at work", a
     "click Next page",
     "click Next page",
   ]);
+});
+
+test("the coding job that a request started is stopped with it", async () => {
+  // Without waiting for the lane's next regular look at its jobs.
+  using _ = stoppedClock();
+  const jobs: string[] = [];
+  let hasEnded = false;
+  const all = await owner((ledger) => ({
+    codingWorkers: codingLane(ledger, jobs, async () => {
+      // It runs until it is stopped.
+      hasEnded ||= jobs.includes("stopped");
+      return { status: hasEnded ? "interrupted" : "running", running: !hasEnded };
+    }),
+  }));
+  const release = all.holdAnswers();
+  all.follow([
+    ["delegate_coding", { task: "Fix the parser" }],
+    spawn("Note"),
+    script(["messenger.remember", "Parser"]),
+  ]);
+  const { socket } = all.desk;
+  socket.send(task("mac", socket.epoch, "code", "Have the parser fixed and note it"));
+  await until(() => all.notes.length > 0);
+  expect(jobs).toEqual(["Fix the parser"]);
+  all.desk.cancel("button", all.jobs()[0]!.id);
+  await until(() => jobs.length > 1);
+  release();
+  expect(jobs).toEqual(["Fix the parser", "stopped"]);
 });
 
 test("the stand-in for a worker, which other tests use, makes no call after a stop either", async () => {

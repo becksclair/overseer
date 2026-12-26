@@ -466,7 +466,7 @@ export const write = (text: string): Call => [
   { task_name: "Write to Nora", message: `Write ${text}`, plugins: ["messenger"] },
 ];
 
-/** Coding workers that only note in `jobs` what they were asked to do. */
+/** Coding workers that only note in `jobs` what they were asked to do, and when they are stopped. */
 export function codingLane(
   ledger: Ledger,
   jobs: string[],
@@ -489,7 +489,8 @@ export function codingLane(
         commit?.();
         jobs.push(text.replace(codingTask(""), ""));
       },
-      interrupt: async () => {},
+      hasOwnerMessage: async () => false,
+      interrupt: async () => void jobs.push("stopped"),
       read,
     },
   });

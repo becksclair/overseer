@@ -38,6 +38,8 @@ export interface CodingWorkerHost {
     commit?: () => void,
   ): Promise<void>;
   read(threadId: string): Promise<CodingWorkerState>;
+  /** Whether the owner has written to this thread themselves, in T3 Code. */
+  hasOwnerMessage(threadId: string): Promise<boolean>;
   /** Asks T3 to stop the thread. Only a later read showing it settled proves it stopped. */
   interrupt(threadId: string, clientRequestId: string): Promise<void>;
 }
@@ -282,6 +284,34 @@ export function codingWorkerHost(
         }),
         ...(isId(thread.latestRunId) && { runId: thread.latestRunId }),
       };
+    },
+    async hasOwnerMessage(threadId) {
+      let beforePosition: number | undefined;
+      for (;;) {
+        const { items, earlierPosition } = await client
+          .call<{
+            items?: { type?: string; createdBy?: string }[];
+            earlierPosition?: number | null;
+          }>("t3_thread_read", {
+            threadId,
+            view: "messages",
+            limit: 100,
+            maxCharsPerItem: 1,
+            ...(beforePosition !== undefined && { beforePosition }),
+          })
+          .catch(readFailure);
+        // What Overseer sends is from an agent.
+        if (items?.some((item) => item.type === "user_message" && item.createdBy === "user"))
+          return true;
+        // The next page has to be an earlier one.
+        if (
+          !items?.length ||
+          typeof earlierPosition !== "number" ||
+          earlierPosition >= (beforePosition ?? Infinity)
+        )
+          return false;
+        beforePosition = earlierPosition;
+      }
     },
     async interrupt(threadId, clientRequestId) {
       await readThread(threadId);

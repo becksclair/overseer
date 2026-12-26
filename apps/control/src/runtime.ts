@@ -5409,6 +5409,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     noteCutOff(task, "cancel");
     stopHelpers(task);
     saveCancel(task, commandId);
+    service.requestStopped();
     slotOf(task).endTask(task, settle);
   };
 
@@ -12809,6 +12810,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           },
           "cancelled",
         );
+        service.requestStopped();
         endLine(task);
         break;
       }

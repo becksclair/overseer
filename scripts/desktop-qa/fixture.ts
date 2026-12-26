@@ -77,6 +77,7 @@ const codingWorkers = permissions
           effects.push(text);
         },
         read: async () => ({ status: "idle", running: false }),
+        hasOwnerMessage: async () => false,
         interrupt: async () => {
           effects.push("stopped");
         },
