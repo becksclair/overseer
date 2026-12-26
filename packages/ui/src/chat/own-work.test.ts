@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createFakeConversation } from "./conversation-fixture.ts";
 import { createOwnWork } from "./own-work.ts";
 
@@ -31,4 +31,62 @@ test("the work of the leg is known from its events, live and when the chat is re
   expect(work.waiting()).toHaveLength(1);
   work.restore([]);
   expect([work.running, work.stopTarget()]).toEqual([undefined, undefined]);
+});
+
+describe("with work from a call and a typed request both running", () => {
+  function both() {
+    const daemon = createFakeConversation({ leg: { sessionId: "phone" } });
+    const work = createOwnWork();
+    const events = [...daemon.ask("phone", "Job"), ...daemon.ask("phone", "Typed")];
+    for (const event of events) work.apply(event);
+    const end = (taskId: string, type: "TaskCompleted" | "TaskCancelled" = "TaskCompleted") => {
+      const ended = daemon.add("phone", type, {}, { taskId });
+      events.push(ended);
+      work.apply(ended);
+    };
+    return { work, events, end, stops: () => [work.running, work.stopTarget()] };
+  }
+
+  test.each([
+    ["newer", "Typed", "Job"],
+    ["older", "Job", "Typed"],
+  ])("the other can still be stopped once the %s has ended", (_, first, other) => {
+    const { end, stops } = both();
+    expect(stops()).toEqual(["Typed", "Typed"]);
+    end(first);
+    expect(stops()).toEqual([other, other]);
+    end(other);
+    expect(stops()).toEqual([undefined, undefined]);
+  });
+
+  test("Stop twice in a row stops both, the newer first", () => {
+    const { work, end, stops } = both();
+    const stopped = [0, 1].map(() => {
+      const target = work.stopTarget()!;
+      // Until the daemon says that it has stopped, a second press means the same one.
+      expect(work.stopTarget()).toBe(target);
+      end(target, "TaskCancelled");
+      return target;
+    });
+    expect(stopped).toEqual(["Typed", "Job"]);
+    expect(stops()).toEqual([undefined, undefined]);
+  });
+
+  test("both are still there when the chat is read anew", () => {
+    const { work, events, end, stops } = both();
+    work.restore([...events]);
+    expect(stops()).toEqual(["Typed", "Typed"]);
+    end("Typed");
+    work.restore([...events]);
+    expect(stops()).toEqual(["Job", "Job"]);
+  });
+
+  test("a message that waits is stopped only after them", () => {
+    const { work, end } = both();
+    work.hold([{ taskId: "Next", title: "Next" }]);
+    end("Typed");
+    expect(work.stopTarget()).toBe("Job");
+    end("Job");
+    expect(work.stopTarget()).toBe("Next");
+  });
 });
