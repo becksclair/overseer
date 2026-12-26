@@ -58,11 +58,11 @@ import {
   type ResolvedProfile,
 } from "./worker-profiles.ts";
 import {
+  forLaterReader,
   WORKER_REPORT_RULE,
   WorkerResultFeed,
   WorkerResultStore,
   withReportTool,
-  withoutWords,
   workerResultText,
   workerSourceSchema,
   type UseOutcome,
@@ -716,10 +716,13 @@ export class BrainSubagentCoordinator {
           !this.#revokedPlugin({ plugins: [...plugins] }),
       )
       .map((result) =>
-        later &&
-        result.sources === "kept-out" &&
-        !(later.callId && isHelperOfCall(database, voiceSessionId, result.handle, later.callId))
-          ? withoutWords(result)
+        later
+          ? forLaterReader(
+              result,
+              () =>
+                later.callId !== undefined &&
+                isHelperOfCall(database, voiceSessionId, result.handle, later.callId),
+            )
           : result,
       );
   }
