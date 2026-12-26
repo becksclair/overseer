@@ -475,6 +475,8 @@ type ActiveTask = TaskDispatch & {
   hasLastWord?: boolean;
   /** It was sent back like that, so what the reply asked the owner is still open. */
   isOwnerSilent?: boolean;
+  /** What its workers were doing when it was sent back for the rest. */
+  earlierRuns?: ReadonlySet<Promise<void>>;
   /** The latest step the operator described, and when it began. */
   step?: { text: string; at: number };
   /** The operator's reply so far. */
@@ -4435,9 +4437,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         taskId: taskId(command),
         type: "TaskProgress",
         payload: {
-          message: heldByApproval()
-            ? "Waiting for its turn. Earlier work needs your approval."
-            : "Waiting for its turn",
+          message:
+            heldByApproval() && !isOwnCheck(slot.task)
+              ? "Waiting for its turn. Earlier work needs your approval."
+              : "Waiting for its turn",
         },
       },
     ];
@@ -4471,6 +4474,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!scope || sessionTrustTier(task.sessionId) !== "owner") return;
     return { foregroundTools: { scope, trigger: "user" as const } };
   };
+
+  /**
+   * Whether this task is only checked for what its reply may have left out. Overseer started that by
+   * itself, and the owner has said nothing since the reply.
+   */
+  const isOwnCheck = (task: ActiveTask | undefined) =>
+    task?.askedForRest === true &&
+    task.isOwnerSilent === true &&
+    task.state === "active" &&
+    !task.cancelledBy;
 
   /** Whether `task` is the one the operator is working for. */
   const isActive = (task: TaskDispatch) => slot.task?.commandId === task.commandId;
@@ -6450,6 +6463,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const folder = await prepared?.folder;
         if (folder && (await run.ready())) run.fileScope.reopen = folder;
       }
+      await makeWayForCall();
       // A phrase needs no files, so they are opened only if the Brain takes it over.
       let files = !readOnly && !phrase && slot.free ? await openFiles() : undefined;
       if (!callCurrent() || !(await run.ready())) {
@@ -8832,7 +8846,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           // The owner can leave the app at any time, and the work goes on without them.
           if (command.source === "android" && isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
-          if (pending.state === "queued") return drainSoon();
+          if (pending.state === "queued") {
+            await makeWay();
+            return drainSoon();
+          }
           await dispatchPending(pending, {
             foregroundTools: foregroundToolScope && {
               scope: foregroundToolScope,
@@ -9314,7 +9331,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       .join("\n\n");
   }
 
-  function completeTask(task: ActiveTask, base: OperatorEventBase) {
+  /** With `settle`, a turn that is being interrupted still holds the thread. */
+  function completeTask(task: ActiveTask, base: OperatorEventBase, settle = false) {
     if (hasUnheardLoss(task))
       acceptReply(
         task,
@@ -9328,9 +9346,63 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Empty when the whole reply was for the voice.
     const payload = task.replyText ? { summary: task.replyText } : {};
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
-    slot.endTask(task);
-    slot.settled();
+    slot.endTask(task, settle);
+    if (!settle) slot.settled();
     reviewRecovery(task);
+  }
+
+  /** Whether the owner has written something since the last reply to this task, which waits for it. */
+  function wroteSinceReply(task: ActiveTask): boolean {
+    const reply = recordedEvents(task).findLast(({ type }) => type === "AssistantTurnFinal");
+    return (
+      reply !== undefined &&
+      ledger
+        .queuedTaskDispatches()
+        .some(({ needsOwner, queuedAt = "" }) => needsOwner && queuedAt >= reply.createdAt)
+    );
+  }
+
+  /**
+   * A new message of the owner ends Overseer's own check of the reply before it, which it may well
+   * answer. That reply stands as the result. The interrupt withdraws an open card and cuts off what
+   * the check had begun, except that a message they have approved is still sent. The next task waits
+   * until the run is over, so it knows what came of that.
+   */
+  async function makeWay(): Promise<void> {
+    const task = slot.task;
+    if (!task || !isOwnCheck(task)) return;
+    const operator = await resolveOperator(task);
+    // The interrupt may not overtake the prompt that starts the check, or an addition to it.
+    while (slot.state === "sending" && isActive(task)) await slot.afterSends();
+    if (!operator || !isOwnCheck(task) || !canStillSend(task, operator)) return;
+    task.replyText ??= postedReplies(task);
+    completeTask(
+      task,
+      {
+        eventId: `made-way:${task.commandId}`,
+        source: "operator",
+        ingestionPolicy: "eligible",
+      },
+      true,
+    );
+    void options.brainSubagents
+      ?.abortActiveForSession(task.sessionId, task.earlierRuns)
+      .catch(() => undefined);
+    await interrupt(operator, task.commandId, {
+      kind: "abort",
+      commandId: `${task.commandId}:rest:abort`,
+    });
+  }
+
+  /** The same for a request on a call, which cannot wait in the queue. */
+  async function makeWayForCall(): Promise<void> {
+    if (!isOwnCheck(slot.task)) return;
+    await makeWay();
+    if (!ledger.operatorSettling()) return;
+    const settled = Promise.withResolvers<void>();
+    settlingWaiters.push(settled.resolve);
+    const timer = setTimeout(settled.resolve, options.resetWaitMs ?? 5_000);
+    await settled.promise.finally(() => clearTimeout(timer));
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
@@ -9542,6 +9614,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       if (!isActive(task) || task.state === "indeterminate") return true;
       if (task.cancelledBy || !canStillSend(task, operator)) return otherWorkRemains();
+      // They wrote while the reply was judged, so there is nothing left to check.
+      if (task.askedForRest && wroteSinceReply(task)) {
+        completeTask(task, base);
+        return true;
+      }
+      if (kind === "rest") {
+        task.earlierRuns = options.brainSubagents?.activeRuns(task.sessionId);
+      }
       // This starts a turn too, so a Cancel waits for its answer, then interrupts the thread.
       if (kind === "rest" || task.hasLastWord || task.pendingReplyChecks) task.isOwnerSilent = true;
       const sendBackOwner = sessionTrustTier(task.sessionId) === "owner";
@@ -9555,7 +9635,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         delivery: "queue",
       });
       // Ended in the meantime: the run this just started is nobody's.
-      if (!isActive(task) && result.kind === "accepted")
+      if (!isActive(task) && result.kind === "accepted" && slot.settlingFor !== task.commandId)
         await interrupt(operator, task.commandId, {
           kind: "abort",
           commandId: `${commandId}:abort`,
@@ -12136,8 +12216,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       jobAlerts.notStarted(request.voiceSessionId, request.text, request.providerCallId);
   };
 
-  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> =>
-    call.afterHangUp ? handleLastWords(call) : actOnFunctionCall(call, assertOpenAiCall(call));
+  const handleOpenAiFunctionCall = async (call: FunctionCall): Promise<void> => {
+    if (call.name === "delegate_to_operator" && isPrivateConversation(call.voiceSessionId)) {
+      if (!call.afterHangUp) assertOpenAiCall(call);
+      await makeWayForCall();
+    }
+    return call.afterHangUp
+      ? handleLastWords(call)
+      : actOnFunctionCall(call, assertOpenAiCall(call));
+  };
 
   const actOnFunctionCall = async (
     call: FunctionCall,

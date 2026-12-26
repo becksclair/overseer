@@ -1,0 +1,339 @@
+/**
+ * After a reply that may have left something out, Overseer has her check it. That check is nobody's
+ * request, so what the owner writes meanwhile ends it and runs at once. Real sockets against the
+ * real daemon, with scripted models and a made-up plugin that counts what reached it.
+ */
+import { describe, expect, test } from "bun:test";
+import { until } from "@overseer/test-support";
+import { enrollPhone, outcomes, reset, useBrainDaemon } from "./brain-driver-daemon.ts";
+import { task } from "./brain-driver-fixture.ts";
+import { cardScreen } from "./card-screen-fixture.ts";
+import { openCall } from "./phone-runtime-fixture.ts";
+import { type Call, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
+
+useBrainDaemon();
+
+const FILE = Buffer.from("Menu").toString("base64");
+const CARDS = {
+  actionApprovalCards: 1,
+  pluginApprovalCards: 1,
+  messageApprovalCards: 1,
+  draftCards: 1,
+  reminderCreateCards: 1,
+  conversationCards: 1,
+};
+const ASKS = { says: "Here is the message for Ana. Say the word and it goes." };
+const CHECK = "An automatic check of your reply";
+const LIST: Call = ["list_reminders"];
+/** She waits for the worker that she started last. */
+const WAITS: Step = (request) => [
+  "wait_agent",
+  { targets: [[...request.matchAll(/agentId\W+(ag_\w+)/gu)].at(-1)![1]] },
+];
+
+async function conversation(judge: () => Promise<"partial" | "complete"> = async () => "partial") {
+  let isJudged = false;
+  const work = await startTypedWork({
+    // Only the first request is found to lack something.
+    judgeReply: async ({ asked }) => {
+      if (isJudged || asked[0] !== "Show me the message for Ana") return "complete";
+      isJudged = true;
+      return judge();
+    },
+  });
+  const { ledger, runtime } = work;
+  enrollPhone(ledger, "phone");
+  const desk = await work.owner("mac", undefined, CARDS);
+  const pocket = await work.owner("pocket", "phone", CARDS);
+  /** A message with a file that the owner gave her there earlier. */
+  const sendsFrom = async (owner: typeof desk) => {
+    const id = await owner.upload("menu.txt", "Menu");
+    await owner.say(`keep-${id}`, "Keep the menu", [id], []);
+    return send("Ana", `overseer-file:${id}`);
+  };
+  const sends = { mac: await sendsFrom(desk), pocket: await sendsFrom(pocket) };
+  const before = work.requests.length;
+  // Only what nobody asked for needs a card then.
+  const letSend = () =>
+    ledger.plugins.upsertInstallation({
+      plugin: "messenger",
+      enabled: true,
+      permissionTier: "full_access",
+    });
+  const at = {
+    ...work,
+    desk,
+    pocket,
+    /** The cards of the Mac as the phone shows them, and those of the phone on the Mac. */
+    onPhone: cardScreen(pocket.socket, "pocket", "android"),
+    onMac: cardScreen(desk.socket, "mac", "desktop"),
+    sends: sends.mac,
+    sendsFrom: sends,
+    letSend,
+    /** What the model was asked since the first message, oldest first. */
+    asked: () => work.requests.slice(before).map(({ text }) => text),
+    /** What came with the latest prompt alone. */
+    latest: () => {
+      const { text } = work.requests.at(-1)!;
+      return text.slice(text.lastIndexOf('"role":"user"'));
+    },
+    write(id: string, words: string, from: "mac" | "pocket" = "mac") {
+      const { socket } = from === "mac" ? desk : pocket;
+      const input = task(from, socket.epoch, id, words);
+      socket.send(from === "mac" ? input : { ...input, source: "android" });
+    },
+    /** She answers the first request, and then follows `check` in the check of that answer. */
+    ask(check: Step[], first: Step[] = [], from: "mac" | "pocket" = "mac") {
+      work.follow([...first, ASKS, ...check]);
+      this.write("ask", "Show me the message for Ana", from);
+    },
+    async ends(id: string) {
+      await until(() => ["completed", "cancelled", "failed"].includes(work.state(id) ?? ""));
+      return work.state(id);
+    },
+    results: (sessionId = "mac") =>
+      outcomes(ledger, sessionId).map(({ type, taskId, payload }) => [
+        type,
+        taskId,
+        (payload as { summary?: string }).summary,
+      ]),
+    progress: (id: string) =>
+      ledger
+        .replay("mac", 0)
+        .events.flatMap((event) =>
+          event.type === "TaskProgress" && event.taskId === `task-${id}`
+            ? [event.payload.message]
+            : [],
+        ),
+    onCall: {
+      start: () => openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" }),
+      say: (name: "steer_operator" | "delegate_to_operator", instruction: string) =>
+        runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "mac",
+          providerSessionId: "rtc_mac",
+          providerCallId: instruction,
+          name,
+          instruction,
+        }),
+    },
+  };
+  return at;
+}
+
+describe("a message of the owner while the check waits at a card", () => {
+  test.each([
+    ["mac", "mac"],
+    ["pocket", "pocket"],
+    ["mac", "pocket"],
+  ] as const)("runs at once, and one message goes out (%s, then %s)", async (from, answers) => {
+    const at = await conversation();
+    at.letSend();
+    at.ask([at.sendsFrom[from], at.sendsFrom[answers], "answers"], [], from);
+    const other = from === "mac" ? at.onPhone : at.onMac;
+    const { cardId } = await other.sees();
+    expect(at.received).toEqual([]);
+
+    at.write("yes", "Yes, send it", answers);
+    expect(await at.ends("yes")).toBe("completed");
+    expect(at.received).toEqual([FILE]);
+    // It was withdrawn, and nobody declined it.
+    await other.noneOpen();
+    expect(other.shown().decided).toEqual([{ sessionId: from, cardId, outcome: "closed" }]);
+    // The reply stands, and she was asked nothing else for that request.
+    expect(at.results(from).filter(([, taskId]) => taskId === "task-ask")).toEqual([
+      ["TaskCompleted", "task-ask", ASKS.says],
+    ]);
+    const [, check, yes] = at.asked();
+    expect(check).toContain(CHECK);
+    expect(yes).toContain("Yes, send it");
+    expect(yes).toContain(ASKS.says);
+  });
+
+  test("does not say that it waits for an approval", async () => {
+    const at = await conversation();
+    at.letSend();
+    at.ask([at.sends]);
+    await at.onPhone.sees();
+    at.write("next", "What is the weather like?");
+    await at.ends("next");
+    expect(at.progress("next")[0]).toBe("Waiting for its turn");
+  });
+});
+
+test("a message ends the check while she is still at work on it", async () => {
+  const at = await conversation();
+  let release: (() => void) | undefined;
+  at.ask([
+    () => {
+      release = at.keepBusy();
+      return LIST;
+    },
+  ]);
+  await until(() => release !== undefined);
+  at.write("next", "What is the weather like?");
+  expect(await at.ends("ask")).toBe("completed");
+  release!();
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.results().slice(-2)).toEqual([
+    ["TaskCompleted", "task-ask", ASKS.says],
+    ["TaskCompleted", "task-next", "Done"],
+  ]);
+});
+
+test("a message written while the reply was still judged leaves nothing to check", async () => {
+  const verdict = Promise.withResolvers<"partial">();
+  const at = await conversation(() => verdict.promise);
+  at.ask([]);
+  await until(() =>
+    at.ledger
+      .replay("mac", 0)
+      .events.some((e) => e.type === "AssistantTurnFinal" && e.taskId === "task-ask"),
+  );
+  at.write("yes", "Yes, send it");
+  await until(() => at.state("yes") === "queued");
+  verdict.resolve("partial");
+  expect(await at.ends("yes")).toBe("completed");
+  expect(at.results().at(-2)).toEqual(["TaskCompleted", "task-ask", ASKS.says]);
+  expect(at.asked().some((text) => text.includes(CHECK))).toBe(false);
+});
+
+test("a message written before the reply is no answer to it, so the check goes on", async () => {
+  const at = await conversation();
+  const release = at.keepBusy();
+  at.ask([LIST, { says: "You also have the tulips." }]);
+  await until(() => at.state("ask") === "active");
+  at.write("next", "And book a table");
+  await until(() => at.state("next") === "queued");
+  release();
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.results().at(-2)).toEqual([
+    "TaskCompleted",
+    "task-ask",
+    `${ASKS.says}\n\nYou also have the tulips.`,
+  ]);
+});
+
+test("a send that they approved for the check is not made again, and its outcome stays open", async () => {
+  const at = await conversation();
+  at.letSend();
+  const answer = at.holdAnswers();
+  at.ask([at.sends]);
+  at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+  await until(() => at.received.length === 1);
+  at.write("next", "Did it go out?");
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.latest()).toMatch(
+    /the owner approved the .{0,40}attach.{0,5}\. The call is under way\./u,
+  );
+  expect(at.latest()).toContain("Stopped before it had an answer.");
+  answer();
+  expect(at.received).toEqual([FILE]);
+});
+
+test("a worker that the request itself started goes on", async () => {
+  const at = await conversation();
+  at.letSend();
+  const release = at.holdWorkers();
+  const [name, args] = at.sends;
+  at.ask([WAITS], [[name, { ...args, wait: false }]]);
+  await until(() => at.progress("ask").includes("wait_agent"));
+  at.write("next", "What is the weather like?");
+  expect(await at.ends("next")).toBe("completed");
+  release();
+  const [worker] = at.ledger.subagents.listForSession("mac");
+  await until(() => at.ledger.subagents.get(worker!.agentId)?.status !== "running");
+  expect(at.ledger.subagents.get(worker!.agentId)?.status).toBe("completed");
+});
+
+// The owner asked for that, and no reply stands for it yet.
+test.each([
+  ["a request", []],
+  ["another try of a request that failed", ["fails"]],
+  ["another try after a reply that asked something", [{ ...ASKS, call: LIST }, "fails"]],
+] as [string, Step[]][])("%s keeps its card, and the next message waits", async (_, first) => {
+  const at = await conversation();
+  at.follow([...first, at.sends, "answers", "answers"]);
+  at.write("ask", "Send the menu to Ana");
+  const card = await at.onPhone.sees();
+  at.write("next", "What is the weather like?");
+  await until(() => at.progress("next").length > 0);
+  expect(at.progress("next")).toEqual(["Waiting for its turn. Earlier work needs your approval."]);
+  expect(at.state("ask")).toBe("active");
+  at.onPhone.elsewhere(at.onPhone.approval(card));
+  expect(await at.ends("next")).toBe("completed");
+  expect(at.received).toEqual([FILE]);
+  expect(at.onPhone.shown().decided).toMatchObject([{ outcome: "approved" }]);
+});
+
+describe("the owner stops it themself", () => {
+  test("Cancel", async () => {
+    const at = await conversation();
+    at.letSend();
+    at.ask([at.sends]);
+    await at.onPhone.sees();
+    at.desk.cancel("ask");
+    expect(await at.ends("ask")).toBe("cancelled");
+    await at.onPhone.noneOpen();
+    at.write("next", "What is the weather like?");
+    expect(await at.ends("next")).toBe("completed");
+    expect(at.received).toEqual([]);
+  });
+
+  test("Cancel of the new message, and Reset, while the check still lets go", async () => {
+    const at = await conversation();
+    at.letSend();
+    const answer = at.holdAnswers();
+    at.ask([at.sends]);
+    at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+    await until(() => at.received.length === 1);
+    at.write("next", "Did it go out?");
+    at.desk.cancel("next");
+    expect(await at.ends("next")).toBe("cancelled");
+    expect(at.state("ask")).toBe("completed");
+    at.desk.socket.send(reset("mac", at.desk.socket.epoch, "reset", 1));
+    await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+    answer();
+    at.write("fresh", "What is the weather like?");
+    expect(await at.ends("fresh")).toBe("completed");
+    expect(at.desk.socket.errors).toEqual([]);
+    expect(at.received).toEqual([FILE]);
+  });
+});
+
+describe("on a call", () => {
+  test("an addition does not wait at the card", async () => {
+    const at = await conversation();
+    await at.onCall.start();
+    at.ledger.reminders.saveOnce(
+      {
+        title: "Tulips",
+        runAt: Date.parse("2099-01-03T18:00:00Z"),
+        timezone: "Europe/Madrid",
+        requestId: "earlier",
+      },
+      Date.now(),
+    );
+    const [{ id, revision } = { id: "", revision: 0 }] = at.ledger.reminders.scheduled();
+    const deletes: Call = ["delete_reminder", { reminderId: id, revision }];
+    at.follow([ASKS, deletes, deletes, "answers"]);
+    await at.onCall.say("delegate_to_operator", "Show me the message for Ana");
+    await at.onPhone.sees();
+    await at.onCall.say("steer_operator", "Yes, delete it");
+    await until(() => at.ledger.reminders.scheduled().length === 0);
+    await until(() => at.results().length === 2);
+    // It is an addition to that request, which goes on with it.
+    expect(at.results()[1]![2]).toBe(`${ASKS.says}\n\nDone`);
+  });
+
+  test("a new request ends the check", async () => {
+    const at = await conversation();
+    at.letSend();
+    await at.onCall.start();
+    at.follow([ASKS, at.sends, at.sends, "answers"]);
+    await at.onCall.say("delegate_to_operator", "Show me the message for Ana");
+    await at.onPhone.sees();
+    await at.onCall.say("delegate_to_operator", "Yes, send it");
+    await until(() => at.received.length === 1);
+    await at.onPhone.noneOpen();
+  });
+});

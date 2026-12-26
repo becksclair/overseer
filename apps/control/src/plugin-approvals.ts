@@ -575,10 +575,13 @@ export class PluginApprovals {
         const earlier = before && cameToNothing(before) && { earlier: before };
         this.onChange?.({ ...about, state, ...earlier });
       };
+      // It asks because they had said nothing. Once they do, on a call, the request has to read that
+      // instead of waiting here. A worker reads nothing of it, so its card stays.
+      const wasSilent = acted.isOwnerSilent;
       const outcome = await new Promise<PluginApprovalOutcome>((resolve) => {
         let settled = false;
         const lost = (): PluginApprovalOutcome | undefined => {
-          if (!valid()) return "withdrawn";
+          if (!valid() || (wasSilent && !acted.isOwnerSilent)) return "withdrawn";
           if (Date.now() >= card.expiresAt)
             return screen(display) === "no_screen" && options.ownerReturns?.()
               ? "away"

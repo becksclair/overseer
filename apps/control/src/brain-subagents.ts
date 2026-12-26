@@ -520,6 +520,8 @@ function authorizeWorker(
 export class BrainSubagentCoordinator {
   readonly #options: BrainSubagentCoordinatorOptions;
   readonly #live = new Map<string, LiveSubagent>();
+  /** Turns that go on when a tool call that waits for them is cut off. */
+  readonly #outlivesWait = new WeakSet<Promise<void>>();
   /** By request, the workers that its latest tool calls waited for. */
   readonly #awaited = new Map<string, Set<string>>();
   readonly #reservedSpawnsBySession = new Map<string, number>();
@@ -1152,10 +1154,24 @@ export class BrainSubagentCoordinator {
       });
   }
 
-  /** Abort any currently running subagent turns for one session without closing the subagents. */
-  async abortActiveForSession(voiceSessionId: string): Promise<number> {
+  /** The subagent turns that run now, to tell them later from those that began since. */
+  activeRuns(voiceSessionId: string): ReadonlySet<Promise<void>> {
+    const live = [...this.#live.values()].filter((e) => e.voiceSessionId === voiceSessionId);
+    return new Set(live.flatMap(({ activeRun }) => activeRun ?? []));
+  }
+
+  /**
+   * Abort any currently running subagent turns for one session without closing the subagents.
+   * Those in `except` go on, also if a tool call that waits for them is cut off.
+   */
+  async abortActiveForSession(
+    voiceSessionId: string,
+    except: ReadonlySet<Promise<void>> = new Set(),
+  ): Promise<number> {
+    for (const run of except) this.#outlivesWait.add(run);
     const active = [...this.#live.values()].filter(
-      (entry) => entry.voiceSessionId === voiceSessionId && !entry.closing && entry.activeRun,
+      ({ activeRun, closing, voiceSessionId: session }) =>
+        session === voiceSessionId && !closing && activeRun && !except.has(activeRun),
     );
     if (active.length === 0) return 0;
     await Promise.allSettled(
@@ -2275,7 +2291,8 @@ export class BrainSubagentCoordinator {
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
-          void this.#abortTurn(entry);
+          if (!entry.activeRun || !this.#outlivesWait.has(entry.activeRun))
+            void this.#abortTurn(entry);
         }
       }
     }

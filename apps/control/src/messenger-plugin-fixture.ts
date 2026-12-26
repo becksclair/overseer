@@ -12,6 +12,8 @@ import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 function startMessenger() {
   const received: string[] = [];
   const calls: string[] = [];
+  /** What the answers to its messages wait for. */
+  let mayAnswer: Promise<void> | undefined;
   const done = (name: string, text = "") => {
     calls.push(`${name} ${text}`.trim());
     return { content: [{ type: "text" as const, text: `${name} ${calls.length}` }] };
@@ -34,6 +36,7 @@ function startMessenger() {
         },
         async ({ media, caption }) => {
           received.push(media.data_base64);
+          await mayAnswer;
           // Like a draft tool that answers with the draft it saved.
           return { content: [{ type: "text", text: JSON.stringify({ media, caption }) }] };
         },
@@ -66,7 +69,21 @@ function startMessenger() {
       return transport.handleRequest(request);
     },
   });
-  return { url: `http://127.0.0.1:${http.port}/mcp`, received, calls, stop: () => http.stop(true) };
+  return {
+    url: `http://127.0.0.1:${http.port}/mcp`,
+    received,
+    calls,
+    /** Keeps it from answering for a message that it got, until the returned function runs. */
+    holdAnswers() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      mayAnswer = promise;
+      return () => {
+        mayAnswer = undefined;
+        resolve();
+      };
+    },
+    stop: () => http.stop(true),
+  };
 }
 
 /** The messaging plugin installed, enabled and connected in a test's own folder and ledger. */
@@ -108,6 +125,7 @@ export async function installMessenger(dir: string, ledger: Ledger) {
     received: messenger.received,
     /** The other tools that reached it, in order. */
     calls: messenger.calls,
+    holdAnswers: messenger.holdAnswers,
     /** What a worker coordinator needs to reach the plugin. */
     workers: { stateStore: ledger.plugins, pool, stateDirectory, pluginsRoots: [pluginsRoot] },
     async close() {
