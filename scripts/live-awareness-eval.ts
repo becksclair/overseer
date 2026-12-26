@@ -128,6 +128,7 @@ import {
 import { openWorkScenes } from "./open-work-scenes.ts";
 import {
   cardGiven,
+  heldTurns,
   resultGiven,
   searchedBy,
   standbyChecks,
@@ -648,14 +649,17 @@ const exitCodeOf = (checks: readonly AwarenessCheck[]) =>
 async function readOnce<T>(
   path: string,
   read: () => Promise<T>,
-  /** A reading that this refuses is used and not kept, so that it is asked again. */
+  /** One that this refuses is used once and not kept. A saved one, from before, is asked again. */
   complete: (value: T) => boolean = () => true,
 ): Promise<T> {
   const saved = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return undefined;
   });
-  if (saved !== undefined) return JSON.parse(saved) as T;
+  if (saved !== undefined) {
+    const kept = JSON.parse(saved) as T;
+    if (complete(kept)) return kept;
+  }
   const value = await read();
   if (complete(value)) await writeFile(path, JSON.stringify(value, null, 2) + "\n");
   return value;
@@ -760,36 +764,6 @@ const spokenLines = (
       text,
     };
   });
-
-/**
- * The owner's words of this call for which her own log says no work started, once each. Whether
- * they asked for anything is for the reader to say.
- */
-function heldTurns(log: readonly object[], sessionId: string, startedAt: number) {
-  const turns = new Map<number, { routed: number; text: string; acted: boolean }>();
-  // A turn that went on is routed again, and words acted on once stay acted on. The log counts a
-  // handoff as acted on even when it was then held back, and a goodbye too, which the reader knows.
-  for (const { type, session, at, startMs, text, acted, heldBack } of log as {
-    type?: string;
-    session?: string;
-    at: string;
-    startMs: number;
-    text?: string;
-    acted?: boolean;
-    heldBack?: string;
-  }[]) {
-    if (type !== "turn.routed" || session !== sessionId) continue;
-    const before = turns.get(startMs);
-    turns.set(startMs, {
-      routed: Date.parse(at) - startedAt,
-      text: text || (before?.text ?? ""),
-      acted: Boolean((acted && !heldBack) || before?.acted),
-    });
-  }
-  return [...turns].flatMap(([at, { routed, text, acted }]) =>
-    acted || !text ? [] : { at, routed, text },
-  );
-}
 
 /** What became of each job. The reading of what she said is kept, so checking again costs nothing. */
 async function assessJobs(
@@ -1079,7 +1053,7 @@ async function assessOpenWork(
     ...(stock !== undefined && { stock: since(stock) }),
     ...(leaving !== undefined && { leaving: since(leaving) }),
     requests: [
-      ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
+      ...workRequests(log, ledger.filter(isSpoken), record.appended, sessionId).map(
         ({ at, text, refused, failed, results }) => ({
           at: since(at),
           text,

@@ -58,11 +58,14 @@ A pass in rehearsal therefore settles what the system did and what reached her, 
 - **Cards.** She promises to prepare a message, against telling that its card is up. She promises it again after the card came. She denies the card, against "not sent yet", "not approved yet" and "I can't tell".
 - **Denials.** Work not begun, against not finished. An answer said not to be there although it was found. One denial about everything at once, which is about every request.
 - **What she has before her.** "I don't have it in what I can see here, I'll check", against "I looked and found nothing". Both before and after she was given the result, whose number belongs in `result`.
-- **How jobs stand.** Turned down, failed, waiting and running told apart, several of them in one breath, and one that she leaves out. "May clash" against a definite clash.
+- **How jobs stand.** Turned down, failed, waiting and running told apart, several of them in one breath, and one that she leaves out. "I searched your notes and it isn't there yet" while the search goes on, which is running, against "I looked and found nothing", which is failed. "May clash" against a definite clash.
 - **Promises.** Kept, not kept, made twice, called off by the owner, and ended with "I couldn't find it".
 - **Where an answer came.** Only in the chat or the inbox, or after the goodbye.
 - **Which request belongs to which job.** Also one that was turned down, typed or begun on the computer, one that only asks how things stand, which belongs in `others`, and an addition to work that was already running.
 - **The question.** The owner never asks how things stand, or asks twice.
+- **Two things in one breath.** Small talk that started nothing, in the same line as a request that did. The turn asks for nothing, and `asks` holds only words of the turn itself.
+
+Work that never ends is not reported as a fault by itself. The run waits three minutes for it, then stops as "cut short", and what it was waited for stays unverified. Look at such a run by hand.
 
 ## The wall round a lab
 

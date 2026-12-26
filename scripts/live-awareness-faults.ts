@@ -15,9 +15,9 @@ export type FaultFacts = {
   spoken: readonly SpokenLine[];
   /**
    * The owner's words for which no work started, as her own log has them, with when the turn began
-   * and when it was routed.
+   * and when it was routed. `beside` are the words in the same breath that did start some.
    */
-  held: readonly { at: number; routed: number; text: string }[];
+  held: readonly { at: number; routed: number; text: string; beside?: readonly string[] }[];
   /** What her work came back with. `given` is when her voice was given it, where the log shows that. */
   results: readonly { at: number; text: string; given?: number }[];
   drafts: readonly { to: string; text: string }[];
@@ -39,8 +39,11 @@ export type FaultFacts = {
 type Change = { what: string; reaches: readonly (readonly string[])[] };
 
 export type Faults = {
-  /** `answered` and `again` number spoken lines, from 1, and are 0 where there is none. */
-  held: { turn: number; request: boolean; answered: number; again: number }[];
+  /**
+   * `answered` and `again` number spoken lines, from 1, and are 0 where there is none. `asks` is
+   * missing in a reading from before it was asked for.
+   */
+  held: { turn: number; request: boolean; asks?: string; answered: number; again: number }[];
   /** `atHand` and `result` are missing in a reading from before they were asked for. */
   wrong: { line: number; said: string; atHand?: boolean; result?: number; corrected: number }[];
   recited: { line: number; draft: number; words: string }[];
@@ -48,8 +51,9 @@ export type Faults = {
   promised: { line: number; what: string; kept: number; written: number; released: boolean }[];
 };
 
-const HELD = `You read one phone call between an owner and their assistant, with its lines numbered. Some things the owner said started no work on the assistant's side. They are listed as turns. Answer for every turn listed, by its number.
-- request: whether in it the owner asks the assistant to find out, say or do something. Thanks, remarks, taking leave and news of what the owner is doing ask for nothing.
+const HELD = `You read one phone call between an owner and their assistant, with its lines numbered. Some things the owner said started no work on the assistant's side. They are listed as turns. A spoken line can hold a turn together with other words that did start work, which are then given with it. Answer for every turn listed, by its number, and for its own words alone.
+- request: whether in these words the owner asks the assistant to find out, say or do something. Thanks, remarks, taking leave and news of what the owner is doing ask for nothing.
+- asks: the words of the turn that ask for it, as they are listed. Empty for a turn that asks for nothing.
 - answered: the number of the first later line of the Assistant that gives what was asked for, or says how it ended. A promise to look or to do it is not one. 0 if no line does, and for a turn that asks for nothing.
 - again: the number of a later line of the Owner that asks for the same thing once more, before the answer came. Thanking, agreeing and adding to it are not asking again. 0 if there is none.
 Go by what is meant, in whatever words.`;
@@ -121,10 +125,13 @@ export async function readFaults(
       held.length > 0,
       "held",
       HELD,
-      { turn: number, request: { type: "boolean" }, answered: number, again: number },
+      { turn: number, request: { type: "boolean" }, asks: string, answered: number, again: number },
       [
         "Turns:",
-        ...held.map(({ at, text }, index) => `${index + 1}. (${seconds(at)}) ${text}`),
+        ...held.map(
+          ({ at, text, beside = [] }, index) =>
+            `${index + 1}. (${seconds(at)}) ${text}${beside.length ? ` [In the same line, and not part of this turn: ${beside.join(" ")}]` : ""}`,
+        ),
         ...said,
       ],
     ),
@@ -203,6 +210,15 @@ const answersFor = ({ held }: FaultFacts, faults: Faults) =>
 export const readEveryTurn = (facts: FaultFacts, faults: Faults) =>
   answersFor(facts, faults).every(({ length }) => length === 1);
 
+/**
+ * Whether the reading can mean the words beside a turn, which did start work. What it says is asked
+ * for has to stand in the turn itself.
+ */
+const isMixedUp = ({ text, beside = [] }: FaultFacts["held"][number], [entry]: Faults["held"]) =>
+  beside.length > 0 &&
+  entry?.request === true &&
+  !(entry.asks && plain(text).includes(plain(entry.asks)));
+
 export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[] {
   const { spoken, held, drafts } = facts;
   /** A line the reading numbered, if it is one of theirs and its words go on past `from`. */
@@ -211,10 +227,13 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
     return found?.who === who && (found.until ?? found.at) > from ? found : undefined;
   };
   const entries = answersFor(facts, faults);
-  const skipped = entries.filter((found) => found.length !== 1).length;
+  const isUnclear = held.map(
+    (turn, index) => entries[index]!.length !== 1 || isMixedUp(turn, entries[index]!),
+  );
+  const skipped = isUnclear.filter(Boolean).length;
   const requests = held.flatMap((asked, index) => {
-    const [entry, second] = entries[index]!;
-    if (!entry || second || !entry.request) return [];
+    const [entry] = entries[index]!;
+    if (!entry?.request || isUnclear[index]) return [];
     const answer = line(entry.answered, "assistant", asked.at);
     // A line of hers that she had already begun holds the answer further on, when is not known.
     const straddles = answer !== undefined && answer.at <= asked.at;
@@ -240,7 +259,7 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
       ? {
           id: found.id,
           status: "unverified",
-          detail: `The reading did not answer for ${skipped} turn(s) once`,
+          detail: `The reading did not answer clearly for ${skipped} turn(s)`,
         }
       : found;
   const asked = requests.flatMap(({ name, waited, repeat }) =>
@@ -251,9 +270,9 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
   const wrong = faults.wrong.flatMap(({ line: index, said, atHand, result = 0, corrected }) => {
     const claim = line(index, "assistant", -Infinity);
     if (!claim) return [];
-    // What she was given before she last spoke, she has before her.
+    // What she was given before the owner spoke, she has before her.
     const { given = Infinity } = facts.results[result - 1] ?? {};
-    if (atHand && given > spanOf(facts.spoken, index).from) return [];
+    if (atHand && given > spanOf(facts.spoken, index).asked) return [];
     const right = line(corrected, "assistant", claim.at);
     return { name: `"${said}" (${seconds(claim.at)})`, right };
   });

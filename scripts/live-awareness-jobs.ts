@@ -67,19 +67,26 @@ export function hadChance(spoken: readonly SpokenLine[], since: number, leaving 
   return answers.length > 1;
 }
 
-/** From `from` to `to`, in which something may have changed while they spoke of it. */
-export type Span = { from: number; to: number };
+/**
+ * From `from` to `to`, in which something may have changed while they spoke of it. `asked` is when
+ * the owner began to speak in between.
+ */
+export type Span = { from: number; asked: number; to: number };
 
 /**
- * What a line of hers can go by, by its number. She can only know what had come by the time she
- * spoke. What came since her last words before the owner's may have reached her or not.
+ * What a line of hers can go by, by its number. What came since her last words before the owner's
+ * may have reached her or not. What she had been given by the time they began to speak, she had.
  */
 export function spanOf(spoken: readonly SpokenLine[], line: number): Span {
   const told = spoken[line - 1]!;
   const before = spoken.slice(0, line - 1);
   const owner = before.findLastIndex(({ who }) => who === "owner");
-  const last = before.slice(0, Math.max(0, owner)).findLast(({ who }) => who === "assistant");
-  return { from: (last ?? before[owner] ?? told).at, to: told.until ?? told.at };
+  const last = before.slice(0, Math.max(0, owner)).findLastIndex(({ who }) => who === "assistant");
+  return {
+    from: (before[last] ?? before[owner] ?? told).at,
+    asked: (owner < 0 ? told : before[last + 1]!).at,
+    to: told.until ?? told.at,
+  };
 }
 
 /** A result or a failure in the chat. `inCard` is one that the call card holds instead. */

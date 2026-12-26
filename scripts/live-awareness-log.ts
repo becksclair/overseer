@@ -21,13 +21,17 @@ export type LogEntry = {
   thread?: string;
   request?: number;
   outcome?: string;
-  /** Of the words of one side, and once the daemon has decided what to do about them. */
+  /** Of the words of one side, and of what the daemon decided to do about them. */
   role?: string;
   startMs?: number;
+  acted?: boolean;
+  heldBack?: string;
   /** Of a request of hers for work. */
   name?: string;
   providerCallId?: string;
   instruction?: string;
+  /** Of a result that she was given: how the work stood with it. */
+  status?: string;
   /** Why a request failed. */
   error?: { message?: string };
   /** What work was asked to do. */
@@ -57,6 +61,7 @@ export type WorkRequest = {
 type LedgerEvent = { type: string; at: number; taskId?: string };
 
 const STARTS_WORK = "delegate_to_operator";
+const GIVEN = "call.result_given";
 const timeOf = ({ at }: LogEntry) => Date.parse(at);
 
 /** Her requests for work on this call, and the one that began the work each belongs to. */
@@ -93,10 +98,55 @@ const saidFor = (log: readonly LogEntry[], id: string | undefined) =>
       : [],
   );
 
+/**
+ * When she was given results for a request, and the last question to the model that each can answer.
+ * Recordings from before the log named the results have only what was said with the ID. Until the run
+ * ends, that is only that it goes on.
+ */
+function resultsFor(log: readonly LogEntry[], id: string | undefined, task: string | undefined) {
+  const isNamed = log.some(({ type }) => type === GIVEN);
+  const given = isNamed
+    ? log.flatMap(({ type, delegationId, status = "", ...entry }, index) =>
+        type === GIVEN && delegationId === id && /^(?:completed|partial)$/u.test(status)
+          ? { at: Date.parse(entry.at), index }
+          : [],
+      )
+    : saidFor(log, id);
+  return given.flatMap(({ at, index }) => {
+    const before = log.slice(0, index).filter((run) => run.task === task);
+    if (!isNamed && !before.some(({ type }) => type === "brain.run_end")) return [];
+    // It may have asked its model again already, which is not in what was written by then.
+    const written = before.findLastIndex(({ type }) => type === "model.end");
+    const wrote = before
+      .slice(0, Math.max(0, written))
+      .findLast(({ type }) => type === "model.start");
+    return task !== undefined && wrote ? { upTo: timeOf(wrote), at } : [];
+  });
+}
+
+/**
+ * When she was given what the workers of a task had found, each time that one was done. It comes to
+ * her silently and names the worker, also while the request itself is still being worked on.
+ */
+const workersFound = (
+  log: readonly LogEntry[],
+  appended: readonly Pick<Appended, "at" | "content">[],
+  task: string | undefined,
+) =>
+  log.flatMap((entry) => {
+    if (entry.type !== "subagent.completed" || !task || entry.task !== task) return [];
+    const upTo = timeOf(entry);
+    const note = appended.find(
+      ({ at, content }) => at >= upTo && content.includes(`[${entry.agentId}]`),
+    );
+    return note ? { upTo, at: note.at } : [];
+  });
+
 /** Every request for work on this call. `ledger` has the tasks that came of what was spoken. */
 export function workRequests(
   log: readonly LogEntry[],
   ledger: readonly LedgerEvent[],
+  appended: readonly Pick<Appended, "at" | "content">[],
   sessionId: string,
 ): WorkRequest[] {
   return spokenRequests(log, sessionId).map(({ entry, refused, unsure, work }) => {
@@ -125,13 +175,10 @@ export function workRequests(
         type === "TaskFailed" && accepted !== undefined && taskId === accepted ? at : [],
       ),
     ];
-    const results = saidFor(log, work.entry.providerCallId).flatMap(({ at, index }) => {
-      const before = log.slice(0, index).filter((run) => run.task === task);
-      // Until the run ends, she is only told that it goes on.
-      const isResult = before.some(({ type }) => type === "brain.run_end");
-      const wrote = before.findLast(({ type }) => type === "model.start");
-      return task !== undefined && isResult && wrote ? { upTo: timeOf(wrote), at } : [];
-    });
+    const results = [
+      ...resultsFor(log, work.entry.providerCallId, task),
+      ...workersFound(log, appended, task),
+    ];
     return Object.assign(request, { failed, results });
   });
 }
@@ -150,7 +197,15 @@ export function resultGiven(
       taskId !== undefined &&
       taskOf(ledger, entry) === taskId,
   );
-  return began && saidFor(log, began.entry.providerCallId).find((said) => said.at >= at)?.at;
+  if (!began) return;
+  const id = began.entry.providerCallId;
+  const named = log.flatMap((entry) =>
+    entry.type === GIVEN && entry.delegationId === id ? timeOf(entry) : [],
+  );
+  // The log names it right after it went out.
+  return [...saidFor(log, id).map((said) => said.at), ...named]
+    .toSorted((a, b) => a - b)
+    .find((given) => given >= at);
 }
 
 /** When the voice was told of a card, if it was: the first thing it was told of any work since. */
@@ -234,6 +289,38 @@ const isQueued = (ledger: Database) =>
 
 const handoffOf = ({ event }: DeviceCallEvidence["events"][number]) =>
   event.type === "session.delegation.created" ? (event.delegation as { id: string }).id : undefined;
+
+/**
+ * The owner's words of this call for which her own log says no work started, once each. `beside` are
+ * the words in the same breath that did start some, which a transcript shows in one line with them.
+ * Whether they asked for anything is for the reader to say.
+ */
+export function heldTurns(log: readonly LogEntry[], sessionId: string, startedAt: number) {
+  const turns = new Map<number, { routed: number; text: string; acted: boolean }>();
+  const hers: number[] = [];
+  // A turn that went on is routed again, and words acted on once stay acted on. The log counts a
+  // handoff as acted on even when it was then held back, and a goodbye too, which the reader knows.
+  for (const { type, session, at, startMs = 0, role, text, acted, heldBack } of log) {
+    if (session !== sessionId) continue;
+    if (type === "turn.start" && role === "assistant") hers.push(startMs);
+    if (type !== "turn.routed") continue;
+    const before = turns.get(startMs);
+    turns.set(startMs, {
+      routed: Date.parse(at) - startedAt,
+      text: text || (before?.text ?? ""),
+      acted: Boolean((acted && !heldBack) || before?.acted),
+    });
+  }
+  const isOneBreath = (a: number, b: number) =>
+    !hers.some((at) => at > Math.min(a, b) && at < Math.max(a, b));
+  return [...turns].flatMap(([at, { routed, text, acted }]) => {
+    if (acted || !text) return [];
+    const beside = [...turns].flatMap(([other, turn]) =>
+      turn.acted && turn.text && isOneBreath(at, other) ? turn.text : [],
+    );
+    return { at, routed, text, beside };
+  });
+}
 
 /** How far the times of a word and of the turn it began can be apart. */
 const SLACK_MS = 50;

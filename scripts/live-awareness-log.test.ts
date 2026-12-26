@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
   cardGiven,
+  heldTurns,
   isThinking,
   mayBringCard,
   resultGiven,
@@ -29,8 +30,11 @@ const request = (at: number, providerCallId: string, more: Partial<LogEntry> = {
     instruction: `Do ${providerCallId}.`,
     ...more,
   });
-const onThisCall = (log: LogEntry[], ledger: Parameters<typeof workRequests>[1] = []) =>
-  workRequests(log, ledger, "this-call");
+const onThisCall = (
+  log: LogEntry[],
+  ledger: Parameters<typeof workRequests>[1] = [],
+  appended: Parameters<typeof workRequests>[2] = [],
+) => workRequests(log, ledger, appended, "this-call");
 
 const failedRequest = (at: number, providerCallId: string, message: string) =>
   entry(at, "request.failed", { session: "this-call", providerCallId, error: { message } });
@@ -72,6 +76,7 @@ const twoJobs = [
   entry(4_000, "told", { kind: "commentary", delegationId: "one", sent: true }),
   entry(4_100, "told", { kind: "commentary", delegationId: "more", sent: true }),
   entry(7_000, "model.start", { task: "main-1", request: 2 }),
+  entry(7_900, "model.end", { task: "main-1", request: 2 }),
   entry(8_000, "brain.run_end", { task: "main-1", outcome: "completed" }),
   entry(8_500, "told", { kind: "commentary", delegationId: "one", sent: false }),
   entry(9_000, "told", { kind: "commentary", delegationId: "one", sent: true }),
@@ -86,6 +91,51 @@ test("a request has the result of the work it belongs to, written when it was", 
     { text: "Do one.", results },
     { text: "Do more.", results },
     { text: "Do two.", results: [] },
+  ]);
+});
+
+const resultGivenAt = (at: number, status: string, delegationId = "one") =>
+  entry(at, "call.result_given", { delegationId, status });
+const resultsOf = (log: LogEntry[], appended: Parameters<typeof onThisCall>[2] = []) =>
+  onThisCall(log, [], appended).map((each) => each.results);
+
+test("a result that was only noted counts, and one of a failure or before the run ended does not", () => {
+  // Nothing was said to her with the ID of the request.
+  const silent = twoJobs.filter(({ type }) => type !== "told" && type !== "brain.run_end");
+  const named = (...statuses: string[]) =>
+    resultsOf([...silent, ...statuses.map((status) => resultGivenAt(9_000, status))])[0];
+
+  const results = [{ upTo: START + 7_000, at: START + 9_000 }];
+  expect(named("completed")).toEqual(results);
+  // An answer on the way, while the run goes on.
+  expect(named("partial")).toEqual(results);
+  expect(named("failed")).toEqual([]);
+  // Once results are named, what is said beside them with the ID is none.
+  expect(resultsOf([...twoJobs, resultGivenAt(9_500, "completed", "two")])[0]).toEqual([]);
+});
+
+test("a result holds nothing of what the model was only just asked", () => {
+  const asksAgain = entry(8_900, "model.start", { task: "main-1", request: 3 });
+  const log = [...twoJobs, asksAgain, resultGivenAt(9_000, "partial")];
+
+  expect(resultsOf(log)[0]).toEqual([{ upTo: START + 7_000, at: START + 9_000 }]);
+});
+
+test("what a worker found was with her once the note that names it went out", () => {
+  const found = entry(5_000, "subagent.completed", { task: "main-1", agentId: "ag" });
+  const note = (at: number, content: string) => ({ at: START + at, content });
+  const results = (...notes: ReturnType<typeof note>[]) =>
+    resultsOf([...twoJobs.slice(0, 8), found], notes);
+
+  const about = note(6_000, "In the background: [ag] The kiln is free.");
+  expect(results(about)).toEqual([
+    [{ upTo: START + 5_000, at: START + 6_000 }],
+    [{ upTo: START + 5_000, at: START + 6_000 }],
+  ]);
+  // One from before it was done, and one about another worker.
+  expect(results(note(4_000, "[ag] is at it."), note(6_000, "[other] It is done."))).toEqual([
+    [],
+    [],
   ]);
 });
 
@@ -327,6 +377,30 @@ test("a card can come of what she hands over herself, and of what is still queue
 
   expect(cardMayCome(asked, talk, { dispatches: ["queued"] })).toBe(true);
   expect(cardMayCome(asked, talk, { dispatches: ["completed"] })).toBe(false);
+});
+
+test("words that started nothing are told apart from those beside them that did", () => {
+  const turn = (startMs: number, text: string, more: Partial<LogEntry> = {}) =>
+    entry(startMs + 2_000, "turn.routed", { session: "this-call", startMs, text, ...more });
+  const herTurn = entry(20_000, "turn.start", {
+    session: "this-call",
+    role: "assistant",
+    startMs: 20_000,
+  });
+  const log = [
+    turn(5_000, "That kiln is old."),
+    turn(9_000, "What did Ilse write?", { acted: true }),
+    herTurn,
+    turn(25_000, "Lovely.", { acted: false }),
+    turn(26_000, "Look again.", { acted: true, heldBack: "She has it." }),
+    turn(27_000, "Hm.", { session: "another-call" }),
+  ];
+
+  expect(heldTurns(log, "this-call", START)).toEqual([
+    { at: 5_000, routed: 7_000, text: "That kiln is old.", beside: ["What did Ilse write?"] },
+    { at: 25_000, routed: 27_000, text: "Lovely.", beside: [] },
+    { at: 26_000, routed: 28_000, text: "Look again.", beside: [] },
+  ]);
 });
 
 test("a line that went to standby has decided, and one that did before they asked has not", () => {

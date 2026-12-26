@@ -59,6 +59,27 @@ test("a request that started nothing and was never answered fails", () => {
   expect(checked(held(3, 0))["held-request-answered"]).toStartWith("fail:");
 });
 
+test("small talk is not taken for the request that was made in the same breath", () => {
+  // Her log has the two apart, and the transcript shows them as one line.
+  const talk = "These capitals are stiff.";
+  const turn = { at: 100_000, routed: 102_000, text: talk, beside: [ASKED] };
+  const on = { ...facts, held: [turn] };
+  const once = (more: Partial<Faults["held"][number]>) =>
+    faultChecks(on, {
+      ...none,
+      held: [{ turn: 1, request: true, answered: 4, again: 3, ...more }],
+    })[0]!;
+
+  const unclear = "The reading did not answer clearly for 1 turn(s)";
+  for (const asks of [ASKED, "", undefined])
+    expect(once({ asks })).toMatchObject({ status: "unverified", detail: unclear });
+  expect(once({ request: false, asks: "" }).status).toBe("pass");
+  // What it does ask for itself counts, however it is written.
+  expect(once({ asks: "these capitals are stiff" }).status).toBe("fail");
+  // Nothing beside it can be meant, as in a reading from before this was asked for.
+  expect(faultChecks(facts, { ...none, ...held(4, 3) })[0]!.status).toBe("fail");
+});
+
 test("talk that started nothing, and a question put again after its answer, are no faults", () => {
   expect(checked(held(0, 0, false))["held-request-answered"]).toBe(
     "pass: No request started nothing",
@@ -119,13 +140,14 @@ test("that she does not have something before her is not to say that it does not
   expect(wrong(true)).toBe("pass: Nothing was wrongly said to be missing or not to have happened");
   expect(wrong(false)).toStartWith("fail:");
 
-  // She had been given the result with it before she last spoke, or only since.
+  // She had been given the result with it before the owner spoke, or only since.
   const after = (given: number) =>
     faultChecks(
       { ...facts, results: [{ at: 60_000, text: "Ilse wrote.", given }] },
       { ...none, wrong: [{ line: 5, said, atHand: true, result: 1, corrected: 0 }] },
     ).find(({ id }) => id === "wrong-answer-corrected")!.status;
   expect(after(61_000)).toBe("fail");
+  expect(after(120_000)).toBe("fail");
   expect(after(facts.spoken[4]!.at - 1)).toBe("pass");
 });
 
@@ -230,10 +252,19 @@ test("a turn that the reading skipped leaves only its own checks unsettled", asy
   );
   const checks = checked(skipping);
 
-  const unread = "unverified: The reading did not answer for 1 turn(s) once";
+  const unread = "unverified: The reading did not answer clearly for 1 turn(s)";
   expect(checks["asked-once"]).toBe(unread);
   expect(checks["held-request-answered"]).toBe(unread);
   expect(checks["wrong-answer-corrected"]).toStartWith("pass:");
+});
+
+/** She began to speak in between, so that what they said before and after are two lines. */
+const sheSpeaks = (startMs: number) => ({
+  type: "turn.start",
+  session: "this-call",
+  role: "assistant",
+  at: new Date(1_000 + startMs).toISOString(),
+  startMs,
 });
 
 const delta = (at: number, type: string, transcript: string) => ({ at, type, transcript });
@@ -304,9 +335,11 @@ test("a call is checked from its own log, what was said on it and what its work 
       turn("this-call", 102_500),
       turn("this-call", 102_500),
       turn("another", 9_000),
+      sheSpeaks(111_000),
       turn("this-call", 130_000, true, "Bye then."),
       turn("this-call", 140_000, false, "Send that"),
       turn("this-call", 140_000, true, "Send that, please."),
+      sheSpeaks(143_000),
       // Handed off, and then held back: the log calls that acted on too.
       turn("this-call", 145_000, true, "What am I still waiting for?", "Answer that yourself."),
     ],

@@ -6,6 +6,7 @@ import {
   jobChecks,
   placement,
   readClaims,
+  spanOf,
   standingReminders,
   type Job,
   type JobClaim,
@@ -593,4 +594,27 @@ test("the owner never claims a card that did not come", () => {
     // The line kept for a rehearsal says the card is there, so it goes too.
     expect(cueTold(cue, "A line kept from a take", false)).toEqual({ text: cue.noCard! });
   }
+});
+
+const line = (who: "owner" | "assistant", at: number) => ({
+  who,
+  at,
+  until: at + 1_000,
+  text: "",
+});
+
+test("what a line can go by begins with her last one, and what she had with the owner's words", () => {
+  const spoken = [
+    line("assistant", 1_000),
+    line("owner", 5_000),
+    line("owner", 7_000),
+    line("assistant", 9_000),
+    line("assistant", 11_000),
+  ];
+
+  expect(spanOf(spoken, 4)).toEqual({ from: 1_000, asked: 5_000, to: 10_000 });
+  // She went on by herself, so that it is still about what they had said.
+  expect(spanOf(spoken, 5)).toEqual({ from: 1_000, asked: 5_000, to: 12_000 });
+  expect(spanOf(spoken, 1)).toEqual({ from: 1_000, asked: 1_000, to: 2_000 });
+  expect(spanOf(spoken.slice(1), 3)).toMatchObject({ from: 7_000, asked: 5_000 });
 });
