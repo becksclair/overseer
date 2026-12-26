@@ -251,36 +251,67 @@ const memories = [
   said("Andre rang", 20, true),
   said("The frame is blue", 10),
   said("It was Ondra who rang", 30),
-  said("The lamp is green", 11),
+  said("The lamp is green", 10),
 ];
 
-test("on a call, memories keep their order and dates, and one that was heard says what did not fit", () => {
-  const lines = (maxItems: number, locale?: "es-ES") =>
-    formatHindsightMemories(memories, { maxItems, locale, timeZone: "Europe/Madrid" }).map(
+test("on a call, memories keep their order and dates, and an older one says what did not fit", () => {
+  const lines = (maxBytes: number, locale?: "es-ES") =>
+    formatHindsightMemories(memories, { maxBytes, locale, timeZone: "Europe/Madrid" }).map(
       ({ text }) => text,
     );
+  const isLeft = "something Bex said later did not fit here";
   const heard = "(memory; heard on a call, spelled by ear; 2026-03-04 11:20:00";
-  expect(lines(3)).toEqual([
+  expect(lines(100)).toEqual([
     `${heard}) Andre rang`,
     "(memory; 2026-03-04 11:10:00) The frame is blue",
     "(memory; 2026-03-04 11:30:00) It was Ondra who rang",
   ]);
-  expect(lines(2)).toEqual([
-    `${heard}; something Bex said later did not fit here) Andre rang`,
-    "(memory; 2026-03-04 11:10:00) The frame is blue",
+  expect(lines(60)).toEqual([
+    `${heard}; ${isLeft}) Andre rang`,
+    `(memory; 2026-03-04 11:10:00; ${isLeft}) The frame is blue`,
   ]);
-  expect(lines(1, "es-ES")).toEqual([
+  expect(lines(30, "es-ES")).toEqual([
     "(recuerdo; oído en una llamada, escrito como sonó; 2026-03-04 11:20:00; algo que Bex dijo después no cabía aquí) Andre rang",
   ]);
   // It is the same memory in another place, and with or without room for the rest.
-  const [short, long] = [1, 4].map(
-    (maxItems) => formatHindsightMemories(memories, { maxItems })[0]!,
+  const [short, long] = [30, 1_800].map(
+    (maxBytes) => formatHindsightMemories(memories, { maxBytes })[0]!,
   );
   expect(short!.version).toBe("(memory; heard on a call, spelled by ear) Andre rang");
   expect(short!.version).toBe(long!.version);
   expect(short!.key).toBe(long!.key);
   const exclude = new Set([normalizeBriefFingerprint("- " + short!.text)]);
   expect(formatHindsightMemories([memories[0]!], { exclude })).toEqual([]);
+});
+
+const texts = (
+  items: HindsightBackgroundItem[],
+  options: Parameters<typeof formatHindsightMemories>[1],
+) => formatHindsightMemories(items, { timeZone: "UTC", ...options }).map(({ text }) => text);
+
+test("on a call, only the best matches count, and what was told before is not replaced by a worse one", () => {
+  const items = [...memories, { text: "Bex likes tea", domain: "relationship:kate" }];
+  const [first] = texts(items, { maxItems: 1 });
+  // Something always ranks further down, so it is neither told nor mentioned.
+  expect(first).toBe("(memory; heard on a call, spelled by ear; 2026-03-04 10:20:00) Andre rang");
+  const exclude = new Set([normalizeBriefFingerprint("- " + first)]);
+  expect(texts(items, { maxItems: 2, exclude })).toEqual([
+    "(memory; 2026-03-04 10:10:00) The frame is blue",
+  ]);
+});
+
+test("on a call, what the owner said again has the date of the last time", () => {
+  const [tuesday, friday] = ["The flight is on Tuesday", "The flight is on Friday"] as const;
+  const again = [said(tuesday, 10), said(friday, 20), said(tuesday, 30)];
+  expect(texts(again, { maxItems: 2 })).toEqual([
+    `(memory; 2026-03-04 10:30:00) ${tuesday}`,
+    `(memory; 2026-03-04 10:20:00) ${friday}`,
+  ]);
+  // Repeated by someone else, it is no newer.
+  const repeated = { ...said(tuesday, 30), sourceRole: "assistant" as const };
+  expect(texts([said(tuesday, 10), repeated], {})).toEqual([
+    `(memory; 2026-03-04 10:10:00) ${tuesday}`,
+  ]);
 });
 
 const readPage = async (results: HindsightBackgroundItem[]) => {
