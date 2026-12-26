@@ -134,8 +134,11 @@ export class CardAlerts {
    */
   result(sessionId: string, dedupeKey: string): void {
     try {
+      const unread = new Set(
+        this.#items().flatMap((item) => (item.state === "unread" ? item.dedupeKey : [])),
+      );
       for (const [key, alert] of this.#alerts)
-        if (this.#isRead(alert)) {
+        if (!alert.card && !unread.has(key)) {
           this.#alerts.delete(key);
           clearTimeout(alert.timer);
         }
@@ -395,9 +398,6 @@ export class CardAlerts {
         .join("\n\n"),
     });
   }
-
-  /** Whether this is a result that the owner has read since. */
-  #isRead = (alert: Alert) => !alert.card && this.#item(alert)?.state !== "unread";
 
   #takeDown(alert: Alert, state: "read" | "acted") {
     if (!alert.told.size && !alert.isForAnyone) return;

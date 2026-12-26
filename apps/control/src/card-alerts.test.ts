@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { alertedCard, type ConversationCard, type PhoneInboxItem } from "@overseer/protocol";
 import { ownClock } from "@overseer/test-support/clock";
 import { enrollPhone } from "./brain-driver-daemon.ts";
@@ -451,6 +451,15 @@ describe("the result of a job alerts", () => {
     read();
     await Bun.sleep(60 * SECOND);
     expect(on()).toEqual([]);
+  });
+
+  test("without reading the whole inbox again for each one that is still unread", () => {
+    const { ledger, finish, showCards } = setup();
+    showCards(MAC, 0);
+    for (let task = 0; task < 20; task += 1) finish(`task ${task}`);
+    using list = spyOn(ledger.phoneErrands, "listInboxItems");
+    finish();
+    expect(list.mock.calls.length).toBeLessThan(5);
   });
 
   test("the phone at once if they are at no computer", async () => {
