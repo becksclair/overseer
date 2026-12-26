@@ -513,6 +513,36 @@ describe("a job that goes on after one part of it is done", () => {
     });
   });
 
+  test("tells a call that starts meanwhile last of the last refusal", async () => {
+    const at = await refusedChange(new Lines());
+    const { work, desk, asks, waits, done, hangUp, starts, steps } = at;
+    const [, isRefused] = steps;
+    const { standingInstructions } = work.ledger;
+    standingInstructions.change({ action: "add", text: "Order the Marlin" }, "assistant");
+    await asks([
+      ["list_standing_instructions"],
+      isRefused!,
+      () => {
+        const { id, revision } = standingInstructions.list()[0]!;
+        return ["update_standing_instruction", { id, revision, text: "Order the Kestrel" }];
+      },
+      isRefused!,
+      MESSAGE,
+    ]);
+    await desk.card();
+    await waits();
+    const known = done().map(({ brief }) => brief);
+    expect(known).toEqual([
+      expect.stringContaining('"Order the Marlin", which stays as it is'),
+      expect.stringContaining('"Order the Kestrel" was changed'),
+      expect.stringContaining('"Order the Kestrel", which stays as it is'),
+    ]);
+    await hangUp();
+    await starts();
+    const later = done().slice(known.length);
+    expect(later.map(({ brief }) => brief)).toEqual(known.slice(1));
+  });
+
   test("keeps to itself what was typed about something private", async () => {
     const { work, desk, saveTulips, types, done } = await onCall();
     const listed = saveTulips();
