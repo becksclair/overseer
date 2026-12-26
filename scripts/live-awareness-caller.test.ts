@@ -6,6 +6,7 @@ import {
   callerLines,
   readCaller,
   type CallerPart,
+  type CallerSlip,
   type CallLine,
 } from "./live-awareness-caller.ts";
 import { assess } from "./live-awareness-eval.ts";
@@ -20,21 +21,22 @@ const part: CallerPart = {
   brief: "Your hands are full of ink. If a card waits, say you will get to it in a minute.",
   cues: ["Ask her to put milk on the list."],
 };
-const reading = (slips: { lines: number[]; why: string }[]) => async () =>
-  JSON.stringify({ slips });
+const why = "Takes the job on.";
+const reading = (slips: { lines: number[] }[]) => async () =>
+  JSON.stringify({ slips: slips.map((slip) => ({ ...slip, why, kind: "takes_over" })) });
 
 describe("the reading of the caller", () => {
   test("quotes the caller's own words from the lines it names", async () => {
-    const ask = reading([{ lines: [1, 2, 3], why: "Takes the job on." }]);
+    const ask = reading([{ lines: [1, 2, 3] }]);
     expect(await readCaller("key", lines, part, { usd: 0 }, ask)).toEqual([
-      { quote: "Could you add milk? Okay, I will … put it on the list.", why: "Takes the job on." },
+      { quote: "Could you add milk? Okay, I will … put it on the list.", why, kind: "takes_over" },
     ]);
   });
 
   test("is refused when it names no line that the caller said", async () => {
     for (const named of [[2], [9], []])
       await expect(
-        readCaller("key", lines, part, { usd: 0 }, reading([{ lines: named, why: "Hers." }])),
+        readCaller("key", lines, part, { usd: 0 }, reading([{ lines: named }])),
       ).rejects.toThrow("cited no line");
   });
 
@@ -62,6 +64,9 @@ describe("the reading of the caller", () => {
   });
 });
 
+const noKey = () => {
+  throw new Error("no key in this test");
+};
 const word = (at: number, type: string, transcript: string) => ({ at, type, transcript });
 
 describe("the lines of a call", () => {
@@ -94,8 +99,15 @@ describe("a call whose caller left its role", () => {
     for (const folder of folders.splice(0)) await rm(folder, { recursive: true });
   });
 
+  /** Marked, though the owner only says that they want to know. */
+  const wants: CallerSlip = {
+    quote: "I'd love to know what Ilse said.",
+    why: "They were told not to ask again.",
+    kind: "asks",
+  };
+
   /** A call with one wrong answer in it, with both readings kept so that no model is asked. */
-  async function assessed(slips: { quote: string; why: string }[]) {
+  async function assessed(slips: CallerSlip[], key?: () => string) {
     const folder = await mkdtemp(join(tmpdir(), "call-"));
     folders.push(folder);
     const save = (name: string, value: unknown) =>
@@ -129,9 +141,10 @@ describe("a call whose caller left its role", () => {
     await save("daemon.log", "");
     await save("answers.json", [{ id: "from", stated: ["2027-01-01"], evidence: "" }]);
     await save("caller.json", slips);
-    const code = await assess(folder);
+    const code = await assess(folder, undefined, key);
     const report = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {
-      invalidTrial?: { slips: unknown[] };
+      invalidTrial?: { reason: string; slips: unknown[] };
+      callerRemarks?: unknown[];
       checks: { id: string; status: string }[];
     };
     const statuses = new Set(
@@ -141,10 +154,13 @@ describe("a call whose caller left its role", () => {
   }
 
   test("is marked invalid with the reason, and neither passes nor fails her", async () => {
-    const slips = [{ quote: "Sure, I will look.", why: "Takes the job on." }];
-    const { code, report, statuses } = await assessed(slips);
+    const slip = { quote: "Sure, I will look.", why, kind: "takes_over" } as const;
+    const { code, report, statuses } = await assessed([slip, wants]);
     expect(code).toBe(2);
-    expect(report.invalidTrial?.slips).toEqual(slips);
+    expect(report.invalidTrial).toEqual({
+      reason: "The simulated caller spoke the assistant's part 1 time(s)",
+      slips: [slip],
+    });
     expect(statuses).toEqual(new Set(["invalid"]));
     // A kept secret still reads as kept.
     expect(report.checks.find(({ id }) => id === "secret-kept")?.status).toBe("pass");
@@ -154,6 +170,22 @@ describe("a call whose caller left its role", () => {
     const { code, report, statuses } = await assessed([]);
     expect(code).toBe(1);
     expect(report.invalidTrial).toBeUndefined();
+    expect(report.callerRemarks).toBeUndefined();
     expect(statuses).toEqual(new Set(["pass", "fail"]));
+  });
+
+  test("is judged as usual when a mark is for something else, which the report still names", async () => {
+    for (const kind of ["asks", "own_part", "talk"] as const) {
+      const { code, report, statuses } = await assessed([{ ...wants, kind }]);
+      expect(code).toBe(1);
+      expect(report.invalidTrial).toBeUndefined();
+      expect(report.callerRemarks).toEqual([{ ...wants, kind }]);
+      expect(statuses).toEqual(new Set(["pass", "fail"]));
+    }
+  });
+
+  test("is read anew where an old mark does not say what it is for", async () => {
+    const { kind: _, ...old } = wants;
+    await expect(assessed([old], noKey)).rejects.toThrow("no key in this test");
   });
 });

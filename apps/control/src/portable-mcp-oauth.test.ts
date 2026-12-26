@@ -1063,3 +1063,54 @@ test("connect that only renews a token does not record new default scopes as req
     rmSync(options.stateDirectory, { recursive: true, force: true });
   }
 });
+
+test.each([
+  ["the provider uses different grant names", "notes.read", "read_access", "notes.read"],
+  ["the plugin renamed its scope", "read", "read", "notes.read"],
+  ["every configured scope was declined", "notes.write", "read_access", "notes.write"],
+] as const)(
+  "declining extra permissions never selects server defaults when %s",
+  async (_, initial, grantedScope, configured) => {
+    using server = startMockOAuthServer({ grantedScope });
+    const options = {
+      stateDirectory: mkdtempSync(join(tmpdir(), "overseer-declined-")),
+      id: { plugin: "notes", server: "api" },
+      serverUrl: server.mcpUrl,
+      oauth: { type: "oauth" as const, defaultScopes: [initial] },
+    };
+    try {
+      await approve(await startPortableMcpOAuthConnect(options));
+      options.oauth.defaultScopes = [configured];
+      const send = renewExpiredSignIn(
+        createRuntimeOAuthProvider(options),
+        server.mcpUrl,
+        async () =>
+          new Response(null, {
+            status: 403,
+            headers: {
+              "www-authenticate": 'Bearer error="insufficient_scope", scope="notes.write"',
+            },
+          }),
+      );
+      await expect(send(server.mcpUrl)).rejects.toThrow();
+      const review = await startPortableMcpOAuthConnect(options).catch(
+        (error: PortableMcpScopeReviewRequired) => error.review,
+      );
+      if (!("approval" in review)) throw new Error("Missing scope review");
+      const result = startPortableMcpOAuthConnect({ ...options, scopeDecline: review.approval });
+      if (configured === "notes.write") {
+        await expect(result).rejects.toThrow("No permissions remain");
+        expect(server.counts().registerCount).toBe(1);
+        return;
+      }
+      const session = await result;
+      try {
+        expect(new URL(session.authorizationUrl!).searchParams.get("scope")).toBe("notes.read");
+      } finally {
+        session.cancel();
+      }
+    } finally {
+      rmSync(options.stateDirectory, { recursive: true, force: true });
+    }
+  },
+);
