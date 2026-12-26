@@ -1,7 +1,11 @@
 import { wasSent } from "./said-elsewhere.ts";
 import { inSpokenOrder, isTypedMessage, ownerTurnsBeforeHidden } from "./spoken-order.ts";
 import { StandingInstructionStore } from "./standing-instructions.ts";
-import { operatorTargetSchema, type OperatorTarget } from "@overseer/operator-contract";
+import {
+  operatorTargetSchema,
+  type OperatorLane,
+  type OperatorTarget,
+} from "@overseer/operator-contract";
 import { Database } from "bun:sqlite";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
@@ -214,6 +218,7 @@ import {
   migrateSkyPhoneErrands,
   rebuildPhoneInbox,
 } from "./phone-errand-store.ts";
+import { addOperatorLanes, type NextThread, type ThreadOrigin } from "./operator-lanes.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
@@ -1701,8 +1706,10 @@ export class Ledger {
           PRAGMA user_version = 80;
         `);
       });
-    // Before the move, so that a ledger whose move failed can still instruct coding jobs.
+    // Before the move, so that a ledger whose move failed can still instruct coding jobs and run
+    // anything at all.
     if (version < 84) this.transaction(() => addCodingSendTask(this.database));
+    if (version < 90) this.transaction(() => addOperatorLanes(this.database));
     if (version < 81 && !this.moveToMainConversation(version)) return;
     // Add later versions below. They never run on a ledger whose move failed.
     if (version < 82)
@@ -1747,7 +1754,7 @@ export class Ledger {
         settleRecapReads(this.database);
         this.database.exec("PRAGMA user_version = 88");
       });
-    if (version < 89) this.database.exec("PRAGMA user_version = 89");
+    if (version < 90) this.database.exec("PRAGMA user_version = 90");
   }
 
   /** Returns false if the move failed. The ledger then keeps the version it had before. */
@@ -2958,32 +2965,34 @@ export class Ledger {
     this.database.query("DELETE FROM operator_interrupts WHERE command_id = ?").run(commandId);
   }
 
-  operatorSettling(): boolean {
+  operatorSettling(lane: OperatorLane = "work"): boolean {
     return (
       this.database
-        .query<{ settling: number }, []>(
-          "SELECT settling FROM operator_runtime_state WHERE singleton = 1",
+        .query<{ settling: number }, [OperatorLane]>(
+          "SELECT settling FROM operator_runtime_state WHERE lane = ?",
         )
-        .get()?.settling === 1
+        .get(lane)?.settling === 1
     );
   }
 
-  /** The session whose cancelled turn the operator is settling, or undefined once it settled. */
-  setOperatorSettling(sessionId: string | undefined): void {
+  /** The session whose cancelled turn a lane is settling, or undefined once it settled. */
+  setOperatorSettling(sessionId: string | undefined, lane: OperatorLane = "work"): void {
     this.database
-      .query(
-        "UPDATE operator_runtime_state SET settling = ?, settling_session_id = ? WHERE singleton = 1",
-      )
-      .run(sessionId === undefined ? 0 : 1, sessionId ?? null);
+      .query(`
+        INSERT INTO operator_runtime_state (lane, settling, settling_session_id) VALUES (?, ?, ?)
+        ON CONFLICT (lane) DO UPDATE SET settling = excluded.settling,
+          settling_session_id = excluded.settling_session_id
+      `)
+      .run(lane, sessionId === undefined ? 0 : 1, sessionId ?? null);
   }
 
-  operatorSettlingSessionId(): string | undefined {
+  operatorSettlingSessionId(lane: OperatorLane = "work"): string | undefined {
     return (
       this.database
-        .query<{ settling_session_id: string | null }, []>(
-          "SELECT settling_session_id FROM operator_runtime_state WHERE singleton = 1 AND settling = 1",
+        .query<{ settling_session_id: string | null }, [OperatorLane]>(
+          "SELECT settling_session_id FROM operator_runtime_state WHERE lane = ? AND settling = 1",
         )
-        .get()?.settling_session_id ?? undefined
+        .get(lane)?.settling_session_id ?? undefined
     );
   }
 
@@ -3411,7 +3420,7 @@ export class Ledger {
           this.database
             .query("DELETE FROM legacy_operator_quarantine WHERE session_id = ?")
             .run(sessionId);
-          this.advanceOperatorGeneration(sessionId, row);
+          this.advanceOperatorGeneration(sessionId, row, "move");
           continue;
         }
 
@@ -3458,14 +3467,15 @@ export class Ledger {
         )
         .get(voiceSessionId);
       if (!current || current.opencode_session_id === null) return false;
-      this.advanceOperatorGeneration(voiceSessionId, current);
+      this.advanceOperatorGeneration(voiceSessionId, current, "unlock");
       return true;
     });
   }
 
   private advanceOperatorGeneration(
     voiceSessionId: string,
-    current: { thread_generation: number; context_epoch: number },
+    current: { thread_generation: number },
+    origin: ThreadOrigin,
   ) {
     const now = new Date().toISOString();
     this.database
@@ -3475,13 +3485,14 @@ export class Ledger {
            WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
       )
       .run(now, voiceSessionId, current.thread_generation);
-    this.insertOperatorGenerationInside(
+    this.beginThreadInside(
       {
-        voiceSessionId,
-        threadGeneration: current.thread_generation + 1,
-        contextEpoch: current.context_epoch + 1,
+        sessionId: voiceSessionId,
+        lane: "work",
+        origin,
+        predecessor: current.thread_generation,
+        contextStartSequence: this.session(voiceSessionId).last_event_sequence,
       },
-      this.session(voiceSessionId).last_event_sequence,
       now,
     );
   }
@@ -4389,13 +4400,14 @@ export class Ledger {
         `)
         .run(now, command.sessionId, current.threadGeneration, current.contextEpoch);
       if (superseded.changes !== 1) throw new Error("Active Reset binding changed concurrently");
-      this.insertOperatorGenerationInside(
+      const begun = this.beginThreadInside(
         {
-          voiceSessionId: command.sessionId,
-          threadGeneration: current.threadGeneration + 1,
-          contextEpoch: current.contextEpoch + 1,
+          sessionId: command.sessionId,
+          lane: "work",
+          origin: "reset",
+          predecessor: current.threadGeneration,
+          contextStartSequence: this.session(command.sessionId).last_event_sequence,
         },
-        this.session(command.sessionId).last_event_sequence,
         now,
       );
       limitCallsAtReset(this.database, command.sessionId);
@@ -4410,9 +4422,9 @@ export class Ledger {
         eventRefs: [],
         reset: {
           previousThreadGeneration: current.threadGeneration,
-          threadGeneration: current.threadGeneration + 1,
+          threadGeneration: begun.threadGeneration,
           previousContextEpoch: current.contextEpoch,
-          contextEpoch: current.contextEpoch + 1,
+          contextEpoch: begun.contextEpoch,
         },
       };
       const historyGeneration = this.database
@@ -4444,28 +4456,49 @@ export class Ledger {
     });
   }
 
-  private insertOperatorGenerationInside(
-    generation: OperatorGeneration,
-    contextStartSequence: number,
+  /**
+   * Begins the next thread of a session in one of its lanes. The one it takes the place of has to be
+   * `superseded` first. Whatever has to be there from the start, such as records of the history it
+   * goes on from, belongs in the same transaction.
+   */
+  private beginThreadInside(
+    { sessionId, lane, origin, predecessor, contextStartSequence }: NextThread,
     now: string,
-  ): void {
+  ): OperatorGeneration {
+    const { generation, epoch } = this.database
+      .query<{ generation: number; epoch: number }, [string]>(`
+        SELECT COALESCE(max(thread_generation), 0) + 1 AS generation,
+               COALESCE(max(context_epoch), 0) + 1 AS epoch
+        FROM operator_thread_bindings WHERE voice_session_id = ?
+      `)
+      .get(sessionId)!;
+    // Pinned in the transaction that creates the generation (always "brain" in production).
+    const driver = this.operatorDriver;
     this.database
       .query(`
         INSERT INTO operator_thread_bindings (
           voice_session_id, thread_generation, context_epoch, status, context_start_sequence,
-          created_at, updated_at, driver
-        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)
+          created_at, updated_at, driver, lane, origin, predecessor
+        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        generation.voiceSessionId,
-        generation.threadGeneration,
-        generation.contextEpoch,
+        sessionId,
+        generation,
+        epoch,
         contextStartSequence,
         now,
         now,
-        // Pinned in the transaction that creates the generation (always "brain" in production).
-        this.operatorDriver,
+        driver,
+        lane,
+        origin,
+        predecessor ?? null,
       );
+    return {
+      voiceSessionId: sessionId,
+      threadGeneration: generation,
+      contextEpoch: epoch,
+      driver,
+    };
   }
 
   startSessionConnection(
@@ -4504,9 +4537,8 @@ export class Ledger {
           ) VALUES (?, ?, ?, ?, ?, ?, ?)
         `)
         .run(sessionId, provider, historyGeneration, owner, androidDeviceId ?? null, now, now);
-      this.insertOperatorGenerationInside(
-        { voiceSessionId: sessionId, threadGeneration: 1, contextEpoch: 1 },
-        0,
+      this.beginThreadInside(
+        { sessionId, lane: "work", origin: "session", contextStartSequence: 0 },
         now,
       );
       const snapshot = selectableVoiceSettingsSchema.parse(settings);
