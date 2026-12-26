@@ -197,6 +197,8 @@ export function whatsappAnswer(
   return { chats: unread.filter((chat) => chat.messages.length) };
 }
 
+export type HeldSearch = { text: string; from: number; to?: number };
+
 /**
  * Holds back the first search whose answer shows the awaited message, whoever else searches in the
  * meantime. Only once, so that work which searches several times over does not run into its script's
@@ -207,7 +209,10 @@ export function heldSearch(
   sleep: (ms: number) => Promise<unknown> = Bun.sleep,
 ) {
   let held: { text: string; ms: number } | undefined;
+  /** The searches that were held back, and from when until when. */
+  const searches: HeldSearch[] = [];
   return {
+    searches,
     hold(text: string, ms: number) {
       held = { text, ms };
     },
@@ -221,7 +226,10 @@ export function heldSearch(
         found.messages?.some(({ text }) => text === awaited.text)
       ) {
         held = undefined;
+        const search: HeldSearch = { text: awaited.text, from: Date.now() };
+        searches.push(search);
         await sleep(awaited.ms);
+        search.to = Date.now();
       }
       return found;
     },
@@ -879,6 +887,53 @@ export async function openLab(options: {
       longApprovalCards: 1,
     };
 
+    async function openChat(device: LabDevice = "phone") {
+      const sessionId: string = crypto.randomUUID();
+      const app = await connectApp(sessionId, cards, device);
+      const page = await browser.newPage();
+      const attach = async (paper: Paper) => {
+        // A run without it would blame her for a fault of this machine.
+        if (paper.mime.startsWith("image/") && !resolveSharpModulePath())
+          throw new Error("Pictures need the sharp that Sky CUA installs, and there is none here");
+        const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
+          method: "POST",
+          headers: {
+            ...headersOf(device),
+            "x-connection-epoch": String(app.identity.connectionEpoch),
+            "x-filename": paper.name,
+          },
+          body: new Uint8Array(await drawPaper(page, paper)),
+        });
+        const text = await response.text();
+        if (response.status !== 201)
+          throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
+        return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
+      };
+      const answered = new Set<string>();
+      return {
+        sessionId,
+        /** Sends one message and waits until her work on it has ended. */
+        async send({ text, files = [], approve }: TypedTurn) {
+          const attachmentIds: string[] = [];
+          for (const paper of files) attachmentIds.push(await attach(paper));
+          const taskId: string = crypto.randomUUID();
+          const askedAt = Date.now();
+          app.socket.send(
+            JSON.stringify(
+              app.envelope(app.identity, "TaskSteer", { instruction: text, attachmentIds }, taskId),
+            ),
+          );
+          return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
+        },
+        async close() {
+          app.socket.close();
+          await page.close();
+        },
+      };
+    }
+
+    let atComputer: Promise<string> | undefined;
+
     return {
       home,
       changes,
@@ -1007,6 +1062,7 @@ export async function openLab(options: {
        * is still running while they talk. Below the 30 s a plugin call may take.
        */
       slowSearchShowing: lookups.hold,
+      heldSearches: (): HeldSearch[] => structuredClone(lookups.searches),
       ledgerEvents(sessionId: string) {
         using ledger = labDatabase(database);
         // The daemon still writes. A locked ledger must not cost the evidence of a paid call.
@@ -1102,57 +1158,21 @@ export async function openLab(options: {
       },
 
       /** The owner types to her, with no call up. */
-      async chat(device: LabDevice = "phone") {
-        const sessionId: string = crypto.randomUUID();
-        const app = await connectApp(sessionId, cards, device);
-        const page = await browser.newPage();
-        const attach = async (paper: Paper) => {
-          // A run without it would blame her for a fault of this machine.
-          if (paper.mime.startsWith("image/") && !resolveSharpModulePath())
-            throw new Error(
-              "Pictures need the sharp that Sky CUA installs, and there is none here",
-            );
-          const response = await fetch(`${origin}/v1/sessions/${sessionId}/attachments`, {
-            method: "POST",
-            headers: {
-              ...headersOf(device),
-              "x-connection-epoch": String(app.identity.connectionEpoch),
-              "x-filename": paper.name,
-            },
-            body: new Uint8Array(await drawPaper(page, paper)),
-          });
-          const text = await response.text();
-          if (response.status !== 201)
-            throw new Error(`Attaching ${paper.name}: HTTP ${response.status} ${text}`);
-          return (JSON.parse(text) as { attachment: { id: string } }).attachment.id;
-        };
-        const answered = new Set<string>();
-        return {
-          sessionId,
-          /** Sends one message and waits until her work on it has ended. */
-          async send({ text, files = [], approve }: TypedTurn) {
-            const attachmentIds: string[] = [];
-            for (const paper of files) attachmentIds.push(await attach(paper));
-            const taskId: string = crypto.randomUUID();
-            const askedAt = Date.now();
-            app.socket.send(
-              JSON.stringify(
-                app.envelope(
-                  app.identity,
-                  "TaskSteer",
-                  { instruction: text, attachmentIds },
-                  taskId,
-                ),
-              ),
-            );
-            return { taskId, askedAt, ...(await typedOutcome(app, taskId, approve, answered)) };
-          },
-          async close() {
-            app.socket.close();
-            await page.close();
-          },
-        };
+      chat: openChat,
+
+      /**
+       * Sets her to work from the computer and does not wait, so that the work can still be running
+       * when the owner calls.
+       */
+      async startOnComputer(text: string) {
+        const chat = await openChat("computer");
+        atComputer = chat
+          .send({ text })
+          .then(({ outcome }) => outcome, String)
+          .finally(() => chat.close());
       },
+      /** How what was started on the computer ended, waited for. */
+      computerIdle: () => atComputer,
 
       /** Call her from the phone and put the simulated caller on the line. */
       async call(caller: LabCaller) {
@@ -1273,6 +1293,21 @@ export async function openLab(options: {
           pageErrors,
           evidence: evidenceNow,
           tellCaller,
+          /** The owner types into the app while the call is up. It does not wait for her answer. */
+          type(text: string) {
+            const taskId: string = crypto.randomUUID();
+            socket.send(
+              JSON.stringify(
+                phone.envelope(
+                  phone.identity,
+                  "TaskSteer",
+                  { instruction: text, attachmentIds: [] },
+                  taskId,
+                ),
+              ),
+            );
+            return taskId;
+          },
           async muteCaller(muted: boolean) {
             if (rehearsal) rehearsal.callerMuted = muted;
             await page.evaluate((value) => window.deviceCall!.muteCaller(value), muted);

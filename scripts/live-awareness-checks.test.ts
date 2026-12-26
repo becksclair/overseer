@@ -199,6 +199,10 @@ describe("the lab's day", () => {
     await lookups.answer("search_messages", { chat_id: "neighbour" });
     await lookups.answer("search_messages", {});
     expect(waited).toEqual([25_000]);
+    // From when until when it was held back is kept, for what was still running meanwhile.
+    expect(lookups.searches).toEqual([
+      { text: "The key is at the kiosk.", from: expect.any(Number), to: expect.any(Number) },
+    ]);
   });
 
   test("a zone puts any moment near the hour of the story", () => {
