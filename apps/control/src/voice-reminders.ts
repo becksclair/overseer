@@ -134,7 +134,15 @@ export function saveReminder(
     return refused(
       `That time has already passed. It is now ${spokenTime(now, timezone)} in ${timezone}.`,
     );
-  if (status !== "created") return refused("This request was already used.");
+  // As a new one it is what they asked for. As one more it would not ring a second time.
+  if (status === "exists" && asksFor === "another")
+    return {
+      kind: "denied",
+      reason:
+        `Nothing more was saved. They already have "${title}" for ${due}, and two with the same ` +
+        "title and time are kept as one. A second one needs another title or another time.",
+    };
+  if (status === "collision") return refused("This request was already used.");
   return {
     saved: true,
     title,
