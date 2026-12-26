@@ -2003,7 +2003,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     state: "ready" | "provider-ended" | "closed";
     startedAtIso?: string;
     lastTurnAtMs?: number;
-    briefedFingerprints?: Set<string>;
+    /**
+     * What it was told, by `noteTold`. Instructions stay through a compaction and are `lasting`.
+     * Its start and what goes out as `volatile` may not, so that is told again after one.
+     */
+    briefed?: { lasting: Set<string>; fading: Set<string> };
     deliveredPeeks?: Set<string>;
     pointerSnapshot?: PointerIndexSnapshot;
     ambient?: CallAmbient;
@@ -8503,7 +8507,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       surroundings,
                     };
                 // What only an earlier connection was told, this one does not know.
-                nextConnection.briefedFingerprints = new Set();
+                nextConnection.briefed = { lasting: new Set(), fading: new Set() };
                 delete nextConnection.pointerSnapshot;
                 delete nextConnection.deliveredPeeks;
                 if (call.replacedProviderSessionId) {
@@ -10899,7 +10903,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   ) => {
     if (!current()) return;
     const connection = openAiConnections.get(call.voiceSessionId);
-    const seen = new Set<string>(connection?.briefedFingerprints);
+    const seen = briefedOf(connection);
     const kept: string[] = [];
     for (const rawLine of brief.split(/\r?\n/u)) {
       const line = rawLine.trim();
@@ -10908,7 +10912,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (fp && seen.has(fp)) continue;
       if (fp) {
         seen.add(fp);
-        connection?.briefedFingerprints?.add(fp);
+        connection?.briefed?.lasting.add(fp);
       }
       kept.push(line);
     }
@@ -11166,7 +11170,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     }
     const locale = sessionLocale(call.voiceSessionId);
     const connection = openAiConnections.get(call.voiceSessionId);
-    const exclude = new Set<string>(connection?.briefedFingerprints);
+    const exclude = briefedOf(connection);
     const formatted = formatHindsightMemories(recalled, {
       // A correction can rank a few places below what it corrects.
       maxItems: 8,
@@ -11184,7 +11188,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       providerSessionId: call.providerSessionId,
     });
     if (!formatted.length) return;
-    if (connection) noteBriefed(connection, formatted);
+    if (connection?.briefed) noteToldItems(connection.briefed.lasting, formatted);
     const lead =
       locale === "es-ES"
         ? "Recuerdos relevantes sobre algo que Bex ha dicho antes en esta llamada:"
@@ -11373,7 +11377,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         const { providerSessionId } = connection;
         const { source, items, isNews } = message;
         const toldAs = new Map(items.map((item) => [item.text, item.toldAs]));
-        noteBriefed(
+        noteFading(
           connection,
           message.texts.map((text) => ({ text, toldAs: toldAs.get(text) })),
         );
@@ -11528,11 +11532,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   /** Mid-call lookups skip what she knows or is about to be told. */
-  function noteBriefed(
-    { briefedFingerprints }: OpenAiConnection,
-    items: Parameters<typeof noteToldItems>[1],
-  ) {
-    if (briefedFingerprints) noteToldItems(briefedFingerprints, items);
+  function briefedOf(connection: OpenAiConnection | undefined): Set<string> {
+    const { lasting = [], fading = [] } = connection?.briefed ?? {};
+    return new Set([...lasting, ...fading]);
+  }
+  function noteFading({ briefed }: OpenAiConnection, items: Parameters<typeof noteToldItems>[1]) {
+    if (briefed) noteToldItems(briefed.fading, items);
   }
 
   /** Delegation follows what she can already answer from. */
@@ -11554,7 +11559,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     included: OwnerBriefing["included"] = new Map(),
     speaking: boolean,
   ) {
-    for (const items of included.values()) noteBriefed(connection, items);
+    for (const items of included.values()) noteFading(connection, items);
     const { ambient } = connection;
     ambient?.slots.started(included, speaking);
     if (ambient) pruneAmbient(ambient);
@@ -11702,7 +11707,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     restoreSurroundings(call, connection);
     const { ambient } = connection;
     if (!ambient) return;
-    connection.briefedFingerprints?.clear();
+    connection.briefed?.fading.clear();
     ambient.slots.compacted();
     ambient.clockAtMs = 0;
     publishCoverage(connection);

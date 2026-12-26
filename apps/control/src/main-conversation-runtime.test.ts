@@ -1438,3 +1438,34 @@ test("a call that takes the place of another is a new one, also for the media it
       .get("rtc_voice_3"),
   ).toEqual({ id: "rtc_voice_3" });
 });
+
+test("what a call looked up stays with it through a compaction, so a long memory reaches its end", async () => {
+  const connectionEpoch = await connect("voice-1");
+  await openAiCall(runtime, "POST", { connectionEpoch });
+  const pages = Array.from(
+    { length: 200 },
+    (_, page) => `On page ${page} she wrote of the garden.`,
+  );
+  const diary = { text: pages.join(" "), domain: "private:kate" };
+
+  const told: string[] = [];
+  for (let index = 0; index < 6; index += 1) {
+    const before = realtime.backgrounds.length;
+    // The letter is new each time, so something always comes.
+    memories = [diary, { text: `Letter ${index} has come.`, domain: "private:kate" }];
+    hear(`What is in the diary, and in letter ${index}?`);
+    const found = () =>
+      realtime.backgrounds.slice(before).find(({ brief }) => brief.startsWith("Recalled memories"));
+    await until(() => found() !== undefined);
+    // It goes out as an instruction, which a compaction leaves in place.
+    expect(found()).not.toHaveProperty("volatile");
+    told.push(found()!.brief);
+    runtime.handleOpenAiContextCompacted(call);
+  }
+
+  const parts = told.map((brief) => /part \d of \d/u.exec(brief)?.[0]);
+  expect(parts).toEqual([undefined, "part 1 of 2", "part 2 of 2", undefined, undefined, undefined]);
+  expect(told[0]).toContain("On page 0 she wrote");
+  expect(told[2]).toContain("On page 199 she wrote");
+  for (const brief of told.slice(3)) expect(brief).not.toContain("she wrote");
+});
