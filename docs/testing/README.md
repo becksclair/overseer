@@ -39,6 +39,18 @@ A `voice:awareness` call tries her only while its simulated caller stays the own
 
 That an open handoff keeps the line awake was [measured on `gpt-live-1.1`](../spikes/live-standby-2026-12-14.md). The product uses `gpt-live-1.2`, and nobody has measured it there. A live `card-retry` does: its last lookup takes 25 s, and `awake-while-working` passes only if the line stayed awake through more than 12 s of quiet.
 
+### What a rehearsal cannot show
+
+On the rehearsal line, text models find the words of both sides. The daemon, her work, its tools and what they deliver are real. The line goes to standby as was measured on `gpt-live-1.1`: after the quiet the daemon asks for, never with a handoff open, and only speech wakes it. A commentary that comes to a sleeping line waits there until the owner's next words. So a rehearsal can show that an answer came too late to be heard, but not:
+
+- Whether GPT-Live itself still sleeps, wakes and holds back an answer like that, on the model the product uses.
+- What GPT-Live says of its own accord, and when it hands something over, says that it will look or leaves out what it was told. The text model is told to say every commentary, with every fact in it.
+- Speech that is misheard, cut off, talked over or lost as the line wakes, and noise that wakes it or does not.
+- How long an answer takes to be spoken, and whether a silence feels long.
+- Her voice: tone, pauses, sounds and how she says numbers and names.
+
+A pass in rehearsal therefore settles what the system did and what reached her, and nothing of how the call was to hear.
+
 ## The wall round a lab
 
 A home of its own hides nothing, since a worker reads any path of the account. So a daemon that a lab or a rehearsal starts with real models runs behind [`scripts/lab-wall.ts`](../../scripts/lab-wall.ts), with a file system, a network and a session keyring of its own. It has `/usr`, the project's sources and packages, the image library, the key files it is given by name, the lab's own folders, the public internet and the lab's own ports. Whatever is in those, a worker can read. The kernel's key calls fail inside, those of 32-bit and x32 programs too, so no keyring can be reached there. Names are asked of a public resolver, so those of a private network do not resolve. Only a lab's own folders go inside: one below the temporary folder or the project's `.overseer`, or an `h/<id>` or `runs/<run>` folder below `/var/tmp`. What the daemon leaves in its folders is not trusted either: while it runs, a script reads and writes there through `labOpen` and the helpers beside it, which follow no link, and once it has ended only plain files and folders are left. A daemon that does not end when asked is killed, also when the lab itself was killed. Folders such a lab left are refused by `--recheck` if they hold anything else. It needs `bubblewrap`, `passt`, `nftables` and `keyutils` on Linux, on x86_64. Nothing starts without them, and nothing starts on another processor or on macOS, which has no wall yet. The wall's tests skip where no lab starts behind it, and say why. With `OVERSEER_TEST_REQUIRE_WALL=1` they fail instead, as in CI's job for the wall. The test shards skip them, since their temporary folder is in the runner's home. The parts with the REPL run only where sky-cua is installed, so run `lab-wall.test.ts` with that variable on such a computer before merging a change to the wall.

@@ -20,11 +20,6 @@ export const REHEARSAL_MODEL = "gpt-6-luna";
 const WORDS_PER_SECOND = 3;
 /** The breath before an answer. */
 const ANSWER_AFTER_MS = 600;
-/**
- * GPT-Live goes on standby after this long, as the daemon asks it to, and never while a handoff is
- * open (docs/spikes/live-standby-2026-12-14.md).
- */
-export const STANDBY_AFTER_MS = 12_000;
 /** Two models can say goodbye forever. */
 const MAX_TURNS = 150;
 
@@ -40,6 +35,8 @@ type SessionRequest = {
     model?: string;
     instructions?: string;
     input?: { role?: string; content?: { text?: string }[] }[];
+    /** The quiet after which it goes to standby. Without it a session never does. */
+    idle_timeout_s?: number;
   };
   transport?: { sdp?: string; dcid?: number };
 };
@@ -216,7 +213,13 @@ const PEERS = `(() => {
 /** Sounds are performed on a real call, so the other side never reads their names. */
 const heardWords = (text: string) => text.replace(/\[[^\]]*\]\s*/gu, "");
 
-/** One speaker at a time, and an answer to whatever was said last. */
+/**
+ * One speaker at a time, and an answer to whatever was said last.
+ *
+ * Its standby is that of GPT-Live, as measured in docs/spikes/live-standby-2026-12-14.md: an open
+ * handoff keeps the line awake, only speech wakes it, and a commentary that comes to a sleeping line
+ * waits there until the next words of the other side.
+ */
 class Session {
   readonly id = `live_rehearsal_${crypto.randomUUID().replaceAll("-", "")}`;
   readonly startedAt = Date.now();
@@ -233,7 +236,7 @@ class Session {
   private readonly handoffs = new Set<string>();
   private paused = false;
   private activeAt = Date.now();
-  private standby: Timer;
+  private readonly standby: Timer | undefined;
 
   constructor(
     readonly line: RehearsalLine,
@@ -248,13 +251,15 @@ class Session {
           content: text,
         });
     }
-    this.standby = setInterval(() => {
-      if (this.paused || this.thinking || this.handoffs.size) return;
-      if (Date.now() - this.activeAt > STANDBY_AFTER_MS) {
-        this.paused = true;
-        this.emit({ type: "session.paused" });
-      }
-    }, 1_000);
+    const idleSeconds = request.session?.idle_timeout_s;
+    if (idleSeconds)
+      this.standby = setInterval(() => {
+        if (this.paused || this.thinking || this.handoffs.size) return;
+        if (Date.now() - this.activeAt > idleSeconds * 1_000) {
+          this.paused = true;
+          this.emit({ type: "session.paused" });
+        }
+      }, 1_000);
   }
 
   get instructions() {
@@ -327,7 +332,7 @@ class Session {
     if (kind === "commentary") {
       // Only what is said for a handoff concludes it. A note about it does not.
       if (event.delegation_id) this.handoffs.delete(event.delegation_id);
-      this.wake();
+      this.activeAt = Date.now();
       void this.answer();
     }
   }
@@ -335,7 +340,6 @@ class Session {
   /** Tells this side of something that has happened, for it to react to in its own way. */
   prompt(content: string) {
     this.history.push({ role: "developer", content });
-    this.wake();
     void this.answer();
   }
 
@@ -352,7 +356,7 @@ class Session {
 
   private async answer() {
     this.due = true;
-    if (this.thinking || !this.open) return;
+    if (this.thinking || !this.open || this.paused) return;
     this.thinking = true;
     try {
       while (this.due && !this.closed && this.turns < MAX_TURNS) {

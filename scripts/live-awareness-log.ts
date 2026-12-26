@@ -9,7 +9,6 @@ import { alertedCard, type PhoneInboxItem } from "../packages/protocol/src/phone
 import { seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
 import type { Appended } from "./live-awareness-tap.ts";
-import { STANDBY_AFTER_MS } from "./voice-rehearsal.ts";
 import type { CallLine } from "./voice-spend.ts";
 
 /** One line of the log, with the fields that are read here. */
@@ -245,6 +244,9 @@ export function waitsOnlyForOwner(
     .all()
     .every(({ task }) => working.includes(task));
 }
+
+/** The daemon asks GPT-Live to go to standby after this much quiet. */
+const STANDBY_AFTER_MS = 12_000;
 
 /**
  * Whether the line stayed awake while a handoff was open, as it did when that was measured
