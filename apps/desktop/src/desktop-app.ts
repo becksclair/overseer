@@ -1607,9 +1607,11 @@ function noteInput() {
 }
 /** Asks the computer. That the window has the focus does not say that somebody is there. */
 async function readPresence() {
-  const { idleSeconds, isLocked } = await window.overseer.screen.presence();
+  const { idleSeconds, isLocked, uptimeSeconds } = await window.overseer.screen.presence();
   isScreenLocked = isLocked;
-  lastInputAt = Math.max(lastInputAt, Date.now() - idleSeconds * 1_000);
+  // The screen may have been locked between older input and the start of the app.
+  if (idleSeconds < uptimeSeconds)
+    lastInputAt = Math.max(lastInputAt, Date.now() - idleSeconds * 1_000);
   checkView();
 }
 void readPresence();

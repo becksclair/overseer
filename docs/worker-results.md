@@ -163,7 +163,9 @@ and one that is closed or loses its connection meanwhile has three seconds to co
 chat by hand. The desktop app reports that only
 if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
 the last minute, or on a call input or a word from the owner in the last five. When the app starts or
-its window gets the focus, it asks the computer for both, because neither needs anybody to be there. If no app reports it, a judge compares the result with what was said
+its window gets the focus, it asks the computer for both, because neither needs anybody to be there.
+Input from before the app started does not count, because the app cannot know whether the screen was
+locked since. If no app reports it, a judge compares the result with what was said
 on the call. A question is settled once they answer it on the call. If they only heard it, it still
 alerts them. The judge also says whether the result asks the owner something. It is not asked about a
 job that the owner cancelled or saw, or about a failure if nothing was said on a call since. Whatever they were not told becomes one `job_result` item in

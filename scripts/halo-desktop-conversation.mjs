@@ -104,7 +104,11 @@ export function installDesktop(data) {
     "service.health": () => ({ online: !qa.offline }),
     "service.address": () => localStorage.getItem("qa-overseer") ?? "home",
     "screen.presence": () =>
-      JSON.parse(localStorage.getItem("qa-presence")) ?? { idleSeconds: 0, isLocked: false },
+      JSON.parse(localStorage.getItem("qa-presence")) ?? {
+        idleSeconds: 0,
+        isLocked: false,
+        uptimeSeconds: 3_600,
+      },
     "attachments.remove": () => ({ available: true }),
     async "attachments.upload"(filename) {
       qa.uploads.push(filename);
@@ -1034,8 +1038,10 @@ export async function proveSeen(page, { closeSettings }) {
 
   // The app also starts again by itself, as after an update, and its window gets the focus.
   for (const presence of [
-    { idleSeconds: 0, isLocked: true },
-    { idleSeconds: 600, isLocked: false },
+    { idleSeconds: 0, isLocked: true, uptimeSeconds: 3_600 },
+    { idleSeconds: 600, isLocked: false, uptimeSeconds: 3_600 },
+    // Locked just before the app started, which it cannot know.
+    { idleSeconds: 30, isLocked: false, uptimeSeconds: 2 },
   ]) {
     const what = JSON.stringify(presence);
     await page.evaluate((now) => window.qaCall.setPresence(now), presence);

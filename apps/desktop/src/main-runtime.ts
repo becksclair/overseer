@@ -1627,6 +1627,7 @@ function createWindow() {
   window.webContents.ipc.handle("screen-presence", () => ({
     idleSeconds: powerMonitor.getSystemIdleTime(),
     isLocked: powerMonitor.getSystemIdleState(60) === "locked",
+    uptimeSeconds: process.uptime(),
   }));
   const tellLock = (isLocked: boolean) => window.webContents.send("screen-lock-changed", isLocked);
   const stopMediaForSleep = () => {
