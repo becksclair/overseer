@@ -97,6 +97,9 @@ const HELPED =
 /** The same while the operator has not finished it. */
 const HELPING =
   "The assistant was still working on an earlier part of this call then, and its answer may stand below. Nobody has worked on the rest.";
+/** Follows that sentence if the work then ended without an answer. */
+const HELP_STOPPED =
+  "The assistant was still working on this part of the call when the caller asked for more. That work stopped before it was finished, and no answer to it will come.";
 const besideHelp = (help: string): typeof WORK => ({
   untouched: help,
   unfinished: WORK.unfinished,
@@ -125,13 +128,18 @@ const saidWith = (database: Database, commandId: string): string | undefined =>
     `)
     .get(commandId)?.said;
 
-type Told = { said: string; at: string; position: number };
-/** What the owner was told last of the same call. */
+type Told = { said: string; at: string; position: number; isLater: 0 | 1 };
+/**
+ * What the owner was told last of the same call. `isLater`: it was asked for after this request,
+ * whose work was still running then.
+ */
 const toldBefore = (database: Database, commandId: string): Told | undefined =>
   database
     .query<Told, [string, string]>(`
-      SELECT ${said("earlier", "before")}, earlier.created_at AS at, earlier.rowid AS position
+      SELECT ${said("earlier", "before")}, earlier.created_at AS at, earlier.rowid AS position,
+        (earlier.created_at, earlier.rowid) > (own.created_at, own.rowid) AS isLater
       FROM delegations asked
+      JOIN task_dispatches own ON own.command_id = asked.command_id
       JOIN delegations before ON before.provider_session_id = asked.provider_session_id
       JOIN task_dispatches earlier ON earlier.command_id = before.command_id
       JOIN session_events e ON e.event_id = ? || before.command_id
@@ -217,12 +225,15 @@ function callerMessage(
     help,
     timeZone,
     before,
+    wasRunning,
   }: {
     number: string | null;
     work: CallerWork;
     help: ReturnType<typeof helpBeside>;
     timeZone?: string;
     before?: string | undefined;
+    /** The owner was told that the work on it still ran. */
+    wasRunning: boolean;
   },
 ): EventDraft | undefined {
   const { words, isDialogue } = newWords(instruction, before);
@@ -233,6 +244,7 @@ function callerMessage(
   const who = number
     ? `The call came from ${number}, but nobody checked who it was.`
     : "It is not known who it was, and the number is not known either.";
+  const became = wasRunning ? HELP_STOPPED : (help ? WORK_BESIDE_HELP[help] : WORK)[work];
   const quote = isDialogue
     ? words
       ? `What was said on the call${before ? " since then" : ""}:`
@@ -246,7 +258,7 @@ function callerMessage(
     payload: {
       turnId,
       text: [
-        `${before ? "The caller asked for more." : "Somebody called."} ${who} It was ${callClock(createdAt, timeZone)}. ${(help ? WORK_BESIDE_HELP[help] : WORK)[work]} ${quote}`,
+        `${before ? "The caller asked for more." : "Somebody called."} ${who} It was ${callClock(createdAt, timeZone)}. ${became} ${quote}`,
         ...(words ? [quoted(words)] : []),
       ].join("\n\n"),
       displayed: true,
@@ -287,9 +299,11 @@ export function tellOwnerOfCaller(
   const before = toldBefore(database, task.commandId);
   const instruction = saidWith(database, task.commandId) ?? task.instruction;
   const help = helpBeside(database, task.commandId, before);
+  // A message about a later request has these words too, but says that an answer may come.
+  const wasRunning = before?.isLater === 1;
   const message = callerMessage(
     { ...task, instruction },
-    { ...how, number, help, before: before?.said },
+    { ...how, number, help, before: wasRunning ? undefined : before?.said, wasRunning },
   );
   if (!message || ledger.findSessionEventById(message.eventId)) return true;
   const chat = newestOwnerSession(database) ?? task.sessionId;
@@ -317,7 +331,7 @@ export function endUnsent<T>(
     const open = ledger.database
       .query<{ id: string }, []>(`
         SELECT command_id AS id FROM task_dispatches
-        WHERE state NOT IN ('completed', 'failed', 'cancelled')
+        WHERE state NOT IN ('completed', 'failed', 'cancelled') ORDER BY created_at, rowid
       `)
       .all();
     const ended = end();

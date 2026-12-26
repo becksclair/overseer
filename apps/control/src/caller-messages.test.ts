@@ -574,6 +574,33 @@ describe("a caller who asks something else while the operator is at their first 
     free();
     await caller.ended(4);
   });
+
+  test.each(["fails", "fails after they hung up", "is cut short by a restart"])(
+    "the owner hears once if that then %s, with what they had asked",
+    async (end) => {
+      const line = await phoneLine();
+      const caller = await line.ring("caller");
+      line.follow(["fails", "fails"]);
+      const free = line.keepBusy();
+      await caller.ask(...CALLER);
+      await until(() => line.requests.length === 1);
+      await caller.ask(LATER);
+      await caller.ended();
+      const [first] = await line.chat();
+      expect(first).toContain(UNDERWAY);
+
+      if (end.endsWith("hung up")) await caller.hangUp();
+      if (end.endsWith("restart")) await line.restart(free);
+      else free();
+      await caller.ended(2);
+      const messages = await line.chat();
+      expect(messages).toHaveLength(2);
+      const stopped = messages.find((text) => text !== first)!;
+      expect(stopped).toStartWith("Somebody called.");
+      expect(stopped).toContain("That work stopped before it was finished");
+      expect(stopped.split("\n\n").at(-1)).toBe(CALLER.map((said) => `> ${said}`).join("\n"));
+    },
+  );
 });
 
 test("a caller whose request fails hears that the owner has it, and not why", async () => {
