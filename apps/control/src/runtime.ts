@@ -2650,13 +2650,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         ...turnIds,
       ],
       answers,
-      /** Whether the call has every result that a model may read, by these verdicts. */
-      areResultsTold: (told: Told) =>
-        [...tasksById].every(([id, { summary }]) => {
+      /** Whether the call has every result that a model may read, as its card will say. */
+      areResultsTold: async (callId: string, verdicts: Promise<Told>) => {
+        const told = callRecords.withEarlier(sessionId, callId, await verdicts);
+        return [...tasksById].every(([id, { summary }]) => {
           if (summary === undefined || hiddenTasks.has(id)) return true;
           const ofTask = answers.filter((answer) => answer.taskId === id);
           return ofTask.length > 0 && ofTask.every((answer) => told[answer.id]);
-        }),
+        });
+      },
     };
   };
   /** Her recap is written from what may be read later, and the owner's brief from the whole call. */
@@ -2763,7 +2765,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // Only the owner sees where an answer is, so it is judged by the whole call, like their brief.
     const verdicts = judgeToldAnswers({ ...input, ...whole, answers });
     const job = refineCall(
-      { ...input, areResultsTold: async () => areResultsTold(await verdicts) },
+      { ...input, areResultsTold: () => areResultsTold(callId, verdicts) },
       whole,
     )
       .then(async (refined) => {
@@ -2845,7 +2847,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const job = Promise.all([
       refineCallEpisodeWithBrain({
         ...request,
-        areResultsTold: async () => areResultsTold(await verdicts),
+        areResultsTold: () => areResultsTold(callId, verdicts),
       }),
       verdicts,
     ])

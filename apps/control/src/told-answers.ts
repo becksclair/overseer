@@ -4,6 +4,7 @@ import type { VoiceLocale } from "@overseer/protocol";
 import { z } from "zod";
 import { brainReply, type OneShotBrain, replyJson } from "./brain-reply.ts";
 import {
+  AFTER_CALL_LIMIT_MS,
   type CallEpisodeTurnInput,
   callTranscriptLines,
   isEligibleEpisodeText,
@@ -55,7 +56,7 @@ export async function judgeToldAnswers(input: {
   const systemPrompt = judgePrompt(assistantName, locale);
   const [asked, answered] = locale === "es-ES" ? ["Encargo", "Respuesta"] : ["Request", "Answer"];
   const transcript = callTranscriptLines(input.turns, assistantName);
-  const signal = AbortSignal.any([input.signal, AbortSignal.timeout(30_000)]);
+  const signal = AbortSignal.any([input.signal, AbortSignal.timeout(AFTER_CALL_LIMIT_MS)]);
 
   const judge = async ({ id, request, text }: AnswerToJudge) => {
     if (!isEligibleEpisodeText(text)) return [];

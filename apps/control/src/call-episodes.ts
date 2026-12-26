@@ -601,10 +601,10 @@ function episodeSynthesisSystemPrompt(assistantName: string, locale: VoiceLocale
 }
 
 /**
- * How long one attempt may take. It only has to end one that hangs: nobody waits on the line, and
- * after a call with many jobs a model can reason for longer than half a minute.
+ * How long a request about a call that has ended may take. It only has to end one that hangs: nobody
+ * waits on the line, and after a call with many jobs a model can reason for longer than half a minute.
  */
-const ATTEMPT_LIMIT_MS = 120_000;
+export const AFTER_CALL_LIMIT_MS = 120_000;
 
 /** Said with a brief that lacks a result. Its writer puts it in the same language. */
 const LEFT_OUT = {
@@ -694,7 +694,7 @@ export async function refineCallEpisodeWithBrain(input: {
       `</${tag}>`,
     ].join("\n");
 
-    const deadline = AbortSignal.timeout(input.timeoutMs ?? ATTEMPT_LIMIT_MS);
+    const deadline = AbortSignal.timeout(input.timeoutMs ?? AFTER_CALL_LIMIT_MS);
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
     try {
       const reply = await brainReply({

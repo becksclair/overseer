@@ -232,6 +232,16 @@ export class CallRecords {
       .run(sessionId, call.callId, call.startedAt, call.endedAt);
   }
 
+  /** These verdicts as the card will have them: an earlier one on the same answer stands. */
+  withEarlier(sessionId: string, callId: string, told: Told): Told {
+    const saved = this.#database
+      .query<{ told: string | null }, [string, string]>(
+        "SELECT told FROM call_records WHERE voice_session_id = ? AND call_id = ?",
+      )
+      .get(sessionId, callId)?.told;
+    return saved ? { ...told, ...(JSON.parse(saved) as Told) } : told;
+  }
+
   /**
    * Does nothing for a private call, or once the session was deleted. The first verdict on an answer
    * stands, so that asking for a brief again moves nothing.

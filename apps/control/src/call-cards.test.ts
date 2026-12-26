@@ -864,6 +864,47 @@ describe("call cards", () => {
     }
   });
 
+  test.each(["at the hang-up", "on a retry"])(
+    "a brief from the titles goes by what the card has as told, also from before a reconnect, %s",
+    async (when) => {
+      const host = await daemon();
+      const desktopAttemptId = crypto.randomUUID();
+      host.told("nine o'clock");
+      let isOffline = false;
+      host.replyWith(async (request) => {
+        if (isOffline || request.includes("Result:")) throw new Error("too long");
+        return await written();
+      });
+      try {
+        const owner = await host.connect();
+        await owner.call("POST", { desktopAttemptId });
+        talk(host);
+        const answer = giveAnswer(host.ledger, owner.epoch, "live_1");
+        await owner.call("DELETE", { desktopAttemptId });
+        await until(() => owner.card()?.brief.state === "ready");
+
+        await owner.call("POST", { desktopAttemptId });
+        await until(() => owner.card()?.endedAt === null);
+        // The judge now finds otherwise, and the first verdict stands.
+        host.told();
+        isOffline = when === "on a retry";
+        await owner.call("DELETE", { desktopAttemptId });
+        if (isOffline) {
+          await until(() => owner.card()?.brief.state === "missing" && owner.card()!.endedAt);
+          isOffline = false;
+          const { callId } = owner.card()!;
+          owner.send({ type: "session.call.brief", sessionId: SESSION, callId });
+        }
+        await until(() => owner.card()?.brief.state === "ready" && owner.card()!.endedAt);
+        const { answers, brief } = owner.card()!;
+        expect(answers).toEqual([answer]);
+        expect(brief).toEqual({ state: "ready", text: BRIEF });
+      } finally {
+        await stop(host);
+      }
+    },
+  );
+
   test("a reconnect stays inside one call, and only a call that never returns ends", async () => {
     const host = await daemon();
     host.told("nine o'clock");
