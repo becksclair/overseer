@@ -94,11 +94,15 @@ const WORK = {
  */
 const HELPED =
   "The assistant has already worked on an earlier part of this call, and its answer may stand below. Nobody has worked on the rest.";
-const WORK_BESIDE_HELP: typeof WORK = {
-  untouched: HELPED,
+/** The same while the operator has not finished it. */
+const HELPING =
+  "The assistant was still working on an earlier part of this call then, and its answer may stand below. Nobody has worked on the rest.";
+const besideHelp = (help: string): typeof WORK => ({
+  untouched: help,
   unfinished: WORK.unfinished,
-  call_ended: `The assistant ended the call. ${HELPED}`,
-};
+  call_ended: `The assistant ended the call. ${help}`,
+});
+const WORK_BESIDE_HELP = { done: besideHelp(HELPED), underway: besideHelp(HELPING) };
 /** How a request ended that went to the owner instead of the operator. */
 export const passedOnEventId = (commandId: string) => `passed-on:${commandId}`;
 
@@ -136,19 +140,37 @@ const toldBefore = (database: Database, commandId: string): Told | undefined =>
     `)
     .get(EVENT_IDS, commandId) ?? undefined;
 
-/** Whether the operator finished another request of the same call since the owner was told of it. */
-const wasHelped = (database: Database, commandId: string, before: Told | undefined): boolean =>
+/**
+ * What the operator does with another request of the same call that the owner was not told of, or
+ * that got more words since.
+ */
+const helpBeside = (
+  database: Database,
+  commandId: string,
+  before: Told | undefined,
+): keyof typeof WORK_BESIDE_HELP | undefined =>
   database
-    .query(`
-      SELECT 1 FROM delegations asked
+    .query<{ help: "done" | "underway" }, [string, string, number, string]>(`
+      SELECT iif(work.state = 'completed', 'done', 'underway') AS help FROM delegations asked
       JOIN delegations other ON other.provider_session_id = asked.provider_session_id
-      JOIN task_dispatches done ON done.command_id = other.command_id
-      WHERE asked.command_id = ?1 AND other.command_id <> ?1 AND done.state = 'completed'
-        AND (done.created_at, done.rowid) > (?2, ?3)
+      JOIN task_dispatches work ON work.command_id = other.command_id
+      WHERE asked.command_id = ?1 AND other.command_id <> ?1
+        AND work.state IN ('completed', 'dispatching', 'active', 'indeterminate')
+        AND (
+          (work.created_at, work.rowid) > (?2, ?3)
+          OR EXISTS (
+            SELECT 1 FROM delegation_steers added
+            WHERE added.delegation_id = other.delegation_id AND added.created_at > ?2
+          )
+        )
         AND NOT EXISTS (SELECT 1 FROM session_events WHERE event_id = ?4 || other.command_id)
-      LIMIT 1
+      ORDER BY help DESC LIMIT 1
     `)
-    .get(commandId, before?.at ?? "", before?.position ?? 0, passedOnEventId("")) !== null;
+    .get(commandId, before?.at ?? "", before?.position ?? 0, passedOnEventId(""))?.help;
+
+/** Whether the operator is still at an earlier request of the same call. */
+export const isHelping = (database: Database, commandId: string): boolean =>
+  helpBeside(database, commandId, undefined) === "underway";
 
 /** What the tools for a caller's work can read, apart from the call itself. */
 const CALLER_READS: Sources = (
@@ -192,13 +214,13 @@ function callerMessage(
   {
     number,
     work,
-    isHelped,
+    help,
     timeZone,
     before,
   }: {
     number: string | null;
     work: CallerWork;
-    isHelped: boolean;
+    help: ReturnType<typeof helpBeside>;
     timeZone?: string;
     before?: string | undefined;
   },
@@ -224,7 +246,7 @@ function callerMessage(
     payload: {
       turnId,
       text: [
-        `${before ? "The caller asked for more." : "Somebody called."} ${who} It was ${callClock(createdAt, timeZone)}. ${(isHelped ? WORK_BESIDE_HELP : WORK)[work]} ${quote}`,
+        `${before ? "The caller asked for more." : "Somebody called."} ${who} It was ${callClock(createdAt, timeZone)}. ${(help ? WORK_BESIDE_HELP[help] : WORK)[work]} ${quote}`,
         ...(words ? [quoted(words)] : []),
       ].join("\n\n"),
       displayed: true,
@@ -264,10 +286,10 @@ export function tellOwnerOfCaller(
   if (isOutbound) return false;
   const before = toldBefore(database, task.commandId);
   const instruction = saidWith(database, task.commandId) ?? task.instruction;
-  const isHelped = wasHelped(database, task.commandId, before);
+  const help = helpBeside(database, task.commandId, before);
   const message = callerMessage(
     { ...task, instruction },
-    { ...how, number, isHelped, before: before?.said },
+    { ...how, number, help, before: before?.said },
   );
   if (!message || ledger.findSessionEventById(message.eventId)) return true;
   const chat = newestOwnerSession(database) ?? task.sessionId;
