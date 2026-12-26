@@ -1,6 +1,6 @@
 # A lane of her own
 
-Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far is her prompt for what the owner types outside a call, and step 1 of the [order](#order-each-step-shipping-alone) below: the ledger knows both lanes, and everything still runs in `work`.
+Design for the rest of stage 3 of [ADR 0005](adr/0005-one-continuous-conversation.md): Kate answers in the chat while a long job runs, and can change model. Built so far is her prompt for what the owner types outside a call, and steps 1 and 2 of the [order](#order-each-step-shipping-alone) below: the ledger knows both lanes, and everything still runs in `work`. A session can go on with another model.
 
 Today one foreground task may be unfinished in the whole daemon. One `OperatorSlot` and one event subscription enforce that. Typed requests and work from a call share the session's one Brain thread. So a job left over from a call holds up every chat.
 
@@ -56,13 +56,17 @@ If it is unclear, nothing is stopped or added to. Kate gets the list and asks, a
 
 ## Changing model
 
-A thread stays pinned to its model. A change waits until the lane is idle and starts a new `chat` thread:
+A thread stays pinned to its model. A change starts a new thread in the same lane:
 
-- **History.** It gets the last compaction summary and, for what came after, the owner's words and the finished answers. Tool calls and reasoning stay behind, because another provider cannot read them. A note from the daemon says which calls were made and how they ended, so she does not repeat them. Cutting a withdrawn source already does this.
+- **History.** It gets the last compaction summary and, for what came after, the prompts as they were sent and the finished answers. Whole prompts, because they also hold what she was told of helpers, cards and other sessions, and what the thread has is not told again. Tool calls and reasoning stay behind, because another provider cannot read them. A note from the daemon says which calls were made and how they ended, so she does not repeat them. Cutting a withdrawn source already does this.
 - **What limits her.** Source labels, the withheld state and `untrustedSources` move along. The last is worked out from recorded tool results, which the new thread lacks, so `node_repl` and standing instructions would open up again. It is saved with the first record, as a cut already does.
-- **What is still open.** Plan and pointers move along, and so do helpers that are unfinished or whose result she has not heard. In the old generation she could neither hear nor instruct them.
+- **What is still open.** The plan, helpers with what she was told of them, coding jobs, answered cards, phone errands, reminders and results for the next call move along. In the old generation she could neither hear of them nor instruct them.
 
-All of it is saved in one transaction with the new binding, so after a crash either the old or the new thread is current. Deletion covers both.
+All of it is saved in one transaction with the new binding (`continued-thread.ts`), so after a crash either the old or the new thread is current. Deletion covers both. Turns of the old thread that memory has not saved yet are still saved from there.
+
+**The owner is told to wait** during a call, while a task of the session is unfinished, while a helper is running and while a phone errand is being dialled or is on the line. Those last two act with the permission of the thread that they began in.
+
+**What it costs.** The new model has nothing cached, so its first request writes the whole history to its cache.
 
 **The binding records why it began:** with the session, a Reset, the owner unlocking a phone call, a move from T3, a model change or the first `chat` thread. Only the last two go on from the conversation before. An unlock counts as a Reset, and so does a reason that was never recorded. If a model change did too, it would forget the conversation and lift a block on memory.
 
@@ -71,7 +75,7 @@ The `chat` thread of an existing session begins in the same way, from its presen
 ## Order, each step shipping alone
 
 1. **Lanes in the data, one slot in use.** Built. Nothing visible changes. _Tests:_ migration with a row in every state, `verify:task-dispatch` with two lanes, all present tests unchanged.
-2. **Start a thread from saved history,** used for changing model. _Tests:_ names, plans and open loops survive. A finished action is not repeated. A kept-out source stays out, and a web page read before still blocks `node_repl`. A helper's result arrives once. A stop after every commit, as in `interrupted-everywhere.test.ts`.
+2. **Start a thread from saved history,** used for changing model. Built, for the `work` thread, which has every request until step 3. The apps cannot choose a model for an existing session yet, only `PATCH /v1/sessions/<id>/operator-model` can. _Tests:_ names, plans and open loops survive. A finished action is not repeated. A kept-out source stays out, and a web page read before still blocks `node_repl`. A helper's result arrives once. A stop before and after the change, which is one commit.
 3. **The `chat` thread, still one task at a time.** _Tests:_ something agreed on a call is known in text and the other way round. In rehearsal calls, work is no worse without the typed history in its thread.
 4. **Both lanes at once.** _Tests:_ a typed question is answered while a job from a call runs. A Cancel, crash, lost connection or waiting approval in one lane leaves the other and its helpers alone. The owner stops either job or both by voice, and an unclear stop leads to a question. Mac control turned off during a chat.
 5. **Joining a run, and handing over.** _Tests:_ a second question during her own long job. A reused helper stops with its present task only. One that finishes after a restart is reported once.
