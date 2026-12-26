@@ -783,7 +783,8 @@ export function createCodingWorkerLane(options: {
             const input = schemas.coding_steer.safeParse(args);
             let job = input.success && owned(input.data.jobId);
             if (!input.success || !job || !maySteer(job)) return denied("No such coding job");
-            if (job.state !== "open" || job.stop_id !== null) {
+            // An unconfirmed task may never have arrived, and a follow-up alone is no task.
+            if (job.state !== "open" || job.stop_id !== null || job.delivery_unknown) {
               // An interrupt that is still under way must not take this along.
               if (job.state !== "stopped") await reconcile(job).catch(rethrowClosed);
               const worker = await readBound(row(job.job_id)!, mayAct).catch(rethrowClosed);

@@ -2309,6 +2309,24 @@ describe("a job that was stopped", () => {
     }
   });
 
+  test("is not taken up again if its task may not have arrived and never began", async () => {
+    using local = fixture();
+    const request = runningRequest(local);
+    local.fail.send = "ambiguous";
+    const { lane, tools, jobId } = await startedFor(local);
+    delete local.fail.send;
+    Object.assign(local.state, { run: 0, running: false, endedAs: "idle" });
+    request.stop();
+    await lane.afterStop();
+    const sent = local.names().filter((name) => name === "send").length;
+    const { invoke } = tools(otherRequest(local));
+    expect(await invoke("coding_steer", goOn(jobId), call("go-on"))).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("never got its task"),
+    });
+    expect(local.names().filter((name) => name === "send")).toHaveLength(sent);
+  });
+
   test("is not taken up again if it never had a task", async () => {
     using local = fixture();
     local.fail.send = "definite";
