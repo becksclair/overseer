@@ -347,7 +347,12 @@ export class UnheardAnswers {
     const next = new UnheardAnswers();
     for (const [id, answer] of this.#answers) {
       if (answer.isPassing) continue;
-      next.sent(`carried_${id}`, { ...answer, atMs: -Infinity, isLeftToHer: undefined });
+      next.sent(`carried_${id}`, {
+        ...answer,
+        atMs: -Infinity,
+        readToMs: undefined,
+        isLeftToHer: undefined,
+      });
       // What the old connection still hears about its own copy says nothing about the new one.
       delete answer.onHeard;
     }

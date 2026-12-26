@@ -66,17 +66,20 @@ async function call(
     workingNudges: "off",
     ...rest,
   });
-  await gateway.createCall({
-    voiceSessionId: "session",
-    sdp: "v=0\r\n",
-    ...(channel && { sessionChannel: channel }),
-    persona: {
-      effectiveLiveInstructions: "Be Kate.",
-      assistantName: "Kate",
-      voice: "marin",
-      language,
-    },
-  });
+  const connect = (swap?: { analysisSwap: "enter" | "exit"; swapGeneration: number }) =>
+    gateway.createCall({
+      voiceSessionId: "session",
+      sdp: "v=0\r\n",
+      ...(channel && { sessionChannel: channel }),
+      persona: {
+        effectiveLiveInstructions: "Be Kate.",
+        assistantName: "Kate",
+        voice: "marin",
+        language,
+      },
+      ...(swap && { ...swap, supportsAnalysisSwap: true }),
+    });
+  await connect();
   const push = (type: string, data: object = {}) =>
     socket.emit({ type, event_id: crypto.randomUUID(), ...data });
   let atMs = 0;
@@ -128,6 +131,15 @@ async function call(
       isReachable = false;
       socket.onclose?.();
       await Bun.sleep(100);
+    },
+    /** Into Analysis Mode and out again. Each connection counts its times from its own start. */
+    async analyses() {
+      for (const [index, analysisSwap] of (["enter", "exit"] as const).entries()) {
+        gateway.setAnalysisMode("session", !index);
+        await connect({ analysisSwap, swapGeneration: index + 1 });
+        await Bun.sleep(100);
+      }
+      atMs = 0;
     },
     async returns() {
       isReachable = true;
@@ -406,6 +418,26 @@ describe("when she answers herself", () => {
     expect(told).not.toContain("The ferry leaves");
     isPending = false;
     expect(await c.asks("Good.", "third")).toContain(NOTHING);
+  });
+
+  test("a result that she tells after Analysis Mode does not pass for unheard before that is judged", async () => {
+    let isOut = false;
+    const c = await call({
+      openWork: () => [],
+      judgeHeard: async ({ results }) => {
+        if (isOut) await new Promise(() => {});
+        return { verdicts: results.map(() => "awaited" as const), mayBegin: false };
+      },
+    });
+    for (let turn = 0; turn < 5; turn += 1) c.she("Let me see.");
+    await c.result();
+    c.she("Something else first.");
+    await c.asks("Right.", "first");
+    expect(await c.asks("Right.", "before")).toContain("she has not heard it");
+    isOut = true;
+    await c.analyses();
+    c.she("Your ferry leaves at nine.");
+    expect(await c.asks("Right.", "after")).toContain("you may have told her already");
   });
 
   test("what does not fit is counted, and never passes for nothing", async () => {
