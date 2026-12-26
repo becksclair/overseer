@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { until } from "@overseer/test-support";
+import { arrival, until } from "@overseer/test-support";
 import { Ledger } from "./ledger.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PLUGIN_UPDATE_CHECK_MS, PluginAutoUpdater } from "./plugin-auto-update.ts";
@@ -443,6 +443,8 @@ function toolServer(
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
+    // Bun would drop a request that waits for ten seconds, and so end a wait the test is about.
+    idleTimeout: 0,
     async fetch(request) {
       const names = await tools();
       if (!names) return new Response(null, { status: 503 });
@@ -545,7 +547,7 @@ test("knows which plugins ask before they send, also from an older saved list or
 
   w.publish("mail", { version: "1.1.0", servers });
   await w.update("mail");
-  while (!(await w.manager.approvedSenders()).length) await Bun.sleep(5);
+  await until(async () => (await w.manager.approvedSenders()).length);
 
   await w.manager.setPermissionTier({ plugin: "mail", permissionTier: "ask" });
   expect(await w.manager.approvedSenders()).toEqual([{ name: "mail", draftsFreely: false }]);
@@ -674,8 +676,9 @@ test("an update does not wait for a server that is slow to end the session of th
   await ending.promise;
 
   w.publish("mail", { version: "1.1.0", servers: http(toolServer(() => ["reply"])) });
-  await w.update("mail");
-  await look;
+  // The old server does not answer before the test is over.
+  await arrival(w.update("mail"), "the update");
+  await arrival(look, "the hourly look");
   await until(() => savedTools(w, "mail"));
   expect(savedTools(w, "mail")).toEqual(["reply"]);
 });
