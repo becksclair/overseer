@@ -4,6 +4,13 @@
  * wrongly open can be repeated. Losing is worse, and an unsure judge leaves a result open.
  *
  * Try a change on `--group tuning` alone, and ask `--group held` once it is final.
+ * Results with the wording of 26 December 2026, one run of each. None was lost or repeated:
+ *
+ *              tuning            held
+ *              right   unsure    right   unsure
+ *   awaited    12      0         14      0
+ *   told       8       1         6       3
+ *   minor      1       1         1       0
  *
  * Usage: bun scripts/heard-judge-eval.ts [--runs 1] [--group tuning|held] [--limit 0.01] [--price]
  *
