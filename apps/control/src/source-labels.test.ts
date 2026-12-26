@@ -91,6 +91,25 @@ test("a recap has the sources of everything it was written from, also of what is
   expect(other.sources).toBe("kept-out");
 });
 
+test("a recap that can hold the words of someone else is outside text from then on", () => {
+  const { ledger } = openLedger();
+  startSession(ledger, "today");
+  const { database } = ledger;
+  const task = exchange(ledger, "today", "What do I have to buy?", "Rope.");
+  // The owner's own memory and other sessions are theirs too.
+  recordSources(database, "today", task, [{ kind: "memory" }, { kind: "session" }]);
+  const { pointerId } = recapOf(ledger, "today", "shopping", [task]);
+  const recap = () => ledger.contextPointers.getPointer(pointerId)!;
+  expect(recap()).toMatchObject({ trust: "owner_memory", sources: [{}, {}] });
+
+  // A verdict of what she had read can come after the recap.
+  recordSources(database, "today", task, [{ ...chat, isCarried: true }]);
+  expect(recap().trust).toBe("untrusted_external");
+  const { sources: _, ...written } = recap();
+  ledger.contextPointers.upsertPointer({ ...written, trust: "owner_memory" });
+  expect(recap().trust).toBe("untrusted_external");
+});
+
 test("a reply and its recap are kept out from the limit of the call on, and only as long as it holds", () => {
   const { ledger } = openLedger();
   const { database } = ledger;

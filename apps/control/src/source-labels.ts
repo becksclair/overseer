@@ -68,6 +68,13 @@ export const lentSources = (sources: Sources): Sources =>
       ])
     : sources;
 
+/**
+ * Whether its labels say that it can hold the words of someone other than the owner. Their memory
+ * and their other sessions are the owner's own, and name separately whose words they repeat.
+ */
+export const holdsOutsideText = (sources: Sources): boolean =>
+  areNamed(sources) && sources.some(({ kind }) => kind !== "memory" && kind !== "session");
+
 /** What a briefing about these items draws on. Memories, recaps and reports bring what they were made from. */
 export function ambientSources(
   database: Database,
@@ -485,6 +492,15 @@ export function labelPointer(
       RETURNING pointer_id AS id
     `)
     .all(sessionId, kind, refId, JSON.stringify(sources));
+  // It can repeat what its call was told, however the call began.
+  if (kind === "episode" && holdsOutsideText(sources))
+    database
+      .query(`
+        UPDATE context_pointers SET trust = 'untrusted_external', forkable = 0
+        WHERE parent_session_id = ? AND kind IN ('episode', 'live_fork') AND ref_id = ?
+          AND trust = 'owner_memory'
+      `)
+      .run(sessionId, refId);
   // A recap that is kept out is closed to its own session too, so what any thread has of it goes.
   if (kind === "episode" && sources === "kept-out")
     for (const { id } of labelled) withdrawPointer(database, id);
