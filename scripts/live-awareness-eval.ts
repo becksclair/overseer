@@ -1165,6 +1165,18 @@ async function assessOpenWork(
     );
   const endedAt = (ended: WorkRequest["ended"]) =>
     ended && { at: since(ended.at), text: ended.text };
+  // The daemon keeps no time of a change, so it is the worker's call that says when.
+  const changedAt = (reminderId: unknown) => {
+    const last = log.findLast(
+      ({ type, name, args, result }) =>
+        type === "tool" &&
+        name === "change_reminder" &&
+        args?.reminderId === reminderId &&
+        result?.changed,
+    );
+    // From when it was asked for: her voice is told of the change before the call has returned.
+    return last && since(Date.parse(last.at) - (last.durationMs ?? 0));
+  };
   const beside = [
     ...moments.flatMap(({ at, step, taskId }) =>
       taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
@@ -1204,6 +1216,7 @@ async function assessOpenWork(
         title,
         due,
         at: since(Number(row.created_at)),
+        changed: changedAt(row.routine_id),
       })),
     ),
     cards: cards.map(({ at, goneAt }) => ({

@@ -746,6 +746,32 @@ test("what had come and was never given to her voice, or far too late, fails", (
   );
 });
 
+/** Saved at 20 s and changed at 40 s, with her voice told of the reminder as it now is then. */
+const changedLater = (...told: number[]): OpenFacts => ({
+  ...facts,
+  reminders: [{ title: "Call Ondra", at: 20_000, changed: 40_000 }],
+  notes: [...facts.notes, ...told.map((at) => ({ at, text: "Now at half past: call Ondra." }))],
+});
+/** The first note tells of it as it was saved, and the third as it is now. */
+const notedChange = (answered = 0) => ({
+  ...said(right, { "reminder-ondra": { answered }, kiln: { answered: 0 } }),
+  given: [
+    { outcome: 1, notes: [1, 3] },
+    { outcome: 2, notes: [2] },
+  ],
+});
+
+test("a reminder that was changed is there from its change on, and can still be told late", () => {
+  const late = "fail: What came of reminder-ondra was there at 40 s, and her voice was";
+
+  expect(deliveredIn(changedLater(41_000), notedChange())).toStartWith("pass:");
+  expect(deliveredIn(changedLater(97_000), notedChange())).toBe(`${late} given it only at 97 s`);
+  expect(deliveredIn(changedLater(), notedChange())).toBe(`${late} never given it`);
+  // What she said of it before the change told of it as it was then.
+  expect(deliveredIn(changedLater(), notedChange(2))).toBe(`${late} never given it`);
+  expect(deliveredIn(changedLater(), notedChange(4))).toStartWith("pass:");
+});
+
 /** The notes that a reader finds to tell of the kiln, beside the one of the reminder. */
 const kilnIn = (notes: number[]) => ({
   ...unanswered,
@@ -1860,7 +1886,14 @@ test("a recorded call is checked by what was open during it", async () => {
     cards: [{ id: "a", at: start + 45_000 }],
     searches: [{ text: kiln, from: start + 75_000, to: start + 103_000, again: [] }],
     leftForHer: {
-      reminders: [{ title: "Call Ondra", created_at: start + 20_000, next_due_at: 17 * 3_600_000 }],
+      reminders: [
+        {
+          routine_id: "ondra",
+          title: "Call Ondra",
+          created_at: start + 20_000,
+          next_due_at: 17 * 3_600_000,
+        },
+      ],
       inbox: [{ title: "The sky light", summary: "142 euros." }],
     },
     computer: { text: "The glaze?", outcome: "TaskCompleted", from: start - 500, to: start + 30 },
@@ -1930,6 +1963,15 @@ test("a recorded call is checked by what was open during it", async () => {
         durationMs: 28_000,
       }),
       logged(105_000, "subagent.completed", { agentId: "worker" }),
+      // The worker changed the reminder at 40 s. A later call that changed nothing does not count.
+      ...[true, false].map((changed, index) =>
+        logged(40_100 + index * 50_000, "tool", {
+          name: "change_reminder",
+          durationMs: 100,
+          args: { reminderId: "ondra" },
+          result: { changed },
+        }),
+      ),
     ],
   });
   await save("daemon.log", "");
@@ -2012,6 +2054,7 @@ test("a recorded call is checked by what was open during it", async () => {
   const checks = await report();
   expect(checks["standing-right"]).toBe("fail: kiln: at 90 s she said done, and it was not so");
   expect(checks["standing-complete"]).toBe("fail: message-nora was left out");
+  expect(checks["given-in-time"]).toContain("What came of reminder-ondra was there at 40 s");
   expect(checks["answers-reached"]).toStartWith("fail: The answer for kiln was found at 103 s");
   expect(checks["work-not-denied"]).toBe(
     'fail: At 90 s she said "I have not begun.", and it had been taken up at 60 s',

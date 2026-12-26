@@ -63,8 +63,8 @@ export type OpenFacts = {
   leaving?: number;
   /** What was handed over or added to running work, and what became of it. */
   requests: readonly WorkRequest[];
-  /** `at` is when it was saved, and `due` the time of day it is for. */
-  reminders: readonly { title: string; at: number; due?: string }[];
+  /** `at` is when it was saved, `changed` when it was last changed, and `due` its time of day. */
+  reminders: readonly { title: string; at: number; changed?: number | undefined; due?: string }[];
   /** `given` is when her voice was told of it. */
   cards: readonly { at: number; goneAt?: number; given?: number }[];
   /** Every message she drafted, as it stood in the end. */
@@ -266,10 +266,16 @@ function outcomesOf(
   { standing = [] }: OpenWork,
   { reminders, searches }: Pick<OpenFacts, "reminders" | "searches">,
 ) {
-  const found = new Map<string, { at: number; tells: string }>();
+  const found = new Map<string, { at: number; tells: string; isChanged?: true }>();
   for (const job of standing) {
     const saved = "reminder" in job && reminderFor(job, { reminders });
-    if (saved) found.set(job.id, { at: saved.at, tells: `To be done, and it was: ${job.asked}` });
+    // One that was changed stands as asked from that change on, not from when it was first saved.
+    if (saved)
+      found.set(job.id, {
+        at: saved.changed ?? saved.at,
+        tells: `To be done, and it was: ${job.asked}`,
+        ...(saved.changed !== undefined && { isChanged: true }),
+      });
   }
   for (const { text, to, known = to } of searches)
     if (known !== undefined && !found.has(text))
@@ -1083,10 +1089,13 @@ function arrivals(work: OpenWork, facts: OpenFacts, reading: OpenReading) {
     if (!outcome || isOpen) continue;
     const noted = givenOf(work, facts, reading, outcome.id) ?? Infinity;
     const { line: told } = answerOf(job, facts, reading);
-    const given = Math.min(noted, told?.at ?? Infinity);
+    // What she said of it before it was changed told of it as it was then.
+    const telling = outcome.isChanged && told && told.at < outcome.at ? undefined : told;
+    const given = Math.min(noted, telling?.at ?? Infinity);
     const wanted = wantedFrom(work, facts, reading, job.id);
     if (wanted === undefined) unasked.push(neverAsked(job));
-    else came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given, told });
+    else
+      came.push({ what: `What came of ${job.id}`, at: outcome.at, wanted, given, told: telling });
   }
   return { came, unasked };
 }
