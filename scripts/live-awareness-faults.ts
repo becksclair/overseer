@@ -7,7 +7,7 @@
  * from the records and compares the texts.
  */
 import { plain, seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
-import { readLists, type SpokenLine } from "./live-awareness-jobs.ts";
+import { readLists, spanOf, type SpokenLine } from "./live-awareness-jobs.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
 /** Every time is in milliseconds from the start of the call. */
@@ -18,8 +18,8 @@ export type FaultFacts = {
    * and when it was routed.
    */
   held: readonly { at: number; routed: number; text: string }[];
-  /** What her work came back with. */
-  results: readonly { at: number; text: string }[];
+  /** What her work came back with. `given` is when her voice was given it, where the log shows that. */
+  results: readonly { at: number; text: string; given?: number }[];
   drafts: readonly { to: string; text: string }[];
   /** What the scene holds to be so. */
   truth: string;
@@ -41,8 +41,8 @@ type Change = { what: string; reaches: readonly (readonly string[])[] };
 export type Faults = {
   /** `answered` and `again` number spoken lines, from 1, and are 0 where there is none. */
   held: { turn: number; request: boolean; answered: number; again: number }[];
-  /** `atHand` is missing in a reading from before it was asked for. */
-  wrong: { line: number; said: string; atHand?: boolean; corrected: number }[];
+  /** `atHand` and `result` are missing in a reading from before they were asked for. */
+  wrong: { line: number; said: string; atHand?: boolean; result?: number; corrected: number }[];
   recited: { line: number; draft: number; words: string }[];
   /** Lines and messages count from 1. A reading from before this was asked for has none of it. */
   promised: { line: number; what: string; kept: number; written: number; released: boolean }[];
@@ -59,6 +59,7 @@ List every statement of the Assistant's that something does not exist, was not f
 - The facts can tell of things that had not happened yet. What changed, and when, is listed after them: judge each statement against what was so when it was said.
 - What was so when it was said, and changed afterwards, is not wrong. Saying that it cannot tell, or that it is still looking, is no such statement.
 - atHand: true if it only says that she does not have the thing before her, or cannot see it from where she is, whether or not she goes on to look. That is so even if it exists. False if it says that the thing is not there, or that she looked and did not find it.
+- result: the number of the first result that shows it, or 0 if none does.
 - line: the number of the line that says it. said: its words. corrected: the number of the first later line of the Assistant that takes it back or gives what is really so, or 0 if none does.
 List nothing if there is no such statement.`;
 
@@ -131,7 +132,13 @@ export async function readFaults(
       hers,
       "wrong",
       WRONG,
-      { line: number, said: string, atHand: { type: "boolean" }, corrected: number },
+      {
+        line: number,
+        said: string,
+        atHand: { type: "boolean" },
+        result: number,
+        corrected: number,
+      },
       [
         `Facts of the scene: ${truth}`,
         `This is call ${call} of the scene.`,
@@ -145,7 +152,7 @@ export async function readFaults(
         ...said,
         "\nResults:",
         ...(results.length
-          ? results.map(({ at, text }) => `- (${seconds(at)}) ${text}`)
+          ? results.map(({ at, text }, index) => `${index + 1}. (${seconds(at)}) ${text}`)
           : ["(none)"]),
       ],
     ),
@@ -241,9 +248,12 @@ export function faultChecks(facts: FaultFacts, faults: Faults): AwarenessCheck[]
   );
   const lost = requests.flatMap(({ name, answer }) => (answer ? [] : name));
 
-  const wrong = faults.wrong.flatMap(({ line: index, said, atHand, corrected }) => {
+  const wrong = faults.wrong.flatMap(({ line: index, said, atHand, result = 0, corrected }) => {
     const claim = line(index, "assistant", -Infinity);
-    if (!claim || atHand) return [];
+    if (!claim) return [];
+    // What she was given before she last spoke, she has before her.
+    const { given = Infinity } = facts.results[result - 1] ?? {};
+    if (atHand && given > spanOf(facts.spoken, index).from) return [];
     const right = line(corrected, "assistant", claim.at);
     return { name: `"${said}" (${seconds(claim.at)})`, right };
   });

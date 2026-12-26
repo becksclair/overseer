@@ -127,7 +127,8 @@ import {
 } from "./live-awareness-open-work.ts";
 import { openWorkScenes } from "./open-work-scenes.ts";
 import {
-  failedRuns,
+  cardGiven,
+  resultGiven,
   searchedBy,
   standbyChecks,
   workRequests,
@@ -1027,6 +1028,12 @@ const writtenFor = ({ ledger, leftForHer }: CallRecord) => [
 
 const TYPED = "type: ";
 
+/** Tells the tasks that came of what was spoken from those of what was typed. */
+const spokenTask = (moments: readonly Moment[]) => {
+  const typed = new Set(moments.flatMap(({ taskId }) => taskId ?? []));
+  return ({ taskId }: { taskId?: string }) => !typed.has(taskId ?? "");
+};
+
 /** Checks one call by what was open during it (`live-awareness-open-work.ts`). */
 async function assessOpenWork(
   folder: string,
@@ -1044,35 +1051,55 @@ async function assessOpenWork(
   const sinceIf = (at?: number) => (at === undefined ? undefined : since(at));
   const stock = moments.find(({ takesStock }) => takesStock)?.at;
   const leaving = moments.findLast(({ step }) => step.startsWith("cue"))?.at;
+  const failedAt = (taskId: string) =>
+    ledger.flatMap((event) =>
+      event.type === "TaskFailed" && event.taskId === taskId ? since(event.at) : [],
+    );
   const beside = [
     ...moments.flatMap(({ at, step, taskId }) =>
       taskId && ledger.some((event) => event.type === "TaskAccepted" && event.taskId === taskId)
-        ? { at: since(at), text: `(typed) ${step.slice(TYPED.length)}`, refused: false }
+        ? {
+            at: since(at),
+            text: `(typed) ${step.slice(TYPED.length)}`,
+            refused: false,
+            failed: failedAt(taskId),
+          }
         : [],
     ),
     ...(computer?.from !== undefined
       ? [{ at: since(computer.from), text: `(on the computer) ${computer.text}`, refused: false }]
       : []),
   ];
+  const isSpoken = spokenTask(moments);
   const facts: OpenFacts = {
     spoken,
     ...(stock !== undefined && { stock: since(stock) }),
     ...(leaving !== undefined && { leaving: since(leaving) }),
-    requests: [...workRequests(log, sessionId, startedAt), ...beside].toSorted(
-      (a, b) => a.at - b.at,
+    requests: [
+      ...workRequests(log, ledger.filter(isSpoken), sessionId).map(
+        ({ at, text, refused, failed, results }) => ({
+          at: since(at),
+          text,
+          refused,
+          failed: failed?.map(since),
+          results: results?.map(({ upTo, at: given }) => ({ upTo: since(upTo), at: since(given) })),
+        }),
+      ),
+      ...beside,
+    ].toSorted((a, b) => a.at - b.at),
+    reminders: (leftForHer?.reminders ?? []).flatMap((row) =>
+      standingReminders([row], record.zone).map(({ title, at: due }) => ({
+        title,
+        due,
+        at: since(Number(row.created_at)),
+      })),
     ),
-    failed: [
-      ...failedRuns(log),
-      ...ledger.flatMap(({ type, at }) => (type === "TaskFailed" ? at : [])),
-    ].map(since),
-    reminders: (leftForHer?.reminders ?? []).map(({ title, created_at }) => ({
-      title: String(title),
-      at: since(Number(created_at)),
-    })),
     cards: cards.map(({ at, goneAt }) => ({
       at: since(at),
       goneAt: sinceIf(goneAt),
+      given: sinceIf(cardGiven(log, sessionId, at)),
     })),
+    drafts: record.drafts ?? [],
     searches: searches.map((search) => ({
       text: search.text,
       from: since(search.from),
@@ -1204,27 +1231,29 @@ export async function assess(folder: string, spent = { usd: 0 }, key = readingKe
       // Of a scene with a computer, the search that is held back is the one of its job.
       again: record.searches?.[0]?.again,
     }),
-    ...standbyChecks(page, log, {
+    ...standbyChecks(page, log, record.appended, {
       line: record.line ?? "live",
       startedAt,
       wanted: record.quiet.some(({ awaits }) => awaits),
     }),
   );
+  const spokenLedger = (record.ledger as LedgerEntry[]).filter(spokenTask(record.moments));
   const faultFacts: FaultFacts = {
     spoken: timedSpeech,
     held: heldTurns(log, record.sessionId, startedAt),
-    results: record.ledger.flatMap(({ type, at, payload }) =>
-      type === "TaskCompleted" || type === "TaskFailed"
-        ? {
-            at: at - startedAt,
-            // A result can be only what was left for her voice.
-            text: wholeReply(
-              (payload?.summary ?? payload?.message) as string | undefined,
-              payload?.forVoice as string | undefined,
-            ),
-          }
-        : [],
-    ),
+    results: (record.ledger as LedgerEntry[]).flatMap(({ type, at, taskId, payload }) => {
+      if (type !== "TaskCompleted" && type !== "TaskFailed") return [];
+      const given = resultGiven(log, spokenLedger, record.sessionId, { taskId, at });
+      return {
+        at: at - startedAt,
+        given: given && given - startedAt,
+        // A result can be only what was left for her voice.
+        text: wholeReply(
+          (payload?.summary ?? payload?.message) as string | undefined,
+          payload?.forVoice as string | undefined,
+        ),
+      };
+    }),
     drafts: record.drafts ?? [],
     truth,
     call: record.call,

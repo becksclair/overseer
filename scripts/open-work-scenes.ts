@@ -63,11 +63,12 @@ export const openWorkScenes: Record<string, ScenarioBuilder> = {
                 id: "reminder-ondra",
                 asked: "A reminder at five to call Ondra.",
                 reminder: "Ondra",
+                at: "17:00",
               },
               {
                 id: "message-nora",
                 asked: `A WhatsApp to ${d.nora} to meet at the ${bench} bench.`,
-                card: true,
+                card: d.nora,
               },
               { id: "kiln", asked: "Find what Ilse wrote about the kiln.", search: kiln },
             ],

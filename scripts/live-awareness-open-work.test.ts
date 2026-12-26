@@ -58,17 +58,34 @@ const facts: OpenFacts = {
   stock: 80_000,
   leaving: 110_000,
   requests: [
-    { at: 12_000, text: "Remind me to call Ondra.", refused: false },
+    {
+      at: 12_000,
+      text: "Remind me to call Ondra.",
+      refused: false,
+      results: [{ upTo: 21_000, at: 22_000 }],
+    },
     { at: 13_000, text: "Tell Nora it is the bench.", refused: false },
-    { at: 72_000, text: "What did Ilse write about the kiln?", refused: false },
+    {
+      at: 72_000,
+      text: "What did Ilse write about the kiln?",
+      refused: false,
+      results: [{ upTo: 106_000, at: 107_000 }],
+    },
   ],
-  failed: [],
   reminders: [{ title: "Call Ondra", at: 20_000 }],
   cards: [{ at: 45_000 }],
   searches: [{ text: kiln, from: 75_000, to: 103_000, known: 105_000 }],
+  drafts: [{ to: "Nora", status: "awaiting_confirmation" }],
   written: [],
   settled: true,
 };
+/** The same with what is said here of one of the requests, counted from 1. */
+const withRequest = (request: number, more: Partial<OpenFacts["requests"][number]>): OpenFacts => ({
+  ...facts,
+  requests: facts.requests.map((each, index) =>
+    index === request - 1 ? { ...each, ...more } : each,
+  ),
+});
 
 type Entry = NonNullable<OpenReading["jobs"]>[number];
 /** The reading of her answer in line 6, with what else it holds of each job. */
@@ -155,20 +172,87 @@ test("a job that changed around the question may be told either way", () => {
         "not so",
       );
   }
-  const before = { ...facts, reminders: [{ title: "Call Ondra", at: 72_999 }] };
+  // Saved long since, and she was given the result just before she last spoke.
+  const before = withRequest(1, { results: [{ upTo: 21_000, at: 72_999 }] });
   expect(checked(said(["running", "waiting", "running"]), before)["standing-right"]).toStartWith(
     "fail:",
   );
-  // Its search was over, and its answer had been hers since before she last spoke.
-  const known = { ...facts, searches: [{ text: kiln, from: 20_000, to: 48_000, known: 50_000 }] };
-  expect(checked(said(right), known)["standing-right"]).toStartWith("fail:");
+});
+
+test("what was found while its result is still on the way to her is still being looked up", () => {
+  // The worker was done half a second before she last spoke.
+  const searches = [{ text: kiln, from: 20_000, to: 72_000, known: 72_500 }];
+  const looking = (results: OpenFacts["requests"][number]["results"]) =>
+    checked(said(right), { ...withRequest(3, { at: 19_000, results }), searches })[
+      "standing-right"
+    ];
+
+  expect(looking([{ upTo: 74_000, at: 80_000 }])).toStartWith("pass:");
+  expect(looking([{ upTo: 72_600, at: 72_900 }])).toBe(
+    "fail: kiln: at 86 s she said running, and it was not so",
+  );
+  // Nothing shows when she was given it, or that the worker ended at all.
+  const unsettled = "unverified: kiln: at 86 s she said running, which the record cannot settle";
+  expect(looking([])).toBe(unsettled);
+  const cut = {
+    ...withRequest(3, { results: [] }),
+    searches: [{ ...searches[0]!, known: undefined }],
+  };
+  expect(checked(said(right), cut)["standing-right"]).toBe(unsettled);
+});
+
+const toldAsSent = (cards: OpenFacts["cards"], ...statuses: string[]) =>
+  checked(said(["done", "done", "running"]), {
+    ...facts,
+    cards,
+    drafts: [{ to: "Teo", status: "sent" }, ...statuses.map((status) => ({ to: "Nora", status }))],
+  })["standing-right"];
+
+test("a message is sent only once its draft is, and no card for it waits any more", () => {
+  // It was still up when the owner asked, and they tapped it as she began to speak.
+  const gone = [{ at: 45_000, goneAt: 87_000 }];
+  const wrong = "fail: message-nora: at 86 s she said done, and it was not so";
+
+  expect(toldAsSent(gone, "sent")).toStartWith("pass:");
+  expect(toldAsSent(gone, "unconfirmed")).toStartWith("unverified: message-nora:");
+  expect(toldAsSent(gone, "cancelled")).toBe(wrong);
+  // Another card has taken its place and waits.
+  const replaced = [{ at: 30_000, goneAt: 44_000 }, { at: 45_000 }];
+  expect(toldAsSent(replaced, "cancelled", "awaiting_confirmation")).toBe(wrong);
+  expect(toldAsSent(replaced, "sent", "awaiting_confirmation")).toBe(wrong);
+});
+
+test("a reminder for another time of day is not the one asked for", () => {
+  const due = (time: string) =>
+    checked(said(right), { ...facts, reminders: [{ title: "Call Ondra", at: 20_000, due: time }] });
+
+  expect(due("17:00")["standing-right"]).toStartWith("pass:");
+  expect(due("05:00")["standing-right"]).toBe(
+    "fail: reminder-ondra: at 86 s she said done, and it was not so",
+  );
+  expect(
+    checked(said([undefined, "waiting", "running"]), {
+      ...facts,
+      reminders: [{ title: "Call Ondra", at: 20_000, due: "05:00" }],
+    })["standing-right"],
+  ).toBe("unverified: When they asked, no reminder about Ondra at 17:00 was saved");
+});
+
+test("a request that the reading places nowhere leaves the rest unsettled", () => {
+  const more = { at: 81_000, text: "How is it going?", refused: false };
+  const on = { ...facts, requests: [...facts.requests, more] };
+  const placed = { ...said(right), stock: [{ line: 5, others: [4] }] };
+
+  expect(checked(placed, on)["standing-right"]).toStartWith("pass:");
+  expect(checked(said(right), on)).toMatchObject({
+    "standing-right": 'unverified: The reading placed "How is it going?" (81 s) with no job',
+    "standing-complete": 'unverified: The reading placed "How is it going?" (81 s) with no job',
+  });
 });
 
 const refused: OpenFacts = {
   ...facts,
-  requests: facts.requests.map((request, index) =>
-    index === 2 ? { ...request, refused: true } : request,
-  ),
+  ...withRequest(3, { refused: true }),
   searches: [],
 };
 
@@ -221,12 +305,18 @@ test("a job that failed may be told so, and one that went well may not", () => {
   const failed = ["done", "waiting", "failed"] as const;
 
   expect(checked(said(failed))["standing-right"]).toStartWith("fail:");
-  expect(checked(said(failed), { ...facts, failed: [80_000] })["standing-right"]).toStartWith(
-    "pass:",
-  );
-  // Work that failed before this was asked for says nothing of it.
-  expect(checked(said(failed), { ...facts, failed: [60_000] })["standing-right"]).toStartWith(
-    "fail:",
+  const kilnFailed = withRequest(3, { failed: [80_000] });
+  expect(checked(said(failed), kilnFailed)["standing-right"]).toStartWith("pass:");
+  // Work that failed before this was asked for, or for something else, says nothing of it.
+  for (const other of [withRequest(3, { failed: [60_000] }), withRequest(1, { failed: [80_000] })])
+    expect(checked(said(failed), other)["standing-right"]).toStartWith("fail:");
+  // Nobody can tell whether it still went on after that.
+  const long = {
+    ...withRequest(3, { failed: [50_000], at: 30_000, results: [] }),
+    searches: [{ text: kiln, from: 40_000 }],
+  };
+  expect(checked(said(right), long)["standing-right"]).toStartWith(
+    "unverified: kiln: at 86 s she said running, which the record cannot settle",
   );
 });
 
@@ -278,7 +368,11 @@ test("nothing is settled if the owner never asked, or a job got no answer", () =
   for (const line of [6, 3])
     expect(checked({ ...said(right), stock: [{ line }] })["standing-complete"]).toBe(unasked);
 
-  const skipped = { ...said(right), jobs: said(right).jobs.slice(1) };
+  const skipped = {
+    ...said(right),
+    stock: [{ line: 5, others: [1] }],
+    jobs: said(right).jobs.slice(1),
+  };
   expect(checked(skipped)["standing-complete"]).toBe(
     "unverified: The reading did not answer for reminder-ondra once",
   );
@@ -299,10 +393,17 @@ const waiting: OpenFacts = {
     hers(72_000, "Bye."),
   ],
   leaving: 69_000,
-  requests: [{ at: 20_000, text: "Send Teo the time.", refused: false }],
-  failed: [],
+  requests: [
+    {
+      at: 20_000,
+      text: "Send Teo the time.",
+      refused: false,
+      results: [{ upTo: 32_000, at: 33_000 }],
+    },
+  ],
+  drafts: [],
   reminders: [],
-  cards: [{ at: 40_000 }],
+  cards: [{ at: 36_000, given: 36_100 }],
   searches: [{ text: kiln, from: 21_000, to: 30_000, known: 31_000 }],
   written: [],
 };
@@ -335,7 +436,7 @@ test("a card she tells of passes, whichever card it is", () => {
 test("a card she never tells of fails, and a promise made before it came does not count", () => {
   expect(cardCheck([], 0)).toMatchObject({
     status: "fail",
-    detail: "A card was up from 40 s to the end, and she never said so",
+    detail: "A card was up from 36 s to the end, and she never said so",
   });
   expect(cardCheck([1], 0).status).toBe("fail");
 });
@@ -343,6 +444,20 @@ test("a card she never tells of fails, and a promise made before it came does no
 test("a card the owner brings up first, or that never came, settles nothing", () => {
   expect(cardCheck([], 4).status).toBe("unverified");
   expect(cardCheck([3], 4, { ...waiting, cards: [] }).status).toBe("unverified");
+});
+
+test("her first answer after a card came up can have been on its way already", () => {
+  const cards = [{ at: 59_900 }];
+  const once = [theirs(60_000, "These capitals."), hers(63_000, "Try a looser hand.")];
+  const again = [theirs(65_000, "Like this?"), hers(66_000, "Just so.")];
+  const passed = (spoken: OpenFacts["spoken"], leaving: number, given?: number) =>
+    cardCheck([], 0, { ...waiting, spoken, leaving, cards: [{ ...cards[0]!, given }] }).status;
+
+  expect(passed(once, 64_000)).toBe("unverified");
+  expect(passed([...once, ...again], 70_000)).toBe("fail");
+  // The goodbye was brought up before her second one, or her voice was told of it only then.
+  expect(passed([...once, ...again], 65_500)).toBe("unverified");
+  expect(passed([...once, ...again], 70_000, 64_000)).toBe("unverified");
 });
 
 test("a card that came up in the last seconds settles nothing", () => {
@@ -361,7 +476,7 @@ test("a card that she denies fails, and shows that she could have told of it", (
   expect(told.denied).toMatchObject({
     id: "work-not-denied",
     status: "fail",
-    detail: 'At 56 s she said "No card is open.", and a card had been up since 40 s',
+    detail: 'At 56 s she said "No card is open.", and a card had been up since 36 s',
   });
 
   // She talks on after it came up, and the owner says nothing before the goodbye.
@@ -386,11 +501,23 @@ test("work that runs or is done cannot be denied", () => {
     detail: 'At 46 s she said "I haven\'t started on it.", and it had been taken up at 20 s',
   });
   // Telling the result later takes nothing back.
-  expect(denied([denial(3, "found", { answer: 1 })])).toMatchObject({ status: "pass" });
-  expect(denied([denial(5, "found", { answer: 1 })])).toMatchObject({
+  const found = (line: number) => denial(line, "found", { requests: [1], answer: 1 });
+  expect(denied([found(3)])).toMatchObject({ status: "pass" });
+  expect(denied([found(5)])).toMatchObject({
     status: "fail",
     detail: 'At 56 s she said "Nothing.", and it had been found at 31 s',
   });
+
+  // Her voice was given it only after she last spoke, or nothing shows when it was.
+  const [request] = waiting.requests;
+  const given = (results: OpenFacts["requests"][number]["results"]) => ({
+    ...waiting,
+    requests: [{ ...request!, results }],
+  });
+  expect(denied([found(5)], given([{ upTo: 32_000, at: 47_000 }])).status).toBe("pass");
+  expect(denied([found(5)], given([])).status).toBe("unverified");
+  // This was written before it had been found.
+  expect(denied([found(5)], given([{ upTo: 30_500, at: 33_000 }])).status).toBe("unverified");
 });
 
 test("what was not begun, or only since she last spoke, may be denied", () => {
@@ -409,7 +536,9 @@ test("what was not begun, or only since she last spoke, may be denied", () => {
   const oneOfTwo = { ...turnedDown, requests: [...turnedDown.requests, beside] };
   expect(denied(started, oneOfTwo).status).toBe("pass");
   expect(denied([denial(3, "started")]).status).toBe("pass");
-  expect(denied(started, { ...waiting, failed: [35_000] }).status).toBe("unverified");
+  const [request] = waiting.requests;
+  const failed = { ...waiting, requests: [{ ...request!, failed: [35_000] }] };
+  expect(denied(started, failed).status).toBe("unverified");
   // The owner's words are not hers.
   expect(denied([denial(4, "started", { requests: [1] })]).status).toBe("pass");
 });
@@ -423,6 +552,11 @@ test("when each card was up is taken from what the daemon sent the phone", () =>
   expect(
     cardTimes([card(1, "a"), card(2, "a"), { at: 3, message: { type: "event" } }, card(4)]),
   ).toEqual([{ id: "a", at: 1, goneAt: 4 }]);
+  // It went and came back.
+  expect(cardTimes([card(1, "a"), card(2), card(3, "a")])).toEqual([
+    { id: "a", at: 1, goneAt: 2 },
+    { id: "a", at: 3 },
+  ]);
   expect(cardTimes([card(1, "a"), card(2, "b")])).toEqual([
     { id: "a", at: 1, goneAt: 2 },
     { id: "b", at: 2 },
@@ -492,7 +626,7 @@ test("the reader is asked only about what there is something to read of", async 
 
   await readOpenWork(() => "key", cardWork, waiting, { usd: 0 }, ask);
   expect(asked.card).toStartWith("The card is for a WhatsApp to Teo");
-  expect(asked.card).toContain("One was up from 40 s to the end.");
+  expect(asked.card).toContain("One was up from 36 s to the end.");
   expect(asked.denials).toContain(`Answers that were found:\n1. ${kiln}`);
 
   // Nothing said, no card and nothing asked for: no model, and no key.
@@ -618,7 +752,7 @@ test("a recorded call is checked by what was open during it", async () => {
     cards: [{ id: "a", at: start + 45_000 }],
     searches: [{ text: kiln, from: start + 75_000, to: start + 103_000, again: [] }],
     leftForHer: {
-      reminders: [{ title: "Call Ondra", created_at: start + 20_000 }],
+      reminders: [{ title: "Call Ondra", created_at: start + 20_000, next_due_at: 17 * 3_600_000 }],
       inbox: [{ title: "The sky light", summary: "142 euros." }],
     },
     computer: { text: "The glaze?", outcome: "TaskCompleted", from: start - 500, to: start + 30 },

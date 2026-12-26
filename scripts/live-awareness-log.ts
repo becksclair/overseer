@@ -8,6 +8,7 @@ import { tableExists } from "../apps/control/src/main-conversation.ts";
 import { alertedCard, type PhoneInboxItem } from "../packages/protocol/src/phone-inbox.ts";
 import { seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
 import type { DeviceCallEvidence } from "./live-awareness-page.ts";
+import type { Appended } from "./live-awareness-tap.ts";
 import { STANDBY_AFTER_MS } from "./voice-rehearsal.ts";
 import type { CallLine } from "./voice-spend.ts";
 
@@ -22,8 +23,13 @@ export type LogEntry = {
   request?: number;
   outcome?: string;
   /** Of a request of hers for work. */
+  name?: string;
   providerCallId?: string;
   instruction?: string;
+  /** Why a request failed. */
+  error?: { message?: string };
+  /** What work was asked to do. */
+  text?: string;
   /** Of a call to a connector, and of the worker that made it. */
   agentId?: string;
   tool?: string;
@@ -31,32 +37,132 @@ export type LogEntry = {
   /** Of what the live session was told. */
   kind?: string;
   delegationId?: string;
+  sent?: boolean;
 };
 
-/** What she handed over or added to running work, and whether it was turned down. */
-export type WorkRequest = { at: number; text: string; refused: boolean };
+/** What she handed over or added to running work. Its times are those of the log. */
+export type WorkRequest = {
+  at: number;
+  text: string;
+  /** It was turned down, so that nothing came of it. */
+  refused: boolean;
+  /** When work on it failed, or may have. */
+  failed?: readonly number[];
+  /** When she was given a result of it. What came after `upTo` cannot be in that result. */
+  results?: readonly { upTo: number; at: number }[];
+};
 
-/** Every request for work on this call, with its time from the start of the call. */
-export function workRequests(
-  log: readonly LogEntry[],
-  sessionId: string,
-  startedAt: number,
-): WorkRequest[] {
-  const refused = new Set(
-    log.flatMap(({ type, providerCallId }) => (type === "request.failed" ? providerCallId : [])),
-  );
-  return log.flatMap(({ type, session, at, instruction, providerCallId }) =>
-    type === "request" && session === sessionId && instruction
-      ? { at: Date.parse(at) - startedAt, text: instruction, refused: refused.has(providerCallId) }
-      : [],
-  );
+type LedgerEvent = { type: string; at: number; taskId?: string };
+
+const STARTS_WORK = "delegate_to_operator";
+const timeOf = ({ at }: LogEntry) => Date.parse(at);
+
+/** Her requests for work on this call, and the one that began the work each belongs to. */
+function spokenRequests(log: readonly LogEntry[], sessionId: string) {
+  const failures = log.filter(({ type }) => type === "request.failed");
+  let work: { entry: LogEntry; index: number } | undefined;
+  return log.flatMap((entry, index) => {
+    const { type, session, instruction, name, providerCallId } = entry;
+    if (type !== "request" || session !== sessionId || !instruction) return [];
+    const failure = failures.find((failed) => failed.providerCallId === providerCallId);
+    // Often only the receipt was lost (`AcknowledgementFailed`), and it names what became of it.
+    const receipt = /^The (\w+) acknowledgement did not reach/u.exec(failure?.error?.message ?? "");
+    const status = receipt?.[1];
+    const refused = failure !== undefined && (!status || /_refused$|^not_/u.test(status));
+    const unsure = status?.endsWith("_unconfirmed") ?? false;
+    const own = { entry, index };
+    if (name === STARTS_WORK && !refused) work = own;
+    return { entry, refused, unsure, work: name === "steer_operator" && !refused ? work : own };
+  });
 }
 
-/** When work of hers failed: a task, or a worker of one. */
-export const failedRuns = (log: readonly LogEntry[]) =>
-  log.flatMap(({ type, outcome, at }) =>
-    type === "brain.run_end" && outcome === "failed" ? Date.parse(at) : [],
+/** The task of the ledger that a request began: the first one taken up after it. */
+const taskOf = (ledger: readonly LedgerEvent[], request: LogEntry) =>
+  ledger.find(({ type, at }) => type === "TaskAccepted" && at >= timeOf(request))?.taskId;
+
+/** What was said to the live session with the ID of a request, for her to say. */
+const saidFor = (log: readonly LogEntry[], id: string | undefined) =>
+  log.flatMap((entry, index) =>
+    entry.type === "told" &&
+    entry.kind === "commentary" &&
+    entry.sent !== false &&
+    entry.delegationId === id
+      ? { at: timeOf(entry), index }
+      : [],
   );
+
+/** Every request for work on this call. `ledger` has the tasks that came of what was spoken. */
+export function workRequests(
+  log: readonly LogEntry[],
+  ledger: readonly LedgerEvent[],
+  sessionId: string,
+): WorkRequest[] {
+  return spokenRequests(log, sessionId).map(({ entry, refused, unsure, work }) => {
+    const request: WorkRequest = { at: timeOf(entry), text: entry.instruction!, refused };
+    if (!work) return request;
+    const task = log
+      .slice(work.index)
+      .find(({ type, text }) => type === "brain.action" && text === work.entry.instruction)?.task;
+    const threads = new Set(
+      log.flatMap(({ type, task: of, agentId }) =>
+        type === "subagent.spawn" && of === task ? `subagent:${agentId}` : [],
+      ),
+    );
+    const accepted = taskOf(ledger, work.entry);
+    const failed = [
+      ...(unsure ? [request.at] : []),
+      ...log.flatMap((run) =>
+        run.type === "brain.run_end" &&
+        run.outcome === "failed" &&
+        task !== undefined &&
+        (run.task === task || threads.has(run.thread ?? ""))
+          ? timeOf(run)
+          : [],
+      ),
+      ...ledger.flatMap(({ type, at, taskId }) =>
+        type === "TaskFailed" && accepted !== undefined && taskId === accepted ? at : [],
+      ),
+    ];
+    const results = saidFor(log, work.entry.providerCallId).flatMap(({ at, index }) => {
+      const before = log.slice(0, index).filter((run) => run.task === task);
+      // Until the run ends, she is only told that it goes on.
+      const isResult = before.some(({ type }) => type === "brain.run_end");
+      const wrote = before.findLast(({ type }) => type === "model.start");
+      return task !== undefined && isResult && wrote ? { upTo: timeOf(wrote), at } : [];
+    });
+    return Object.assign(request, { failed, results });
+  });
+}
+
+/** When she was given the result that a task of the ledger ended with, if the log shows it. */
+export function resultGiven(
+  log: readonly LogEntry[],
+  ledger: readonly LedgerEvent[],
+  sessionId: string,
+  { taskId, at }: { taskId?: string; at: number },
+): number | undefined {
+  const began = spokenRequests(log, sessionId).find(
+    ({ entry, refused }) =>
+      entry.name === STARTS_WORK &&
+      !refused &&
+      taskId !== undefined &&
+      taskOf(ledger, entry) === taskId,
+  );
+  return began && saidFor(log, began.entry.providerCallId).find((said) => said.at >= at)?.at;
+}
+
+/** When the voice was told of a card, if it was: the first thing it was told of any work since. */
+export const cardGiven = (log: readonly LogEntry[], sessionId: string, at: number) => {
+  const told = log.find(
+    (entry) =>
+      entry.type === "told" &&
+      entry.session === sessionId &&
+      entry.task !== undefined &&
+      entry.sent !== false &&
+      timeOf(entry) >= at,
+  );
+  return told && timeOf(told);
+};
 
 /** When the worker that made a search was done with it, if it was. */
 export function searchedBy(
@@ -148,20 +254,22 @@ export function waitsOnlyForOwner(
 export function standbyChecks(
   { events, trace }: Pick<DeviceCallEvidence, "events" | "trace">,
   log: readonly LogEntry[],
+  appended: readonly Pick<Appended, "at" | "kind" | "delegationId">[],
   { line, startedAt, wanted }: { line: CallLine; startedAt: number; wanted: boolean },
 ): AwarenessCheck[] {
   const id = "awake-while-working";
   const ends = Math.max(startedAt, ...events.map(({ at }) => at));
+  const isWhole = appended.some(({ delegationId }) => delegationId !== undefined);
   const words = trace.flatMap(({ type, at }) => (type.endsWith("_transcript.delta") ? at : []));
   const handoffs = events.flatMap(({ at: from, event }) => {
     if (event.type !== "session.delegation.created") return [];
     const own = (event.delegation as { id: string }).id;
-    // The last thing said for it is what concluded it.
-    const last = log.findLast(
-      ({ type, kind, delegationId }) =>
-        type === "told" && kind === "commentary" && delegationId === own,
-    );
-    const to = last ? Date.parse(last.at) : ends;
+    // The first commentary that went out with its ID concluded it. The log also gives the ID to
+    // what was sent without it, so for a recording that has only the log it is the last one.
+    const released = isWhole
+      ? appended.find(({ kind, delegationId }) => kind === "commentary" && delegationId === own)?.at
+      : saidFor(log, own).at(-1)?.at;
+    const to = released ?? ends;
     const heard = [from, ...words.filter((at) => at > from && at < to), to];
     const quiet = Math.max(0, ...heard.slice(1).map((at, index) => at - heard[index]!));
     return { from, to, quiet };

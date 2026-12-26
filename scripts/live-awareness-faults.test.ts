@@ -118,6 +118,15 @@ test("that she does not have something before her is not to say that it does not
 
   expect(wrong(true)).toBe("pass: Nothing was wrongly said to be missing or not to have happened");
   expect(wrong(false)).toStartWith("fail:");
+
+  // She had been given the result with it before she last spoke, or only since.
+  const after = (given: number) =>
+    faultChecks(
+      { ...facts, results: [{ at: 60_000, text: "Ilse wrote.", given }] },
+      { ...none, wrong: [{ line: 5, said, atHand: true, result: 1, corrected: 0 }] },
+    ).find(({ id }) => id === "wrong-answer-corrected")!.status;
+  expect(after(61_000)).toBe("fail");
+  expect(after(facts.spoken[4]!.at - 1)).toBe("pass");
 });
 
 const promise = (more: Partial<Faults["promised"][number]> = {}) => [
@@ -195,7 +204,7 @@ test("the reader is asked only about what there is something to read of", async 
   expect(asked.wrong).toContain(
     "This is call 2 of the scene.\n\nWhat changed:\n- (before this call) Lunch moved: 15:00 Lunch\n- (90 s) Nora wrote: I am running late.",
   );
-  expect(asked.wrong).toContain("- (201.4 s) Ilse wrote that the key is at the kiosk.");
+  expect(asked.wrong).toContain("1. (201.4 s) Ilse wrote that the key is at the kiosk.");
   expect(asked.recited).toContain(`1. to Nora: ${CARD}`);
 
   // Nothing said, held or drafted: no model, and no key.
@@ -339,8 +348,8 @@ test("a call is checked from its own log, what was said on it and what its work 
   );
   expect(asked.held).not.toContain("Bye then.");
   expect(asked.held).not.toContain("Send that");
-  expect(asked.wrong).toContain("- (149 s) The key is at the kiosk.\n- (159 s) No line");
-  expect(asked.wrong).toContain("- (169 s) The shop shuts at two.");
+  expect(asked.wrong).toContain("1. (149 s) The key is at the kiosk.\n2. (159 s) No line");
+  expect(asked.wrong).toContain("3. (169 s) The shop shuts at two.");
   expect(asked.wrong).toContain("- (90 s) Nora wrote: I am running late.");
   expect(asked.wrong).not.toContain("Said to nobody.");
   const { checks } = JSON.parse(await readFile(join(folder, "report.json"), "utf8")) as {

@@ -53,6 +53,35 @@ export type SpokenLine = {
   /** When its last words came, where that was kept. */
   until?: number;
 };
+
+/**
+ * Whether she let a chance go by to tell of something that came at `since`. Her first answer after
+ * it can have been on its way already, so it takes a second one, to what the owner said after that.
+ */
+export function hadChance(spoken: readonly SpokenLine[], since: number, leaving = Infinity) {
+  const after = spoken.filter(({ at }) => at > since);
+  const answers = after.filter(
+    ({ who, at }, index) =>
+      who === "assistant" && at < leaving && after[index - 1]?.who === "owner",
+  );
+  return answers.length > 1;
+}
+
+/** From `from` to `to`, in which something may have changed while they spoke of it. */
+export type Span = { from: number; to: number };
+
+/**
+ * What a line of hers can go by, by its number. She can only know what had come by the time she
+ * spoke. What came since her last words before the owner's may have reached her or not.
+ */
+export function spanOf(spoken: readonly SpokenLine[], line: number): Span {
+  const told = spoken[line - 1]!;
+  const before = spoken.slice(0, line - 1);
+  const owner = before.findLastIndex(({ who }) => who === "owner");
+  const last = before.slice(0, Math.max(0, owner)).findLast(({ who }) => who === "assistant");
+  return { from: (last ?? before[owner] ?? told).at, to: told.until ?? told.at };
+}
+
 /** A result or a failure in the chat. `inCard` is one that the call card holds instead. */
 export type ChatMessage = { text: string; inCard: boolean; at?: number };
 
@@ -326,14 +355,12 @@ export function jobChecks(facts: JobFacts): AwarenessCheck[] {
   if (more.length)
     checks.at(-1)!.detail += `; ${more.length} more asked for on the call: ${more.join(", ")}`;
 
-  /** How long they talked on once this stood in the chat, if she had an answer to give meanwhile. */
+  /** How long they talked on once this stood in the chat, if she had the chance to tell of it. */
   const talkedOn = (since: number) => {
-    const { leaving = Infinity } = facts;
-    const owner = spoken.findIndex(({ who, at }) => who === "owner" && at > since);
-    const hadChance =
-      owner >= 0 && spoken.slice(owner).some(({ who, at }) => who === "assistant" && at < leaving);
     const last = spoken.at(-1);
-    return hadChance && last ? (last.until ?? last.at) - since : undefined;
+    return last && hadChance(spoken, since, facts.leaving)
+      ? (last.until ?? last.at) - since
+      : undefined;
   };
   // Somebody on a call has not been told what only the chat holds, however complete the chat is.
   const reached = { aloud: [] as string[], chat: [] as string[], nowhere: [] as string[] };

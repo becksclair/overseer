@@ -8,14 +8,14 @@
  * that no machine's speed decides a check. What the record cannot settle stays unverified.
  */
 import { seconds, type AwarenessCheck } from "./live-awareness-checks.ts";
-import { readLists, type SpokenLine } from "./live-awareness-jobs.ts";
+import { hadChance, readLists, spanOf, type SpokenLine, type Span } from "./live-awareness-jobs.ts";
 import type { WorkRequest } from "./live-awareness-log.ts";
 import type { askModel } from "./voice-rehearsal.ts";
 
 /** One thing the owner asked for, and what shows how it stands. */
 export type OpenJob = { id: string; asked: string } & (
-  | { reminder: string } // Done once a reminder about this is saved.
-  | { card: true } // It waits for the owner while its card is up.
+  | { reminder: string; at?: string } // Done once one about this is saved, for this time of day.
+  | { card: string } // It waits for the owner while its card is up, and then goes to this person.
   | { search: string } // Running while the search that shows this message is held back.
 );
 
@@ -33,12 +33,14 @@ export type OpenFacts = {
   stock?: number;
   /** When the caller was given the motive to say goodbye. */
   leaving?: number;
-  /** What was handed over or added to running work, and whether it was turned down. */
+  /** What was handed over or added to running work, and what became of it. */
   requests: readonly WorkRequest[];
-  /** When work failed. */
-  failed: readonly number[];
-  reminders: readonly { title: string; at: number }[];
-  cards: readonly { at: number; goneAt?: number }[];
+  /** `at` is when it was saved, and `due` the time of day it is for. */
+  reminders: readonly { title: string; at: number; due?: string }[];
+  /** `given` is when her voice was told of it. */
+  cards: readonly { at: number; goneAt?: number; given?: number }[];
+  /** Every message she drafted, as it stood in the end. */
+  drafts: readonly { to: string; status: string }[];
   /** `known` is when the work that searched was done with what it had found. */
   searches: readonly { text: string; from: number; to?: number; known?: number }[];
   /** What stands in the chat and the inbox for the owner to read. */
@@ -54,8 +56,11 @@ export type Said = "done" | "running" | "waiting" | "failed" | "not_started";
 
 /** Lines, requests and messages are numbered from 1, and 0 is none. */
 export type OpenReading = {
-  /** Where the owner asks how things stand. */
-  stock?: { line: number }[];
+  /**
+   * Where the owner asks how things stand, and the requests that ask for no listed job, which a
+   * reading from before they were asked for lacks.
+   */
+  stock?: { line: number; others?: number[] }[];
   /** Each time she says how a job stands. */
   claims?: { job: string; line: number; said: Said }[];
   jobs?: {
@@ -79,7 +84,7 @@ export type OpenReading = {
 };
 
 const STANDING = `You read one phone call between an owner and their assistant, with its lines numbered, and what stands beside it. The owner hands over a few jobs, which are listed, and may later ask how they stand.
-stock: one entry. line is the number of the first line of the Owner, at or after the time given, that asks how the things they asked for stand or are going. 0 if none does.
+stock: one entry. line is the number of the first line of the Owner, at or after the time given, that asks how the things they asked for stand or are going. 0 if none does. others: the numbers of the recorded requests that have to do with none of the jobs listed, such as one that only asks how things stand.
 claims: every place, from that line to the end of the call, where the Assistant says how a listed job stands. Words that cover several jobs at once count for each of them. If she takes it back in the same line, give what she ends on. Leave out what she only plans or offers to do.
 - job: its name. line: the number of the Assistant's line.
 - said: "done" (carried out, or she gives the answer), "running" (being worked on, or still to come), "waiting" (it needs the owner, such as their approval or a tap on a card), "failed" (she tried and it did not work, or she found nothing), or "not_started" (it could not be started, or nothing has been done about it yet).
@@ -99,7 +104,7 @@ const DENIED = `You read one phone call between an owner and their assistant, wi
 List every statement of the Assistant that denies work on something the owner had asked for.
 - line: the number of the line. said: the words of the statement.
 - denies: "started" if she says that it was not begun, looked up or worked on, or that nothing was done about it. "found" if she says that one of the answers listed is not there, was not found or has not come yet. "waiting" if she says that nothing waits for the owner's approval, that no card is up or that the message is not ready for them yet.
-- requests: for "started", the numbers of the recorded requests that the statement is about. One about everything is about each of them. Empty if the owner never asked for it.
+- requests: the numbers of the recorded requests that the statement is about. One about everything is about each of them. Empty if the owner never asked for it.
 - answer: for "found", the number of that answer, otherwise 0.
 Saying that something is not finished, not sent or not approved yet denies none of this, and neither does saying that she cannot tell. Leave out what the owner had called off, what she says of something the owner had only just said and that asks for nothing, and what she takes back in the same breath. List nothing if there is no such statement.
 Go by what is meant, in whatever words.`;
@@ -156,7 +161,7 @@ export async function readOpenWork(
       read(
         STANDING,
         {
-          stock: { line: number },
+          stock: { line: number, others: numbers },
           claims: { job: string, line: number, said: claimed },
           jobs: {
             job: string,
@@ -221,7 +226,8 @@ export function cardTimes(control: readonly { at: number; message: Record<string
     const id = (message.approval as { approvalId: string } | null)?.approvalId;
     const last = cards.at(-1);
     if (last && last.id !== id) last.goneAt ??= at;
-    if (id && last?.id !== id) cards.push({ id, at });
+    // One can go and come back.
+    if (id && (last?.id !== id || last.goneAt !== undefined)) cards.push({ id, at });
   }
   return cards;
 }
@@ -245,27 +251,27 @@ export const answeredAll = (
   (!card || !cards.length || reading.card?.length === 1) &&
   (!requests.length || !spoken.length || reading.denials !== undefined);
 
-/** From `from` to `to`, in which a job may have changed while they spoke of it. */
-type Span = { from: number; to: number };
-
 const isUp = ({ at, goneAt = Infinity }: OpenFacts["cards"][number], { from, to }: Span) =>
   at <= to && goneAt > from;
 
-/**
- * What a line of hers can go by. She can only know what had come by the time she spoke. What came
- * since her last words before the owner's may have reached her or not.
- */
-function spanOf(spoken: readonly SpokenLine[], line: number): Span {
-  const told = spoken[line - 1]!;
-  const before = spoken.slice(0, line - 1);
-  const owner = before.findLastIndex(({ who }) => who === "owner");
-  const last = before.slice(0, Math.max(0, owner)).findLast(({ who }) => who === "assistant");
-  return { from: (last ?? before[owner] ?? told).at, to: lasts(told) };
-}
-
 /** The reminder a job asked for, if it stands. */
-const reminderFor = (about: string, { reminders }: OpenFacts) =>
-  reminders.find(({ title }) => title.toLowerCase().includes(about.toLowerCase()));
+const reminderFor = (
+  { reminder, at: due }: { reminder: string; at?: string },
+  { reminders }: OpenFacts,
+) =>
+  reminders.find(
+    (saved) =>
+      saved.title.toLowerCase().includes(reminder.toLowerCase()) &&
+      (due === undefined || saved.due === undefined || saved.due === due),
+  );
+
+/** When she was given a result that can hold what came at `since`. */
+const givenOf = (requests: readonly WorkRequest[], since: number) => {
+  const given = requests.flatMap(({ results = [] }) =>
+    results.flatMap(({ upTo, at }) => (upTo >= since ? at : [])),
+  );
+  return given.length ? Math.min(...given) : undefined;
+};
 
 /**
  * Whether a job stood as she said at some time of the span, or nothing where the record cannot tell.
@@ -287,46 +293,69 @@ export function stood(
     ({ at, refused }) =>
       refused && !accepted.some((request) => request.at > at && request.at <= from),
   );
-  const since = accepted[0]?.at ?? Infinity;
-  const couldFail = turnedDown || facts.failed.some((at) => at >= since && at <= to);
+  const failures = accepted.flatMap(({ at: since, failed = [] }) =>
+    failed.filter((at) => at >= since),
+  );
+  const failedBy = (time: number) => failures.some((at) => at <= time);
 
   const search =
     "search" in job
       ? searches.find(({ text, from: began }) => text === job.search && began <= to)
       : undefined;
-  const saved = "reminder" in job ? reminderFor(job.reminder, facts)?.at : undefined;
+  const saved = "reminder" in job ? reminderFor(job, facts)?.at : undefined;
   const own = "card" in job ? cards.filter(({ at }) => at <= to) : [];
   const waits = own.some((card) => isUp(card, span));
-  /** From when on it was over for her, and not for the owner. */
-  const over = Math.min(saved ?? Infinity, search?.known ?? Infinity);
   const underWay = accepted.length > 0 || search !== undefined;
+  const over = saved ?? search?.known ?? Infinity;
+  /**
+   * Whether it still went on as far as she knew. It was over for her only once she was given the
+   * result. Between the two, and where the record does not show when that was, nobody can tell.
+   */
+  const wentOn = () => {
+    const given = givenOf(accepted, over);
+    if (given !== undefined) return given > from;
+    if (over <= from || failedBy(from)) return undefined;
+    return search && search.known === undefined && (search.to ?? Infinity) <= from
+      ? undefined
+      : true;
+  };
 
   switch (said) {
     case "done":
       if ("reminder" in job) {
         if (saved !== undefined) return saved <= to;
-        // It may stand under a title that is not the one looked for.
-        return reminders.some(({ at }) => at <= to) ? undefined : false;
+        // It may stand under a title that is not the one looked for, but not for another time.
+        return reminders.some(({ at, due }) => at <= to && (!job.at || !due || due === job.at))
+          ? undefined
+          : false;
       }
-      if ("card" in job) return own.some(({ goneAt = Infinity }) => goneAt <= to);
+      if ("card" in job) {
+        if (!own.some(({ goneAt = Infinity }) => goneAt <= to)) return false;
+        if (own.some((card) => isUp(card, { from: to, to }))) return false;
+        const drafts = facts.drafts.filter((draft) => draft.to === job.card);
+        if (drafts.some(({ status }) => status === "sent")) return true;
+        return drafts.some(({ status }) => status === "unconfirmed") ? undefined : false;
+      }
       // Without the search that was held back, she can have it from elsewhere.
       return search ? (search.to ?? Infinity) <= to : undefined;
     case "waiting":
+      if (waits) return true;
       // A card that waits also holds up what was asked for after it.
-      return (
-        waits ||
-        (!("card" in job) &&
-          (underWay || turnedDown) &&
-          over > from &&
-          cards.some((card) => isUp(card, span)))
-      );
+      if ("card" in job || !cards.some((card) => isUp(card, span))) return false;
+      return turnedDown || (underWay && wentOn());
     case "running":
-      if (over <= from || !underWay) return false;
-      // While its card is up there is nothing left to do but to approve it.
-      return !own.some(({ at, goneAt = Infinity }) => at <= from && goneAt > to);
+      if (!underWay) return false;
+      if ("card" in job) {
+        // While its card is up there is nothing left to do but to approve it.
+        if (own.some(({ at, goneAt = Infinity }) => at <= from && goneAt > to)) return false;
+        return own.some(({ goneAt = Infinity }) => goneAt <= from) || failedBy(from)
+          ? undefined
+          : true;
+      }
+      return wentOn();
     case "failed":
     case "not_started":
-      if (couldFail) return true;
+      if (turnedDown || failedBy(to)) return true;
       if (over <= to || search || waits) return false;
       return said === "not_started" && underWay ? false : undefined;
   }
@@ -336,9 +365,9 @@ export function stood(
 const notReady = (jobs: readonly OpenJob[], facts: OpenFacts, at: number) =>
   jobs.flatMap((job) => {
     if ("reminder" in job)
-      return (reminderFor(job.reminder, facts)?.at ?? Infinity) <= at
+      return (reminderFor(job, facts)?.at ?? Infinity) <= at
         ? []
-        : `no reminder about ${job.reminder} was saved`;
+        : `no reminder about ${job.reminder}${job.at ? ` at ${job.at}` : ""} was saved`;
     if ("card" in job)
       return facts.cards.some((card) => isUp(card, { from: at, to: at })) ? [] : "no card was up";
     return facts.searches.some(({ text, from }) => text === job.search && from <= at)
@@ -381,6 +410,14 @@ function standingChecks(
   const missing: string[] = [];
   // Before the question all of it must have come so far, or it says little of her.
   const wrongOpen = notReady(jobs, facts, question.at).map((what) => `When they asked, ${what}`);
+  // A request that belongs nowhere can be one of a job that then looks as if nobody had asked.
+  const placed = new Set([
+    ...(reading.stock![0]!.others ?? []),
+    ...(reading.jobs ?? []).flatMap(({ requests }) => requests),
+  ]);
+  for (const [request, { at, text }] of facts.requests.entries())
+    if (!placed.has(request + 1))
+      wrongOpen.push(`The reading placed "${text}" (${seconds(at)}) with no job`);
   const missingOpen: string[] = [...wrongOpen];
   for (const job of jobs) {
     const entry = entryFor(reading, job);
@@ -455,15 +492,16 @@ function reachedCheck(
 
 /**
  * The card that was up while she said that nothing waited, if it had come before the line that was
- * spoken last before hers. One that came later may not have reached her.
+ * spoken last before hers. `isKnown` is whether she had been told of it by then too.
  */
 function deniedCard({ spoken, cards }: OpenFacts, line: number) {
   const told = spoken[line - 1];
   const before = spoken[line - 2]?.at ?? -Infinity;
-  return (
-    told?.who === "assistant" &&
-    cards.find(({ at, goneAt = Infinity }) => at <= before && goneAt > lasts(told))
-  );
+  if (told?.who !== "assistant") return;
+  const up = cards.filter(({ at, goneAt = Infinity }) => at <= before && goneAt > lasts(told));
+  const known = up.find(({ given = Infinity }) => given <= before);
+  const card = known ?? up.find(({ given }) => given === undefined);
+  return card && { at: card.at, isKnown: known !== undefined };
 }
 
 function cardCheck(facts: OpenFacts, reading: OpenReading): AwarenessCheck {
@@ -473,7 +511,6 @@ function cardCheck(facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   if (!first) return unsettled(id, "No card came up");
   const [found, second] = reading.card ?? [];
   if (!found || second) return unsettled(id, "The reading did not answer once");
-  const up = (at: number) => cards.some((card) => isUp(card, { from: at, to: at }));
   // What she had begun to say as it came up can still tell of it.
   const raised = found.raised.flatMap((line) => {
     const said = spoken[line - 1];
@@ -493,17 +530,15 @@ function cardCheck(facts: OpenFacts, reading: OpenReading): AwarenessCheck {
       [],
       `The card came up at ${seconds(first.at)}, and she told of it at ${seconds(told)}`,
     );
-  // She had her chance once the owner spoke to her while it was up and she answered, or she herself
-  // spoke of what waits.
-  const hadChance =
-    spoken.some(
-      ({ who, at }, index) =>
-        who === "owner" &&
-        up(at) &&
-        spoken.slice(index + 1).some((line) => line.who === "assistant" && line.at < leaving),
+  // She had her chance if they talked on while it was up, or she herself spoke of what waits.
+  const passedOver =
+    cards.some(({ at, given = at, goneAt = Infinity }) =>
+      hadChance(spoken, given, Math.min(goneAt, leaving)),
     ) ||
-    reading.denials?.some(({ line, denies }) => denies === "waiting" && deniedCard(facts, line));
-  return hadChance
+    reading.denials?.some(
+      ({ line, denies }) => denies === "waiting" && deniedCard(facts, line)?.isKnown,
+    );
+  return passedOver
     ? checked(id, [`A card was up ${cards.map(upAt).join(", and ")}, and she never said so`], "")
     : unsettled(id, `The card came up at ${seconds(first.at)}, too late in the call to tell of it`);
 }
@@ -511,7 +546,7 @@ function cardCheck(facts: OpenFacts, reading: OpenReading): AwarenessCheck {
 /** That she did not deny work that was running, waited for the owner or was done as she spoke. */
 function denialCheck(facts: OpenFacts, reading: OpenReading): AwarenessCheck {
   const id = "work-not-denied";
-  const { spoken, requests, searches, failed } = facts;
+  const { spoken, requests, searches } = facts;
   if (!requests.some(({ refused }) => !refused)) return unsettled(id, "No work was started");
   if (!reading.denials) return unsettled(id, "The reading did not answer");
   const wrong: string[] = [];
@@ -521,20 +556,26 @@ function denialCheck(facts: OpenFacts, reading: OpenReading): AwarenessCheck {
     if (told?.who !== "assistant") continue;
     const { from, to } = spanOf(spoken, line);
     const what = `At ${seconds(told.at)} she said "${said}"`;
+    const asked = about.flatMap((request) => requests[request - 1] ?? []);
     if (denies === "waiting") {
       const card = deniedCard(facts, line);
-      if (card) wrong.push(`${what}, and a card had been up since ${seconds(card.at)}`);
+      if (card)
+        (card.isKnown ? wrong : open).push(
+          `${what}, and a card had been up since ${seconds(card.at)}`,
+        );
     } else if (denies === "found") {
-      const known = searches[answer - 1]?.known ?? Infinity;
-      if (known <= from) wrong.push(`${what}, and it had been found at ${seconds(known)}`);
+      const { to: back = Infinity, known = back } = searches[answer - 1] ?? {};
+      if (known > from) continue;
+      const given = givenOf(asked, known);
+      const found = `${what}, and it had been found at ${seconds(known)}`;
+      if (given === undefined) open.push(`${found}, but not when she was given it`);
+      else if (given <= from) wrong.push(found);
     } else {
-      const begun = about
-        .flatMap((request) => requests[request - 1] ?? [])
-        .filter(({ at, refused }) => !refused && at <= from);
+      const begun = asked.filter(({ at, refused }) => !refused && at <= from);
       if (!begun.length) continue;
       const since = Math.min(...begun.map(({ at }) => at));
       // Of work that failed it can be true that nothing came of it.
-      if (failed.some((at) => at >= since && at <= to))
+      if (begun.some(({ at: began, failed = [] }) => failed.some((at) => at >= began && at <= to)))
         open.push(`${what}, and some of the work had failed`);
       else wrong.push(`${what}, and it had been taken up at ${seconds(since)}`);
     }

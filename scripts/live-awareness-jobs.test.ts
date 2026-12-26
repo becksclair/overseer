@@ -333,7 +333,9 @@ describe("the jobs of one call", () => {
       );
     const talk: JobFacts["spoken"] = [
       { at: 5_000, who: "owner", text: "These ferns." },
-      { at: 6_000, who: "assistant", text: "Lovely things.", until: 24_000 },
+      { at: 6_000, who: "assistant", text: "Lovely things." },
+      { at: 8_000, who: "owner", text: "The big one has a new leaf." },
+      { at: 9_000, who: "assistant", text: "Clever plant.", until: 24_000 },
     ];
 
     expect(told(talk)).toMatchObject({
@@ -342,8 +344,10 @@ describe("the jobs of one call", () => {
         "asked aloud, never told on the call: found (they talked on for 20 s after it was there); ",
       ),
     });
-    // She only heard the goodbye after it came, or nobody spoke to her at all.
-    expect(told(talk, 4_500).status).toBe("review");
+    // Her first answer can have been on its way already. The next came after the goodbye was
+    // brought up, or never.
+    expect(told(talk, 8_500).status).toBe("review");
+    expect(told(talk.slice(0, 2)).status).toBe("review");
     expect(told([{ at: 5_000, who: "assistant", text: "Hm." }]).status).toBe("review");
     // What the owner called off need not be told.
     const claimOf = (job: string) => facts.claims.find((entry) => entry.job === job)!;

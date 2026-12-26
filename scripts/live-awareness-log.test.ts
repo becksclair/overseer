@@ -2,8 +2,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import {
-  failedRuns,
+  cardGiven,
   isThinking,
+  resultGiven,
   searchedBy,
   standbyChecks,
   waitsOnlyForOwner,
@@ -19,20 +20,125 @@ const entry = (at: number, type: string, more: Partial<LogEntry> = {}): LogEntry
   ...more,
 });
 
+const request = (at: number, providerCallId: string, more: Partial<LogEntry> = {}) =>
+  entry(at, "request", {
+    session: "this-call",
+    name: "delegate_to_operator",
+    providerCallId,
+    instruction: `Do ${providerCallId}.`,
+    ...more,
+  });
+const onThisCall = (log: LogEntry[], ledger: Parameters<typeof workRequests>[1] = []) =>
+  workRequests(log, ledger, "this-call");
+
+const failedRequest = (at: number, providerCallId: string, message: string) =>
+  entry(at, "request.failed", { session: "this-call", providerCallId, error: { message } });
+const lostReceipt = (status: string) => `The ${status} acknowledgement did not reach the call`;
+
 test("a request counts for its own call, and one that was turned down says so", () => {
-  const request = (at: number, providerCallId: string, session = "this-call") =>
-    entry(at, "request", { session, providerCallId, instruction: `Do ${providerCallId}.` });
   const log = [
     request(1_000, "a"),
     request(2_000, "b"),
-    entry(2_100, "request.failed", { session: "this-call", providerCallId: "b" }),
-    request(3_000, "c", "another"),
+    failedRequest(2_100, "b", "Operator is waiting for an approval"),
+    request(3_000, "c", { session: "another" }),
+    // Only the receipt was lost, and it says what became of the request.
+    request(4_000, "d"),
+    failedRequest(4_100, "d", lostReceipt("steer_accepted")),
+    request(5_000, "e"),
+    failedRequest(5_100, "e", lostReceipt("steer_refused")),
+    request(6_000, "f"),
+    failedRequest(6_100, "f", lostReceipt("steer_unconfirmed")),
   ];
 
-  expect(workRequests(log, "this-call", START)).toEqual([
-    { at: 1_000, text: "Do a.", refused: false },
-    { at: 2_000, text: "Do b.", refused: true },
+  expect(onThisCall(log)).toMatchObject([
+    { at: START + 1_000, text: "Do a.", refused: false, failed: [] },
+    { at: START + 2_000, text: "Do b.", refused: true },
+    { text: "Do d.", refused: false, failed: [] },
+    { text: "Do e.", refused: true },
+    { text: "Do f.", refused: false, failed: [START + 6_000] },
   ]);
+});
+
+/** Two pieces of work. The first has a worker and an addition, and its result came at 9 s. */
+const twoJobs = [
+  request(1_000, "one"),
+  entry(1_100, "brain.action", { task: "main-1", text: "Do one." }),
+  entry(1_200, "brain.run_start", { task: "main-1" }),
+  entry(1_300, "model.start", { task: "main-1", request: 1 }),
+  entry(1_400, "subagent.spawn", { task: "main-1", agentId: "ag" }),
+  request(3_000, "more", { name: "steer_operator" }),
+  // A word to keep her company, and the receipt for the addition. Neither is a result.
+  entry(4_000, "told", { kind: "commentary", delegationId: "one", sent: true }),
+  entry(4_100, "told", { kind: "commentary", delegationId: "more", sent: true }),
+  entry(7_000, "model.start", { task: "main-1", request: 2 }),
+  entry(8_000, "brain.run_end", { task: "main-1", outcome: "completed" }),
+  entry(8_500, "told", { kind: "commentary", delegationId: "one", sent: false }),
+  entry(9_000, "told", { kind: "commentary", delegationId: "one", sent: true }),
+  request(10_000, "two"),
+  entry(10_100, "brain.action", { task: "main-2", text: "Do two." }),
+];
+
+test("a request has the result of the work it belongs to, written when it was", () => {
+  const results = [{ upTo: START + 7_000, at: START + 9_000 }];
+
+  expect(onThisCall(twoJobs)).toMatchObject([
+    { text: "Do one.", results },
+    { text: "Do more.", results },
+    { text: "Do two.", results: [] },
+  ]);
+});
+
+const end = (outcome: string, more: Partial<LogEntry>) =>
+  entry(11_000, "brain.run_end", { outcome, ...more });
+
+const failuresWith = (log: LogEntry[], ledger: Parameters<typeof workRequests>[1] = []) =>
+  onThisCall([...twoJobs, ...log], ledger).map((each) => each.failed);
+
+test("work that failed is a failure of what asked for it alone", () => {
+  const at = [START + 11_000];
+
+  expect(failuresWith([end("failed", { task: "main-2" })])).toEqual([[], [], at]);
+  expect(failuresWith([end("failed", { task: "sub", thread: "subagent:ag" })])).toEqual([
+    at,
+    at,
+    [],
+  ]);
+  expect(failuresWith([end("cancelled", { task: "main-2" })])).toEqual([[], [], []]);
+  expect(
+    failuresWith(
+      [],
+      [
+        { type: "TaskAccepted", at: START + 1_050, taskId: "first" },
+        { type: "TaskAccepted", at: START + 10_050, taskId: "second" },
+        { type: "TaskFailed", at: START + 11_000, taskId: "second" },
+      ],
+    ),
+  ).toEqual([[], [], at]);
+});
+
+test("a result was given to her voice when it went out for the request that began its task", () => {
+  const ledger = [{ type: "TaskAccepted", at: START + 1_050, taskId: "first" }];
+  const given = (taskId: string, at: number) =>
+    resultGiven(twoJobs, ledger, "this-call", { taskId, at: START + at });
+
+  expect(given("first", 8_100)).toBe(START + 9_000);
+  expect(given("first", 9_100)).toBeUndefined();
+  expect(given("another", 8_100)).toBeUndefined();
+});
+
+const word = (at: number, more: Partial<LogEntry>) =>
+  entry(at, "told", { session: "this-call", kind: "thinking", sent: true, ...more });
+
+test("her voice was told of a card with the next word about work", () => {
+  const log = [
+    word(1_000, { task: "main" }),
+    word(3_000, {}),
+    word(4_000, { task: "main", sent: false }),
+    word(5_000, { task: "main" }),
+  ];
+
+  expect(cardGiven(log, "this-call", START + 2_000)).toBe(START + 5_000);
+  expect(cardGiven(log, "this-call", START + 6_000)).toBeUndefined();
 });
 
 test("a search was known once the worker that made it was done", () => {
@@ -50,13 +156,6 @@ test("a search was known once the worker that made it was done", () => {
   expect(searchedBy(log, search)).toBe(START + 25_000);
   expect(searchedBy(log.slice(0, 3), search)).toBeUndefined();
   expect(searchedBy(log, { from: search.from })).toBeUndefined();
-});
-
-test("only a run that failed is a failure", () => {
-  const log = ["completed", "failed", "cancelled"].map((outcome, index) =>
-    entry(index, "brain.run_end", { outcome }),
-  );
-  expect(failedRuns(log)).toEqual([START + 1]);
 });
 
 const main = { task: "main" };
@@ -159,16 +258,23 @@ const page = (
 const told = (at: number, delegationId: string) =>
   entry(at, "told", { kind: "commentary", delegationId });
 const awake = (
-  ...[seen, log, line, wanted = true]: [
+  ...[seen, log, line, wanted = true, sent = []]: [
     ReturnType<typeof page>,
     LogEntry[],
     "live" | "rehearsal",
     boolean?,
+    Parameters<typeof standbyChecks>[2]?,
   ]
 ) =>
-  standbyChecks(seen, log, { line, startedAt: START, wanted }).map(
+  standbyChecks(seen, log, sent, { line, startedAt: START, wanted }).map(
     ({ status, detail }) => `${status}: ${detail}`,
   );
+
+const out = (at: number, delegationId: string | null) => ({
+  at: START + at,
+  kind: "commentary",
+  delegationId,
+});
 
 test("a line that goes to standby with a handoff open is shown, and in rehearsal fails", () => {
   const slept = page(
@@ -184,6 +290,12 @@ test("a line that goes to standby with a handoff open is shown, and in rehearsal
 
   expect(awake(slept, log, "rehearsal", false)).toEqual([`fail: ${detail}`]);
   expect(awake(slept, log, "live", false)).toEqual([`review: ${detail}`]);
+  // What really went out decides: the first commentary with the ID, whatever came later.
+  const concluded = [out(8_000, "one"), out(60_000, "one")];
+  expect(awake(slept, log, "rehearsal", false, concluded)).toEqual([]);
+  const without = [out(8_000, null), out(60_000, "one")];
+  expect(awake(slept, log.slice(0, 1), "rehearsal", false, without)).toEqual([`fail: ${detail}`]);
+
   // Once it was concluded, the line may sleep.
   expect(awake(slept, log.slice(0, 1), "rehearsal", false)).toEqual([]);
 });
