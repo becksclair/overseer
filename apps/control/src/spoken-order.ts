@@ -57,6 +57,20 @@ function readLeg(database: Database, sessionId: string, id: string): Leg | null 
   return { ...times, firstLater, zeroMs };
 }
 
+/**
+ * When a spoken turn began, at the latest, as time in milliseconds. One of a leg that has no usage
+ * recorded began before it was recorded, and no more is known.
+ */
+export function voiceStarts(database: Database, sessionId: string) {
+  const legs = new Map<string, Leg | null>();
+  return (eventId: string, recordedAt: string): number => {
+    const id = voiceTurnLeg(eventId);
+    if (id !== undefined && !legs.has(id)) legs.set(id, readLeg(database, sessionId, id));
+    const leg = id === undefined ? undefined : legs.get(id);
+    return leg ? leg.zeroMs + startOf(eventId) : Date.parse(recordedAt);
+  };
+}
+
 type ShownTurns = {
   cleared?: Pick<Cleared, "hides"> | undefined;
   /** Whether what the owner typed counts as a turn, for a reader that is given it as well. */

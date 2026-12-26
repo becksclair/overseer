@@ -26,6 +26,7 @@ import {
 } from "./whatsapp-awareness.ts";
 import { localClock } from "./owner-clock.ts";
 import { VoiceScenes } from "./voice-scenes.ts";
+import { describeWait } from "./waited-message.ts";
 import { mediaMime } from "./display-assets.ts";
 import {
   notShown,
@@ -2211,6 +2212,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         options.onError?.(error);
       }
     };
+  };
+  /** For a request that the owner typed: which replies they did not have yet when they wrote it. */
+  const waitOf = (task: TaskDispatch) => {
+    if (task.transcriptTail || ledger.delegationForTask(task.sessionId, task.taskId)) return;
+    try {
+      return describeWait(ledger.database, task, {
+        withElsewhere: canPeekContext(task.sessionId),
+        timeZone: options.ownerClock?.timeZone,
+      });
+    } catch (error) {
+      options.onError?.(error);
+    }
   };
   /** Whether what was said in this session may be summarized: the owner's, and not kept private. */
   const mayBriefSession = (sessionId: string) => {
@@ -5486,20 +5499,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   `${claimed.sessionId}/${foregroundTools.scope.threadGeneration}`,
                 )
               : undefined;
+          const isTold =
+            driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup;
+          const hostNote = [pluginDeltaCue, isTold && waitOf(claimed)].filter(Boolean).join("\n\n");
           const cued =
-            pluginDeltaCue && baseAction.kind === "prompt"
-              ? { ...baseAction, hostNote: pluginDeltaCue }
-              : baseAction;
+            hostNote && baseAction.kind === "prompt" ? { ...baseAction, hostNote } : baseAction;
           // Outside `background`, whose presence also decides how the task is prepared above.
           let news: ReturnType<typeof newsForOperator>;
           const readNews =
             driverOf(operator.target) === "brain" && foregroundTools && !lookup
               ? () => (news = newsForOperator(claimed.sessionId, currentTrustTier === "owner"))
               : undefined;
-          const readSaid =
-            driverOf(operator.target) === "brain" && currentTrustTier === "owner" && !lookup
-              ? saidElsewhere(claimed)
-              : undefined;
+          const readSaid = isTold ? saidElsewhere(claimed) : undefined;
           try {
             const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
               ? inline

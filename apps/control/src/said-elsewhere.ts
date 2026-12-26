@@ -160,7 +160,7 @@ const HANDLE = /^said_([0-9a-z]{1,12})_([0-9a-z]{1,12})(?:_([0-9a-z]{1,12})_([\w
 export const isSaidHandle = (pointerId: string) => HANDLE.test(pointerId);
 
 const formats = new Map<string, { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }>();
-function clockIn(timeZone: string | undefined) {
+export function clockIn(timeZone: string | undefined) {
   const key = timeZone ?? "";
   let format = formats.get(key);
   if (!format) {
@@ -249,7 +249,7 @@ const STATE_NOTES = {
   cancelled: " (This request was cancelled.)",
 };
 
-const isShared = (database: Database) =>
+export const isShared = (database: Database) =>
   isSharedEvent("e", "leg", (hidden) => KEEPS_TASK_OUT_OF_RECAPS(database, hidden));
 
 type Watched = Pick<SharedTurn["event"], "sequence" | "eventId" | "type" | "taskId"> & {
@@ -539,7 +539,7 @@ class Newest {
 }
 
 /** The conversation that a session may read. The work on an objective is no part of it. */
-function conversationOf(database: Database, readerId: string): string | undefined {
+export function conversationOf(database: Database, readerId: string): string | undefined {
   const conversationId = readableConversation(database, readerId);
   if (conversationId === undefined) return;
   const isObjective = database
@@ -549,7 +549,7 @@ function conversationOf(database: Database, readerId: string): string | undefine
 }
 
 /** The legs that share what was said in them, the one with the latest event first. */
-const readLegs = (database: Database, conversationId: string): Leg[] =>
+export const readLegs = (database: Database, conversationId: string): Leg[] =>
   database
     .query<Leg, [string]>(`
       SELECT s.session_id AS sessionId, s.android_device_id IS NOT NULL AS isPhone,
