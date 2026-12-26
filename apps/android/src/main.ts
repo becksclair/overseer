@@ -1167,11 +1167,12 @@ const presentCaption = createCaptionPresenter((label) => {
 const assetOrigin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
 const assetUrl = (id: string, sessionId?: string) =>
   `${assetOrigin}/${encodeURIComponent(sessionId ?? "")}/${encodeURIComponent(id)}`;
+/** Settings covers the chat. */
+const isChatInView = () =>
+  chatDrawer.dataset.open === "true" && !document.documentElement.dataset.panel;
 const seenReporter = createSeenReporter({
   showing: () =>
-    document.visibilityState === "visible" &&
-    chatDrawer.dataset.open === "true" &&
-    chatTimeline.atLatest(),
+    document.visibilityState === "visible" && isChatInView() && chatTimeline.atLatest(),
   async report(sessionId, throughSequence) {
     if (!thread.ready) return false;
     if (sessionId === thread.identity?.sessionId)
@@ -1182,14 +1183,13 @@ const seenReporter = createSeenReporter({
 });
 const attention = createAttentionReporter({
   isHere: () => document.visibilityState === "visible",
-  cards: () =>
-    chatDrawer.dataset.open === "true" && !document.documentElement.dataset.panel
-      ? [...ownCards(), ...ownerCards.shown().cards]
-      : [],
+  cards: () => (isChatInView() ? [...ownCards(), ...ownerCards.shown().cards] : []),
   send: sendControl,
 });
-// Settings covers the cards.
-document.addEventListener("overseer-panel-change", () => attention.check());
+document.addEventListener("overseer-panel-change", () => {
+  seenReporter.check();
+  attention.check();
+});
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
   composer: taskForm,

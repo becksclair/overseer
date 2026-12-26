@@ -47,6 +47,8 @@ export function installDesktop(data) {
       window.dispatchEvent(new Event("focus"));
     },
     openAlert: (target) => listeners["alerts.onOpen"](target),
+    /** The owner locks the computer, or unlocks it. The window keeps the focus. */
+    lock: (isLocked) => listeners["screen.onLockChange"](isLocked),
     /** The computer sleeps, and wakes up again. */
     background: () => qa.drop(),
     foreground: () => qa.restore(),
@@ -944,4 +946,66 @@ export async function provePatience(page) {
   for (let second = 0; second < 11; second++) await page.clock.runFor(1_000);
   await aside.getByText("Overseer is out of reach right now.").waitFor();
   assert.equal(await page.locator("#task-form textarea").inputValue(), "/btw Is it far?");
+}
+
+/**
+ * The app says that the owner saw a result only if it was in front of them. Otherwise their other
+ * devices would stay silent about it. What came meanwhile counts once they are back.
+ */
+export async function proveSeen(page, { closeSettings }) {
+  await page.clock.install();
+  await page.reload();
+  await connectsIn(page, 1);
+  const passes = (ms = 200) => page.clock.runFor(ms);
+  const isSeen = async (sequence) => {
+    await passes();
+    return page.evaluate(
+      (wanted) =>
+        window.qaCall.sent.some(
+          ({ type, payload }) =>
+            type === "ClientAck" && payload.seen && payload.throughSequence >= wanted,
+        ),
+      sequence,
+    );
+  };
+  const arrives = async (text) => {
+    const sequence = await page.evaluate(async (said) => {
+      let arrived;
+      const { receive } = window.qaCall;
+      window.qaCall.receive = (message) => {
+        arrived = message.event?.sequence ?? arrived;
+        receive(message);
+      };
+      await window.qaCall.event("AssistantTurnFinal", { turnId: said, text: said });
+      window.qaCall.receive = receive;
+      return arrived;
+    }, text);
+    const row = page.locator(".chat-timeline").getByText(text).first();
+    await row.waitFor({ state: "attached" });
+    return sequence;
+  };
+  await page.mouse.move(300, 300);
+  assert(await isSeen(await arrives("In front of the owner")), "What is in view is seen");
+
+  const tell = (type) => page.evaluate((name) => window.dispatchEvent(new Event(name)), type);
+  const away = {
+    "another app is in front": [() => tell("blur"), () => tell("focus")],
+    "Settings covers the chat": [
+      () => page.getByRole("button", { name: "Settings", exact: true }).click(),
+      closeSettings,
+    ],
+    "nobody touches the computer": [() => passes(61_000), () => page.mouse.move(310, 310)],
+    "the screen is locked": [
+      () => page.evaluate(() => window.qaCall.lock(true)),
+      () => page.evaluate(() => window.qaCall.lock(false)),
+    ],
+  };
+  for (const [what, [leave, comeBack]] of Object.entries(away)) {
+    await leave();
+    await passes();
+    const sequence = await arrives(`Came while ${what}`);
+    assert.equal(await isSeen(sequence), false, `Not seen while ${what}`);
+    await comeBack();
+    assert(await isSeen(sequence), `Seen after ${what}`);
+  }
 }

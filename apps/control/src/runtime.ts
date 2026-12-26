@@ -4906,7 +4906,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
       : undefined,
     callActive: isCallUp,
-    appConnected: (sessionId) => service.appConnected(sessionId),
+    mayBeSeen: (sessionId) => service.mayBeSeen(sessionId),
     workers: (sessionId, jobId) => {
       const generation = ledger.operatorGeneration(sessionId)?.threadGeneration;
       return generation !== undefined && options.brainSubagents
@@ -9161,7 +9161,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
           // The owner can leave the app at any time, and the work goes on without them.
-          if (command.source === "android" && isPrivateConversation(command.sessionId))
+          if (isPrivateConversation(command.sessionId))
             jobAlerts.track(command.sessionId, pending.taskId);
           if (pending.state === "queued") {
             await makeWay();

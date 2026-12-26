@@ -51,8 +51,8 @@ type JobAlertsOptions = {
   judge?: (input: Parameters<JobJudge>[0], commandId: string) => ReturnType<JobJudge>;
   /** Whether a call of this conversation is up, starting or reconnecting. */
   callActive: (sessionId: string) => boolean;
-  /** Whether an app has this conversation open now. */
-  appConnected: (sessionId: string) => boolean;
+  /** Whether an open app shows this conversation, so that it can still report it as seen. */
+  mayBeSeen: (sessionId: string) => boolean;
   workers: (sessionId: string, taskId: string) => JobWorkers;
   onError?: (error: unknown) => void;
   seenWaitMs?: number;
@@ -60,10 +60,10 @@ type JobAlertsOptions = {
 };
 
 /**
- * Puts the outcome of a job that the owner delegated by voice, or typed on their phone or tablet,
- * into the phone inbox, from where it alerts a locked phone, unless they were given it on the call
- * or on a screen. A job is checked only once no call is up, because until then it can still be told
- * there. What it asks them meanwhile is left to `CardAlerts`.
+ * Puts the outcome of a job that the owner delegated by voice, or typed on any device, into the
+ * phone inbox, from where it alerts a locked phone, unless they were given it on the call or on a
+ * screen. A job is checked only once no call is up, because until then it can still be told there.
+ * What it asks them meanwhile is left to `CardAlerts`.
  */
 export class JobAlerts {
   readonly #database: Database;
@@ -87,7 +87,7 @@ export class JobAlerts {
     }, this.options.startDelayMs ?? START_DELAY_MS);
   }
 
-  /** The owner delegated a job on their own voice call, or typed it on their phone or tablet. */
+  /** The owner delegated a job on their own voice call, or typed it on any device. */
   track(sessionId: string, taskId: string): void {
     this.#database.run(
       "INSERT OR IGNORE INTO job_alerts (task_id, session_id, created_at) VALUES (?, ?, ?)",
@@ -306,7 +306,7 @@ export class JobAlerts {
   async #wasSeen({ task_id, session_id }: JobRow, sequence: number): Promise<boolean> {
     const seen = () => this.#seenThrough(task_id) >= sequence;
     const deadline = Date.now() + (this.options.seenWaitMs ?? SEEN_WAIT_MS);
-    while (!seen() && !this.#closed && this.options.appConnected(session_id)) {
+    while (!seen() && !this.#closed && this.options.mayBeSeen(session_id)) {
       const left = deadline - Date.now();
       if (left <= 0) break;
       await this.#pause(left);

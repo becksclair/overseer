@@ -332,6 +332,14 @@ if (regionOverlay) {
       set: (input: { mode: "local" | "remote"; url?: string; token?: string }) =>
         ipcRenderer.invoke("connection-preference-set", input),
     },
+    screen: {
+      onLockChange: (listener: (isLocked: boolean) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, isLocked: boolean) =>
+          listener(isLocked);
+        ipcRenderer.on("screen-lock-changed", handler);
+        return () => ipcRenderer.removeListener("screen-lock-changed", handler);
+      },
+    },
     alerts: {
       onOpen: (listener: (target: import("./desktop-alerts.ts").AlertTarget) => void) => {
         const handler = (

@@ -493,7 +493,7 @@ async function handedOn() {
       return { told: false, stands: "done" };
     },
     callActive: () => false,
-    appConnected: () => false,
+    mayBeSeen: () => false,
     workers: () => workers,
     onError: (error) => {
       throw error;

@@ -7091,6 +7091,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
     /** Whether an app has this conversation open now. */
     appConnected: (sessionId: string) =>
       [...clients.values()].some((data) => data.sessionId === sessionId),
+    /** Whether any open app shows this part of the conversation, also one with a part of its own. */
+    mayBeSeen: (sessionId: string) =>
+      [...clients.values()].some((data) => {
+        if (data.sessionId === sessionId) return true;
+        const reader = conversationReader(data);
+        return reader && options.conversation?.readThrough(reader, sessionId, 0) !== undefined;
+      }),
     attachments,
     snapshots,
     watchRules,

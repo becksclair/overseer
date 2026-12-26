@@ -321,6 +321,10 @@ interface Window {
       }>;
       set(input: { mode: "local" | "remote"; url?: string; token?: string }): Promise<Availability>;
     };
+    screen: {
+      /** The owner locked the computer or it went to sleep, or it was unlocked. */
+      onLockChange(listener: (isLocked: boolean) => void): () => void;
+    };
     alerts: {
       /** The owner clicked a notification. */
       onOpen(listener: (target: import("./desktop-alerts.ts").AlertTarget) => void): () => void;

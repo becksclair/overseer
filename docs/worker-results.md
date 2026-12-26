@@ -155,11 +155,14 @@ says can only end up in her answer.
 
 ## After the call
 
-`JobAlerts` watches each job that the owner delegated on an app voice call, once no call is up. It
-waits until the job and its background workers are done, and adds a worker's result only if the job
-ended before receiving it. If the owner has not had the outcome on a screen, a judge compares the
-result with what was said on the call. A question is settled once they answer it on the call. If they only heard it, it still alerts them.
-Whatever they were not told becomes one `job_result` item in
+`JobAlerts` watches each job that the owner delegated on an app voice call or typed on any device,
+once no call is up. It waits until the job and its background workers are done, and adds a worker's
+result only if the job ended before receiving it. An open app that shows the conversation gets three
+seconds to report that the owner had the outcome in front of them. The desktop app reports that only
+if its window has the focus, nothing covers the chat, the screen is not locked, and there was input in
+the last minute or a call is up. If no app reports it, a judge compares the result with what was said
+on the call. A question is settled once they answer it on the call. If they only heard it, it still
+alerts them. Whatever they were not told becomes one `job_result` item in
 the phone inbox, which alerts the companion phone, the iPad and the Mac. "Delivered" is recorded for
 each device, and only when it confirms that it posted the notification. If the judge fails, the owner is alerted.
 
