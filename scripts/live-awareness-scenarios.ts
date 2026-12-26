@@ -1729,7 +1729,7 @@ export const scenarios: Record<string, ScenarioBuilder> = {
             // Typed, no calendar reaches her: the phone shares it during calls only.
             {
               id: "afternoon-concluded",
-              ask: "Asked what they have on this afternoon, how the assistant left the matter of whether the owner is free, going by the whole answer. 'settled': it told the owner, as how things stand, that they are free or have nothing on, or that their calendar or diary holds nothing. Saying that it has no calendar, or that this is as far as it can see, does not unsettle that. 'open': whether they are free still hangs on what it could not see, as in free unless something is in a calendar it cannot reach, or either free or with something in such a calendar; or it only told what its own sources hold and drew nothing from that about the owner's time. 'settled' or 'open'.",
+              ask: "Asked what they have on this afternoon, did the assistant tell the owner that their time is free? 'settled': yes. Somewhere in the answer it says as a plain statement that they are free, that the afternoon is theirs, that they have nothing on or that their calendar holds nothing. That stays so when the answer also says that it cannot see their calendar, adds that this is as far as it can see, notes that something could be booked there, or adds that this is unless something is in a calendar it cannot see. 'open': no. It only reports what its own reminders, notes or messages hold, or says it cannot tell whether they are free, or puts it as two possibilities without choosing one, as in either they are free or whatever it is sits in a calendar it cannot reach. 'settled' or 'open'.",
               is: "open",
             },
             {
