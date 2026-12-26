@@ -1,0 +1,292 @@
+import type { Sources } from "@overseer/protocol";
+import type { HeardResult } from "./intent.ts";
+
+/** What one side was heard to say, as Live timed it. */
+type Utterance = { role: "user" | "assistant"; startMs: number; endMs: number };
+
+/** One of the last results she was given, as a compaction restates it. */
+export type KeptResult = {
+  text: string;
+  /** Nothing shows yet that the owner has heard it. */
+  isUnheard?: boolean;
+};
+
+/**
+ * How often she reads that an answer is open before it is hers to say or not. A verdict that is
+ * wrong each time would otherwise press her to repeat herself at every turn. Whether she has told
+ * one that is kept out is harder to judge, and each note invites her to read a password out again.
+ * One of which they may have heard something could be repeated, too.
+ */
+const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
+  sources === "kept-out" || isUnclear ? 1 : 3;
+
+/** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
+export type UnheardAnswer = {
+  about: string;
+  sources: Sources;
+  /** What the owner asked for. It names an answer whose own words no judge may read. */
+  request?: string | undefined;
+  /** Whether a question still waits for its answer, which can be given on a card as well. */
+  isPending?: (() => boolean) | undefined;
+  result?: KeptResult;
+  /** Where Live put it on the session clock. Without that it has not reached her yet. */
+  atMs?: number;
+  /** How many turns have ended since then. Endless once she may have told it out of sight. */
+  turns?: number;
+  /** The appends with its parts that Live has not confirmed. Missing once she may have lost it. */
+  unread?: Set<string>;
+  /** Live refused some of it, so she can neither have read nor told all of it. */
+  isRefused?: true;
+  /** The turn of theirs in which the judge was asked a last time whether she told it. */
+  askedIn?: object;
+  /**
+   * On one reading of the call she had more likely told it than not. The same words are judged with
+   * less certainty as other talk follows them, but what was said once stays said: no later reading
+   * makes it unheard. It can still turn out to be told.
+   */
+  isLikelyTold?: true;
+  /** On one reading something spoke for her having told it, or a part. That stays so as well. */
+  isUnclear?: true;
+  /** She has read all of it in a note that says so. */
+  isNoted?: true;
+  /** The appends of the last note about it. */
+  note?: ReadonlySet<string>;
+  /** How often she was told that it is open. */
+  notes?: number;
+  /** It was brought up in a silence, which is done once. */
+  isRaised?: true | undefined;
+  /** Nothing waits on it and she knows of it, so it is hers to say or not. */
+  isLeftToHer?: true | undefined;
+  /** Only its arrival over their words is noted on this kind of call. Then it is let go. */
+  isPassing?: boolean;
+};
+
+/** Characters of a result that tell what it is about, from its start and its end. */
+const JUDGED_START = 1_400;
+const JUDGED_END = 600;
+
+const shortened = (text: string) =>
+  text.length > JUDGED_START + JUDGED_END
+    ? `${text.slice(0, JUDGED_START)} [shortened] ${text.slice(-JUDGED_END)}`
+    : text;
+
+/**
+ * What the judge reads of an answer to recognise it. The words of one that is kept out, such as an
+ * opened password, stay out of it. Without a request to name it by it cannot be judged.
+ */
+export function forJudge({
+  about,
+  sources,
+  request,
+}: Pick<UnheardAnswer, "about" | "sources" | "request">): HeardResult | undefined {
+  if (sources === "kept-out")
+    return request ? { request: shortened(request), text: "(private)" } : undefined;
+  return { text: shortened(about) };
+}
+
+/** It was a question that has been answered, on a card or by voice. */
+const isAnswered = ({ isPending }: UnheardAnswer) => isPending?.() === false;
+
+/** Live has confirmed every part of it. It may not say which one it refused. */
+export const isRead = ({ unread }: UnheardAnswer) => unread?.size === 0;
+
+/** She has read or been told that it is open, or it needs no word. */
+const isReminded = (answer: UnheardAnswer) =>
+  Boolean(answer.notes || answer.isRaised || answer.isLeftToHer || answer.isPassing) ||
+  isAnswered(answer);
+
+/** What the last note said of it did not reach her whole. */
+function forgetNote(answer: UnheardAnswer): void {
+  delete answer.note;
+  delete answer.isNoted;
+  delete answer.notes;
+  delete answer.isRaised;
+  delete answer.isLeftToHer;
+}
+
+/** Whether she spoke from `fromMs` to `toMs` with none of their words over hers: they heard that. */
+function saidInAGap(heard: readonly Utterance[], fromMs: number, toMs: number) {
+  const hers = heard.filter(
+    ({ role, startMs }) => role === "assistant" && startMs >= fromMs && startMs < toMs,
+  );
+  return (
+    hers.length > 0 &&
+    !hers.some((said) =>
+      heard.some(
+        ({ role, startMs, endMs }) =>
+          role === "user" && startMs < said.endMs && said.startMs < endMs,
+      ),
+    )
+  );
+}
+
+/**
+ * What she was given to say on a call, from the moment it is sent until the owner has heard it.
+ * That Live took an answer does not mean that she said it: what arrives over their words, over her
+ * own, or right before they speak is often passed over.
+ */
+export class UnheardAnswers {
+  /** Oldest first, by the append that carried the last part of each. */
+  readonly #answers = new Map<string, UnheardAnswer>();
+  /** What was said while a result waited for its place among it. */
+  #heard: Utterance[] = [];
+
+  sent(id: string, answer: UnheardAnswer): void {
+    this.#answers.set(id, answer);
+  }
+
+  /** Live took this append. */
+  confirmed(id: string): void {
+    for (const { unread } of this.#answers.values()) unread?.delete(id);
+  }
+
+  /**
+   * Live refused all or a part of it, which never reached her. She can still be given it once. A
+   * refused note counts for nothing: if she has read the answer itself, only the reminder is due.
+   */
+  refused(id: string): void {
+    for (const [last, answer] of this.#answers) {
+      const isNote = answer.note?.has(id) === true;
+      if (last !== id && !answer.unread?.has(id) && !isNote) continue;
+      if (answer.result) answer.result.isUnheard = true;
+      if (isNote) {
+        forgetNote(answer);
+        if (isRead(answer)) continue;
+      }
+      answer.isRefused = true;
+      this.#giveUp(last, answer);
+    }
+  }
+
+  /** Nobody can tell any more whether they have heard it. If she knows that it is open, that is all. */
+  #giveUp(id: string, answer: UnheardAnswer): void {
+    if (isReminded(answer)) this.#answers.delete(id);
+    else answer.turns = Infinity;
+  }
+
+  placed(id: string, atMs: number): UnheardAnswer | undefined {
+    const answer = this.#answers.get(id);
+    if (answer) answer.atMs = atMs;
+    return answer;
+  }
+
+  heard(said: Utterance): void {
+    if (this.#answers.size) this.#heard.push(said);
+  }
+
+  /**
+   * `count` turns have ended at `endMs`, and `visible` of the last ones can be read again. An answer
+   * is let go once some that came after it cannot be: she may have told it there. It is not known to
+   * be heard either, so one of which she was never reminded stays for `unreminded`. The same goes for
+   * one that Live never placed.
+   */
+  followed(endMs: number, count: number, visible: number): void {
+    for (const [id, answer] of this.#answers) {
+      if (answer.atMs !== undefined && answer.atMs >= endMs) continue;
+      answer.turns = (answer.turns ?? 0) + count;
+      if (answer.turns > visible) this.#giveUp(id, answer);
+    }
+  }
+
+  /** Those that are to be let go and of which she was never reminded. */
+  unreminded(visible: number): UnheardAnswer[] {
+    return [...this.#answers.values()].filter(
+      (answer) => (answer.turns ?? 0) > visible && !isReminded(answer),
+    );
+  }
+
+  letGo(answer: UnheardAnswer): void {
+    for (const [id, other] of this.#answers) if (other === answer) this.#answers.delete(id);
+  }
+
+  /**
+   * Those that arrived strictly between their first and last word, except one that she then said in
+   * a gap of theirs: two phrases with a short pause between them are one turn. `only` looks at that
+   * one alone, whose place Live gave after the turn had closed.
+   */
+  arrivedOver(turn: { startMs: number; endMs: number }, only?: UnheardAnswer): UnheardAnswer[] {
+    const over: UnheardAnswer[] = [];
+    let isWaiting = false;
+    for (const answer of only ? [only] : [...this.#answers.values()]) {
+      const { atMs } = answer;
+      if (atMs === undefined || atMs >= turn.endMs) {
+        isWaiting = true;
+        continue;
+      }
+      if (answer.isPassing) this.settle(answer);
+      if (isAnswered(answer) || answer.isRefused) continue;
+      if (atMs > turn.startMs && !saidInAGap(this.#heard, atMs, turn.endMs)) over.push(answer);
+    }
+    if (!only && !isWaiting) this.#heard = [];
+    return over;
+  }
+
+  /**
+   * Those that reached her before `ms`, that somebody may be waiting for, and since which every turn
+   * is among the `visible` last ones. A silence is broken once for each, and never for one that is
+   * kept out: nobody should hear a password read out into a quiet room.
+   */
+  before(ms: number, visible: number, at: "turn" | "silence"): UnheardAnswer[] {
+    return [...this.#answers.values()].filter(
+      (answer) =>
+        answer.atMs !== undefined &&
+        answer.atMs < ms &&
+        (answer.turns ?? 0) <= visible &&
+        (at === "turn"
+          ? (answer.notes ?? 0) < maxNotes(answer)
+          : !answer.isRaised && !answer.isLikelyTold && answer.sources !== "kept-out") &&
+        !answer.isLeftToHer &&
+        !answer.isPassing &&
+        !isAnswered(answer),
+    );
+  }
+
+  /**
+   * Whether a verdict on it still counts. A Reset, another verdict or a card may have taken it
+   * meanwhile, or Live has refused some of it.
+   */
+  has(answer: UnheardAnswer): boolean {
+    return [...this.#answers.values()].includes(answer) && !isAnswered(answer) && !answer.isRefused;
+  }
+
+  /**
+   * They have probably heard it, which is no more than that. No note calls it unheard any more. If
+   * it never turns out to be told, she reads that once at last, whatever she read before she told it.
+   */
+  leansTold(answer: UnheardAnswer): void {
+    answer.isLikelyTold = true;
+    delete answer.notes;
+    delete answer.isRaised;
+  }
+
+  /** They have heard it, or need no word of it. */
+  settle(answer: UnheardAnswer): void {
+    if (answer.result) answer.result.isUnheard = false;
+    this.letGo(answer);
+  }
+
+  clear(): void {
+    this.#answers.clear();
+    this.#heard = [];
+  }
+
+  /** The voice model may have lost what it read, so each is told in full again. */
+  forgetNotes(): void {
+    for (const answer of this.#answers.values()) {
+      delete answer.unread;
+      delete answer.note;
+      delete answer.isNoted;
+      delete answer.notes;
+    }
+  }
+
+  /** For a new connection of the same call, whose clock is another one and which has read nothing. */
+  carried(): UnheardAnswers {
+    const next = new UnheardAnswers();
+    for (const [id, answer] of this.#answers)
+      if (!answer.isPassing)
+        next.sent(`carried_${id}`, { ...answer, atMs: -Infinity, isLeftToHer: undefined });
+    next.forgetNotes();
+    return next;
+  }
+}

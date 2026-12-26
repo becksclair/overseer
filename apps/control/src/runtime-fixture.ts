@@ -469,6 +469,8 @@ export class FakeOpenAiRealtime {
     createResponse?: boolean;
     responseInstructions?: string;
     sources?: Sources;
+    request?: string;
+    isPending?: () => boolean;
   }> = [];
   connected = true;
   closed = false;
@@ -529,9 +531,12 @@ export class FakeOpenAiRealtime {
     output: unknown;
     createResponse?: boolean;
     responseInstructions?: string;
+    beforeTold?: () => void;
   }): Promise<void> {
     if (!this.connected) throw new Error("unavailable before send");
-    this.outputs.push(input);
+    const { beforeTold, ...output } = input;
+    beforeTold?.();
+    this.outputs.push(output);
   }
 
   closeAll(): void {

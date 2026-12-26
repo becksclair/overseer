@@ -520,9 +520,10 @@ type ActiveTask = TaskDispatch & {
   additionCount?: number;
   /** Counts everything sent to the operator, so a verdict on an older reply can be told apart. */
   round?: number;
-  /** Every reply the operator posted for it, in order; how many were already spoken. */
+  /** Every reply the operator posted for it, in order. */
   replies?: Reply[];
-  spokenReplies?: number;
+  /** Those of an attempt that failed. They are no part of the result, unless there comes none. */
+  failedReplies?: Reply[];
   /** Everything left for the voice, also by replies that are no part of the result. */
   voiceNotes?: Set<string>;
   /** Speaks the latest replies as a partial result if the work is still going on. */
@@ -548,7 +549,12 @@ type ActiveTask = TaskDispatch & {
   /** A partial reply was sent back once already. */
   askedForRest?: boolean;
   /** The question the operator is waiting on. */
-  question?: { requestId: string; questions: OperatorQuestion[] };
+  question?: {
+    requestId: string;
+    questions: OperatorQuestion[];
+    /** Asks it on the call again, which could not be told when it came. */
+    askAgain?: () => void;
+  };
   /** The question whose answer the operator already refused once; it is not reopened again. */
   refusedQuestionId?: string;
   /** These turns ended while Cancel was pending. A delayed verdict must not restart them. */
@@ -584,6 +590,11 @@ export function isQuietNothingRelevant(line: string): boolean {
 function keepAddition(task: ActiveTask, notice: string) {
   task.replyText = task.replyText ? `${task.replyText}\n\n${notice}` : notice;
   task.stoppedPart = notice;
+  // Neither the words nor the notes of the stopped part are told any more.
+  for (const reply of task.replies ?? []) withdrawnReplies.add(reply);
+  task.replies = [...(task.replies ?? []), { text: notice }];
+  task.failedReplies = undefined;
+  task.voiceNotes = undefined;
   task.hasAnswered = false;
   task.narration = undefined;
   Object.assign(task, { retried: true, askedForRest: true, accumulate: true });
@@ -598,18 +609,45 @@ const forSpeaking = (replies: readonly Reply[]) =>
 
 const voiceNotesOf = (task: ActiveTask) => [...(task.voiceNotes ?? [])].join("\n\n");
 
+/** The replies that the call was given, or is being given now. */
+const spokenReplies = new WeakSet<Reply>();
+const isSpoken = (reply: Reply) => spokenReplies.has(reply);
+
+const notesIn = (replies: readonly Reply[] = []) =>
+  replies.flatMap(({ forVoice }) => forVoice ?? []);
+
+/** Those of work that lost what it rested on. The owner can read them, and no call is told them. */
+const withdrawnReplies = new WeakSet<Reply>();
+const isUntold = (reply: Reply) => !isSpoken(reply) && !withdrawnReplies.has(reply);
+
+/**
+ * What the call was not given of each attempt. The second can say again what the first one did, and
+ * then it is the same part, once for each time that both said it. Within one attempt the same words
+ * can be about something else, so one that the call still lacks is taken for the repeated one.
+ */
+function unspoken({ failedReplies = [], replies = [] }: ActiveTask) {
+  const failed = [...failedReplies.filter(isUntold), ...failedReplies.filter(isSpoken)];
+  const result = replies.filter((reply) => {
+    const words = forSpeaking([reply]);
+    const same = failed.findIndex((one) => forSpeaking([one]) === words);
+    const [earlier] = same < 0 ? [] : failed.splice(same, 1);
+    return isUntold(reply) && !(earlier && isSpoken(earlier));
+  });
+  return { failed: failed.filter(isUntold), result };
+}
+
 /** The notes that replies already told to the call carried. */
-const notesTold = (task: ActiveTask) =>
-  task.replies?.slice(0, task.spokenReplies ?? 0).flatMap(({ forVoice }) => forVoice ?? []) ?? [];
+const notesTold = (task: ActiveTask) => notesIn(task.replies?.filter(isSpoken));
 
 /**
  * The notes that nobody has been given: no reply already told to the call carried them, and the
- * result that the owner reads does not hold them. Whatever ends the task asks here.
+ * result that the owner reads does not hold them. Whatever ends the task asks here. Work without a
+ * result gives `parts` together with them, and has `more` to tell.
  */
-const notesOwed = (task: ActiveTask) => {
-  const told = notesTold(task);
-  return [...(task.voiceNotes ?? [])]
-    .filter((owed) => !told.includes(owed) && !task.replyText?.includes(owed))
+const notesOwed = (task: ActiveTask, parts?: Reply[], more: string[] = []) => {
+  const told = new Set([...notesTold(task), ...notesIn(parts)]);
+  return [...new Set([...more, ...(task.voiceNotes ?? [])])]
+    .filter((owed) => !told.has(owed) && !task.replyText?.includes(owed))
     .join("\n\n");
 };
 
@@ -764,8 +802,15 @@ const SEND_BACK = {
 } as const;
 type TerminalOutput =
   | { status: "completed"; summary?: string }
-  | { status: "failed"; code: string; message: string; retryable: boolean }
-  | { status: "cancelled"; reason?: string };
+  | {
+      status: "failed";
+      code: string;
+      message: string;
+      retryable: boolean;
+      /** What had come in before that and was not told yet. */
+      finishedParts?: string;
+    }
+  | { status: "cancelled"; reason?: string; finishedParts?: string };
 
 export type OperatorRuntimeOptions = Omit<
   ControlServiceOptions,
@@ -939,7 +984,10 @@ export type OperatorRuntimeOptions = Omit<
       createResponse?: boolean;
       responseInstructions?: string;
       sources?: Sources;
-    }): Promise<void>;
+      request?: string;
+      isPending?: () => boolean;
+      beforeTold?: () => void;
+    }): Promise<"held_back" | "dropped" | void>;
     /** Returns a promise while the last words may still turn out to belong in the conversation. */
     closeCall(voiceSessionId: string, options?: { hungUp?: boolean }): Promise<void> | void;
     requestCallEnd?(
@@ -1555,7 +1603,7 @@ const NOT_DONE: ReadonlySet<AcknowledgementFailed["status"]> = new Set([
 ]);
 
 /** Keep the actual dispatch outcome when its voice acknowledgement fails. */
-async function delivered(status: AcknowledgementFailed["status"], tell: () => Promise<void>) {
+async function delivered(status: AcknowledgementFailed["status"], tell: () => Promise<unknown>) {
   try {
     await tell();
   } catch (cause) {
@@ -1850,26 +1898,47 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
   let service: ReturnType<typeof createControlService>;
   const seenListeners: SeenListeners = new Set();
-  /** For a task whose earlier parts were spoken as they came in, the replies not yet spoken. */
-  const toldEarlier = new Map<string, Reply[]>();
+  /**
+   * The ended tasks with replies that the call was not given, or that it was given as they came in.
+   * Kept until it was given the end, which can be held back and handed over again. Whether a reply
+   * was spoken is only asked then: one that is still on its way can be held back as well.
+   */
+  const endedTasks = new Map<string, ActiveTask>();
   const terminalOutputForVoice = (event: EventEnvelope, scenes?: VoiceScenes) => {
-    if (scenes && event.type === "TaskCompleted") {
+    const task = event.taskId ? endedTasks.get(event.taskId) : undefined;
+    if (scenes && event.type === "TaskCompleted" && !task?.stoppedPart) {
       const result = wholeReply(event.payload.summary, event.payload.forVoice);
       const summary = result && scenes.forSpeech(result);
-      if (summary !== result) {
-        if (event.taskId) toldEarlier.delete(event.taskId);
-        return { status: "completed", summary };
-      }
+      if (summary !== result) return { status: "completed", summary };
     }
-    const rest = event.taskId ? toldEarlier.get(event.taskId) : undefined;
-    if (rest === undefined || event.type !== "TaskCompleted")
-      return normalizedTerminalOutput(ledger, event);
-    toldEarlier.delete(event.taskId!);
-    return {
-      status: "completed",
-      summary: voiceSummary(ledger, event.sessionId, forSpeaking(rest)),
-      earlierPartsTold: true,
-    };
+    const output = normalizedTerminalOutput(ledger, event);
+    if (!task) return output;
+    const spoken = (text: string) =>
+      voiceSummary(ledger, event.sessionId, scenes?.forSpeech(text) ?? text);
+    const { failed, result } = unspoken(task);
+    if (event.type === "TaskCompleted")
+      return {
+        status: "completed",
+        summary: spoken(forSpeaking(result)),
+        ...(task.replies?.some(isSpoken) && { earlierPartsTold: true }),
+      };
+    // A reply that was all for the voice is no part, and the reason says itself that one was stopped.
+    const isPart = ({ text }: Reply) => Boolean(text) && text !== task.stoppedPart;
+    const parts = [...failed, ...result].filter(isPart);
+    const finishedParts = parts.length ? spoken(forSpeaking(parts)) : undefined;
+    // A note that comes with a part is not told again with the reason.
+    const notes = notesOwed(task, parts, notesIn(failed.filter((reply) => !isPart(reply))));
+    // The reason starts with what stopped, which can have been told when it did.
+    const isStopTold = task.replies?.some(
+      (reply) => !isPart(reply) && reply.text && isSpoken(reply),
+    );
+    const why = (reason: string) =>
+      wholeReply(isStopTold ? reason.replace(task.stoppedPart!, "").trim() : reason, notes);
+    if (event.type === "TaskFailed")
+      return { ...output, message: why(event.payload.message), finishedParts };
+    if (event.type === "TaskCancelled" && event.payload.reason)
+      return { ...output, reason: why(event.payload.reason), finishedParts };
+    return output;
   };
   // Android announces its logical call before the SDP POST. One intent per session
   // lets Hang Up fence delayed requests even before the provider sees the offer.
@@ -2100,6 +2169,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     episodeId?: string;
   };
   const openAiConnections = new Map<string, OpenAiConnection>();
+  /** The last change on a connection that is not among them, as while it is being made. */
+  const earlyStandby = new Map<string, LiveStandbyChange>();
   /** News of what she watches reaches a call that is up, or that waits for new media. */
   const takesNews = (connection: OpenAiConnection | undefined): connection is OpenAiConnection =>
     connection?.state === "ready" || connection?.pendingMediaReplacement === true;
@@ -4048,6 +4119,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
 
   const materializeExpiredTerminal = (event: EventEnvelope, originEventSequence?: number) => {
     if (!event.taskId) return;
+    // No call is given the rest any more. The note holds what was left for the voice, and the ledger
+    // the whole result.
+    endedTasks.delete(event.taskId);
     showResultNote(event);
     const delegation = ledger.delegationForTask(event.sessionId, event.taskId);
     const binding = ledger.operatorGeneration(event.sessionId);
@@ -4167,30 +4241,33 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       event.type === "TaskFailed" && event.payload.code === "operator_unavailable"
         ? ledger.taskDispatchForCommand(delegation.commandId)?.instruction
         : undefined;
-    // What she is given to say would otherwise count for more than what she knows about the card.
     const generation = ledger.operatorGeneration(claimed.sessionId)?.threadGeneration;
-    if (
-      event.type === "TaskCompleted" &&
-      generation &&
-      service.ownerCardsUnknownAt(claimed.sessionId, generation, Date.parse(event.createdAt))
-    )
-      realtime.noteWatch?.({
-        voiceSessionId: claimed.sessionId,
-        providerSessionId: claimed.providerSessionId,
-        key: `older-than-card:${claimed.taskId}`,
-        brief: controlPrompts(sessionLocale(claimed.sessionId)).olderThanCardBrief,
-        sources: [],
-        restsOn: NOTHING,
-        bare: true,
-        // About the result handed to this connection.
-        thisConnectionOnly: true,
-        isPassing: true,
-      });
+    // What she is given to say would otherwise count for more than what she knows about the card.
+    const noteOlderThanCard = () => {
+      if (
+        event.type === "TaskCompleted" &&
+        generation &&
+        service.ownerCardsUnknownAt(claimed.sessionId, generation, Date.parse(event.createdAt))
+      )
+        realtime.noteWatch?.({
+          voiceSessionId: claimed.sessionId,
+          providerSessionId: claimed.providerSessionId,
+          key: `older-than-card:${claimed.taskId}`,
+          brief: controlPrompts(sessionLocale(claimed.sessionId)).olderThanCardBrief,
+          sources: [],
+          restsOn: NOTHING,
+          bare: true,
+          // About the result handed to this connection.
+          thisConnectionOnly: true,
+          isPassing: true,
+        });
+    };
     try {
-      await realtime.sendFunctionOutput({
+      const kept = await realtime.sendFunctionOutput({
         voiceSessionId: claimed.sessionId,
         providerSessionId: claimed.providerSessionId,
         providerCallId: claimed.providerCallId,
+        beforeTold: noteOlderThanCard,
         output:
           offered === undefined
             ? terminalOutputForVoice(event, openAi.scenes)
@@ -4203,17 +4280,25 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               ? " For a screen presentation only report the send or the failure. There is no TV visibility or playback evidence in this call. Never say the caller can see the result."
               : ""),
         sources: recordedSources(ledger.database, claimed.sessionId, claimed.taskId),
+        request: ledger.taskDispatchForCommand(delegation.commandId)?.instruction,
         restsOn: offered === undefined ? { tasks: [claimed.taskId] } : NOTHING,
       });
+      const { delegationId, sessionId, providerSessionId, providerCallId } = claimed;
+      const callback = [delegationId, sessionId, providerSessionId, providerCallId] as const;
+      if (kept === "held_back") {
+        ledger.releaseDelegationCallback(...callback);
+        return;
+      }
+      endedTasks.delete(claimed.taskId);
+      if (kept) {
+        // The owner has left that conversation. It is told nowhere, and holds nothing up.
+        ledger.completeDelegationCallback(...callback);
+        return;
+      }
       if (offered === undefined) {
         contextLedger?.delivered(claimed.sessionId, claimed.taskId, event.type);
       }
-      ledger.completeDelegationCallback(
-        claimed.delegationId,
-        claimed.sessionId,
-        claimed.providerSessionId,
-        claimed.providerCallId,
-      );
+      ledger.completeDelegationCallback(...callback);
       if (
         offered !== undefined &&
         openAiConnections.get(event.sessionId) === openAi &&
@@ -4222,6 +4307,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       )
         openAi.offer = { id: delegation.commandId, instruction: offered };
     } catch (error) {
+      endedTasks.delete(claimed.taskId);
       ledger.markDelegationCallbackIndeterminate(
         claimed.delegationId,
         claimed.sessionId,
@@ -4232,6 +4318,12 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       // It may not have been heard.
       showResultNote(event);
     }
+  };
+
+  /** Asks what could not be asked when it came. Asked once, it does not wait any more. */
+  const askWaitingQuestion = (sessionId: string) => {
+    if (closing || slot.task?.sessionId !== sessionId) return;
+    openQuestion(slot.task)?.askAgain?.();
   };
 
   /** Hands a call every result that still waits for it, oldest first. */
@@ -4253,6 +4345,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         options.onError?.(error);
       }
     }
+    if (!superseded()) askWaitingQuestion(sessionId);
   };
 
   const handleOpenAiSidebandReconnected = async ({
@@ -8707,6 +8800,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                     }
                   : { startup: { sources: "unknown" as const } }),
               });
+              let standbyChange: LiveStandbyChange | undefined;
               // Before any reply: what it was given from before labels stays out of memory.
               if (isUnrecorded) limitUnrecorded(sessionId, call.providerSessionId);
               try {
@@ -8720,6 +8814,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         : new Set<string>())));
                 const mergedProviderSessionIds = new Set(priorProviderSessionIds);
                 mergedProviderSessionIds.add(call.providerSessionId);
+                const early = earlyStandby.get(sessionId);
+                earlyStandby.delete(sessionId);
+                if (early?.providerSessionId === call.providerSessionId) standbyChange = early;
                 const nextConnection: OpenAiConnection = existingConnection
                   ? {
                       ...existingConnection,
@@ -8728,7 +8825,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                       privateStartup,
                       sessionChannel: resolvedSessionChannel,
                       state: "ready",
-                      standby: false,
+                      standby: standbyChange?.standby,
                       surroundings,
                     }
                   : {
@@ -8750,6 +8847,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         : recoveringMediaConnection?.forkParent
                           ? { forkParent: recoveringMediaConnection.forkParent }
                           : {}),
+                      standby: standbyChange?.standby,
                       startedAtIso:
                         recoveringMediaConnection?.startedAtIso ?? new Date().toISOString(),
                       lastTurnAtMs: recoveringMediaConnection?.lastTurnAtMs,
@@ -8815,7 +8913,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               if (intent && !analysisSwap) intent.recovering = false;
               if (!analysisSwap) clearAnalysis(sessionId);
               openAiConnections.set(sessionId, connection);
-              if (!call.replacedProviderSessionId) registerCallLeg(sessionId, connection);
+              if (!call.replacedProviderSessionId) {
+                registerCallLeg(sessionId, connection);
+                askWaitingQuestion(sessionId);
+              }
               if (
                 rules &&
                 (analysisSwap === "exit" || call.forkedFrom || rules !== liveRules(sessionId))
@@ -8834,6 +8935,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 options.camera?.activateProviderLeg?.(sessionId, connection.providerSessionId);
                 service.resetLiveVideoSwapGeneration(sessionId);
               }
+              // A new connection starts awake, so only a pause is news.
+              if (standbyChange?.standby) recordVoiceStandby(standbyChange);
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
                   markPhoneCall(sessionId);
@@ -9794,8 +9897,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       );
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
-    if (task.spokenReplies && task.replies)
-      toldEarlier.set(task.taskId, task.replies.slice(task.spokenReplies));
+    if (task.stoppedPart || task.replies?.some(isSpoken)) endedTasks.set(task.taskId, task);
     // Empty when the whole reply was for the voice.
     const payload = task.replyText ? { summary: task.replyText } : {};
     append(task, { ...base, type: "TaskCompleted", payload }, "completed");
@@ -9906,6 +10008,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
+    if (listeningCall(task)) endedTasks.set(task.taskId, task);
     append(
       task,
       {
@@ -9930,6 +10033,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
    */
   function acceptReply(task: ActiveTask, reply: Reply, keepAll: boolean, isCurrent = true) {
     if (isCurrent) task.hasAnswered = true;
+    else withdrawnReplies.add(reply);
     task.hasLastWord = true;
     const { text } = reply;
     // A reply that was all for the voice takes nothing from what the owner reads.
@@ -9951,10 +10055,10 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     clearTimeout(task.partialTimer);
     task.partialTimer = setTimeout(() => {
       if (!isActive(task) || task.finishing || !task.replies) return;
-      const before = task.spokenReplies;
-      const fresh = task.replies.slice(before ?? 0);
+      const fresh = task.replies.filter(isUntold);
       if (fresh.length === 0) return;
-      const spoken = (task.spokenReplies = task.replies.length);
+      for (const reply of fresh) spokenReplies.add(reply);
+      const count = task.replies.length;
       // Replies that replaced one another until now are all parts of the result. A reply text
       // that holds more (recovered after a restart) already carries them.
       const all = task.replies
@@ -9964,15 +10068,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       if (all.endsWith(task.replyText ?? "")) task.replyText = all;
       // Later replies add to these rather than replacing them.
       task.accumulate = true;
-      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((told) => {
-        if (told || task.spokenReplies !== spoken) return;
-        // Not spoken after all, so the end result still has to carry them.
-        task.spokenReplies = before;
-        // It ended while this was being sent, as if they had been spoken.
+      void tellVoice(task, { status: "partial", summary: forSpeaking(fresh) }).then((outcome) => {
+        const isRefused = outcome === "held_back" || outcome === "failed";
+        if (!isRefused) return;
+        // Not spoken after all, so the end still has to carry them, also if it came meanwhile.
+        for (const reply of fresh) spokenReplies.delete(reply);
         if (!isActive(task) && !task.cancelledBy)
           showVoiceNote(
             task.sessionId,
-            `${task.commandId}:${spoken}`,
+            `${task.commandId}:${count}`,
             fresh
               .flatMap(({ forVoice }) =>
                 forVoice && !task.replyText?.includes(forVoice) ? [forVoice] : [],
@@ -9996,12 +10100,43 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       payload: { message: notice },
     });
     keepAddition(task, notice);
-    task.replies = [...(task.replies ?? []), { text: notice }];
     schedulePartial(task);
   }
 
-  /** The call that handed this task over, while it still waits for the result. */
-  function listeningCall(task: ActiveTask) {
+  /** The provider pauses inference while retaining the same live connection. */
+  function recordVoiceStandby(change: LiveStandbyChange) {
+    const connection = openAiConnections.get(change.voiceSessionId);
+    if (connection?.providerSessionId !== change.providerSessionId) {
+      earlyStandby.set(change.voiceSessionId, change);
+      return;
+    }
+    const eventId = `standby:${change.providerSessionId}:${change.eventId}`;
+    if (ledger.hasEvent(eventId)) return;
+    connection.standby = change.standby;
+    options.camera?.setStandby?.(change.voiceSessionId, change.standby);
+    if (!change.standby) {
+      confirmAmbient(change.voiceSessionId, connection);
+      void handleOpenAiSidebandReconnected(change).catch((error) => options.onError?.(error));
+    }
+    ledger.appendEvent(
+      change.voiceSessionId,
+      connection.connectionEpoch,
+      {
+        eventId,
+        source: "openai",
+        ingestionPolicy: "exclude",
+        type: "VoiceStandbyChanged",
+        payload: { standby: change.standby },
+      },
+      service.publish,
+    );
+  }
+
+  /**
+   * The call that handed this task over, while it still waits for the result. A question can also be
+   * asked on a later connection of the owner's, as after Analysis Mode: `isAnyConnection`.
+   */
+  function listeningCall(task: ActiveTask, isAnyConnection = false) {
     let delegation;
     try {
       delegation = ledger.delegationForTask(task.sessionId, task.taskId);
@@ -10014,7 +10149,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     const connection = openAiConnections.get(task.sessionId);
     return delegation?.callbackState === "waiting_terminal" &&
       connection?.state === "ready" &&
-      connection.providerSessionId === delegation.providerSessionId
+      (isAnyConnection || connection.providerSessionId === delegation.providerSessionId)
       ? { delegation, connection }
       : undefined;
   }
@@ -10028,18 +10163,37 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       ? splitVoiceNote(reply, task.sessionId)
       : { text: withoutVoiceTags(reply, task.sessionId) };
 
-  /** Tell the voice model about work that is still running. Best effort; false when not told. */
-  async function tellVoice(task: ActiveTask, output: Record<string, unknown>): Promise<boolean> {
-    if (!options.openAiRealtime) return false;
-    const listening = listeningCall(task);
-    if (!listening || (output.status === "partial" && listening.connection.standby)) return false;
+  /**
+   * Tell the voice model about work that is still running. Best effort. With `isPending` it is a
+   * question, which is held back while she may not speak of it and can wait for a later connection.
+   */
+  async function tellVoice(
+    task: ActiveTask,
+    output: Record<string, unknown>,
+    isPending?: () => boolean,
+  ): Promise<"told" | "held_back" | "dropped" | "failed"> {
+    if (!options.openAiRealtime) return "failed";
+    const listening = listeningCall(task, isPending !== undefined);
+    if (!listening || (output.status === "partial" && listening.connection.standby))
+      return "failed";
     const { delegation, connection } = listening;
+    const recipient = {
+      voiceSessionId: delegation.sessionId,
+      providerSessionId: connection.providerSessionId,
+    };
+    const mayAsk = () => !connection.standby && !privateVoiceSession(task.sessionId);
     const { summary } = output;
     const hasWords = summary !== undefined || output.prompt !== undefined;
     try {
-      await options.openAiRealtime.sendFunctionOutput({
-        voiceSessionId: delegation.sessionId,
-        providerSessionId: delegation.providerSessionId,
+      if (isPending) {
+        if (!mayAsk()) return "held_back";
+        // One that has just taken over may still be connecting.
+        await options.openAiRealtime.waitUntilConnected(recipient);
+        if (!isPending()) return "dropped";
+        if (!mayAsk()) return "held_back";
+      }
+      const kept = await options.openAiRealtime.sendFunctionOutput({
+        ...recipient,
         providerCallId: delegation.providerCallId,
         output:
           typeof summary === "string"
@@ -10054,12 +10208,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             : output,
         createResponse: false,
         sources: recordedSources(ledger.database, task.sessionId, task.taskId),
+        request: task.instruction,
+        isPending,
         restsOn: hasWords ? { tasks: [task.taskId] } : NOTHING,
       });
-      return true;
+      return kept ?? "told";
     } catch (error) {
       options.onError?.(error);
-      return false;
+      return "failed";
     }
   }
 
@@ -10098,8 +10254,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     // the request was answered, only the rest is tried again, and that reply stands.
     if (kind === "retry" && !task.askedForRest) {
       task.replyText = undefined;
+      task.failedReplies = task.replies;
       task.replies = undefined;
-      task.spokenReplies = undefined;
       task.voiceNotes = undefined;
       task.narration = undefined;
     }
@@ -10350,7 +10506,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         }
         if (isCurrent) (task.narration ??= []).push(text);
         // Its note still goes to the voice, with whatever it is told next.
-        if (forVoice) (task.replies ??= []).push({ text: "", forVoice });
+        if (forVoice && isCurrent) (task.replies ??= []).push({ text: "", forVoice });
       })
       .finally(() => {
         task.pendingReplyChecks! -= 1;
@@ -10469,15 +10625,31 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             questions: event.questions,
           },
         });
-        task.question = { requestId: event.requestId, questions: event.questions };
+        const question: NonNullable<ActiveTask["question"]> = {
+          requestId: event.requestId,
+          questions: event.questions,
+        };
+        task.question = question;
         options.workGraph?.markDirty(task.sessionId);
-        void tellVoice(task, {
-          status: "question",
-          prompt: event.prompt,
-          choices: event.questions.flatMap((question) =>
-            question.options.map((option) => option.label),
-          ),
-        });
+        const ask = async () => {
+          delete question.askAgain;
+          const connection = () => openAiConnections.get(task.sessionId)?.providerSessionId;
+          const asked = connection();
+          const outcome = await tellVoice(
+            task,
+            {
+              status: "question",
+              prompt: event.prompt,
+              choices: event.questions.flatMap((one) => one.options.map(({ label }) => label)),
+            },
+            () => openQuestion(task)?.requestId === event.requestId,
+          );
+          if (outcome === "told" || outcome === "dropped") return;
+          question.askAgain = () => void ask();
+          // The connection it waited on was replaced meanwhile.
+          if (connection() !== asked) question.askAgain();
+        };
+        void ask();
         break;
       case "assistant-text":
         if (
@@ -10591,6 +10763,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           !ledger.delegationForTask(task.sessionId, task.taskId) &&
           workOnRecord(ledger.database, task.sessionId, task.taskId).hasCards;
         noteCutOff(task, 0, undefined, isToldWithRequest);
+        // What came in can rest on a source that was taken back.
+        if (event.reason === "source-withdrawn") task.voiceNotes = undefined;
+        else if (listeningCall(task)) endedTasks.set(task.taskId, task);
         void options.brainSubagents?.abortActiveForSession(task.sessionId).catch(() => undefined);
         append(
           task,
@@ -13491,31 +13666,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       const connection = openAiConnections.get(sessionId);
       if (connection?.offer?.id === offerId) endOffer(connection);
     },
-    /** The provider can pause inference while retaining the same live connection. */
-    recordVoiceStandby(change: LiveStandbyChange) {
-      const connection = openAiConnections.get(change.voiceSessionId);
-      if (!connection || connection.providerSessionId !== change.providerSessionId) return;
-      const eventId = `standby:${change.providerSessionId}:${change.eventId}`;
-      if (ledger.hasEvent(eventId)) return;
-      connection.standby = change.standby;
-      options.camera?.setStandby?.(change.voiceSessionId, change.standby);
-      if (!change.standby) {
-        confirmAmbient(change.voiceSessionId, connection);
-        void handleOpenAiSidebandReconnected(change).catch((error) => options.onError?.(error));
-      }
-      ledger.appendEvent(
-        change.voiceSessionId,
-        connection.connectionEpoch,
-        {
-          eventId,
-          source: "openai",
-          ingestionPolicy: "exclude",
-          type: "VoiceStandbyChanged",
-          payload: { standby: change.standby },
-        },
-        service.publish,
-      );
-    },
+    recordVoiceStandby,
     /** Single active OpenAI voice session ID, used as fallback scope for unscoped judge fetches. */
     singleActiveOpenAiSessionId(): string | undefined {
       let found: string | undefined;

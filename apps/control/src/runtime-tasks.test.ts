@@ -126,6 +126,8 @@ class UnknownSteerOperator extends HeldSendOperator {
   }
 }
 
+const isReply = (type: string) => type === "AssistantTurnFinal";
+
 /** A run that lost what it was using stops before it has taken up what the owner added. */
 const stopBeforeAddition = async (
   options: Parameters<typeof voiceTask>[1] = {},
@@ -358,7 +360,7 @@ describe("a call is told what its work had read", () => {
     }
   });
 
-  test("also if that is cleared and stops it after it left a note for the voice", async () => {
+  test("but not the note of work that stopped because that is cleared", async () => {
     const { ledger, operator, openAiRealtime, limit, types, close } = await workThatRead({
       partialReplyDelayMs: 600_000,
     });
@@ -374,7 +376,8 @@ describe("a call is told what its work had read", () => {
         reason: "source-withdrawn",
       });
       await until(() => openAiRealtime.outputs.length === 1);
-      expect(JSON.stringify(openAiRealtime.outputs)).toContain("blue tarp");
+      expect(openAiRealtime.outputs[0]).toMatchObject({ output: { status: "cancelled" } });
+      expect(JSON.stringify(openAiRealtime.outputs)).not.toContain("blue tarp");
       expect(limit()).toBeLessThan(Infinity);
     } finally {
       await close();
@@ -2166,7 +2169,8 @@ describe("sending work back to the operator", () => {
     test.each([false, true])(
       "does not start the first part again when it fails (after a restart: %p)",
       async (isRestarted) => {
-        const { operator, ledger, ends, tasks, last, close } = await stopBeforeAddition();
+        const { operator, ledger, ends, tasks, last, openAiRealtime, close } =
+          await stopBeforeAddition();
         let runtime: Awaited<ReturnType<typeof createT3OperatorRuntime>> | undefined;
         try {
           await until(() => tasks().length > 1);
@@ -2182,6 +2186,9 @@ describe("sending work back to the operator", () => {
           const message = `${firstPartWithdrawn}\n\nThe line went dead`;
           expect(last()).toMatchObject({ type: "TaskFailed", payload: { message } });
           expect(operator.actions).toHaveLength(2);
+          if (isRestarted) return;
+          await until(() => openAiRealtime.outputs.length > 0);
+          expect(JSON.stringify(openAiRealtime.outputs).split(firstPartWithdrawn)).toHaveLength(2);
         } finally {
           await runtime?.close();
           if (runtime) ledger.close();
@@ -2224,6 +2231,53 @@ describe("sending work back to the operator", () => {
               : [firstPartWithdrawn, "Two hundred files", "Forty tests"];
           expect(last()).toMatchObject({ payload: { summary: parts.join("\n\n") } });
           expect(types().filter((type) => type === "AssistantTurnFinal")).toHaveLength(2);
+        } finally {
+          await close();
+        }
+      },
+    );
+
+    test.each([
+      ["completed", "before"],
+      ["completed", "after"],
+      ["failed", "before"],
+      ["failed", "after"],
+    ] as const)(
+      "that %s tells the voice nothing of the first part, judged %s the stop",
+      async (kind, when) => {
+        const verdict = Promise.withResolvers<boolean>();
+        const files = "Two hundred files";
+        const note = "They asked for it twice";
+        const { operator, ends, tasks, types, openAiRealtime, close } = await stopBeforeAddition(
+          {
+            judgeNarration: (text) =>
+              text === files ? verdict.promise : Promise.resolve(text === "Let me see."),
+            // What was judged before the stop would have been told then.
+            partialReplyDelayMs: when === "before" ? 600_000 : 0,
+          },
+          async (voice, replying) => {
+            const tag = voiceNoteTag("voice-1");
+            operatorReply(replying, "files", `${files}\n\n<${tag}>${note}</${tag}>`);
+            operatorReply(replying, "narration", `Let me see.\n\n<${tag}>${note} today</${tag}>`);
+            await until(() => voice.types().filter(isReply).length === 2);
+            if (when === "before") verdict.resolve(false);
+            // The verdict has been acted on by the next turn of the event loop.
+            await Bun.sleep(0);
+          },
+        );
+        try {
+          await until(() => tasks().includes("TaskProgress"));
+          verdict.resolve(false);
+          operatorReply(operator, "answer", "Forty tests");
+          await until(() => types().filter(isReply).length === 3);
+          await Bun.sleep(0);
+          ends(kind);
+          const told = () => JSON.stringify(openAiRealtime.outputs);
+          await until(() => told().includes(`"status":"${kind}"`));
+          expect(told()).toContain("Forty tests");
+          expect(told().split(firstPartWithdrawn)).toHaveLength(2);
+          expect(told()).not.toContain(files);
+          expect(told()).not.toContain(note);
         } finally {
           await close();
         }
@@ -3114,7 +3168,10 @@ describe("sending work back to the operator", () => {
           prompt: "Which checkout?\nAnything to skip?",
           choices: ["overseer", "brave"],
         },
+        request: "Count the files and name the branch",
       });
+      const isPending = openAiRealtime.outputs[0]!.isPending!;
+      expect(isPending()).toBe(true);
       expect(runtime.activeTaskInstruction("voice-1")).toContain("Which checkout?");
 
       await runtime.handleOpenAiFunctionCall({
@@ -3132,6 +3189,7 @@ describe("sending work back to the operator", () => {
         providerCallId: "answer-call",
         output: { status: "answered" },
       });
+      expect(isPending()).toBe(false);
       expect(runtime.activeTaskInstruction("voice-1")).toBe("Count the files and name the branch");
 
       // With the question answered, what she says next adds to the work again.
@@ -3190,6 +3248,7 @@ describe("sending work back to the operator", () => {
         }),
       );
       await until(() => operator.actions.some(({ kind }) => kind === "question"));
+      expect(openAiRealtime.outputs[0]!.isPending!()).toBe(false);
       answered.resolve([undefined]);
       await said;
       const actions = operator.actions.slice(1);
