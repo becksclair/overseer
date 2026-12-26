@@ -1,3 +1,4 @@
+import { onOwnClock } from "@overseer/test-support/clock";
 import { afterEach, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import {
@@ -88,6 +89,10 @@ const troubles = (events: OperatorEvent[]) =>
   events.flatMap((event) =>
     event.kind === "progress" && event.trouble ? [[event.text, event.trouble.news]] : [],
   );
+const waits = (events: OperatorEvent[]) =>
+  events.flatMap((event) =>
+    event.kind === "progress" && event.text.includes("Trying again") ? [event.text] : [],
+  );
 const replies = (events: OperatorEvent[]) =>
   events.flatMap((event) => (event.kind === "assistant-text" ? [event.text] : []));
 const ended = (events: OperatorEvent[]) => {
@@ -121,7 +126,7 @@ test("a refused account is answered by the usual model, and the owner hears of i
   expect(troubles((await send(operator, "fourth")).seen)).toEqual([[claudeKey, true]]);
 });
 
-test("billing, spend limits and an unknown model hand over; a busy or limited service does not", async () => {
+test("billing, spend limits and an unknown model hand over", async () => {
   const { claude, codex, operator } = await setup();
   const handedOver = [
     [402, answering("billing_error"), CLAUDE_FAILURES.claudeBilling],
@@ -140,17 +145,80 @@ test("billing, spend limits and an unknown model hand over; a busy or limited se
     expect(ended(seen)).toBe("completed");
   }
   expect(codex.requests).toHaveLength(handedOver.length);
+});
 
-  for (const [status, type, reason] of [
-    [429, "rate_limit_error", CLAUDE_FAILURES.claudeRateLimit],
-    [529, "overloaded_error", CLAUDE_FAILURES.claudeBusy],
-  ] as const) {
-    claude.fail(status, answering(type));
-    const { seen } = await send(operator, type);
-    expect(troubles(seen)).toEqual([]);
-    expect(ended(seen)).toBe(reason);
-  }
-  expect(codex.requests).toHaveLength(handedOver.length);
+const LIMITED = [429, answering("rate_limit_error")] as const;
+const BUSY = [529, answering("overloaded_error")] as const;
+
+test("a short wait that Anthropic asks for is waited out, and said", async () => {
+  const { claude, codex, operator } = await setup();
+  claude.refuseOnce(...LIMITED, { "retry-after": "7" });
+  const { seen } = await onOwnClock(() => send(operator, "wait for it"));
+  expect(waits(seen)).toEqual(["Anthropic's rate limit is reached. Trying again in 7 s"]);
+  expect(troubles(seen)).toEqual([]);
+  expect(replies(seen)).toEqual(["Echo: wait for it"]);
+  expect([claude.requests.length, codex.requests.length]).toEqual([2, 0]);
+});
+
+test("a long wait is not the owner's: the usual model answers, and only the log hears of it", async () => {
+  const { claude, codex, operator } = await setup();
+  claude.refuseOnce(...LIMITED, { "retry-after": "11" });
+  const first = await send(operator, "now");
+  expect(waits(first.seen)).toEqual([]);
+  expect(troubles(first.seen)).toEqual([[CLAUDE_FAILURES.claudeRateLimit, false]]);
+  expect(replies(first.seen)).toEqual(["Echo: now"]);
+
+  // Only that request: the next one goes to Claude.
+  const second = await send(operator, "next");
+  expect(troubles(second.seen)).toEqual([]);
+  expect([claude.requests.length, codex.requests.length]).toEqual([2, 1]);
+});
+
+test("a service that stays busy is waited for ten seconds at most", async () => {
+  const { claude, codex, operator } = await setup();
+  claude.fail(...BUSY);
+  const { seen } = await onOwnClock(() => send(operator, "busy"));
+  expect(waits(seen)).toEqual(
+    [2, 2, 4].map((seconds) => `Anthropic is overloaded. Trying again in ${seconds} s`),
+  );
+  expect(troubles(seen)).toEqual([[CLAUDE_FAILURES.claudeBusy, false]]);
+  expect(replies(seen)).toEqual(["Echo: busy"]);
+  expect(codex.requests).toHaveLength(1);
+});
+
+test("without another model, the wait that Anthropic asks for is kept, however long", async () => {
+  const { claude, operator } = await setup(CLAUDE);
+  claude.refuseOnce(...LIMITED, { "retry-after": "40" });
+  const { seen } = await onOwnClock(() => send(operator, "patience"));
+  expect(waits(seen)).toEqual(["Anthropic's rate limit is reached. Trying again in 40 s"]);
+  expect(replies(seen)).toEqual(["Echo: patience"]);
+
+  claude.fail(...BUSY);
+  const second = await onOwnClock(() => send(operator, "no end"));
+  expect(ended(second.seen)).toBe(CLAUDE_FAILURES.claudeBusy);
+  expect(waits(second.seen)).toHaveLength(3);
+});
+
+test("a request cancelled while it waits ends there, and Claude is not asked again", async () => {
+  const { claude, codex, operator } = await setup();
+  claude.refuseOnce(...LIMITED, { "retry-after": "9" });
+  await onOwnClock(async () => {
+    const controller = new AbortController();
+    cleanup.push(() => controller.abort());
+    const events = (await operator.events(controller.signal))[Symbol.asyncIterator]();
+    await operator.dispatch(
+      { kind: "prompt", text: "never mind", commandId: "asked" },
+      { isChat: true },
+    );
+    let event: OperatorEvent | undefined;
+    do event = (await events.next()).value;
+    while (waits([event!]).length === 0);
+    await operator.dispatch({ kind: "abort", commandId: "stop" });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+    // Past the time it would have tried again.
+    await Bun.sleep(20_000);
+  });
+  expect([claude.requests.length, codex.requests.length]).toEqual([1, 0]);
 });
 
 test("only what the owner typed is handed over", async () => {
