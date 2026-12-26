@@ -319,7 +319,7 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     startOfResult: (start, request) =>
       `${request ? `Sobre «${request}»: ` : ""}${start}… (Esto es solo el comienzo. Ya lo has leído entero.)`,
     answeredMeanwhile: (about) =>
-      `Ya has respondido a esto en la llamada, así que no hace falta que lo repitas. Lo que ha llegado sobre ello: «${about}» Si corrige o añade algo a tu respuesta, díselo.`,
+      `Ya has hablado de esto en la llamada. Esto es lo que ha llegado sobre ello: «${about}»`,
     completedAlreadyHeard:
       "Ese trabajo ya ha terminado. Ya ha oído la respuesta completa. No la repitas.",
     completedWrapUpThinking:
