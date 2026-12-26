@@ -106,4 +106,4 @@ The preload supports this. On the real clock, a time limit of a second or more i
 
 ## Running part of the suite
 
-Name the files you want: `bun test apps/control/src/runtime.test.ts`. Do not rely on `bun test --changed` to decide what is safe to skip. It follows imports only, so it misses tests that read a file by path or start another process. A change to `apps/desktop/src/main.ts` or `scripts/release-channel.py` selects no tests at all and still exits 0. The whole suite takes about 30 seconds on a desktop machine, so run it before pushing.
+Name the files you want: `bun test apps/control/src/runtime.test.ts`. For several files add `--timeout=300000`, because Bun applies the limit from the preload only to the first one and gives the others five seconds. Do not rely on `bun test --changed` to decide what is safe to skip. It follows imports only, so it misses tests that read a file by path or start another process. A change to `apps/desktop/src/main.ts` or `scripts/release-channel.py` selects no tests at all and still exits 0. The whole suite takes about 30 seconds on a desktop machine, so run it before pushing.

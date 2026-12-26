@@ -500,6 +500,45 @@ describe("the opt-in quietPrep child", () => {
     }
   });
 
+  test("a check on the next call does not count the late words of the call before as its own", async () => {
+    const call = await quietPrepCall();
+    call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
+    const { openAiRealtime, runtime } = call;
+    const settled = Promise.withResolvers<void>();
+    const closeCall = openAiRealtime.closeCall.bind(openAiRealtime);
+    openAiRealtime.closeCall = (sessionId) => {
+      closeCall(sessionId);
+      return settled.promise;
+    };
+    try {
+      const { connectionEpoch } = call.session;
+      expect((await openAiCall(runtime, "DELETE", { connectionEpoch })).ok).toBeTrue();
+      openAiRealtime.providerSessionId = "rtc_voice_2";
+      expect((await call.renewCall()).ok).toBeTrue();
+      const late = {
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "user" as const,
+        text: "And tell Inma that.",
+        startMs: 900,
+      };
+      runtime.recordVoiceTurn(late);
+      expect(runtime.ledger.hasEvent("voice:rtc_voice_1:user:900")).toBeTrue();
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_2",
+        providerCallId: "prep-next",
+        name: "prepare_context",
+        instruction: CONVERSATION,
+      });
+      await until(() => openAiRealtime.backgrounds.length === 1);
+      expect(openAiRealtime.backgrounds[0]!.sources).toEqual([]);
+    } finally {
+      settled.resolve();
+      await call.close();
+    }
+  });
+
   test("shutting down while a child runs aborts it and adds nothing", async () => {
     const call = await quietPrepCall();
     call.fixture.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
