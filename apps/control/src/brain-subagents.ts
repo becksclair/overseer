@@ -429,6 +429,8 @@ type LiveSubagent = {
   runId?: number | undefined;
   /** The request that gave it its present instruction. It belongs to that one alone. */
   taskId?: string | undefined;
+  /** Names its present instruction, as the same worker can be given another one later. */
+  jobId?: string;
   turnLock: Promise<void>;
   closing: boolean;
   closingPromise?: Promise<void>;
@@ -992,10 +994,19 @@ export class BrainSubagentCoordinator {
     return Boolean(this.#live.get(agentId)?.awaitingApproval.size);
   }
 
-  /** The request that gave a worker what it is at now, if it is at work and that is known. */
-  requestOf(agentId: string): string | undefined {
+  /** What a worker is at now, and the request that gave it that, if known. */
+  jobOf(agentId: string): { id: string; taskId: string | undefined } | undefined {
     const live = this.#live.get(agentId);
-    return live?.activeRun && live.taskId;
+    return live?.activeRun && live.jobId !== undefined
+      ? { id: live.jobId, taskId: live.taskId }
+      : undefined;
+  }
+
+  /** Resolves once no worker is at work for this request any more. */
+  async whenDone(taskId: string): Promise<void> {
+    await Promise.allSettled(
+      [...this.#live.values()].map((live) => (live.taskId === taskId ? live.activeRun : undefined)),
+    );
   }
 
   /** The request does something else first, or is over. Returns whether it had waited for any. */
@@ -1359,14 +1370,14 @@ export class BrainSubagentCoordinator {
   }
 
   /**
-   * Stops one worker by itself, as its request has ended. `mayStopIn` is asked of its session.
-   * Returns whether it was at work.
+   * Stops one worker by itself, as its request has ended. `jobId` is what it was at, so a worker
+   * that has begun something else since goes on. `mayStopIn` is asked of its session. Returns what
+   * resolves once it has stopped, or undefined if nobody is at that any more.
    */
-  async stop(agentId: string, mayStopIn: (voiceSessionId: string) => boolean): Promise<boolean> {
-    const live = this.#live.get(agentId);
-    if (!live?.activeRun || live.closing || !mayStopIn(live.voiceSessionId)) return false;
-    await this.#stop(live.voiceSessionId, [live]);
-    return true;
+  stop(jobId: string, mayStopIn: (voiceSessionId: string) => boolean): Promise<void> | undefined {
+    const live = [...this.#live.values()].find((entry) => entry.jobId === jobId);
+    if (!live?.activeRun || live.closing || !mayStopIn(live.voiceSessionId)) return;
+    return this.#stop(live.voiceSessionId, [live]);
   }
 
   async #stop(voiceSessionId: string, active: readonly LiveSubagent[]): Promise<void> {
@@ -2608,6 +2619,7 @@ export class BrainSubagentCoordinator {
     this.#notifyChanged(live.voiceSessionId);
 
     const commandId = `subagent-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`;
+    live.jobId = commandId;
     let run!: Promise<void>;
     run = (async () => {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;

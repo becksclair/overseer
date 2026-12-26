@@ -49,6 +49,15 @@ async function both(options: Parameters<typeof session>[0] = {}) {
 
 type Both = Awaited<ReturnType<typeof both>>;
 
+/** Has a helper write to Nora once the request for it is over, and returns the card for that. */
+async function cardLeft({ work, typed, owner }: Both) {
+  const release = work.holdWorkers();
+  const [spawn, asks] = write("See you at eight");
+  await typed("Tell Nora about eight", "I will.", [[spawn, { ...asks, timeout_ms: 1_000 }]]);
+  release();
+  return (await owner()).card();
+}
+
 /** A call, and what it can stop: the ID of each by its request or name. */
 async function calling(all: Both) {
   const { runtime } = all.work;
@@ -79,6 +88,10 @@ async function callFrom(all: Both, sessionId: string, begin?: (epoch: number) =>
   const { runtime } = all.work;
   const { socket } = await all.work.owner(sessionId, undefined, { conversationCards: 1 });
   await (begin ? begin(socket.epoch) : openCall(runtime, sessionId, socket.epoch));
+  const told = () =>
+    all.realtime.outputs
+      .filter(({ voiceSessionId }) => voiceSessionId === sessionId)
+      .map(({ output }) => output as { status: string; what?: string });
   return {
     socket,
     /** Cancel in the app there, on a job of the Mac. */
@@ -102,10 +115,8 @@ async function callFrom(all: Both, sessionId: string, begin?: (epoch: number) =>
         name: "cancel_operator_task",
         taskId,
       }),
-    heard: () =>
-      all.realtime.outputs
-        .filter(({ voiceSessionId }) => voiceSessionId === sessionId)
-        .map(({ output }) => (output as { status: string }).status),
+    heard: () => told().map(({ status }) => status),
+    told,
   };
 }
 
@@ -343,7 +354,7 @@ describe("by voice", () => {
       expect(from.jobs().map((job) => [job.id, job.isOutOfReach])).toContainEqual([id, undefined]);
       const epoch = c.work.ledger.currentSessionConnection(MAC)!.connectionEpoch;
       await from.stop(id);
-      expect(from.heard()).toEqual(["stopped"]);
+      expect(from.told()).toEqual([{ status: "stopped", what: request }]);
       expect(c.ends()).toEqual(["TaskCancelled"]);
       expect(c.open()).toEqual({ [lane]: "active" });
       await until(() => c.states()[helper] === "cancelled");
@@ -368,6 +379,71 @@ describe("by voice", () => {
     c.release();
   });
 
+  test("a stop that names nothing leaves a typed message that waits its turn", async () => {
+    const all = await both();
+    const release = all.work.holdWorkers();
+    const owner = await all.typeWorking("ferns", "Ferns");
+    await owner.leave("cactus", "Water the cactus", []);
+    const { stop } = await calling(all);
+    await expect(stop()).rejects.toThrow("No matching active task to cancel");
+    expect(all.work.state("cactus")).toBe("queued");
+    release();
+  });
+
+  test("a stop for what a helper was at does not stop what it was given since", async () => {
+    const all = await both();
+    const release = all.work.holdWorkers();
+    await all.typed("Note the cat", "On it.", [note("Cat")]);
+    const from = await callFrom(all, "kitchen");
+    const [before] = from.jobs();
+    release();
+    await until(() => all.states().Cat === "completed");
+
+    const releaseAgain = all.work.holdWorkers();
+    const again = { target: all.helpers()[0]!.id, message: "Note the dog", timeout_ms: 1_000 };
+    await all.typed("And the dog", "On it.", [["send_input", again]]);
+    await expect(from.stop(before!.id)).rejects.toThrow("No matching active task to cancel");
+    expect(all.states()).toEqual({ Cat: "running" });
+    // The list has it by another name, which does stop it.
+    await from.stop(from.jobs()[0]!.id);
+    expect(from.heard()).toEqual(["stopped"]);
+    expect(all.states()).toEqual({ Cat: "cancelled" });
+    releaseAgain();
+  });
+
+  test.each([
+    [
+      "with its request at work",
+      async ({ work, owner: device }: Both) => {
+        const owner = await device();
+        work.follow([write("See you at eight")]);
+        const input = task(MAC, owner.socket.epoch, "nora", "Tell Nora about eight");
+        owner.socket.send({ ...input, source: "desktop" });
+        return owner.card();
+      },
+    ],
+    ["alone", cardLeft],
+  ])(
+    "a helper %s has stopped only once a message that they approved is out",
+    async (_, getCard) => {
+      const all = await both({ helperStopMs: 1 });
+      const answer = all.work.holdAnswers();
+      const card = await getCard(all);
+      const owner = await all.owner();
+      owner.approve(card);
+      await until(() => all.work.notes.length === 1);
+
+      const from = await callFrom(all, "kitchen");
+      await from.stop(from.jobs()[0]!.id);
+      expect(from.heard()).toEqual(["cancellation_requested"]);
+      expect(all.states()).toEqual({ "Write to Nora": "running" });
+      answer();
+      await until(() => from.heard().length === 2);
+      expect(from.heard()).toEqual(["cancellation_requested", "stopped"]);
+      expect(all.states()["Write to Nora"]).not.toBe("running");
+    },
+  );
+
   test("a call on another device stops a helper that outlived its request", async () => {
     const all = await both();
     const release = all.work.holdWorkers();
@@ -376,8 +452,24 @@ describe("by voice", () => {
     const [helper] = from.jobs();
     expect(helper).toMatchObject({ by: "helper", askedOn: {} });
     await from.stop(helper!.id);
-    expect(from.heard()).toEqual(["stopped"]);
+    expect(from.told()).toEqual([
+      { status: "stopped", ...(helper!.request && { what: helper!.request }) },
+    ]);
     expect(all.states()).toEqual({ Cat: "cancelled" });
+    release();
+  });
+
+  test("a call outside of the conversation is told that a helper is one, and no name", async () => {
+    const all = await both();
+    const release = all.work.holdWorkers();
+    await all.typed("Note the cat", "On it.", [note("Cat")]);
+    const from = await callFrom(all, "kitchen", async (epoch) => {
+      await openCall(all.work.runtime, "kitchen", epoch);
+      all.work.ledger.conversation.leave("kitchen");
+    });
+    expect(from.jobs()).toEqual([
+      { id: expect.any(String), by: "helper", askedOn: {}, isOutOfReach: true },
+    ]);
     release();
   });
 
@@ -451,12 +543,14 @@ describe("by voice", () => {
     const release = all.work.holdWorkers();
     await all.typed("Note the cat", "On it.", [note("Cat")]);
     await all.typeWorking("ferns", "Ferns");
-    const { jobs, stop, heard } = await calling(all);
+    const { jobs, stop } = await calling(all);
     // That of the ferns goes with its request.
     expect(Object.keys(jobs()).toSorted()).toEqual(["Cat", "Note Ferns"]);
 
     await stop(jobs().Cat);
-    expect(heard()).toEqual(["stopped"]);
+    expect(all.realtime.outputs.map(({ output }) => output)).toEqual([
+      { status: "stopped", what: "Cat" },
+    ]);
     expect(all.states()).toEqual({ Cat: "cancelled", Ferns: "running" });
     expect(all.open()).toEqual({ chat: "active" });
     release();

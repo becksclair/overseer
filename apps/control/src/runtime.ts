@@ -1281,6 +1281,8 @@ export type OperatorRuntimeOptions = Omit<
    * unavailable. Each retry doubles it, up to 30 s.
    */
   recoveryRetryMs?: number;
+  /** How long word of a stop waits for the helpers to end before it is told as only requested. */
+  helperStopMs?: number;
   /** After how long a tool call counts as slow, so that a worker's result waits for no answer. */
   slowToolCallMs?: number;
   /** How long a Reset waits for the turn it cancelled to end. */
@@ -12752,6 +12754,47 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   // A question outlives a restart, also on the devices that did not ask it.
   for (const { slot } of allLines) if (slot.task) service.cardsMoved(slot.task.sessionId);
 
+  /** `openWork` for a call in this session, or undefined if it may not be with the owner. */
+  const workFor = (sessionId: string): OpenWork[] | undefined => {
+    if (!isOwnersSession(sessionId)) return undefined;
+    const timeZone = options.ownerClock?.timeZone;
+    return openWork(sessionId, {
+      isToday: (atMs) => localDay(atMs, timeZone) === localDay(Date.now(), timeZone),
+      ledger,
+      service,
+      conversation: conversationReader,
+      running: allLines.flatMap(({ slot: { task } }) =>
+        task
+          ? {
+              ...task,
+              question: openQuestion(task)
+                ?.questions.map(({ question }) => question)
+                .join(" "),
+            }
+          : [],
+      ),
+      activeWork,
+      offered: openAiConnections.get(sessionId)?.offer?.instruction,
+      isOwners: isOwnersSession,
+      isOwnersTask: (asked) =>
+        !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
+      isHelperAwaitingApproval: (agentId) =>
+        options.brainSubagents?.isAwaitingApproval(agentId) === true,
+      canStopIn,
+      helpersJob: (agentId) => options.brainSubagents?.jobOf(agentId),
+    });
+  };
+
+  /** What a call in this session may say of a job. Without it, the job can still be stopped. */
+  const openJob = (sessionId: string, id: string | undefined): Partial<OpenWork> => {
+    try {
+      return workFor(sessionId)?.find(({ job }) => job && job.id === id) ?? {};
+    } catch (error) {
+      options.onError?.(error);
+      return {};
+    }
+  };
+
   /**
    * Commit and dispatch a control command the user gave by voice for a task. One of another device
    * takes it as it takes an answer from there, whatever has connected to its session since.
@@ -15027,24 +15070,56 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       }
       // A cancel of the held request names it: it may have started, or another held one may run.
       const here = [call.voiceSessionId, call.taskId] as const;
-      const task = meantTask(...here) ?? queuedTask(...here) ?? taskElsewhere(...here);
-      const answered = (status: AcknowledgementFailed["status"]) =>
+      const task =
+        meantTask(...here) ??
+        // Without a name it is for what calls ask for, and never for what was typed.
+        queuedTask(...here, call.taskId === undefined ? "work" : undefined) ??
+        taskElsewhere(...here);
+      const { what, sources = [] } = openJob(call.voiceSessionId, call.taskId ?? task?.taskId);
+      const answered = (
+        status: AcknowledgementFailed["status"],
+        {
+          providerSessionId,
+          providerCallId,
+        }: Pick<FunctionCall, "providerSessionId" | "providerCallId"> = call,
+      ) =>
         delivered(status, () =>
           options.openAiRealtime!.sendFunctionOutput({
             voiceSessionId: call.voiceSessionId,
-            providerSessionId: call.providerSessionId,
-            providerCallId: call.providerCallId,
-            output: { status },
+            providerSessionId,
+            providerCallId,
+            output: { status, ...(status === "stopped" && what !== undefined && { what }) },
+            ...(status === "stopped" && { sources }),
             restsOn: NOTHING,
           }),
         );
-      // A helper goes on after its request has ended, and then has an ID of its own.
+      /** A message that the owner approved is still sent, so it can take as long as the messenger. */
+      const answeredOnceDone = async (done: Promise<void>) => {
+        const { promise: late, resolve } = Promise.withResolvers<true>();
+        const timer = setTimeout(resolve, options.helperStopMs ?? 3_000, true);
+        const isLate = await Promise.race([done, late]);
+        clearTimeout(timer);
+        if (!isLate) return answered("stopped");
+        // Nothing else tells of it. The words that asked for it are answered by then.
+        const tellLater = async () => {
+          await done;
+          const { providerSessionId } = connection;
+          if (openAiConnections.get(call.voiceSessionId) === connection && providerSessionId)
+            await answered("stopped", { providerSessionId, providerCallId: crypto.randomUUID() });
+        };
+        try {
+          await answered("cancellation_requested");
+        } finally {
+          tellLater().catch((error: unknown) => options.onError?.(error));
+        }
+      };
+      // A helper goes on after its request has ended, and then what it is at has an ID of its own.
       if (!task && call.taskId !== undefined && isOwnersSession(call.voiceSessionId)) {
-        const hasStopped = await options.brainSubagents?.stop(
+        const done = options.brainSubagents?.stop(
           call.taskId,
           (id) => id === call.voiceSessionId || canStopIn(call.voiceSessionId, id),
         );
-        if (hasStopped) return answered("stopped");
+        if (done) return answeredOnceDone(done);
       }
       const isElsewhere = task && task.sessionId !== call.voiceSessionId;
       if (!task || !(isElsewhere || isKnownToCall(task)))
@@ -15063,14 +15138,14 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
           delegation.callbackState === "sent");
       // No result of what this call did not ask for is told on it.
       const isToldHere = delegation && !isElsewhere;
+      if (!settled && outcome === "accepted" && !isToldHere)
+        return answeredOnceDone(options.brainSubagents?.whenDone(task.taskId) ?? Promise.resolve());
       return answered(
         settled
           ? "cancellation_settled"
           : outcome === "rejected"
             ? "cancellation_refused"
-            : outcome === "accepted" && !isToldHere
-              ? "stopped"
-              : "cancellation_requested",
+            : "cancellation_requested",
       );
     }
     if (ownerLockedPhone) {
@@ -15504,36 +15579,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return service.bindDaemonTools(sessionId, dispatchId, trigger, sessionTrustTier(sessionId));
     },
     activeWork,
-    /** `openWork` for a call in this session, or undefined if it may not be with the owner. */
-    openWork(sessionId: string): OpenWork[] | undefined {
-      if (!isOwnersSession(sessionId)) return undefined;
-      const timeZone = options.ownerClock?.timeZone;
-      return openWork(sessionId, {
-        isToday: (atMs) => localDay(atMs, timeZone) === localDay(Date.now(), timeZone),
-        ledger,
-        service,
-        conversation: conversationReader,
-        running: allLines.flatMap(({ slot: { task } }) =>
-          task
-            ? {
-                ...task,
-                question: openQuestion(task)
-                  ?.questions.map(({ question }) => question)
-                  .join(" "),
-              }
-            : [],
-        ),
-        activeWork,
-        offered: openAiConnections.get(sessionId)?.offer?.instruction,
-        isOwners: isOwnersSession,
-        isOwnersTask: (asked) =>
-          !ledger.isAskedByCaller(asked.commandId) && isOwnersSession(asked.sessionId),
-        isHelperAwaitingApproval: (agentId) =>
-          options.brainSubagents?.isAwaitingApproval(agentId) === true,
-        canStopIn,
-        helpsWith: (agentId) => options.brainSubagents?.requestOf(agentId),
-      });
-    },
+    openWork: workFor,
     activeTaskInstruction(sessionId: string): string | undefined {
       const task = workKnownToCall(sessionId);
       if (!task) return undefined;
@@ -15590,7 +15636,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         };
       // A held request the drain claimed stays cancellable as held until it is running.
       const held =
-        queuedTask(sessionId) ??
+        queuedTask(sessionId, undefined, "work") ??
         runningIn(sessionId).find((task) => task.state === "dispatching" && task.queuedAt);
       return held && isKnownToCall(held)
         ? { state: "queued", instruction: held.instruction, taskId: held.taskId }

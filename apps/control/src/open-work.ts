@@ -56,8 +56,8 @@ type Options = {
   isHelperAwaitingApproval: (agentId: string) => boolean;
   /** Whether a call in this session can stop what was asked for in the other one. */
   canStopIn: (sessionId: string, otherId: string) => boolean;
-  /** The request that a helper is at work for. Undefined if nobody can tell. */
-  helpsWith: (agentId: string) => string | undefined;
+  /** What a helper is at now, by the ID that stops it, and the request that it does so for. */
+  helpersJob: (agentId: string) => { id: string; taskId: string | undefined } | undefined;
   /** By the owner's calendar. */
   isToday: (atMs: number) => boolean;
 };
@@ -102,7 +102,14 @@ export function openWork(sessionId: string, options: Options): OpenWork[] {
           askedOn: {},
           state: work.state,
           at: work.at,
-          ...(work.job && { job: { id: work.job.id, askedOn: {}, isOutOfReach: true } }),
+          ...(work.job && {
+            job: {
+              id: work.job.id,
+              ...(work.job.by && { by: work.job.by }),
+              askedOn: {},
+              isOutOfReach: true,
+            },
+          }),
           sources: [],
         });
   }
@@ -163,7 +170,7 @@ function workOf(
     offered,
     isOwnersTask,
     isHelperAwaitingApproval,
-    helpsWith,
+    helpersJob,
     isToday,
   } = options;
   const { database } = ledger;
@@ -242,16 +249,15 @@ function workOf(
   const helpers = generations.flatMap((it) => ledger.subagents.atWork(sessionId, it));
   for (const { agentId, taskName, since } of helpers) {
     const sources = helperNameSources(options, sessionId, agentId, isElsewhere);
-    const helped = helpsWith(agentId);
+    const job = helpersJob(agentId);
     // One whose request still runs is stopped with that.
     const isAlone = !options.running.some(
-      (task) => task.sessionId === sessionId && task.taskId === helped,
+      (task) => task.sessionId === sessionId && task.taskId === job?.taskId,
     );
     works.push({
       ...(sources && { what: taskName }),
-      ...(isAlone && {
-        job: jobOf(agentId, taskName, sources && taskName, { by: "helper" }),
-      }),
+      ...(job &&
+        isAlone && { job: jobOf(job.id, taskName, sources && taskName, { by: "helper" }) }),
       by: "helper",
       state: isHelperAwaitingApproval(agentId) ? "waits_for_approval" : "running",
       at: Date.parse(since),
