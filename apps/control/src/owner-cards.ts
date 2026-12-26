@@ -4,6 +4,7 @@ import type {
   ConversationCard,
   ConversationCardsMessage,
   ConversationDevice,
+  PluginMcpApproval,
   WithheldCard,
 } from "@overseer/protocol";
 import { SHORT_APPROVAL_SUMMARY } from "@overseer/protocol";
@@ -18,6 +19,8 @@ export type CardListener = Reader & {
   connection: object;
   /** It shows an action of any length. */
   showsLongCards: boolean;
+  /** It shows that a chat message may have been sent before. */
+  showsRepeats: boolean;
   send: (message: string) => void;
 };
 
@@ -37,6 +40,17 @@ const isLong = ({ kind, card }: ConversationCard) =>
   kind === "action" &&
   card.tool === "plugin_mcp_call" &&
   card.args.summary.length > SHORT_APPROVAL_SUMMARY;
+
+/** Leaves out that a chat message may have been sent before, or an older app refuses the card. */
+export function withoutRepeats(card: PluginMcpApproval): PluginMcpApproval {
+  const { message } = card.args;
+  if (!message || !("kind" in message) || !message.mayAlreadyBeSent) return card;
+  const { mayAlreadyBeSent: _, ...known } = message;
+  return { ...card, args: { ...card.args, message: known } };
+}
+
+const isPluginCall = (waiting: ConversationCard["card"]): waiting is PluginMcpApproval =>
+  "tool" in waiting && waiting.tool === "plugin_mcp_call";
 
 /** The card, draft or question that a command answers. */
 export function answeredCard({ type, payload }: CommandEnvelope): string | undefined {
@@ -187,8 +201,14 @@ export class OwnerCards {
     if (isPublic === undefined) return;
     const isWhole = isPublic && (reader.showsLongCards || !isLong(card));
     const device = this.#device(sessionId);
-    if (isWhole)
-      return { state: "open", card: { ...card, ...(device && { device }) } as ConversationCard };
+    if (isWhole) {
+      const shown =
+        reader.showsRepeats || !isPluginCall(card.card) ? card.card : withoutRepeats(card.card);
+      return {
+        state: "open",
+        card: { ...card, card: shown, ...(device && { device }) } as ConversationCard,
+      };
+    }
     const isConnected = this.options.isConnected(sessionId);
     return {
       state: "withheld",

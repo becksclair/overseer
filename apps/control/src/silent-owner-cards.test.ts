@@ -531,10 +531,11 @@ test.each([
   expect(await call).toMatchObject({ data: { status } });
 
   const { threadGeneration, taskId } = at.scope("owner");
+  const [card] = approvals.cards("owner", threadGeneration);
+  await until(() => card!.state !== "approved", "its outcome");
   const work = { sessionId: "owner", threadGeneration, taskId, since: 0 };
-  const briefs = () => approvals.approvedSince(work).map(({ text }) => text);
-  await until(() => !briefs().some((brief) => brief.includes("under way")), "its outcome");
-  expect(briefs()).toEqual([expect.stringContaining(told)]);
+  approvals.cutOff({ ...work, cause: "cancel" });
+  expect(approvals.news("owner", threadGeneration)?.text).toContain(told);
 });
 
 test("nobody can tell how a tool of Overseer's own ended that threw or was cut off", async () => {

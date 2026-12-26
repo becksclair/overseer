@@ -86,7 +86,6 @@ async function conversation(
       return judge();
     },
   });
-  const { runtime } = work;
   enrollPhone(work.ledger, "phone");
   const connectBoth = async () => {
     const desk = await work.owner("mac", undefined, CARDS);
@@ -173,12 +172,12 @@ async function conversation(
       noted: realtime.noted,
       async start(providerSessionId = "rtc_mac") {
         realtime.next = providerSessionId;
-        await openCall(runtime, "mac", desk.socket.epoch, { sessionChannel: "standard" });
+        await openCall(at.runtime, "mac", at.desk.socket.epoch, { sessionChannel: "standard" });
       },
       async hangUp() {
-        const { epoch: connectionEpoch } = desk.socket;
+        const { epoch: connectionEpoch } = at.desk.socket;
         expect(
-          (await openAiCall(runtime, "DELETE", { sessionId: "mac", connectionEpoch })).ok,
+          (await openAiCall(at.runtime, "DELETE", { sessionId: "mac", connectionEpoch })).ok,
         ).toBe(true);
       },
       say: (
@@ -186,7 +185,7 @@ async function conversation(
         instruction: string,
         sessionId = "mac",
       ) =>
-        runtime.handleOpenAiFunctionCall({
+        at.runtime.handleOpenAiFunctionCall({
           voiceSessionId: sessionId,
           providerSessionId: `rtc_${sessionId}`,
           providerCallId: instruction,
@@ -626,9 +625,71 @@ describe("what the owner had approved, once the daemon has ended", () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]!.brief).toContain("Nobody knows whether it was done");
     expect(cards[0]!.toSay?.()).toContain("of use to them now");
+
+    // It has been told on that call, and another call hears of nothing from before it.
+    await at.startAgain("restart");
+    told.length = 0;
+    expect((await call({ desktopAttemptId })).ok).toBe(true);
+    expect(told.filter(({ key }) => key.startsWith("approval-card:"))).toEqual([]);
   });
 
-  test("another device hears once of the check that was stopped", async () => {
+  test.each(ENDS)(
+    "another device hears once of a message that nobody stopped (%s)",
+    async (how) => {
+      const at = await conversation();
+      const answer = at.holdAnswers();
+      at.follow([at.sends]);
+      at.write("send", "Send Ana the menu");
+      at.onPhone.elsewhere(at.onPhone.approval(await at.onPhone.sees()));
+      await until(() => at.received.length === 1);
+      await at.startAgain(how);
+      answer();
+      await at.ends("send");
+
+      at.write("next", "Send Ana the menu", "pocket");
+      expect(await at.ends("next")).toBe("completed");
+      expect(approvals(at.latest())).toHaveLength(1);
+      expect(at.latest()).toContain(UNKNOWN);
+
+      await at.startAgain(how);
+      at.write("later", "What is the weather like?", "pocket");
+      expect(await at.ends("later")).toBe("completed");
+      expect(approvals(at.latest())).toEqual([]);
+    },
+  );
+
+  test("another device hears nothing of a check for an outside caller", async () => {
+    const at = await conversation();
+    const caller = await connect(at.runtime.port!, "caller", {
+      type: "start",
+      owner: "desktop",
+      sessionChannel: "phone_call",
+      callerNumber: "+34600111222",
+      callDirection: "inbound",
+    });
+    onCleanup(() => caller.close());
+    await openCall(at.runtime, "caller", caller.epoch, { sessionChannel: "phone_call" });
+    const releases: (() => void)[] = [];
+    const isBusy = () => {
+      releases.push(at.keepBusy());
+      return LIST;
+    };
+    at.follow([isBusy, ASKS, isBusy]);
+    await at.onCall.say("delegate_to_operator", "Show me the message for Ana", "caller");
+    await until(() => releases.length === 1);
+    // Nothing says any more that somebody else was on the line.
+    await at.startAgain("kill");
+    releases[0]!();
+    await until(() => releases.length === 2);
+    at.write("next", "What is the weather like?", "pocket");
+    await until(() => at.state("next") !== undefined);
+    releases[1]!();
+    expect(await at.ends("next")).toBe("completed");
+    expect(at.latest()).toContain("What is the weather like?");
+    expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
+  });
+
+  test("another device hears once of what was approved in the check that was stopped", async () => {
     const at = await conversation();
     at.letSend();
     const release = await busyAfter(at, [LIST, at.sends]);
@@ -639,15 +700,12 @@ describe("what the owner had approved, once the daemon has ended", () => {
     await at.startAgain("restart");
     at.write("there", "What is the weather like?", "pocket");
     expect(await at.ends("there")).toBe("completed");
-    expect(at.latest()).toContain(STOPPED_ELSEWHERE);
-    expect(at.latest()).toContain("list_reminders (had ended)");
     expect(approvals(at.latest())).toHaveLength(1);
     expect(at.latest()).toContain(DONE);
 
     await at.startAgain("kill");
     at.write("later", "And tomorrow?", "pocket");
     expect(await at.ends("later")).toBe("completed");
-    expect(at.latest()).not.toContain(STOPPED_ELSEWHERE);
     expect(approvals(at.latest())).toEqual([]);
   });
 
@@ -664,7 +722,7 @@ describe("what the owner had approved, once the daemon has ended", () => {
     await at.restart(() => {
       // Those releases kept it only as a text, with the stop of the check.
       const { database } = at.ledger;
-      database.run("DROP TABLE approved_cards; DROP TABLE cut_off_work;");
+      database.run("DROP TABLE approved_cards");
       const { changes } = database.run(
         `UPDATE brain_transcript_entries SET payload = json_set(payload, '$.approved', ?)
          WHERE kind = 'abort'`,
@@ -687,14 +745,11 @@ describe("what the owner had approved, once the daemon has ended", () => {
     expect(await at.ends("ask")).toBe("cancelled");
     release();
     await until(() => !at.ledger.operatorSettling());
-    const kept = () =>
-      ["approved_cards", "cut_off_work"].map(
-        (table) => at.ledger.database.query(`SELECT * FROM ${table}`).all().length,
-      );
-    expect(kept()).toEqual([1, 1]);
+    const kept = () => at.ledger.database.query("SELECT * FROM approved_cards").all().length;
+    expect(kept()).toBe(1);
     at.desk.socket.send(reset("mac", at.desk.socket.epoch, "reset", 1));
     await until(() => at.ledger.operatorGeneration("mac")?.threadGeneration === 2);
-    expect(kept()).toEqual([0, 0]);
+    expect(kept()).toBe(0);
     await at.startAgain("restart");
     at.write("next", "Send it to Ana", "pocket");
     expect(await at.ends("next")).toBe("completed");
@@ -737,7 +792,7 @@ test.each([
   expect(at.onPhone.shown().decided).toMatchObject([{ outcome: "approved" }]);
 });
 
-test("another device hears of several checks at once, and of every approval", async () => {
+test("another device hears of the last check, and of every approval", async () => {
   const at = await conversation(async () => "partial", true);
   at.letSend();
   const checks = 4;
@@ -762,8 +817,9 @@ test("another device hears of several checks at once, and of every approval", as
   at.write("late", "Hello", "pocket");
   expect(await at.ends("late")).toBe("completed");
   expect(at.latest().split(STOPPED_ELSEWHERE)).toHaveLength(2);
-  expect(at.latest()).toContain("This happened 4 times");
-  expect(at.latest()).toContain("spawn_agent (was cut off) 4 times.");
+  expect(at.latest()).toContain(
+    "Tool calls of that check, whose results are not shown here: spawn_agent (was cut off).",
+  );
   expect(at.latest().match(/the owner approved the /gu)).toHaveLength(2);
 });
 

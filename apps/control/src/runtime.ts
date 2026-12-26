@@ -163,13 +163,12 @@ import {
   type OwnerBriefingSources,
 } from "./live-context-briefing.ts";
 import { parseCallMotion } from "./phone-actions.ts";
-import { type CutOffWork, workKey } from "./approved-cards.ts";
 import { cameToNothing, type PluginApprovalChange } from "./plugin-approvals.ts";
 import {
   drawsOnOutside,
-  heardWorkMark,
+  type HeardElsewhere,
   joinLate,
-  readHeardWork,
+  readHeardElsewhere,
   readSaidElsewhere,
   readTypedElsewhere,
 } from "./said-elsewhere.ts";
@@ -5045,48 +5044,73 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
   };
 
   /**
-   * What this session has not heard of work on other devices that was cut off, once for all of it:
-   * Overseer's own checks that made way, and what was cancelled after the owner had approved
-   * something in it. `told` is what the prompts of its thread have brought already.
+   * The last check of Overseer's own in each session that made way for a message, for the threads on
+   * other devices. A check is of the last reply there, so a newer one takes its place.
    */
-  const newsOfCutOffWork = (sessionId: string, told: readonly unknown[]) => {
-    if (!canPeekContext(sessionId)) return;
-    const heard = readHeardWork(told);
-    const works = service.cutOffWork().flatMap((work) => {
-      if (work.sessionId === sessionId || !canPeekContext(work.sessionId)) return [];
-      const isCheck = work.cause === "check";
-      const approved = service.approvedSince(work);
-      // What the daemon stopped in goes on in its own thread.
-      if (work.cause === "stop" || (!isCheck && !approved.length)) return [];
-      const known = heard.get(workKey(work));
-      const news = approved.filter(({ approvalId, state }) => known?.[approvalId] !== state);
-      return known && !news.length ? [] : [{ ...work, isCheck, approved, news, isNew: !known }];
-    });
-    if (!works.length) return;
-    const fresh = works.filter(({ isCheck, isNew }) => isCheck && isNew);
-    const wasCancelled = works.some(({ isCheck, isNew }) => !isCheck && isNew);
+  const stoppedChecks = new Map<
+    string,
+    {
+      threadGeneration: number;
+      taskId: string;
+      at: string;
+      calls: readonly { name: string; hasEnded: boolean }[];
+    }
+  >();
+
+  /** After a restart an outside caller's session no longer says that it was one. */
+  const isOwnersLeg = (sessionId: string) =>
+    ledger.conversation.has(sessionId) && canPeekContext(sessionId);
+
+  /**
+   * What this session has not heard of the owner's other devices, once for all of it: the check that
+   * made way there, and what became of approvals that this thread cannot know of. `told` is what the
+   * prompts of its thread have brought already.
+   */
+  const newsFromElsewhere = (sessionId: string, told: readonly unknown[]) => {
+    if (!isOwnersLeg(sessionId)) return;
+    const heard = readHeardElsewhere(told);
+    const checks = [...stoppedChecks].flatMap(([id, check]) =>
+      id !== sessionId &&
+      isOwnersLeg(id) &&
+      check.threadGeneration === ledger.operatorGeneration(id)?.threadGeneration &&
+      !heard.checks.includes(check.taskId)
+        ? [{ ...check, sessionId: id }]
+        : [],
+    );
+    const cards = service
+      .ownerCardsElsewhere(sessionId)
+      .filter((card) => isOwnersLeg(card.sessionId) && heard.cards[card.approvalId] !== card.state);
+    if (!checks.length && !cards.length) return;
+    const isNew = cards.filter(({ approvalId }) => !(approvalId in heard.cards));
     const calls = new Map<string, number>();
-    for (const { name, hasEnded } of fresh.flatMap(({ checkCalls }) => checkCalls)) {
+    for (const { name, hasEnded } of checks.flatMap((check) => check.calls)) {
       const call = `${name} (${hasEnded ? "had ended" : "was cut off"})`;
       calls.set(call, (calls.get(call) ?? 0) + 1);
     }
     const which =
-      fresh.length > 1
-        ? `This happened ${fresh.length} times, last at ${fresh.at(-1)!.at}: the owner wrote something new`
-        : `At ${fresh.at(-1)?.at} the owner wrote something new`;
+      checks.length > 1
+        ? `This happened on ${checks.length} devices, last at ${checks.at(-1)!.at}: the owner wrote something new`
+        : `At ${checks.at(-1)?.at} the owner wrote something new`;
     const text = [
-      fresh.length > 0 &&
+      checks.length > 0 &&
         `${which} while Overseer, by itself, had you check your last reply to them on another device. That check was stopped for it, and the reply stands. A card that was still open was withdrawn, so the owner did not decline it.`,
       calls.size > 0 &&
-        `Tool calls of ${fresh.length > 1 ? "those checks" : "that check"}, whose results are not shown here: ${[...calls].map(([call, times]) => (times > 1 ? `${call} ${times} times` : call)).join(", ")}.`,
-      wasCancelled &&
+        `Tool calls of ${checks.length > 1 ? "those checks" : "that check"}, whose results are not shown here: ${[...calls].map(([call, times]) => (times > 1 ? `${call} ${times} times` : call)).join(", ")}.`,
+      isNew.some(({ cutOff }) => cutOff === "cancel") &&
         "Work of yours on another device was cancelled after the owner had approved something in it.",
-      ...works.flatMap(({ news }) => news.map((card) => card.text)),
+      isNew.some(({ cutOff }) => cutOff !== "cancel" && cutOff !== "check") &&
+        "In work of yours on another device the owner had approved something, and what came of it is not known.",
+      ...cards.map((card) => card.text),
     ];
     return {
       text: text.filter(Boolean).join("\n"),
-      sources: works.map((work) => recordedSources(ledger.database, work.sessionId, work.taskId)),
-      told: heardWorkMark(works),
+      sources: [...checks, ...cards].map((work) =>
+        recordedSources(ledger.database, work.sessionId, work.taskId),
+      ),
+      told: {
+        cards: Object.fromEntries(cards.map(({ approvalId, state }) => [approvalId, state])),
+        checks: checks.map((check) => check.taskId),
+      } satisfies HeardElsewhere,
     };
   };
 
@@ -5099,18 +5123,18 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (!generation) return;
     const results = options.brainSubagents?.nextResults(sessionId, generation);
     const cards = forOwner ? service.ownerCardNews(sessionId, generation) : undefined;
-    const cutOff = forOwner ? newsOfCutOffWork(sessionId, told) : undefined;
-    if (!results && !cards && !cutOff) return;
-    const kept = [cutOff?.text, cards?.text].filter(Boolean).join("\n") || undefined;
+    const elsewhere = forOwner ? newsFromElsewhere(sessionId, told) : undefined;
+    if (!results && !cards && !elsewhere) return;
+    const kept = [elsewhere?.text, cards?.text].filter(Boolean).join("\n") || undefined;
     return {
       text: [kept, results?.text].filter(Boolean).join("\n"),
       kept,
       sources: joinSources([
-        ...(cutOff?.sources ?? []),
+        ...(elsewhere?.sources ?? []),
         ...(cards?.taskIds ?? []).map((id) => recordedSources(ledger.database, sessionId, id)),
         ...(results ? [results.sources] : []),
       ]),
-      ...(cutOff && { told: cutOff.told }),
+      ...(elsewhere && { told: elsewhere.told }),
       /** `by` is the command of the prompt that carried it. */
       accepted(by: string) {
         cards?.accepted(by);
@@ -7045,7 +7069,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     if (change.threadGeneration !== threadGeneration) return;
     const { approvalCardBrief } = controlPrompts(sessionLocale(change.sessionId));
     const onlyHere = service.isWithheldTask(change.sessionId, change.taskId);
-    options.openAiRealtime?.noteWatch?.({
+    const isTold = options.openAiRealtime?.noteWatch?.({
       voiceSessionId: change.sessionId,
       providerSessionId: connection.providerSessionId,
       // A card each, so that what became of one outlasts the next.
@@ -7065,14 +7089,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         },
       }),
     });
+    if (isTold) service.cardToldOnCall(change, callIdForUsage(connection));
   };
   /** A call that goes on over a restart of the daemon has not been told what came of its cards. */
   const recallApprovalCards = (sessionId: string, connection: OpenAiConnection) => {
     const { threadGeneration } = ledger.operatorGeneration(sessionId) ?? {};
-    const call = sessionCall(sessionId, callIdForUsage(connection));
+    const callId = callIdForUsage(connection);
+    const call = sessionCall(sessionId, callId);
     if (!threadGeneration || !call) return;
     const since = Date.parse(call.startedAt);
-    for (const change of service.cardOutcomesSince(sessionId, threadGeneration, since))
+    for (const change of service.cardOutcomesSince(sessionId, threadGeneration, since, callId))
       noteApprovalCard(change);
   };
   try {
@@ -9556,7 +9582,15 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       return;
     task.replyText ??= postedReplies(task);
     const { checkCalls = [], checkedSince = 0 } = task;
-    noteCutOff(task, "check", checkedSince, structuredClone(checkCalls));
+    const threadGeneration = noteCutOff(task, "check", checkedSince);
+    stoppedChecks.delete(task.sessionId);
+    if (threadGeneration)
+      stoppedChecks.set(task.sessionId, {
+        threadGeneration,
+        taskId: task.taskId,
+        at: new Date().toISOString(),
+        calls: structuredClone(checkCalls),
+      });
     completeTask(
       task,
       {
@@ -9576,17 +9610,16 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     });
   }
 
-  /** What the owner approved in it since then is told with its outcome. A check has `checkCalls`. */
+  /** What the owner approved in it since then is told with its outcome. */
   function noteCutOff(
     { sessionId, taskId: cutOff }: Pick<ActiveTask, "sessionId" | "taskId">,
-    cause: CutOffWork["cause"],
+    cause: Parameters<typeof service.cutOff>[0]["cause"],
     since = 0,
-    checkCalls?: CutOffWork["checkCalls"],
   ) {
     const threadGeneration = ledger.operatorGeneration(sessionId)?.threadGeneration;
-    if (!threadGeneration) return;
-    const work = { sessionId, threadGeneration, taskId: cutOff, since, cause };
-    service.cutOff({ ...work, ...(checkCalls && { checkCalls }) });
+    if (threadGeneration)
+      service.cutOff({ sessionId, threadGeneration, taskId: cutOff, since, cause });
+    return threadGeneration;
   }
 
   /** The same for a request on a call, which cannot wait in the queue. */

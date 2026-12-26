@@ -2,26 +2,6 @@ import type { Database } from "bun:sqlite";
 import type { OwnerCard } from "./plugin-approvals.ts";
 import { tableExists } from "./main-conversation.ts";
 
-type Work = { sessionId: string; threadGeneration: number; taskId: string };
-
-/** Names the work of one task in one conversation. */
-export const workKey = ({ sessionId, threadGeneration, taskId }: Work) =>
-  JSON.stringify([sessionId, threadGeneration, taskId]);
-
-/** Work that ended before the operator had read all of it. */
-export type CutOffWork = Work & {
-  /** From when on it may not have read what the work did, in milliseconds. */
-  since: number;
-  /**
-   * A new message ended Overseer's own check of a reply, somebody cancelled the work, or the daemon
-   * stopped in it and the thread goes on with it.
-   */
-  cause: "check" | "cancel" | "stop";
-  at: string;
-  /** What a check had called. */
-  checkCalls: readonly { name: string; hasEnded: boolean }[];
-};
-
 type CardRow = {
   approval_id: string;
   voice_session_id: string;
@@ -37,36 +17,23 @@ type CardRow = {
   matches: string;
   is_own_tool: number;
   is_untracked: number;
+  cut_off: OwnerCard["cutOff"] | null;
   told: string | null;
+  told_on_call: string | null;
 };
-
-type WorkRow = {
-  voice_session_id: string;
-  thread_generation: number;
-  task_id: string;
-  since: number;
-  cause: CutOffWork["cause"];
-  at: string;
-  check_calls: string;
-};
-
-/** The conversations that a Reset has not left behind. */
-const IS_CURRENT = (table: string) => `EXISTS (SELECT 1 FROM operator_thread_bindings b
-  WHERE b.voice_session_id = ${table}.voice_session_id
-    AND b.thread_generation = ${table}.thread_generation AND b.status = 'active')`;
 
 /** Forgets the approvals of a session at a Reset. Safe before the tables exist. */
 export function purgeApprovedCards(database: Database, sessionId: string): void {
-  for (const table of ["approved_cards", "cut_off_work"])
-    if (tableExists(database, table))
-      database.query(`DELETE FROM ${table} WHERE voice_session_id = ?`).run(sessionId);
+  if (tableExists(database, "approved_cards"))
+    database.query("DELETE FROM approved_cards WHERE voice_session_id = ?").run(sessionId);
 }
 
 /**
- * The cards that the owner approved, and the work that was cut off, so that a restart of the daemon
- * loses neither. Of what was approved it keeps no words, only fingerprints that recognize the same
- * thing in a later card. The tables are created here, without a new ledger schema version, so an
- * earlier build can still open the ledger, and they go with their session.
+ * The cards that the owner approved, so that a restart of the daemon does not lose them. Of what was
+ * approved it keeps whom a message is for in the clear, and otherwise only fingerprints that
+ * recognize the same thing in a later card. They are plain SHA-256, so whoever can read the ledger
+ * can confirm a guess at something short. The table is created here, without a new ledger schema
+ * version, so an earlier build can still open the ledger, and it goes with its session.
  */
 export class ApprovedCardStore {
   constructor(private readonly database: Database) {
@@ -86,19 +53,11 @@ export class ApprovedCardStore {
         matches TEXT NOT NULL,
         is_own_tool INTEGER NOT NULL,
         is_untracked INTEGER NOT NULL,
-        told TEXT
+        cut_off TEXT,
+        told TEXT,
+        told_on_call TEXT
       ) STRICT;
       CREATE INDEX IF NOT EXISTS approved_cards_session ON approved_cards (voice_session_id);
-      CREATE TABLE IF NOT EXISTS cut_off_work (
-        voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-        thread_generation INTEGER NOT NULL,
-        task_id TEXT NOT NULL,
-        since INTEGER NOT NULL,
-        cause TEXT NOT NULL,
-        at TEXT NOT NULL,
-        check_calls TEXT NOT NULL,
-        PRIMARY KEY (voice_session_id, thread_generation, task_id)
-      ) STRICT;
     `);
   }
 
@@ -106,27 +65,26 @@ export class ApprovedCardStore {
    * What an earlier process left. A call that was under way when it ended can have gone through or
    * not, and nobody is left to hear of it.
    */
-  restore(now: number): { cards: OwnerCard[]; cutOff: CutOffWork[] } {
+  restore(now: number): OwnerCard[] {
     const { database } = this;
     return database
       .transaction(() => {
-        for (const table of ["approved_cards", "cut_off_work"])
-          database.run(`DELETE FROM ${table} WHERE NOT ${IS_CURRENT(table)}`);
+        // A Reset has left these conversations behind.
+        database.run(`
+          DELETE FROM approved_cards WHERE NOT EXISTS (
+            SELECT 1 FROM operator_thread_bindings b
+            WHERE b.voice_session_id = approved_cards.voice_session_id
+              AND b.thread_generation = approved_cards.thread_generation AND b.status = 'active')
+        `);
         database.run(
           `UPDATE approved_cards SET state = 'unknown', since = ?
            WHERE state = 'approved' AND is_untracked = 0`,
           [now],
         );
-        return {
-          cards: database
-            .query<CardRow, []>("SELECT * FROM approved_cards ORDER BY approved_at, rowid")
-            .all()
-            .map(toCard),
-          cutOff: database
-            .query<WorkRow, []>("SELECT * FROM cut_off_work ORDER BY at, rowid")
-            .all()
-            .map(toWork),
-        };
+        return database
+          .query<CardRow, []>("SELECT * FROM approved_cards ORDER BY approved_at, rowid")
+          .all()
+          .map(toCard);
       })
       .immediate();
   }
@@ -136,8 +94,9 @@ export class ApprovedCardStore {
       .query(`
         INSERT INTO approved_cards (
           approval_id, voice_session_id, thread_generation, task_id, plugin, tool, sends_message,
-          recipient, approved_at, state, since, matches, is_own_tool, is_untracked, told
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          recipient, approved_at, state, since, matches, is_own_tool, is_untracked, cut_off,
+          told, told_on_call
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         card.approvalId,
@@ -154,45 +113,27 @@ export class ApprovedCardStore {
         JSON.stringify(card.matches),
         Number(card.isOwnTool ?? false),
         Number(card.isUntracked ?? false),
+        card.cutOff ?? null,
         toldJson(card),
+        card.toldOnCall ?? null,
       );
   }
 
   /** Does nothing for a card that a Reset or a deletion has taken since. */
   update(card: OwnerCard): void {
     this.database
-      .query("UPDATE approved_cards SET state = ?, since = ?, told = ? WHERE approval_id = ?")
-      .run(card.state, card.since, toldJson(card), card.approvalId);
-  }
-
-  saveCutOff({ sessionId, threadGeneration, taskId, ...work }: CutOffWork): void {
-    this.database
       .query(`
-        INSERT OR REPLACE INTO cut_off_work (
-          voice_session_id, thread_generation, task_id, since, cause, at, check_calls
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        UPDATE approved_cards SET state = ?, since = ?, cut_off = ?, told = ?, told_on_call = ?
+        WHERE approval_id = ?
       `)
       .run(
-        sessionId,
-        threadGeneration,
-        taskId,
-        work.since,
-        work.cause,
-        work.at,
-        JSON.stringify(work.checkCalls),
+        card.state,
+        card.since,
+        card.cutOff ?? null,
+        toldJson(card),
+        card.toldOnCall ?? null,
+        card.approvalId,
       );
-  }
-
-  /** Whether the conversation goes on, instead of a new one after a Reset. */
-  isCurrent({ sessionId, threadGeneration }: Work): boolean {
-    return (
-      this.database
-        .query(
-          `SELECT 1 FROM operator_thread_bindings
-           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
-        )
-        .get(sessionId, threadGeneration) !== null
-    );
   }
 }
 
@@ -213,15 +154,7 @@ const toCard = (row: CardRow): OwnerCard => ({
   matches: JSON.parse(row.matches) as string[],
   ...(row.is_own_tool === 1 && { isOwnTool: true }),
   ...(row.is_untracked === 1 && { isUntracked: true }),
+  ...(row.cut_off && { cutOff: row.cut_off }),
+  ...(row.told_on_call !== null && { toldOnCall: row.told_on_call }),
   ...(row.told !== null && { told: JSON.parse(row.told) as NonNullable<OwnerCard["told"]> }),
-});
-
-const toWork = (row: WorkRow): CutOffWork => ({
-  sessionId: row.voice_session_id,
-  threadGeneration: row.thread_generation,
-  taskId: row.task_id,
-  since: row.since,
-  cause: row.cause,
-  at: row.at,
-  checkCalls: JSON.parse(row.check_calls) as CutOffWork["checkCalls"],
 });
