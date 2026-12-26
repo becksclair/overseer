@@ -1893,7 +1893,7 @@ export type HeardJudge = (
   mayCorrect?: ReadonlyArray<readonly number[] | undefined>;
   /** By result, what the judge gave for each question, for the log. */
   readings?: ReadonlyArray<
-    Partial<Record<"closed" | "part" | "promised" | "missed" | "done" | "corrects", number>>
+    Partial<Record<"closed" | "inPart" | "promised" | "missed" | "done" | "corrects", number>>
   >;
   /** In a silence, whether the user would not mind if she did. */
   mayBegin: boolean;
@@ -2195,7 +2195,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
             .map(({ turn }) => turn),
           reading: {
             closed: settled && closed,
-            part: settled?.part,
+            inPart: settled?.part,
             promised: settled?.promised,
             missed,
             done,

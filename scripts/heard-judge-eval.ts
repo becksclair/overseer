@@ -165,7 +165,7 @@ if (import.meta.main) {
       results.forEach(({ stands }, index) => {
         const verdict = verdicts[index];
         const isUnclear = Boolean(doubtful?.[index]?.length);
-        const { closed, part, promised, missed } = readings?.[index] ?? {};
+        const { closed, inPart, promised, missed } = readings?.[index] ?? {};
         const effect =
           verdict === undefined || verdict === "likely_told"
             ? "unsure"
@@ -182,7 +182,7 @@ if (import.meta.main) {
                   : "open, but as the other kind";
         judged.push({ group, stands, effect });
         console.log(
-          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${part?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
+          `${effect}: ${group} ${language} ${name}, result ${index + 1}: is ${stands}, closed ${closed?.toFixed(2)} by turn ${(settledIn?.[index] ?? -1) + 1 || "none"}, in part ${inPart?.toFixed(2)}, promised ${promised?.toFixed(2)}, missed ${missed?.toFixed(2)}`,
         );
       });
       if (group === "added")

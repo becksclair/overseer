@@ -130,7 +130,7 @@ async function call(
           input.requests?.[index]?.length ? answersRequest?.(text) : undefined,
         ),
         isInPart: input.results.map(({ text }) => isInPart?.(text, input) === true),
-        readings: said.map(() => ({ closed: 0.2 })),
+        readings: said.map(() => ({ closed: 0.2, inPart: 0.1 })),
         mayBegin: input.isSilent && mayBegin(),
         ...(input.isReplyDue && {
           mayAdd: mayAdd?.(input) ?? true,
@@ -3419,8 +3419,8 @@ test("the log names each part and what was found of it, without its words", asyn
   await turnEnds();
   const judged = noted.find(({ type }) => type === "unheard")!;
   expect(judged.results).toMatchObject([
-    { part: 1, parts: 2, closed: 0.2, isAfterHerWords: true },
-    { part: 2, parts: 2, closed: 0.2, isAfterHerWords: true },
+    { part: 1, parts: 2, closed: 0.2, inPart: 0.1, isAfterHerWords: true },
+    { part: 2, parts: 2, closed: 0.2, inPart: 0.1, isAfterHerWords: true },
   ]);
   expect(JSON.stringify(judged)).not.toMatch(/tulips|roses|flowers/u);
 });

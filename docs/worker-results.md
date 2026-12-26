@@ -152,8 +152,9 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     since it was her wrong words that sounded like it. An unsure judge says nothing of that. A result
     that only says that something was not found or could not be looked up proves nothing wrong, and
     neither does one on something that she had only promised to do.
-  - The log event `unheard` names the parts of an answer by number, with the probabilities that the
-    judge gave for each, and holds none of their words. `unread` counts the turns that were new to a
+  - The log event `unheard` names the parts of an answer by number (`part` of `parts`), with the
+    probabilities that the judge gave for each (`closed`, `inPart`, `promised`, `missed`, `done` and
+    `corrects`), and holds none of their words. `unread` counts the turns that were new to a
     part. `settledIn` and `correctsTurn` are places among the turns that the judge read, from zero.
     `settledAtMs` and `correctsAtMs` are the starts of these turns on the clock of the connection, and
     missing for a turn from an earlier one. `unheard.settled` says that a part was closed by that.
