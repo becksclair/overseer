@@ -122,6 +122,7 @@ import {
   type ConversationHistoryPage,
   type HistoryReader,
 } from "./conversation-history.ts";
+import { HIDDEN_QUESTION } from "@overseer/provider-openai";
 import { createCallTold, recordWorkTold, withdrawFromCalls } from "./call-reads.ts";
 import {
   restoreArchiveSearch,
@@ -556,7 +557,14 @@ type TaskSnapshotRow = {
 };
 
 /** Which turns a task takes along, newest first, and how to read them for the call that asked. */
-type TailPick = { turns: string[]; older: number; callId?: string; isSpoken: boolean };
+type TailPick = {
+  turns: string[];
+  older: number;
+  callId?: string;
+  isSpoken: boolean;
+  /** The words of the request may answer a question that the tail can only name. */
+  afterHiddenQuestion?: boolean;
+};
 /** As stored. What was read when it was asked for, and what to read again as it is sent. */
 type StoredTail = TaskSteerTranscriptTail & { from?: TailPick };
 
@@ -674,6 +682,8 @@ export type TaskDispatch = {
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
   requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
+  /** The voice had asked the owner something private right before. */
+  afterHiddenQuestion?: true;
   state: TaskDispatchState;
   lastError?: string;
   createdAt: string;
@@ -716,6 +726,8 @@ export type DelegationSteerInput = {
   providerCallId: string;
   connectionEpoch: number;
   instruction: string;
+  /** The voice had asked the owner something private right before. */
+  afterHiddenQuestion?: boolean;
 };
 export type DelegationSteerState =
   | "pending"
@@ -740,6 +752,7 @@ type DelegationSteerRow = {
   provider_call_id: string;
   connection_epoch: number;
   instruction: string;
+  after_hidden_question: number;
   state: DelegationSteerState;
   last_error: string | null;
   created_at: string;
@@ -1116,6 +1129,7 @@ export class Ledger {
       calls: (...withdrawal) => withdrawFromCalls(this.database, ...withdrawal),
     });
     this.migrate(path);
+    this.addSteerColumn();
     this.conversation = new MainConversation(this.database);
     this.objectives = new ObjectiveStore(this.database);
     this.standingInstructions = new StandingInstructionStore(this.database);
@@ -2775,6 +2789,19 @@ export class Ledger {
         PRAGMA user_version = 7;
       `);
     });
+  }
+
+  /** Not in a schema version, so a ledger whose move failed can still store an addition. */
+  private addSteerColumn(): void {
+    const hasColumn = this.database
+      .query(
+        "SELECT 1 FROM pragma_table_info('delegation_steers') WHERE name = 'after_hidden_question'",
+      )
+      .get();
+    if (!hasColumn)
+      this.database.exec(
+        "ALTER TABLE delegation_steers ADD COLUMN after_hidden_question INTEGER NOT NULL DEFAULT 0 CHECK (after_hidden_question IN (0,1))",
+      );
   }
 
   createAndroidEnrollmentTicket(
@@ -4601,6 +4628,7 @@ export class Ledger {
       desktop = false,
       needsOwner = false,
       isElsewhere = false,
+      afterHiddenQuestion = false,
     }: {
       queued?: boolean;
       /** The command whose transcript this one takes along. */
@@ -4609,6 +4637,8 @@ export class Ledger {
       needsOwner?: boolean;
       /** An answer from another device, which was checked. This session may have reconnected since. */
       isElsewhere?: boolean;
+      /** The voice had asked the owner something private right before. */
+      afterHiddenQuestion?: boolean;
     } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
@@ -4661,6 +4691,7 @@ export class Ledger {
               commandSession.last_event_sequence,
               this.askingCallId(command.sessionId, finalDelegation),
               command.source === "openai",
+              afterHiddenQuestion,
             )
           : undefined;
 
@@ -6767,8 +6798,9 @@ export class Ledger {
           .query(`
             INSERT INTO delegation_steers (
               steer_id, session_id, delegation_id, task_id, provider_session_id,
-              provider_call_id, connection_epoch, instruction, state, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+              provider_call_id, connection_epoch, instruction, after_hidden_question, state,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
           `)
           .run(
             input.steerId,
@@ -6779,6 +6811,7 @@ export class Ledger {
             input.providerCallId,
             input.connectionEpoch,
             input.instruction,
+            input.afterHiddenQuestion ? 1 : 0,
             now,
             now,
           );
@@ -7235,6 +7268,7 @@ export class Ledger {
       providerCallId: row.provider_call_id,
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
+      ...(row.after_hidden_question === 1 && { afterHiddenQuestion: true }),
       state: row.state,
       ...(row.last_error === null ? {} : { lastError: row.last_error }),
       createdAt: row.created_at,
@@ -7710,10 +7744,9 @@ export class Ledger {
       `)
       .get(row.command_id);
     let transcriptTail: TaskSteerTranscriptTail | undefined;
-    if (row.transcript_tail_json !== null) {
-      const { from: _, ...tail } = parseStoredTail(row.transcript_tail_json);
-      transcriptTail = tail;
-    }
+    let picked: TailPick | undefined;
+    if (row.transcript_tail_json !== null)
+      ({ from: picked, ...transcriptTail } = parseStoredTail(row.transcript_tail_json));
     return {
       commandId: row.command_id,
       sessionId: row.session_id,
@@ -7723,6 +7756,7 @@ export class Ledger {
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
       ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(transcriptTail ? { transcriptTail } : {}),
+      ...(picked?.afterHiddenQuestion && { afterHiddenQuestion: true }),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),
       createdAt: row.created_at,
@@ -7833,6 +7867,7 @@ export class Ledger {
     callId?: string,
     /** Only what is spoken on the call also gets what was said in it since a Reset. */
     isSpoken = false,
+    afterHiddenQuestion = false,
   ): StoredTail {
     const binding = this.database
       .query<{ context_start_sequence: number | null }, [string]>(`
@@ -7869,6 +7904,7 @@ export class Ledger {
       older: eligibleCount - candidates.length,
       ...(callId !== undefined && { callId }),
       isSpoken,
+      ...(afterHiddenQuestion && { afterHiddenQuestion }),
     };
     return { ...this.readTailInside(sessionId, candidates, from), from };
   }
@@ -7882,17 +7918,30 @@ export class Ledger {
     const hidden = new Set(
       turns.filter(({ eventId }) => isHiddenReply(this.database, sessionId, eventId, callId)),
     );
-    const tail = fitTranscriptTail(
-      turns.map((event) => ({
-        role: event.type === "UserTurnFinal" ? "user" : "assistant",
+    const isAfterHidden = (event: Turn | undefined) =>
+      event?.type === "UserTurnFinal" && event.payload.afterHiddenQuestion === true;
+    // Without the line, words that answer such a question read like the answer to the one before.
+    const lines = turns.flatMap((event, index) => {
+      const isUser = event.type === "UserTurnFinal";
+      const line = {
+        event: hidden.has(event) ? undefined : event,
+        role: isUser ? ("user" as const) : ("assistant" as const),
         text: hidden.has(event) ? REPLY_NOT_SHOWN : event.payload.text,
-      })),
-      older,
+      };
+      // Asked once, however many of their turns follow it.
+      return isAfterHidden(event) && !isAfterHidden(turns[index + 1])
+        ? [line, { event: undefined, role: "assistant" as const, text: HIDDEN_QUESTION }]
+        : [line];
+    });
+    const { maxItems } = TASK_STEER_TRANSCRIPT_TAIL_LIMITS;
+    const tail = fitTranscriptTail(
+      lines.slice(0, maxItems),
+      older + Math.max(0, lines.length - maxItems),
     );
     const sources = eventSources(
       this.database,
       sessionId,
-      turns.slice(0, tail.items.length).filter((event) => !hidden.has(event)),
+      lines.slice(0, tail.items.length).flatMap(({ event }) => event ?? []),
     );
     return taskSteerTranscriptTailSchema.parse({ ...tail, ...(sources && { sources }) });
   }

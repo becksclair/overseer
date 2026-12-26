@@ -24,6 +24,7 @@ import { excludeTask, reset as resetSource } from "./main-conversation-fixture.t
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
 import { controlPrompts } from "./prompts/index.ts";
 import type { OperatorRuntimeOptions } from "./runtime.ts";
+import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { recordedSources } from "./source-labels.ts";
 import { everyCommit } from "./test-support.ts";
 
@@ -565,6 +566,25 @@ const crashWhenSaved = (running: Pick<Running, "ledger" | "crash">, before?: () 
 };
 
 describe("an addition that was saved, but not sent", () => {
+  test("still says that it may answer a question which is not shown", async () => {
+    const running = await runningTask();
+    const crashed = crashWhenSaved(running);
+    await running.add(ADDITION, { afterHiddenQuestion: true });
+    const path = await crashed;
+    await running.close();
+    const { length } = running.fixture.requests;
+    const next = await restarted(running, path);
+    try {
+      await next.ending();
+      const sent = running.fixture.requests
+        .slice(length)
+        .find(({ lastUserText }) => lastUserText === ADDITION);
+      expect(sent!.deviceContext).toContain(AFTER_HIDDEN_QUESTION);
+    } finally {
+      await next.close();
+    }
+  });
+
   test("is still answered when the first part was withdrawn", async () => {
     const running = await runningTask();
     const crashed = crashWhenSaved(running, () => resetSource(running.ledger, "source"));

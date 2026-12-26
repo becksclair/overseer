@@ -300,6 +300,7 @@ import {
 import { SnapshotStore } from "./snapshot-store.ts";
 import { obsidianFindNotesToolName } from "./obsidian-read.ts";
 import {
+  AFTER_HIDDEN_QUESTION,
   HEARD,
   HEARD_IN_PUBLIC,
   HEARD_TOO,
@@ -1450,6 +1451,10 @@ const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
 /** What was found for a request, and where. Without sources, memory must not keep what uses it. */
 type LabelledText = { text: string; sources: Sources };
 
+/** T3 reads nothing but the words, so what is known of them follows them. */
+const forT3 = (text: string, ...notes: (string | false | undefined)[]) =>
+  [text, ...notes].filter(Boolean).join("\n\n");
+
 function promptAction(
   dispatch: TaskDispatch,
   deviceContext: string | undefined,
@@ -1461,10 +1466,13 @@ function promptAction(
     kind: "prompt",
     // The brain takes the background as host metadata so memory can keep her words without it.
     // T3 gets the same text as before, the background following her words.
-    text:
-      background === undefined || brain
-        ? dispatch.instruction
-        : `${dispatch.instruction}\n\n${background}`,
+    text: brain
+      ? dispatch.instruction
+      : forT3(
+          dispatch.instruction,
+          dispatch.afterHiddenQuestion && AFTER_HIDDEN_QUESTION,
+          background,
+        ),
     ...(background !== undefined &&
       brain && { background, ...(backgroundSources && { backgroundSources }) }),
     ...(deviceContext ? { deviceContext } : {}),
@@ -5751,7 +5759,9 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                 asked && (isPrivateConversation(claimed.sessionId) ? HEARD : HEARD_IN_PUBLIC);
               const known =
                 driverOf(operator.target) === "brain" && !lookup
-                  ? [facts?.text, heard].filter(Boolean).join("\n\n")
+                  ? [facts?.text, heard, claimed.afterHiddenQuestion && AFTER_HIDDEN_QUESTION]
+                      .filter(Boolean)
+                      .join("\n\n")
                   : "";
               const action =
                 known && cued.kind === "prompt"
@@ -6425,15 +6435,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         } else {
           // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
           const steerOwner = sessionTrustTier(claimed.sessionId) === "owner";
+          const isBrain = driverOf(operator.target) === "brain";
+          const unshown = claimed.afterHiddenQuestion && AFTER_HIDDEN_QUESTION;
           // Goes with what the request itself was told, which only Brain is.
-          const heard = driverOf(operator.target) === "brain" ? HEARD_TOO : undefined;
+          const heard = isBrain ? [HEARD_TOO, unshown].filter(Boolean).join("\n\n") : undefined;
           answered = slot.beginSend(currentTask);
           recordTold(currentTask, driverOf(operator.target), [
             askedSources(ledger.database, claimed.sessionId, claimed.providerSessionId),
           ]);
           result = await dispatchFollowup(operator, currentTask, {
             kind: "prompt",
-            text: claimed.instruction,
+            text: isBrain ? claimed.instruction : forT3(claimed.instruction, unshown),
             ...(steerOwner
               ? {
                   deviceContext: [deviceContext(claimed.sessionId, operator), heard]
@@ -12974,6 +12986,17 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         throw new Error("No matching active task to steer");
       // What she says while the operator waits on a question is her answer to it.
       const waiting = externalPhoneSession ? undefined : openQuestion(task);
+      if (waiting && call.afterHiddenQuestion) {
+        await options.openAiRealtime!.sendFunctionOutput({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+          output: { status: "answer_unclear" },
+          restsOn: NOTHING,
+          isPending: () => openQuestion(task) === waiting,
+        });
+        return;
+      }
       if (waiting) {
         const said = sanitizedInstruction;
         const picks = options.pickAnswers
@@ -13064,6 +13087,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         providerCallId: call.providerCallId,
         connectionEpoch: connection.connectionEpoch,
         instruction: sanitizedInstruction,
+        afterHiddenQuestion: call.afterHiddenQuestion,
       });
       if (committed.duplicate) return;
       await dispatchSteer(committed.steer, true);
@@ -13211,14 +13235,21 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         service.isWithheldTask(holder.sessionId, holder.taskId);
       throw new HeldByApproval(holder.taskId, isElsewhere);
     }
-    ledger.commitCommand(command, decide, service.publish, {
-      delegationId,
-      sessionId: call.voiceSessionId,
-      taskId: delegatedTaskId,
-      commandId,
-      providerSessionId: call.providerSessionId,
-      providerCallId: call.providerCallId,
-    });
+    ledger.commitCommand(
+      command,
+      decide,
+      service.publish,
+      {
+        delegationId,
+        sessionId: call.voiceSessionId,
+        taskId: delegatedTaskId,
+        commandId,
+        providerSessionId: call.providerSessionId,
+        providerCallId: call.providerCallId,
+      },
+      undefined,
+      { afterHiddenQuestion: call.afterHiddenQuestion },
+    );
     if (isPrivateConversation(voiceSessionId)) jobAlerts.track(voiceSessionId, delegatedTaskId);
     turnLedger?.linkRequest(call, delegatedTaskId, commandId);
     const pending = ledger.taskDispatchForCommand(commandId);
@@ -13269,6 +13300,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       analysis?: boolean;
       /** She said something here that stays with the call. */
       isNotShown?: boolean;
+      afterHiddenQuestion?: true;
       sources?: Sources;
     },
     optionsOverride?: {
@@ -13332,7 +13364,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         source: "openai",
         ingestionPolicy: mustExclude ? "exclude" : "eligible",
         type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
-        payload: { turnId, text },
+        payload: {
+          turnId,
+          text,
+          ...(turn.afterHiddenQuestion && { afterHiddenQuestion: true }),
+        },
       });
       // An excluded turn is never read again, unless it turns out not to be about the screen.
       if (!mustExclude) label();
@@ -13353,6 +13389,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     startMs: number;
     visual?: boolean;
     analysis?: boolean;
+    afterHiddenQuestion?: true;
     sources?: Sources;
   }): Promise<void> => {
     if (turn.analysis) return Promise.resolve();
@@ -14060,6 +14097,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       visual?: boolean;
       analysis?: boolean;
       isNotShown?: boolean;
+      afterHiddenQuestion?: true;
       sources?: Sources;
     }) {
       const connection = openAiConnections.get(turn.voiceSessionId);

@@ -1665,6 +1665,7 @@ describe("that a request came to nothing is open until they have heard it", () =
     ["nobody knows whether one did", { status: "steer_unconfirmed" }, "could not confirm"],
     ["the operator is away", { status: "unavailable" }, "could not be started"],
     ["their answer did not get through", { status: "answer_refused" }, "did not get through"],
+    ["their answer was to one of two questions", { status: "answer_unclear" }, "still waits for"],
   ])("when %s", async (_what, output, words) => {
     let verdictNow: HeardVerdict = "awaited";
     const c = await call(() => verdictNow);

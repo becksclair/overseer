@@ -39,6 +39,7 @@ import { startBoundSession, t3Ledger } from "./test-support.ts";
 import { AcknowledgementFailed } from "@overseer/provider-openai";
 import { createOperatorRuntime } from "./runtime.ts";
 import { recordTaskSources } from "./conversation-archive.ts";
+import { AFTER_HIDDEN_QUESTION } from "./source-facts.ts";
 import { callOf, recordedSources, recordSources } from "./source-labels.ts";
 import { BRAIN_PROJECT_ID, brainFromEnvironment, OperatorDrivers } from "./operator-drivers.ts";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
@@ -3609,6 +3610,70 @@ describe("sending work back to the operator", () => {
         output: { status: "answered" },
       });
       expect(runtime.activeWork("voice-1")?.waitsFor).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  test("words that may answer a private question of hers answer no question of the work", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, types, close } = await voiceTask(operator);
+    const said = (providerCallId: string, afterHiddenQuestion?: true) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "steer_operator",
+        instruction: "Yes, please.",
+        ...(afterHiddenQuestion && { afterHiddenQuestion }),
+      });
+    try {
+      // T3 reads nothing but the words, so what is known of them goes with them.
+      await said("addition", true);
+      expect(operator.actions.at(-1)).toMatchObject({
+        kind: "prompt",
+        text: `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}`,
+      });
+      await said("plain addition");
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "prompt", text: "Yes, please." });
+
+      operator.emit({
+        kind: "question",
+        eventId: "request-1:question",
+        threadId: "operator-session",
+        requestId: "request-1",
+        prompt: "Delete the old files?",
+        questions: [{ header: "Delete", question: "Delete the old files?", options: [] }],
+        verbatim: {},
+      });
+      await until(() => runtime.activeWork("voice-1")?.waitsFor === "answer");
+      const before = { actions: operator.actions.length, types: types() };
+      await said("unclear", true);
+      expect(openAiRealtime.outputs.at(-1)).toMatchObject({
+        providerCallId: "unclear",
+        output: { status: "answer_unclear" },
+      });
+      expect(operator.actions).toHaveLength(before.actions);
+      expect(types()).toEqual(before.types);
+      expect(runtime.activeWork("voice-1")?.waitsFor).toBe("answer");
+
+      await said("clear");
+      expect(operator.actions.at(-1)).toMatchObject({ kind: "question", requestId: "request-1" });
+      expect(openAiRealtime.outputs.at(-1)).toMatchObject({ output: { status: "answered" } });
+
+      operatorReply(operator, "result", "Three files");
+      operatorFinish(operator, "finished");
+      await until(() => runtime.activeWork("voice-1") === undefined);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "request",
+        name: "delegate_to_operator",
+        instruction: "Yes, please.",
+        afterHiddenQuestion: true,
+      });
+      await until(() => operator.actions.at(-1)?.kind === "prompt");
+      expect(operator.actions.at(-1)).toMatchObject({
+        text: `Yes, please.\n\n${AFTER_HIDDEN_QUESTION}`,
+      });
     } finally {
       await close();
     }

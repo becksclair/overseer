@@ -347,6 +347,8 @@ const ES_ES_PROMPTS: OpenAiLivePrompts = {
     partial: (summary) => `Ya está parte del resultado y el resto se sigue trabajando: ${summary}`,
     answerRefused:
       "Su respuesta no ha llegado. Díselo en pocas palabras y vuelve a hacerle la pregunta.",
+    answerUnclear:
+      "El trabajo en curso sigue esperando que ella responda a su pregunta. Acababas de preguntarle otra cosa, así que nadie puede saber a cuál de las dos respondía, y sus palabras no se han pasado. Vuelve a hacerle la pregunta del trabajo.",
     retrying:
       "El primer intento no terminó, así que se está reintentando. Todavía no hay resultado. Dilo solo si pregunta cómo va.",
     finishing:

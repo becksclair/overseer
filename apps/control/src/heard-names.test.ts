@@ -1,6 +1,7 @@
 /** What is known of a name that was only heard on a call: as it is written down, and afterwards. */
 import { expect, spyOn, test } from "bun:test";
 import type { OperatorAction, OperatorContract } from "@overseer/operator-contract";
+import { HIDDEN_QUESTION, type FunctionCall } from "@overseer/provider-openai";
 import { until } from "@overseer/test-support";
 import { connect, daemonParts, outcomes, SETTINGS, useBrainDaemon } from "./brain-driver-daemon.ts";
 import { developmentCollective, task } from "./brain-driver-fixture.ts";
@@ -17,7 +18,7 @@ import {
   noteTold,
 } from "./live-context-briefing.ts";
 import { FakePhoneRealtime, openCall } from "./phone-runtime-fixture.ts";
-import { HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
+import { AFTER_HIDDEN_QUESTION, HEARD, HEARD_IN_PUBLIC, HEARD_TOO } from "./source-facts.ts";
 
 useBrainDaemon();
 
@@ -49,16 +50,28 @@ async function conversation(persona?: string) {
   return {
     fixture,
     ledger,
-    async says(words: string) {
+    async says(words: string, of: Pick<FunctionCall, "afterHiddenQuestion"> = {}) {
       await runtime.handleOpenAiFunctionCall({
         voiceSessionId: SESSION,
         providerSessionId: `rtc_${SESSION}`,
         providerCallId: words,
         name: "delegate_to_operator",
         instruction: words,
+        ...of,
       });
       return told(words);
     },
+    /** What was said on the call before. */
+    turn: (role: "user" | "assistant", text: string, startMs: number, of = {}) =>
+      runtime.recordVoiceTurn({
+        voiceSessionId: SESSION,
+        providerSessionId: `rtc_${SESSION}`,
+        role,
+        text,
+        startMs,
+        sources: [],
+        ...of,
+      }),
     types(words: string) {
       owner.send(task(SESSION, owner.epoch, `typed-${asked}`, words));
       return told(words);
@@ -90,6 +103,23 @@ test("what is spoken is marked as heard, request and addition, and what is typed
   } finally {
     await running.close();
   }
+});
+
+test("the operator learns that a yes may be to a question it is not shown", async () => {
+  await using talk = await conversation();
+  const isYes = { afterHiddenQuestion: true } as const;
+  talk.turn("assistant", "Shall I send Nora that you are coming on Friday?", 100);
+  talk.turn("user", "Yes, please.", 200, isYes);
+  expect(await talk.says("Yes, please.", isYes)).toEndWith(AFTER_HIDDEN_QUESTION);
+  const { userBlocks } = talk.fixture.requests.find(
+    ({ lastUserText }) => lastUserText === "Yes, please.",
+  )!;
+  const places = ["Shall I send Nora", HIDDEN_QUESTION, "Yes, please."].map((part) =>
+    userBlocks.join().lastIndexOf(part),
+  );
+  expect(places).not.toContain(-1);
+  expect(places).toEqual(places.toSorted((a, b) => a - b));
+  expect(await talk.says("Book the ferry")).not.toContain(AFTER_HIDDEN_QUESTION);
 });
 
 test.each(["kate-public", "marta-public"])(

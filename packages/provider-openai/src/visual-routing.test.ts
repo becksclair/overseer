@@ -15,6 +15,7 @@ ownClock();
 async function setupCall(
   options: {
     activeTask?: () => string | undefined;
+    waitingTask?: LiveGatewayOptions["waitingTask"];
     canInspectScreen?: LiveGatewayOptions["canInspectScreen"];
     cameraOn?: LiveGatewayOptions["cameraOn"];
     videoTransmitting?: LiveGatewayOptions["videoTransmitting"];
@@ -45,6 +46,7 @@ async function setupCall(
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
     activeTask: options.activeTask,
+    waitingTask: options.waitingTask,
     canInspectScreen: options.canInspectScreen,
     cameraOn: options.cameraOn,
     videoTransmitting: options.videoTransmitting,
@@ -2265,6 +2267,124 @@ describe("ordinary speech on a call that can see the screen", () => {
         "assistant: I do. Tea?",
         "user: Yes, please.",
       ]);
+    });
+  });
+
+  describe("a yes right after she asked something in private", () => {
+    const PRIVATE = "It says COBALT. Shall I read you the small print too?";
+    const OPEN = "Shall I send Nora that you are coming on Friday?";
+
+    /** They answer the last of what she says. Each reply but the first is about ordinary things. */
+    async function yes({
+      intent,
+      replies = [PRIVATE],
+      isHandedOff = false,
+      isHungUp = false,
+      ...options
+    }: {
+      intent: "delegate" | "steer" | "queue";
+      replies?: string[];
+      isHandedOff?: boolean;
+      isHungUp?: boolean;
+    } & Pick<NonNullable<Parameters<typeof setupCall>[0]>, "activeTask" | "waitingTask">) {
+      const dropped: string[] = [];
+      const call = await setupCall({
+        cameraOn: () => true,
+        classify: async ({ dialogue }) => {
+          const { text } = dialogue.at(-1)!;
+          return text === "Yes, please." ? intent : text.startsWith("What") ? "visual" : "none";
+        },
+        judgeBackground: async () => false,
+        onRequestDropped: ({ text }) => dropped.push(text),
+        ...options,
+      });
+      const { gateway, socket, turns, visualQuestions } = call;
+      let at = 100;
+      const spoken = async (role: "input" | "output", text: string) => {
+        const startMs = (at += 100);
+        say(socket, role, text, startMs);
+        await until(() => turns.some((turn) => turn.startMs === startMs));
+      };
+      await spoken("output", OPEN);
+      await spoken("input", "What does that say?");
+      const { turnId } = await until(() => visualQuestions[0]);
+      gateway.deliverVisualAnswer({
+        voiceSessionId: "sess-vis",
+        providerSessionId: "live_vis_1",
+        turnId,
+        summary: "COBALT",
+      });
+      for (const reply of replies) {
+        await spoken("output", reply);
+        if (reply !== replies.at(-1)) await spoken("input", "Do you like the colour?");
+      }
+      say(socket, "input", "Yes, please.", (at += 100));
+      if (isHandedOff) handOff(socket, "del_yes");
+      if (isHungUp) gateway.closeCall("sess-vis", { hungUp: true });
+      return { ...call, dropped };
+    }
+
+    test.each([
+      ["delegate", false],
+      ["delegate", true],
+      ["steer", false],
+    ] as const)(
+      "says so with the request that is made of it (%s, hung up: %s)",
+      async (intent, isHungUp) => {
+        const { gateway, functionCalls, turns } = await yes({
+          intent,
+          isHungUp,
+          ...(intent === "steer" && { activeTask: () => "Plan the visit" }),
+        });
+        const request = await until(() => functionCalls[0]);
+        expect(request).toMatchObject({ instruction: "Yes, please.", afterHiddenQuestion: true });
+        const flags = turns
+          .filter(({ role }) => role === "user")
+          .map(({ text, afterHiddenQuestion }) => [text === "Yes, please.", !!afterHiddenQuestion]);
+        expect(flags).toContainEqual([true, true]);
+        for (const [isYes, isFlagged] of flags) expect(isFlagged).toBe(isYes!);
+        expect(JSON.stringify(request)).not.toContain("COBALT");
+        gateway.closeAll();
+      },
+    );
+
+    test("does not say so once she has asked something else", async () => {
+      const { gateway, functionCalls, turns } = await yes({
+        intent: "delegate",
+        replies: [PRIVATE, "I do. Shall I order it?"],
+      });
+      const request = await until(() => functionCalls[0]);
+      expect(request).not.toHaveProperty("afterHiddenQuestion");
+      expect(turns.at(-1)).toMatchObject({ text: "Yes, please." });
+      expect(turns.at(-1)).not.toHaveProperty("afterHiddenQuestion");
+      gateway.closeAll();
+    });
+
+    test.each([true, false])("holds no request for later (handed off: %s)", async (isHandedOff) => {
+      const { gateway, functionCalls, socket } = await yes({
+        intent: "queue",
+        isHandedOff,
+        waitingTask: () => ({ state: "offered", instruction: "Fix the build", offerId: "offer" }),
+      });
+      const note = await until(() =>
+        socket.sent.find(({ content }) => String(content).includes("clear yes to holding")),
+      );
+      expect(note.type).toBe(`session.${isHandedOff ? "commentary" : "thinking"}.append`);
+      await Bun.sleep(40);
+      expect(functionCalls).toEqual([]);
+      gateway.closeAll();
+    });
+
+    test("is reported to them if they hung up on an offer to hold a request", async () => {
+      const { gateway, functionCalls, dropped } = await yes({
+        intent: "queue",
+        isHungUp: true,
+        waitingTask: () => ({ state: "offered", instruction: "Fix the build", offerId: "offer" }),
+      });
+      await until(() => dropped.length > 0);
+      expect(dropped).toEqual(["Yes, please."]);
+      expect(functionCalls).toEqual([]);
+      gateway.closeAll();
     });
   });
 

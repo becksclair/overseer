@@ -102,6 +102,7 @@ export type FunctionOutputPrompts = {
   readonly unavailable: string;
   readonly partial: (summary: string) => string;
   readonly answerRefused: string;
+  readonly answerUnclear: string;
   readonly retrying: string;
   readonly finishing: string;
   readonly questionPrompt: (input: { prompt: string; choices: readonly string[] }) => string;
@@ -601,6 +602,8 @@ const EN_PROMPTS: OpenAiLivePrompts = {
       `Part of the result is in, and the rest is still being worked on: ${summary}`,
     answerRefused:
       "Her answer did not get through. Tell her so in a few words and ask the question again.",
+    answerUnclear:
+      "The running work still waits for her answer to its question. You had just asked her something else, so nobody can tell which of the two she meant, and her words were not passed on. Ask her the work's question again.",
     retrying:
       "The first try at this did not finish, so it is being tried again. There is no result yet. Say so only if she asks how it is going.",
     finishing:

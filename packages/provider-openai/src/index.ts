@@ -293,6 +293,11 @@ export type FunctionCall = {
   taskId?: string;
   /** She asked for it just before she hung up, and the call was over before it was routed. */
   afterHangUp?: true;
+  /**
+   * The voice had asked something private right before these words, and its question is not passed
+   * on. They can be the answer to that, so they are no consent to anything else that is open.
+   */
+  afterHiddenQuestion?: true;
 };
 
 /** A finished spoken turn. Times are milliseconds into the Live session. */
@@ -309,6 +314,8 @@ export type LiveTurn = {
   analysis?: boolean;
   /** A reply was given here that stays with the call. `text` is empty. */
   isNotShown?: true;
+  /** Right before the user said this, the assistant asked something that stays with the call. */
+  afterHiddenQuestion?: true;
   /** The outside sources it may draw on. */
   sources: Sources;
 };
@@ -938,8 +945,8 @@ const closingQuestion = (text: string) => {
   const question = lastQuestion(text);
   return question && text.endsWith(question) ? question : undefined;
 };
-/** Tells the judge of an answer that there is a question to it, without any of her words. */
-const HIDDEN_QUESTION =
+/** Tells whoever reads an answer that there is a question to it, without any of her words. */
+export const HIDDEN_QUESTION =
   "[The assistant asks the user something here. It is private, so its words are left out.]";
 type VisualTurnState = {
   turnId: string;
@@ -1401,6 +1408,8 @@ const failedAddition = (
   status: unknown,
 ): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
   status === "steer_refused" || status === "steer_unconfirmed" || status === "answer_unconfirmed";
+const afterHiddenQuestion = ({ hiddenQuestionMs }: DialogueTurn) =>
+  hiddenQuestionMs === undefined ? {} : ({ afterHiddenQuestion: true } as const);
 const noop = () => {};
 const defaultSocketFactory: SocketFactory = async (url, options) => {
   // Prefer the explicit ws production dependency; Bun's native implementation is a fallback.
@@ -4757,6 +4766,7 @@ export class OpenAiLiveGateway {
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
         ...(isAnalysisTurn ? { analysis: true } : {}),
+        ...afterHiddenQuestion(finished),
         sources: finished.sources ?? "unknown",
       });
     }
@@ -5898,6 +5908,7 @@ export class OpenAiLiveGateway {
       endMs: turn.endMs ?? turn.startMs,
       visual: visual || turn.isNotShown === true,
       ...(turn.isNotShown && { isNotShown: true }),
+      ...afterHiddenQuestion(turn),
       sources: turn.sources ?? "unknown",
     });
   }
@@ -6512,13 +6523,21 @@ export class OpenAiLiveGateway {
     folded: string[] = [],
   ): Promise<boolean> {
     const offerId = waitingTask?.state === "offered" ? waitingTask.offerId : undefined;
+    // The yes may be to what she had asked in private, whatever the judge makes of it.
+    const isYesToEither = intent === "queue" && turn.hiddenQuestionMs !== undefined;
     // Held back even while the sideband is down: the hand-off would start the request she was
     // only asked about.
-    if (intent === "unsure" && delegationId !== undefined && offerId !== undefined) {
+    if (
+      offerId !== undefined &&
+      (isYesToEither || (intent === "unsure" && delegationId !== undefined))
+    ) {
       this.recordRoute(turn, "OFFER_UNCLEAR", "withheld");
       call.heldBack.set(turn, openAiPrompts(call.locale).offerUnclear);
+      // She took it for the answer to her own question, and goes on with that.
+      if (delegationId === undefined)
+        this.append(call, "thinking", undefined, openAiPrompts(call.locale).offerUnclear, []);
       for (const id of [delegationId, ...folded])
-        this.tell(call, id, openAiPrompts(call.locale).offerUnclear);
+        if (id) this.tell(call, id, openAiPrompts(call.locale).offerUnclear);
       return true;
     }
     if (intent !== "queue" && intent !== "cancel") return false;
@@ -7905,6 +7924,7 @@ export class OpenAiLiveGateway {
       name,
       ...(instruction !== undefined ? { instruction } : {}),
       ...target,
+      ...(source && afterHiddenQuestion(source)),
     };
     const sink = source && this.causal.get(source)?.sink;
     sink?.({ type: "request", request });
@@ -9918,6 +9938,9 @@ export class OpenAiLiveGateway {
     else if (output.status === "answer_refused") {
       deliver("commentary", outputPrompts.answerRefused);
       this.followNews(call, outputPrompts.answerRefused, input.isPending);
+    } else if (output.status === "answer_unclear") {
+      deliver("commentary", outputPrompts.answerUnclear);
+      this.followNews(call, outputPrompts.answerUnclear, input.isPending);
     } else if (output.status === "retrying") deliver("thinking", outputPrompts.retrying);
     else if (output.status === "finishing") deliver("thinking", outputPrompts.finishing);
     else if (output.status === "question") {
@@ -10579,7 +10602,10 @@ export class OpenAiLiveGateway {
   private async routeAfterHangUp(call: ActiveCall, unrouted: readonly UnroutedTurn[]) {
     const { voiceSessionId, providerSessionId } = call;
     const send = async (
-      request: Pick<FunctionCall, "name" | "instruction" | "offerId" | "taskId">,
+      request: Pick<
+        FunctionCall,
+        "name" | "instruction" | "offerId" | "taskId" | "afterHiddenQuestion"
+      >,
     ) => {
       const providerCallId = newProviderCallId();
       this.diagnose(call, "request", { name: request.name, providerCallId, afterHangUp: true });
@@ -10646,6 +10672,11 @@ export class OpenAiLiveGateway {
           if (running !== undefined || (!retracted && held))
             await send({ name: "cancel_operator_task", instruction: text, ...held });
         } else if (intent === "queue" && offered) {
+          // Nobody can ask her any more what the yes was to.
+          if (turn.hiddenQuestionMs !== undefined) {
+            drop();
+            continue;
+          }
           this.promoteNonVisualTurn(call, turn);
           this.recordRoute(turn, "queue_operator_task", "after_hang_up");
           await send({ name: "queue_operator_task", instruction: text, ...held });
@@ -10685,6 +10716,7 @@ export class OpenAiLiveGateway {
             ? "delegate_to_operator"
             : "steer_operator",
         instruction,
+        ...wanted.map(afterHiddenQuestion).find(({ afterHiddenQuestion: is }) => is),
       });
   }
 

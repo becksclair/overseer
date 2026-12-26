@@ -8,6 +8,7 @@ import type {
   OperatorDispatchContext,
   OperatorManagerContract,
 } from "@overseer/operator-contract";
+import type { FunctionCall } from "@overseer/provider-openai";
 import { connect, daemonParts } from "./brain-driver-daemon.ts";
 import { command } from "./brain-driver-fixture.ts";
 import type { Ledger } from "./ledger.ts";
@@ -112,6 +113,7 @@ export async function runningTask({
     providerCallId: string,
     name: "delegate_to_operator" | "steer_operator" | "cancel_operator_task",
     instruction?: string,
+    of: Pick<FunctionCall, "afterHiddenQuestion"> = {},
   ) =>
     runtime.handleOpenAiFunctionCall({
       voiceSessionId: SESSION,
@@ -119,6 +121,7 @@ export async function runningTask({
       providerCallId,
       name,
       ...(instruction && { instruction }),
+      ...of,
     } as Parameters<typeof runtime.handleOpenAiFunctionCall>[0]);
 
   fixture.answerTools(says);
@@ -132,7 +135,8 @@ export async function runningTask({
     ledger,
     owner,
     realtime,
-    add: (text = ADDITION) => call(text, "steer_operator", text),
+    add: (text = ADDITION, of?: Parameters<typeof call>[3]) =>
+      call(text, "steer_operator", text, of),
     cancelByVoice: () => call("cancel-call", "cancel_operator_task"),
     /** Copies the ledger as a daemon that ends now would leave it. */
     crash() {

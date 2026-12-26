@@ -2108,6 +2108,8 @@ const eventPayloadSchemas = {
     turnId: z.string().min(1),
     text: z.string(),
     analysis: z.literal(true).optional(),
+    /** The voice had asked something right before, and nothing else here shows that. */
+    afterHiddenQuestion: z.literal(true).optional(),
   }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
