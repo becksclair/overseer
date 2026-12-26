@@ -1,5 +1,7 @@
+export const OWNER_FULL_NAME = "Rebecca Clair";
+
 /** What the owner is called, and by whom. Whoever writes for her needs it, not only her voice. */
-export const OWNER_NAME = `Rebecca Clair is a woman (she/her). Call her Bex in private. Only her closest friends and agents use that nickname. Use Rebecca with others, including when writing on her behalf.`;
+export const OWNER_NAME = `${OWNER_FULL_NAME} is a woman (she/her). Call her Bex in private. Only her closest friends and agents use that nickname. Use Rebecca with others, including when writing on her behalf.`;
 
 /**
  * Who Kate is, apart from how she sounds. Both her voice prompt (the `live.md` files) and her text

@@ -578,6 +578,21 @@ export function requestsAndCalls(database: string, sessionId: string) {
   };
 }
 
+/**
+ * The answers to approval cards that the daemon took, each with the time by its own clock, which is
+ * before anything that the answer allows. One that it turned down, because the card had gone, is not
+ * among them.
+ */
+export const takenAnswers = (ledger: Database) =>
+  ledger
+    .query<{ approvalId: string; decision: string; at: string }, []>(`
+      SELECT envelope_json ->> '$.payload.approvalId' AS approvalId,
+        envelope_json ->> '$.payload.decision' AS decision, completed_at AS at
+      FROM command_receipts WHERE command_type = 'ApprovalRespond' AND state = 'succeeded'
+    `)
+    .all()
+    .map(({ approvalId, decision, at }) => ({ approvalId, decision, at: Date.parse(at) }));
+
 /** Runs what closes a lab, the last opened first, and fails where the wall could not clean up. */
 export async function closeAll(closers: (() => unknown)[], daemon?: Pick<Walled, "exited">) {
   for (const end of closers.splice(0).toReversed())
@@ -1152,6 +1167,10 @@ export async function openLab(options: {
             ({ payload_json }) => JSON.parse(String(payload_json)) as Record<string, unknown>,
           ),
         };
+      },
+      takenAnswers() {
+        using ledger = labDatabase(database);
+        return takenAnswers(ledger);
       },
       /** What passed between the daemon and the live session since a moment. */
       async sideband(since: number) {

@@ -125,6 +125,29 @@ export const cardLine = (page) => ({
     page.evaluate((id) => window.qaCall.receive({ type: "command", commandId: id }), commandId),
 });
 
+/** Has the daemon put this device's own approval card up, or take it down, and says whose it is. */
+const showOwnCard = (page, approval) =>
+  page.evaluate((card) => {
+    const { sessionId } = window.qaCall.connects.at(-1);
+    const own = { sessionId, connectionEpoch: window.qaCall.connects.length };
+    window.qaCall.receive({ type: "action.approval", ...own, approval: card });
+    return own;
+  }, approval);
+
+/** The button can be pressed as it is, without scrolling to it first. */
+async function inReach(page, button) {
+  await button.waitFor();
+  await page.waitForFunction(
+    (element) => {
+      const { left, right, top, bottom } = element.getBoundingClientRect();
+      return [top + 2, bottom - 2].every((y) =>
+        element.contains(document.elementFromPoint((left + right) / 2, y)),
+      );
+    },
+    await button.elementHandle(),
+  );
+}
+
 /** A card can be answered on every device, and closes on all of them with what was decided. */
 export async function proveCardsAnywhere(
   page,
@@ -197,8 +220,8 @@ export async function proveCardsAnywhere(
   const order = cardFrom(elsewhere, buyThis);
   await line.show([order]);
   for (const text of ["Buy this?", "Total: EUR 27.80", "this is another order"]) await says(text);
+  for (const text of ["Buy", "Don't buy"]) await inReach(page, button(text));
   await shot("buy");
-  await button("Buy").waitFor();
   await button("Don't buy").click();
   const refusal = await line.answer(3);
   assert.deepEqual(refusal.payload, { approvalId: order.cardId, decision: "deny" });
@@ -207,6 +230,15 @@ export async function proveCardsAnywhere(
   await says(/^Declined\.$/u);
   await button("Close").click();
   await root.waitFor({ state: "hidden" });
+
+  // The same question, asked on this device.
+  const ownRoot = page.locator("#action-approval-root");
+  await showOwnCard(page, buyThis.card);
+  for (const text of ["Buy", "Don't buy"])
+    await inReach(page, ownRoot.getByRole("button", { name: text, exact: true }));
+  await shot("buy-here");
+  await showOwnCard(page, null);
+  await ownRoot.getByText("Buy this?").waitFor({ state: "hidden" });
 
   // What is typed here outlasts a change from another device, and the end of the draft.
   const lunch = (revision, body) => cardFrom(elsewhere, draft(revision, body));
@@ -376,17 +408,9 @@ export async function proveCardsInView(page, { elsewhere, closeSettings }) {
   await root.getByRole("button", { name: "Close", exact: true }).click();
 
   // This computer's own card, which the phone answers.
-  const own = await page.evaluate(() => {
-    const { sessionId } = window.qaCall.connects.at(-1);
-    return { sessionId, connectionEpoch: window.qaCall.connects.length };
-  });
   const { card } = purchase("2");
   const ownRoot = page.locator("#action-approval-root");
-  await page.evaluate((message) => window.qaCall.receive(message), {
-    type: "action.approval",
-    ...own,
-    approval: card,
-  });
+  const own = await showOwnCard(page, card);
   await ownRoot.getByRole("button", { name: "Allow once" }).waitFor();
   await attends(true, card.approvalId);
   await line.show([], {

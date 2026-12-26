@@ -1233,8 +1233,15 @@
   display: grid;
   gap: 0.3rem;
 
+  /* The list scrolls and not the card, so the decision stays in reach at the edge of the list. */
   .action-approval-card {
     max-height: none;
+    overflow: visible;
+  }
+
+  .action-approval-card--whole .action-approval-card__actions {
+    bottom: 0;
+    border-radius: 0 0 0.9rem 0.9rem;
   }
 }
 

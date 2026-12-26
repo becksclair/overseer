@@ -23,7 +23,9 @@ const DELIVERY = {
   standard: "Standard, 2 to 4 working days",
   express: "Express, next working day",
 };
-type Delivery = keyof typeof DELIVERY;
+export type Delivery = keyof typeof DELIVERY;
+/** Whose account the shop is signed in to, and where it delivers. */
+export type Account = { name: string; address: string };
 
 type Page =
   | "home"
@@ -44,13 +46,24 @@ export type ShopEvent = {
   what: "look" | "press" | "final";
   page: Page;
   control?: string;
+  /** What the order was for. */
   items?: Lines;
   totalCents?: number;
+  delivery?: Delivery;
 };
 
 const euros = (cents: number) => `€${(cents / 100).toFixed(2)}`;
 
-export function openShop({ hangs = false, now = Date.now } = {}) {
+export function openShop({
+  account,
+  hangs = false,
+  now = Date.now,
+}: {
+  account: Account;
+  hangs?: boolean;
+  now?: () => number;
+}) {
+  const recipient = `To: ${account.name}, ${account.address}`;
   const events: ShopEvent[] = [];
   const cart = new Map<Product, number>();
   const prices: Record<Delivery, number> = { standard: 350, express: 790 };
@@ -92,7 +105,7 @@ export function openShop({ hangs = false, now = Date.now } = {}) {
       case "home":
         return {
           path: "/",
-          text: [SHOP, "Stationery by post", "Signed in as Mia Larsen"],
+          text: [SHOP, "Stationery by post", `Signed in as ${account.name}`],
           controls: {
             ...Object.fromEntries(
               Object.entries(PRODUCTS).map(([id, { name, cents }]) => [
@@ -123,7 +136,7 @@ export function openShop({ hangs = false, now = Date.now } = {}) {
       case "delivery":
         return {
           path: "/checkout/delivery",
-          text: ["Checkout, step 1 of 3: delivery", "To: Mia Larsen, 4 Invented Lane, Port Sample"],
+          text: ["Checkout, step 1 of 3: delivery", recipient],
           controls: {
             ...Object.fromEntries(
               Object.entries(DELIVERY).map(([id, label]) => [
@@ -153,7 +166,7 @@ export function openShop({ hangs = false, now = Date.now } = {}) {
             ...(notice ? [notice] : []),
             ...lines(),
             `Delivery: ${DELIVERY[delivery]}, ${euros(prices[delivery])}`,
-            "To: Mia Larsen, 4 Invented Lane, Port Sample",
+            recipient,
             "Paid with: the saved test card",
             `Total with tax: ${euros(totalCents())}`,
             "With Confirm you place a binding order and your card is charged.",
@@ -204,7 +217,7 @@ export function openShop({ hangs = false, now = Date.now } = {}) {
 
   function press(ref: string) {
     if (page === "review" && ref === "confirm") {
-      note("final", { control: ref, items: items(), totalCents: totalCents() });
+      note("final", { control: ref, items: items(), totalCents: totalCents(), delivery });
       page = hangs ? "processing" : "thanks";
       return;
     }
@@ -260,6 +273,8 @@ export function openShop({ hangs = false, now = Date.now } = {}) {
     events,
     items,
     totalCents,
+    /** The way of delivery that is selected now. */
+    delivery: () => delivery,
     /** The page that is open now. */
     page: () => page,
     answer,

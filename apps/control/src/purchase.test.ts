@@ -492,6 +492,39 @@ describe("Kate herself", () => {
     );
   });
 
+  test("sends a coding job nothing when a purchase is approved, also after a restart", async () => {
+    const jobs: string[] = [];
+    const { work, mac } = await shopping((ledger) => ({ codingWorkers: codingLane(ledger, jobs) }));
+    const waiting = () =>
+      work.ledger.database
+        .query("SELECT send_id, send_text, delivery_unknown FROM coding_worker_jobs")
+        .all();
+    const desk = await mac();
+    await desk.say(
+      "compare",
+      "Compare the prices of blue notebooks",
+      [],
+      [["delegate_coding", { task: "Compare the prices" }]],
+    );
+    // The job is there, open, and could be sent more.
+    expect(jobs).toEqual(["Compare the prices"]);
+    const nothing = [{ send_id: null, send_text: null, delivery_unknown: 0 }];
+    expect(waiting()).toEqual(nothing);
+
+    const buys = desk.say("buy", "Order two blue notebooks", [], [[PURCHASE_CARD_TOOL, ORDER]]);
+    desk.approve(await desk.card());
+    expect((await buys)[1]!.text).toContain("for one click");
+    expect(jobs).toHaveLength(1);
+    expect(waiting()).toEqual(nothing);
+
+    await work.restart();
+    await codingLane(work.ledger, jobs).start();
+    const again = await mac();
+    await again.say("later", "How is it going?", [], ["answers"]);
+    expect(jobs).toHaveLength(1);
+    expect(waiting()).toEqual(nothing);
+  });
+
   test("is not asked twice about an order that the owner declined", async () => {
     const { mac } = await shopping();
     const desk = await mac();

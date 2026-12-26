@@ -1,6 +1,6 @@
 /** What a new daemon knows of the cards that the owner approved before it started. */
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
-import type { PluginMcpApproval } from "@overseer/protocol";
+import { type PluginMcpApproval, PURCHASE_CARD_TOOL } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { command } from "./brain-driver-fixture.ts";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -216,6 +216,28 @@ test.each<[string, Promise<OwnCallOutcome> | undefined, string]>([
   const next = at.start();
   next.approvals.cutOff({ ...at.scope, since: 0, cause: "stop" });
   expect(next.news()?.text).toContain(told);
+});
+
+test("the click that an approval was for is still known after a restart, and that it is used up", async () => {
+  const at = conversation();
+  const before = at.start();
+  const tool = { name: PURCHASE_CARD_TOOL, inputSchema: {} };
+  await before.approve({
+    plugin: "Overseer",
+    tool,
+    isOwnTool: true,
+    purchase: { shop: "Paper & Twine", price: "EUR 23.40" },
+  });
+  // A plugin can call a tool of its own the same.
+  await before.approve({ tool, outcome: never });
+  const next = at.start();
+  next.approvals.cutOff({ ...at.scope, since: 0, cause: "stop" });
+  const [bought, called] = next.news()!.text.split("\n");
+  expect(bought).toContain('approved one click for a purchase, "EUR 23.40 at Paper & Twine".');
+  expect(bought).toContain("for one click and is used up");
+  expect(bought).toContain("never click again for it");
+  expect(called).toContain(`approved the "messenger" action "${PURCHASE_CARD_TOOL}".`);
+  expect(called).not.toContain("click");
 });
 
 test("nothing is left of a conversation that was deleted", async () => {
