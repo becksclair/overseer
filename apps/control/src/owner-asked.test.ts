@@ -3,9 +3,10 @@
  * shows it. The service, the workers, their scripts, the plugin connection and the receipts are the
  * real ones. The chat plugin runs on loopback and reaches nobody.
  */
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import type { OperatorLane } from "@overseer/operator-contract";
 import type { OutgoingMessage, Sources } from "@overseer/protocol";
 import { until } from "@overseer/test-support";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +18,7 @@ import { makeFakeBrainFactory } from "./brain-subagents-fixture.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { writeTestPlugin } from "./connector-plugin-fixture.ts";
 import { toolService } from "./control-service-fixture.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
 import type { Ledger } from "./ledger.ts";
 import {
   actionToJudge,
@@ -224,12 +226,15 @@ const job = (text = "Tuesday works.", to: Contact = ILSE) =>
   `${looksUp("Ilse")} ${sends(to, text)}`;
 
 type Trigger = "user" | "read-only";
+/** The request that the owner types in the chat while the work goes on. */
+const TYPED = "typed";
 type From = {
   trigger?: Trigger;
   voice?: boolean;
   outside?: boolean;
   replay?: boolean;
   weather?: boolean;
+  lane?: OperatorLane;
 };
 
 async function owner(
@@ -304,6 +309,7 @@ async function owner(
     });
     return {
       brainSubagents: workers,
+      laneFor: ({ commandId }) => (commandId === TYPED ? "chat" : "work"),
       isPhoneCallSession: () => state.onPhoneLine,
       ownerSpeechPending: () => state.speechPending(),
       judgeAskedMessage: async ({ instruction: words, tool, sources, arguments: given }) => {
@@ -335,9 +341,9 @@ async function owner(
     ...(device === "android" && { phoneActions: 1, intentActions: 1 }),
   });
 
-  const bind = ({ trigger = "user", voice, outside, replay, weather }: From = {}) =>
+  const bind = ({ trigger = "user", voice, outside, replay, weather, lane }: From = {}) =>
     service.service.bindOperatorTools(
-      service.scope("owner"),
+      service.scope("owner", lane),
       trigger,
       Promise.resolve(true),
       () => true,
@@ -384,6 +390,7 @@ async function owner(
   };
   const card = () => until(waiting, "a card");
   const answer = (approvalId: string, decision: "approve" | "deny") => {
+    const { taskId } = waiting() ?? service.scope("owner");
     answered.add(approvalId);
     const command = crypto.randomUUID();
     client.socket.send(
@@ -394,7 +401,7 @@ async function owner(
         connectionEpoch: client.connectionEpoch,
         eventId: command,
         commandId: command,
-        taskId: service.scope("owner").taskId,
+        taskId,
         source: "desktop",
         ingestionPolicy: "eligible",
         createdAt: new Date().toISOString(),
@@ -414,6 +421,14 @@ async function owner(
     answer,
     bind,
     as: (from: From) => (tools = bind(from)),
+    /** The owner types in the chat meanwhile, which has a thread of its own. */
+    async types(words: string) {
+      const { connectionEpoch, socket } = client;
+      const input = task("owner", connectionEpoch, TYPED, words);
+      socket.send(JSON.stringify({ ...input, source: "desktop" }));
+      await until(() => service.ledger.taskDispatchForCommand(TYPED), "the task of the chat");
+      tools = bind({ lane: "chat" });
+    },
     /** What is known of the workers to whoever writes to the owner. */
     workersNow: () => {
       const { taskId } = service.scope("owner");
@@ -3026,3 +3041,105 @@ test("the same action does not go beside its open card", async () => {
   }
   expect(at.chat.calendar).toEqual([]);
 });
+
+/** The same is asked for at work and in the chat, and both calls are being checked at once. */
+async function inBothLanes(what: "action" | "message") {
+  const at = await owner("Put the dentist into my calendar and tell Ilse that Tuesday works");
+  at.state.givenSources = [{ kind: "mail" }];
+  const holds = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+  at.state.whileJudging = () => holds[at.state.judged.length - 1]!.promise;
+  const [script, stated] = what === "action" ? [adds(), event()] : [job(), asked()];
+  at.state.script = script;
+  const work = at.handOver(stated);
+  await until(() => at.state.judged.length === 1, "the first check");
+  await at.types("Put the dentist into my calendar and tell Ilse that Tuesday works");
+  const chat = at.handOver(stated);
+  await until(() => at.state.judged.length === 2, "the second check");
+  expect(at.service.scope("owner", "chat").threadGeneration).not.toBe(
+    at.service.scope("owner").threadGeneration,
+  );
+  const done = () => (what === "action" ? at.chat.calendar : at.chat.sent).length;
+  return { ...at, holds, work, chat, done };
+}
+
+describe.each(["action", "message"] as const)(
+  "the same %s stated in both lanes at once",
+  (what) => {
+    test.each([0, 1] as const)(
+      "goes once without a card, whichever check ends first (%i)",
+      async (first) => {
+        const at = await inBothLanes(what);
+        const results = [at.work, at.chat] as const;
+        at.holds[first].resolve();
+        await results[first];
+        expect(at.done()).toBe(1);
+        expect(at.shown()).toBe(0);
+        const second = first === 0 ? 1 : 0;
+        at.holds[second].resolve();
+        const card = await at.cardOf(results[second]);
+        expect(at.done()).toBe(1);
+        at.answer(card.approvalId, "deny");
+        await results[second];
+        expect(at.done()).toBe(1);
+      },
+    );
+
+    test("while the card of one waits, the other one is not done without a card", async () => {
+      const at = await inBothLanes(what);
+      at.state.verdict = "confirm";
+      at.holds[0].resolve();
+      const card = await at.cardOf(at.work);
+      at.state.verdict = "aligned";
+      at.holds[1].resolve();
+      const other = at.chat.then(() => "ended" as const);
+      expect(at.done()).toBe(0);
+      at.answer(card.approvalId, "approve");
+      await at.work;
+      await until(() => at.done() > 0, "the first");
+      const next = await Promise.race([other, at.card().then((shown) => shown)]);
+      if (next !== "ended") at.answer(next.approvalId, "deny");
+      await at.chat;
+      expect(at.done()).toBe(1);
+    });
+  },
+);
+
+test.each([
+  ["action", "The same has been done before."],
+  ["message", "This message has already been sent to this person."],
+] as const)(
+  "a card for an %s that waited behind one of the chat says what was done meanwhile",
+  async (what, says) => {
+    const at = await owner("Put the dentist into my calendar and tell Ilse that Tuesday works");
+    await at.types("Delete the workshop");
+    at.state.script = calls("delete_event", { id: "7" });
+    const chat = at.handOver();
+    const up = await at.cardOf(chat);
+
+    at.state.givenSources = [{ kind: "mail" }];
+    at.state.verdict = "confirm";
+    at.as({ lane: "work" });
+    let isQueued = false;
+    const stopListening = addDiagnosticSink({
+      record: (type) => (isQueued ||= type === "approval.queued"),
+      protect: () => {},
+    });
+    cleanups.push(stopListening);
+    const [script, stated] = what === "action" ? [adds(), event()] : [job(), asked()];
+    at.state.script = script;
+    const first = at.handOver(stated);
+    await until(() => isQueued, "the turn of the first call");
+    // Another worker of the same request has the same job, and its check settles it.
+    at.state.verdict = "aligned";
+    await at.handOver(stated);
+    expect([...at.chat.calendar, ...at.chat.sent]).toHaveLength(1);
+
+    at.answer(up.approvalId, "deny");
+    await chat;
+    const late = await at.cardOf(first);
+    expect(late.reason).toContain(says);
+    at.answer(late.approvalId, "deny");
+    await first;
+    expect([...at.chat.calendar, ...at.chat.sent]).toHaveLength(1);
+  },
+);
