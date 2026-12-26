@@ -20,11 +20,14 @@ type Call = {
   isStopped?: (() => boolean) | undefined;
   /** Set as soon as the server has answered, whatever becomes of its answer. */
   answer?: Answer;
+  /** While a call to a server on the web has made no request yet. Its sign-in may be read first. */
+  isUnsent?: boolean;
   forget?: () => void;
 };
 
 const currentCall = new AsyncLocalStorage<Call>();
 const answers = new WeakMap<object, Answer>();
+const unsent = new WeakSet();
 
 /**
  * What the server had answered a call that failed with this error, or undefined when it had not. The
@@ -32,6 +35,9 @@ const answers = new WeakMap<object, Answer>();
  */
 export const answerBehind = (error: unknown): Answer | undefined =>
   error instanceof Error ? answers.get(error) : undefined;
+
+/** Whether a call that failed with this error is known to have never gone out. */
+export const wasUnsent = (error: unknown): boolean => error instanceof Error && unsent.has(error);
 
 /** The job that a call belongs to was stopped before the call went out. */
 export class JobStoppedError extends PortableMcpError {
@@ -87,6 +93,7 @@ export async function makeCall<T>(
     return await currentCall.run(call, send);
   } catch (error) {
     if (call.answer && error instanceof Error) answers.set(error, call.answer);
+    if (call.isUnsent && error instanceof Error) unsent.add(error);
     failed.abort();
     throw error;
   } finally {
@@ -110,7 +117,10 @@ export class CallHttpTransport extends StreamableHTTPClientTransport {
           this.#left.resolve();
           return answer;
         }
-        const over = currentCall.getStore()?.over;
+        const call = currentCall.getStore();
+        // Also when it only renews the sign-in: better one too many that may have gone through.
+        if (call) call.isUnsent = false;
+        const over = call?.over;
         // The client also renews a sign-in through here. Other calls need the answer to that.
         if (!over || String(resource) !== url.href) return options.fetch(resource, init);
         const signal = init?.signal ? AbortSignal.any([init.signal, over]) : over;
@@ -133,6 +143,7 @@ export class CallHttpTransport extends StreamableHTTPClientTransport {
     // What the server asks during a call is answered for as long as that call may go on.
     if (call && !("method" in message))
       return currentCall.run({ ...call, isStopped: undefined }, send);
+    if (call && "method" in message && "id" in message) call.isUnsent = true;
     // The notice that a call was cancelled goes out after the call is over.
     return "method" in message && !("id" in message) ? currentCall.exit(send) : send();
   }

@@ -479,6 +479,43 @@ describe("once its job is stopped, a call", () => {
     expect(await plugin.state()).toMatchObject({ sent: 0, connections: 1 });
   });
 
+  test("is known not to have gone out if it ends while its sign-in is read", async () => {
+    await using plugin = await connectedPlugin("http", { signIn: true });
+    const stop = new AbortController();
+    const ended = Promise.withResolvers<AllowedCallOutcome | undefined>();
+    const reading = Promise.withResolvers<void>();
+    const mayRead = Promise.withResolvers<void>();
+    const tokens = OverseerMcpOAuthProvider.prototype.tokens;
+    let isApproved = false;
+    using _ = spyOn(OverseerMcpOAuthProvider.prototype, "tokens").mockImplementation(
+      async function (this: OverseerMcpOAuthProvider) {
+        if (isApproved) {
+          reading.resolve();
+          await mayRead.promise;
+        }
+        return tokens.call(this);
+      },
+    );
+    const result = plugin.pool.callTool(
+      id,
+      "wipe",
+      { name: "v1" },
+      {
+        signal: stop.signal,
+        authorize({ outcome }) {
+          ended.resolve(outcome);
+          return (isApproved = true);
+        },
+      },
+    );
+    await reading.promise;
+    stop.abort(new Error("Stopped"));
+    await expect(result).rejects.toThrow("did not run");
+    expect(await ended.promise).toBe("not_run");
+    mayRead.resolve();
+    expect(plugin.web.sentAs).toEqual([]);
+  });
+
   test("has already gone out to a program", async () => {
     await using plugin = await connectedPlugin("stdio");
     expect((await stopAtTheLastMoment(plugin)).cameTo).toBe("done");
