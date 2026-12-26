@@ -204,15 +204,16 @@ export async function startTypedWork(
   });
 
   /** Every request the model got, and the tools it was offered, by name and as they were sent. */
-  const requests: { text: string; tools: string[]; sentTools: string }[] = [];
+  const requests: { text: string; tools: string[]; sentTools: string; toolChoice: unknown }[] = [];
   let script: Step[] = [];
   model.answer(() => "");
-  model.inspect((messages, tools) => {
+  model.inspect((messages, tools, toolChoice) => {
     const text = JSON.stringify(messages);
     requests.push({
       text,
       tools: tools.map((t) => t.function.name),
       sentTools: JSON.stringify(tools),
+      toolChoice,
     });
     const step = script.shift();
     if (step === "fails") return new Response("Broken", { status: 400 });

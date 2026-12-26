@@ -318,7 +318,8 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   read, including references and corrections. Only those reports count as given to that thread.
   When the chat has its own thread, it keeps its own record of which reports it has received.
   If a typed request interrupts her, she answers it first. When she resumes, she gets a reference
-  to any unchanged report her thread still holds.
+  to any unchanged report her thread still holds. If the chat received the report after the job
+  ended, she knows she may already have told the owner there and decides whether to write.
 - **Told once.** Whether each outcome is still untold is asked again in the transaction that posts. If
   the owner heard or read it while she wrote, or if it changed, nothing is posted and she is told so.
   An outcome that changed is offered again. The post, its inbox item and the end of the row are one
@@ -343,6 +344,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
   If no pause comes within two minutes, it alerts them as it is. So does a coding job, at once, if no
   call can be told: in standby, on the phone line, or if the outcome or its request may not be known
   there. An errand that ends during any call of the owner's still alerts them as it is.
+- **One last request.** If the model finishes normally with work still undecided, the same turn
+  gets one more request naming only those open IDs. The Brain requires a tool call on Fireworks
+  and OpenAI Codex. Claude Sonnet and Opus 5.6 get the same reminder without a forced call. She
+  still decides what to post, what the owner knows and what can wait quietly. The request ends
+  after that response, even if it called the tool. A worker alert starts with the new result and
+  keeps the earlier answer after it.
 - **It never tries forever.** If her turn fails, takes longer than two minutes or ends without a
   decision, or if three of her messages are refused, the owner gets the outcome as it is, with an
   alert. `own_post.failed` in the diagnostics log has the reason. The same happens if the switch is
@@ -350,10 +357,12 @@ does, and so does an errand or a coding job that ended. Kate writes those to the
 - **Data stays data.** The outcomes are outside background, fenced and one JSON line each. The message
   has the sources of what she was given. The notification says only that a job is finished, failed or
   needs a decision, as before. The inbox copy follows the same limits as the conversation on
-  other devices. A call checks the sources again at the pause when it can say the result.
+  other devices. A Reset does not release the results of an earlier request, even if they reach
+  the inbox afterward. A call checks the sources again at the pause when it can say the result.
 - **The switch** is one row in `own_writing`, read and changed through `GET` and
-  `PUT /v1/settings/own-writing`. A change made on another device in the meantime is refused with the
-  current value.
+  `PUT /v1/settings/own-writing`. It governs unasked messages in chat. She can still tell the
+  owner on a call when it is off. If they hang up before hearing the result, it alerts them as it is.
+  A change made on another device in the meantime is refused with the current value.
 
 **Adding a cause.** Something else that ends, such as a watch, needs no path of its own. If its outcome
 is an inbox item, save it with normal priority and call `JobAlerts.tellItem` with its key in the

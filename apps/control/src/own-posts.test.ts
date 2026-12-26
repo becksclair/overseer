@@ -135,9 +135,27 @@ function fileReport(ledger: Ledger) {
   return store;
 }
 
+async function bothReady() {
+  const both = await asked({}, [NOTE, "Note the market is closed"]);
+  const { work, leaves, finish } = both;
+  const pocket = await work.owner("pocket", "phone");
+  const goOn = work.keepBusy();
+  pocket.socket.send({
+    ...task("pocket", pocket.socket.epoch, "busy", "Hello"),
+    source: "android",
+  });
+  await until(() => work.state("busy") === "active");
+  await leaves();
+  finish();
+  await until(() => ended(work) === 2);
+  return { ...both, goOn };
+}
+
 describe("a worker that finishes while the owner is away", () => {
   test("reaches the chat once in her own words, with an alert", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
+    const rule = "Use metric units.";
+    work.ledger.standingInstructions.change({ action: "add", text: rule }, "owner");
     await leaves();
     work.follow([writes("The bakery opens at nine tomorrow.")]);
     finish();
@@ -159,12 +177,16 @@ describe("a worker that finishes while the owner is away", () => {
     expect(first!.tools).toEqual(["write_to_owner"]);
     expect(first!.text).toContain("BEGIN ENDED WORK");
     expect(first!.text).toContain("Nobody has written to you now.");
+    expect(first!.text).toContain(rule);
+    expect(first!.text).toContain("already_known");
 
     // Her thread has it now, so the next request does not bring it once more.
     const again = await work.owner("mac");
     const [request] = await again.say("next", "And the market?", [], []);
     expect(request!.text).toContain("BEGIN ENDED WORK");
     expect(request!.text).not.toContain("BEGIN WORKER RESULTS");
+    expect(request!.text).toContain(rule);
+    expect(request!.text).not.toContain("already_known");
   });
 
   test("is known on their other devices, and ends nothing that memory may keep", async () => {
@@ -273,20 +295,7 @@ describe("a worker that finishes while the owner is away", () => {
   });
 
   test("shares one turn and one message with others that ended by then", async () => {
-    const { work, finish, leaves, posts, items, open, turns } = await asked({}, [
-      NOTE,
-      "Note the market is closed",
-    ]);
-    const pocket = await work.owner("pocket", "phone");
-    const goOn = work.keepBusy();
-    pocket.socket.send({
-      ...task("pocket", pocket.socket.epoch, "busy", "Hello"),
-      source: "android",
-    });
-    await until(() => work.state("busy") === "active");
-    await leaves();
-    finish();
-    await until(() => ended(work) === 2);
+    const { work, posts, items, open, turns, goOn } = await bothReady();
     work.follow([writes("Bakery at nine, and no market.")]);
     // She is still at work for the owner, who comes first.
     expect(turns()).toEqual([]);
@@ -346,14 +355,76 @@ describe("a worker that finishes while the owner is away", () => {
     expect(items()).toMatchObject([{ state: "read", priority: "normal" }]);
   });
 
-  test.each<[string, Step]>([
-    ["the provider fails", "fails"],
-    ["she says nothing of it", "answers"],
-    ["she writes outside of the tool", { says: "The bakery opens at nine." }],
-  ])("reaches the inbox as it is if %s, and no second turn is tried", async (_why, step) => {
+  test("one final request settles the result in the same run without a narration request", async () => {
     const { work, finish, leaves, posts, items, open, turns } = await asked();
     await leaves();
-    work.follow([step]);
+    work.follow(["answers", writes("The bakery opens at nine.")]);
+    finish();
+    await until(() => open().length === 0);
+    const again = await work.owner("mac");
+    const [next] = await again.say("next", "And the market?", [], []);
+    expect(turns()).toHaveLength(2);
+    expect(turns()[0]!.toolChoice).not.toBe("required");
+    expect(turns()[1]!.toolChoice).toBe("required");
+    expect(turns()[1]!.text).toContain("IDs still open for write_to_owner");
+    expect(turns()[1]!.text).toContain("Text outside the tool reaches nobody.");
+    expect(next!.text).not.toContain("IDs still open for write_to_owner");
+    expect(next!.toolChoice).not.toBe("required");
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    expect(items()).toHaveLength(1);
+  });
+
+  test("only the unposted ID is open on the final request", async () => {
+    const { work, posts, items, open, turns, goOn } = await bothReady();
+    work.follow([
+      ["write_to_owner", { message: "The bakery opens at nine.", covers: ["task-ask-0"] }],
+      "answers",
+      ["write_to_owner", { already_known: ["task-ask-1"] }],
+    ]);
+    goOn();
+    await until(() => open().length === 0);
+    expect(turns()).toHaveLength(3);
+    const final = turns().at(-1)!;
+    expect(final.toolChoice).toBe("required");
+    expect(JSON.parse(final.text).at(-1).content).toContain('["task-ask-1"]');
+    expect(posts()).toEqual(["The bakery opens at nine."]);
+    expect(items()).toHaveLength(1);
+  });
+
+  test("an owner interruption stops the final request and gets the next turn", async () => {
+    const { work, desk, finish, posts, open, turns } = await asked();
+    const held = Promise.withResolvers<() => void>();
+    work.follow([
+      "answers",
+      (request) => {
+        held.resolve(work.keepBusy());
+        return ["write_to_owner", { message: "Too late.", covers: given(request) }];
+      },
+    ]);
+    finish();
+    await until(() => turns().length === 2);
+    const goOn = await held.promise;
+    expect(turns()[1]!.toolChoice).toBe("required");
+    work.follow(["answers", (request) => ["write_to_owner", { already_known: given(request) }]]);
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "What did the bakery say?"));
+    await until(() => work.state("next") !== undefined);
+    goOn();
+    await until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual([]);
+    expect(turns()[2]!.toolChoice).not.toBe("required");
+  });
+
+  test.each<[string, Step[]]>([
+    ["the provider fails at once", ["fails"]],
+    ["the final request fails", ["answers", "fails"]],
+    ["she says nothing of it twice", ["answers", "answers"]],
+    ["she writes outside of the tool", [{ says: "The bakery opens at nine." }, "answers"]],
+    ["the final call is refused", ["answers", ["write_to_owner", { already_known: ["other"] }]]],
+  ])("reaches the inbox once if %s, and no second turn is tried", async (_why, steps) => {
+    const { work, finish, leaves, posts, items, open, turns } = await asked();
+    await leaves();
+    const count = steps.length;
+    work.follow(steps);
     finish();
     await until(() => open().length === 0);
     expect(posts()).toEqual([]);
@@ -361,12 +432,13 @@ describe("a worker that finishes while the owner is away", () => {
       {
         priority: "high",
         state: "unread",
-        summary: expect.stringMatching(/^Done\n\n.*messenger/u),
+        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
       },
     ]);
     work.runtime.workerResultsChanged("mac");
     await quiet();
-    expect(turns()).toHaveLength(1);
+    expect(turns()).toHaveLength(count);
+    if (count === 2) expect(turns()[1]!.toolChoice).toBe("required");
     expect(items()).toHaveLength(1);
   });
 
@@ -1043,18 +1115,40 @@ describe("during a call on another device", () => {
     expect(line.nudges).toEqual([]);
   });
 
-  test("a coding job that ends is said there as well, instead of an alert", async () => {
+  test.each([true, false])(
+    "a coding job that ends is said on the call with writing enabled: %s",
+    async (enabled) => {
+      const line = new Speaking();
+      const { work, ends, item, open, turns, posts } = await codingJob({ openAiRealtime: line });
+      if (!enabled) await turnOff(work);
+      const pocket = await work.owner("pocket", "phone");
+      await openCall(work.runtime, "pocket", pocket.socket.epoch);
+      await ends();
+      await until(() => line.nudges.length > 0 || item()?.priority === "high");
+      expect(line.nudges).toHaveLength(1);
+      expect(line.pause()).toMatch(/^Have the parser fixed: .*Two tests were wrong\./su);
+      expect(item()).toMatchObject({ state: "unread", priority: "normal" });
+      line.followed[0]!.onTold!();
+      expect(item()).toMatchObject({ state: "read" });
+      expect(open().filter(({ task_id: id }) => id.startsWith("item:"))).toEqual([]);
+      expect([turns(), posts()]).toEqual([[], []]);
+    },
+  );
+
+  test("if the owner hangs up before hearing it and writing is off, the coding result alerts them", async () => {
     const line = new Speaking();
-    const { work, ends, item, open } = await codingJob({ openAiRealtime: line });
+    const { work, ends, item, turns, posts } = await codingJob({ openAiRealtime: line });
+    await turnOff(work);
     const pocket = await work.owner("pocket", "phone");
-    await openCall(work.runtime, "pocket", pocket.socket.epoch);
+    const connectionEpoch = pocket.socket.epoch;
+    await openCall(work.runtime, "pocket", connectionEpoch);
     await ends();
-    await until(() => line.nudges.length > 0);
-    expect(line.pause()).toMatch(/^Have the parser fixed: .*Two tests were wrong\./su);
-    expect(item()).toMatchObject({ state: "unread" });
-    line.followed[0]!.onTold!();
-    expect(item()).toMatchObject({ state: "read" });
-    expect(open().filter(({ task_id: id }) => id.startsWith("item:"))).toEqual([]);
+    await until(() => line.nudges.length > 0 || item()?.priority === "high");
+    expect(line.nudges).toHaveLength(1);
+    await openAiCall(work.runtime, "DELETE", { sessionId: "pocket", connectionEpoch });
+    await until(() => item()?.priority === "high" || turns().length > 0);
+    expect(item()).toMatchObject({ state: "unread", priority: "high" });
+    expect([turns(), posts()]).toEqual([[], []]);
   });
 
   test("what ended just before the call is said once the line is up", async () => {
@@ -1098,6 +1192,34 @@ describe("during a call on another device", () => {
 });
 
 describe("the owner comes first while she writes", () => {
+  test("when she resumes she knows that the chat was given the report meanwhile", async () => {
+    const { work, desk, finish, turns, posts, open } = await asked({}, [NOTE], true);
+    using clock = stoppedClock();
+    await clock.pass(1);
+    fileReport(work.ledger);
+    const goOn = work.keepBusy();
+    work.follow([writes("The bakery opens at nine.")]);
+    finish();
+    await clock.until(() => turns().length === 1);
+    expect(lastBlock(turns()[0]!.text)).not.toContain("heardBefore");
+    work.follow([
+      { says: "The bakery opens at nine." },
+      (request) => ["write_to_owner", { already_known: given(request) }],
+    ]);
+    desk.socket.send(task("mac", desk.socket.epoch, "next", "What did the bakery say?"));
+    await clock.until(() =>
+      work.requests.some(({ text }) => text.includes("What did the bakery say?")),
+    );
+    const chat = work.requests.find(({ text }) => text.includes("What did the bakery say?"))!;
+    expect(chat.text).toContain("Q77K23");
+    goOn();
+    await clock.until(() => work.state("next") === "completed" && open().length === 0);
+    expect(posts()).toEqual([]);
+    const resumed = lastBlock(turns()[1]!.text);
+    expect(resumed).toContain("heardBefore");
+    expect(resumed).toContain("chat");
+  });
+
   test("a typed request reaches its own lane while the writing thread is still waiting for a reply", async () => {
     const { work, desk, goOn, posts, open, turns } = await writing({}, true);
     work.follow(["answers", writes("The bakery opens at nine.")]);
@@ -1194,7 +1316,7 @@ describe("the owner comes first while she writes", () => {
       {
         priority: "high",
         state: "unread",
-        summary: expect.stringMatching(/^Done\n\n.*messenger/u),
+        summary: expect.stringMatching(/messenger.*\n\nDone$/su),
       },
     ]);
     // It is not told again once they have hung up.
@@ -1269,7 +1391,7 @@ test("while the owner has it turned off, no model runs and the outcome alerts th
   await until(() => open().length === 0);
   expect([posts(), turns()]).toEqual([[], []]);
   expect(items()).toMatchObject([
-    { priority: "high", state: "unread", summary: expect.stringMatching(/^Done\n\n.*messenger/u) },
+    { priority: "high", state: "unread", summary: expect.stringMatching(/messenger.*\n\nDone$/su) },
   ]);
 });
 
@@ -1293,7 +1415,7 @@ async function busy(steps: Step[] = [], options: Partial<OperatorRuntimeOptions>
 
 describe("while something else has the operator", () => {
   const raw = [
-    { priority: "high", state: "unread", summary: expect.stringMatching(/^Done\n\n.*messenger/u) },
+    { priority: "high", state: "unread", summary: expect.stringMatching(/messenger.*\n\nDone$/su) },
   ];
 
   test.each(["before", "after"])(

@@ -269,6 +269,36 @@ test("only what the owner typed is handed over", async () => {
   expect(codex.requests).toHaveLength(0);
 });
 
+test.each([false, true])(
+  "a final tool request is forced only on the provider that supports it (stand-in %s)",
+  async (instead) => {
+    const { claude, codex, operator } = await setup();
+    const line = "One lookup remains.";
+    const tools: OperatorToolBinding = {
+      tools: [
+        {
+          name: "lookup",
+          description: "Looks up",
+          inputSchema: operatorModelSelectionSchema.partial(),
+        },
+      ],
+      invoke: async () => "found",
+      finalToolRequest: () => line,
+    };
+    if (instead) claude.fail(...BAD_KEY);
+    const { seen } = await send(operator, "look it up", { isChat: true, tools });
+    expect(ended(seen)).toBe("completed");
+    const requests = instead ? codex.requests : claude.requests;
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.lastUserText).toBe(line);
+    for (const request of claude.requests) expect(request.fields).not.toContain("tool_choice");
+    if (instead) {
+      expect(codex.requests[0]!.toolChoice).not.toBe("required");
+      expect(codex.requests[1]!.toolChoice).toBe("required");
+    }
+  },
+);
+
 test("a tool that ran before the refusal is not run again", async () => {
   const { claude, codex, operator } = await setup();
   const calls: string[] = [];

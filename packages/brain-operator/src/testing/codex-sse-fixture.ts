@@ -25,6 +25,7 @@ export type FixtureRequest = {
   promptCacheKey: string | undefined;
   /** Tools the model may call at the end of the input: declared, and not announced as removed. */
   tools: string[];
+  toolChoice?: string;
   /** Function call outputs in the input, oldest first. */
   toolOutputs: string[];
   /** Developer and system text in the input: the system prompt and any later declarations. */
@@ -109,6 +110,7 @@ export function startCodexSseFixture() {
         service_tier?: string;
         reasoning?: { effort?: string };
         tools?: Item[];
+        tool_choice?: string;
       };
       const input = body.input ?? [];
       const lastUserText = lastUser(input);
@@ -120,6 +122,7 @@ export function startCodexSseFixture() {
         userBlocks: userBlocks(input),
         promptCacheKey: body.prompt_cache_key,
         tools: offeredTools(body.tools ?? [], input),
+        ...(body.tool_choice && { toolChoice: body.tool_choice }),
         toolOutputs: input.filter((i) => i.type === "function_call_output").map(outputText),
         instructions: input
           .filter((i) => i.role === "developer" || i.role === "system")
