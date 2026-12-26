@@ -41,4 +41,6 @@ node scripts/check-halo-workspace.mjs
 
 `"$HOME/.agents/skills/sky-box/scripts/sky-box" test -- --carry-on` runs what comes between the owner and the conversation: two files of one name across a restart, a message with a file across a reload and a restart, another voice right before a call, a break during it, and another voice before a side question and the one after it. `/contact`, `/drive` and `/look` need an app that runs its own daemon. The page check covers their way to the right part.
 
+`"$HOME/.agents/skills/sky-box/scripts/sky-box" test -- --lock` locks and unlocks the real screen of a macOS guest. A result that ends while the Mac is in use wakes the phone after 20 seconds, and one that ends behind the lock screen at once, also if the app only started there and somebody then touches the mouse. Nothing is marked as read until the screen is unlocked. What the app said and how long the phone waited is in `lock.json`.
+
 Both save the screenshots, a recording and the parts that the daemon named. For a manual take, `sky-box up` leaves the same app open. Release the lease afterwards.
