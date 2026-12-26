@@ -402,8 +402,10 @@ export async function openLab(options: {
   connectors?: readonly SyntheticConnector[];
   /** How far the daemon's date is from today's. The caller shifts its own clock with `shiftClock`. */
   clockOffsetMs?: number | undefined;
+  /** Her worker may run programs and write files, behind the wall. */
+  programTool?: boolean | undefined;
 }) {
-  const { root, evidence, personaId, zone, day, rehearsal, speechEagerness } = options;
+  const { root, evidence, personaId, zone, day, rehearsal, speechEagerness, programTool } = options;
   const { connectors = [], clockOffsetMs } = options;
   assertWall();
   const home = join(root, "h", crypto.randomUUID().slice(0, 8));
@@ -509,6 +511,7 @@ export async function openLab(options: {
       ],
       serves: [port],
       output: log.fd,
+      programTool,
       env: {
         ...environment,
         ...memory.env,

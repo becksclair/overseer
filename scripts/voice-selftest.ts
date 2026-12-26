@@ -70,6 +70,9 @@
  *   --brain-effort <v>     the Brain's reasoning effort (default: a fresh install's, which is low)
  *   --analysis-evidence    capture companion IDs, routes, counts and timing for scripted QA only
  *   --start-in-analysis    begin the call from the idle Analysis button instead of Start voice
+ *   --program-tool         put sky-cua's program tool behind the wall (Linux), so that a worker
+ *                          can run programs and write files. Never with --seed-plugins-from
+ *                          or --apparition-lab
  *   --with-brain           load allowlisted Brain/Fireworks/OpenAI credentials from
  *                          ~/.overseer/daemon.env into the isolated selftest daemon (never DB,
  *                          Hindsight, public origin, or tokens) so Analysis Brain queries work
@@ -303,6 +306,8 @@ export type VoiceSelftestOptions = {
   startInAnalysis: boolean;
   /** Keep the Brain's messages, token usage and timings from the scratch ledger and log. */
   brainEvidence: boolean;
+  /** The wall holds the program tool too, so that a worker can run programs and write files. */
+  programTool: boolean;
   sessionChannel: SessionChannel | undefined;
   callerNumber: string | undefined;
   callDirection: PhoneCallDirection | undefined;
@@ -362,7 +367,11 @@ export function modelBrainEffort(
   return requested ?? (brain?.effort ? resolveBrainEffort(options, brain.effort).value : undefined);
 }
 
-export function parseVoiceSelftestOptions(argv: string[], guided = false): VoiceSelftestOptions {
+export function parseVoiceSelftestOptions(
+  argv: string[],
+  guided = false,
+  platform: string = process.platform,
+): VoiceSelftestOptions {
   let forkFrom: string | undefined;
   const says: string[] = [];
   const seedPlugins: string[] = [];
@@ -380,7 +389,8 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
       argument === "--with-brain" ||
       argument === "--brain-evidence" ||
       argument === "--partner-answer-loss" ||
-      argument === "--dtmf-partner-bridge"
+      argument === "--dtmf-partner-bridge" ||
+      argument === "--program-tool"
     )
       flags.add(argument);
     else if (argument === "--fork-from") forkFrom = parseForkFrom(argv[++index], forkFrom);
@@ -554,6 +564,16 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     throw new Error(
       "--seed-plugins-from copies real sign-ins into the call's home: name each plugin it may copy with --seed-plugin",
     );
+  if (flags.has("--program-tool")) {
+    const secret = ["--seed-plugins-from", "--apparition-lab"].find((name) => values.has(name));
+    if (secret)
+      throw new Error(
+        `--program-tool never goes with ${secret}: a program could send what it puts in the home anywhere`,
+      );
+    // Elsewhere there is no wall to put the tool behind, and the report would still name it.
+    if (platform !== "linux")
+      throw new Error("--program-tool puts the tool behind the wall, which only Linux has");
+  }
   return {
     says,
     voice: values.get("--voice"),
@@ -593,6 +613,7 @@ export function parseVoiceSelftestOptions(argv: string[], guided = false): Voice
     speechEagerness,
     brainEffort,
     withBrain: flags.has("--with-brain"),
+    programTool: flags.has("--program-tool"),
     analysisEvidence: flags.has("--analysis-evidence"),
     startInAnalysis: flags.has("--start-in-analysis"),
     brainEvidence: flags.has("--brain-evidence"),
@@ -2618,6 +2639,7 @@ export async function placeCall(
   const report: Record<string, unknown> = {
     startedAt: new Date().toISOString(),
     walled,
+    ...(selected.programTool && { programTool: true }),
     turns: [],
   };
   const harnessTelemetry = phoneToolsLogPath
@@ -2751,6 +2773,7 @@ export async function placeCall(
             ],
             serves: [controlPort],
             output: daemonOutput.fd,
+            programTool: selected.programTool,
           })
         : Bun.spawn(daemon.command, {
             cwd: projectRoot,

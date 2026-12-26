@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "../packages/brain-operator/src/testing/test-directory.ts";
 import { ownClock } from "../packages/test-support/src/clock.ts";
@@ -76,18 +76,45 @@ test("what a killed lab left with a link in it is not graded again", async () =>
   await expect(assessTyped(await holding("typed.json"))).rejects.toThrow("is not followed");
   await expect(assessUnasked(await holding("run.json"))).rejects.toThrow("is not followed");
 
-  // In a sitting of several calls a call's own folder is not the one the daemon wrote.
-  const call = await freshTestDirectory("call-");
-  const shared = await holding("brain.json");
-  await writeFile(join(call, "call.json"), JSON.stringify({ shared }));
-  await expect(assess(call)).rejects.toThrow("is not followed");
-
   // A reading is kept in the call's folder, and would be written through a link left there.
   const planted = await holding("answers.json");
-  const clean = await freshTestDirectory("clean-");
-  await writeFile(join(planted, "call.json"), JSON.stringify({ shared: clean }));
+  await writeFile(join(planted, "call.json"), "{}");
   await expect(assess(planted)).rejects.toThrow("is not followed");
+
+  // In a sitting of several calls a call's own folder is not the one the daemon wrote.
+  const run = await severalCalls({});
+  await symlink(theirs, join(run.shared, "brain.json"));
+  await expect(assess(run.call)).rejects.toThrow("is not followed");
   expect(await readFile(theirs, "utf8")).toBe("not a record");
+});
+
+/** The folders of a sitting of several calls, with this as what the first call recorded. */
+async function severalCalls(record: object) {
+  const run = await freshTestDirectory("run-");
+  const [shared, call] = [join(run, "private"), join(run, "call-1", "private")];
+  await mkdir(shared);
+  await mkdir(call, { recursive: true });
+  await writeFile(join(call, "call.json"), JSON.stringify(record));
+  return { shared, call };
+}
+
+test("a call is graded on its own run's folder, whatever its record names", async () => {
+  // What a daemon that writes call.json could point the grader at.
+  const theirs = await freshTestDirectory("theirs-");
+  await writeFile(join(theirs, "brain.json"), "{}");
+  const unwritten = await severalCalls({ shared: theirs });
+  await expect(assess(unwritten.call)).rejects.toThrow(join(unwritten.shared, "brain.json"));
+
+  const recorded = await severalCalls({
+    shared: theirs,
+    recording: join(theirs, "call.wav"),
+    page: { events: [] },
+    changedBefore: [],
+    changes: [],
+  });
+  await writeFile(join(recorded.shared, "brain.json"), "{}");
+  await writeFile(join(theirs, "call.wav"), "");
+  await expect(assess(recorded.call)).rejects.toThrow(join(recorded.shared, "call.wav"));
 });
 
 const outageMet = async (refused: number) =>
