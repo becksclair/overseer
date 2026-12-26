@@ -4,6 +4,7 @@
  * classifier gives the same answers each time, so one run is enough.
  *
  * Usage: OVERSEER_VOICE_PURPOSE="…" bun scripts/which-job-eval.ts [--group tuning|held] [--verbose]
+ *   --own-only     only the turns said while nothing but the call's own work can be meant
  *   --limit 0.25   the most that may be noted for the purpose before nothing more is asked
  *   --classifier   the path of another version of `intent.ts` to count instead
  */
@@ -24,6 +25,7 @@ import { type StopTurn, STOP_TURNS } from "./which-job-set.ts";
 const { values } = parseArgs({
   options: {
     group: { type: "string" },
+    "own-only": { type: "boolean" },
     limit: { type: "string", default: "0.25" },
     classifier: { type: "string" },
     verbose: { type: "boolean" },
@@ -46,25 +48,22 @@ const classify = createDecisionsClassifier({
 });
 
 const isRequest = (intent: TurnIntent) => intent === "steer" || intent === "delegate";
+/** Nothing but what the call asked for can be meant. */
+const isOwnOnly = ({ jobs }: StopTurn) => jobs.every(({ isCalls }) => isCalls);
 /** What the call would do with the turn, in the words of `StopTurn.wants`. */
-function outcome(
-  { jobs, wants }: StopTurn,
-  intent: TurnIntent,
-  isAsked: boolean,
-  about: JobsVerdict | undefined,
-) {
-  const settled = isAsked
-    ? settleStop(intent, about, {
-        isWorking: jobs.some(({ isCalls }) => isCalls),
-        isOffered: false,
-        isForMac: false,
-      })
-    : // A stop goes to the work of the call.
-      { intent, stops: jobs.filter(({ isCalls }) => isCalls) };
-  const { stops } = settled;
+function outcome(turn: StopTurn, intent: TurnIntent, about: JobsVerdict | undefined) {
+  const { jobs, wants } = turn;
+  const settled = settleStop(intent, about, {
+    isWorking: jobs.some(({ isCalls }) => isCalls),
+    isOffered: false,
+    isForMac: false,
+    isOwnOnly: isOwnOnly(turn),
+  });
   const isStop = settled.intent === "cancel";
+  // A stop without a name goes to the work of the call.
+  const stops = settled.stops ?? (isStop ? jobs : "nothing");
   if (isStop && stops === "unclear") return "ask";
-  const stopped = Array.isArray(stops) && (isStop || isAsked) ? stops : [];
+  const stopped = Array.isArray(stops) ? stops : [];
   const goesOn = wants.endsWith("request") && isRequest(settled.intent) ? ["request"] : [];
   return [...stopped.map(({ id }) => id), ...goesOn].join("+") || "nothing";
 }
@@ -82,7 +81,10 @@ function kindOf({ wants, jobs }: StopTurn, got: string) {
     : "missed";
 }
 
-const turns = STOP_TURNS.filter(({ group }) => !values.group || group === values.group);
+const turns = STOP_TURNS.filter(
+  (turn) =>
+    (!values.group || turn.group === values.group) && (!values["own-only"] || isOwnOnly(turn)),
+);
 const total = { right: 0, wrongJob: 0, missed: 0, asked: 0, lost: 0, all: 0 };
 for (const kind of ["plain", "briefed", "Computer Use"]) {
   meter.allow();
@@ -92,16 +94,18 @@ for (const kind of ["plain", "briefed", "Computer Use"]) {
       let answer: TurnAnswer | undefined;
       const activeTask = turn.jobs.find(({ isCalls }) => isCalls)?.request;
       const { jobs, unclear } = turn;
-      // As on a call, which does not ask where only its own work can be meant.
-      const isAsked = !jobs.every(({ isCalls }) => isCalls);
       const intent = await classify({
         ...asRequest({ ...turn, activeTask }, CALLS[kind]!),
-        ...(isAsked && {
-          stoppable: { jobs, unclear, name: "Kate", onVerdict: (given) => (about = given) },
-        }),
+        stoppable: {
+          jobs,
+          unclear,
+          isOwnOnly: isOwnOnly(turn),
+          name: "Kate",
+          onVerdict: (given) => (about = given),
+        },
         onAnswer: (given) => (answer = given),
       });
-      const got = outcome(turn, intent, isAsked, about);
+      const got = outcome(turn, intent, about);
       total.all += 1;
       const how = kindOf(turn, got);
       total[how] += 1;

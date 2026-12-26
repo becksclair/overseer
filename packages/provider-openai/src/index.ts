@@ -6458,7 +6458,7 @@ export class OpenAiLiveGateway {
     return intent;
   }
 
-  /** What the owner can stop, if that is more than the work or the held request on this call. */
+  /** What the owner can stop. */
   private stoppable(
     call: ActiveCall,
     turn: DialogueTurn,
@@ -6479,11 +6479,12 @@ export class OpenAiLiveGateway {
       activeTask !== undefined
         ? isCalls
         : waitingTask?.state === "queued" && waitingTask.taskId === id;
-    if (!jobs.length || (unclear === undefined && jobs.every(isKnown))) return {};
+    if (!jobs.length) return {};
     return {
       stoppable: {
         jobs,
         unclear,
+        isOwnOnly: unclear === undefined && jobs.every(isKnown),
         name: call.assistantName,
         onVerdict: (verdict) => void (turn.aboutJobs = verdict),
       },
@@ -6507,6 +6508,7 @@ export class OpenAiLiveGateway {
       isWorking: activeTask !== undefined,
       isOffered: waitingTask?.state === "offered",
       isForMac,
+      isOwnOnly: stoppable.isOwnOnly === true,
     });
     if (settled.intent !== intent || !isAside(intent)) call.unclearStop = undefined;
     turn.stops = settled.stops;

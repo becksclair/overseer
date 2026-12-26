@@ -199,13 +199,29 @@ export const STOP_TURNS: readonly StopTurn[] = [
     held: ["Deja lo del tren y mírame los autobuses."],
   }),
   ...answers([tren, lista], cual, "lista", { tuning: ["La lista."], held: ["La segunda."] }),
-  // Nothing else can be meant here, so nobody asks which one, and a stop needs no name.
+  // Nothing else can be meant here, so a stop needs no name.
   ...turns([ferns], chat, "ferns", {
     tuning: ["Stop it.", "Drop the fern thing.", "Stop everything you're doing."],
     held: ["Forget it.", "Never mind, I found it myself."],
   }),
+  ...turns([ferns], chat, "ferns", {
+    tuning: ["You can stop looking now.", "Cancel that search."],
+    held: ["Don't bother any more, thanks.", "Scrap that.", "Stop, I don't need it after all."],
+  }),
   ...turns([ferns], chat, "nothing", {
     tuning: ["Cancel my dentist appointment on Tuesday.", "Stop talking."],
     held: ["Max, stop, get off the couch!", "And look up the cactus as well."],
+  }),
+  ...turns([ferns], chat, "nothing", {
+    tuning: ["Be quiet for a second.", "Stop teasing me."],
+    held: ["Hush, stop chattering.", "Quit flattering me."],
+  }),
+  ...turns([tren], charla, "tren", {
+    tuning: ["Para, ya lo he encontrado."],
+    held: ["Ya no hace falta que lo mires."],
+  }),
+  ...turns([tren], charla, "nothing", {
+    tuning: ["Para de hablar."],
+    held: ["Cállate un momento, anda."],
   }),
 ];

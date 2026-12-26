@@ -113,6 +113,8 @@ export type TurnIntentRequest = {
   stoppable?: {
     jobs: readonly Job[];
     unclear?: string;
+    /** There is only what the call asked for. Then no more is asked unless the turn is a stop. */
+    isOwnOnly?: boolean;
     /** What the assistant is called, so that words to somebody else are told apart. */
     name?: string;
     /** Without a verdict if it could not be judged. */
@@ -486,8 +488,14 @@ export function settleStop(
     isOffered: boolean;
     /** A stop that is for none of the jobs is for the Mac. */
     isForMac: boolean;
+    /** Nothing but the work of the call can be meant, so a stop needs no name. */
+    isOwnOnly: boolean;
   },
-): { intent: TurnIntent; stops: Stops } {
+): { intent: TurnIntent; stops?: Stops } {
+  if (isNow.isOwnOnly) {
+    const isForNone = intent === "cancel" && !!about && about.chance < LIKELY_STOP;
+    return { intent: isForNone && !isNow.isForMac ? "none" : intent };
+  }
   if (isSettled(intent)) return { intent, stops: "nothing" };
   const isStop = intent === "cancel";
   if (!about) return { intent, stops: isStop ? "unclear" : "nothing" };
@@ -986,6 +994,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         { ...options, owner },
         { dialogue, assistantName, signal, onAnswer, onThreshold, analysis },
       );
+    // The turn is judged as on any call with work, if there is nothing else that it could mean.
+    const listed = stoppable?.isOwnOnly ? undefined : stoppable;
     const enter = analysis === "available" ? [ANALYSIS_CHOICE] : [];
     const activeChoices = [
       ...ACTIVE_CHOICES,
@@ -1085,12 +1095,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ? WAITING_CHOICES[waitingTask.state].map(({ value, description }) => ({
             value,
             description:
-              stoppable && value === "cancel"
+              listed && value === "cancel"
                 ? `${description}. Or: ${STOP_CHOICE.description}`
                 : description,
           }))
         : []),
-      ...(stoppable && !waitingTask ? [STOP_CHOICE] : []),
+      ...(listed && !waitingTask ? [STOP_CHOICE] : []),
     ];
     let choices: Choice[] = activeTask ? activeChoices : idleChoices;
     const askCamera = cameraOn && allowVisual && !desktopMode;
@@ -1290,7 +1300,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const verdict = jobsVerdict(stoppable.jobs, answers);
       stoppable.onVerdict(verdict && isReminder ? { ...verdict, chance: 0 } : verdict);
     };
-    const judgedJobs = judgeJobs();
+    const judgedJobs = listed ? judgeJobs() : undefined;
     try {
       const [answer, ...additional] = await decideWithConfidence(
         { ...options, owner },
@@ -1303,17 +1313,17 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 : "A voice call between a user and her assistant. A desktop request is currently in progress on the Mac."
               : activeTask
                 ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
-                : `A voice call between a user and her assistant. The assistant can do work on her computer on request. ${stoppable ? "Nothing that she asked for on this call is running right now." : "No work is running right now."}${
+                : `A voice call between a user and her assistant. The assistant can do work on her computer on request. ${listed ? "Nothing that she asked for on this call is running right now." : "No work is running right now."}${
                     waitingTask
                       ? ` ${WAITING_CONTEXT[waitingTask.state]} ${JSON.stringify(waitingTask.instruction)}`
                       : ""
                   }`,
           },
-          ...(stoppable
+          ...(listed
             ? [
                 {
                   role: "developer" as const,
-                  text: jobsText(stoppable.jobs, stoppable.unclear),
+                  text: jobsText(listed.jobs, listed.unclear),
                 },
               ]
             : []),
@@ -1493,8 +1503,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       const isReminder =
         calledOff?.choice === "reminder" && calledOff.confidence >= CALLED_OFF_MIN_CONFIDENCE;
       const aboutJobs = await judgedJobs;
-      const [stops, whichJob, asksMore] = aboutJobs;
-      tellVerdict(aboutJobs, isReminder);
+      const [stops, whichJob, asksMore] = aboutJobs ?? [];
+      if (aboutJobs) tellVerdict(aboutJobs, isReminder);
       const asksState = onAsksNoState && additional.pop();
       if (asksState?.choice === "no" && asksState.confidence >= ASKS_STATE_MIN_CONFIDENCE)
         onAsksNoState?.();
@@ -1616,10 +1626,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         instant.confidence >= DESKTOP_PHRASE_MIN_CONFIDENCE
       )
         onDesktopPhrase?.(DESKTOP_PHRASES[instant.choice].phrase);
+      // What sounds like a stop may only be for her to be quiet, or be said to somebody else.
+      if (choice === "cancel" && stoppable && !listed) tellVerdict(await judgeJobs());
       return choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
-      tellVerdict(await judgedJobs);
+      if (judgedJobs) tellVerdict(await judgedJobs);
       return "unsure";
     }
   };
