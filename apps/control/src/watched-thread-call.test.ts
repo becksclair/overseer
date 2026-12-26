@@ -382,7 +382,7 @@ test("a request without a call is in the inbox until it is answered", async () =
 function ownJob({ ledger }: Conversation) {
   const { database } = ledger;
   const { id } = database.query<{ id: string }, []>("SELECT session_id AS id FROM sessions").get()!;
-  const job = { job_id: "job", session_id: id, thread_id: THREAD };
+  const job = { job_id: "job", session_id: id, thread_id: THREAD, thread_generation: 1 };
   database.run(
     `INSERT INTO coding_worker_jobs (job_id, session_id, thread_id, thread_generation, namespace,
        project_id, instance_id, model, state, created_at)

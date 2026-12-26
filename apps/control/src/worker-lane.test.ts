@@ -2008,6 +2008,14 @@ describe("the end of a job is saved once for the owner", () => {
     reopened.close();
   });
 
+  test("a manual handoff after Reset cannot revive an earlier job", async () => {
+    using local = fixture();
+    await startedJob(local, () => ({ status: "running", running: true }));
+    local.reset();
+    releaseCodingWorkers(local.ledger);
+    expect([savedEnds(local.ledger), waitingEnds(local.ledger)]).toEqual([[], []]);
+  });
+
   test("and says so if nothing can follow it any more", async () => {
     using local = fixture();
     await startedJob(local, () => ({ status: "running", running: true }));

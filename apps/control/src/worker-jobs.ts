@@ -4,6 +4,7 @@ import { saveJobItem } from "./job-items.ts";
 import { inOneTransaction } from "./leg-reads.ts";
 import type { Ledger } from "./ledger.ts";
 import { settleDelivery, tableExists } from "./main-conversation.ts";
+import { codingWorkSources } from "./source-labels.ts";
 import type { WatchEventRecord } from "./watch-rules.ts";
 
 /**
@@ -87,7 +88,12 @@ export const sessionsWithCodingJobs = (database: Database): string[] =>
     .all()
     .map(({ sessionId }) => sessionId);
 
-type StartedJob = { job_id: string; session_id: string; thread_id: string };
+type StartedJob = {
+  job_id: string;
+  session_id: string;
+  thread_id: string;
+  thread_generation: number;
+};
 
 /** The owner has to hear once of the end, so a row waits for it from when the worker is instructed. */
 const awaited = (jobId: string) => `coding:${jobId}`;
@@ -106,6 +112,12 @@ export function codingThreadOf(database: Database, dedupeKey: string): string | 
       )
       .get(jobId)?.thread_id ?? undefined
   );
+}
+
+/** What this coding result may repeat, including instructions that have since been withheld. */
+export function codingResultSources(database: Database, sessionId: string, dedupeKey: string) {
+  const thread = codingThreadOf(database, dedupeKey);
+  return thread ? codingWorkSources(database, sessionId, thread) : undefined;
 }
 
 export function awaitCodingEnd(database: Database, job: StartedJob): void {
@@ -176,6 +188,9 @@ export function saveCodingEnd(
 ): void {
   const { database } = ledger;
   const { session_id: sessionId, thread_id: threadId } = job;
+  // Reset can win while T3 is answering, or before a manual handoff is saved.
+  if (ledger.operatorGeneration(sessionId)?.threadGeneration !== job.thread_generation)
+    return forgetCodingEnd(database, job.job_id);
   const request = database
     .query<{ instruction: string }, [string, string]>(
       `SELECT task.instruction FROM work_sources link

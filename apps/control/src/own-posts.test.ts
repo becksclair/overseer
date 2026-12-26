@@ -615,7 +615,10 @@ describe("an errand that ends while the owner is away", () => {
 });
 
 /** The owner had a parser fixed by a coding job, and has left before that ends. */
-async function codingJob(options: Partial<OperatorRuntimeOptions> = {}) {
+async function codingJob(
+  options: Partial<OperatorRuntimeOptions> = {},
+  duringRead?: () => Promise<void>,
+) {
   let state: CodingWorkerState = { status: "running", running: true };
   let lane: ReturnType<typeof codingLane> | undefined;
   let runtime: { codingJobEnded(sessionId: string): void } | undefined;
@@ -625,7 +628,10 @@ async function codingJob(options: Partial<OperatorRuntimeOptions> = {}) {
       codingWorkers: (lane = codingLane(
         ledger,
         [],
-        async () => state,
+        async () => {
+          if (state.status === "completed") await duringRead?.();
+          return state;
+        },
         (sessionId) => runtime?.codingJobEnded(sessionId),
       )),
     }),
@@ -664,6 +670,27 @@ async function codingJob(options: Partial<OperatorRuntimeOptions> = {}) {
       ),
   };
 }
+
+test("Reset while reading a coding result keeps it out of the new thread", async () => {
+  const reading = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const { work, ends, open, turns, posts, item } = await codingJob({}, async () => {
+    reading.resolve();
+    await resume.promise;
+  });
+  const mac = await work.owner("mac");
+  work.follow([writes("The parser was fixed before Reset.")]);
+  const done = ends();
+  await reading.promise;
+  mac.socket.send(resetCommand("mac", mac.socket.epoch));
+  await until(() => work.ledger.operatorGeneration("mac")?.threadGeneration === 2);
+  const resetAt = Date.now();
+  await until(() => Date.now() > resetAt);
+  resume.resolve();
+  await done;
+  await until(() => open().length === 0);
+  expect([turns(), posts(), item()]).toEqual([[], [], undefined]);
+});
 
 test("a coding job that ends is told by her, once", async () => {
   const { work, posts, open, turns, item, ends, watchSaw } = await codingJob();
