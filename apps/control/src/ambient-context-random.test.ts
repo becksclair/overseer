@@ -66,8 +66,9 @@ function randomDay(seed: number) {
         if (
           other[0] === fact![0] &&
           other > `${fact![0]}4` === fact! > `${fact![0]}4` &&
-          // Another calendar's mark on the same event still holds.
-          (plain(other) !== plain(fact!) || other === before)
+          // On the same event, another calendar's mark still holds, and so does what it said of an
+          // event that only gained a mark here.
+          (plain(other) !== plain(fact!) || (other === before && other !== plain(other)))
         )
           believed.delete(other);
     believe(fact!, source);
