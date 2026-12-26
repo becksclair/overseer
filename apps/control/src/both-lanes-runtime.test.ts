@@ -2,7 +2,7 @@
  * The chat and the work of calls go on at once, and nothing that happens to one touches the other.
  * On the real daemon runtime with scripted models.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { until } from "@overseer/test-support";
 import { useBrainDaemon } from "./brain-driver-daemon.ts";
 import { command, task } from "./brain-driver-fixture.ts";
@@ -679,7 +679,8 @@ test("a job that waits for an approval does not hold up the chat, and the cards 
 
   const owner = await device();
   const [spawn, args] = write("Bring the ferns");
-  work.follow([[spawn, { ...args, timeout_ms: 1_000 }]]);
+  const waitsFor = 180_000;
+  work.follow([[spawn, { ...args, timeout_ms: waitsFor }]]);
   let isQueued = false;
   const stopListening = addDiagnosticSink({
     record: (type) => (isQueued ||= type === "approval.queued"),
@@ -693,8 +694,11 @@ test("a job that waits for an approval does not hold up the chat, and the cards 
   expect(shown.approvalId).toBe(first.approvalId);
   const asking = work.runtime.openWork(MAC)!.filter(({ state }) => state === "waits_for_approval");
   expect(asking.filter(({ by }) => by === "helper")).toHaveLength(1);
-  // The other one's request does not give up on it meanwhile.
-  await Bun.sleep(1_500);
+  // The other one's request does not give up on it, however long the owner takes.
+  const now = performance.now.bind(performance);
+  using clock = spyOn(performance, "now").mockImplementation(() => now() + 2 * waitsFor);
+  await Bun.sleep(1_000);
+  expect(clock).toHaveBeenCalled();
   expect(open()).toEqual({ work: "active", chat: "active" });
   owner.approve(shown);
   owner.approve(await owner.card(shown));
@@ -703,6 +707,63 @@ test("a job that waits for an approval does not hold up the chat, and the cards 
     "send_message Bring the ferns",
     "send_message See you at eight",
   ]);
+});
+
+test("a request that waits behind the card of a scene goes on when that card is withdrawn", async () => {
+  const {
+    work,
+    owner: device,
+    ends,
+  } = await both({
+    apparition: {
+      callReadOnlyTool: () => Promise.reject(new Error("Unused")),
+      async callTool(server, name, args, options) {
+        await options?.authorize?.({
+          ...server,
+          tool: { name, inputSchema: {} },
+          arguments: args as Record<string, unknown>,
+          decision: "require_approval",
+          permissionTier: "ask",
+        });
+        throw new Error("Not approved");
+      },
+    },
+  });
+  const owner = await device();
+  const page = new AbortController();
+  const tap = fetch(`http://127.0.0.1:${work.runtime.port}/v1/plugins/apparition/scene`, {
+    method: "POST",
+    signal: page.signal,
+    headers: {
+      "x-session-id": MAC,
+      "x-client-id": `client-${MAC}`,
+      "x-connection-epoch": String(owner.socket.epoch),
+    },
+    body: JSON.stringify({
+      id: crypto.randomUUID(),
+      revision: 1,
+      type: "action",
+      itemId: "one",
+      actionId: "play",
+    }),
+  }).catch(() => undefined);
+  const scene = await owner.card();
+  expect(scene.taskId).toBe("apparition");
+
+  let isQueued = false;
+  const stopListening = addDiagnosticSink({
+    record: (type) => (isQueued ||= type === "approval.queued"),
+    protect: () => {},
+  });
+  work.follow([write("Bring the ferns")]);
+  owner.socket.send({ ...task(MAC, owner.socket.epoch, "ferns", "Ask her"), source: "desktop" });
+  await until(() => isQueued);
+  stopListening();
+  page.abort();
+  await tap;
+  owner.approve(await owner.card(scene));
+  await until(() => ends().length === 1);
+  expect(work.notes).toEqual(["send_message Bring the ferns"]);
 });
 
 test("a Reset waits until neither has anything open", async () => {

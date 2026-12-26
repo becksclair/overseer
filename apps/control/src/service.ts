@@ -29,6 +29,8 @@ import { z } from "zod";
 import { personaLanguage, resolvePersonaVoice } from "@overseer/personas";
 import {
   apparitionRequestSchema,
+  deviceSceneRequestSchema,
+  type DeviceSceneRequest,
   apparitionStateSchema,
   callConnectLatencySampleSchema,
   callConnectSurfaceSchema,
@@ -2127,18 +2129,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
     { sessionId, taskId }: CommandEnvelope,
     confirmingSocket?: ServerWebSocket<SocketData>,
   ) => daemonToolScopes(sessionId, confirmingSocket).find((scope) => scope.taskId === taskId);
-  function sceneScope(sessionId: string, socket: ServerWebSocket<SocketData>) {
+  function deviceSceneScope(
+    socket: ServerWebSocket<SocketData>,
+    auth: AuthPrincipal,
+    { sessionId, connectionEpoch, source, input }: DeviceSceneRequest,
+  ) {
+    const context = daemonToolContext(sessionId, socket, auth);
+    const reader = readerOf(auth);
     if (
-      !options.apparition ||
-      socket.data.principal.kind !== "admin" ||
-      socket.data.owner !== "desktop"
+      auth.kind !== "device" ||
+      context?.connectionEpoch !== connectionEpoch ||
+      socket.data.owner !== "android" ||
+      socket.data.sessionChannel === "phone_call" ||
+      !isOwnersSession(sessionId) ||
+      options.conversation?.isHolder(reader, sessionId) !== true ||
+      !options.conversation.showsScene(reader, source.sessionId, source.eventId, input.id)
     )
       return;
-    return daemonToolScopeForDispatch(
-      sessionId,
-      { taskId: "apparition", dispatchId: "apparition" },
-      socket,
-    );
+    return { ...context, taskId: "apparition", dispatchId: "apparition" };
   }
   /** The scope of a dispatch as it is now, if its request is still the owner's. */
   function currentDispatchScope(expected: DaemonToolScope): DaemonToolScope | undefined {
@@ -3553,23 +3561,50 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
       }
       if (url.pathname === "/v1/plugins/apparition/scene" && request.method === "POST") {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Desktop authorization required", 403);
         if (!options.apparition) return errorResponse("unavailable", "Apparition unavailable", 503);
-        const sessionId = request.headers.get("x-session-id") ?? "";
-        const clientId = request.headers.get("x-client-id") ?? "";
-        const epoch = Number(request.headers.get("x-connection-epoch"));
-        const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
-        if (!socket || !isDesktopConnection(sessionId, clientId, epoch))
-          return errorResponse("forbidden", "Active desktop connection required", 403);
+        let mobile: DeviceSceneRequest | undefined;
         let args;
         try {
-          args = apparitionRequestSchema.parse(
-            JSON.parse(await readBoundedRequestBody(request, 16384)),
-          );
+          const body = JSON.parse(await readBoundedRequestBody(request, 16384));
+          if (authenticated.kind === "device") {
+            mobile = deviceSceneRequestSchema.safeParse(body).data;
+            if (!mobile) return errorResponse("forbidden", "Device scene source required", 403);
+            args = mobile.input;
+          } else args = apparitionRequestSchema.parse(body);
         } catch {
           return errorResponse("invalid_request", "Invalid scene request", 400);
         }
+        const sessionId = mobile?.sessionId ?? request.headers.get("x-session-id") ?? "";
+        const epoch = mobile?.connectionEpoch ?? Number(request.headers.get("x-connection-epoch"));
+        const clientId = request.headers.get("x-client-id") ?? "";
+        const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
+        const forbidden = () => errorResponse("forbidden", "Scene session unavailable", 403);
+        if (
+          !socket ||
+          (!mobile &&
+            (socket.data.principal.kind !== "admin" ||
+              !isDesktopConnection(sessionId, clientId, epoch)))
+        )
+          return forbidden();
+        const currentScope = () =>
+          mobile
+            ? deviceSceneScope(socket, authenticated, mobile)
+            : daemonToolScopeForDispatch(
+                sessionId,
+                { taskId: "apparition", dispatchId: "apparition" },
+                socket,
+              );
+        const scope = currentScope();
+        if (mobile && !scope) return forbidden();
+        const current = () => {
+          const now = currentScope();
+          return !!now && !!scope && daemonToolScopeKey(now) === daemonToolScopeKey(scope);
+        };
+        // Inline layouts must never acknowledge a draw in the floating assistant panel.
+        const inlineHost = () => {
+          const host = options.voiceScenes?.(sessionId, epoch, mobile ? "android" : "desktop");
+          return mobile && host?.hasPanel ? undefined : host;
+        };
         const target = { plugin: "apparition", server: "apparition" };
         bunServer.timeout(request, 0);
         try {
@@ -3577,40 +3612,37 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await options.apparition.callReadOnlyTool(target, "scene_state", args, {
               signal: request.signal,
             });
+            if (mobile && !current()) return forbidden();
             const state = apparitionStateSchema.safeParse(result.data);
             if (
               !result.isError &&
               state.success &&
               ("unchanged" in state.data ? args.revision !== undefined : state.data.id === args.id)
             ) {
-              if ("scene" in state.data && isDesktopConnection(sessionId, clientId, epoch))
-                options.voiceScenes?.(sessionId, epoch, "desktop")?.remember(state.data);
+              if (
+                "scene" in state.data &&
+                (mobile || isDesktopConnection(sessionId, clientId, epoch))
+              )
+                inlineHost()?.remember(state.data);
               return Response.json(state.data, { headers: { "cache-control": "no-store" } });
             }
             return errorResponse("unavailable", "Scene unavailable", 502);
           }
           if (args.type === "layout") {
-            if (!isDesktopConnection(sessionId, clientId, epoch))
-              return errorResponse("forbidden", "Desktop changed", 403);
             const { type: _type, ...layout } = args;
-            options.voiceScenes?.(sessionId, epoch, "desktop")?.observe(layout);
+            inlineHost()?.observe(layout);
             return json({ ok: true });
           }
-          const currentScope = () => sceneScope(sessionId, socket);
-          const scope = currentScope();
-          if (!scope || scope.ownerId !== clientId || scope.connectionEpoch !== epoch)
-            return errorResponse("forbidden", "Scene session changed", 403);
+          if (
+            !scope ||
+            (!mobile && (scope.ownerId !== clientId || scope.connectionEpoch !== epoch))
+          )
+            return forbidden();
           const authorize = pluginApprovals.bind(
             scope,
-            () => {
-              const current = currentScope();
-              return !!current && daemonToolScopeKey(current) === daemonToolScopeKey(scope);
-            },
+            current,
             (shown) => approvalScreen(socket, daemonToolScopes(sessionId, socket), shown),
-            () => {
-              sendApprovalCards(socket);
-              options.workGraph?.markDirty(sessionId);
-            },
+            () => cardsChanged(sessionId),
             { signal: request.signal },
           );
           const result = await options.apparition.callTool(target, "interact", args, {

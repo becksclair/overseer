@@ -37,6 +37,15 @@ export const apparitionRequestSchema = z.union([
 ]);
 export type ApparitionRequest = z.infer<typeof apparitionRequestSchema>;
 
+/** The connection asking now and the message that showed the scene can be on different legs. */
+export const deviceSceneRequestSchema = z.strictObject({
+  sessionId: z.string().min(1),
+  connectionEpoch: z.int().positive(),
+  source: z.strictObject({ sessionId: z.string().min(1), eventId: z.string().min(1) }),
+  input: apparitionRequestSchema,
+});
+export type DeviceSceneRequest = z.infer<typeof deviceSceneRequestSchema>;
+
 const item = z.object({
   id: key,
   title: z.string(),

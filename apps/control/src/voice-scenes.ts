@@ -263,6 +263,11 @@ export class VoiceScenes {
     return this.current() && this.scene !== undefined && this.scene.id === id;
   }
 
+  /** A delayed panel poll must not let an inline layout acknowledge a pending panel command. */
+  get hasPanel() {
+    return this.surfaceId !== undefined;
+  }
+
   phoneActive() {
     return (
       this.current() && this.lastPhonePoll !== undefined && Date.now() - this.lastPhonePoll < 5000
