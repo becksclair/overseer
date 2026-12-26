@@ -1414,7 +1414,7 @@ const clip = (text: string, limit: number, more: string) =>
 
 /** What came of asking which answers the owner has not heard. */
 type Judged = {
-  unheard: ReadonlyArray<{ answer: UnheardAnswer; verdict: HeardVerdict; isUnclear: boolean }>;
+  unheard: ReadonlyArray<{ answer: UnheardAnswer; verdict: HeardVerdict }>;
   /** In a silence, whether they would not mind her beginning to speak. */
   mayBegin: boolean;
 };
@@ -4138,7 +4138,7 @@ export class OpenAiLiveGateway {
   ): void {
     const { notHeardYet, maybeNotHeard } = openAiPrompts(call.locale).functionOutput;
     const isSureOfOne = unheard.some(
-      ({ verdict, isUnclear }) => verdict === "awaited" && !isUnclear,
+      ({ verdict, answer }) => verdict === "awaited" && !answer.isUnclear,
     );
     // What is not established is not told to her as a fact. The sure ones come last, so that one
     // silence brings up both with one cue.
@@ -4146,8 +4146,9 @@ export class OpenAiLiveGateway {
       const wording = isUnclear ? maybeNotHeard : notHeardYet;
       const those = (wanted: HeardVerdict) =>
         unheard
-          .filter((judged) => judged.verdict === wanted && judged.isUnclear === isUnclear)
-          .map(({ answer }) => answer);
+          .filter(({ verdict }) => verdict === wanted)
+          .map(({ answer }) => answer)
+          .filter((answer) => Boolean(answer.isUnclear) === isUnclear);
       const minor = those("minor");
       const news = minor.filter(({ isNoted }) => !isNoted);
       if (!news.length || this.noteAnswers(call, "thinking", news, wording))
@@ -4207,8 +4208,10 @@ export class OpenAiLiveGateway {
         if (!verdict || !call.unheard.has(answer)) return [];
         if (verdict === "told") call.unheard.settle(answer);
         else if (verdict === "likely_told") call.unheard.leansTold(answer);
-        else if (!answer.isLikelyTold)
-          return [{ answer, verdict, isUnclear: isUnclear?.[index] === true }];
+        else if (!answer.isLikelyTold) {
+          if (isUnclear?.[index]) answer.isUnclear = true;
+          return [{ answer, verdict }];
+        }
         return [];
       });
       return { unheard, mayBegin };

@@ -15,8 +15,10 @@ export type KeptResult = {
  * How often she reads that an answer is open before it is hers to say or not. A verdict that is
  * wrong each time would otherwise press her to repeat herself at every turn. Whether she has told
  * one that is kept out is harder to judge, and each note invites her to read a password out again.
+ * One of which they may have heard something could be repeated, too.
  */
-const maxNotes = ({ sources }: UnheardAnswer) => (sources === "kept-out" ? 1 : 3);
+const maxNotes = ({ sources, isUnclear }: UnheardAnswer) =>
+  sources === "kept-out" || isUnclear ? 1 : 3;
 
 /** An answer that was sent to be said and that, as far as is known, the owner has not heard. */
 export type UnheardAnswer = {
@@ -43,6 +45,8 @@ export type UnheardAnswer = {
    * makes it unheard. It can still turn out to be told.
    */
   isLikelyTold?: true;
+  /** On one reading something spoke for her having told it, or a part. That stays so as well. */
+  isUnclear?: true;
   /** She has read all of it in a note that says so. */
   isNoted?: true;
   /** The appends of the last note about it. */
@@ -245,10 +249,14 @@ export class UnheardAnswers {
     return [...this.#answers.values()].includes(answer) && !isAnswered(answer) && !answer.isRefused;
   }
 
-  /** They have probably heard it. It stays open, and nothing calls it unheard any more. */
+  /**
+   * They have probably heard it, which is no more than that. No note calls it unheard any more. If
+   * it never turns out to be told, she reads that once at last, whatever she read before she told it.
+   */
   leansTold(answer: UnheardAnswer): void {
     answer.isLikelyTold = true;
-    if (answer.result) answer.result.isUnheard = false;
+    delete answer.notes;
+    delete answer.isRaised;
   }
 
   /** They have heard it, or need no word of it. */
