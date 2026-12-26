@@ -8,7 +8,6 @@ import { ownerMessageEventId } from "@overseer/protocol";
 import { readCleared } from "./call-limits.ts";
 import type { EventDraft } from "./ledger.ts";
 import { hasLegs } from "./main-conversation.ts";
-import { beginning } from "./said-elsewhere.ts";
 
 /** One message is a sentence or two, as noted on the call. Longer ones are in the chat. */
 const MESSAGE_BYTES = 1_500;
@@ -119,16 +118,20 @@ type Message = {
 export type CallerNews = { text: string; ids: readonly string[] };
 
 /** The words cannot end the part that they stand in. */
+const escaped = (value: unknown) =>
+  JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+
+/** A message is cut by the room that it takes, which is more than its length where it is escaped. */
 const line = ({ at, text }: Pick<Message, "at" | "text">) => {
-  const { text: said, more } = beginning(
-    text,
-    MESSAGE_BYTES,
-    at,
-    (left) => `${left} more characters, in the chat`,
-  );
-  return JSON.stringify({ at, message: said, more })
-    .replaceAll("<", "\\u003c")
-    .replaceAll(">", "\\u003e");
+  let [kept, size] = [0, 0];
+  for (const character of text) {
+    size += Buffer.byteLength(escaped(character)) - 2;
+    if (size > MESSAGE_BYTES) break;
+    kept += character.length;
+  }
+  if (kept === text.length) return escaped({ at, message: text });
+  const more = `${text.length - kept} more characters, in the chat`;
+  return escaped({ at, message: `${text.slice(0, kept)}…`, more });
 };
 
 /**
