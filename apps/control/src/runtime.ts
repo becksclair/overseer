@@ -244,6 +244,7 @@ import {
   type Sources,
 } from "@overseer/protocol";
 import type {
+  LateBackground,
   OperatorAction,
   OperatorAttachment,
   OperatorAssetSource,
@@ -486,6 +487,8 @@ type ActiveTask = TaskDispatch & {
     names: ReadonlySet<string>;
     rights: () => RequestRights;
   };
+  /** It was given text that is not the owner's before it read anything, such as a file. */
+  holdsOthersText?: boolean;
   /** How many of its tool calls are under way. */
   openToolCalls?: number;
   /** How many of them have been under way for so long that no answer is about to come. */
@@ -1375,6 +1378,11 @@ const watchSources = ({ source }: Pick<WatchEventRecord, "source">) =>
 
 /** What was found for a request, and where. Without sources, memory must not keep what uses it. */
 type LabelledText = { text: string; sources: Sources };
+
+/** Notes whether what is added to a prompt can hold the words of someone other than the owner. */
+function noteOthersText(task: ActiveTask, added: LateBackground | undefined) {
+  if (added?.text && added.untrusted?.length !== 0) task.holdsOthersText = true;
+}
 
 function promptAction(
   dispatch: TaskDispatch,
@@ -5627,6 +5635,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
               !claimed.cancelledBy &&
               !claimed.foregroundToolsClosed &&
               sessionTrustTier(claimed.sessionId) === currentTrustTier;
+            claimed.holdsOthersText =
+              attachments!.length > 0 || (!!background && holdsOutsideText(background.sources));
             let bound: ReadonlySet<string> = new Set();
             let rights: (() => RequestRights) | undefined;
             const tools =
@@ -5655,6 +5665,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                         additions: claimed.additionCount ?? 0,
                         isOwnerSilent: claimed.isOwnerSilent === true,
                       }),
+                      holdsOthersText: () => claimed.holdsOthersText === true,
                       ...(allowVoicePlugins &&
                         foregroundTools.ownerHolds && {
                           afterCall: {
@@ -5769,11 +5780,13 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
                   background: (told) => {
                     const results = readNews && resultsForOperator(claimed.sessionId);
                     const failed = readFailed?.(told, results?.agentIds);
-                    return joinLate(
+                    const late = joinLate(
                       readSaid?.(told, failed),
                       failed,
                       readNews?.(results, failed?.tasksWithCards),
                     );
+                    noteOthersText(claimed, late);
+                    return late;
                   },
                 }),
                 ...(currentTrustTier === "owner" &&
@@ -6283,7 +6296,11 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
             ...taskContext(task, operator, followupTrustTier),
             ...(followupTrustTier === "owner" &&
               driverOf(operator.target) === "brain" && {
-                background: () => (news = newsForOperator(task.sessionId, true)),
+                background: () => {
+                  news = newsForOperator(task.sessionId, true);
+                  noteOthersText(task, news);
+                  return news;
+                },
               }),
             ...(tools && (isSteer ? { voiceSteerTools: tools } : { tools })),
             ...(tools &&

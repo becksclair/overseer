@@ -78,7 +78,8 @@ export const SILENT_OWNER_RULES: ReadonlyMap<string, SilentOwnerRule> = new Map<
   // A link, an app or a script can carry anything out, and nothing here can tell what it does.
   ["open_link", "card"],
   // Asking a page for its text can also press a button, such as the one of a mail that cancels a
-  // booking. What the public web itself offered in this request needs no card (see service.ts).
+  // booking. What the public web itself offered in this request needs no card (see service.ts, which
+  // also asks for an address that was put together after the request had read someone's text).
   [PUBLIC_WEB_FETCH_TOOL_NAME, "card"],
   ["run_android_intent", "card"],
   [NODE_REPL_JS_TOOL_NAME, "destroys"],
@@ -191,6 +192,8 @@ export async function refusedOnCard(
   call: {
     tool: string;
     args: unknown;
+    /** The owner has spoken, and it asks because the request has read text that is not theirs. */
+    isAfterReading?: boolean | undefined;
     /** What the call is about, when its arguments alone do not say. */
     details?: ActionDetails | undefined;
     signal?: AbortSignal | undefined;
@@ -214,6 +217,7 @@ export async function refusedOnCard(
     isOwnTool: true,
     permissionTier: "ask",
     decision: "require_approval",
+    ...(call.isAfterReading && { tainted: true }),
     ...(call.details && { details: call.details }),
     ...(call.signal && { signal: call.signal }),
     ...(call.outcome && { ownOutcome: call.outcome }),
@@ -221,9 +225,10 @@ export async function refusedOnCard(
       reason = why;
     },
   });
-  return isApproved
-    ? undefined
-    : `Nothing was done. The owner had said nothing since the last reply, so this needed their approval. ${reason}`;
+  const why = call.isAfterReading
+    ? "This request has read text that is not the owner's, so an address that no search, opened page or word of the owner gave needed their approval."
+    : "The owner had said nothing since the last reply, so this needed their approval.";
+  return isApproved ? undefined : `Nothing was done. ${why} ${reason}`;
 }
 
 type ToolAnswer = { kind?: unknown; isError?: unknown; status?: unknown };

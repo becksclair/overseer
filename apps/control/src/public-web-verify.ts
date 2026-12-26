@@ -130,8 +130,12 @@ export type PublicWebBinding = OperatorToolBinding & {
    * from one. The words of a mail or of the assistant count for nothing here, not even when a
    * search repeats them. Or nothing would leave: the next part of a page that is already loaded, or
    * an address that is refused in any case.
+   *
+   * With `ownerWords`, the owner has spoken, and the request has read text that is not theirs. An
+   * address that the assistant put together could then carry some of it away. One that the owner
+   * typed there is free too, and so is every link on a page that this request opened.
    */
-  needsNoCard?(fetchArguments: unknown): Promise<boolean>;
+  needsNoCard?(fetchArguments: unknown, ownerWords?: string): Promise<boolean>;
 };
 
 const publicWebSearchInputSchema = z.strictObject({
@@ -1346,6 +1350,27 @@ function requestedAddress(raw: string): string {
   return url.href;
 }
 
+/** The same page with or without `www.`, and by either scheme. */
+function typedAddress(raw: string) {
+  const url = URL.parse(requestedAddress(raw));
+  if (!url || !/^https?:$/u.test(url.protocol)) return;
+  url.protocol = "https:";
+  url.hostname = url.hostname.replace(/^www\./u, "");
+  return url.href;
+}
+
+/** Whether one of the words is this very address. People leave out the scheme. */
+function isTyped(address: string, words: string): boolean {
+  const wanted = typedAddress(address);
+  return (
+    wanted !== undefined &&
+    words
+      .split(/[\s<>"`]+/u)
+      .flatMap((word) => [word, word.replace(/^[('[{“«]+|[)'\]}”».,;:!?…]+$/gu, "")])
+      .some((word) => [word, `https://${word}`].some((typed) => typedAddress(typed) === wanted))
+  );
+}
+
 /** Text without the differences that an address can have between a query and a result. */
 const foldAddress = (text: string) =>
   decodeValidPercentEscapes(text)
@@ -1531,6 +1556,8 @@ export function createPublicWebVerifyBinding(
   const pages = new Map<string, WebPage>();
   /** What a search found, and the links on pages that were reached from there. */
   const offered = new Set<string>();
+  /** Every page that was opened, and the links on it. */
+  const linked = new Set<string>();
   const offer = (urls: string[]) => {
     for (const url of urls) offered.add(requestedAddress(url));
   };
@@ -1887,17 +1914,20 @@ export function createPublicWebVerifyBinding(
       {
         name: PUBLIC_WEB_FETCH_TOOL_NAME,
         description: owner
-          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Never send private data." +
+          ? "Read a public HTTPS page or text PDF. For a menu request, follow the official menu link through any overview to the actual dish and price list. Use url with nextOffset as offset for more. Reuse a page you already read. Match the branch, item and price, preserving units and conditions. Omit rankings. Never guess ingredients or prices from an image or missing text. If unavailable, explain briefly and ask for a link or photo. Once this request has read any text that is not the owner's, an address that neither a search, an opened page nor the owner gave waits for their approval on a card. Never send private data." +
             voiceAnswer
           : "Fetch a public HTTPS webpage with zero cookies or authentication and return bounded plain text to verify public facts mid-call. Private networks, local hosts, and personal data in URLs are blocked.",
         inputSchema: fetchSchema,
         validateRawArguments: true as const,
       },
     ],
-    async needsNoCard(rawArgs) {
+    async needsNoCard(rawArgs, ownerWords) {
       const { data } = fetchSchema.safeParse(rawArgs);
       if (!data || ("offset" in data && data.offset !== undefined)) return true;
-      if (offered.has(requestedAddress(data.url))) return true;
+      const address = requestedAddress(data.url);
+      if (offered.has(address)) return true;
+      if (ownerWords !== undefined && (linked.has(address) || isTyped(address, ownerWords)))
+        return true;
       return !(await checkUrlOffline(data.url, urlChecks)).ok;
     },
     async invoke(name, rawArgs, call) {
@@ -2032,7 +2062,9 @@ export function createPublicWebVerifyBinding(
           ? extractPlainTextFromHtml(decodedBody, owner ? fetched.finalUrl : undefined, links)
           : { text: decodedBody.trim() };
         // A page from elsewhere, such as one that a mail names, offers nothing.
-        if (offered.has(requestedAddress(input.url))) offer([fetched.finalUrl, ...links]);
+        const found = [fetched.finalUrl, ...links];
+        if (offered.has(requestedAddress(input.url))) offer(found);
+        for (const url of found) linked.add(requestedAddress(url));
         return pageResult(fetched.finalUrl, {
           ...extracted,
           contentType: fetched.contentType,

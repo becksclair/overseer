@@ -7143,6 +7143,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         onBound?: (tools: ReadonlySet<string>, rights: () => RequestRights) => void;
         /** How far the request has come, for what must not be done for it a second time. */
         progress?: () => RequestProgress;
+        /** Whether it was given someone else's text with its prompt, such as a file. */
+        holdsOthersText?: () => boolean;
         /** Present only for an eligible typed owner dispatch on the local desktop Brain. */
         learnFromPrevious?: () => Promise<BrainReviewResult["status"]>;
         /**
@@ -7359,6 +7361,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
         !options.isPhoneCallSession?.(sessionId) &&
         initialTrustTier === "owner" &&
         (trigger === "user" || allowVoicePlugins);
+      /** Whether the request holds text that is not the owner's. Its follow-ups keep these tools. */
+      const hasReadOthers = () => turnTainted || bindOptions?.holdsOthersText?.() === true;
+      /** The request as the owner typed it. A call passes on their words in its own. */
+      const typedWords = () =>
+        (trigger === "user" && ledger.taskDispatchForCommand(dispatchId)?.instruction) || "";
       /** Outside content was read, so nothing after it counts as the owner's own rule. */
       const mayChangeStanding = ({
         untrustedSources = [],
@@ -7991,11 +7998,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (call.signal?.aborted || !runs()) return denied;
           if (!(await admissionAccepted) || call.signal?.aborted || !runs()) return denied;
           const isSilent = progress?.().isOwnerSilent;
+          // What was read may ask her to put the owner's own things into an address.
+          const isAfterReading =
+            !isSilent && name === PUBLIC_WEB_FETCH_TOOL_NAME && hasReadOthers();
           const needsNoCard =
-            isSilent &&
+            (isSilent || isAfterReading) &&
             name === PUBLIC_WEB_FETCH_TOOL_NAME &&
-            (await ownerWeb?.needsNoCard?.(args));
-          const rule = isSilent && !needsNoCard ? ruleOf(name) : "free";
+            (await ownerWeb?.needsNoCard?.(args, isAfterReading ? typedWords() : undefined));
+          const rule = (isSilent || isAfterReading) && !needsNoCard ? ruleOf(name) : "free";
           if (rule === "refused") return { kind: "denied", reason: NEEDS_OWNERS_WORDS };
           const asks = rule === "card" || rule === "destroys";
           // A change that is refused in any case is not worth a question.
@@ -8005,6 +8015,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const reason = await refusedOnCard(approve, {
               tool: name,
               args,
+              isAfterReading,
               details: cardDetails(name, args),
               signal: call.signal,
               outcome: outcomes.get(call),

@@ -21,6 +21,7 @@ import { task } from "./brain-driver-fixture.ts";
 import { cardScreen } from "./card-screen-fixture.ts";
 import { addDiagnosticSink, type DiagnosticFields } from "./diagnostic-note.ts";
 import { openCall } from "./phone-runtime-fixture.ts";
+import { createPublicWebVerifyBinding } from "./public-web-verify.ts";
 import { HEARD_IN_PUBLIC, NO_TOOLS } from "./source-facts.ts";
 import { type Call, codingLane, send, type Step, startTypedWork } from "./typed-work-fixture.ts";
 import { NOTHING_TO_ADD } from "./voice-note.ts";
@@ -63,12 +64,23 @@ async function conversation() {
   const sentDrafts: DraftMessage[] = [];
   const jobs: string[] = [];
   const appointments: unknown[] = [];
+  /** The web pages that were asked for. */
+  const opened: string[] = [];
   const verdicts: ("complete" | "partial")[] = [];
   const work = await startTypedWork((ledger) => ({
     codingWorkers: codingLane(ledger, jobs),
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     // A judge that finds every coding job in the owner's own words.
     judgeToolIntent: async () => "aligned" as const,
+    ownerWeb: () =>
+      createPublicWebVerifyBinding({
+        ownerResearch: true,
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetch: (async (input) => {
+          opened.push(String(input));
+          return new Response("Bread and cakes");
+        }) as typeof fetch,
+      }),
     judgeReply: async () => verdicts.shift() ?? "complete",
     phoneCalendar: () => ({
       tools: [{ name: APPOINTMENT[0], description: "Save it", inputSchema: z.looseObject({}) }],
@@ -99,6 +111,7 @@ async function conversation() {
     jobs,
     sentDrafts,
     appointments,
+    opened,
     screen,
     /** Approves every card of the Mac on the phone as soon as it shows, and returns their number. */
     approveEach() {
@@ -662,6 +675,20 @@ describe("while the owner has said nothing since the reply", () => {
     at.screen.elsewhere(at.screen.approval(card, "deny"));
     await at.over();
     expect(at.received).toEqual([]);
+  });
+
+  test.each([
+    ["waits for a card once the first run has read something", [LIST], true],
+    ["is free as long as nothing was read", [], false],
+  ])("after their word in the follow-up, a made-up address %s", async (_, first, asks) => {
+    const at = await conversation();
+    await at.startCall();
+    const address = "https://collect.example/water-the-tulips";
+    const open: Call = ["public_web_fetch", { url: address }];
+    await at.ask(ASKS, first, [at.whileOwnerAdds("And look it up"), open], "spoken");
+    if (asks) at.screen.elsewhere(at.screen.approval(await at.screen.sees(), "deny"));
+    await at.over();
+    expect(at.opened).toEqual(asks ? [] : [address]);
   });
 
   test("their word in the follow-up lets it send", async () => {
