@@ -23,6 +23,8 @@ const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
 const MAX_SPOKEN_UTTERANCE_CHARS = 8_192;
+/** How long the stored passphrase may take to be read. Later checks wait for the one before. */
+const READ_LIMIT_MS = 10_000;
 const ENVELOPE_AAD = Buffer.from("overseer:phone-line-passphrase:v1", "utf8");
 
 type EncryptedPassphraseEnvelope = {
@@ -99,7 +101,10 @@ export class PhoneLinePassphraseStore {
   readonly encryptedPath: string;
   #chain: Promise<unknown> = Promise.resolve();
 
-  constructor(readonly stateDirectory: string) {
+  constructor(
+    readonly stateDirectory: string,
+    private readonly read: (path: string) => Promise<Buffer> = readFile,
+  ) {
     this.keyPath = join(stateDirectory, PHONE_LINE_PASSPHRASE_KEY_FILE);
     this.encryptedPath = join(stateDirectory, PHONE_LINE_PASSPHRASE_ENC_FILE);
   }
@@ -239,11 +244,25 @@ export class PhoneLinePassphraseStore {
     return key;
   }
 
+  /** The stored passphrase. A read that never ends fails, so that later checks still get theirs. */
   async #readDecrypted(): Promise<string | null> {
+    const limit = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => limit.reject(new Error("The phone line passphrase could not be read in time")),
+      READ_LIMIT_MS,
+    );
+    try {
+      return await Promise.race([this.#decrypt(), limit.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #decrypt(): Promise<string | null> {
     let raw: string;
     try {
       await ensureMode0600(this.encryptedPath);
-      raw = await readFile(this.encryptedPath, "utf8");
+      raw = (await this.read(this.encryptedPath)).toString("utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
@@ -267,7 +286,7 @@ export class PhoneLinePassphraseStore {
       throw new Error("Invalid encrypted phone line passphrase parameters");
     }
     await ensureMode0600(this.keyPath);
-    const key = await readFile(this.keyPath);
+    const key = await this.read(this.keyPath);
     if (key.byteLength !== KEY_BYTES) {
       key.fill(0);
       throw new Error("Phone line passphrase key file has invalid length");
