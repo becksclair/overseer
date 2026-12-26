@@ -805,6 +805,8 @@ const dialogueSnapshotItemSchema = z
     laterWordsNotShown,
     /** Written in the app. Added when it is read, like the one above. */
     typed: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. Added when it is read as well. */
+    spokenOver: z.literal(true).optional(),
   })
   .strict();
 
@@ -2136,6 +2138,8 @@ const eventPayloadSchemas = {
      */
     displayed: z.literal(true).optional(),
     analysis: z.literal(true).optional(),
+    /** The owner spoke over it, so they may not have heard it. */
+    spokenOver: z.literal(true).optional(),
   }),
   TaskDisplay: z.strictObject({ text: z.string(), assets: z.array(displayAssetSchema) }),
   TaskAccepted: z.object({

@@ -14153,6 +14153,8 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       analysis?: boolean;
       /** She said something here that stays with the call. */
       isNotShown?: boolean;
+      /** The owner spoke over it. */
+      spokenOver?: true;
       afterHiddenQuestion?: true;
       hiddenBefore?: { role: "user" | "assistant"; startMs: number };
       sources?: Sources;
@@ -14221,6 +14223,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
         payload: {
           turnId,
           text,
+          ...(turn.spokenOver && { spokenOver: true }),
           ...(turn.afterHiddenQuestion && {
             afterHiddenQuestion: true,
             ...(turn.hiddenBefore && {
@@ -14252,6 +14255,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
     startMs: number;
     visual?: boolean;
     analysis?: boolean;
+    spokenOver?: true;
     afterHiddenQuestion?: true;
     hiddenBefore?: { role: "user" | "assistant"; startMs: number };
     sources?: Sources;
@@ -14990,6 +14994,7 @@ export async function createOperatorRuntime(rawOptions: OperatorRuntimeOptions) 
       visual?: boolean;
       analysis?: boolean;
       isNotShown?: boolean;
+      spokenOver?: true;
       afterHiddenQuestion?: true;
       hiddenBefore?: { role: "user" | "assistant"; startMs: number };
       sources?: Sources;

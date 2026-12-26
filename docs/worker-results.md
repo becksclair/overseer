@@ -109,12 +109,15 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     one that settles the part: one of hers that says it, or one of theirs that shows that they need no
     word of it. It chooses only among turns that nobody has read for that part yet, also those from
     before the result came. So each turn is read once, and what they go on to talk about closes
-    nothing that nobody has said.
+    nothing that nobody has said. If it finds the part told and cannot name a turn, all of these
+    turns stay in doubt.
   - A turn is offered again if the reading failed, came too late or was unsure of it. So are the
     words that they were only finishing, and on a new connection every turn that it still shows. A
     doubt about a turn lasts until a later reading clears it. While there is one, she reads once that
     they may have heard it, and no cue follows. A turn of hers that they spoke over leaves such a
-    doubt and does not close the part.
+    doubt and does not close the part. That is kept with the turn, so it holds on a new connection
+    too. Less than half a second over hers does not count, since it is a sound of listening or the
+    edge of a turn.
   - If she gave only some of a part, that stays known and the judge reads it with later turns. The
     rest is owed like any other. She reads that they may not have heard all of it.
   - Each part has a note of its own, with what was asked for.
@@ -127,11 +130,12 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
     several requests until she has given each answer in it.
   - Silent notes come before her replies. If she has read two and somebody waits for it, the third is
     given to her to say as the owner finishes. The judge first reads the words that they are
-    finishing, in the pause that ends the turn. If these settle it, it is closed. If something keeps
-    them from listening, or the judge is unsure or late, the third note is silent as well. So it is
-    if the words may be for the camera or, with Computer Use on, for the computer. There is one such
-    cue, and no silence is broken for it after that. If several are open, only the last of them is
-    the cue, and a line ahead says that they are there to choose from, not to read out.
+    finishing, in the pause that ends the turn. If these settle it, it is closed as they end, unless
+    more words came after that. If something keeps them from listening, or the judge is unsure or
+    late, the third note is silent as well. So it is if the words may be for the camera or, with
+    Computer Use on, for the computer. There is one such cue, and no silence is broken for it after
+    that. If several are open, only the last of them is the cue, and a line ahead says that they are
+    there to choose from, not to read out.
   - If they end the call with these words, there is no later reply. So all that is surely open is given
     to her to say then, however few notes she has read of it, with one cue. That is also asked in the
     pause that ends each of their turns while something is open, and changes nothing if they stay. If
@@ -150,6 +154,8 @@ stays out. It counts as told only after the Brain accepts the turn, and that sur
   - The log event `unheard` names the parts of an answer by number, with the probabilities that the
     judge gave for each, and holds none of their words. `unread` counts the turns that were new to a
     part. `settledIn` and `correctsTurn` are places among the turns that the judge read, from zero.
+    `settledAtMs` and `correctsAtMs` are the starts of these turns on the clock of the connection, and
+    missing for a turn from an earlier one. `unheard.settled` says that a part was closed by that.
 - **What the owner has heard.** `WorkerResultStore.saidOnCall(sessionId, agentId)` says `yes`,
   `partly` or `no` for what a worker says now, from the ledger. That Kate has it among what she knows
   is a `no`, and so is a correction of what they have heard. An answer that they heard counts only as

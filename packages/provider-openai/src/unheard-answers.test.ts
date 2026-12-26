@@ -10,6 +10,7 @@ import { budget, FakeSocket } from "./gateway-fixture.ts";
 import {
   type HeardState,
   type LiveGatewayOptions,
+  type LiveTurn,
   OpenAiLiveGateway,
   type StillUnheard,
 } from "./index.ts";
@@ -2682,6 +2683,52 @@ describe("an answer that she has passed over twice", () => {
     expect([c.notes(), c.cues()].map(({ length }) => length)).toEqual([2, 0]);
   });
 
+  test("is over as well if the judge says so only after they have finished", async () => {
+    const c = await passedOverTwice((_, asked) =>
+      finishes(asked, FOUND) ? Bun.sleep(1_500).then(() => "told" as const) : "awaited",
+    );
+    c.owner(10_000, 11_000, FOUND);
+    await turnEnds();
+    await turnEnds();
+    expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+  });
+
+  test("is not over if they went on, and she spoke before that could be read", async () => {
+    const c = await passedOverTwice((_, asked) => (finishes(asked, FOUND) ? "told" : "awaited"));
+    c.owner(10_000, 11_000, `${FOUND} `);
+    await Bun.sleep(1_000);
+    c.she(11_100, 11_400, "Good.");
+    c.owner(11_500, 12_500, "No, those were the roses.");
+    await turnEnds();
+    await turnEnds();
+    expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+  });
+
+  test("is not over if they had only paused, and what comes then takes it back", async () => {
+    const KNOWN = "I know the price";
+    const c = await passedOverTwice((_, asked) => (finishes(asked, KNOWN) ? "told" : "awaited"));
+    c.owner(10_000, 10_500, `${KNOWN} `);
+    await Bun.sleep(1_000);
+    expect(finishes(c.asked.at(-1)!, KNOWN)).toBe(true);
+    c.owner(11_500, 13_000, "of the roses, but what about the tulips?");
+    await turnEnds();
+    expect(counts(c)).toEqual([2, 0, 1]);
+  });
+
+  test("is over if they hang up right after those words", async () => {
+    let isTold = false;
+    const c = await passedOverTwice(
+      (_, asked) => (finishes(asked, FOUND) ? "told" : "awaited"),
+      {},
+      { onTold: () => (isTold = true) },
+    );
+    c.owner(10_000, 11_000, FOUND);
+    await Bun.sleep(1_000);
+    expect(isTold).toBe(false);
+    void c.gateway.closeCall("session", { hungUp: true });
+    expect(isTold).toBe(true);
+  });
+
   test.each([
     ["is late", () => new Promise<HeardVerdict>(() => {}), [3, 0, 0]],
     ["fails", () => Promise.reject<HeardVerdict>(new Error("Offline")), [3, 0, 0]],
@@ -2910,6 +2957,64 @@ describe("only a turn that says it settles an answer", () => {
     await exchange(c, 15, "So?", `${SAID} Again.`);
     await exchange(c, 20, "Good.");
     expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+  });
+
+  test.each(["a new connection", "Analysis Mode and back"])(
+    "nor is it told after %s, where nothing says when she spoke",
+    async (what) => {
+      const turns: LiveTurn[] = [];
+      let isTold = false;
+      const c = await call(by(SAID, `${SAID} Again.`), { onTurn: (turn) => void turns.push(turn) });
+      await c.result(TULIPS, 1_000, { onTold: () => (isTold = true) });
+      c.she(2_000, 4_000, SAID);
+      c.owner(3_000, 5_000, "Wait, the door.");
+      await turnEnds();
+      await turnEnds();
+      expect(turns.map(({ spokenOver }) => spokenOver)).toEqual([true, undefined]);
+      if (what === "a new connection") {
+        // Newest first.
+        const kept = snapshot("Wait, the door.", SAID);
+        Object.assign(kept.dialogue[1]!, { role: "assistant", spokenOver: true });
+        await c.reconnect(kept);
+      } else for (const isOn of [true, false]) await c.analysis(isOn);
+      await exchange(c, 1, "I'm back.");
+      await exchange(c, 6, "So?");
+      const last = c.asked.at(-1)!;
+      expect(newTo(TULIPS, last)).toContain(SAID);
+      expect(last.spokenOver!.map((turn) => last.dialogue[turn]!.text)).toEqual([SAID]);
+      expect(isTold).toBe(false);
+      await exchange(c, 11, "So?", `${SAID} Again.`);
+      await exchange(c, 16, "Good.");
+      expect(isTold).toBe(true);
+    },
+  );
+
+  test.each([
+    ["a sound of listening in the middle of it", 2_800, 3_200],
+    ["the first words of theirs at the end of it", 3_700, 5_000],
+  ])("but one that only %s goes with", async (_, startMs, endMs) => {
+    const c = await call(by(SAID));
+    await c.result(TULIPS, 1_000);
+    c.she(2_000, 4_000, SAID);
+    c.owner(startMs, endMs, "Mhm.");
+    await turnEnds();
+    await turnEnds();
+    await exchange(c, 10, "Good.");
+    expect(c.compact()).toContain(`Result 1 she was told: ${TULIPS}`);
+  });
+
+  test("a late reading closes nothing that a newer one found to prove her wrong", async () => {
+    let reading = 0;
+    const c = await call(
+      () => (reading++ ? "awaited" : Bun.sleep(6_000).then(() => "told" as const)),
+      { corrects: (_, { dialogue }) => (reading > 1 && dialogue.length > 2 ? 1 : undefined) },
+    );
+    await exchange(c, 0, "What do the tulips cost?", "Three euros.");
+    await c.result(TULIPS, 4_500);
+    await exchange(c, 5, "I see.");
+    await exchange(c, 10, "And now?");
+    expect(c.compact()).toContain(`Result 1 she may not have heard: ${TULIPS}`);
+    expect(c.contents("thinking").join()).toContain("Three euros.");
   });
 
   test.each([
@@ -3320,6 +3425,25 @@ test("the log names each part and what was found of it, without its words", asyn
   expect(JSON.stringify(judged)).not.toMatch(/tulips|roses|flowers/u);
 });
 
+test("the log says where a result was settled and when it was closed", async () => {
+  const noted: Record<string, unknown>[] = [];
+  const c = await call(by("Thanks, I know."), {
+    corrects: () => 0,
+    onDiagnostic: (event) => void noted.push(event),
+  });
+  c.she(500, 900, "Three euros.");
+  await turnEnds();
+  await c.result(TULIPS, 5_000);
+  await exchange(c, 6, "Thanks, I know.");
+  await exchange(c, 11, "And now?");
+  const { append } = noted.find(({ type }) => type === "unheard.settled")!;
+  const judged = noted.findLast(({ type }) => type === "unheard")!;
+  expect(judged.results).toMatchObject([
+    { append, settledIn: 1, settledAtMs: 6_000, correctsTurn: 0, correctsAtMs: 500 },
+  ]);
+  expect(noted.filter(({ type }) => type === "unheard.settled")).toHaveLength(1);
+});
+
 test("a call that ended with one open says nothing more", async () => {
   const c = await call(() => "awaited");
   await c.result(TULIPS, 1_000);
@@ -3553,6 +3677,37 @@ describe("which turn settles a result", () => {
     expect(settledIn).toEqual([3, undefined]);
     expect(doubtful).toEqual([[3, 2], []]);
     expect(readings![0]!.closed).toBeCloseTo(0.9);
+  });
+
+  test("is none that only many small shares add up to, and each of them stays in doubt", async () => {
+    const small = Object.fromEntries([1, 2, 3, 4].map((turn) => [`turn_${turn}`, 0.09]));
+    const all = Array.from({ length: 12 }, (_, index) => dialogue[index % 4]!);
+    const each = Object.fromEntries(all.map((_, index) => [`turn_${index + 1}`, 0.08]));
+    const many = await settled(
+      { result_1: { ...each, none: 0.04 }, result_2: { ...small, none: 0.64 } },
+      { dialogue: all, unread: [[...all.keys()], [0, 1, 2, 3]] },
+    );
+    expect(many).toMatchObject({
+      verdicts: ["likely_told", "awaited"],
+      settledIn: [undefined, undefined],
+    });
+    expect(many.doubtful!.map(({ length }) => length)).toEqual([12, 0]);
+  });
+
+  test("is none that they spoke over, whatever that adds", async () => {
+    const found = { result_1: { turn_2: 0.5, turn_4: 0.4, none: 0.1 } };
+    const input = { unread: [[1, 3], []] };
+    expect(await settled(found, input)).toMatchObject({ verdicts: ["told", "awaited"] });
+    expect(await settled(found, { ...input, spokenOver: [1] })).toMatchObject({
+      verdicts: ["likely_told", "awaited"],
+      settledIn: [1, undefined],
+      doubtful: [[1, 3], []],
+    });
+    const replaced = { result_1: { turn_2: 0.15, replaced: 0.85 } };
+    expect(await settled(replaced, { ...input, spokenOver: [1] })).toMatchObject({
+      verdicts: ["told", "awaited"],
+      settledIn: [undefined, undefined],
+    });
   });
 
   test("can be none, though she gave a part of it or a later result replaces it", async () => {

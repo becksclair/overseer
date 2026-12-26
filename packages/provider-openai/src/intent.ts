@@ -1861,6 +1861,8 @@ export type HeardJudge = (
      * the rest is there to understand them. Left out, it can be any.
      */
     unread?: readonly (readonly number[])[];
+    /** The turns of hers that they spoke over. They may not have heard these, so none closes one. */
+    spokenOver?: readonly number[];
     /** By result, the requests of which it is asked which one it answers. */
     requests?: readonly (readonly string[])[];
     /** Nobody is speaking, and she may begin. */
@@ -1877,7 +1879,7 @@ export type HeardJudge = (
 ) => Promise<{
   /** By result, how it stands on this call. One without an answer is left out. */
   verdicts: ReadonlyArray<HeardVerdict | undefined>;
-  /** By result, the turn that settled it, or most likely did. */
+  /** By result, the turn that settled it, or most likely did. None if a later result replaces it. */
   settledIn?: ReadonlyArray<number | undefined>;
   /** By result, the turns that may have settled it. What is left of the unread ones has not. */
   doubtful?: ReadonlyArray<readonly number[]>;
@@ -2145,7 +2147,13 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         const settled = byName.get(`result_${index + 1}`);
         const { missed, done = 0, nothing = 0 } = byName.get(`missed_${index + 1}`) ?? {};
         const inTurns = likely(`result_${index + 1}`, unread[index]!);
-        const closed = shareOf(inTurns) + (settled?.replaced ?? 0);
+        const replaced = settled?.replaced ?? 0;
+        const closed = shareOf(inTurns) + replaced;
+        // Only a turn that stands out says it. Of many small shares none can be named, so then each
+        // of these turns stays in doubt.
+        const named = inTurns.filter(({ share }) => share > UNTOLD_THRESHOLD);
+        const doubtful = named.length || closed - replaced <= OPEN_THRESHOLD ? named : inTurns;
+        const heard = named.filter(({ turn }) => !input.spokenOver?.includes(turn));
         const isAnswered = settled !== undefined || !unread[index]!.length;
         let verdict: HeardVerdict | undefined;
         if (isAnswered && missed !== undefined) {
@@ -2155,8 +2163,8 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         // Before she has said a word since, what speaks for that is about something else.
         if (verdict && closed > OPEN_THRESHOLD && !result.cameAfterHerLastWords)
           verdict = "likely_told";
-        if (verdict && closed >= CLOSED_THRESHOLD) verdict = "told";
-        const doubtful = inTurns.filter(({ share }) => share > UNTOLD_THRESHOLD);
+        const isTold = shareOf(heard) + replaced >= CLOSED_THRESHOLD;
+        if (verdict && isTold) verdict = "told";
         const contradicted = byName.get(`corrects_${index + 1}`)
           ? likely(`corrects_${index + 1}`, compared[index]!)
           : undefined;
@@ -2167,7 +2175,7 @@ export function createHeardJudge(options: DecisionsOptions): HeardJudge {
         );
         return {
           verdict,
-          settledIn: doubtful[0]?.turn,
+          settledIn: (isTold ? heard : named)[0]?.turn,
           doubtful: doubtful.map(({ turn }) => turn),
           isInPart: (settled?.part ?? 0) > OPEN_THRESHOLD,
           answersRequest: request && request.share >= CLOSED_THRESHOLD ? request.turn : undefined,

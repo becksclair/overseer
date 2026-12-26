@@ -339,6 +339,8 @@ export type LiveTurn = {
   analysis?: boolean;
   /** A reply was given here that stays with the call. `text` is empty. */
   isNotShown?: true;
+  /** The owner spoke over it, so they may not have heard it. */
+  spokenOver?: true;
   /** The assistant said something before this that stays with the call, and may have asked. */
   afterHiddenQuestion?: true;
   /** What was said first after that, if it is not this turn. */
@@ -871,6 +873,8 @@ type DialogueTurn = {
   laterWordsNotShown?: true | undefined;
   /** Written in the app before this call. */
   typed?: true | undefined;
+  /** They spoke over it on an earlier connection, whose times mean nothing on this one. */
+  spokenOver?: true | undefined;
   /** It stands for a reply that is kept back, and has none of its words. */
   isNotShown?: true;
   /** All she said, when this is the part after the caller began to speak again. */
@@ -1111,8 +1115,15 @@ type OpenTurn = {
   toAdd?: UnheardAnswer[];
   /** What else is open. It is hers to add only if these words end the call. */
   owed?: UnheardAnswer[];
-  /** Those of both that these words leave her free to say. They are read in the pause at the end. */
-  cue?: { text: string; answers: readonly UnheardAnswer[] };
+  /**
+   * Those of both that these words leave her free to say, and those that they settle if nothing
+   * comes after them. They are read in the pause at the end.
+   */
+  cue?: {
+    text: string;
+    answers: readonly UnheardAnswer[];
+    settled: readonly UnheardAnswer[];
+  };
   cueTimer?: Timer;
   /** What she could see while these words were spoken. It can be gone before they are finished. */
   inSight?: { camera: boolean };
@@ -1465,13 +1476,16 @@ type ActiveCall = {
 const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 /** A new call this soon after the last turn is the same call coming back after a drop. */
 const RECONNECT_WINDOW_MS = 120_000;
+/** Less than this is a sound of listening, such as "mhm", or the edge of a turn. It hides no word. */
+const SPOKEN_OVER_MS = 500;
 /** For another connection. It has no times, since each connection counts them from its own start. */
-const cloneDialogueTurn = (entry: DialogueTurn): DialogueTurn => {
+const cloneDialogueTurn = (entry: DialogueTurn, isSpokenOver: boolean): DialogueTurn => {
   const copy: DialogueTurn = { role: entry.role, text: entry.text };
   if (entry.visual) copy.visual = true;
   if (entry.withheld) copy.withheld = true;
   if (entry.laterWordsNotShown) copy.laterWordsNotShown = true;
   if (entry.typed) copy.typed = true;
+  if (isSpokenOver) copy.spokenOver = true;
   return copy;
 };
 
@@ -1705,6 +1719,12 @@ type Judged = {
   isLeaving?: boolean | undefined;
 };
 const NOTHING_JUDGED: Judged = { unheard: [], mayBegin: false };
+/** Which one it is, for the log. */
+const nameOf = (answer: UnheardAnswer) => ({
+  append: answer.sentAs ?? answer.id,
+  part: answer.whole && answer.whole.parts.indexOf(answer) + 1,
+  parts: answer.whole?.parts.length,
+});
 
 /**
  * How often she reads silently that somebody waits for an answer before it is given to her to say.
@@ -2448,15 +2468,16 @@ export class OpenAiLiveGateway {
       // The snapshot lists dialogue newest first; a Live session wants it oldest first.
       const dialogue: Dialogue = swapMode
         ? (preSnapshot?.dialogue ?? swapFrom!.dialogue.filter((entry) => !entry.analysis)).map(
-            cloneDialogueTurn,
+            (entry) => cloneDialogueTurn(entry, this.isTalkedOver(swapFrom!, entry)),
           )
         : (snapshot?.dialogue ?? [])
             .toReversed()
-            .map(({ role, text, laterWordsNotShown, typed }) => ({
+            .map(({ role, text, laterWordsNotShown, typed, spokenOver }) => ({
               role,
               text,
               laterWordsNotShown,
               typed,
+              spokenOver,
             }));
       // Use elapsed time only for clients that cannot distinguish a new call from media recovery.
       const reconnected =
@@ -4818,10 +4839,14 @@ export class OpenAiLiveGateway {
         const { text, cue } = turn;
         if (cue?.text === text || !this.mayNoteIn(call, turn) || !this.isForHerToAnswer(call, turn))
           return;
-        const read: OpenTurn["cue"] = (turn.cue = { text, answers: [] });
+        const read: OpenTurn["cue"] = (turn.cue = { text, answers: [], settled: [] });
         const answers = [...toAdd, ...owed].filter((answer) => call.unheard.has(answer));
         const at = toAdd.length ? "reply" : "leaving";
-        void this.judgeUnheard(call, answers, at, text.trim()).then((judged) => {
+        void this.judgeUnheard(call, answers, at, turn).then((judged) => {
+          read.settled = judged.unheard.flatMap(({ answer, verdict }) =>
+            verdict === "told" ? [answer] : [],
+          );
+          if (call.open.user !== turn) this.settleByCue(call, turn);
           if (!judged.mayAdd) return;
           read.answers = judged.unheard.flatMap(({ answer, verdict, isOpenEnded }) => {
             const isNow = judged.isLeaving || toAdd.includes(answer);
@@ -4846,6 +4871,20 @@ export class OpenAiLiveGateway {
     const isInSight = turn.inSight?.camera || this.cameraOn(call);
     const isRecall = turn.recallEligible && turn.recall !== false;
     return !isShown && !isInSight && !isRecall && turn.desktopSpeech?.mode !== "on";
+  }
+
+  /** Their closing words settle something only if they were the whole of what they had to say. */
+  private settleByCue(call: ActiveCall, { cue, text }: OpenTurn): void {
+    if (cue?.text !== text) return;
+    for (const answer of cue.settled) this.settleTold(call, answer);
+    cue.settled = [];
+    call.unheard.report();
+  }
+
+  private settleTold(call: ActiveCall, answer: UnheardAnswer): void {
+    if (!call.unheard.has(answer)) return;
+    this.diagnose(call, "unheard.settled", nameOf(answer));
+    call.unheard.settleLatest(answer);
   }
 
   /**
@@ -4936,17 +4975,18 @@ export class OpenAiLiveGateway {
   }
 
   /**
-   * Those that they have not heard. What they have heard is settled, and never told again. `words`
-   * are those that they are finishing. Read for whether they are `leaving`, they change nothing
-   * unless that is so.
+   * Those that they have not heard. What they have heard is settled, and never told again. The words
+   * that they are finishing in `closing` can settle something only once they are at their end. Read
+   * for whether they are `leaving`, they change nothing unless that is so.
    */
   private async judgeUnheard(
     call: ActiveCall,
     answers: readonly UnheardAnswer[],
     at: "turn" | "reply" | "leaving" | "silence" | "last",
-    words?: string,
+    closing?: OpenTurn,
   ): Promise<Judged> {
     const { voiceSessionId, providerSessionId } = call;
+    const words = closing?.text.trim();
     const recent = judgedTurns(call);
     // She may have said it in a turn that no judge may read, also in one that had begun before it
     // came. One without a time is from an earlier connection. At last only a clear "told" counts.
@@ -4995,6 +5035,9 @@ export class OpenAiLiveGateway {
             turn.role === "user" || answer.compared?.has(turn) ? [] : [index],
           ),
     );
+    const spokenOver = read.flatMap((turn, index) =>
+      this.isTalkedOver(call, turn) ? [index] : [],
+    );
     // Only where she may be about to read of it.
     const requests = asked.map(({ answer }) => {
       const all = answer.request?.split("\n") ?? [];
@@ -5010,6 +5053,7 @@ export class OpenAiLiveGateway {
           ],
           results: asked.map(({ result }) => result),
           unread,
+          ...(spokenOver.length && { spokenOver }),
           ...(requests.some(({ length }) => length) && { requests }),
           isSilent: at === "silence",
           ...((at === "reply" || at === "leaving") && { isReplyDue: true }),
@@ -5018,6 +5062,8 @@ export class OpenAiLiveGateway {
         { voiceSessionId, providerSessionId },
       );
       const { verdicts, settledIn, corrects, readings, mayBegin, mayAdd, isLeaving } = judged;
+      // On the clock of this connection, so one from an earlier connection has none.
+      const startOf = (turn = -1) => (turn === read.length ? closing : read[turn])?.startMs;
       this.diagnose(call, "unheard", {
         // The log has an `at` of its own.
         moment: at,
@@ -5028,15 +5074,15 @@ export class OpenAiLiveGateway {
         isLeaving,
         // Each with its probabilities, and without a word of it.
         results: asked.map(({ answer }, index) => ({
-          append: answer.sentAs ?? answer.id,
-          part: answer.whole && answer.whole.parts.indexOf(answer) + 1,
-          parts: answer.whole?.parts.length,
+          ...nameOf(answer),
           isAfterHerWords: answer.isFresh,
           ...readings?.[index],
           // By their place among the turns that the judge read, and how many of them were new.
           unread: unread[index]!.length,
           settledIn: settledIn?.[index],
+          settledAtMs: startOf(settledIn?.[index]),
           correctsTurn: corrects?.[index],
+          correctsAtMs: startOf(corrects?.[index]),
         })),
         notAsked: answers.length - asked.length,
         latencyMs: Date.now() - started,
@@ -5048,12 +5094,17 @@ export class OpenAiLiveGateway {
         if (!verdict || !call.unheard.has(answer)) return [];
         const settled = read[settledIn?.[index] ?? -1];
         const isTalkedOver = settled !== undefined && this.isTalkedOver(call, settled);
-        if (verdict === "told" && !isTalkedOver) {
-          call.unheard.settleLatest(answer);
+        // They are still finishing these words. What rests on them is not known before they have.
+        const isOpenEnded = judged.doubtful?.[index]?.includes(read.length) === true;
+        // The same turns were offered again by then.
+        const isLate = answer.judgedIn !== judgement;
+        if (verdict === "told" && !isTalkedOver && !(isLate && answer.corrects)) {
+          if (isOpenEnded) return [{ answer, verdict, due: undefined, isOpenEnded }];
+          this.settleTold(call, answer);
           return [];
         }
-        // It came too late: the same turns were offered again by then, and that reading counts.
-        if (answer.judgedIn !== judgement) return [];
+        // That reading counts then.
+        if (isLate) return [];
         answer.readToMs = readToMs;
         const wrong = read[corrects?.[index] ?? -1];
         if (wrong) call.unheard.provesWrong(answer, wrong, wordsIn(wrong));
@@ -5063,8 +5114,6 @@ export class OpenAiLiveGateway {
           for (const turn of compare[index]!)
             if (!contradicted.includes(turn)) compared.add(read[turn]!);
         }
-        // They are still finishing these words. If they do not surely settle it, nothing is known.
-        const isOpenEnded = judged.doubtful?.[index]?.includes(read.length) === true;
         // She also reads once that it has become unclear, however often she read that it is open.
         const wasDue = noteDue(answer);
         // Before she has spoken since, or while it is her wrong words that sound like it, a doubt
@@ -5112,15 +5161,20 @@ export class OpenAiLiveGateway {
   /** Some of their words were over hers, so they may not have heard them. */
   private isTalkedOver(
     call: ActiveCall,
-    { role, startMs, endMs }: Pick<DialogueTurn, "role" | "startMs" | "endMs">,
+    { role, startMs, endMs, spokenOver }: DialogueTurn,
   ): boolean {
+    if (spokenOver) return true;
     if (role === "user" || startMs === undefined || endMs === undefined) return false;
     const { user } = call.open;
     const theirs = [
       ...call.dialogue.filter((turn) => turn.role === "user"),
       ...(user ? [user] : []),
     ];
-    return theirs.some((turn) => (turn.startMs ?? Infinity) < endMs && startMs < (turn.endMs ?? 0));
+    return theirs.some(
+      (turn) =>
+        Math.min(turn.endMs ?? 0, endMs) - Math.max(turn.startMs ?? Infinity, startMs) >=
+        SPOKEN_OVER_MS,
+    );
   }
 
   private discardOverlap(call: ActiveCall, turn: OpenTurn) {
@@ -5195,6 +5249,7 @@ export class OpenAiLiveGateway {
       this.requestRecallSwap(call);
       return;
     }
+    if (role === "user") this.settleByCue(call, turn);
     if (role === "user" && route && !turn.analysis && !call.privateExit) {
       call.lastUserTurn = { startMs: turn.startMs, endMs: turn.endMs };
       this.noteResultsOverSpeech(call, call.lastUserTurn);
@@ -6655,6 +6710,7 @@ export class OpenAiLiveGateway {
       endMs: turn.endMs ?? turn.startMs,
       visual: visual || turn.isNotShown === true,
       ...(turn.isNotShown && { isNotShown: true }),
+      ...(this.isTalkedOver(call, turn) && { spokenOver: true }),
       ...recordedAfterHidden(turn),
       sources: turn.sources ?? "unknown",
     });
@@ -9484,7 +9540,9 @@ export class OpenAiLiveGateway {
         call.preAnalysisAsked = call.asked;
         call.preAnalysisResults = [...call.results];
         call.preAnalysisSnapshot = {
-          dialogue: call.dialogue.filter((entry) => !entry.analysis).map(cloneDialogueTurn),
+          dialogue: call.dialogue
+            .filter((entry) => !entry.analysis)
+            .map((entry) => cloneDialogueTurn(entry, this.isTalkedOver(call, entry))),
           tasks: call.initialTasks,
           register: call.register.current,
           asked: call.asked,
